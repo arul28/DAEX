@@ -21,6 +21,8 @@ type RemoteErrorCardProps = {
   recovery?: RemoteRuntimeConnectionRecovery | null;
   /** The ✕: the owner forgets this failure (the person has seen it). */
   onDismiss?: (() => void) | null;
+  /** Target id of the machine this error belongs to, so Report targets it instead of the active workspace. */
+  remoteTargetId?: string | null;
 };
 
 const RETRY_LABEL_BY_RECOVERY: Record<RemoteRuntimeConnectionRecovery, string> = {
@@ -34,7 +36,7 @@ const RETRY_LABEL_BY_RECOVERY: Record<RemoteRuntimeConnectionRecovery, string> =
  * first sentence is the title and the rest its detail line, the raw error sits
  * under them, and "Report" sends it to ADE. Try again re-runs connect.
  */
-export function RemoteErrorCard({ card, onRetry, retrying, action = null, recovery = null, onDismiss = null }: RemoteErrorCardProps) {
+export function RemoteErrorCard({ card, onRetry, retrying, action = null, recovery = null, onDismiss = null, remoteTargetId = null }: RemoteErrorCardProps) {
   const actions: NoticeAction[] = [
     ...(action ? [{ label: action.label, onClick: action.onClick, variant: "secondary" as const }] : []),
     ...(onRetry
@@ -66,6 +68,7 @@ export function RemoteErrorCard({ card, onRetry, retrying, action = null, recove
           surface: "machine_connection",
           code: card.failure ? `connect_${card.failure}` : null,
           technicalDetail: card.detail,
+          remoteTargetId,
         },
       }}
     />

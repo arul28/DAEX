@@ -192,10 +192,14 @@ struct CloudLaneAtRestScreen: View {
         filesCard
         historyCard
         if let wakeError {
-          Text(wakeError)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.danger)
-            .fixedSize(horizontal: false, vertical: true)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(onMac ? "Couldn’t start the lane’s Mac" : "Couldn’t wake your \(Brand.cloudName) computer")
+              .font(.footnote.weight(.semibold))
+            Text(wakeError)
+              .font(.footnote)
+          }
+          .foregroundStyle(ADEColor.danger)
+          .fixedSize(horizontal: false, vertical: true)
         }
       }
       .padding(.horizontal, 16)
@@ -212,10 +216,23 @@ struct CloudLaneAtRestScreen: View {
         Button {
           Task { await wake() }
         } label: {
-          if waking { ProgressView().controlSize(.small) } else { Label(onMac ? "Start" : "Wake", systemImage: "power") }
+          Group {
+            if waking {
+              Label {
+                Text(onMac ? "Starting…" : "Waking…")
+              } icon: {
+                ProgressView().controlSize(.small)
+              }
+            } else if laneInstance?.signedOut == true {
+              Label(CloudMacWords.signInLabel, systemImage: "person.crop.circle.badge.checkmark")
+            } else {
+              Label(onMac ? "Start" : "Wake to run", systemImage: "power")
+            }
+          }
+          .labelStyle(.titleAndIcon)
         }
         .disabled(waking || subject.fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) || laneInstance?.unavailable != nil || laneInstance?.macStopping == true || laneInstance?.macDriveLost == true)
-        .accessibilityLabel(onMac ? "Start the lane's Mac" : "Wake the lane's computer")
+        .accessibilityLabel(laneInstance?.signedOut == true ? "Sign in the lane's computer again" : onMac ? "Start the lane's Mac" : "Wake the lane's computer")
         .adeInspectable("CloudLane.AtRest.Wake")
       }
       // Size, free and delete are account actions: none of them wakes the
@@ -268,10 +285,9 @@ struct CloudLaneAtRestScreen: View {
         )
       }
     }
-    .confirmationDialog(
+    .alert(
       "Open the lane's copy?",
       isPresented: Binding(get: { changedFileAsk != nil }, set: { if !$0 { changedFileAsk = nil } }),
-      titleVisibility: .visible,
       presenting: changedFileAsk
     ) { _ in
       Button(onMac ? "Start and open" : "Wake and open") { Task { await wake() } }
@@ -459,6 +475,10 @@ struct CloudLaneAtRestScreen: View {
     guard !waking else { return }
     waking = true
     wakeError = nil
+    if let box = laneInstance, box.signedOut, await !signInCloudComputerAgain(box, sync: syncService) {
+      waking = false
+      return
+    }
     let up = await syncService.wakeCloudComputer(fleetKey: subject.fleetKey, reason: .userButton, timeout: .seconds(150))
     waking = false
     if up {
@@ -807,7 +827,7 @@ struct CloudLaneFolderScreen: View {
               .foregroundStyle(ADEColor.textSecondary)
           }
           ForEach(entries) { entry in
-            entryRow(entry)
+            ListCell { entryRow(entry) }
           }
         }
       } else {
@@ -841,10 +861,9 @@ struct CloudLaneFolderScreen: View {
     .navigationDestination(item: $gitHubCopyPath) { filePath in
       CloudGitHubFileScreen(repo: repo, branch: branch, path: filePath, changed: changedByPath[filePath])
     }
-    .confirmationDialog(
+    .alert(
       "Open the lane's copy?",
       isPresented: Binding(get: { changedFileAsk != nil }, set: { if !$0 { changedFileAsk = nil } }),
-      titleVisibility: .visible,
       presenting: changedFileAsk
     ) { file in
       Button("Wake and open") { Task { await wake() } }

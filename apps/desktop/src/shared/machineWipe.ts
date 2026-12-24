@@ -104,34 +104,41 @@ export type MachineWipeMarker = {
   desktopRequired: boolean;
 };
 
-/** What the confirm dialog says is wiped, and what is left. One list for every client. */
+/**
+ * What the confirm dialog says is wiped, and what is left: short lines, the
+ * same on the phone (`SettingsMachineWipeSheet` in `SettingsMachinePage.swift`).
+ * What a wipe could not remove is reported afterwards (`MACHINE_WIPE_GAPS`).
+ */
 export const MACHINE_WIPE_REMOVES = [
-  `Its place on your account, now: it can no longer rejoin, reach your other computers or publish Activity, even if it never comes back online`,
-  `Its ${BRAND.NAME} sign-in`,
-  `API keys ${BRAND.NAME} saved, provider sign-ins ${BRAND.NAME} copied in from your account, pairing secrets, and ${BRAND.NAME}'s keychain items (the ones other ${BRAND.NAME} installs on it share stay if there are any)`,
-  `${BRAND.NAME} chats and transcripts, sessions, CTO memory, logs and caches in each project's ${BRAND.NAME} folder`,
-  `Personal chats, including their workspace folders`,
-  `The in-app browser's sign-ins and ${BRAND.NAME}'s window data`,
+  `${BRAND.NAME} sign-in, API keys and pairing`,
+  "Chats, CTO memory, logs and caches",
+  "Personal chats and their folders",
+  "Extra AI accounts and copied sign-ins",
+  "In-app browser sign-ins",
 ] as const;
 
 export const MACHINE_WIPE_KEEPS = [
-  "Your repositories, source files, git history, lane worktrees and remote work copies (they can hold unpushed commits)",
-  `Anything your projects commit, and anything under .daex or .ade that is not ${BRAND.NAME}'s own (templates, skills, workflows)`,
-  `A project's ${BRAND.NAME} folder kept elsewhere through a link: the link is not followed, so that data stays and is reported`,
-  `Provider sign-ins made on that computer outside ${BRAND.NAME} (~/.claude, ~/.codex and the like)`,
-  `The ${BRAND.NAME} app itself`,
+  "Repos, lane folders and unpushed commits",
+  "Templates, skills and workflows",
+  "Each AI tool's main sign-in",
+  `The ${BRAND.NAME} app`,
 ] as const;
 
-/** The confirm dialog's body, as plain lines (the sheet keeps line breaks). */
-export function machineWipeConfirmBody(name: string): string {
+/**
+ * The confirm dialog's body, as plain lines (the sheet keeps line breaks).
+ * `awake`: online and not asleep, so it gets the wipe on its next check-in.
+ */
+export function machineWipeConfirmBody(awake: boolean): string {
   return [
-    `${name} is taken off your account now. The next time it is online, ${BRAND.NAME} signs it out and erases:`,
-    ...MACHINE_WIPE_REMOVES.slice(1).map((line) => `• ${line}`),
+    awake ? "It leaves your account now, then wipes itself." : "It leaves your account now and wipes itself when it's next online.",
     "",
-    "Left in place:",
+    "Erased:",
+    ...MACHINE_WIPE_REMOVES.map((line) => `• ${line}`),
+    "",
+    "Stays:",
     ...MACHINE_WIPE_KEEPS.map((line) => `• ${line}`),
     "",
-    "If it is offline, the wipe waits for it. Its status shows in this list, with anything it could not remove.",
+    "Anything it can't remove shows in this list.",
   ].join("\n");
 }
 
@@ -152,6 +159,6 @@ export function machineWipeStatusLine(wipe: { state: "pending" | "delivered" | "
       ? `Signed out and wiped ${ago(wipe.confirmedAt, now)} · not removed: ${left.join("; ")}`
       : `Signed out and wiped ${ago(wipe.confirmedAt, now)}`;
   }
-  if (wipe.state === "delivered" && wipe.deliveredAt != null) return `Signed out · wiping since ${ago(wipe.deliveredAt, now)}, waiting for its receipt`;
+  if (wipe.state === "delivered" && wipe.deliveredAt != null) return `Signed out · wiping since ${ago(wipe.deliveredAt, now)}`;
   return `Signed out ${ago(wipe.requestedAt, now)} · wipe waits until it is online`;
 }

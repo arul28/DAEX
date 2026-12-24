@@ -54,3 +54,26 @@ export function withWebSignInSurface(signInUrl: string, surface: "desktop" | "cl
     return signInUrl;
   }
 }
+
+/** The marketing site's hop page (`apps/web/index.html`, `/continue`). */
+export const SITE_ATTRIBUTION_HOP_URL = "https://daex.dev/continue";
+
+/**
+ * Sends a desktop or CLI sign-in through `daex.dev/continue` first, which
+ * adds the Gravity ad click this browser kept on daex.dev (`?daex_gr=`, see
+ * `gravityAttribution.ts`) and goes straight on to DAEX Web's `/sign-in`. The
+ * two sites are on different domains, so this is the only way a person who
+ * downloaded DAEX after an ad can have their sign-up counted. The hop page
+ * forwards only to DAEX Web's `/sign-in`. Any other URL comes back as it was.
+ */
+export function withSiteAttributionHop(signInUrl: string): string {
+  try {
+    const url = new URL(signInUrl);
+    if (url.origin !== new URL(WEB_CLIENT_BASE_URL).origin || url.pathname !== WEB_CLIENT_SIGN_IN_PATH) return signInUrl;
+    const hop = new URL(SITE_ATTRIBUTION_HOP_URL);
+    hop.searchParams.set("to", url.toString());
+    return hop.toString();
+  } catch {
+    return signInUrl;
+  }
+}

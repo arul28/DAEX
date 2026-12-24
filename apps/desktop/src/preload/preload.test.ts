@@ -3953,6 +3953,59 @@ describe("per-chat runtime routing", () => {
     }
   });
 
+  it("reads a sleeping cloud chat's stream again as soon as its computer connects", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bridge, invoke, on } = await mountBridge();
+      const snapshot = (updatedAt: number, connection: Record<string, unknown>) => ({
+        connections: [{ target: { id: "target-b" }, reconnectBlocked: null, ...connection }],
+        connectedCount: connection.state === "connected" ? 1 : 0,
+        updatedAt,
+      });
+      const streamRequests: unknown[] = [];
+      let reachable = false;
+      invoke.mockImplementation(async (channel: string, arg?: unknown) => {
+        if (channel === IPC.remoteRuntimeGetConnectionSnapshot) {
+          return snapshot(1, { state: "idle", cloudResting: true });
+        }
+        if (channel !== IPC.remoteRuntimeStreamEvents) {
+          throw new Error(`unexpected IPC: ${channel} ${JSON.stringify(arg)}`);
+        }
+        if (!reachable) throw new Error("the computer is asleep");
+        streamRequests.push(arg);
+        return { events: [], nextCursor: 0, hasMore: false, eventEpoch: "epoch-a" };
+      });
+      const push = (value: unknown) =>
+        on.mock.calls.find(([channel]) => channel === IPC.remoteRuntimeConnectionSnapshotChanged)?.[1]({}, value);
+
+      bridge.adeCloud.setRestingTargets([{ targetId: "target-b", machineKey: "machine-b", origin: null }]);
+      const onResync = vi.fn();
+      const unsubscribe = bridge.agentChat.onEvent(vi.fn(), machineB, { onResync });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(streamRequests).toHaveLength(0);
+
+      // A message asks for a wake: main ends the rest at once, while the
+      // window lists the computer as resting until it is connected here.
+      push(snapshot(2, { state: "idle" }));
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      reachable = true;
+      push(snapshot(3, { state: "connected", connectedAt: 100 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(streamRequests).toHaveLength(1);
+      expect(onResync).toHaveBeenCalledTimes(1);
+
+      // The window's own list follows a moment later, and changes nothing.
+      bridge.adeCloud.setRestingTargets([]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(streamRequests).toHaveLength(1);
+
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("delivers a remote pinned chat's pushed events at once, once, and re-polls on a restarted runtime's push", async () => {
     vi.useFakeTimers();
     try {

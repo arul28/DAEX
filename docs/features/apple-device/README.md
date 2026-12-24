@@ -23,12 +23,14 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/laneDeviceRegistry.ts` | One device per lane: create, attach, takeover, extras, the cleanup pass (`reconcile`), `releaseLaneAppleDevice`. |
 | `.../ios/laneDeviceRows.ts`, `appleDeviceMarker.ts`, `laneDeviceRelease.ts` | `lane_apple_devices` / extra rows, the ownership marker, ending a lane on disk. |
 | `.../ios/laneDeviceLifecycle.ts` | `deviceDetach`, `deviceDelete`, takeover release, `deviceDeleteInstalled`; one teardown order. |
+| `.../ios/laneBusyReasons.ts` | Everything using a lane's device right now, each with what ends it; `shutdown` reports the list, `devicePromote` ends the passive part and refuses for the rest. |
+| `.../ios/xcresultTestSummary.ts` | A test run's verdict read from its `.xcresult` bundle, so a test whose process died counts as failed. |
 | `.../ios/laneDeviceMaintenance.ts` | Background cleanup timer, idle power-off, the shared activity file. |
 | `.../ios/simulatorPower.ts` | The one place DAEX boots or powers off a simulator. |
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
 | `apps/ade-cli/src/services/runtime/simulatorMemoryReclaimer.ts` | The brain's memory guard: warnings and idle shutdowns. |
 | `.../ios/appleSimulatorCatalog.ts`, `appleRuntimeManager.ts`, `shared/appleRuntimeVersions.ts` | `simctl` parsing and picks; runtime list/install/delete; the "newest runtime that runs this model" rule. |
-| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`. |
+| `.../ios/xcodeDerivedData.ts`, `xcodeGenProjects.ts`, `appleTestRun.ts`, `xcodeBuildGate.ts`, `xcodebuildProcess.ts` | Xcode's machine-wide DerivedData; XcodeGen generation before a build; `xcodebuild test`; process-wide FIFO `xcodebuild` serialization gate (`sharedXcodeBuildGate`); detached process-group `SIGTERM`→`SIGKILL` teardown. |
 | `apps/desktop/src/main/services/expo/expoProjectDetect.ts` | Static Expo detection: SDK major, dev client, native folders, bundle ID, `likelyNeedsDevBuild` (an `ios/` that `.gitignore` lists is prebuild output and does not count). |
 | `.../expo/expoGoCache.ts` | Expo Go for the iOS Simulator, per SDK, under `<DAEX home>/cache/expo-go`: from `sdkVersions["N.0.0"].iosClientUrl` (never the legacy top-level `iosUrl`), the flat archive unpacked into `ExpoGo-<ver>.app`, staged + renamed with a `.complete` sentinel, newest cached release used offline. |
 | `.../expo/expoNodeRuntime.ts`, `expoMetroService.ts` | Headless `expo start` per key on DAEX's pinned Node 24 (PATH Node `^22.13 \|\| >=24.3` next). Stdin closed and `CI` removed so Fast Refresh stays on; no `--tunnel` (an optional `packagerProxyUrl` becomes `EXPO_PACKAGER_PROXY_URL`); readiness and the URL to open come from `GET /_expo/open?platform=ios` (`availableRuntimes` says Expo Go vs a dev build); stop ends the process group. |
@@ -36,10 +38,13 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../expo/expoProjectSkills.ts` | Expo's framework skills (github.com/expo/skills, commit pinned in `.../skills/pinnedSkillRepos.json`, MIT) cached once per machine under `<DAEX home>/cache/expo-skills/<commit>` and copied into `<project>/.daex/skills/` on the first preview or `daex expo skills`; each folder goes into the repository's `info/exclude`; a same-named folder the project already has is skipped. |
 | `.../expo/cloudExpoPreview.ts` | `daex expo preview --machine cloud` finds the app, opens a reverse tunnel for Metro, and starts Expo Go with Fast Refresh. |
 | `.../apple/appDropShareService.ts` (account pinning, lane fence, badges), `.../apple/appDropShareProvider.ts` (AppDrop HTTP), `.../apple/appDropVault.ts` (key storage), `.../apple/unsignedIpaBuilder.ts`, `apps/ade-cli/src/cliAppleShare.ts`, `apps/ade-cli/src/cliStrictFlags.ts` | `daex apple share` ($0 AppDrop link from an unsigned `.ipa`). The parser is strict: an unknown flag or a misplaced `crashes`/`revoke` exits 2 and never uploads. `--dry-run` reads the project or `.ipa` and the saved link and sends nothing; `share revoke` asks AppDrop to delete the link (`DELETE /api/drops/<id>`) and drops DAEX's saved key only when that worked or with `--forget`. Manage keys live in the account vault under an origin-keyed scope (same link from every computer; the older path key is read once and moved), else this computer's encrypted store; they are never in a result. The `.ipa` is read once and its ZIP directory parsed once; a clean archive is uploaded from the read bytes, and a cleaned one is never rebuilt whole (each request copies at most its own part: 90 MB single PUT, 50 MB chunks). `--dry-run` is its own read-only action (`shareDryRun`), so an older runtime refuses it instead of publishing. Saved links are read merged from both stores and every key; any unreadable store stops the share. A share whose lane is archived or whose account switches stops before its next request to AppDrop. Links are scoped by the lane that ran the share; a share run through `--machine` uses that machine's work-copy lane, so revoke and crashes for it run there too. |
-| `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
+| `.../apple/xcodeProjectFile.ts` | The one `project.pbxproj` reader (OpenStep and XML, plain JavaScript, so Windows too): targets, settings with xcconfig files and `$(NAME)` filled in, team and bundle ID. The planner, the launch list and the cloud phone use it. A file it can't read (a merge conflict) stops a preview or test plan with `unreadable_xcode_project`. |
+| `.../apple/appleLocalRelease.ts`, `.../apple/appleReleasePreflight.ts`, `apps/ade-cli/src/cliAppleRelease.ts` | `daex apple release` on this Mac or `--machine "<Mac>"`. `--dry-run` is a preflight checklist (`checks`: Xcode, App Store Connect, project, scheme, bundle id, version, Developer team, Info.plist, app icon, export compliance) that keeps going past a failure and exits 1 when anything would stop a real release. A release with no Developer Team ID stops before the archive (`no_signing_team`); the plan reads the team from the project each time, else asks Apple (the certificates' team, then the App ID prefix) and passes `--team-id`, and remembers none. `--bundle-id` renames the app target only. The project's bound App Store Connect team comes from `resolveProjectKeysForRoot` (same keys on a peer Mac's synced copy). `--machine cloud` is parsed strictly and refused when the project is bound to a team other than the account default, which is the only key the cloud signs with. `--machine cloud --dry-run` checks the App Store Connect connection and team, the app and its bundle ID here, and builds and sends nothing. Flags are parsed before the macOS check, so a typo is the answer on Windows too. |
 | `apps/ade-cli/src/services/sync/expoMetroTunnelHost.ts` | The relay link DAEX Mobile opens in Expo Go. A simulator preview publishes it only with `--phone` (`physicalPreview`, Expo Go route only); `apple expo-tunnel-start` asks for it outright. Each link closes after 4 hours; an agent's result carries `phonePreview` (ready, SDK fit) and never the URL or token, which only the controller-only `apple.previewLink` returns. A Metro that `expo-tunnel-start` started is stopped again if the tunnel does not open. A person can also publish it for a lane's running preview: DAEX Mobile's **Open on this iPhone** (`apple.sendPreviewToPhone`, controller-only, never queued, no device lock; `apple.status` reports `expoPreview.running`) and the desktop iOS tool's **Send to my iPhone** (`AppleExpoPhoneBar.tsx`, also on a non-Mac lane's machine picker) both call the person-only `expoSendToPhone` with the `previewId` they saw (a restart since is refused, not published). Concurrent asks for one preview share one publish. It never starts a Metro, checks `expoGoPhysicalCompat` (and Metro's own `supportsExpoGo`) before and after opening, takes the link down if the final verdict is a development build, keeps a live link for the same Metro, opens a new one through `expoTunnelStart` (its generation tokens) otherwise, and returns no link: the phone then fetches it with `apple.previewLink`. `expoPreview` and `expoTunnelStart` results never carry the link for any caller; a lane's `expoPreviewStop` closes only the stopped Metros' link. |
+| `.../apple/applePlanSimulatorLine.ts` | The Apple plan card's "Simulator: <model> · Change" line: option matching, installed model list, and saving an explicit pick to `sim_model`. |
 | `.../apple/applePhysicalDevice.ts` | `devicectl` discovery; `summarizePhysicalDeliveryReadiness` is the one verdict `apple devices --physical`, status and the planner share. A paired phone with no USB or Wi-Fi link is never ready and says how to connect it. |
-| `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
+| `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client and brain-wide refcounted pool (`acquireSharedSimHelperClient`) that shares one helper across open projects. |
+| `.../ios/iosTapCover.ts` | Whether another element would take a tap meant for the target. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
 | `.../ios/recording/simRecordingService.ts`, `appleRecordingsStore.ts` | Recording rules (auto-record, caps, orphans, proof filing); the on-disk layout. |
 | `.../ios/appleDuoService.ts`, `apps/desktop/src/shared/appleOrientation.ts` | The foldable (Duo): posture, live panel, Apple's model and skill, App Store shots, render broker; shared orientation facts. |
@@ -54,9 +59,9 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/sync/appleRemoteCommands.ts` | `apple.*` remote commands for phone and web, including `apple.invoke`. |
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
-| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
-| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"). |
-| `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | "Open on this iPhone" (`ade_card` variant `apple_phone_link`): an install link opens in Safari; an Expo preview carries only its lane, and the phone asks `apple.previewLink` for the tokened `exp://` link on tap. `-adePreviewScreen apple-plan-link`. |
+| `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `DeviceLiveInput.swift` (live input, shared with Android), `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift`, `WorkDevicePickModel.swift`, `WorkDevicePickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
+| `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | Phone handoff card (`ade_card` variant `apple_phone_link`): an install link shows the short URL and optional app version with Copy, `?` first-time setup steps, `Open install link` (opens in the browser), and native `Share`; an Expo preview carries only its lane and asks `apple.previewLink` for the tokened `exp://` link on tap; a simulator card opens the chat's live stream. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 
@@ -71,6 +76,9 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 - **DAEX never deletes a simulator it did not create.** Attached devices are
   only detached, never idle-powered-off, and the cleanup pass deletes nothing
   when `simctl list` cannot be read.
+- **A chat on screen lists no simulators.** Cards, pills, menus and the phone ask
+  with `known: true`: `simctl list` runs only when the lane has a device or a
+  session.
 - **Stale CoreSimulator context.** After CoreSimulatorService restarts, the
   helper's shared context keeps the old device list. `SimServiceContextCache.swift`
   asks a new context (at most once a second) when a lookup misses or finds a
@@ -192,10 +200,15 @@ never rewritten.
 card `ApplePlanCard.tsx`) lists every route that could work; one that isn't
 ready stays on the card with a plain reason (`unavailable`) and its `setup`
 steps, and only routes that can't apply (Expo Go for a SwiftUI app) are left
-out. The agent never picks: when `--ask` runs out of time it returns
-`answerWait.state: "waiting"` and ends its turn with one line, and the
-person's later pick reaches it as a chat message with the command to run
-(`tellAgent`). The card outlives the turn (also on Codex, whose turn end
+out. The app is the agent's choice, never a card: in a repository with several
+apps and no `--path`, the plan returns `several_apps` with one command per app,
+and a card for an app the agent chose names it (`appName`). The agent never
+picks the route: when `--ask` runs out of time it returns
+`answerWait.state: "waiting"`, and the person's later pick reaches it by itself.
+For `preview` and `test` the card is "Where should iPhone work run?", the one
+every iPhone build, run and test shares: see
+[Devices and machines](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
+The rest of this section is about the other intents' cards. The card outlives the turn (also on Codex, whose turn end
 otherwise cancels ADE cards) and one chat holds one open plan card: a newer
 ask closes the older one as replaced. "Use this next time" works on any
 route; the saved choice stores its price (`applePlanPriceKey`), so a paid
@@ -205,16 +218,39 @@ ticked. The ship card carries a checklist from real release state (Apple
 account, a real bundle ID, the app record in App Store Connect via
 `lookupAppRecord`, export compliance, app icon); each open line has a
 one-change fix, and no upload is accepted while a line is open.
+A preview, test or Stream to DAEX Mobile whose lane has no device yet carries
+a "Simulator: <model> · Change" line under the routes on this Mac's simulator
+(`simulatorModel`: the project's
+chosen model, else its last-used one, while a runtime runs it; the models this
+Mac's iOS runtimes run, iPhones then iPads). With no model yet the card asks
+even where it would have run on its own (only for an interactive `--ask`), and
+Send stays off until a model is picked. Only an explicit pick or Change sends
+`apple_plan_sim_model` (so confirming an untouched card never overwrites a
+newer Settings choice); it is checked against the models that card offered and
+saved as the project's `sim_model` preference whatever "Use this next time"
+says; a missing one (an older client or an untouched card) saves nothing, and
+one the card never offered saves nothing and leaves a warning. A remembered
+route's receipt names the model a new device will be.
+Settings › Apple Development › Default simulator sets or clears the same
+preference.
 
 ## Per-lane devices
 
 A lane gets no device until asked (the pane, or an agent's `launch`,
 `open-device`, `start`, `test`, `device-create`). The first ask runs
 `simctl create` from an installed runtime, named `ADE · <lane>`. Nothing is
-copied from another simulator. Defaults: the newest installed iOS runtime and
-the project's last device type (KV `apple:last-device-type`), else the newest
-iPhone. A model named with no runtime gets the newest installed runtime that
-runs it. Errors: `APPLE_NO_INSTALLED_SIMULATORS`, `APPLE_RUNTIME_NOT_INSTALLED`.
+copied from another simulator. Defaults: the model the person chose for the
+project (the `sim_model` plan preference), else its last device type (KV
+`apple:last-device-type`), each on the newest installed iOS runtime that runs
+it; when none does, the newest iOS runtime and the first iPhone it lists. An
+agent's `--device-type` or `--from` wins for that one device and never changes
+the chosen model. A model
+named with no runtime gets the newest installed runtime that runs it. `--from`
+copies a simulator's model and its runtime by exact identifier. A runtime named
+by name or version that two installed runtimes share resolves to the one that
+runs the model (the named one, else the chosen or last-used one); at an equal version the runtime that runs more models sorts
+first (`pickAppleDeviceSpec`). Errors: `APPLE_NO_INSTALLED_SIMULATORS`,
+`APPLE_RUNTIME_NOT_INSTALLED`.
 A lane may instead `device-attach` a simulator the user names.
 
 `origin` on the row is `created` (DAEX's), `clone` (older DAEX device, treated
@@ -241,10 +277,13 @@ re-adopted as an extra), and they end with the lane.
   (`ios_simulator.installApp`), which builds once into the lane's DerivedData.
   One xcodebuild runs per lane DerivedData at a time (`APPLE_BUILD_BUSY`).
 - `daex apple device-promote --device <id>` makes an extra the lane's device,
-  keeping what is installed on it. Refused with `APPLE_LANE_DEVICE_BUSY` while
-  the old device streams, records, tests, launches, or another chat holds the
-  lane's lease. The old device becomes an extra (DAEX's) or is detached
-  (attached).
+  keeping what is installed on it. It ends the old device's live view and the
+  caller's own automatic recording itself. Refused with
+  `APPLE_LANE_DEVICE_BUSY` while the old device runs tests, a launch or an
+  install, makes a manual recording or another chat's recording, or another
+  chat holds the lane's lease; the error names each reason and what ends it
+  (`laneBusyReasons.ts`). The old device becomes an extra (DAEX's) or is
+  detached (attached).
 - `device-attach` refuses an extra (`APPLE_DEVICE_IS_EXTRA`).
 
 ### Device leases
@@ -373,7 +412,7 @@ power-off (Simulator.app open, or `ps` failed) is reported in `powerOffSkipped`.
 A booted DAEX device untouched for 30 minutes is powered off
 (`ADE_APPLE_IDLE_POWER_OFF_MINUTES`; `0` disables). Use is the latest of:
 `<device dir>/ade-last-activity` (written at most once a minute by any call that
-resolves the lane, and while DAEX streams, records, tests or launches),
+resolves the lane, and while DAEX streams, records, tests, installs or launches),
 CoreSimulator's last-boot time, the app bundle folder's mtime, and any outside
 process whose command line names the udid. A `Booting` device is never idle.
 Nothing is powered off while Simulator.app runs. Attached devices are never
@@ -385,16 +424,23 @@ The reason is written to `<device dir>/ade-powered-off`; the next boot,
 ### Memory guard
 
 The brain's `resourcePressureMonitor.ts` calls the reclaimer during a memory or
-swap episode when simulators hold at least 3 GB and 10% of RAM (macOS only):
+swap episode (macOS swap over 1/3 of RAM is `critical` only with `warn` pressure
+or under 10% of RAM available) when simulators hold at least 3 GB and 10% of
+RAM (macOS only):
 
-1. **Warn** each lane with a booted simulator (agent terminals, the chat that
-   booted it, and a `deviceNotice` on the next simulator call).
+1. **Warn** each lane with a booted simulator (plus orphaned DAEX-marked
+   simulators outside open project scopes, sparing user-kept `keptAt` and
+   foreign devices): agent terminals, the chat that booted it, and a
+   `deviceNotice` on the next simulator call.
 2. **Shut down idle devices** 10 minutes later or on a critical sample
-   (`simctl shutdown`, never erase or delete), then wait 60 minutes.
+   (`simctl shutdown`, never erase or delete), then wait 60 minutes (15 minutes
+   while pressure stays `critical`).
 
-A device stays on if DAEX streams, records, tests or launches on it, a viewer
-watches, it was used in the last 15 minutes, an outside process names it, or
-it is not DAEX's and booted under 2 hours ago (see
+A device stays on if DAEX streams, records, tests, installs or launches on it, a viewer
+watches, it was used in the last 15 minutes (5 minutes for DAEX-owned devices
+under `critical` pressure), an outside process names it (including simulator
+`xctest` runners whose `ps -axo pid=,ppid=,command=` parent chain names its
+UDID), or it is not DAEX's (or `keptAt`) and booted under 2 hours ago (see
 `classifySimulatorForMemoryReclaim`). `ADE_APPLE_MEMORY_POWER_OFF=0` keeps
 warnings and disables shutdowns.
 
@@ -403,10 +449,14 @@ warnings and disables shutdowns.
 `daex apple test` (`runTests`) runs `xcodebuild test` on the lane's device with
 `-parallel-testing-enabled NO`, DerivedData in the lane's cache, result bundles
 under `.ade/cache/ios-simulator/test-results` (newest three) and logs under
-`test-logs/`. One run per runtime (`APPLE_TEST_RUN_BUSY`). Default timeout
-30 minutes, max 2 hours. Counts come from the run-wide XCTest summary (corrected
-to failed tests, not assertions) plus Swift Testing's summary lines; `failures`
-lists each failing test once as `Mod/Class/testX` (what `-only-testing` takes).
+`test-logs/`. One test run per brain (`APPLE_TEST_RUN_BUSY`), and every
+compiling `xcodebuild` build/test/archive across open projects serializes
+through `sharedXcodeBuildGate` (aborting tears down the detached process group
+via `SIGTERM`→`SIGKILL` before releasing the gate or DerivedData claim). Default
+timeout 30 minutes, max 2 hours. Counts come from the run-wide XCTest summary
+(corrected to failed tests, not assertions) plus Swift Testing's summary lines;
+`failures` lists each failing test once as `Mod/Class/testX` (what
+`-only-testing` takes).
 
 ### Teardown verbs
 
@@ -459,6 +509,12 @@ identity). Rules (`guardAgentDeviceActions`):
   groups unmounted so their polling stops.
 - Closing the tool's tab powers the device off (confirmed when booted).
   Minimising the tools pane shows a floating player (per-chat opt-out).
+- **Input** (`useAppleDeviceInput.ts`). A finger, a drag and a scroll reach the
+  simulator while they happen (`useAppleLiveTouch.ts`). The web client sends them
+  on the stream socket under `apple.controlGrant`, renewed every 15 s. A desktop
+  reads the picture over HTTP, so it sends drags with the `touch` action and keeps
+  a tap, press or flick as one command. Losing focus, hiding the tab or giving up
+  control lifts the finger. A host without either gets the older whole gestures.
 - **Watching never boots.** A device that is off shows "{name} is off." with
   Start. Only Start, the picker, `start`, `stream-start`, `open-device` and
   `launch` power one on.
@@ -572,7 +628,16 @@ Behavior worth knowing:
 - `snapshot --text` prints each element's stable `ref` (from identifier, else
   label), role, label and frame. `--label` matches exactly first, then a unique
   prefix (`wait`/`assert-visible` take exact only). A bare `--text` means text
-  output; use `--text-match` or `--contains` for the element query.
+  output; use `--text-match` or `--contains` for the element query. A fill
+  alone also takes a unique field that shows exactly that text: iOS reads an
+  unlabelled field's placeholder as its value.
+- A SwiftUI `Toggle` is one element as wide as its row, and only the switch at
+  one end answers. `tap-element` taps the trailing end, reads the value back
+  (`the switch is now on`), and taps the other end once when nothing on screen
+  changed (right-to-left rows, button-style toggles). Still unflipped is `ok:
+  false`.
+- A tap is watched for up to 800 ms and is never called unchanged early: a
+  highlight that fades is not an answer. A change still answers at once.
 - A tap's down/up and a drag's steps go to the helper as one `sendGesture`
   block, so another caller's snapshot cannot split them. `long-press` and
   `tap-element --hold-ms` are real holds.
@@ -652,23 +717,44 @@ timeout is 5 s.
 
 Phone, web and other desktops get the stream through `appleStreamRelay.ts`: a
 single-use ticket over sync (`apple.streamTicket`, capture capped at
-`apple.remoteBitrateKbpsCap`, default 2500 kb/s), then a WebSocket carrying the
-helper's records. The ticket carries pixel and point size. A joiner gets the
-cached config and keyframe, then no deltas until a fresh keyframe.
+`apple.remoteBitrateKbpsCap`, default 8000 kb/s, returning `viewerId` and
+`liveInput: true`), then a WebSocket carrying the helper's records (`profile: "remote"`,
+HEVC only when every attached/pending viewer on the lane requests `"hevc"`,
+downgrading in place to H.264 whenever an H.264-only viewer joins, downscaled to
+`maxLongEdge: 1600`, no periodic keyframes). The ticket carries pixel and point
+size. A joiner gets the cached config and keyframe, then no deltas until a fresh
+keyframe.
 
-A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): past
-`APPLE_STREAM_LAG_BUDGET_MS` (250 ms) it stops getting deltas and resumes at a
-keyframe. The relay samples acknowledged bytes during sustained backlogs.
-It uses this rate to lower the encoder cap through `capLiveStream` on weak
-links (floor 200 kb/s), falling back to a 40% reduction without an estimate.
-The cap can recover once the viewers have caught up. The relay sends `{t:"stats"}` about
-once a second. Non-acking viewers get every record. See the "Apple stream relay"
-row in [the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): soft bitrate
+steps begin above 60 ms of sustained delay, and past `APPLE_STREAM_LAG_BUDGET_MS`
+(120 ms; 250 ms briefly after a keyframe) it stops getting deltas and resumes at a
+keyframe requested on a 250 ms cooldown (400 ms lost-request retry). Clients may
+also send `{t:"keyframe"}` after a decoder flush. The relay samples acknowledged
+bytes during sustained backlogs. It uses this rate to lower the encoder cap through
+`capLiveStream` on weak links (floor 200 kb/s), falling back to a 40% reduction
+without an estimate. The cap can recover once the viewers have caught up. The relay
+sends `{t:"stats"}` about once a second. Non-acking viewers get every record. See
+the "Apple stream relay" row in
+[the performance baseline](../../perf/macos-baseline.md#brain-and-services).
+
+Controller-granted viewers (`apple.controlGrant`, 30 s renewable TTL) can also send
+live `{t:"hinge"}` and timed `{t:"touch"}` packets directly on the stream WebSocket,
+which the host forwards fire-and-forget to the helper's `hinge-live` (`HingeServo`)
+and `touch-live` (`LiveTouchPlayer`) fast paths, lifting any held finger on socket
+close or grant expiry. The phone and the web client both do this.
+
+Each video record's header can carry the picture's own quarter-turns and screen id
+(bytes 6 and 7, when flag bit 1 is set). The players apply them with the frame they
+belong to, so a fold or turn on a Duo never shows one frame the wrong way up. Only a
+phone that folds is trusted this way, since the helper stamps 0 turns on a rigid one.
+A helper that stamps nothing leaves the turn to the `{t:"posture"}` note.
 
 Over the tunnel relay the Mac's config and keyframe can arrive before the
 brain's `{t:"ready"}`; the relay buffers them (up to 4 MiB per pipe). The phone
 redials transient closes up to three times; web and bound desktops ask for a new
-stream up to three times, then show "Video stopped." with Reconnect.
+stream up to three times, then show "Video stopped." with Reconnect ("No video
+is arriving", naming the remote computer, when no frame came since the viewer
+started asking).
 
 ### The phone: watch and control
 
@@ -686,20 +772,26 @@ reverse action. Only the focused side accepts input. A tap on the other side
 changes focus and ends control of the previous side. Done or folding to the
 cover dismisses the companion and keeps the original viewer mounted.
 
-- **Watching** is the default. Tap the picture to hide the controls or
-  show them again. Hold the picture to take over. The simulator and Android
-  viewers put their controls below or beside the picture, with less frequent
-  actions in More. A half-folded Duo puts controls on the free half. Hide
-  expands the picture across the whole display. Device tools include Build,
-  Relaunch, inspection, recording and a searchable log where the host allows them.
-- **Controlling** sends every touch to the simulator and defers system edge
+- **Watching** is the default. The viewer fills the stage edge-to-edge with one
+  draggable, tuckable Floating Orb (`LiveStageMenuButton` -> `LiveStageOrbMenu`
+  in `LiveStageOrbMenu.swift`) holding Take over, Placement (`Beside`, `Above`,
+  `Full`), primary device tiles, Fold pose / Source rows, `More`, and an
+  explicit `Exit viewer` action. Hold the picture to take over. Device tools
+  include Build, Relaunch, inspection, recording and a searchable log where the
+  host allows them.
+- **Controlling** sends every touch (with timed coalesced samples and edge flags)
+  to the simulator over the live stream WebSocket once `apple.controlGrant` is
+  active (falling back to `apple.input` on older hosts) and defers system edge
   gestures. It ends on background, a lost picture, another chat's claim, a
   different device, a refused gesture, or 5 minutes idle. It is not offered when
   the host lacks `apple.input`/`apple.invoke` or point size, the device is not
   the lane's own, or another chat claimed it.
-- **Fold mirroring.** An iPhone Duo controlling a Duo simulator folds it to the
-  phone's hinge angle (`mirrorFold`, `setPosture` with `follow: true`, one in
-  flight).
+- **Fold mirroring & glass pin.** An iPhone Duo controlling a Duo simulator in
+  full screen streams live hinge angles (`{t:"hinge"}` -> `HingeServo`) and
+  physical orientation directly over the stream WebSocket while
+  `LiveStageGlass` (`LiveStageGlassOrientation.swift`) pins the raw panel
+  framebuffer 1:1 to the physical glass and locks the window to the simulator's
+  guest orientation.
 - **Input** follows `useAppleDeviceInput`: a fraction of the drawn picture,
   turned back, times the helper's point metrics from the stream config. With
   `liveTouch: true` the finger streams as `apple.input` `touch` begin/move/end
@@ -734,6 +826,10 @@ for the next.
 
 - `fill-element` reads the field back with one `ax-hit` and answers `typed`:
   `verified`, `not-seen` or `unknown`.
+- `tap-element` reads the point first (`ax-hit`). When another control, a bar
+  or a keyboard key is on top there, at any height, it scrolls the target clear,
+  and refuses the tap when that does not help. It names both elements. The
+  target's own parts and unnamed layers never count (`coveringElement`).
 - When a Tab Bar exposes no items, tab slices are inferred from the lane's
   SwiftUI `TabView` sources (`metadata.synthetic`, shown `(inferred)`), and
   `tap-element` refuses them with the point to tap.

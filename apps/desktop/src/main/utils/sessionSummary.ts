@@ -1,3 +1,4 @@
+import { cutTextAtCodePoint } from "../../shared/codePointText";
 import { stripAnsiWithOptions } from "../../shared/ansiStrip";
 
 type ParsedTestSummary = {
@@ -9,7 +10,7 @@ type ParsedTestSummary = {
 function clip(text: string, max = 140): string {
   const trimmed = text.trim().replace(/\s+/g, " ");
   if (trimmed.length <= max) return trimmed;
-  return `${trimmed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  return `${cutTextAtCodePoint(trimmed, max - 1).trimEnd()}…`;
 }
 
 function findLikelyCommand(lines: string[]): string | null {

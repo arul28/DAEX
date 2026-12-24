@@ -160,11 +160,11 @@ async function logTimedWake(env: CloudWakeEnv, row: { user_id: string; instance_
  * drops the wake at once; with no `wakeMac` (or no provider key) it waits
  * until it is given up on.
  */
-/** Gate checked before pinging a Linux computer's wake URL. */
+/** Gate checked before pinging a Linux computer's wake URL. `woken`: the check woke it itself, so no ping. */
 export type LinuxTimedWakeCheck = (
   row: { user_id: string; instance_id: string },
   now: number,
-) => Promise<"ok" | "awake" | "gone" | `refused:${string}`>;
+) => Promise<"ok" | "woken" | "awake" | "gone" | "failed" | `refused:${string}`>;
 
 export async function runCloudWakes(
   env: CloudWakeEnv,
@@ -246,8 +246,9 @@ export async function runCloudWakes(
         });
         return "failed" as const;
       });
-      if (verdict === "awake") {
-        await settle(row, "awake");
+      if (verdict === "awake" || verdict === "woken") {
+        if (verdict === "woken") woken += 1;
+        await settle(row, verdict === "woken" ? "woke" : "awake");
         return;
       }
       if (verdict === "gone") {

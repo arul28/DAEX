@@ -329,22 +329,6 @@
   justify-content: space-between;
 }
 .ade-pv-signin-words { font-size: 12.5px; font-weight: 500; color: var(--color-fg); }
-.ade-pv-signin-strip:has(.ade-pv-signin-account) { flex-direction: column; gap: 0; }
-.ade-pv-signin-account {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-}
-.ade-pv-signin-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-right: auto;
-  min-width: 0;
-}
-.ade-pv-signin-note { font-size: 11.5px; color: var(--kit-text-3); line-height: 1.35; }
 .ade-pv-signin-drawer {
   flex: 1 0 100%;
   order: 10;
@@ -580,24 +564,173 @@
 .ade-pv-mark3d[data-straight="true"]:hover .ade-pv-mark3d-body { transform: translateY(-3px); }
 .ade-pv-mark3d[data-straight="true"] .ade-pv-mark3d-floor { left: 12%; right: 12%; }
 
-/* The way from a provider's page to everything it has on this computer. */
-.ade-pv-provider .ade-pv-computer-settings {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  padding: 12px 14px;
-  color: var(--color-fg);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
+/* ── Details on [computer ▾] ── */
+/*
+ * One framed section under the Accounts box: a header that says which
+ * computer the details are about, then that computer's cards in two columns.
+ * The cards sit a step lighter than the frame, so the frame reads as a group.
+ */
+.ade-pv-details {
+  min-width: 0;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: var(--radius-lg, 14px);
+  background: var(--kit-card-bg);
+  scroll-margin-top: 12px;
 }
-.ade-pv-computer-settings:hover { background: var(--kit-hover); }
-.ade-pv-computer-settings > svg { flex: none; color: var(--kit-text-3); }
-.ade-pv-computer-settings > span { display: grid; flex: 1; min-width: 0; gap: 1px; font-size: 12px; color: var(--kit-text-3); }
-.ade-pv-computer-settings b { font-size: 13px; font-weight: 500; color: var(--color-fg); }
-.ade-pv-computer-settings [data-tone="warn"] { color: var(--kit-warn); }
+.ade-pv-details:focus { outline: none; }
+.ade-pv-details:focus-visible { outline: 2px solid var(--provider-accent); outline-offset: 2px; }
+.ade-pv-details-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 52px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--kit-rule);
+}
+.ade-pv-details-label { font-size: 13px; font-weight: 600; color: var(--color-fg); }
+.ade-pv-details-hint { margin-left: auto; font-size: 11.5px; color: var(--kit-text-3); }
+/* The machine picker's trigger (`.ade-mpick-trigger`), a size up, in the provider's colour when open. */
+.ade-mpick-trigger.ade-pv-details-pick {
+  max-width: 260px;
+  height: 32px;
+  padding: 0 10px 0 7px;
+  border-color: color-mix(in srgb, var(--color-fg) 14%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
+  font-size: 13px;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 140ms ease;
+}
+.ade-pv-details-pick > span:not(.ade-pv-cface) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pv-details-pick > svg { flex: none; }
+.ade-mpick-trigger.ade-pv-details-pick:hover { background: var(--kit-hover); }
+.ade-pv-details-pick:focus-visible { outline: 2px solid var(--provider-accent); outline-offset: 2px; }
+.ade-mpick-trigger.ade-pv-details-pick[data-open] {
+  border-color: var(--provider-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--provider-accent) 26%, transparent);
+}
+.ade-pv-details-body {
+  padding: 14px;
+  container: pvdetails / inline-size;
+  animation: ade-pv-details-in 180ms ease-out;
+}
+/* Another computer's Details come in their scope's wrapper. */
+.ade-pv-details-body > .ade-pv-detail { gap: 14px; }
+.ade-pv-details-stack { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.ade-pv-details .ade-pv-provider-col { gap: 14px; }
+/* Two columns down to a narrower width than the page's own breakpoint: the
+   Details are what the two columns are for. */
+.ade-pv-details .ade-pv-provider-body { grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 14px; }
+@container pvdetails (max-width: 700px) {
+  .ade-pv-details .ade-pv-provider-body { grid-template-columns: minmax(0, 1fr); }
+}
+.ade-pv-details .kit-card { background: color-mix(in srgb, var(--color-fg) 2.5%, var(--kit-card-bg)); }
+@keyframes ade-pv-details-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-pv-details-pick { transition: none; }
+  .ade-pv-details-body { animation: none; }
+}
+@container providerpage (max-width: 620px) {
+  .ade-pv-details-hint { flex-basis: 100%; margin-left: 0; }
+}
+
+/* The state, first in the Status card. */
+.ade-pv-status-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ade-pv-status-line > i { flex: none; width: 7px; height: 7px; border-radius: 999px; }
+.ade-pv-status-label { font-size: 12.5px; font-weight: 550; color: var(--color-fg); }
+.ade-pv-status-version {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--kit-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.ade-pv-status-account { margin-top: -6px; padding-left: 15px; font-size: 11.5px; color: var(--kit-text-2); overflow-wrap: anywhere; }
+
+/* Claude and Codex: how this computer picks among its accounts. */
+.ade-pv-details-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 22px;
+  min-height: 46px;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--kit-card-edge);
+  background: var(--kit-panel-bg);
+}
+.ade-pv-details-accounts-error { flex-basis: 100%; min-width: 0; }
+.ade-pv-details-pickacct { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; color: var(--kit-text-2); }
+
+
+/* ── A computer's face with its online dot ── */
+.ade-pv-cface { position: relative; flex: none; display: inline-flex; }
+.ade-pv-cdot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--kit-text-3);
+  box-shadow: 0 0 0 2px var(--color-card, var(--color-bg));
+}
+.ade-pv-cdot[data-on] { background: var(--kit-ok); }
+
+/* ── The computer menus ("Add account ▾", "Details on ▾") ── */
+.ade-pv-cmenu { width: 320px; max-width: calc(100vw - 24px); }
+.ade-pv-cmenu-head {
+  display: grid;
+  gap: 3px;
+  margin-bottom: 4px;
+  padding: 7px 9px 9px;
+  border-bottom: 1px solid var(--kit-rule);
+}
+.ade-pv-cmenu-head > b { font-size: 12.5px; font-weight: 600; color: var(--color-fg); }
+.ade-pv-cmenu-head > span { font-size: 11.5px; line-height: 1.4; color: var(--kit-text-3); }
+/* A machine picker item (`.ade-mpick-item`) with a second line. */
+.ade-mpick-item.ade-pv-cmenu-item { gap: 10px; padding: 7px 9px 7px 7px; }
+.ade-pv-cmenu-item:focus-visible { outline: 2px solid var(--provider-accent, var(--color-accent)); outline-offset: -2px; }
+.ade-pv-cmenu-item:disabled { cursor: default; opacity: 0.5; }
+.ade-mpick-item.ade-pv-cmenu-item:disabled:hover { background: transparent; }
+.ade-mpick-item.ade-pv-cmenu-item > svg { color: var(--provider-accent, var(--color-accent)); }
+.ade-pv-cmenu-text { display: grid; gap: 1px; min-width: 0; }
+.ade-pv-cmenu-name,
+.ade-pv-cmenu-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pv-cmenu-name { font-size: 12.5px; font-weight: 550; line-height: 1.3; }
+.ade-pv-cmenu-line { font-size: 11px; line-height: 1.35; color: var(--kit-text-3); }
+.ade-pv-cmenu-line[data-tone="account"] { color: var(--kit-text-2); }
+.ade-pv-cmenu-line[data-tone="warn"] { color: var(--kit-warn); }
+.ade-pv-provider .kit-btn[data-open] { background: var(--kit-active); border-color: color-mix(in srgb, var(--color-fg) 22%, transparent); }
+.ade-pv-provider .kit-btn > svg:last-child:not(:first-child) { color: var(--kit-text-3); }
+
+/* The Accounts box's header buttons. */
+.ade-pv-accounts-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+
+/* ── A sign-in for a new account, under the Accounts header ── */
+.ade-pv-addon {
+  margin: 0 14px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--provider-accent) 38%, var(--kit-card-edge));
+  background: color-mix(in srgb, var(--provider-accent) 5%, var(--kit-panel-bg));
+  animation: ade-pv-details-in 160ms ease-out;
+}
+.ade-pv-addon-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px 9px 12px;
+  border-bottom: 1px solid var(--kit-rule);
+}
+.ade-pv-addon-title { flex: 1; min-width: 0; font-size: 12.5px; color: var(--kit-text-2); }
+.ade-pv-addon-title > b { font-weight: 600; color: var(--color-fg); }
+.ade-pv-addon-body { padding: 12px; }
+.ade-pv-addon-body > .ade-pv-detail { gap: 10px; }
+.ade-pv-addon-foot { padding: 0 12px 10px; }
+.ade-pv-addon-wait { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--kit-text-3); }
+@media (prefers-reduced-motion: reduce) { .ade-pv-addon { animation: none; } }
 
 /* "Make pictures": one slim line. */
 .kit-card.ade-pv-pictures {

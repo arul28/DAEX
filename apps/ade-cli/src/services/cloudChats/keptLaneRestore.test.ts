@@ -46,11 +46,14 @@ describe("kept lane restore", () => {
     let failing = options.chatFailsOnce ?? null;
     // Saved copies by `machineKey/chatId`, as the server files them.
     // `key-desk` is another machine of the person's (no computer): a move there that didn't finish.
-    const copies = new Map<string, number>([["key-old/c1", 20], ["key-old/c2", 10], ...(options.alsoOnAnotherMachine ? [["key-desk/c3", 5] as [string, number]] : [])]);
+    // `c1:sub:a` is the transcript of a subagent inside c1: it moves with c1, before the forget deletes what stayed
+    // under the old key. Restored, it would come back as a chat nobody started.
+    const copies = new Map<string, number>([["key-old/c1", 20], ["key-old/c1:sub:a", 19], ["key-old/c2", 10], ...(options.alsoOnAnotherMachine ? [["key-desk/c3", 5] as [string, number]] : [])]);
     const row = (key: string) => {
       const [machineKey, chatId] = key.split("/") as [string, string];
       return {
         machineKey, chatId, laneId: LANE, title: chatId, provider: "claude", model: "claude-sonnet", lastSeq: 1, updatedAt: copies.get(key)!,
+        ...(chatId.includes(":sub:") ? { parentChatId: "c1", spawnKind: "native_subagent" } : {}),
         computer: machineKey === "key-old" ? { state: "deleted", deletedAt: 1, reason: "idle" } : null,
       };
     };
@@ -183,7 +186,7 @@ describe("kept lane restore", () => {
     const retry = await finished((await store.start(project, { laneId: LANE })).restoreId);
     expect(retry).toMatchObject({ state: "completed", step: "done", error: null });
     // c1 is here already; c2's copy is under this machine's key already: it restores with no second move.
-    expect(steps).toEqual(["lane", "restore c2", `forget ${LANE} keeping key-mac`]);
+    expect(steps).toEqual(["lane", "restore c2", "move c1:sub:a", `forget ${LANE} keeping key-mac`]);
     expect(retry.chats.map((chat) => [chat.chatId, chat.state])).toEqual([["c1", "restored"], ["c2", "restored"]]);
   });
 
@@ -244,7 +247,7 @@ describe("kept lane restore", () => {
     expect(record).toMatchObject({ state: "completed", step: "done", localLaneId: LANE });
     expect(record.wakeInstead).toBeFalsy();
     expect(steps).toEqual([
-      `release ${kept.formerInstanceId} only if saved`, "lane", "move c1", "restore c1", "move c2", "restore c2", `forget ${LANE} keeping key-mac`,
+      `release ${kept.formerInstanceId} only if saved`, "lane", "move c1", "restore c1", "move c2", "restore c2", "move c1:sub:a", `forget ${LANE} keeping key-mac`,
     ]);
     expect([computerDeleted(), keptOnServer()]).toEqual([true, false]);
   });

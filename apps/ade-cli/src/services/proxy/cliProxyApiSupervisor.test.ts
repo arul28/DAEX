@@ -305,7 +305,7 @@ describe("CLIProxyAPI supervisor", () => {
         port,
         version: "7.3.7",
         pid: process.pid,
-        startedAt: staleHealthyAt,
+        startedAt: Date.now() - 1_000,
         healthyAt: staleHealthyAt,
       });
       const spawnImpl = vi.fn();

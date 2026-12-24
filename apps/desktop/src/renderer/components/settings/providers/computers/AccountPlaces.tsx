@@ -1,21 +1,23 @@
 /**
- * The computers an account is on, as small chips. A chip opens the provider on
- * that computer; the caret says how the account got to each one. A provider's
- * accounts list draws it inside a usage card (no title) and as a slim row (a
- * title, and the actions its caller gives it).
+ * The computers an account is on, as small chips. A chip shows the provider on
+ * that computer (the page's picker); the caret says how the account got to
+ * each one. A provider's accounts list draws it inside a usage card (no title)
+ * and as a slim row (a title, and the actions its caller gives it).
  */
-import { Fragment, useId, useRef, useState, type ReactNode } from "react";
-import { ArrowsClockwise, CaretDown, Plus } from "@phosphor-icons/react";
+import { useId, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
+import { ArrowsClockwise, CaretDown } from "@phosphor-icons/react";
 import type { ProviderLoginProvider } from "../../../../../shared/types/providerLogins";
-import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { MachineAvatar, machineFormFactor } from "../../../remoteTargets/MachineIdentity";
 import { CloudMark } from "../../../remoteTargets/cloudBrand";
-import { useSettingsMachines } from "../../machines/settingsMachinesContext";
-import { useProvidersPlace } from "../../SettingsMachineScope";
 import { HintDot } from "../accounts/HintDot";
-import { AccountComputersMenu, CheckMark, picksComputers, signInOnEachWords, SignInOnPicked } from "./AccountComputersMenu";
-import { computerLabel, isLocalOnlyAccount, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
+import { AccountComputersMenu, picksComputers } from "./AccountComputersMenu";
+import { computerLabel, computerWords, isLocalOnlyAccount, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
 import type { ComputerSignIns } from "./useComputerSignIns";
+import { useProviderComputers } from "./providerComputers";
+import { useSettingsMachines } from "../../machines/settingsMachinesContext";
+import { ADE_CLOUD_PLACE_ID, type ProvidersPlace } from "../../SettingsMachineScope";
+import { BRAND } from "../../../../../shared/brand";
 import "../../machines/machinesPage.css";
 import "./computerSignIns.css";
 
@@ -32,6 +34,11 @@ export type AccountsWhere = ProviderAccounts & {
   /** Each computer's answer, and the way to it. */
   signIns: ComputerSignIns;
 };
+
+/** Accounts move between computers here: the page about every computer, when there is more than one. */
+export function choosesComputers(place: ProvidersPlace, where: AccountsWhere | null): where is AccountsWhere {
+  return place === "everywhere" && where != null && where.computers.length > 1;
+}
 
 /** An account whose computers can be picked where it is shown. */
 export type ChooseComputers = { where: AccountsWhere; account: ProviderAccount; onSignIn?: (computers: readonly SignInComputer[]) => void };
@@ -61,77 +68,21 @@ export function ComputerTile({ computer, size }: { computer: SignInComputer; siz
   );
 }
 
-/** The way to a provider's page on a computer; null for one that has none (this page's own, or one this window doesn't list). */
-export function useOpenOnComputer(provider: ProviderLoginProvider): (computer: SignInComputer) => (() => void) | null {
-  const { machines, openMachine } = useSettingsMachines();
-  const place = useProvidersPlace();
+/**
+ * The way to the provider on a computer: on a provider's page, shows its
+ * Details (`useProviderComputers`); DAEX Cloud opens its own page of the
+ * provider. Null for one the Details don't offer, or the one they already
+ * show.
+ */
+export function useOpenOnComputer(provider: string | null = null): (computer: SignInComputer) => (() => void) | null {
+  const picker = useProviderComputers();
+  const { openMachine } = useSettingsMachines();
+  const [params] = useSearchParams();
   return (computer) => {
-    const opens = computer.kind === "cloud" || (place === "everywhere" && machines.some((machine) => machine.machineId === computer.id));
-    return opens ? () => openMachine(computer.id, "agents", { provider, from: "provider" }) : null;
+    if (computer.kind === "cloud") return picker && provider ? () => openMachine(ADE_CLOUD_PLACE_ID, "agents", { provider, from: "provider", back: params.toString() }) : null;
+    if (!picker || computer.id === picker.pickedId || !picker.pickable.has(computer.id)) return null;
+    return () => picker.pick(computer.id);
   };
-}
-
-/** "Add account": on This computer at once, or on the computers checked when there are several. */
-export function AddAccountButton({ where, style, onAddHere, onAddOn }: {
-  where: AccountsWhere | null;
-  style: React.CSSProperties;
-  onAddHere: () => void;
-  onAddOn: (computers: readonly SignInComputer[]) => void;
-}) {
-  const place = useProvidersPlace();
-  const [open, setOpen] = useState(false);
-  const [picks, setPicks] = useState<ReadonlySet<string>>(new Set());
-  const anchorRef = useRef<HTMLButtonElement | null>(null);
-  const computers = place === "everywhere" && where ? where.computers.filter((computer) => computer.kind !== "cloud") : [];
-  const asks = computers.length > 1;
-  const picked = computers.filter((computer) => computer.online && picks.has(computer.id));
-  const toggle = (id: string) => setPicks((current) => {
-    const next = new Set(current);
-    if (!next.delete(id)) next.add(id);
-    return next;
-  });
-  const show = () => {
-    setPicks(new Set(computers.filter((computer) => computer.kind === "this").map((computer) => computer.id)));
-    setOpen((value) => !value);
-  };
-  return (
-    <>
-      <button
-        ref={anchorRef}
-        type="button"
-        style={style}
-        aria-haspopup={asks ? "dialog" : undefined}
-        aria-expanded={asks ? open : undefined}
-        onClick={asks ? show : onAddHere}
-      >
-        <Plus size={11} weight="bold" /> Add account
-      </button>
-      {where ? (
-        <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-end" role="dialog" aria-label="Add an account on" className="ade-mpick-menu ade-acm-menu">
-          <div className="ade-acm-head">
-            <span className="ade-acm-title">Add an account on</span>
-            <span className="ade-acm-sub">{signInOnEachWords(where.providerLabel)}</span>
-          </div>
-          {computers.map((computer) => {
-            const reachable = computer.online && where.signIns.reach(computer.id) != null;
-            return (
-              <div key={computer.id} className="ade-acm-row">
-                <button type="button" role="checkbox" aria-checked={picks.has(computer.id)} disabled={!reachable} className="ade-acm-pick" onClick={() => toggle(computer.id)}>
-                  <CheckMark on={picks.has(computer.id)} />
-                  <ComputerTile computer={computer} size={22} />
-                  <span className="ade-acm-text">
-                    <span className="ade-acm-name" data-ph-mask="">{computerLabel(computer)}</span>
-                    {reachable ? null : <span className="ade-acm-status">{computer.online ? "Can't be reached now" : "Offline"}</span>}
-                  </span>
-                </button>
-              </div>
-            );
-          })}
-          <SignInOnPicked computers={picked} onClick={() => { setOpen(false); onAddOn(picked); }} />
-        </AnchoredMenu>
-      ) : null}
-    </>
-  );
 }
 
 /** An account no listed computer has: the copy in the account is all there is. */
@@ -233,68 +184,97 @@ export function AccountPlaces({
   );
 }
 
-/** "Not signed in: Work server", or "6 computers offline", which opens to their names. Each name opens the provider there. */
+/**
+ * The computers with no account, under the accounts and set apart from them:
+ * one quiet row per reason ("Not signed in", "Offline"), with the computers as
+ * chips on the right, where an account row has its own. A long list reads
+ * "6 computers" and opens to their names. A chip shows the provider there.
+ */
 function ComputerGaps({ provider, gaps }: { provider: ProviderLoginProvider; gaps: ProviderAccounts["gaps"] }) {
   const openOn = useOpenOnComputer(provider);
   const namesId = useId();
   const [openLabel, setOpenLabel] = useState<string | null>(null);
   if (!gaps.length) return null;
-  const opened = gaps.find((gap) => gap.label === openLabel && gap.computers.length > NAMES_SHOWN) ?? null;
-  const name = (computer: SignInComputer, after = "") => {
+  const chip = (computer: SignInComputer, detail: string | null) => {
+    const label = computerLabel(computer);
     const onOpen = openOn(computer);
-    const text = `${computerLabel(computer)}${after}`;
-    return onOpen
-      ? <button type="button" className="ade-onpc-gap-link" data-ph-mask="" onClick={onOpen}>{text}</button>
-      : <span data-ph-mask="">{text}</span>;
+    const face = (
+      <>
+        <ComputerTile computer={computer} size={16} />
+        <span className="ade-onpc-chip-name" data-ph-mask="">{label}</span>
+      </>
+    );
+    const dim = !computer.online && computer.kind !== "cloud";
+    return onOpen ? (
+      <button key={computer.id} type="button" className="ade-onpc-chip" data-dim={dim || undefined} title={[detail, `Show ${label}`].filter(Boolean).join(". ")} onClick={onOpen}>{face}</button>
+    ) : (
+      <span key={computer.id} className="ade-onpc-chip" data-dim={dim || undefined} title={detail ?? undefined}>{face}</span>
+    );
   };
   return (
-    <>
-      <div className="ade-onpc-gaps">
-        {gaps.map((gap) => (
-          <span key={gap.label}>
-            {gap.computers.length > NAMES_SHOWN ? (
-              <button
-                type="button"
-                className="ade-onpc-gap-link"
-                aria-expanded={gap === opened}
-                aria-controls={namesId}
-                onClick={() => setOpenLabel(gap === opened ? null : gap.label)}
-              >
-                {gap.computers.length} computers {gap.many}
-                <CaretDown size={10} weight="bold" className="ade-onpc-caret" aria-hidden />
-              </button>
-            ) : (
-              <>
-                {gap.label}:
-                {gap.computers.map(({ computer }, index) => <Fragment key={computer.id}>{name(computer, index < gap.computers.length - 1 ? "," : "")}</Fragment>)}
-              </>
-            )}
-            {gap.note ? <HintDot label={gap.label} text={gap.note} /> : null}
-          </span>
-        ))}
-      </div>
-      {opened ? (
-        <div id={namesId} className="ade-onpc-details">
-          {opened.computers.map(({ computer, detail }) => (
-            <div key={computer.id} className="ade-onpc-detail">
-              <ComputerTile computer={computer} size={20} />
-              <span className="ade-onpc-detail-text">{name(computer)}</span>
-              {detail ? <span>{detail}</span> : null}
+    <div className="ade-onpc-gaps" role="group" aria-label="Computers with no account">
+      {gaps.map((gap) => {
+        const many = gap.computers.length > NAMES_SHOWN;
+        const opened = many && gap.label === openLabel;
+        return (
+          <div key={gap.label} className="ade-onpc-gap" data-kind={gap.kind}>
+            <div className="ade-onpc-gap-line">
+              <span className="ade-onpc-gap-title">
+                {gap.label}
+                {gap.note ? <HintDot label={gap.label} text={gap.note} /> : null}
+              </span>
+              <span className="ade-onpc-chips">
+                {many ? (
+                  <button
+                    type="button"
+                    className="ade-onpc-chip"
+                    aria-expanded={opened}
+                    aria-controls={namesId}
+                    onClick={() => setOpenLabel(opened ? null : gap.label)}
+                  >
+                    {gap.computers.length} computers
+                    <CaretDown size={10} weight="bold" className="ade-onpc-caret" aria-hidden />
+                  </button>
+                ) : gap.computers.map(({ computer, detail }) => chip(computer, detail))}
+              </span>
             </div>
-          ))}
-        </div>
-      ) : null}
-    </>
+            {opened ? (
+              <div id={namesId} className="ade-onpc-details">
+                {gap.computers.map(({ computer, detail }) => {
+                  const onOpen = openOn(computer);
+                  const label = computerLabel(computer);
+                  return (
+                    <div key={computer.id} className="ade-onpc-detail">
+                      <ComputerTile computer={computer} size={20} />
+                      <span className="ade-onpc-detail-text">
+                        {onOpen
+                          ? <button type="button" className="ade-onpc-gap-link ade-onpc-detail-name" data-ph-mask="" onClick={onOpen}>{label}</button>
+                          : <span className="ade-onpc-detail-name" data-ph-mask="">{label}</span>}
+                        {detail ? <span>{detail}</span> : null}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
+/** What a caller adds to one account's row: a button beside it, and the words that explain it. */
+export type AccountRowExtra = { actions: ReactNode; subtitle: string };
+
 /** The rows of a provider's accounts list: the caller's own (`children`), accounts with no card, the Claude passes, and the computers with none. */
-export function AccountRows({ provider, accounts, where, choose = null, children = null }: {
+export function AccountRows({ provider, accounts, where, choose = null, extra = null, children = null }: {
   provider: ProviderLoginProvider;
   /** Set when an account's computers can be picked here. */
   choose?: Omit<ChooseComputers, "account"> | ((account: ProviderAccount) => ChooseComputers | null) | null;
   accounts: readonly ProviderAccount[];
   where: ProviderAccounts | null;
+  extra?: ((account: ProviderAccount) => AccountRowExtra | null) | null;
   children?: ReactNode;
 }) {
   if (!children && !accounts.length && !where?.passes.length && !where?.gaps.length) return null;
@@ -307,7 +287,10 @@ export function AccountRows({ provider, accounts, where, choose = null, children
     <div className="ade-onpc-rest">
       {children}
       {accounts.map((account) => {
-        const subtitle = isLocalOnlyAccount(account) ? (account.places[0]?.note ?? "Not synced to your account") : null;
+        const only = account.places[0]?.computer;
+        const added = extra?.(account) ?? null;
+        const subtitle = added?.subtitle
+          ?? (isLocalOnlyAccount(account) ? (account.places[0]?.note ?? `Only ${only ? computerWords(only) : "that computer"} can use it, and ${BRAND.NAME} can't see which account it is.`) : null);
         return (
           <AccountPlaces
             key={account.id}
@@ -315,6 +298,7 @@ export function AccountRows({ provider, accounts, where, choose = null, children
             account={account.title}
             title={account.group ? (account.named ? `${account.title} · ${account.group}` : account.group) : account.title}
             subtitle={subtitle}
+            actions={added?.actions ?? null}
             places={account.places}
             note={account.places.length ? null : SAVED_ONLY}
             choose={chooseAccount(account)}

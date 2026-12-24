@@ -260,6 +260,11 @@ keptByPerson?: boolean;
    * process that predates it, which reads as null.
    */
   agentViewport?: { width: number; height: number } | null;
+  /**
+   * Additive rendering/surface state for this tab so agents can distinguish an
+   * on-screen tab from a parked or detached background tab. Absent on older desktops.
+   */
+  viewportState?: BuiltInBrowserTabViewportState;
   networkLogging: boolean;
   recording: BuiltInBrowserRecordingStatus | null;
   /**
@@ -303,6 +308,15 @@ keptByPerson?: boolean;
   openedByChatTitle?: string | null;
 };
 
+/** Additive rendering/surface snapshot for a browser tab. */
+export type BuiltInBrowserTabViewportState = {
+  /** Whether the tab's WebContentsView is on screen, composited offscreen, or detached. */
+  surface: "attended" | "parked" | "detached";
+  throttled: boolean;
+  keepRendering: boolean;
+  viewport: { width: number; height: number } | null;
+};
+
 /** Which computer's ADE browser holds a tab, as an agent's runtime saw it. */
 export type BuiltInBrowserTabMachine = {
   /** The computer's name, or "this machine". */
@@ -312,6 +326,12 @@ export type BuiltInBrowserTabMachine = {
   /** The computer the user sends this chat's messages from. */
   userComputer: boolean;
 };
+
+/** What a sign-in hand-off asks for, in one line. A reason that already says "Sign in" stands alone. */
+export function browserSignInAsk(reason: string): string {
+  const ask = reason.trim();
+  return /^(sign|log)[ -]?in\b/i.test(ask) ? ask : `Sign in for me: ${ask}`;
+}
 
 /** Why a login handoff ended — carried on the `handoff-end` trace entry. */
 export type BuiltInBrowserHandoffEndedBy = "human" | "auto-offer" | "tab-closed" | "timeout";
@@ -887,7 +907,12 @@ export type BuiltInBrowserStatus = {
   otherBrowsers?: BuiltInBrowserOtherMachineTabs[];
   /** Set by the agent's runtime on `ade browser status`: where its commands go, and why. */
   route?: BuiltInBrowserRouteSummary;
+  /** Explicit availability of the primary browser bridge when answering `getStatus`. */
+  availability?: BuiltInBrowserAvailability;
 };
+
+/** Availability of a Desktop browser bridge during status/discovery probes. */
+export type BuiltInBrowserAvailability = "ready" | "unavailable" | "checking" | "timed_out";
 
 /** Another computer's browser, as listed by `ade browser status`. */
 export type BuiltInBrowserOtherMachineTabs = {
@@ -909,6 +934,8 @@ export type BuiltInBrowserRouteSummary = {
   tabCommands: string;
   /** Set while the user's computer did not answer and commands run here. */
   fallback: string | null;
+  /** Explicit availability of the primary browser bridge. */
+  availability?: BuiltInBrowserAvailability;
 };
 
 export type BuiltInBrowserPermissionDecision = {
@@ -1036,6 +1063,12 @@ export type BuiltInBrowserObservationArgs = BuiltInBrowserTabTargetArgs & {
    * without pixels is not proof.
    */
   requireScreenshot?: boolean;
+  /**
+   * A look that must not disturb the agent's own observations: nothing is
+   * saved, so there is no file, no element handle and no element map, and no
+   * older observation is pruned. `dataUrl` is a small JPEG.
+   */
+  ephemeral?: boolean;
 };
 
 export type BuiltInBrowserObservationCleanup = {
@@ -1067,6 +1100,7 @@ export type BuiltInBrowserObservation = {
    */
   narrowPageHint?: string;
   dataUrl?: string;
+  viewportState?: BuiltInBrowserTabViewportState;
   dom?: BuiltInBrowserDomSnapshot | null;
   elementMap?: BuiltInBrowserObservationElementMap | null;
   diagnostics?: BuiltInBrowserDiagnostics | null;
@@ -1084,11 +1118,23 @@ export type BuiltInBrowserAgentActionArgs = BuiltInBrowserObservationArgs & {
   leaseTtlMs?: number | null;
 };
 
+/**
+ * Opt-in caller response policy for a native JS dialog (`alert`, `confirm`,
+ * `prompt`, `beforeunload`) triggered by an action. Defaults remain fail-safe
+ * (auto-dismiss `confirm`/`prompt`) unless the caller explicitly sets this.
+ */
+export type BuiltInBrowserDialogResponse = {
+  accept: boolean;
+  promptText?: string | null;
+  type?: "alert" | "confirm" | "prompt" | "beforeunload" | null;
+};
+
 export type BuiltInBrowserClickArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   x?: number | null;
   y?: number | null;
   button?: "left" | "middle" | "right";
   clickCount?: number | null;
+  dialogResponse?: BuiltInBrowserDialogResponse | BuiltInBrowserDialogResponse[] | null;
 };
 
 export type BuiltInBrowserTypeTextArgs = BuiltInBrowserAgentActionArgs & {
@@ -1097,6 +1143,7 @@ export type BuiltInBrowserTypeTextArgs = BuiltInBrowserAgentActionArgs & {
 
 export type BuiltInBrowserDispatchKeyArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   key: string;
+  dialogResponse?: BuiltInBrowserDialogResponse | BuiltInBrowserDialogResponse[] | null;
 };
 
 export type BuiltInBrowserScrollArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
@@ -1136,6 +1183,8 @@ export type BuiltInBrowserClearArgs = BuiltInBrowserAgentActionArgs & BuiltInBro
 export type BuiltInBrowserWaitArgs = BuiltInBrowserAgentActionArgs & BuiltInBrowserElementTargetArgs & {
   url?: string | null;
   loadState?: "domcontentloaded" | "load" | "network-idle";
+  /** Wait for visual visibility only (allows `pointer-events: none` and disabled targets). */
+  visible?: boolean | null;
   timeoutMs?: number | null;
   networkIdleMs?: number | null;
 };
@@ -1214,7 +1263,10 @@ export type BuiltInBrowserObservationElementMap = {
   dataUrl?: string;
 };
 
-export type BuiltInBrowserDomSnapshot = AgentDomSnapshot;
+export type BuiltInBrowserDomSnapshot = AgentDomSnapshot & {
+  visibilityState?: string | null;
+  readyState?: string | null;
+};
 
 export type BuiltInBrowserConsoleDiagnostic = {
   level: "debug" | "info" | "warning" | "error";

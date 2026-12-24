@@ -155,6 +155,30 @@ actor RecordingSession {
         }
     }
 
+    deinit {
+        pacer?.cancel()
+        if let unsubscribe {
+            Task { await unsubscribe() }
+        }
+        if let pool = adaptor?.pixelBufferPool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+    }
+
+    private func releaseResources(capturedPool: CVPixelBufferPool?) {
+        if let pool = adaptor?.pixelBufferPool ?? capturedPool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+        }
+        adaptor = nil
+        input = nil
+        writer = nil
+        latestJPEG = nil
+        decoded = nil
+        classifiedPayload = nil
+        writtenPayload = nil
+        referenceThumbnail = nil
+    }
+
     func stop() async throws -> FinishedRecording {
         guard !stopped else { throw RecordingError.alreadyRecording }
         stopped = true
@@ -163,6 +187,9 @@ actor RecordingSession {
         pacer = nil
         await unsubscribe?()
         unsubscribe = nil
+
+        let capturedPool = adaptor?.pixelBufferPool
+        defer { releaseResources(capturedPool: capturedPool) }
 
         guard let writer, let input, let startedAt = sessionStartedAt else {
             try? FileManager.default.removeItem(atPath: path)
@@ -231,6 +258,7 @@ actor RecordingSession {
     // MARK: - Frame pipeline
 
     private func ingest(_ jpeg: Data) {
+        guard !stopped else { return }
         latestJPEG = jpeg
     }
 
@@ -280,12 +308,14 @@ actor RecordingSession {
     /// them, and either way the decode is already paid for.
     private func decode(_ jpeg: Data) -> CGImage? {
         if let decoded, decoded.payload == jpeg { return decoded.image }
-        guard
-            let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-            let fresh = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { return nil }
-        decoded = (jpeg, fresh)
-        return fresh
+        return autoreleasepool {
+            guard
+                let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                let fresh = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else { return nil }
+            decoded = (jpeg, fresh)
+            return fresh
+        }
     }
 
     private func append(
@@ -295,10 +325,12 @@ actor RecordingSession {
         compositedAt now: TimeInterval,
         presentedAt seconds: TimeInterval
     ) {
-        guard let buffer = composite(image: image, adaptor: adaptor, at: now) else { return }
-        if adaptor.append(buffer, withPresentationTime: CMTime(seconds: seconds, preferredTimescale: 600)) {
-            writtenFrames += 1
-            writtenPayload = payload
+        autoreleasepool {
+            guard let buffer = composite(image: image, adaptor: adaptor, at: now) else { return }
+            if adaptor.append(buffer, withPresentationTime: CMTime(seconds: seconds, preferredTimescale: 600)) {
+                writtenFrames += 1
+                writtenPayload = payload
+            }
         }
     }
 
@@ -323,34 +355,36 @@ actor RecordingSession {
     /// A small greyscale copy of a JPEG. ImageIO decodes it at reduced scale
     /// straight from the DCT data, so this costs far less than a full decode.
     private static func thumbnail(of jpeg: Data) -> ScreenChange.Thumbnail? {
-        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: ScreenChange.thumbnailSide,
-            kCGImageSourceShouldCache: false,
-        ]
-        guard let small = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: ScreenChange.thumbnailSide,
+                kCGImageSourceShouldCache: false,
+            ]
+            guard let small = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            let width = small.width
+            let height = small.height
+            guard width > 0, height > 0 else { return nil }
+            var luma = [UInt8](repeating: 0, count: width * height)
+            let drawn = luma.withUnsafeMutableBytes { bytes -> Bool in
+                guard let context = CGContext(
+                    data: bytes.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width,
+                    space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue
+                ) else { return false }
+                context.interpolationQuality = .low
+                context.draw(small, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            return drawn ? ScreenChange.Thumbnail(width: width, height: height, luma: luma) : nil
         }
-        let width = small.width
-        let height = small.height
-        guard width > 0, height > 0 else { return nil }
-        var luma = [UInt8](repeating: 0, count: width * height)
-        let drawn = luma.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(
-                data: bytes.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width,
-                space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGImageAlphaInfo.none.rawValue
-            ) else { return false }
-            context.interpolationQuality = .low
-            context.draw(small, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        return drawn ? ScreenChange.Thumbnail(width: width, height: height, luma: luma) : nil
     }
 
     /// At stop, during a final hold, write the latest picture if it never made

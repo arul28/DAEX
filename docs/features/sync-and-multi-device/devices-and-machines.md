@@ -19,7 +19,7 @@ Use these, and only these, in help, skills, errors and UI.
 |---|---|---|
 | **machine** | One of the person's computers on their DAEX account, or DAEX Cloud (one machine; its per-lane cloud computers are never named). | "computer" in commands, "host", "brain", "runtime" |
 | **device** | What an agent drives and watches: an **iPhone** (simulator or the cloud iPhone), an **Android** emulator, a **screen** (Mac, Windows or Linux Desktop), an **app** (App Control). | "device" for a machine |
-| **source** | Where a device is: **here**, **another machine** by name, or **cloud** (DAEX Cloud iPhone). | |
+| **source** | Where a device is: **here**, **another machine** by name, or **cloud** (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`). | |
 | **lane** | A branch with its own folder on a machine. | "worktree" in agent text |
 | **your code there** | The copy of this chat's code DAEX keeps on another machine (internally the "work copy"). | "work copy" in agent text |
 
@@ -41,7 +41,9 @@ row is the chat's lane's own simulator there (`daex apple start` makes one, or
 attaches an installed one with `--udid`).
 
 A device id is `<kind>@<source>`: `ios@here`, `ios@MacBook Pro`,
-`android@Windows PC`, `screen@build-box`, `ios@cloud`.
+`android@Windows PC`, `screen@build-box`, `ios@cloud`, `app@cloud`,
+`screen@cloud`, `android@cloud`. Per-lane DAEX Cloud computers are never listed
+in `daex devices` and are refused as `--machine` targets for remote borrowing.
 
 ### Pick a device once per chat
 
@@ -65,6 +67,43 @@ daex screen open Calculator --machine "MacBook Pro"
 Ids are only for `devices use`. `--device` on `daex apple` / `daex android`
 still names one of the lane's simulators or emulators.
 
+### Where iPhone, Android and Mac app work runs: the person's pick
+
+One card asks it, "Where should iPhone work run?", and the answer covers
+building, running and testing (`shared/devicePicks.ts`,
+`main/services/devicePicks/`). Android and Mac apps have the same card.
+
+- **Who picks.** Only a person: on the card, on the small line's Change, by
+  switching a tool to another computer in the app, or by typing the answer
+  while the card is open (a typed yes counts for the price the card shows).
+  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"]`.
+- **How far it reaches.** This chat, this lane, this project or everywhere;
+  the nearest one wins. The default is the lane, and the chat for Mac apps. A
+  helper follows the chat that started it. Kept in the chat's file, in the
+  project's `apple_plan_preferences` (`sim_target`, `android_target`,
+  `mac_target`) and in the account setting `device-pick:<kind>`. A pick for one
+  chat stays behind when the chat moves to another computer: it asks again there.
+- **What it holds.** The card blocks that one kind of work, never the chat or
+  the text box. Every agent command that starts the work goes through
+  `picks.authorize`: one aimed at another place is refused
+  (`device_pick_elsewhere`), also with `--machine`. It stays open after the
+  turn ends or stops, and the late answer starts the agent's next turn (after
+  a Stop it waits for the person's next message).
+- **When it asks again.** The picked place can't do it, is off or gone, its price went up, or
+  the person pressed Change. Restarts and lower prices don't ask. Closing the
+  card is not a No; only No is, and it holds until the person writes again.
+- **When it doesn't ask.** An automation, an always-allowed cloud computer, or
+  work on the chat's own computer with nothing picked.
+- **The small line.** "iPhone work runs on Mac Studio · your pick for this
+  lane · Change" (`ade_card` variant `device_pick`), one per kind, only when
+  there was another place to run. "Switch now" moves the chat and tells the
+  agent; "Use next time" saves the pick and lets this run finish. Panel:
+  `chat.getDevicePick` / `chat.setDevicePick`, on the desktop, the web client
+  and the iPhone.
+
+Not held: a plain `daex shell start --machine` that runs a build by hand, and
+App Control on another Windows or Linux computer.
+
 ### Your code there
 
 | Flag | Means |
@@ -73,7 +112,7 @@ still names one of the lane's simulators or emulators.
 | `--code as-is` | Use the copy as it is (was `--no-sync`): whatever commit it is on, not your files. Prints that commit and your HEAD; warns on stderr when they differ. |
 | `--code fresh` | Discard changes made there first (was `--discard`). |
 | `--clone` | Clone the repository there first. |
-| `--no-code` | No code needed: an empty folder, removed after (was `--scratch`). Shells only. |
+| `--no-code` | No code needed: an empty folder, removed after (was `--scratch`). Shells only; `-- <command>` or `-c "<line>"`. |
 
 `daex shell clean --machine <name>` deletes your code there (every checkout that
 holds the chat's copy) with its simulator session, emulator, screen and app, and
@@ -98,7 +137,10 @@ daex chat move --to "Mac Studio" <session>
 ```
 
 `--machine` is a hidden alias on these two. A move onto DAEX Cloud is not built;
-`--machine cloud` on other commands starts a new lane on DAEX Cloud.
+`--machine cloud` on `chat create`/`lanes create` starts a new cloud lane, while
+`--machine cloud [--os linux|mac] [--size ...]` on `app-control`, `screen`,
+`android`, `shell`, and `apple --os mac` runs that tool on a private per-chat
+DAEX Cloud runner owned by the local chat (`daex cloud runner status|stop|delete`).
 
 ## Over MCP
 
@@ -116,7 +158,7 @@ it. `daex devices` lists it only when the account has it; otherwise
 `devices use ios@cloud` says why: not on this account yet
 (`ADE_CLOUD_IPHONE_UNAVAILABLE`), or this machine's DAEX predates it (1.2.131).
 It spends DAEX Cloud credits while on and turns off when idle; a Mac of the
-person's spends none, and `here` stays the default on a Mac. Agent guidance is
+person's spends none, and `here` stays the default on a Mac with nothing picked. Agent guidance is
 in the `daex-apple` skill.
 
 ## Rules for anything new

@@ -8,15 +8,16 @@
  * each has left, and how to add another without disturbing the ones already
  * signed in.
  *
- * Layout: one slim routing strip (smart balance, auto-start), then one card per
- * account in a responsive grid, so a wide window shows accounts side by side
+ * Layout: one slim routing strip (smart balance, auto-start; on a provider's
+ * page it is each computer's, in its Details), then one card per account in a
+ * responsive grid, so a wide window shows accounts side by side
  * instead of stretching one row across it. Each card's usage IS the top-bar
  * popover's `UsageAccountRow` (email, pace pill, reset credit, meters), so the
  * two surfaces draw one account the same way.
  *
  * With `where` (the provider page), each card also names the computers its
- * account is on, and the accounts that are only on other computers follow as
- * cards with no actions: every action here runs on the page's machine.
+ * account is on, and the accounts that are only on other computers follow.
+ * "Add account" then asks which computer the sign-in runs on.
  *
  * The routing switches are gated on the fact that makes them meaningful —
  * smart balance on there being more than one account, auto-start on the
@@ -25,9 +26,8 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
-import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
-import { SettingsToggle } from "../../primitives/SettingsControls";
 import { confirmDialog } from "../../../ui/dialog";
 import { Banner } from "../../../ui/notice/Banner";
 import { useUsageSnapshot } from "../../../usage/useUsageSnapshot";
@@ -40,11 +40,10 @@ import {
   type ProviderInstance,
   type ProviderInstanceProvider,
 } from "../../../../../shared/types/providerInstances";
-import { accountLimitRow, accountSignedOut, providerOffersAutoStart } from "./accountPresentation";
-import { HintDot } from "./HintDot";
+import { accountLimitRow, accountSignedOut } from "./accountPresentation";
 import { AccountCard, type CardState, type ClaudeAccountSettingPatch, type RowMenuAction } from "./AccountCard";
 import { useAccountSignInSheet } from "../AccountSignInSheet";
-import { pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
+import { announceProviderAccounts, pinnedProviderInstances, useProviderInstances } from "./useProviderInstances";
 import { useProvidersPlace, useSettingsMachineScope } from "../../SettingsMachineScope";
 import { checkProviderSignIn } from "../../../../lib/providerSignInCheck";
 import { providerActionMessage } from "../providerErrorMessage";
@@ -52,40 +51,15 @@ import { CompactionSettings } from "../CompactionSettings";
 import { AdeCloudPassLink, LocalPassLine, passAccountLine, passAccountTitle, useComputerPassRows } from "../cloud/passAccounts";
 import { claudePassKeyOfAccountId, isClaudePassAccountId } from "../../../../../shared/types/providerLogins";
 import { BRAND } from "../../../../../shared/brand";
-import { AccountPlaces, AccountRows, AddAccountButton, AskComputersButton, type AccountsWhere } from "../computers/AccountPlaces";
+import { AccountPlaces, AccountRows, AskComputersButton, choosesComputers, type AccountsWhere } from "../computers/AccountPlaces";
+import { AddAccountMenu } from "../computers/ComputerMenus";
 import { picksComputers } from "../computers/AccountComputersMenu";
 import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
 import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type RemoveLoginTarget } from "../computers/removeOwnLogin";
-import { accountOfInstance, countedAccounts, signsInOnEach, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
-
-export const SMART_BALANCE_HINT =
-  "On: each new chat goes to the account furthest behind the pace needed to use its weekly room before it resets, after counting the chats already running there, so no account's room expires unused and no account is stacked with more work than it can finish. A chat that hits a usage limit moves to another account that still has room. Off: new chats use the account marked New chats. Click an account to use it.";
-const AUTO_START_HINT =
-  `When a 5-hour window ends, ${BRAND.NAME} sends one tiny request on the cheapest model so the next window starts right away. Each request is logged with its cost.`;
-
-/** One routing switch in the strip: switch, name, (?). */
-export function RoutingSwitch({
-  label,
-  hint,
-  checked,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-      <SettingsToggle checked={checked} onChange={onChange} label={label} />
-      <span style={{ fontSize: 12, fontWeight: 500, fontFamily: SANS_FONT, color: checked ? COLORS.textPrimary : COLORS.textSecondary }}>
-        {label}
-      </span>
-      <HintDot label={label} text={hint} />
-    </span>
-  );
-}
+import { accountOfInstance, countedAccounts, linkedAccountTarget, ownComputersOf, signsInOnEach, type AccountCardRef, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
+import { useProviderComputers } from "../computers/providerComputers";
+import { RoutingSwitches, routingSwitchesShown } from "./routingSwitches";
 
 /**
  * An account in a sentence: its email, or "this account" when it has none.
@@ -137,6 +111,7 @@ export function ProviderAccountsPanel({
   onAddOpened = null,
   focusInstanceId = null,
   onFocusHandled = null,
+  routing = true,
 }: {
   provider: ProviderInstanceProvider;
   providerLabel: string;
@@ -152,27 +127,41 @@ export function ProviderAccountsPanel({
   focusInstanceId?: string | null;
   /** Clears the link parameter once the target card has been focused. */
   onFocusHandled?: (() => void) | null;
+  /** False: the routing switches are elsewhere (each computer's Details). */
+  routing?: boolean;
 }) {
   // Accounts belong to the machine the Settings page is showing.
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
+  // Callbacks read the pin through a ref: one rebuilt with the same key changes nothing.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   const place = useProvidersPlace();
-  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings } =
+  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } =
     useProviderInstances(provider);
   // The usage numbers come from the same machine as the accounts.
   const { snapshot } = useUsageSnapshot({ pin });
   /** The computers an account can be put on, when there is more than one. */
-  const choosing = place === "everywhere" && where != null && where.computers.length > 1;
+  const choosing = choosesComputers(place, where);
   const signInSheet = useAccountSignInSheet({
     provider,
     providerLabel,
-    // DAEX Cloud uses the main account, never an added one.
-    useOn: choosing && !signsInOnEach(provider) ? where.computers.filter((computer) => computer.kind !== "cloud") : null,
-    onChanged: (signedIn) => {
+    // DAEX Cloud uses the main account, never an added one. Only from This
+    // computer's card: another computer's add lands there alone.
+    useOn: choosing && isThisMachine && !signsInOnEach(provider) ? ownComputersOf(where.computers) : null,
+    onChanged: (signedIn, at) => {
       void reload();
+      // Every other view of these accounts (this computer's Details) reads them again too.
+      announce();
       where?.refresh();
-      // A new login may be another account: the provider's own check on this
-      // machine, which also drops the caches the pickers and cards read.
-      if (signedIn) void checkProviderSignIn(provider, pin);
+      // Added on another computer: its Details read its accounts and status again.
+      if ((at?.key ?? null) !== (pin?.key ?? null)) {
+        announceProviderAccounts(at, provider);
+        const there = where?.computers.find((computer) => where.signIns.reach(computer.id)?.pin?.key === at?.key);
+        if (there) page?.changedOn(there.id);
+      }
+      // A new login may be another account: the provider's own check on the
+      // machine it ran on, which also drops the caches the pickers and cards read.
+      if (signedIn) void checkProviderSignIn(provider, at);
     },
   });
   const openSheet = signInSheet.open;
@@ -180,19 +169,19 @@ export function ProviderAccountsPanel({
   const nowMs = Date.now();
 
   const [actionError, setActionError] = useState<string | null>(null);
-  const [highlightedInstanceId, setHighlightedInstanceId] = useState<string | null>(null);
+  // The card a link just landed on, flashed for a moment: an account of this computer's, or one from elsewhere.
+  const [highlighted, setHighlighted] = useState<AccountCardRef | null>(null);
+  const elsewhereRefs = useRef(new Map<string, HTMLDivElement>());
+  const page = useProviderComputers();
   const errorRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const gridWidth = useElementWidth(gridRef);
 
   // A copy of another account's login is a card, not an account: it adds no
-  // quota, so it neither counts in the header nor makes balancing meaningful.
+  // quota, so it does not count in the header.
   const loginCount = countProviderLogins(instances);
-  // Also while it is on: hiding a switch that is still on (two accounts that
-  // became copies of one login) left balancing armed with no way to see it.
-  const showSmartBalance = loginCount >= 2 || settings.smartBalance === true;
-  const showAutoStart = providerOffersAutoStart(snapshot, provider);
+  const shown = routingSwitchesShown(provider, instances, settings, snapshot);
   const nextPickId = snapshot?.balanceNext?.find((entry) => entry.provider === provider)?.instanceId ?? null;
   // A cloud computer holds each Claude pass as an account, and so does one of the person's own computers that
   // chose to use a pass; their state comes from its own status, read only then.
@@ -205,36 +194,74 @@ export function ProviderAccountsPanel({
       ? "cloud"
       : "loading";
 
+  /** A checked computer signs in right here when the login can't be copied to it. */
+  const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
+    const read = where?.signIns.reads.get(computer.id);
+    const reach = where?.signIns.reach(computer.id);
+    if (!reach) return [];
+    // Its signed-out login first, so the sign-in lands there and not beside it.
+    const empty = read?.state === "ok" ? read.instances?.find((entry) => entry.provider === provider && !entry.signedIn && !isClaudePassAccountId(entry.id)) : undefined;
+    return [{
+      existing: empty ?? null,
+      ...(email ? { email } : {}),
+      machine: { pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name },
+    }];
+  }));
+  /** "Add account" on a computer: the page's own opens here; another one's, through its connection. */
+  const addOn = (computerId: string | null) => {
+    const computer = computerId && computerId !== where?.computerId ? where?.computers.find((entry) => entry.id === computerId) : null;
+    if (computer) signInOn(null)([computer]);
+    else openSheet({ existing: null });
+  };
+  const addOnRef = useRef(addOn);
+  addOnRef.current = addOn;
   useEffect(() => {
     if (!onAddOpened || loading || bridgeMissing) return;
-    openSheet({ existing: null });
+    // The link names the computer to add on (`on`, the Details'): another one's sign-in runs there.
+    const linked = page && page.pickable.size > 0 ? page.pickedId : null;
+    if (linked && !where) return;
+    if (linked && where && linked !== where.computerId) addOnRef.current(linked);
+    else openSheet({ existing: null });
     onAddOpened();
-  }, [bridgeMissing, loading, onAddOpened, openSheet]);
+  }, [bridgeMissing, loading, onAddOpened, openSheet, page, where]);
 
   useEffect(() => {
     if (!focusInstanceId || loading || bridgeMissing) return;
+    // Shows the card and focuses its sign-in button (a link is for an account that is signed out), else the card.
+    const flash = (target: AccountCardRef) => {
+      const node = (target.kind === "instance" ? cardRefs : elsewhereRefs).current.get(target.id);
+      if (node) {
+        node.scrollIntoView?.({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
+        (node.querySelector<HTMLElement>("[data-account-sign-in-button]") ?? node).focus?.({ preventScroll: true });
+      }
+      setHighlighted(target);
+    };
+    // The link (the top bar's) names an account of the computer it came from:
+    // the one the Details show, when that is another computer.
+    const linkComputer = page && where && page.pickedId !== where.computerId ? page.pickedId : null;
+    if (linkComputer && where) {
+      const read = where.signIns.reads.get(linkComputer);
+      if (read?.state === "loading") return;
+      const remote = read?.state === "ok" ? read.instances?.find((entry) => entry.id === focusInstanceId) : undefined;
+      const target = linkedAccountTarget(where.accounts, remote, linkComputer, instances, where.computerId);
+      if (target) flash(target);
+      onFocusHandled?.();
+      return;
+    }
     const matched = instances.find((entry) => entry.id === focusInstanceId);
     if (!matched) {
       if (instances.length > 0) onFocusHandled?.();
       return;
     }
-    const card = cardRefs.current.get(matched.id);
-    if (card) {
-      card.scrollIntoView?.({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
-      const signInButton = card.querySelector<HTMLButtonElement>("[data-account-sign-in-button]");
-      (signInButton ?? card).focus?.({ preventScroll: true });
-    }
-    setHighlightedInstanceId(matched.id);
+    flash({ kind: "instance", id: matched.id });
     onFocusHandled?.();
-  }, [bridgeMissing, focusInstanceId, instances, loading, onFocusHandled, reducedMotion]);
+  }, [bridgeMissing, focusInstanceId, instances, loading, onFocusHandled, page, reducedMotion, where]);
 
   useEffect(() => {
-    if (!highlightedInstanceId) return;
-    const timer = window.setTimeout(() => {
-      setHighlightedInstanceId((current) => (current === highlightedInstanceId ? null : current));
-    }, 1400);
+    if (!highlighted) return;
+    const timer = window.setTimeout(() => setHighlighted((current) => (current === highlighted ? null : current)), 1400);
     return () => window.clearTimeout(timer);
-  }, [highlightedInstanceId]);
+  }, [highlighted]);
 
   const run = useCallback(
     async (work: () => Promise<unknown>) => {
@@ -242,18 +269,19 @@ export function ProviderAccountsPanel({
       try {
         await work();
         await reload();
+        announce();
       } catch (err) {
         // The store is the authority on what is allowed, so its sentence is
         // shown verbatim rather than replaced with a guess about why.
         setActionError(providerActionMessage(err, "That account change did not go through."));
       }
     },
-    [reload],
+    [announce, reload],
   );
 
   const onAction = useCallback(
     (action: RowMenuAction, instance: ProviderInstance) => {
-      const api = pinnedProviderInstances(pin);
+      const api = pinnedProviderInstances(pinRef.current);
       if (!api) return;
       if (action === "signIn") {
         openSheet({ existing: instance });
@@ -292,12 +320,12 @@ export function ProviderAccountsPanel({
         });
       });
     },
-    [openSheet, pin, providerLabel, run],
+    [openSheet, providerLabel, run],
   );
 
   const setClaudeSetting = useCallback(
     (instance: ProviderInstance, settings: ClaudeAccountSettingPatch) => {
-      const api = pinnedProviderInstances(pin);
+      const api = pinnedProviderInstances(pinRef.current);
       if (!api) return;
       void run(async () => {
         await api.setSettings({ provider, instanceId: instance.id, settings });
@@ -310,7 +338,7 @@ export function ProviderAccountsPanel({
         if (dropped) throw new Error(`That setting was not saved — update ${BRAND.NAME} on that computer and try again.`);
       });
     },
-    [pin, provider, run],
+    [provider, run],
   );
 
 
@@ -326,13 +354,13 @@ export function ProviderAccountsPanel({
    */
   const selectAccount = useCallback(
     async (instance: ProviderInstance) => {
-      const api = pinnedProviderInstances(pin);
+      const api = pinnedProviderInstances(pinRef.current);
       if (!api) return;
       if (!settings.smartBalance && instance.isDefault) return;
-      if (settings.smartBalance) await saveSettings({ smartBalance: false });
+      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
       if (!instance.isDefault) await run(() => api.setDefault({ id: instance.id }));
     },
-    [pin, run, saveSettings, settings.smartBalance],
+    [run, saveSettings, settings.smartBalance],
   );
 
   /**
@@ -374,7 +402,7 @@ export function ProviderAccountsPanel({
   /** Dismissing the notice forgets the lost login on every card that held it. */
   const dismissReplaced = useCallback(
     (email: string) => {
-      const api = pinnedProviderInstances(pin);
+      const api = pinnedProviderInstances(pinRef.current);
       if (!api?.dismissReplaced) return;
       const key = email.trim().toLowerCase();
       const ids = instances
@@ -384,7 +412,7 @@ export function ProviderAccountsPanel({
         for (const id of ids) await api.dismissReplaced({ id });
       });
     },
-    [instances, pin, run],
+    [instances, run],
   );
 
   // A refusal is filed at the top of the panel, which on a machine with ten
@@ -407,19 +435,7 @@ export function ProviderAccountsPanel({
   }
 
   const shownError = actionError ?? error;
-  /** A checked computer signs in right here when the login can't be copied to it. */
-  const signInOn = (email: string | null) => (computers: readonly SignInComputer[]) => signInSheet.openEach(computers.flatMap((computer) => {
-    const read = where?.signIns.reads.get(computer.id);
-    const reach = where?.signIns.reach(computer.id);
-    if (!reach) return [];
-    // Its signed-out login first, so the sign-in lands there and not beside it.
-    const empty = read?.state === "ok" ? read.instances?.find((entry) => entry.provider === provider && !entry.signedIn && !isClaudePassAccountId(entry.id)) : undefined;
-    return [{
-      existing: empty ?? null,
-      ...(email ? { email } : {}),
-      machine: { pin: reach.pin, isThisMachine: computer.kind === "this", machineName: computer.name },
-    }];
-  }));
+  const addComputers = choosing ? ownComputersOf(where.computers) : null;
   const chooseFor = (account: ProviderAccount) => (choosing && picksComputers(provider, account)
     ? { where, account, onSignIn: signInOn(account.kind === "account" ? account.title : null) }
     : null);
@@ -502,6 +518,13 @@ export function ProviderAccountsPanel({
     onDone: () => {
       void reload();
       where?.refresh();
+      // Each computer's Details read its accounts and status again.
+      announce();
+      for (const target of targets) {
+        if ((target.pin?.key ?? null) === (pin?.key ?? null)) continue;
+        announceProviderAccounts(target.pin, provider);
+        page?.changedOn(target.computer.id);
+      }
     },
   });
   /** "Remove login" from this computer's card: every computer the account is on, or the page's one. */
@@ -543,11 +566,11 @@ export function ProviderAccountsPanel({
         actions={
           <>
             {where ? <AskComputersButton where={where} /> : null}
-            <AddAccountButton
-              where={signsInOnEach(provider) ? where : null}
-              style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
-              onAddHere={() => openSheet({ existing: null })}
-              onAddOn={signInOn(null)}
+            <AddAccountMenu
+              computers={addComputers}
+              title="Add an account on"
+              note="The sign-in runs on the computer you pick. To put an account on more computers, use its list of computers."
+              onPick={addOn}
             />
           </>
         }
@@ -561,7 +584,7 @@ export function ProviderAccountsPanel({
           </div>
         ) : null}
 
-        {showSmartBalance || showAutoStart ? (
+        {routing && (shown.smartBalance || shown.autoStart) ? (
           <div
             style={{
               display: "flex",
@@ -575,26 +598,8 @@ export function ProviderAccountsPanel({
               background: COLORS.recessedBg,
             }}
           >
-            {place === "everywhere" ? (
-              <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>On this computer:</span>
-            ) : null}
-            {showSmartBalance ? (
-              <RoutingSwitch
-                label="Smart balance"
-                hint={SMART_BALANCE_HINT}
-                checked={settings.smartBalance}
-                onChange={(next) => void saveSettings({ smartBalance: next })}
-              />
-            ) : null}
-            {showAutoStart ? (
-              <RoutingSwitch
-                label="Auto-start 5-hour windows"
-                hint={AUTO_START_HINT}
-                checked={settings.autoStartWindows}
-                onChange={(next) => void saveSettings({ autoStartWindows: next })}
-              />
-            ) : null}
-            {showSmartBalance ? (
+            <RoutingSwitches shown={shown} settings={settings} saveSettings={saveSettings} />
+            {shown.smartBalance ? (
               <span style={{ marginLeft: "auto", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>
                 {settings.smartBalance
                   ? "New chats go to the account furthest behind the pace needed to use its weekly room before it resets."
@@ -631,7 +636,7 @@ export function ProviderAccountsPanel({
             const usable = state.kind === "ok";
             const badge = !usable
               ? null
-              : settings.smartBalance && showSmartBalance
+              : settings.smartBalance && shown.smartBalance
                 ? (nextPickId === instance.id ? "Next chat" : null)
                 : instance.isDefault ? "New chats" : null;
             const replaced = replacedNoticeIds.has(instance.id) ? instance.replacedAccount : undefined;
@@ -661,7 +666,7 @@ export function ProviderAccountsPanel({
                   if (node && cardSignsIn && instance.id === defaultCard?.id) signInAnchorRef.current = node;
                   else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
-                highlighted={highlightedInstanceId === instance.id}
+                highlighted={highlighted?.kind === "instance" && highlighted.id === instance.id}
                 compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
                 onSetClaudeSetting={provider === "claude" ? setClaudeSetting : undefined}
                 limitRow={accountLimitRow(snapshot, provider, instance, nowMs)}
@@ -693,6 +698,11 @@ export function ProviderAccountsPanel({
               nowMs={nowMs}
               reducedMotion={reducedMotion}
               onRemoveLogin={removeLoginOfElsewhere(account)}
+              cardRef={(node) => {
+                if (node) elsewhereRefs.current.set(account.id, node);
+                else elsewhereRefs.current.delete(account.id);
+              }}
+              highlighted={highlighted?.kind === "account" && highlighted.id === account.id}
             />
           ))}
           {settings.ownLoginRemoved ? (

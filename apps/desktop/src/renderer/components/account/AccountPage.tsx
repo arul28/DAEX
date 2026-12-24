@@ -36,6 +36,7 @@ import {
   type AdeAccountStatus,
 } from "../../lib/account";
 import { openExternalUrl } from "../../lib/openExternal";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { ipcErrorMessage } from "../../lib/format";
 import { docs } from "../../onboarding/docsLinks";
 import { BrainRepairButton } from "../settings/BrainRepairButton";
@@ -409,10 +410,10 @@ function AccountDetailsSection({
       icon={<UserCircle size={15} weight="bold" />}
       tone="violet"
     >
-      <dl className="ade-acct-facts">
-        {/* Email, its sign-in method and the account ID are in the banner above (ADE-227). */}
-        <AccountInviteFact account={cloudAccount} inviteParam={inviteParam} />
-        {showRepoBridge ? (
+      <AccountInviteFact account={cloudAccount} inviteParam={inviteParam} />
+      {/* Email, its sign-in method and the account ID are in the banner above (ADE-227). */}
+      {showRepoBridge ? (
+        <dl className="ade-acct-facts">
           <div className="ade-acct-fact">
             <dt><GithubLogo size={13} weight="fill" />GitHub</dt>
             <dd>
@@ -425,8 +426,8 @@ function AccountDetailsSection({
               </SmartTooltip>
             </dd>
           </div>
-        ) : null}
-      </dl>
+        </dl>
+      ) : null}
       <div className="ade-acct-signout">
         <span className="ade-acct-fact-note">Signing out only affects this computer. Your other computers and phones stay signed in.</span>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -510,7 +511,9 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
   const location = useLocation();
   const { status, refresh } = useAccountStatus();
+  const accountApp = useGithubAccountApp();
   const [githubStatus, setGithubStatus] = useState<GitHubStatus | null>(null);
+  const [githubStatusLoaded, setGithubStatusLoaded] = useState(() => typeof window.ade?.github?.getStatus !== "function");
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const [avatarBroken, setAvatarBroken] = useState(false);
@@ -518,22 +521,39 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   const backRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
+    const getStatus = window.ade?.github?.getStatus;
     let cancelled = false;
-    void window.ade.github
-      ?.getStatus?.()
-      .then((next) => {
-        if (!cancelled) setGithubStatus(next);
-      })
-      .catch(() => {});
-    const unsubscribe = window.ade.github?.onStatusChanged?.((next) => setGithubStatus(next));
+    if (typeof getStatus === "function") {
+      void getStatus()
+        .then((next) => {
+          if (!cancelled) {
+            setGithubStatus(next);
+            setGithubStatusLoaded(true);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setGithubStatusLoaded(true);
+        });
+    } else {
+      setGithubStatusLoaded(true);
+    }
+    const unsubscribe = window.ade?.github?.onStatusChanged?.((next) => {
+      setGithubStatus(next);
+      setGithubStatusLoaded(true);
+    });
     return () => {
       cancelled = true;
       unsubscribe?.();
     };
   }, []);
 
-  const githubConnected = Boolean(githubStatus?.connected);
-  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? null);
+  const githubConnected = Boolean(
+    githubStatus?.connected
+    || githubStatus?.accountApp?.connected
+    || accountApp.connected,
+  );
+  const githubLoaded = githubStatusLoaded && accountApp.loaded;
+  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? accountApp.status?.githubLogin ?? null);
   const ringTint = providerTint(status, githubConnected);
   const providerCaption = accountProviderCaption(status);
 
@@ -597,8 +617,8 @@ export function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
   }, [location.state, navigate]);
 
   const showRepoBridge = useMemo(
-    () => status.signedIn && !githubConnected && !repoBridgeDismissed,
-    [status.signedIn, githubConnected, repoBridgeDismissed],
+    () => status.signedIn && githubLoaded && !githubConnected && !repoBridgeDismissed,
+    [status.signedIn, githubLoaded, githubConnected, repoBridgeDismissed],
   );
 
   const backButton = embedded ? null : (

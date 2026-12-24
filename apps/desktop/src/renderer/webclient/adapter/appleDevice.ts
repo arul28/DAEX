@@ -8,6 +8,8 @@ import {
   type StreamTicket,
 } from "./streamTicket";
 import { BRAND } from "../../../shared/brand";
+import type { IosSimulatorStreamStatus, IosSimulatorTouchArgs } from "../../../shared/types/iosSimulator";
+import type { SyncAppleControlGrantArgs } from "../../../shared/types/sync";
 
 /** Kept here for the existing importers; the helpers live in `streamTicket.ts`. */
 export { APPLE_STREAM_PIPE_KIND, resolveAppleStreamUrl } from "./streamTicket";
@@ -70,14 +72,17 @@ export function createAppleDeviceNamespace(
 
   return {
     getStatus: (async (...callArgs: unknown[]) => {
-      // The desktop signature is `(pin)`; the lane rides the pin on that side
-      // and the args record on this one, so accept either shape.
-      const args = (callArgs[0] ?? {}) as { laneId?: unknown };
+      // The desktop signature is `(pin, { known })`; the lane rides the pin on
+      // that side and the args record on this one, so accept either shape.
+      const args = (callArgs[0] ?? {}) as { laneId?: unknown; known?: unknown };
+      const known = args.known === true || (callArgs[1] as { known?: unknown } | undefined)?.known === true
+        ? { known: true }
+        : {};
       const laneId = laneOf(args);
-      if (!laneId) return invoke("getStatus", args, true);
+      if (!laneId) return invoke("getStatus", { ...args, ...known }, true);
       const status = await call<{ raw?: unknown }>(
         "apple.status",
-        { laneId, full: true },
+        { laneId, full: true, ...known },
         unavailable(NO_HOST),
         true,
       );
@@ -106,7 +111,10 @@ export function createAppleDeviceNamespace(
           codec: ticket.codec,
           width: ticket.width,
           height: ticket.height,
+          pointWidth: ticket.pointWidth ?? null,
+          pointHeight: ticket.pointHeight ?? null,
         },
+        liveViewerId: ticket.liveInput === true ? ticket.viewerId ?? null : null,
       };
     }) as never,
 
@@ -115,8 +123,17 @@ export function createAppleDeviceNamespace(
       tickets.forgetLane(laneOf(args));
       return invoke("stopStream", args ?? {}, false);
     }) as never,
-    getStreamStatus: (async (_pin?: unknown, args?: unknown) =>
-      invoke("getStreamStatus", args ?? {}, true)) as never,
+    // This viewer's stream is the Mac's remote encoder. A helper without one
+    // serves it from the Mac's own, which is then the one that says its size.
+    getStreamStatus: (async (_pin?: unknown, args?: unknown) => {
+      const read = (profile: "remote" | "local") => invoke<IosSimulatorStreamStatus>(
+        "getStreamStatus",
+        { ...(args as object | undefined), profile },
+        true,
+      );
+      const remote = await read("remote");
+      return remote.transport ? remote : read("local");
+    }) as never,
 
     resolveStreamUrl: (async (streamUrl: string | null) => {
       const ticket = tickets.find(streamUrl);
@@ -128,7 +145,8 @@ export function createAppleDeviceNamespace(
       "apple.deviceList",
       {
         laneId: laneOf(args),
-        installed: true,
+        installed: (args as { installed?: unknown } | null | undefined)?.installed !== false,
+        ...((args as { known?: unknown } | null | undefined)?.known === true ? { known: true } : {}),
         // The picker's second, disk-only read has to reach the host too, or the
         // web client's inventory line is the one surface with no disk number.
         disk: (args as { disk?: unknown } | null | undefined)?.disk === true,
@@ -198,6 +216,16 @@ export function createAppleDeviceNamespace(
     )) as never,
     recordDelete: (async (args?: unknown) => invoke("recordDelete", args ?? {}, false)) as never,
 
+    // Live input goes up the stream's own socket (`useAppleLiveTouch`), and the
+    // host takes it only from a controller that holds this. Never repeated by
+    // itself: one that lands after a revoke would open control again.
+    controlGrant: (async (args: SyncAppleControlGrantArgs) => call(
+      "apple.controlGrant",
+      args,
+      unavailable(NO_HOST),
+      false,
+    )) as never,
+
     /* Input. One action on the wire, in DEVICE POINTS, ownership-guarded. */
     tap: (async (args: { x: number; y: number }) => call(
       "apple.input",
@@ -227,6 +255,12 @@ export function createAppleDeviceNamespace(
     drag: (async (args: Record<string, unknown>) => call(
       "apple.input",
       { kind: "drag", laneId: laneOf(args), chatSessionId: chatOf(args), ...args },
+      unavailable(NO_HOST),
+      false,
+    )) as never,
+    touch: (async (args: IosSimulatorTouchArgs) => call(
+      "apple.input",
+      { kind: "touch", laneId: laneOf(args), chatSessionId: chatOf(args), phase: args.phase, x: args.x, y: args.y },
       unavailable(NO_HOST),
       false,
     )) as never,
@@ -297,6 +331,8 @@ export function createAppleDeviceNamespace(
     getDuoModel: (async () => invoke("getDuoModel", {}, true)) as never,
     clearSpendConsent: (args) => call("apple.clearSpendConsent", args, { cleared: false }, false),
     setPlanPreference: (async (args?: unknown) => call("apple.setPlanPreference", args ?? {}, null, false)) as never,
+    getPlanPreferences: (async (args?: unknown) => call("apple.getPlanPreferences", args ?? {}, null, true)) as never,
+    clearPlanPreference: (async (args?: unknown) => call("apple.clearPlanPreference", args ?? {}, null, false)) as never,
     duoAppStoreScreenshots: (async (args?: unknown) => invoke("duoAppStoreScreenshots", args ?? {}, false)) as never,
     addDuoSkill: (async (args?: unknown) => invoke("addDuoSkill", args ?? {}, false)) as never,
     attachRenderProof: (async (args?: unknown) => invoke("attachRenderProof", args ?? {}, false)) as never,

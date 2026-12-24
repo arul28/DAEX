@@ -265,6 +265,8 @@ export function formatAppleTests(value: unknown): string {
   const count = (field: unknown) => (typeof field === "number" ? String(field) : "?");
   const passed = result.passed === true;
   const executed = typeof result.testsExecuted === "number" ? result.testsExecuted : null;
+  const crashed = new Set(Array.isArray(result.crashedTests) ? result.crashedTests : []);
+  const crashedCount = typeof result.testsCrashed === "number" ? result.testsCrashed : crashed.size;
   const reason = asString(result.reason);
   const head = result.timedOut === true
     ? "Tests timed out."
@@ -273,14 +275,16 @@ export function formatAppleTests(value: unknown): string {
       : executed === null && !reason ? "Tests failed (the build may not have finished)." : "Tests failed.";
   const counts = executed === null
     ? "No test totals in the log."
-    : `${count(result.testsExecuted)} run, ${count(result.testsFailed)} failed, ${count(result.testsSkipped ?? 0)} skipped`
+    : `${count(result.testsExecuted)} run, ${count(result.testsFailed)} failed${crashedCount ? ` (${crashedCount} crashed)` : ""}, ${count(result.testsSkipped ?? 0)} skipped`
       + (typeof result.durationMs === "number" ? ` in ${Math.round(result.durationMs / 1000)} s` : "")
       + ".";
   const generated = xcodeGenNote(result.generatedXcodeProjects);
+  const lastActiveTest = asString(result.lastActiveTest);
   const lines: string[] = [
     ...(generated ? [generated] : []),
     `${head} ${counts}`,
     ...(!passed && reason ? [`Reason: ${reason}`] : []),
+    ...(!passed && lastActiveTest ? [`Last active test (did not finish): ${lastActiveTest}`] : []),
     `${asString(result.scheme) ?? "?"} on ${asString(result.deviceName) ?? "the lane's device"} (${asString(result.deviceUdid) ?? "?"}).`,
   ];
   const failures = Array.isArray(result.failures) ? result.failures.filter(isRecord) : [];
@@ -291,7 +295,7 @@ export function formatAppleTests(value: unknown): string {
         ? ` (${asString(failure.file)}${typeof failure.line === "number" ? `:${failure.line}` : ""})`
         : "";
       const message = (asString(failure.message) ?? "").split(/\r?\n/).filter(Boolean);
-      lines.push(`- ${asString(failure.test) ?? "?"}${where}`);
+      lines.push(`- ${asString(failure.test) ?? "?"}${where}${crashed.has(failure.test) ? " (crashed)" : ""}`);
       for (const each of message) if (each !== "failed") lines.push(`    ${each}`);
     }
   }
@@ -325,9 +329,13 @@ export function formatExpoPreviewText(value: unknown): string {
       : `Phone preview: not published. ${asString(phone.reason) ?? ""}`.trim());
   }
   const reasons = Array.isArray(result.reasons) ? result.reasons.filter((reason): reason is string => typeof reason === "string" && reason.trim().length > 0) : [];
+  if (result.chatCardPosted === false) lines.push(WATCH_CARD_NOT_POSTED);
   if (reasons.length) lines.push("", "Why:", ...reasons.map((reason) => `- ${reason}`));
   return lines.join("\n");
 }
+
+/** Printed when `--watch-on-phone` was asked for but no chat took the card. */
+export const WATCH_CARD_NOT_POSTED = "The Watch on this iPhone card wasn't posted. Open the simulator from this chat's tools instead.";
 
 /** `device-delete`: which device went, or that the lane had none. */
 export function formatAppleDeviceDelete(value: unknown): string {
@@ -383,6 +391,29 @@ export function formatAppleDeviceStop(value: unknown): string {
   const power = result.poweredOff === true ? "powered off" : "off";
   const kept = result.stillRegistered === true ? " and stays this lane's device: the next daex apple start boots it again" : "";
   return asString(result.note) ?? `${udid} is ${power}${kept}.`;
+}
+
+/**
+ * `daex apple shutdown --text`: whether a session ended, then everything that
+ * still uses the lane's device, each with what ends it.
+ */
+export function formatAppleShutdown(value: unknown): string {
+  const record = unwrapActionEnvelope(value);
+  const result = isRecord(record) ? record : {};
+  const session = isRecord(result.previousSession) ? result.previousSession : null;
+  const app = asString(session?.appName) ?? asString(session?.bundleId);
+  const lines = [result.released === true
+    ? `Ended this lane's simulator session${app ? ` (${app})` : ""}. The device stays on.`
+    : session
+      ? `Ended nothing: ${asString(session.chatSessionId) ? `chat ${asString(session.chatSessionId)}` : "someone else"} has this lane's simulator session now${app ? ` (${app})` : ""}.`
+      : "This lane had no simulator session to end."];
+  const busy = Array.isArray(result.stillBusy) ? result.stillBusy.filter(isRecord) : [];
+  if (busy.length) {
+    lines.push("", "The device is still in use:");
+    for (const entry of busy) lines.push(`- It is ${asString(entry.reason) ?? "in use"}. ${asString(entry.nextAction) ?? "Wait for it to end"}.`);
+    if (busy.every((entry) => entry.passive === true)) lines.push("None of these stops daex apple device-promote.");
+  }
+  return lines.join("\n");
 }
 
 /** An Apple element wait or assert that missed (`ok: false`) exits 1. */

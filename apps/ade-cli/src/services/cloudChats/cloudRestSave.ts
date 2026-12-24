@@ -10,8 +10,9 @@
  * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`), sent only when it
  *    changed.
  * 3b. The `@` menu per project (`PUT /cloud/mentions/:m`,
- *    `cloudMentionSnapshot.ts`): the rows the menu lists and each lane's file
- *    names, so a chat's menu reads the same while the computer sleeps. Sent
+ *    `cloudMentionSnapshot.ts`): the rows the menu lists, the models it
+ *    offers and each lane's file names, so a chat's menu reads the same while
+ *    the computer sleeps. Sent
  *    only when it changed.
  * 0. A backup of each lane's work that is not on GitHub yet
  *    (`cloudLaneBackup.ts`), then a report of every lane's state, which a
@@ -45,7 +46,8 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzipSync, gzip as gzipCallback } from "node:zlib";
 import type {
   CloudGitChangedFile,
   CloudGitSummaryInput,
@@ -62,12 +64,15 @@ import {
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { nativeSubagentCopyId } from "../../../../desktop/src/shared/cloudSavedChats";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
+  ROUTINE_EVENT_NUMBERS_MAX,
+  normalizeRoutineEventFilter,
   routineEventFilterFromTrigger,
   type RoutineEventFilter,
 } from "../../../../desktop/src/shared/routineEventFilter";
-import { buildCloudMentionSnapshot } from "../../../../desktop/src/shared/cloudMentionSnapshot";
+import { buildCloudMentionSnapshot, savedMentionModels, type CloudMentionSnapshotModels } from "../../../../desktop/src/shared/cloudMentionSnapshot";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/files";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -75,13 +80,15 @@ import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../..
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
+import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { AdeRuntime } from "../../bootstrap";
+import { canonicalGithubRepoHere } from "../projects/accountProjectAliases";
 import { restPrWakeWatches } from "../power/cloudRestWake";
 import { readRuntimePrWatchSnapshots } from "../runtime/runtimeWorkSummary";
 import {
   CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED,
   CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED,
-  gunzipFromBase64,
+  gunzipFromBase64Async,
   gzipToBase64,
 } from "../../../../desktop/src/main/services/chat/crossMachineForkTransport";
 import type { AgentChatCrossMachineForkTransport, AgentChatCrossMachineHandoffCapsule } from "../../../../desktop/src/shared/types/chat";
@@ -99,6 +106,8 @@ type Logger = {
 const UPLOAD_PARALLEL = 4;
 /** File names read per lane for the `@` menu's copy; the copy keeps what fits its size. */
 const MENTION_FILES_READ = 30_000;
+/** The wait for the models of that copy: a computer whose model list nobody opened yet builds it now. */
+const MENTION_MODELS_READ_MS = 15_000;
 /** A shell's tail is read at most this large before it is cut to its last lines. */
 const SHELL_TAIL_READ_BYTES = 4 * 1024 * 1024;
 /** Chat providers whose own history travels in a capsule (CONTRACTS §8). */
@@ -126,6 +135,8 @@ export type CloudRestSaveOptions = {
   reason: string;
   /** The idle step: false once someone used the computer, so the save stops early. */
   stillIdle?: () => boolean;
+  /** Only the lane backups: a push waits for them, and the rest could use up its time. */
+  backupsOnly?: boolean;
 };
 
 export type CloudRestSaveDeps = {
@@ -134,12 +145,15 @@ export type CloudRestSaveDeps = {
   logger: Logger;
   api: () => Promise<CloudApiClient | null>;
   machineKey: () => string | null;
-  /** The runtimes open now, with the registry's project id; a project not open has nothing new to save. */
-  openRuntimes: () => Promise<Array<{ projectId: string; runtime: AdeRuntime }>>;
+  /** A null entry means a registered Cloud project did not open. Save the
+   * others but never replace machine-wide subscriptions with a partial list. */
+  openRuntimes: () => Promise<Array<{ projectId: string; runtime: AdeRuntime } | null>>;
   /** Every project's pending chat parts (`uploadPendingCloudChats`). */
   flushChats: (timeoutMs: number) => Promise<CloudChatUploadPendingResult>;
   /** The signed-in account's user id: an account topic names it. */
   accountUserId: () => string | null;
+  /** The relay hook the person's texts to a scout here wait on, or null: one wakes this computer. */
+  textsHookId?: () => string | null;
   /**
    * One native subagent's saved copy, as a chat row under its parent
    * (`uploadSubagentCloudCopy`). Left out, no subagent is saved.
@@ -187,11 +201,13 @@ type RestSaveState = {
   git: Record<string, string>;
   /** Project key → hash of the `@` menu saved (its time left out). */
   mentions?: Record<string, string>;
+  /** Project key → the last model list its agents gave. It stands in for one that is late, also after a restart. */
+  mentionModels?: Record<string, CloudMentionSnapshotModels>;
   /** Chat or CLI id → the activity mark its capsule was made at. */
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
   eventWakes?: string[] | null;
-  /** Serialized digest of `{ topics, filters }` last sent to `putEventWakes`. */
+  /** Versioned digest of the last fully acknowledged event wake registration. */
   eventWakesDigest?: string | null;
   /** How many PR watches the server holds for this computer, as last sent; null before the first send or after a failed one. */
   prWakes?: number | null;
@@ -205,25 +221,37 @@ type RestSaveState = {
   proofScans?: Record<string, string>;
 };
 
-const emptyState = (machineKey: string | null): RestSaveState => ({ v: 1, machineKey, sessions: {}, git: {}, capsules: {}, eventWakes: null, prWakes: null });
+const emptyState = (machineKey: string | null): RestSaveState => ({
+  v: 1,
+  machineKey,
+  sessions: {},
+  git: {},
+  capsules: {},
+  eventWakes: null,
+  eventWakesDigest: null,
+  prWakes: null,
+});
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const gzip = promisify<Buffer, Buffer>(gzipCallback);
+
 /** One history file, redacted (`redactProviderHistoryFile`) and packed again with its new size. */
-function redactHistoryFile<T extends { contentBase64Gzip: string; uncompressedBytes: number }>(file: T, maxBytes: number): T {
-  const text = gunzipFromBase64(file.contentBase64Gzip, maxBytes).toString("utf8");
-  return { ...file, ...gzipToBase64(redactProviderHistoryFile(text, (value) => redactSecrets(value))) };
+async function redactHistoryFile<T extends { contentBase64Gzip: string; uncompressedBytes: number }>(file: T, maxBytes: number): Promise<T> {
+  const text = (await gunzipFromBase64Async(file.contentBase64Gzip, maxBytes)).toString("utf8");
+  return { ...file, ...await gzipToBase64(await redactProviderHistoryFile(text, (value) => redactSecrets(value))) };
 }
 
 /** A fork transport with every file redacted; null when the main file no longer fits its cap. */
-function redactForkTransport(transport: AgentChatCrossMachineForkTransport): AgentChatCrossMachineForkTransport | null {
-  const mainFile = redactHistoryFile(transport.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED);
+async function redactForkTransport(transport: AgentChatCrossMachineForkTransport): Promise<AgentChatCrossMachineForkTransport | null> {
+  const mainFile = await redactHistoryFile(transport.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED);
   if (mainFile.uncompressedBytes > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) return null;
-  const sideFiles = transport.sideFiles?.map((file) => redactHistoryFile(file, CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED));
-  const sideBytes = (sideFiles ?? []).reduce((total, file) => total + file.uncompressedBytes, 0);
+  const sideFiles: NonNullable<AgentChatCrossMachineForkTransport["sideFiles"]> = [];
+  for (const file of transport.sideFiles ?? []) sideFiles.push(await redactHistoryFile(file, CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED));
+  const sideBytes = sideFiles.reduce((total, file) => total + file.uncompressedBytes, 0);
   const { sideFiles: _left, ...rest } = transport;
   // Side files past their cap are left out, the same as when the source packs them (the resume works without them).
-  return { ...rest, mainFile, ...(sideFiles?.length && sideBytes <= CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED ? { sideFiles } : {}) };
+  return { ...rest, mainFile, ...(sideFiles.length && sideBytes <= CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED ? { sideFiles } : {}) };
 }
 
 /**
@@ -234,15 +262,15 @@ function redactForkTransport(transport: AgentChatCrossMachineForkTransport): Age
  * own computers is not redacted: it goes from computer to computer and the
  * account server never keeps it. Null when a redacted file no longer fits.
  */
-function redactCapsuleHistory<T extends Omit<AgentChatCrossMachineHandoffCapsule, "transcriptEnvelopes">>(capsule: T): T | null {
+async function redactCapsuleHistory<T extends Omit<AgentChatCrossMachineHandoffCapsule, "transcriptEnvelopes">>(capsule: T): Promise<T | null> {
   let next = capsule;
   if (capsule.forkTransport) {
-    const forkTransport = redactForkTransport(capsule.forkTransport);
+    const forkTransport = await redactForkTransport(capsule.forkTransport);
     if (!forkTransport) return null;
     next = { ...next, forkTransport };
   }
   if (capsule.cli?.conversation) {
-    const conversation = redactForkTransport(capsule.cli.conversation);
+    const conversation = await redactForkTransport(capsule.cli.conversation);
     if (!conversation) return null;
     next = { ...next, cli: { ...capsule.cli, conversation } };
   }
@@ -423,12 +451,6 @@ const SUBAGENT_COPY_MAX_BYTES = 4 * 1024 * 1024;
 /** How much of the parent's transcript is read for its subagent starts. */
 const SUBAGENT_SCAN_BYTES = 4 * 1024 * 1024;
 
-/** A saved row id for one subagent (the server's `[A-Za-z0-9._:-]{1,160}`). */
-export function subagentCopyId(parentSessionId: string, agentId: string): string {
-  const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
-  return `${clean(parentSessionId)}:sub:${clean(agentId)}`.slice(0, 160);
-}
-
 /**
  * The native subagents a chat started (`subagent_started` with no
  * `provider`: an ADE child chat has one, and is saved as its own chat), the
@@ -520,32 +542,103 @@ export function subagentCopyText(
 /** At most this many topics (`CLOUD_EVENT_WAKE_MAX_TOPICS`). */
 const MAX_EVENT_WAKE_TOPICS = 20;
 const TOPIC_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+/** Exact GitHub `owner/name` in lower case (matches `account-directory/src/cloud/eventWakes.ts`). */
+const EXACT_GITHUB_REPO = /^[a-z0-9](?:[a-z0-9_-]{0,38})\/[a-z0-9._-]{1,100}$/;
+
+function exactGithubRepo(value: string | undefined): string | null {
+  const repo = value?.trim().toLowerCase() ?? "";
+  if (!EXACT_GITHUB_REPO.test(repo)) return null;
+  const name = repo.slice(repo.indexOf("/") + 1);
+  return name === "." || name === ".." ? null : repo;
+}
+
+type EventWaitFilterProvider = {
+  eventWaitFilters?: () => readonly RoutineEventFilter[];
+};
+
+type ParsedWaitFilter = {
+  base: RoutineEventFilter;
+  numbers: number[] | null;
+};
+
+/**
+ * Parses one chat event-wait filter without allowing unfiltered fallback:
+ * - explicit empty `numbers: []` means 0 pending items -> skip (never broaden);
+ * - invalid number entries -> skip;
+ * - large `numbers` lists are kept sorted/unique here and chunked to `ROUTINE_EVENT_NUMBERS_MAX` per emitted filter.
+ */
+function parseWaitFilter(raw: unknown): ParsedWaitFilter | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const source = raw as Record<string, unknown>;
+  let numbers: number[] | null = null;
+  if (source.numbers !== undefined) {
+    if (!Array.isArray(source.numbers) || source.numbers.length === 0) return null;
+    const seen = new Set<number>();
+    for (const entry of source.numbers) {
+      if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry <= 0) return null;
+      seen.add(entry);
+    }
+    numbers = [...seen].sort((a, b) => a - b);
+  }
+  const withoutNumbers = source.numbers !== undefined ? { ...source, numbers: undefined } : source;
+  const base = normalizeRoutineEventFilter(withoutNumbers);
+  if (!base?.waitUntil || !Number.isFinite(Date.parse(base.waitUntil))) return null;
+  return { base, numbers };
+}
+
+type RuleTrigger = Parameters<typeof routineEventFilterFromTrigger>[0];
+
+/**
+ * Rules the server can't check in full, as their event types (and webhooks)
+ * alone: every event they could act on still wakes, and the topic has a filter
+ * list, which a chat wait beside them needs to keep its own. Null when even
+ * that can't be said within `ROUTINE_EVENT_FILTERS_PER_TOPIC`.
+ */
+function typeOnlyFilters(triggers: readonly RuleTrigger[]): RoutineEventFilter[] | null {
+  const filters = new Map<string, RoutineEventFilter>();
+  for (const { type, webhook } of triggers) {
+    const filter = normalizeRoutineEventFilter({ type, ...(webhook ? { webhook: { hookId: webhook.hookId } } : {}) });
+    if (!filter) return null;
+    filters.set(JSON.stringify(filter), filter);
+  }
+  return filters.size > 0 && filters.size <= ROUTINE_EVENT_FILTERS_PER_TOPIC ? [...filters.values()] : null;
+}
 
 /**
  * The event topics and per-topic filters this computer acts on while resting
  * (CONTRACTS 3.3; topic names in `CloudEventWakesRequest`):
- * - `linear-org:<id>` only when an enabled local (`runsHere !== false`)
- *   `linear.*` automation rule runs here, with its `RoutineEventFilter[]` so
- *   unmatched workspace noise never wakes this computer (linked lanes alone
- *   never subscribe).
+ * - `linear-org:<id>` when an enabled local (`runsHere !== false`) `linear.*`
+ *   automation rule or a one-shot chat event wait runs here, with its
+ *   `RoutineEventFilter[]` so unmatched workspace noise never wakes this
+ *   computer (linked lanes alone never subscribe).
  * - `linear-account:<user>` only when an enabled local `linear.agent_*` rule
- *   runs here (relay sends no facts on this topic because it is already routed
- *   to the delegating user).
- * - `hooks-account:<user>` only when an enabled local `webhook` rule uses a
- *   relay-registered `hook_id`, with its per-hook `RoutineEventFilter[]` so
- *   other hooks or non-matching payloads never wake this computer.
+ *   or existing Linear agent session runs here (relay sends no facts on this
+ *   topic because it is already routed to the delegating user; chat waits
+ *   never subscribe here).
+ * - `hooks-account:<user>` when an enabled local `webhook` rule or one-shot
+ *   chat event wait uses a relay-registered `hook_id`, with its per-hook
+ *   `RoutineEventFilter[]` so other hooks or non-matching payloads never wake
+ *   this computer.
+ * - `github-repo:<owner>/<name>` when a one-shot chat event wait targets that
+ *   exact repository, always with `RoutineEventFilter[]` (never unfiltered).
  */
 export function eventWakeSubscriptions(
   runtimes: readonly AdeRuntime[],
   userId: string | null,
   logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null,
-): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean } {
+  /** The hook a texted scout's texts wait on, when that scout lives here (`botTexting.ts`). */
+  textsHookId?: string | null,
+): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean; waitsUncovered?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
+  const topicTriggers = new Map<string, RuleTrigger[]>();
+  const waitFiltersByTopic = new Map<string, ParsedWaitFilter[]>();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
   let rulesReadFailed = false;
+  let waitsUncovered = false;
 
-  const recordFilters = (topic: string, triggers: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]>) => {
+  const recordFilters = (topic: string, triggers: readonly RuleTrigger[]) => {
+    topicTriggers.set(topic, [...(topicTriggers.get(topic) ?? []), ...triggers]);
     const existing = topicFilters.get(topic);
     if (existing === "unfiltered") return;
     const list: RoutineEventFilter[] = existing ?? [];
@@ -570,7 +663,7 @@ export function eventWakeSubscriptions(
   };
 
   for (const runtime of runtimes) {
-    let enabledLocalRules: Array<{ enabled?: boolean; runsHere?: boolean; triggers?: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]> }> = [];
+    let enabledLocalRules: Array<{ enabled?: boolean; runsHere?: boolean; triggers?: readonly RuleTrigger[] }> = [];
     try {
       const rawRules = runtime.automationService?.listRules?.() ?? runtime.automationService?.list?.() ?? [];
       enabledLocalRules = rawRules.filter((rule) => rule.enabled !== false && rule.runsHere !== false);
@@ -583,10 +676,12 @@ export function eventWakeSubscriptions(
       enabledLocalRules = [];
     }
 
+    let linearOrgId: string | null = null;
     try {
       const linear = runtime.linearIngressService;
       const organizationId = linear?.getStatus().organizationId ?? null;
       if (linear && organizationId && TOPIC_ID.test(organizationId)) {
+        linearOrgId = organizationId;
         const linearTriggers = enabledLocalRules.flatMap((rule) =>
           (rule.triggers ?? []).filter((trigger) => typeof trigger?.type === "string" && trigger.type.startsWith("linear.")),
         );
@@ -609,23 +704,30 @@ export function eventWakeSubscriptions(
           topicFilters.set(`linear-account:${ownUser}`, "unfiltered");
         }
       }
-    } catch {
-      // A Linear status that can't be read asks for no wake.
+    } catch (error) {
+      // Not "no Linear here": a new list without it would drop the wakes the server holds.
+      rulesReadFailed = true;
+      logger?.warn("cloud.rest_save_linear_read_failed", { projectId: runtime.projectId, error: errorText(error) });
     }
 
+    const registeredHooks = new Set<string>();
+    let hooksReadFailed = false;
     if (ownUser) {
       try {
         const rows = runtime.db.all<{ hook_id: string }>(
           "select hook_id from automation_webhook_hooks where project_id = ? and relay_registered_at is not null",
           [runtime.projectId],
         );
-        const registeredHooks = new Set(rows.map((row) => row.hook_id).filter(Boolean));
+        for (const row of rows) {
+          const id = typeof row.hook_id === "string" ? row.hook_id.trim().toLowerCase() : "";
+          if (id) registeredHooks.add(id);
+        }
         if (registeredHooks.size > 0) {
           const webhookTriggers = enabledLocalRules.flatMap((rule) =>
             (rule.triggers ?? []).filter((trigger) =>
               trigger?.type === "webhook"
               && typeof trigger.webhook?.hookId === "string"
-              && registeredHooks.has(trigger.webhook.hookId),
+              && registeredHooks.has(trigger.webhook.hookId.trim().toLowerCase()),
             ),
           );
           if (webhookTriggers.length > 0) {
@@ -635,12 +737,133 @@ export function eventWakeSubscriptions(
           }
         }
       } catch {
-        // No webhook table yet: no hook to wake for.
+        // It matters only to a rule or a wait on a webhook: the server then keeps its last list.
+        hooksReadFailed = true;
+        if (enabledLocalRules.some((rule) => rule.triggers?.some((trigger) => trigger?.type === "webhook" && trigger.webhook?.hookId))) {
+          rulesReadFailed = true;
+          logger?.warn("cloud.rest_save_hooks_read_failed", { projectId: runtime.projectId });
+        }
       }
+    }
+
+    // One-shot chat event waits: always filtered per topic, never introducing an unfiltered fallback.
+    let rawWaitFilters: readonly RoutineEventFilter[] = [];
+    try {
+      const waitProvider = runtime.agentChatService as (typeof runtime.agentChatService & EventWaitFilterProvider) | null | undefined;
+      const candidate = waitProvider?.eventWaitFilters?.();
+      rawWaitFilters = Array.isArray(candidate) ? candidate : [];
+    } catch (error) {
+      rulesReadFailed = true;
+      logger?.warn("cloud.rest_save_event_waits_read_failed", {
+        projectId: runtime.projectId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      rawWaitFilters = [];
+    }
+
+    for (const rawWait of rawWaitFilters) {
+      const parsed = parseWaitFilter(rawWait);
+      if (!parsed) {
+        waitsUncovered = true;
+        logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_filter" });
+        continue;
+      }
+      const { base, numbers } = parsed;
+      let targetTopic: string | null = null;
+      if (base.type.startsWith("github.") || base.type === "github-webhook") {
+        const repo = exactGithubRepo(base.repo);
+        if (!repo) {
+          waitsUncovered = true;
+          logger?.warn("cloud.rest_save_event_wait_skipped", { projectId: runtime.projectId, reason: "invalid_github_repo", type: base.type });
+          continue;
+        }
+        const [owner, name] = repo.split("/");
+        const current = canonicalGithubRepoHere({ owner, name });
+        base.repo = `${current.owner}/${current.name}`.toLowerCase();
+        targetTopic = `github-repo:${base.repo}`;
+      } else if (base.type.startsWith("linear.") && !base.type.startsWith("linear.agent_")) {
+        if (!linearOrgId) { waitsUncovered = true; continue; }
+        targetTopic = `linear-org:${linearOrgId}`;
+      } else if (base.type === "webhook") {
+        if (!ownUser || !base.webhook?.hookId || !registeredHooks.has(base.webhook.hookId)) {
+          waitsUncovered = true;
+          if (hooksReadFailed) rulesReadFailed = true;
+          continue;
+        }
+        targetTopic = `hooks-account:${ownUser}`;
+      } else {
+        waitsUncovered = true;
+        continue;
+      }
+      const bucket = waitFiltersByTopic.get(targetTopic) ?? [];
+      bucket.push({ base, numbers });
+      waitFiltersByTopic.set(targetTopic, bucket);
     }
   }
 
-  const sortedTopics = [...topics].sort().slice(0, MAX_EVENT_WAKE_TOPICS);
+  if (ownUser && textsHookId) {
+    const hookTopic = `hooks-account:${ownUser}`;
+    topics.add(hookTopic);
+    recordFilters(hookTopic, [{ type: "webhook", webhook: { hookId: textsHookId } }]);
+  }
+
+  const savedTopics = new Set(topics);
+  // Merge wait filters per topic: coalesce `numbers` across identical bases, chunk to
+  // `ROUTINE_EVENT_NUMBERS_MAX`. Waits have their own bounded filter list on
+  // the wire, so adding a saved rule never evicts an admitted wait.
+  for (const [topic, entries] of waitFiltersByTopic) {
+    const existing = topicFilters.get(topic);
+    const list = existing === "unfiltered" ? typeOnlyFilters(topicTriggers.get(topic) ?? []) : [...(existing ?? [])];
+    if (!list) {
+      // The topic still wakes for every event, but without a wait's retries or its exception to the cooldown.
+      waitsUncovered = true;
+      continue;
+    }
+
+    const byBase = new Map<string, { base: RoutineEventFilter; anyNumber: boolean; numbers: Set<number> }>();
+    for (const entry of entries) {
+      const baseKey = JSON.stringify(entry.base);
+      let group = byBase.get(baseKey);
+      if (!group) {
+        group = { base: entry.base, anyNumber: false, numbers: new Set<number>() };
+        byBase.set(baseKey, group);
+      }
+      if (entry.numbers === null) {
+        group.anyNumber = true;
+      } else if (!group.anyNumber) {
+        for (const num of entry.numbers) group.numbers.add(num);
+      }
+    }
+
+    const emitted: RoutineEventFilter[] = [];
+    for (const baseKey of [...byBase.keys()].sort()) {
+      const group = byBase.get(baseKey)!;
+      if (group.anyNumber) {
+        emitted.push(group.base);
+      } else {
+        const sortedNumbers = [...group.numbers].sort((a, b) => a - b);
+        for (let offset = 0; offset < sortedNumbers.length; offset += ROUTINE_EVENT_NUMBERS_MAX) {
+          emitted.push({ ...group.base, numbers: sortedNumbers.slice(offset, offset + ROUTINE_EVENT_NUMBERS_MAX) });
+        }
+      }
+    }
+
+    list.push(...emitted.slice(0, ROUTINE_EVENT_FILTERS_PER_TOPIC));
+    if (emitted.length > ROUTINE_EVENT_FILTERS_PER_TOPIC) {
+      waitsUncovered = true;
+      logger?.warn("cloud.rest_save_event_wait_filters_capped", {
+        topicKind: topic.slice(0, topic.indexOf(":")),
+        limit: ROUTINE_EVENT_FILTERS_PER_TOPIC,
+      });
+    }
+    if (list.length > 0) {
+      topics.add(topic);
+      topicFilters.set(topic, list);
+    }
+  }
+
+  const sortedTopics = [...[...savedTopics].sort(), ...[...topics].filter(topic => !savedTopics.has(topic)).sort()]
+    .slice(0, MAX_EVENT_WAKE_TOPICS).sort();
   const filters: Record<string, RoutineEventFilter[]> = {};
   for (const topic of sortedTopics) {
     const entry = topicFilters.get(topic);
@@ -648,7 +871,12 @@ export function eventWakeSubscriptions(
       filters[topic] = entry;
     }
   }
-  return { topics: sortedTopics, filters, ...(rulesReadFailed ? { rulesReadFailed: true } : {}) };
+  if ([...waitFiltersByTopic.keys()].some(topic => !sortedTopics.includes(topic))) waitsUncovered = true;
+  return {
+    topics: sortedTopics, filters,
+    ...(rulesReadFailed ? { rulesReadFailed: true } : {}),
+    ...(waitsUncovered ? { waitsUncovered: true } : {}),
+  };
 }
 
 /** Sorted topic names only, kept for callers and tests that inspect the topic list. */
@@ -678,6 +906,15 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   const { logger, instanceId } = deps;
   const statePath = path.join(deps.adeHome, "cloud", STATE_FILE);
   let queue: Promise<unknown> = Promise.resolve();
+  const setCoverageProblem = (runtimes: readonly AdeRuntime[], message: string | null) => {
+    for (const runtime of runtimes) {
+      try {
+        runtime.automationService?.eventWaits?.setCloudCoverageProblem?.(message);
+      } catch {
+        logger.warn("cloud.rest_save_wait_status_failed", { projectId: runtime.projectId });
+      }
+    }
+  };
 
   const readState = (machineKey: string): RestSaveState => {
     try {
@@ -691,12 +928,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           git: parsed.git ?? {},
           capsules: parsed.capsules ?? {},
           eventWakes: Array.isArray(parsed.eventWakes) ? parsed.eventWakes : null,
+          eventWakesDigest: typeof parsed.eventWakesDigest === "string" ? parsed.eventWakesDigest : null,
           prWakes: typeof parsed.prWakes === "number" ? parsed.prWakes : null,
           subagents: parsed.subagents ?? {},
           subagentScans: parsed.subagentScans ?? {},
           proofs: parsed.proofs ?? {},
           proofScans: parsed.proofScans ?? {},
           mentions: parsed.mentions ?? {},
+          mentionModels: parsed.mentionModels ?? {},
         };
       }
     } catch {
@@ -704,14 +943,17 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     }
     return emptyState(machineKey);
   };
-  const writeState = (state: RestSaveState): void => {
+  /** False when it could not be written: the disk still holds the last state. */
+  const writeState = (state: RestSaveState): boolean => {
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       const temp = `${statePath}.${process.pid}.tmp`;
       fs.writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
       fs.renameSync(temp, statePath);
+      return true;
     } catch (error) {
       logger.warn("cloud.rest_save_state_write_failed", { error: error instanceof Error ? error.name : "unknown" });
+      return false;
     }
   };
 
@@ -722,16 +964,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const api = await deps.api().catch(() => null);
     const machineKey = deps.machineKey();
     if (!api || !machineKey || !instanceId) {
+      const open = await deps.openRuntimes().catch(() => []);
+      setCoverageProblem(open.flatMap(entry => entry ? [entry.runtime] : []), "Cloud could not register event wakes. Check this computer’s sign-in before it sleeps.");
       return { ...report, ok: false, error: !api ? "not_signed_in" : "no_machine_key" };
     }
     const state = readState(machineKey);
-    const open = await deps.openRuntimes();
+    const projects = await deps.openRuntimes();
+    const open = projects.filter(entry => entry !== null);
+    const partial = open.length !== projects.length;
+    if (partial) logger.warn("cloud.rest_save_projects_unavailable", { missing: projects.length - open.length });
     const runtimes = open.map((entry) => entry.runtime);
     const registryIdOf = new Map(open.map((entry) => [entry.runtime, entry.projectId]));
 
     // 1. The chats' last parts, before anything else: they are what a person reads first.
     const flushMs = Math.max(2_000, Math.min(45_000, Math.floor((deadline - Date.now()) / 3)));
-    await deps.flushChats(flushMs).catch((error: unknown) => {
+    if (!options.backupsOnly) await deps.flushChats(flushMs).catch((error: unknown) => {
       logger.warn("cloud.rest_save_chats_failed", { error: errorText(error) });
     });
 
@@ -749,6 +996,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         return null;
       });
     }
+    if (options.backupsOnly) return report;
 
     const projectKeyOf = new Map<AdeRuntime, string | null>();
     const projectKey = (runtime: AdeRuntime): string | null => {
@@ -782,6 +1030,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // Undefined: unknown (the lane list could not be read), never "no color".
     const laneColorOf = async (runtime: AdeRuntime, laneId: string | null | undefined): Promise<string | null | undefined> => {
       if (!laneId) return null;
+      const shown = cloudLaneOfMainCheckout(runtime.laneService, laneId);
+      if (shown) return cloudLaneColorOf(shown.color);
       const lanes = await runtimeLanes(runtime);
       return lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === laneId)?.color) : undefined;
     };
@@ -825,8 +1075,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const previousMark = state.sessions[row.id];
         if (knownColor === undefined && previousMark === undefined) return;
         const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
+        // A session in the main checkout is saved under the lane this computer holds.
+        const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
+        // Its pin, snooze, settle and name can change with no new text; a row with none keeps the mark it had.
+        const set = JSON.stringify({
+          pinned: row.pinned || undefined,
+          snoozedUntil: row.snoozedUntil || undefined,
+          settledAt: row.settledAt || undefined,
+          title: row.manuallyNamed ? row.title : undefined,
+          laneId: shownLane?.id,
+          laneName: shownLane?.name,
+        });
+        const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
-        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${row.status}${laneColor ? `|${laneColor}` : ""}`;
+        const markEnd = `${row.status}${marks}${laneColor ? `|${laneColor}` : ""}`;
+        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${markEnd}`;
         if (state.sessions[row.id] === mark) return;
         let snapshot: string | null = null;
         let snapshotReadFailed = false;
@@ -842,7 +1105,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         // If reading the snapshot failed (e.g., mid-write torn JSON), omit its mtime from the
         // stored mark so the next rest-save retries reading the snapshot once it settles.
         const storedMark = snapshotReadFailed
-          ? `${window?.endOffset ?? "none"}||${row.status}${laneColor ? `|${laneColor}` : ""}`
+          ? `${window?.endOffset ?? "none"}||${markEnd}`
           : mark;
         let format: "text" | "xterm" = "text";
         let text: string;
@@ -863,8 +1126,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowInput: CloudSessionRowInput = {
           kind: isCli ? "cli" : "shell",
           title: redactSecrets(row.title ?? "").slice(0, 300) || null,
-          laneId: row.laneId ?? null,
-          laneName: redactSecrets(row.laneName ?? "").slice(0, 200) || null,
+          laneId: shownLane?.id ?? row.laneId ?? null,
+          laneName: redactSecrets(shownLane?.name ?? row.laneName ?? "").slice(0, 200) || null,
           toolType: isCli ? row.toolType ?? null : null,
           projectKey: projectKey(runtime),
           projectId: registryIdOf.get(runtime) ?? runtime.projectId,
@@ -872,8 +1135,18 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           status: row.status ?? null,
           lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
           laneColor,
+          pinned: row.pinned === true,
+          snoozedUntil: row.snoozedUntil ?? null,
+          settledAt: row.settledAt ?? null,
         };
+        // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
+        const deleted = () => !runtime.sessionService.get(row.id);
+        if (deleted()) return;
         await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
+        if (deleted()) {
+          await api.deleteSavedSession(machineKey, row.id);
+          return;
+        }
         state.sessions[row.id] = storedMark;
         report.sessions += 1;
       } catch (error) {
@@ -917,7 +1190,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const read = await withinMs(chat.listMentionSnapshotRows(), timeLeft());
+          const [read, modelsNow] = await Promise.all([
+            withinMs(chat.listMentionSnapshotRows(), timeLeft()),
+            withinMs(chat.listMentionSnapshotModels().then((list) => (
+              // No agent was asked for its models since the start, so agents' own are missing: a whole list saved before says more.
+              list.mayLackSome && state.mentionModels?.[key]?.truncated === false ? null : savedMentionModels(list)
+            )).catch((error: unknown) => {
+              logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
+              return null;
+            }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
+          ]);
+          if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
+          // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
+          // The last list is older than this save, so it says so too, and takes no newer list's place.
+          const kept = state.mentionModels?.[key];
+          const models = modelsNow ?? (kept ? { ...kept, truncated: true } : null);
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;
@@ -935,7 +1222,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, models });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;
@@ -951,6 +1238,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // 4. Capsules, at every save: a chat's history only, when it changed since its last capsule.
     const capsuleTasks: Array<() => Promise<void>> = [];
+    // One history is unpacked and redacted at a time: four large ones at once would each hold
+    // their text in memory, and give the rest of the computer a quarter of the pauses.
+    let lastRedaction: Promise<unknown> = Promise.resolve();
+    const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+      const run = lastRedaction.then(work);
+      lastRedaction = run.catch(() => undefined);
+      return run;
+    };
     for (const runtime of runtimes) {
       const chat = runtime.agentChatService;
       if (!chat) continue;
@@ -1015,7 +1310,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The restore reads the FULL saved transcript, so the capsule leaves out its own newest-3-MiB copy.
             // It keeps where that copy ends: a restore never resumes from a capsule older than the transcript.
             const { transcriptEnvelopes, ...raw } = capsule;
-            const kept = redactCapsuleHistory(raw);
+            // Asked again when its turn comes: work, or the end of the time, stops the histories still waiting.
+            const kept = await inTurn(async () => (
+              idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
+            ));
+            if (kept === undefined) {
+              report.skipped += 1;
+              return;
+            }
             if (!kept) {
               // Grew past its cap with the redaction: the restore replays the transcript.
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, redacted: true });
@@ -1024,7 +1326,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               return;
             }
             const transcriptEnd = isChat ? capsuleTranscriptEnd(transcriptEnvelopes) : null;
-            const bytes = gzipSync(Buffer.from(JSON.stringify({ v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}) }), "utf8"));
+            const bytes = await gzip(Buffer.from(JSON.stringify({ v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}) }), "utf8"));
             const parts = splitCapsule(bytes);
             if (!parts) {
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, bytes: bytes.byteLength });
@@ -1101,7 +1403,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                 }
                 const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => null);
                 if (!messages?.length) continue;
-                const chatId = subagentCopyId(row.id, sub.agentId);
+                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
                 if (state.subagents![chatId] === mark) continue;
                 const copy = subagentCopyText(chatId, messages);
@@ -1135,31 +1437,51 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       logger,
     });
 
-    // Git first (small), then capsules (what a continue needs), then the copies and subagents. The chats'
-    // proof is optional: it gets only the time left after all of them, so a conversion never starves a save.
-    const notStarted = await runLimited([...gitTasks, ...mentionTasks, ...capsuleTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
+    // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
+    // the copies and subagents. The chats' proof is optional: it gets only the time left after all of them, so a
+    // conversion never starves a save.
+    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
       + await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) {
-      const { topics, filters, rulesReadFailed } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
-      const digest = JSON.stringify({ topics, filters });
-      const same = state.eventWakesDigest === digest;
+      const { topics, filters, rulesReadFailed, waitsUncovered } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger, deps.textsHookId?.());
+      if (waitsUncovered) logger.warn("cloud.rest_save_wait_capacity_changed", { topicCount: topics.length });
+      // A previous brain cached requests without checking the response. The computer's id is part of
+      // it: a move or a copy forks the disk with its machine key, and the new computer has no list yet.
+      const digest = JSON.stringify({ version: 2, instanceId, topics, filters });
+      let confirmed = state.eventWakesDigest === digest;
+      // On disk before the server changes: a brain stopped before this save ends must not trust the old list.
+      // When that can't be written, the server keeps the list the disk names.
+      const forgetInstalled = (): boolean => {
+        if (state.eventWakes == null && state.eventWakesDigest == null) return true;
+        state.eventWakes = null;
+        state.eventWakesDigest = null;
+        return writeState(state);
+      };
       // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
-      if (!same && !rulesReadFailed) {
+      if (!confirmed && !partial && !rulesReadFailed && forgetInstalled()) {
+        // One attempt per natural rest save. Failure never starts a timer,
+        // keeps the computer awake, or falls back to an unfiltered topic.
         try {
-          // An older server (null) has no event wakes: it is not asked again for the same list.
-          await api.putEventWakes(instanceId, topics, filters);
-          state.eventWakes = topics;
-          state.eventWakesDigest = digest;
-        } catch (error) {
-          // The server may have stored part of the list (a Linear workspace it couldn't match yet),
-          // so no list counts as sent: the next rest sends this one, or an earlier one, again.
-          state.eventWakes = null;
-          state.eventWakesDigest = null;
-          logger.warn("cloud.rest_save_event_wakes_failed", { error: errorText(error) });
+          const response = await api.putEventWakes(instanceId, topics, filters);
+          const installed = Array.isArray(response?.topics) ? response.topics : null;
+          const needsWaitSupport = Object.values(filters).some(list => list.some(filter => filter.waitUntil));
+          confirmed = installed !== null && installed.length === topics.length && topics.every(topic => installed.includes(topic))
+            && (!needsWaitSupport || response?.waitFilterVersion === 1);
+          if (confirmed) {
+            state.eventWakes = topics;
+            state.eventWakesDigest = digest;
+          } else {
+            logger.warn("cloud.rest_save_event_wakes_unconfirmed", { requested: topics.length, accepted: installed?.length ?? 0 });
+          }
+        } catch {
+          logger.warn("cloud.rest_save_event_wakes_failed");
         }
       }
+      setCoverageProblem(runtimes, partial || waitsUncovered || rulesReadFailed || !confirmed
+        ? "Cloud could not confirm all event wakes. Some waits may miss events while this computer sleeps. Check connections and active waits."
+        : null);
     }
     // 6. The open PRs this computer waits on (`daex prs watch`, `daex prs ship`): the server
     // watches them while it rests and wakes it on news. The whole list at every rest, so the
@@ -1170,7 +1492,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       const { watches, capped } = restPrWakeWatches(reads.flatMap((read) => read.watches));
       const timeLeft = () => deadline - Date.now();
       let serverWatched = false;
-      if (reads.some((read) => read.failed)) {
+      if (partial || reads.some((read) => read.failed)) {
         // A part of the list is unknown: sending the rest would drop the server's rows
         // for the PRs that could not be read. The server keeps its last list; the
         // computer wakes itself for what it can read until the next rest sends a whole one.
@@ -1238,7 +1560,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const machineKey = deps.machineKey();
     if (!api || !machineKey || !instanceId || chatIds.length === 0) return 0;
     const state = readState(machineKey);
-    const open = await deps.openRuntimes();
+    const open = (await deps.openRuntimes()).filter(entry => entry !== null);
     const proof = buildChatProofTasks({
       runtimes: open.map((entry) => entry.runtime),
       savedChats: deps.savedChats?.() ?? null,

@@ -14,8 +14,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
   and physical iPhone availability. Plan always runs on this computer
-  (--here is accepted and changes nothing) and lists remote targets. Put
-  --machine on the action, or --here to run the action on this Mac once.
+  and lists remote targets. On preview and test plans, --target <machine|here>
+  (alias --machine) selects a free, ready Mac for this run. Other choices
+  require a card. The plan itself always runs here.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
@@ -140,9 +141,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   and warns on stderr when they differ or either side has uncommitted or
   untracked changes. --code fresh throws away changes made there. A cold build waits as long
   as it would here and prints "still running" lines to stderr meanwhile.
-  --clone sets this repo up there first. The simulator session there is let
-  go when this chat's turn ends (the device stays on). daex devices use
-  ios@<name> sends every apple command there with no flag.
+  --clone reuses or copies a GitHub or DAEX private repo on the target Mac.
+  Use --clone-dir <path> for a parent there or omit it for the default Projects
+  folder. --machine-project <name|id> picks the repo. --project picks the Xcode project.
+  The simulator session ends with this chat's turn (the device stays on).
+  daex devices use ios@<name> sends every apple command there with no flag.
 
   Flags:
     --device, --udid <id>       Simulator device.
@@ -210,6 +213,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Stops live view state, releases the drawer session, and clears related simulator work.
   The device stays on. To power the lane's device off, use "apple stop".
+  The answer lists what still uses the device (a recording, a live view someone
+  watches, a test, a build, a lease) and what ends each one.
   Aliases: teardown, end, end-session.
 
   Shutdown carries the caller's chat session ($DAEX_CHAT_SESSION_ID or
@@ -453,13 +458,15 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   tap: `${ADE_BANNER}
   iOS Simulator: tap
 
-  Sends a tap when simulator controls are available.
+  Sends a coordinate tap when simulator controls are available.
+  To tap by label, use daex apple tap-element --label "Continue".
 
     $ daex apple tap --x 120 --y 420 --text
     $ daex apple tap 120 420 --text
 
   Flags:
     --x <n> --y <n>        Required point coordinates.
+    --count <1..3>         Tap count in one round-trip (e.g. 2 for double-tap).
     --device, --udid <id>  Simulator device.
 `,
   "long-press": `${ADE_BANNER}
@@ -906,6 +913,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   Flags:
     --hold-ms <n>          Hold the press this long: a long press (100-5000).
+    --count <1..3>         Tap count in one round-trip (e.g. 2 for double-tap).
     Same element query as "find-element": --ref, --identifier, --label, --text,
     --role, --index, --device, --lane, --project.
 `,
@@ -920,7 +928,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple fill --label Email "ada@example.com" --text
 
   Flags:
-    --value <text>         Text to type; a positional value works too.
+    --value <text>         Text to type. Pass --value "" to clear the field (requires focus).
     --no-focus             Type without tapping the field first.
     Same element query as "find-element": --ref, --identifier, --label, --text,
     --role, --index, --device, --lane, --project.
@@ -979,8 +987,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Apple device: device-create
 
   Makes a new, empty device for this lane from an installed runtime. Nothing
-  is copied from another simulator. Defaults: the newest installed iOS runtime,
-  and the device type this project used last, else the newest iPhone.
+  is copied from another simulator. Defaults: the model chosen for this
+  project (Settings or the plan card), else the device type it used last, on
+  the newest installed iOS runtime that runs it; else the newest iOS runtime
+  and its newest iPhone. --device-type is for this device only.
   ${BRAND.NAME} deletes the device, and all its data, when the lane is archived or
   deleted. Never downloads a runtime: APPLE_NO_INSTALLED_SIMULATORS when none
   is installed, APPLE_RUNTIME_NOT_INSTALLED when the one you named is not.
@@ -1001,7 +1011,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --extra                      An extra device; the lane keeps its own.
     --runtime <id|name>          Runtime, e.g. "iOS 26.3".
-    --device-type, --model <id|name>  Device type, e.g. "iPhone 17 Pro".
+    --device-type, --model <id|name>  Use --device-type "iPhone Duo" for the foldable. Lane names do not select a model.
     --from, --simulator <id>     Copy this installed simulator's model and runtime (not its data).
     --name <name>                Device name; defaults to "DAEX · <lane>".
     --lane, --lane-id <id>       Lane that will own the device.
@@ -1039,7 +1049,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   failing test with its file, line and message, xcodebuild's own failure lines
   as it printed them, then the log and result bundle paths. --json carries the
   same list as failures: [{test, file, line, message}]; an XCTest name there
-  (ADETests/SyncTests/testX) is what --only takes.
+  (ADETests/SyncTests/testX) is what --only takes. A test that crashes counts
+  as failed; --json names each one in crashedTests.
 
     $ daex apple test --scheme ${BRAND.NAME} --text
     $ daex apple test --target <id> --only ADETests/SyncTests --text
@@ -1082,6 +1093,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
     $ daex apple start --text
     $ daex apple start --udid <udid> --text
+    $ daex apple start --device-type "iPhone Duo" --text    Choose Duo explicitly, regardless of lane name
     $ daex apple start --runtime "iOS 26.3" --device-type "iPhone 17e" --text
 
   Flags:
@@ -1164,9 +1176,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   a ${BRAND.NAME} device becomes an extra in its place, an attached simulator is
   detached back to the user.
 
-  Refused (APPLE_LANE_DEVICE_BUSY) while the old device streams, records, runs
-  tests or a launch, or another chat holds the lane's lease; and while another
-  chat drives the lane's device, like stop.
+  Ends the old device's live view and this chat's automatic recording itself,
+  and says so. Refused (APPLE_LANE_DEVICE_BUSY) while tests, a launch, an
+  install, another recording or another chat's lease use the old device: the
+  error lists them all and what ends each. Also refused while another chat
+  drives the lane's device, like stop.
 
     $ daex apple device-promote --device <udid|name> --text
 
@@ -1195,6 +1209,13 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --ignore-ownership     Delete even while another chat is driving it. Ask first.
     --chat-session <id>    Caller chat session; defaults to $DAEX_CHAT_SESSION_ID.
     --lane, --lane-id <id> Lane whose device to delete.
+`,
+  "record-status": `${ADE_BANNER}
+  Apple device: record-status
+
+  Shows the lane's active recording and its mode without starting or stopping it.
+
+    $ daex apple record-status --lane <lane> --text
 `,
   "record-start": `${ADE_BANNER}
   Apple device: record-start
@@ -1554,9 +1575,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   TestFlight. Needs a Mac: this one, --machine "<Mac>", or --machine cloud.
 
     $ daex apple release --dry-run --text        Check project, key and plan; builds nothing
-    $ daex apple release --text                  Archive, sign and upload
+    $ daex apple release --upload --text         Archive, sign and upload
     $ daex apple release --export-only --text    Signed .ipa only, no upload
-    $ daex apple release --machine cloud --text  On ${BRAND.CLOUD_NAME}
+    $ daex apple release --upload --machine cloud --text  On ${BRAND.CLOUD_NAME}
 
   Flags:
     --path <dir>           The app; --scheme, --workspace | --project, --configuration.
@@ -1564,6 +1585,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --out-dir <dir>        Where the exported .ipa goes (--export-only).
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
+
+  Choose --upload (alias --testflight), --export-only or --dry-run.
+  Use apple lease release to free a lease, apple shutdown to end the session,
+  or apple stop to power off the device.
 
   Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
   uploads source and requires the default ASC key on a paid plan. Cloud
@@ -1573,7 +1598,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   --team selects an ASC issuer. In cloud, --team is an alias for the
   Developer team ID. --machine cloud takes only --path, --scheme,
   --configuration, --xcode, --bundle-id, --team-id | --team, --build-number,
-  --clean, --dry-run and --testflight. Flags are checked before anything
+  --clean, --dry-run and --upload (alias --testflight). Flags are checked before anything
   else, on every OS.
 `,
   expo: `${ADE_BANNER}

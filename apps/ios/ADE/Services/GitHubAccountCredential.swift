@@ -108,6 +108,65 @@ enum GitHubAccountState: Equatable {
   var isConnected: Bool { login != nil }
 }
 
+/// Detects whether a user-facing error from a live PR, Issue, or Git action
+/// indicates missing/expired GitHub authentication so the screen can offer an
+/// inline Connect GitHub recovery button alongside Retry.
+func isGitHubAuthErrorMessage(_ message: String) -> Bool {
+  let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  guard !lower.isEmpty else { return false }
+  let directMarkers = [
+    "bad credentials",
+    "git_credential_missing",
+    "github_app_not_installed",
+    "gh auth login",
+    "could not read username for 'https://github.com'",
+    "terminal prompts disabled",
+    "remote: invalid username or token",
+    "remote: invalid username or password",
+    "http 401",
+    "status 401",
+    "401 unauthorized",
+    "missing github",
+    "no github credential",
+    "no github token",
+    "github connection ended",
+    "github is not connected",
+    "github not connected",
+  ]
+  if directMarkers.contains(where: { lower.contains($0) }) {
+    return true
+  }
+  let mentionsGitHub = lower.contains("github")
+    || lower.contains("gh cli")
+    || lower.contains("gh auth")
+    || lower.contains("gh_token")
+  let authMarkers = [
+    "not connected",
+    "not authenticated",
+    "unauthenticated",
+    "authentication failed",
+    "requires authentication",
+    "unauthorized",
+    "401",
+    "expired",
+    "reauth",
+    "reconnect",
+    "credential",
+    "access token",
+    "token is invalid",
+    "invalid token",
+    "token expired",
+    "sign in",
+    "sign-in",
+    "log in",
+    "login",
+  ]
+  if mentionsGitHub, authMarkers.contains(where: { lower.contains($0) }) {
+    return true
+  }
+  return false
+}
+
 /// Why no token: the same kinds as a direct read's error.
 enum GitHubAccountTokenFailure: Error, Equatable {
   case signedOut
@@ -623,7 +682,9 @@ final class GitHubAccountConnection: ObservableObject {
   }()
 
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
-  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto) async {
+  /// Pass `ephemeralSession: true` when switching accounts so Safari does not
+  /// immediately reuse cookies from the currently held GitHub account.
+  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto, ephemeralSession: Bool = false) async {
     guard !connecting else { return }
     connecting = true
     offersSignInInstead = false
@@ -657,7 +718,7 @@ final class GitHubAccountConnection: ObservableObject {
       authorizeURL = url
       start = decoded
     }
-    guard let callback = await presentWebSheet(url: authorizeURL) else {
+    guard let callback = await presentWebSheet(url: authorizeURL, ephemeralSession: ephemeralSession) else {
       // iOS would not open the GitHub page at all: nothing happened on GitHub.
       problem = "\(Brand.name) couldn't open GitHub. Try again."
       return
@@ -672,6 +733,12 @@ final class GitHubAccountConnection: ObservableObject {
       callback: parsed,
       wantsCloudLaunch: wantsCloudLaunch
     )
+  }
+
+  /// Opens a fresh private GitHub auth sheet so the person can sign in with a
+  /// different GitHub account (used when the current one is `too_new` or `used`).
+  func switchAccount(forCloudLaunch: Bool = false) async {
+    await connect(forCloudLaunch: forCloudLaunch, mode: .auto, ephemeralSession: true)
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
@@ -816,15 +883,15 @@ final class GitHubAccountConnection: ObservableObject {
 
   /// Nil when the sheet never opened (`start()` refused); else the callback,
   /// itself nil when the person closed the sheet first.
-  private func presentWebSheet(url: URL) async -> URL?? {
+  private func presentWebSheet(url: URL, ephemeralSession: Bool = false) async -> URL?? {
     defer { webSession = nil }
     return await withCheckedContinuation { (continuation: CheckedContinuation<URL??, Never>) in
       let once = WebAuthResumeOnce(continuation)
       let session = ASWebAuthenticationSession(url: url, callbackURLScheme: Self.clientScheme) { callbackURL, _ in
         once.resume(with: .success(callbackURL))
       }
-      // The person is usually signed in to GitHub in Safari already: reuse it.
-      session.prefersEphemeralWebBrowserSession = false
+      // Reuse Safari cookies for normal sign-in, but isolate when switching accounts.
+      session.prefersEphemeralWebBrowserSession = ephemeralSession
       session.presentationContextProvider = anchor
       webSession = session
       if !session.start() {

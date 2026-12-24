@@ -6,7 +6,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { type AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
-import { collectAdeDatabaseUsageStats } from "./usageStatsStore";
+import { collectAdeDatabaseUsageStats, collectDatabaseActivityDays } from "./usageStatsStore";
 
 const mockState = vi.hoisted(() => ({
   spawn: vi.fn(),
@@ -37,7 +37,7 @@ vi.mock("node:child_process", async () => {
         const code = isSecretRead && mockState.securitySecretExitCode !== null
           ? mockState.securitySecretExitCode
           : mockState.securityExitCode;
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), { stdout: stream(), stderr: stream(), pid: undefined, kill: () => true });
         const finish = () => {
           child.emit("exit", code);
@@ -53,8 +53,8 @@ vi.mock("node:child_process", async () => {
       if (args[0] === "/usr/bin/osascript") {
         mockState.osascriptCalls += 1;
         const verdict = mockState.keychainUnlockState;
-        const stdout = Object.assign(new EventEmitter(), { destroy: () => undefined });
-        const stderr = Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stdout = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
+        const stderr = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), { stdout, stderr, pid: undefined, kill: () => true });
         queueMicrotask(() => {
           stdout.emit("data", Buffer.from(`${verdict}\n`));
@@ -968,6 +968,35 @@ describe("createUsageTrackingService", () => {
       await vi.waitFor(() => expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toBeUndefined());
     } finally {
       release();
+      service.dispose();
+    }
+  });
+
+  it("polls no provider every project has off, and an unused Grok only on a person's Refresh", async () => {
+    // Nothing records a CLI run where tool downloads are off: still no request.
+    vi.stubEnv("ADE_DISABLE_TOOLS_FETCH", "1");
+    const dependencies = createFastDependencies();
+    const pollGrokUsage = vi.fn(async (_context?: UsageProviderPollContext) => ({
+      disposition: "not_signed_in" as const,
+      windows: [] as [],
+      errors: [] as [],
+    }));
+    const service = createUsageTrackingService({ logger: createLogger(), dependencies: { ...dependencies, pollGrokUsage } });
+    try {
+      service.attachProjectScope({ key: "a", disabledProviders: () => new Set(["codex", "claude"]) });
+      const scope = service.attachProjectScope({ key: "b", disabledProviders: () => new Set(["codex"]) });
+      scope.start();
+      // The home page shows limits by itself, and an account refresh runs unattended.
+      scope.noteQuotaDemand();
+      await scope.forceRefresh({ unattended: true });
+      expect(pollGrokUsage.mock.calls.length).toBeGreaterThan(0);
+      expect(pollGrokUsage.mock.calls.every(([context]) => context?.localOnly === true)).toBe(true);
+
+      await scope.forceRefresh();
+      expect(pollGrokUsage.mock.calls.at(-1)?.[0]?.localOnly).toBeUndefined();
+      expect(dependencies.pollClaudeUsage).toHaveBeenCalled();
+      expect(dependencies.pollCodexUsage).not.toHaveBeenCalled();
+    } finally {
       service.dispose();
     }
   });
@@ -2482,6 +2511,11 @@ describe("ADE database usage aggregation", () => {
        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ["lane-1", "project-1", "Stats", "worktree", "main", "ade-109", root, 0, "active", "2026-07-08T10:00:00.000Z"],
     );
+    // A chat copied from T3 Code keeps its old dates and is never use of DAEX.
+    db.run(
+      `insert into terminal_sessions(id, lane_id, title, status, started_at, ended_at, tool_type, chat_session_id, transcript_path)
+       values ('t3-copy', 'lane-1', 'Copy', 'completed', '2026-02-01T10:00:00.000Z', '2026-07-05T10:00:00.000Z', 't3-chat', 't3-copy', '/tmp/copy.jsonl')`,
+    );
     return db;
   }
 
@@ -2553,6 +2587,9 @@ describe("ADE database usage aggregation", () => {
     // The real delete still counts; the absorb is invisible on both sides.
     expect(stats?.summary.lanesDeleted).toBe(1);
     expect(stats?.summary.lanesCreated).toBe(2);
+    // Only what the tombstones hold: the copied chat adds nothing.
+    expect(stats?.summary).toMatchObject({ chatSessions: 3, longestSessionMs: 900_000, activeDays: 2 });
+    expect(collectDatabaseActivityDays(db, null)?.days).toEqual({ "2026-07-07": [3, 2, 4, 1] });
   });
 
   it("counts a fresh delete once when the operations row and the tombstone both survive", async () => {

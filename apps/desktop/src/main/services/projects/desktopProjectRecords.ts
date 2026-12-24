@@ -1,4 +1,5 @@
 import {
+  accountProjectIcon,
   isSendableProjectRecordValue,
   PROJECT_RECORD_ICON_KEY,
   PROJECT_RECORD_NO_ICON,
@@ -9,6 +10,8 @@ import {
   type ProjectRecordSendAnswer,
   type ProjectRecordSendOutcome,
 } from "../../../shared/projectRecord";
+import type { ProjectMetadataClient } from "./accountProjectMetadata";
+import type { AccountProjectView } from "../../../shared/accountProject";
 import type { ProjectIcon } from "../../../shared/types";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
 import { clearProjectIconOverride, resolveProjectIconOverridePath } from "./projectIconResolver";
@@ -28,8 +31,8 @@ import {
  *
  * The account settings store lives in the brain, so every read and write goes
  * through the `account_settings` bridge. When the brain has no store (a
- * `--no-sync` brain) or is not running, the rows go to the project's
- * `.ade/project-record.json` instead, as the brain does with sync off.
+ * `--no-sync` brain) or is not running, the rows go to `project-record.json`
+ * in the project's folder in DAEX's home, as the brain does with sync off.
  *
  * A choice the user makes while the store cannot take it (signed out, brain
  * down) is also kept there as pending. This machine shows the pending value,
@@ -76,6 +79,9 @@ async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | nul
 }
 
 export function createDesktopProjectRecords(args: {
+  metadata: ProjectMetadataClient;
+  linked(root: string): AccountProjectView | null;
+  thumbnail(root: string): string | null;
   accountSettings: AccountSettingsPort;
   /** The project's canonical origin URL (cheap: a cached git config read). */
   readOriginUrl: (projectRoot: string) => string | null;
@@ -198,6 +204,18 @@ export function createDesktopProjectRecords(args: {
      * icon once.
      */
     async resolveIcon(projectRoot: string, resolveLocal: LocalProjectIconResolver): Promise<ProjectIcon> {
+      const row = args.linked(projectRoot);
+      if (row) {
+        const icon = accountProjectIcon(row);
+        if (icon) return icon;
+        if (row.iconSource === "none") {
+          clearProjectIconOverride(projectRoot);
+          return resolveLocal({ ignoreOverride: true });
+        }
+        const url = args.thumbnail(projectRoot);
+        args.metadata.detect(row, url);
+        return url ? { dataUrl: url, sourcePath: null, mimeType: "image/png" } : resolveLocal({ ignoreOverride: false });
+      }
       const scope = scopeOf(projectRoot);
       const read = scope ? await readIcon(projectRoot, scope) : null;
       if (!scope || !read) return resolveLocal({ ignoreOverride: false });
@@ -219,8 +237,14 @@ export function createDesktopProjectRecords(args: {
       return resolveLocal({ ignoreOverride: false });
     },
 
-    /** After the user set this machine's icon: share it. Never throws; a copy that cannot be made is logged. */
-    async shareLocalIcon(projectRoot: string): Promise<void> {
+    async shareLocalIcon(projectRoot: string): Promise<ProjectIcon | undefined> {
+      const row = args.linked(projectRoot);
+      if (row) {
+        const iconDataUrl = args.thumbnail(projectRoot);
+        if (!iconDataUrl) throw new Error("Could not make a PNG thumbnail for this icon.");
+        const saved = await args.metadata.update(row, { iconSource: "custom", iconDataUrl });
+        return accountProjectIcon(saved) ?? undefined;
+      }
       const scope = scopeOf(projectRoot);
       if (!scope) return;
       try {
@@ -241,6 +265,12 @@ export function createDesktopProjectRecords(args: {
       removeLocal: () => ProjectIcon,
       resolveLocal: LocalProjectIconResolver,
     ): Promise<ProjectIcon> {
+      const row = args.linked(projectRoot);
+      if (row) {
+        await args.metadata.update(row, { iconSource: "none" });
+        clearProjectIconOverride(projectRoot);
+        return resolveLocal({ ignoreOverride: true });
+      }
       const scope = scopeOf(projectRoot);
       if (!scope) return removeLocal();
       await send(projectRoot, scope, PROJECT_RECORD_NO_ICON, "user");

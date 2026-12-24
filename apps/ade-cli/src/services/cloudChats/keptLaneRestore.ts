@@ -15,7 +15,8 @@
  * 2. **Chats.** Each saved chat and CLI of the lane whose copy is on a
  *    deleted computer comes back with its own id (`restoreCloudChat`): a
  *    chat's saved copy moves to this machine's key BEFORE it restores, so it
- *    never lists twice; a CLI's copy moves once it runs here.
+ *    never lists twice; a CLI's copy moves once it runs here. The saved
+ *    transcripts of a chat's subagents move with it and never become chats.
  * 3. **Cleanup.** Only when 1 and 2 worked for every chat, the kept-lane
  *    record is forgotten (`POST …/without-computer/:lane/moved`), which keeps
  *    everything that moved to this machine's key.
@@ -53,6 +54,7 @@ import type {
 } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_LANE_BRANCH_METADATA, cloudMachineLaneFactsOf } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { isRestingStatus } from "../../../../account-directory/src/cloud/plans";
@@ -67,9 +69,10 @@ import type {
 } from "../../../../desktop/src/shared/cloudKeptLaneRestore";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
+import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded } from "./cloudLaneBackup";
+import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -168,20 +171,26 @@ type LaneRow = {
   elsewhere: boolean;
 };
 
-/** The lane's saved chats and CLIs to bring back, newest first. */
+/** The saved transcript of one of the chats' subagents, not under this machine's key yet. */
+type SubagentCopy = Pick<LaneRow, "chatId" | "fromMachineKey">;
+
+/** The lane's saved chats and CLIs to bring back, newest first, and the transcripts their subagents left. */
 async function laneRows(
   api: CloudApiClient,
   machineKey: string,
   kept: CloudLaneWithoutComputer,
   hasSession: (sessionId: string) => Promise<boolean>,
   logger: Logger,
-): Promise<{ rows: LaneRow[]; complete: boolean }> {
+): Promise<{ rows: LaneRow[]; subagentCopies: SubagentCopy[]; complete: boolean }> {
   // The kept lane's own computer: gone, or (a preview of a release) asleep and about to go.
   const formerKey = kept.formerMachineKey?.toLowerCase() ?? null;
   const fromSource = (key: string, deleted: boolean) => deleted || key.toLowerCase() === formerKey;
   const chats = new Map<string, CloudChatRow>();
+  const subagents = new Map<string, CloudChatRow>();
   // False when a list ran past its page limit or the restore's cap: the rest come back on the next run.
   let complete = true;
+  // False when either list of chats ran past its page limit: a chat not in `chats` may still exist.
+  let everyChatListed = true;
   // Two lists of this lane: what is not on this machine yet, and what moved here already (here once its
   // session is). Each run moves rows from the first to the second, so a later run pages on to older rows.
   // Only the first holds the forget back: the forget keeps what moved here. An older server ignores the
@@ -189,16 +198,21 @@ async function laneRows(
   const scopes = [{ notMachineKey: machineKey, holdsForget: true }, { machineKey, holdsForget: false }];
   for (const { holdsForget, ...scope } of scopes) {
     let cursor: string | null = null;
-    for (let page = 0; page < LIST_PAGES; page += 1) {
+    for (let page = 0; page < LIST_PAGES;) {
       const listed = await api.savedChats({ ...scope, laneId: kept.laneId, limit: 500, cursor });
       for (const row of listed.chats) {
         if (row.laneId !== kept.laneId) continue;
-        const current = chats.get(row.chatId);
-        if (!current || row.updatedAt > current.updatedAt) chats.set(row.chatId, row);
+        // A subagent's transcript goes with its chat, never as a chat of its own.
+        const found = isNativeSubagentCopy(row) ? subagents : chats;
+        const current = found.get(row.chatId);
+        if (!current || row.updatedAt > current.updatedAt) found.set(row.chatId, row);
       }
       cursor = listed.nextCursor;
       if (!cursor) break;
+      // A page of nothing but subagents' transcripts doesn't count: their chats, older, may all be on later pages.
+      if (!listed.chats.length || !listed.chats.every(isNativeSubagentCopy)) page += 1;
     }
+    if (cursor) everyChatListed = false;
     if (cursor && holdsForget) complete = false;
   }
   // The keys of the lane's deleted computers: a CLI copy has no computer state of its own.
@@ -277,7 +291,11 @@ async function laneRows(
     }
     out.push(row);
   }
-  return { rows: out, complete };
+  const subagentCopies = [...subagents.values()]
+    // One whose chat is gone has nowhere to show: it goes with the lane's cleanup.
+    .filter((row) => row.parentChatId && (chats.has(row.parentChatId) || !everyChatListed) && !sameKey(row.machineKey, machineKey))
+    .map((row): SubagentCopy => ({ chatId: row.chatId, fromMachineKey: row.machineKey }));
+  return { rows: out, subagentCopies, complete };
 }
 
 const historyOf = (restoredWith: CloudChatRestoreResult["restoredWith"]): CloudKeptLaneRestoreHistory | null =>
@@ -448,7 +466,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       record.step = "chats";
       touch();
       // 2. Each chat. One that fails doesn't stop the others; any failure keeps the kept lane.
-      const { rows, complete } = await laneRows(api, machineKey, kept, project.hasSession, logger);
+      const { rows, subagentCopies, complete } = await laneRows(api, machineKey, kept, project.hasSession, logger);
       record.chats = rows.map((row) => ({ chatId: row.chatId, title: row.title, state: row.here ? "restored" : "pending", history: null, error: null }));
       touch();
       for (const [index, row] of rows.entries()) {
@@ -508,6 +526,18 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
         logger.warn("cloud.kept_lane_rows_left", { restoreId: record.restoreId, chats: record.chats.length });
         return;
       }
+      // The chats' subagents' transcripts, before the forget deletes what stayed under an old key: an older
+      // server leaves them there, a newer one moved them with their chat and answers "moved already".
+      await runWithConcurrency(subagentCopies, 4, async (sub) => {
+        try {
+          await api.moveSavedChat(sub.fromMachineKey, sub.chatId, { toMachineKey: machineKey });
+        } catch (error) {
+          logger.warn("cloud.kept_lane_subagent_move_failed", { restoreId: record.restoreId, error: errorText(error) });
+          // Refused: it is gone, saved here already, or on a computer that still has it. A retry would hear the same.
+          if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) return;
+          throw new Error(`${BRAND.NAME} couldn't move a subagent's saved transcript to this computer. The lane stays on ${BRAND.CLOUD_NAME} too: try again to go on.`);
+        }
+      });
       // 3. Everything is here: the kept lane goes, and what moved to this key stays.
       record.step = "cleanup";
       touch();
@@ -661,6 +691,7 @@ export type KeptLaneLanes = {
  * person's own) is used as it is. Otherwise the branch comes from GitHub,
  * else from the lane's backup (`prepareLaneBranchFromBackup`), and is
  * imported unpublished under the kept lane's id when that id is free here.
+ * The old computer's branches that no lane named come back beside it.
  */
 export async function restoreKeptLaneBranch(args: {
   api: CloudApiClient;
@@ -704,7 +735,9 @@ export async function restoreKeptLaneBranch(args: {
     worktreePath: lane.worktreePath,
     projectRoot,
     logger,
-  });
+  }).finally(() =>
+    // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+    restoreUnownedBranches({ api, instanceId: null, machineKey: args.machineKey, laneId: kept.laneId, formerMachineKey: kept.formerMachineKey, projectRoot, logger }));
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
   return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs" };
 }

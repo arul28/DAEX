@@ -50,7 +50,12 @@ is an account-answered lane (`FilesExplorer` `readOnlyReason`; see
 [README.md](./README.md#with-no-computer-awake)). Otherwise
 `viewerRegistry.tabIsTextEditable` decides: code, markdown Source and CSV Source
 edit when the full payload loaded; a partial streamed payload stays read-only
-so a truncated buffer is never saved.
+so a truncated buffer is never saved. Text that is not UTF-8 (UTF-16 from
+Windows PowerShell, a Windows-1252 CSV, damaged UTF-8) is shown decoded but
+stays read-only (`textDecoding`, kept across sync): writing it back as UTF-8
+would change bytes nobody touched. The host also refuses a text write over
+UTF-16 text (`refuseTextOverUtf16`), since an earlier DAEX build shows it as
+editable; a base64 write still replaces it on purpose.
 
 ## Explorer
 
@@ -98,6 +103,15 @@ can force `diff` or `conflict`.
 
 Follow-up chunks use `readFileRange` through `ViewerProps.files` (the pinned
 API), never `window.ade.files`.
+
+Every viewer draws inside `ViewerCrashBoundary`: a throw, or a lazy chunk that
+fails to load, shows a card with **Try again** in the pane, and a reload that
+brings new content resets it. Lazy loads go through `lib/retryableLoad.ts`, so a
+failed load is tried again rather than cached. CSV text parses inline when
+small, else in a module worker (`csvParse.ts`) whose every failure (load error,
+unreadable reply) settles and falls back to an inline parse. papaparse's own
+`worker: true` builds a sloppy-mode blob from minified code and never answers,
+so `check-repo-invariants.mjs` rejects it.
 
 ## Search and create prompt
 

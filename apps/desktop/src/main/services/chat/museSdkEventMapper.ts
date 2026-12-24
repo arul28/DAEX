@@ -28,6 +28,7 @@ import type {
   TurnRetryScheduledParams,
 } from "@muse-code/sdk/dist/src/msp.js";
 import { BRAND } from "../../../shared/brand";
+import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { isRecord } from "../shared/utils";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import {
@@ -57,6 +58,8 @@ export type MuseEventMapperState = {
   commandByItemId: Map<string, string>;
   /** Muse's narration-or-answer label per agent message (deltas carry only the id). */
   phaseByItemId: Map<string, NonNullable<TextEvent["phase"]>>;
+  /** Muse's own id for a helper, per item (deltas carry only the item's id). */
+  subagentByItemId: Map<string, string>;
   /** Items that already emitted their start event. */
   startedItemIds: Set<string>;
   /** Subagent items that already announced themselves. */
@@ -131,6 +134,7 @@ export function createMuseEventMapperState(): MuseEventMapperState {
     toolItemByCallId: new Map(),
     commandByItemId: new Map(),
     phaseByItemId: new Map(),
+    subagentByItemId: new Map(),
     startedItemIds: new Set(),
     announcedSubagents: new Set(),
     turnUsage: null,
@@ -323,6 +327,15 @@ function noteItemFacts(item: Item, state: MuseEventMapperState): void {
     const phase = museTextPhase(item.messagePhase);
     if (phase) state.phaseByItemId.set(item.itemId, phase);
   }
+  if ((item.kind === "subagent" || item.kind === "workflow") && item.subagentId) {
+    state.subagentByItemId.set(item.itemId, item.subagentId);
+  }
+}
+
+/** The helper's own id, on every event of its row: an event without it would open a second one. */
+function subagentIdOf(state: MuseEventMapperState, itemId: string): { agentId?: string } {
+  const agentId = state.subagentByItemId.get(itemId);
+  return agentId ? { agentId } : {};
 }
 
 function textPhaseOf(state: MuseEventMapperState, itemId: string): { phase?: NonNullable<TextEvent["phase"]> } {
@@ -443,10 +456,12 @@ function mapSettledOnlyItem(
       const tool = target ? state.toolByItemId.get(target) : undefined;
       if (target && tool && !isMuseShellTool(tool)) {
         const status = terminalStatus(done.terminalStatus);
+        const mcp = parseMcpToolName(tool);
         return [{
           type: "tool_result",
           tool,
           result: done.output,
+          ...(mcp ? { mcp } : {}),
           itemId: target,
           ...turn,
           status: status === "running" ? "completed" : status,
@@ -480,10 +495,12 @@ function mapSettledOnlyItem(
         }];
       }
       const status = terminalStatus(body.status);
+      const mcp = parseMcpToolName(tool);
       return [{
         type: "tool_result",
         tool,
         result: body.resultSummary,
+        ...(mcp ? { mcp } : {}),
         itemId: target,
         ...turn,
         status: status === "running" ? "completed" : status,
@@ -535,9 +552,10 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
           : WEB_TOOLS.has(tool)
             ? "web_searching" as const
             : "tool_calling" as const;
+      const mcp = parseMcpToolName(tool);
       return [
         { type: "activity", activity, detail: item.displayLabel?.active?.trim() || museEditPath(args) || tool, ...(turnId ? { turnId } : {}) },
-        { type: "tool_call", tool, args, itemId, ...(turnId ? { turnId } : {}) },
+        { type: "tool_call", tool, args, ...(mcp ? { mcp } : {}), itemId, ...(turnId ? { turnId } : {}) },
       ];
     }
     case "webSearch":
@@ -565,7 +583,7 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
       return [{
         type: "subagent_started",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.childSessionId ? { providerSessionId: item.childSessionId } : {}),
         ...(item.role ? { agentType: item.role } : {}),
@@ -670,12 +688,14 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
           status: commandStatus(item.status),
         }];
       }
+      const mcp = parseMcpToolName(tool);
       return [
         ...started,
         {
           type: "tool_result",
           tool,
           result: failure,
+          ...(mcp ? { mcp } : {}),
           itemId,
           ...(turnId ? { turnId } : {}),
           status: status === "running" ? "completed" : status,
@@ -718,7 +738,7 @@ export function mapItemCompleted(item: Item, context: MuseMapContext, state: Mus
       events.push({
         type: "subagent_result",
         taskId: itemId,
-        ...(item.subagentId ? { agentId: item.subagentId } : {}),
+        ...subagentIdOf(state, itemId),
         provider: "muse",
         ...(item.role ? { agentType: item.role } : {}),
         status: subagentResultStatus(item.status),
@@ -814,6 +834,7 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
     return [{
       type: "subagent_progress",
       taskId: itemId,
+      ...subagentIdOf(state, itemId),
       provider: "muse",
       summary: params.delta,
       ...(turnId ? { turnId } : {}),
@@ -874,11 +895,14 @@ export function mapMuseNotification(
       if (typeof item.turnId === "string" && item.turnId) state.turnByItemId.set(item.itemId, item.turnId);
       if (item.kind === "toolCall" && item.tool) state.toolByItemId.set(item.itemId, item.tool);
       noteItemFacts(item, state);
-      if (notification.method === "item/updated" || state.startedItemIds.has(item.itemId)) {
-        if ((item.kind === "subagent" || item.kind === "workflow") && item.statusLine) {
+      const helper = item.kind === "subagent" || item.kind === "workflow";
+      // An update can be the first word of a helper that started before this view opened: that opens its row.
+      if (state.startedItemIds.has(item.itemId) || (notification.method === "item/updated" && !helper)) {
+        if (helper && item.statusLine) {
           return [{
             type: "subagent_progress",
             taskId: item.itemId,
+            ...subagentIdOf(state, item.itemId),
             provider: "muse",
             summary: item.statusLine,
             ...(item.turnId ? { turnId: item.turnId } : {}),

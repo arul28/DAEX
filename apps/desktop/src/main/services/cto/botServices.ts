@@ -120,7 +120,7 @@ export function botMemoryRoot(botsStateDir: string, botId: BotId): string {
 /** The thread hooks the account copy needs from the chat service, for this scout's chat. */
 export type BotCopyChatHooks = Pick<
   CtoAccountCopyServiceArgs,
-  "readSources" | "replaceRoutines" | "importConversation" | "startFreshThread" | "threadIsBusy" | "onMoveLanded"
+  "readSources" | "replaceRoutines" | "importConversation" | "startFreshThread" | "threadIsBusy" | "onMoveLanded" | "onRecovery"
 >;
 
 export type CreateBotServicesArgs = {

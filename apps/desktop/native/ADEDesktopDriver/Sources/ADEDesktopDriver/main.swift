@@ -138,6 +138,8 @@ final class DriverRuntime: NSObject {
     /// granularity on a 15-second deadline is noise, and the sweep is a lock
     /// and a dictionary walk over at most a handful of entries.
     private static let watchdogInterval: TimeInterval = 1
+    /// Before an observation that read no elements at all asks once more.
+    private static let emptyTreeRetryDelay: TimeInterval = 0.25
 
     // -----------------------------------------------------------------------
     // Lifecycle
@@ -688,14 +690,19 @@ final class DriverRuntime: NSObject {
         // DAEX Cloud Mac: the lane uses the Mac's own screen, the one its live
         // viewer streams. The service sends it with each `display.create`.
         let usePrimaryDisplay = request.bool("usePrimaryDisplay") ?? false
-        let created = displays.create(
-            laneId: laneId,
-            name: name,
-            width: width,
-            height: height,
-            scale: scale,
-            usePrimaryDisplay: usePrimaryDisplay
-        )
+        let created: VirtualDisplayHandle
+        do {
+            created = try displays.create(
+                laneId: laneId,
+                name: name,
+                width: width,
+                height: height,
+                scale: scale,
+                usePrimaryDisplay: usePrimaryDisplay
+            )
+        } catch VirtualDisplayHostError.refused(let message) {
+            throw DriverError(code: DriverErrorCode.displayUnavailable, message: message)
+        }
         windows.setPlacement(
             laneId: laneId,
             placement: created.placement,
@@ -725,6 +732,7 @@ final class DriverRuntime: NSObject {
     private func cleanupLaneState(laneId: String, reason: String) {
         _ = leases.clear(laneId: laneId)
         realInput.cleanupLane(laneId: laneId)
+        accessibility.forget(laneId: laneId)
         capture.forgetLane(laneId: laneId, displayId: displays.handle(forLane: laneId)?.displayId)
         recordingCaptions.removeValue(forKey: laneId)
         lastActivity.removeValue(forKey: laneId)
@@ -866,11 +874,19 @@ final class DriverRuntime: NSObject {
     private func launch(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
         let target = try request.requireString("target")
+        // On a Mac whose main screen is the lane's, the app may take the front.
+        let user = windows.isPrimaryDisplayLane(laneId) ? nil : backgroundInput.frontmostPid()
         let result = try windows.launch(
             laneId: laneId,
             target: target,
             arguments: request.stringArray("args") ?? [],
-            newInstance: request.bool("newInstance") ?? false
+            newInstance: request.bool("newInstance") ?? false,
+            started: { [backgroundInput, windows] pid in
+                guard let user else { return }
+                backgroundInput.keepFront(user, from: pid) {
+                    windows.launchedApps.isLaunched(pid: pid, byLane: laneId)
+                }
+            }
         )
         touch(laneId)
         var reply: [String: JSONValue] = [
@@ -1013,12 +1029,28 @@ final class DriverRuntime: NSObject {
                     > ($1.element.layer, $1.element.sheetOf == nil ? 0 : 1, -$1.offset)
             }
             .map(\.element)
-        let observation = accessibility.observe(
+        var observation = accessibility.observe(
+            laneId: laneId,
             windows: walkOrder,
             limit: limit,
             windowControl: windows,
             timeBudget: AXTimeouts.observeWalk
         )
+        // Windows on the display and not one element: an app that has just
+        // opened answers a moment later. Asked once more, never in a loop, and
+        // not when the walk already spent its time on an app that stalled.
+        if observation.elementCount == 0, observation.truncatedReason == nil, !walkOrder.isEmpty {
+            // Slept, not pumped: a queued request that ran here could stop the
+            // display this reply still describes.
+            Thread.sleep(forTimeInterval: Self.emptyTreeRetryDelay)
+            observation = accessibility.observe(
+                laneId: laneId,
+                windows: walkOrder,
+                limit: limit,
+                windowControl: windows,
+                timeBudget: AXTimeouts.observeWalk - Double(observation.walkMs) / 1000
+            )
+        }
         if let reason = observation.truncatedReason, reason == .timeout || reason == .stalled {
             let stalled = observation.stalledApps.isEmpty
                 ? ""
@@ -1137,7 +1169,8 @@ final class DriverRuntime: NSObject {
         if let captureFailure {
             result["captureError"] = .string(captureFailure)
         }
-        let warnings = windows.offLaneWarnings(laneId: laneId)
+        let warnings = [UnreadWindow.warning(observation.unreadWindows)].compactMap { $0 }
+            + windows.offLaneWarnings(laneId: laneId)
         if !warnings.isEmpty {
             result["warnings"] = .array(warnings.map(JSONValue.string))
         }

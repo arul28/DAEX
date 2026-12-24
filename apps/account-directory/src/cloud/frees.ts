@@ -10,7 +10,7 @@ import {
   type PushWorkLane,
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
-import type { CloudFreeRecord, CloudFreeState } from "./contract";
+import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
 import { JOB_RECORD_TTL_MS, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
@@ -34,7 +34,7 @@ import { deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFr
  *           push named, then deletes the computer. The next message on that
  *           lane makes a new computer on the same branch.
  *
- * Nothing is deleted until the work is on GitHub. A failure or a cancel
+ * Nothing is deleted until the work has been pushed. A failure or a cancel
  * before the delete leaves the computer as it was: a lane mark is taken back,
  * and a computer this free woke goes back to rest (`putBackToRest`), so a
  * failed free never leaves it on, using credits.
@@ -94,6 +94,15 @@ const laneNamesOf = (lanes: readonly PushWorkLane[]): string => {
   const names = lanes.map((lane) => (lane.primary ? "main checkout" : lane.laneName || lane.branchRef)).filter(Boolean);
   return names.length ? ` (${names.join(", ")})` : "";
 };
+/** `push-work` and `work-state` name a branch with commits GitHub lacks that no lane uses by such an id (`unownedBranches.ts` on the computer). */
+const isBranchWithoutLane = (lane: PushWorkLane): boolean => lane.laneId.startsWith("branch:");
+/** Such a branch is not pushed for the person, and there is no lane to open: a terminal is the way to it. */
+function branchesWithoutLaneError(branches: readonly PushWorkLane[]): string {
+  const names = branches.map((branch) => branch.branchRef || branch.laneName).filter(Boolean);
+  const more = names.length > 5 ? ` and ${names.length - 5} more` : "";
+  const one = branches.length === 1;
+  return `The ${one ? "branch" : "branches"} ${names.slice(0, 5).join(", ")}${more} ${one ? "has" : "have"} commits that are not on GitHub, and no lane uses ${one ? "it" : "them"}, so the computer stays. Push or delete ${one ? "that branch" : "those branches"} in a terminal on the computer, then try again.`;
+}
 /**
  * A lane GitHub stopped: what the person can do differs from a lane ADE
  * couldn't read. A refusal is theirs to fix (a moved repository, GitHub
@@ -208,7 +217,7 @@ async function check(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepR
   if (work === "setup") return { kind: "fail", error: "This lane is still being set up. Finish signing in, or cancel the setup, then free the computer.", refused: true };
   if (work === "busy") return { kind: "fail", error: "The agent is still working. Stop it or wait, then free the computer.", refused: true };
   if (work === "unknown") return { kind: "fail", error: "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment." };
-  return { kind: "next", step: "push", patch: { state: "pushing", message: `Pushing ${nameOf(job)}'s work to GitHub…` } };
+  return { kind: "next", step: "push", patch: { state: "pushing", message: `Pushing ${nameOf(job)}'s work...` } };
 }
 
 async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
@@ -235,16 +244,18 @@ async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepRe
     // A lane it couldn't read (nothing seen to push, the read itself failed)
     // is not a lane to open and fix: say that, apart from work that didn't push.
     // Unknown (an older ADE) counts as work.
-    const unpushed = left.filter((lane) => lane.state === "unpushed" || lane.dirty !== false || lane.ahead !== 0);
+    const lanes = left.filter((lane) => !isBranchWithoutLane(lane));
+    const unpushed = lanes.filter((lane) => lane.state === "unpushed" || lane.dirty !== false || lane.ahead !== 0);
     // The read can fail for a while (a cold disk right after a wake) or for
     // good (a lane folder that's no longer a Git worktree): name the lanes and
     // say what to do in both cases.
     // An older ADE names no lanes: say so plainly, as work that didn't push.
     if (left.length === 0) return { kind: "fail", error: "DAEX couldn't push all work on this computer, so it stays. Open the lane to see why, then try again." };
+    if (lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
     if (unpushed.length === 0) {
-      return { kind: "fail", error: `DAEX couldn't read the work in${laneNamesOf(left)}, so nothing was deleted. Try again in a minute; if it fails again, open that lane to see why.` };
+      return { kind: "fail", error: `DAEX couldn't read the work in${laneNamesOf(lanes)}, so nothing was deleted. Try again in a minute; if it fails again, open that lane to see why.` };
     }
-    return { kind: "fail", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)} to GitHub, so the computer stays. Open it, push or discard that work, then try again.` };
+    return { kind: "fail", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)}, so the computer stays. Open it, push or discard that work, then try again.` };
   }
   const facts = factsOf(job);
   const own = tally.lanes?.find((lane) => lane.laneId === facts.laneId) ?? tally.lanes?.find((lane) => !lane.primary) ?? null;
@@ -253,7 +264,7 @@ async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepRe
     if (tally.lanes && !own) return { kind: "fail", error: LANE_NOT_ON_COMPUTER_MESSAGE, refused: true };
     return { kind: "fail", error: "DAEX couldn't tell which branch this lane is on, so the computer stays." };
   }
-  return { kind: "next", step: "recheck", patch: { facts_json: withFacts(job, { branchRef }), message: "Checking that everything is on GitHub…" } };
+  return { kind: "next", step: "recheck", patch: { facts_json: withFacts(job, { branchRef }), message: "Checking that all changes were pushed..." } };
 }
 
 async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
@@ -264,12 +275,15 @@ async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   // Read once more after the push: anything new or unknown keeps the computer.
   const ran = await tryExec(ctx, computer.instance_id, pushWorkCommand(true, { afterPush: true }), CHECK_EXEC_MS);
   const tally = ran && ran.exitCode === 0 ? readPushWorkTally(ran.stdout) : null;
-  if (!tally || !tally.lanes) return { kind: "fail", error: "DAEX couldn't confirm all work is on GitHub, so the computer stays. Try again." };
+  if (!tally || !tally.lanes) return { kind: "fail", error: "DAEX couldn't confirm all work was pushed, so the computer stays. Try again." };
   const github = githubFailure(tally.lanes);
   if (github) return github;
   if (tally.failed > 0) return { kind: "fail", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
-  const left = tally.lanes.filter((lane) => lane.state === "unpushed" || lane.state === "failed");
-  if (left.length > 0) return { kind: "fail", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(left)}, so it stays. Try again.` };
+  // The computer saved these stashes with the push, so they don't keep it. A newer one has another id.
+  const left = tally.lanes.filter((lane) => (lane.state === "unpushed" || lane.state === "failed") && lane.laneId !== SAVED_STASHES_LINE_ID);
+  const lanes = left.filter((lane) => !isBranchWithoutLane(lane));
+  if (left.length > 0 && lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
+  if (left.length > 0) return { kind: "fail", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(lanes)}, so it stays. Try again.` };
   return { kind: "next", step: "delete", patch: { state: "deleting", message: `Removing ${nameOf(job)}…` } };
 }
 
@@ -315,8 +329,8 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
       source_deleted: 1,
       facts_json: withFacts(job, { laneKept }),
       message: laneKept
-        ? "The work is on GitHub and the computer is removed. The next message makes a new computer on the same branch."
-        : "The work is on GitHub and the computer is removed. Start a new lane on its branch to go on.",
+        ? "DAEX pushed the work and removed the computer. The next message makes a new computer on the same branch."
+        : "DAEX pushed the work and removed the computer. Start a new lane on its branch to go on.",
     },
   };
 }

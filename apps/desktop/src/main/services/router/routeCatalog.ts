@@ -15,7 +15,7 @@
  *
  * Pure: no I/O. The caller passes the model list and the registry snapshot.
  */
-import type { AgentChatModelInfo } from "../../../shared/types/chat";
+import { CHAT_PROVIDER_IDS, type ChatProviderId, type AgentChatModelInfo } from "../../../shared/types/chat";
 import type {
   ModelRegistryAgentRow,
   ModelRegistryModel,
@@ -23,7 +23,7 @@ import type {
   ModelRegistrySnapshot,
 } from "../../../shared/routerRegistry";
 
-export type RouteHarness = "claude" | "codex" | "opencode" | "cursor";
+export type RouteHarness = ChatProviderId;
 
 export type RouteBilling =
   | { kind: "plan"; plan: "claude" | "codex" | "cursor" | "opencode-go" }
@@ -60,11 +60,10 @@ export type ModelRoute = {
 };
 
 /** Harness names as Artificial Analysis writes them in the Coding Agent Index. */
-const AA_HARNESS_NAME: Record<RouteHarness, string | null> = {
+const AA_HARNESS_NAME: Partial<Record<RouteHarness, string>> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "Opencode",
-  cursor: null,
 };
 
 /** ADE model names that AA files under another family slug. */
@@ -120,10 +119,12 @@ export function registryFamilyForModelId(modelId: string): string {
   return FAMILY_ALIASES[name] ?? name;
 }
 
+/** Only these harnesses have billing support in shadow routing and replay.
+ * The user-facing inventory below includes every native chat provider. */
+export const ROUTED_PROVIDERS = ["claude", "codex", "opencode", "cursor"] as const;
+
 export function routeHarnessOf(provider: string): RouteHarness | null {
-  return provider === "claude" || provider === "codex" || provider === "opencode" || provider === "cursor"
-    ? provider
-    : null;
+  return ROUTED_PROVIDERS.find((id) => id === provider) ?? null;
 }
 
 /** Who bills a route, from the harness and the model id's gateway segment. */
@@ -133,6 +134,9 @@ export function routeBillingFor(harness: RouteHarness, modelId: string): RouteBi
   // a name must not override plan/metered billing.
   if (/(^|[-/])free$/.test(modelId)) return { kind: "free" };
   if (harness === "claude" || harness === "codex" || harness === "cursor") return { kind: "plan", plan: harness };
+  // Only OpenCode encodes a billing gateway in its model id. Never assume
+  // another provider's subscription covers a model without plan evidence.
+  if (harness !== "opencode") return { kind: "metered", channel: harness };
   const gateway = modelId.split("/")[1] ?? "";
   if (gateway === "opencode-go") return { kind: "plan", plan: "opencode-go" };
   if (gateway === "opencode") return { kind: "metered", channel: "opencode-zen" };
@@ -278,7 +282,7 @@ export function buildModelRoutes(models: readonly CatalogModel[], snapshot: Mode
   const fit = fitAgentScore(snapshot);
   const routes: ModelRoute[] = [];
   for (const { provider, info } of models) {
-    const harness = routeHarnessOf(provider);
+    const harness = CHAT_PROVIDER_IDS.find((id) => id === provider);
     if (!harness) continue;
     const modelId = info.modelId ?? info.id;
     const efforts: Array<string | null> = info.reasoningEfforts?.length

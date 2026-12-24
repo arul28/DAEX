@@ -299,4 +299,159 @@ final class InputPacingAndEffectTests: XCTestCase {
         XCTAssertFalse(search.matchesAnyRole(["type": "Cell", "AXLabel": "Privately"]))
         XCTAssertFalse(search.matchesAnyRole(["type": "Button", "AXLabel": "Privacy"]))
     }
+
+    func testTapExitsOnceItsChangeSettlesAndNeverSaysNoChangeEarly() async {
+        // Snappy tap: changes on frame 2 and stabilizes for 2 consecutive frames -> exits in ~64ms (well under 400ms).
+        final class TapClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [10, 20, 20, 20, 20]
+        }
+        let tapClock = TapClock()
+        let tapResult = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 0,
+            pollIntervalMs: 16,
+            adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+            minStableFrames: 2,
+            nowMs: { tapClock.ms },
+            sleepMs: { step in tapClock.ms += Double(step) },
+            readHash: {
+                let value = tapClock.seq[min(tapClock.idx, tapClock.seq.count - 1)]
+                tapClock.idx += 1
+                return value
+            }
+        )
+        XCTAssertTrue(tapResult.changed)
+        XCTAssertEqual(tapResult.finalHash, 20)
+        XCTAssertLessThanOrEqual(tapResult.elapsedMs, 80)
+
+        // Active push-navigation animation on tap (every frame distinct): exits in ~64ms once 3 distinct frames confirm transition.
+        final class PushClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let seq = [10, 21, 22, 23, 24, 25, 26]
+        }
+        let pushClock = PushClock()
+        let pushResult = await InputEffectPoller.waitForEffect(
+            before: 10,
+            budgetMs: 400,
+            settleMs: 0,
+            pollIntervalMs: 16,
+            adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+            minStableFrames: 2,
+            allowActiveTransitionExit: true,
+            nowMs: { pushClock.ms },
+            sleepMs: { step in pushClock.ms += Double(step) },
+            readHash: {
+                let value = pushClock.seq[min(pushClock.idx, pushClock.seq.count - 1)]
+                pushClock.idx += 1
+                return value
+            }
+        )
+        XCTAssertTrue(pushResult.changed)
+        XCTAssertLessThanOrEqual(pushResult.elapsedMs, 80)
+
+        // A highlight that fades back to the baseline is not "no change": an app
+        // that answers 600 ms later is still observed, and only a screen that
+        // stays put for the whole window is called unchanged.
+        final class LateClock: @unchecked Sendable {
+            var ms: Double = 0
+            let answersAt: Double
+            let animates: Bool
+            init(answersAt: Double, animates: Bool = false) {
+                self.answersAt = answersAt
+                self.animates = animates
+            }
+            func hash() -> Int {
+                if ms >= answersAt { return animates ? 20 + Int(ms) : 20 }
+                return ms < 32 ? 11 + Int(ms) : 10
+            }
+        }
+        func tap(_ clock: LateClock) async -> InputEffectCheck {
+            await InputEffectPoller.waitForEffect(
+                before: 10,
+                budgetMs: InputEffectPoller.defaultTapBudgetMs,
+                settleMs: 0,
+                pollIntervalMs: 16,
+                adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+                nowMs: { clock.ms },
+                sleepMs: { step in clock.ms += Double(step) },
+                readHash: { clock.hash() }
+            )
+        }
+        let late = await tap(LateClock(answersAt: 600))
+        XCTAssertTrue(late.changed)
+        XCTAssertLessThan(late.elapsedMs, 700)
+        // Still moving (a switch's spring): the change is answered, not waited out.
+        let moving = await tap(LateClock(answersAt: 0, animates: true))
+        XCTAssertTrue(moving.changed)
+        XCTAssertLessThan(moving.elapsedMs, 450)
+        let never = await tap(LateClock(answersAt: .infinity))
+        XCTAssertFalse(never.changed)
+        XCTAssertGreaterThanOrEqual(never.elapsedMs, InputEffectPoller.defaultTapBudgetMs)
+    }
+
+    func testFrameSettlerWaitsForQuiescenceAndWatchDetectsChange() async {
+        final class SeqClock: @unchecked Sendable {
+            var ms: Double = 0
+            var idx = 0
+            let stamps: [FrameStampSample]
+            init(_ stamps: [FrameStampSample]) { self.stamps = stamps }
+            func next() -> FrameStampSample {
+                let s = stamps[min(idx, stamps.count - 1)]
+                idx += 1
+                return s
+            }
+        }
+        // Screen animates (10 -> 11 -> 12) then stabilizes at 12.
+        let settleClock = SeqClock([
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 11, frameSeq: 2),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+            .init(hash: 12, frameSeq: 3),
+        ])
+        let settled = await FrameSettler.waitForSettle(
+            quietMs: 64,
+            timeoutMs: 1_000,
+            waitForChange: true,
+            pollIntervalMs: 16,
+            nowMs: { settleClock.ms },
+            sleepMs: { step in settleClock.ms += Double(step) },
+            readStamp: { settleClock.next() }
+        )
+        XCTAssertTrue(settled.settled)
+        XCTAssertTrue(settled.changed)
+        XCTAssertEqual(settled.hash, 12)
+        XCTAssertEqual(settled.frameSeq, 3)
+        XCTAssertEqual(settled.changes, 2)
+
+        // Watch waits for frame change from baseline hash 10 and settles at 20.
+        let watchClock = SeqClock([
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 10, frameSeq: 1),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+            .init(hash: 20, frameSeq: 2),
+        ])
+        let watched = await FrameSettler.waitForChange(
+            sinceHash: 10,
+            timeoutMs: 1_000,
+            settleMs: 32,
+            pollIntervalMs: 16,
+            nowMs: { watchClock.ms },
+            sleepMs: { step in watchClock.ms += Double(step) },
+            readStamp: { watchClock.next() }
+        )
+        XCTAssertTrue(watched.changed)
+        XCTAssertTrue(watched.settled)
+        XCTAssertEqual(watched.hash, 20)
+        XCTAssertEqual(watched.frameSeq, 2)
+    }
 }

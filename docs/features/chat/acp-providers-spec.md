@@ -53,6 +53,11 @@ pinned CLI when a pin moves.
   arrives (DAEX's cancel, a `cancelled` stopReason, or `isInterrupted()`). A Stop
   during turn-end telemetry finds `AcpSession.turnAnswered` true and sends no
   `session/cancel`.
+- **A sent message counts as delivered before the turn ends.** `session/prompt`
+  answers only when the whole turn is done, so `AcpPromptArgs.onTaken` fires at
+  the agent's first `session/update`, or after 8 s (`ACP_PROMPT_TAKEN_AFTER_MS`).
+  A caller that waited for the answer told the iPhone "Couldn't send" on a long
+  job, and a retry ran the job again.
 - **One runtime start per chat.** `ensureAcpSessionRuntime` shares an in-flight
   start (`joinRuntimeStart`): the runtime is registered before its mode, model
   and effort setup finishes, so a message sent during the start must join it.
@@ -287,7 +292,14 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `-m <model>` (process default only) and `--reasoning-effort` (`spawnFlag`, for
   builds whose session lacks the option). Auto-update swaps binaries, native plan
   mode hangs hosts, leader mode mixes sessions. DAEX plan maps to
-  `--permission-mode default`.
+  `--permission-mode default`. Accept edits opens at `default` too: Grok
+  refuses `acceptEdits` off its daemon route, and `agent stdio` is not on it
+  (the TUI is, so terminals keep the flag). DAEX gives the answer the flag
+  stands for, `allow-edits-session`, to a measured edit shape inside the
+  session folder (links followed), outside `.git`, with no `_meta`
+  protected-file note (`grokAutoEditAllowOption`); everything else shows a
+  card. The grant lives in the Grok process, so Accept edits spawns carry the
+  pool key `DAEX_GROK_ACCEPT_EDITS=1` and never share a process with Ask.
 - Caps: loadSession, list/resume/close; MCP http/sse; no audio. 1.0.92 adds
   `promptCapabilities.image: true` (1.0.46 said false), so DAEX sends inline
   images. Checked live on Windows: grok-4.6, grok-4.7 and grok-4.7-build-fast
@@ -557,6 +569,8 @@ effort.
   prompt; Antigravity reopens its saved probe session; `devin models list` for
   Devin), one at a time, cached in
   `userData/acp-model-catalog-cache.json` for 6 h; failures retry after 5 min.
+  A provider that is switched off is not refreshed, nor is a Grok that this
+  computer has not used in 30 days (`mayAskProviderInBackground`).
   It probes only pins already on disk. With a live list, `modelRegistry.ts`
   serves exactly it (curated rows keep their metadata; unnamed curated rows are
   hidden).

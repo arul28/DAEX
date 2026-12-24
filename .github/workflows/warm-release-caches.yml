@@ -66,9 +66,9 @@ jobs:
   mac:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -78,7 +78,7 @@ jobs:
 
       - name: Cache transcribe-cli
         id: transcribe
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: apps/desktop/resources/whisper/transcribe-cli
           key: ${{ steps.cache-keys.outputs.transcribe-darwin }}
@@ -102,13 +102,13 @@ jobs:
 
       - name: Attest transcribe-cli
         if: ${{ steps.transcribe.outputs.cache-hit != 'true' && env.TRANSCRIBE_REUSED != '1' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: apps/desktop/resources/whisper/transcribe-cli
 
       - name: Cache native helpers
         id: helpers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.cache-keys.outputs.native-helper-paths }}
           key: ${{ steps.cache-keys.outputs.native-helpers }}
@@ -129,17 +129,12 @@ jobs:
         run: |
           set -euo pipefail
           cd apps/desktop
-          node scripts/build-mac-desktop-driver.mjs
-          node scripts/build-capture-helper.mjs
-          node scripts/build-notch-helper.mjs
-          node scripts/build-sim-helper.mjs
-          node scripts/build-ade-media.mjs
-          node scripts/build-music-host-mac.mjs
+          npm run build:mac-native
           while read -r helper; do lipo -archs "../../$helper"; done <<< "$HELPER_PATHS"
 
       - name: Attest native helpers
         if: ${{ steps.helpers.outputs.cache-hit != 'true' && env.HELPERS_REUSED != '1' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ steps.cache-keys.outputs.native-helper-paths }}
 
@@ -159,9 +154,9 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -171,7 +166,7 @@ jobs:
 
       - name: Cache transcribe-cli
         id: transcribe
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: apps/desktop/resources/whisper/transcribe-cli.exe
           key: ${{ steps.cache-keys.outputs.transcribe-win32 }}
@@ -192,7 +187,7 @@ jobs:
 
       - name: Attest transcribe-cli
         if: ${{ steps.transcribe.outputs.cache-hit != 'true' && env.TRANSCRIBE_REUSED != '1' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: apps/desktop/resources/whisper/transcribe-cli.exe
 

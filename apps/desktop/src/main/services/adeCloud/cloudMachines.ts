@@ -9,8 +9,6 @@
  */
 
 import {
-  CLOUD_MADE_BY_AGENT_METADATA,
-  CLOUD_MADE_BY_CHAT_METADATA,
   isCloudInstanceId,
   cloudCatalogOf,
   cloudStatusAwake,
@@ -100,23 +98,6 @@ function liveMachineKeys(instances: readonly CloudInstance[]): Set<string> {
       .map((instance) => instance.metadata[CLOUD_MACHINE_KEY_METADATA])
       .filter((key): key is string => Boolean(key)),
   );
-}
-
-/**
- * Of these computers (as the provider lists them), the ones an agent made,
- * copied or moved since UTC midnight (they carry `ade_made_by_chat` or
- * `ade_made_by_agent`).
- */
-export function countAgentMadeToday(instances: readonly CloudInstance[], nowMs: number): number {
-  const midnight = new Date(nowMs);
-  midnight.setUTCHours(0, 0, 0, 0);
-  return instances.filter((instance) => {
-    const byAgent = instance.metadata[CLOUD_MADE_BY_CHAT_METADATA] || instance.metadata[CLOUD_MADE_BY_AGENT_METADATA];
-    if (!byAgent || instance.created == null) return false;
-    // the provider answers epoch seconds; milliseconds are accepted too.
-    const createdMs = instance.created < 1e12 ? instance.created * 1000 : instance.created;
-    return createdMs >= midnight.getTime();
-  }).length;
 }
 
 /** One read of the computers for the known keys must not hold up a connect for long. */
@@ -237,8 +218,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
    * and on a miss (`knowsBox`), so it never waits for the Connections pane.
    */
   let knownMachineKeys = new Set<string>();
-  /** The last good read: every computer and when. Stamped by every good read. */
-  let lastRead: { instances: CloudInstance[]; atMs: number } | null = null;
+  let knownMachineKeysAccountId: string | null = null;
+  /** The last good read: every computer, when, and which account owned it. */
+  let lastRead: { instances: CloudInstance[]; atMs: number; accountId: string | null } | null = null;
+  const isOwnedByCurrentAccount = (accountId: string | null): boolean => {
+    if (!deps.accountId) return true;
+    const current = deps.accountId();
+    return Boolean(current) && accountId === current;
+  };
   /**
    * Keys a good read covered and did not list: not cloud computers, as of
    * `lastRead`. `readAtMs` is the read that first left the key out;
@@ -257,6 +244,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   } | null = null;
   /** From the last account read that worked, so a failed read doesn't bring deleted computers' rows back. */
   let lastDeletedInstanceIds: string[] = [];
+  /** The account's DAEX Upstream chats at that read: a click on one opens it there. */
+  let lastUpstream: { accountId: string | null; value: CloudAccountState["upstream"] } | null = null;
   /** The newest account read whose deletions are stored: an older one finishing late must not replace them. */
   let accountReadsStarted = 0;
   let storedAccountRead = 0;
@@ -398,8 +387,9 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   function recordRead(instances: CloudInstance[], read: CloudRead): CloudInstance[] {
     const { shown, announce: announceChanges } = noteListed(instances, read);
     knownMachineKeys = liveMachineKeys(shown);
+    knownMachineKeysAccountId = read.accountId;
     for (const key of knownMachineKeys) notListedKeys.delete(key);
-    lastRead = { instances: shown, atMs: now() };
+    lastRead = { instances: shown, atMs: now(), accountId: read.accountId };
     try {
       deps.onInstancesRead?.(instances, new Set(held.keys()));
     } catch (error) {
@@ -502,6 +492,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       if (account && accountReadNumber > storedAccountRead) {
         storedAccountRead = accountReadNumber;
         lastDeletedInstanceIds = account.deletedInstanceIds;
+        lastUpstream = { accountId: asked.accountId, value: account.upstream };
       }
       const catalog = cloudCatalogOf(account);
       const live = recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs })
@@ -551,6 +542,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),
         backup: (id) => client.createBackup(id),
         update: (id) => client.updateInstance(id),
+        signIn: (id, ask) => client.signInInstance(id, ask),
       }, instanceId, args);
       if (lifecycle) return lifecycle;
       switch (action) {
@@ -717,19 +709,69 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     noteInstances: (instances: CloudInstance[], read: CloudRead): void => noteListed(instances, read).announce(),
     /** The account and time to hand `noteInstances` with a read made elsewhere: taken just before that read. */
     startRead: (): CloudRead => startRead(),
-    /** Every computer from the last good read, when it is at most `maxAgeMs` old; else null. */
+    /** Every computer from the last good read for the current account, when at most `maxAgeMs` old; else null. */
     recentInstances: (maxAgeMs: number): CloudInstance[] | null =>
-      lastRead && now() - lastRead.atMs <= maxAgeMs ? lastRead.instances : null,
+      lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
+        ? lastRead.instances
+        : null,
+    /** The DAEX Upstream chats of the current account, from the last good read. */
+    upstream: (): CloudAccountState["upstream"] =>
+      lastUpstream && isOwnedByCurrentAccount(lastUpstream.accountId) ? lastUpstream.value : undefined,
+    /**
+     * Reads the account's computers through the shared coalescer and updates
+     * `recentInstances` on success. Returns the cached list immediately when at
+     * most `maxAgeMs` old, or null when no client is available or `timeoutMs`
+     * expires before the read settles.
+     */
+    readInstances: async (options?: {
+      maxAgeMs?: number;
+      timeoutMs?: number;
+      client?: CloudProvider | null;
+    }): Promise<CloudInstance[] | null> => {
+      const maxAgeMs = options?.maxAgeMs ?? 0;
+      if (maxAgeMs > 0) {
+        const cached = lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
+          ? lastRead.instances
+          : null;
+        if (cached) return cached;
+      }
+      const client = options?.client !== undefined ? options.client : await deps.client();
+      if (!client) return null;
+      const asked = startRead();
+      const readPromise = listInstancesCoalesced(client, asked).then((listed) => {
+        recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs });
+        return listed.instances;
+      });
+      if (options?.timeoutMs == null) return await readPromise;
+      // Suppress late unhandled rejections if the timeout wins the race.
+      void readPromise.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          readPromise,
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), options.timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+    /** Synchronous in-memory check for whether `machineKey` belongs to a known cloud computer of the current account. */
+    isKnownCloudMachineKey: (machineKey: string): boolean =>
+      isOwnedByCurrentAccount(knownMachineKeysAccountId) && knownMachineKeys.has(machineKey),
+    /** Confirms an instance deleted by another flow (e.g., a finished move) so `held` and `lastRead` drop it immediately. */
+    confirmDeleted: (instanceId: string): void => {
+      const id = instanceId.trim();
+      if (!id) return;
+      const confirmed = dropConfirmed([id]);
+      if (confirmed.length) announce(confirmed);
+    },
     /** One box's metadata, read fresh. */
     instanceMetadata: async (instanceId: string): Promise<Record<string, string> | null> => {
       const client = await deps.client();
       return client ? (await client.getInstance(instanceId)).metadata : null;
-    },
-    /** Machines an agent made, copied or moved since UTC midnight that still exist (`countAgentMadeToday`). */
-    agentMadeToday: async (): Promise<number> => {
-      const client = await deps.client();
-      if (!client) return 0;
-      return countAgentMadeToday(await client.listInstances(), now());
     },
     /** Plan and hours (a costly action from elsewhere checks them). */
     account: async (): Promise<CloudAccountState | null> => {

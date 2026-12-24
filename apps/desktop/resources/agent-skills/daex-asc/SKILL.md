@@ -44,12 +44,12 @@ person's encrypted account vault. You never see the key and never need it.
 
 ## Run App Store Connect through `daex asc`
 
-`daex asc <args…>` runs DAEX's pinned `asc` **v7.17.0** binary with the
+`daex asc <args…>` runs DAEX's managed App Store Connect CLI with the
 account's key (using short-lived ES256 bearer tokens for standard REST calls and
 an ephemeral isolated config directory for signing/build commands). Never run raw
 `asc`, `xcrun altool` with a key, or fastlane with keys.
 
-Output and exit codes are `asc`'s own. Pass `--output json` when parsing.
+Check the running version with `daex asc --version`. Pass `--output json` when parsing.
 `daex asc --machine "<Mac>" apps list --output table` uses one enabled
 computer. Pass an actual machine name, never `--machine cloud` or a list.
 The receiving computer needs access to the key. For a project with multiple
@@ -67,6 +67,7 @@ daex asc validate --app <APP_ID> --version <VER> --platform IOS --deep
 
 # Builds, TestFlight & publishing
 daex asc builds list --app <APP_ID> --limit 5 --output table
+daex asc builds info --app <APP_ID> --latest   # the newest build: processing state, expiry
 daex asc builds update --app <APP_ID> --latest --uses-non-exempt-encryption false
 daex asc testflight groups list --app <APP_ID>
 daex asc publish testflight --app <APP_ID> --ipa <PATH> --group <GROUP>
@@ -91,16 +92,43 @@ daex asc cloudkit --help
 # Signing & capabilities
 daex asc signing --help
 daex asc bundle-ids list --output table
+daex asc bundle-ids create --identifier "com.example.app" --name "My App"
 ```
 
 ### Web-session commands (`asc web …` — require a user-owned Apple Account web session)
 
-`asc` v7.17.0 supports key App Store Connect & Developer Portal flows that are
-not on Apple's public API via `daex asc web …`. These require the person's local
-Apple Account web session (do **not** ask for their password in chat; tell them
-what interactive command to run or guide them):
+`daex asc web …` covers App Store Connect and Developer Portal tasks outside
+Apple's public API. By default DAEX runs `daex asc` in strict isolation
+(`ASC_BYPASS_KEYCHAIN=1`) and never reads local `asc` profiles or Keychain
+sessions. If the person wants `daex asc` (including `daex asc web …`, with or
+without a DAEX `.p8` key) to use their computer's local `asc` login, **only the
+person** can turn on **Use this Mac's local `asc` login** in Settings ›
+Integrations › App Store Connect or directly inside the `daex integrations
+connect appstore` card. Once enabled, `daex integrations status appstore --text`
+also surfaces the local Apple web-session status and upcoming expiry so
+scheduled review checks can spot re-login needs in advance. Guide the person
+through `daex asc web auth login` in their own terminal and keep passwords out of chat.
 
-- **Create a new app record**: `daex asc web apps create --name "My App" --bundle-id "com.example.app" --sku "MYAPP123"`
+**When a `daex asc web …` command fails, read the `DAEX:` lines under its error.**
+They say when the Apple web session expired (Apple ends one on its own, so a
+scheduled lookup can fail with no change on your side). Then:
+
+1. Do not retry, and do not report the lookup as empty: it did not run.
+2. Do the part that needs no web session with the API key; the error names the
+   commands that still work. `daex asc bundle-ids capabilities list --bundle
+   <BUNDLE_ID>` reads what a bundle ID has enabled. Only what Apple's web portal
+   manages has to wait.
+3. Ask the person to run `daex asc web auth login` in their own terminal on that
+   computer, then run the command again.
+
+- For `daex asc web auth login --provider-id`, use the numeric App Store Connect provider ID. The ten-character Apple Team ID is for signing.
+- If `daex asc web bundle-ids capabilities enable` reports a verification error, check `daex asc web bundle-ids view --bundle-id <RESOURCE_ID>` and `daex asc bundle-ids capabilities list --bundle <BUNDLE_ID>` before retrying. The change may have succeeded.
+- **Create a new app record**: `daex asc web apps create --name "My App" --bundle-id "com.example.app" --sku "MYAPP123"`.
+  With an App Store Connect key it registers the bundle ID too. To register one
+  on its own (a widget's, or before the web session works):
+  `daex asc bundle-ids create --identifier "com.example.app" --name "My App"`.
+  When the local `asc` login is off, give the person
+  `daex://settings/integrations.appstore` and wait.
 - **App Privacy declarations**: `daex asc web privacy plan --app <APP_ID> --file ./privacy.json` and `daex asc web privacy apply --app <APP_ID> --file ./privacy.json --confirm`
 - **App Groups (Developer Portal)**: `daex asc web app-groups list|create|assign|set`
 - **Review & Resolution Center inspection**: `daex asc web review list|show --app <APP_ID>`
@@ -111,6 +139,7 @@ the Account Holder in App Store Connect on the web.
 
 ## Accurate TestFlight expectations
 
+- If `testflight beta-details` is unknown, use `daex asc builds build-beta-detail view --build-id <BUILD_ID>`.
 - **Export compliance**: Set `ITSAppUsesNonExemptEncryption` in `Info.plist`
   (`false` if the app only uses standard HTTPS / Apple OS encryption) or run
   `daex asc builds update --uses-non-exempt-encryption false`, otherwise builds
@@ -131,6 +160,13 @@ the Account Holder in App Store Connect on the web.
   `daex apple release --machine "<Mac>" --dry-run` on an enabled peer.
   Omit `--dry-run` to archive, sign and upload. On either Mac, `--export-only`
   skips the upload and `--team <issuer>` picks a team for just this command.
+- `--team` is the App Store Connect team (an issuer ID). `--team-id` is the
+  ten-character Developer Team ID Xcode signs with, needed only when the project
+  names none: `daex apple plan ship` fills it in from Apple. A release with no
+  team stops before it archives. `--bundle-id` renames the app only; its
+  widgets and other extensions keep their own IDs. Apple wants an extension's
+  ID to start with the app's, so for an app that has them change the IDs in the
+  project instead.
 - `daex apple release --machine cloud` is the paid cloud builder for Xcode and
   Expo apps. It uploads the checkout, signs with the default team from the
   account vault and uploads to TestFlight. It accepts `--team-id` for Xcode

@@ -34,7 +34,7 @@ import { StepStack } from "./StepStack";
 import { TestRunButton, type TestKind } from "./TestRunControls";
 import { applyStepsToDraft, draftToSteps, laneComesFromEvent, readLaneMode, type WorkflowStep } from "./draftBridge";
 
-function Section({
+export function Section({
   icon: Icon,
   title,
   hint,

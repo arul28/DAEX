@@ -1,6 +1,13 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import {
+  releaseLockFile,
+  tryClaimLockFile,
+  type LockFileClaim,
+} from "../../../../desktop/src/main/services/shared/lockFile";
+import { errorCodeOf, retryWindowsSyncLock, throwUnlessFsyncUnsupported } from "../../../../desktop/src/main/services/shared/layers/layerFileIo";
 
 /**
  * File-level plumbing shared by everything that reads or writes an ADE
@@ -14,7 +21,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  */
 
 /**
- * How long a writer waits for the credential-file lock before giving up.
+ * How long a writer that waits asynchronously does so before giving up.
  *
  * Exported because cross-process protocols layered on the credential store have
  * to out-wait it. In particular the account service polls for a peer's rotated
@@ -24,14 +31,46 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  * loser.
  */
 export const CREDENTIAL_FILE_LOCK_TIMEOUT_MS = 15_000;
-const LOCK_TIMEOUT_MS = CREDENTIAL_FILE_LOCK_TIMEOUT_MS;
-const LOCK_STALE_MS = 10_000;
+/**
+ * The limit for a caller that cannot wait asynchronously. Its wait stops the
+ * whole thread: in the brain that is every phone, chat and heartbeat, and the
+ * loop watchdog ends a brain that stands still for 30 s. Only a live holder is
+ * waited for (an abandoned lock is removed at once), and a holder needs a few
+ * ms, so a caller that can lose data waits first with
+ * `SyncCredentialStore.waitUntilWritable`.
+ */
+export const CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS = 3_000;
+/**
+ * After one full wait for a lock, synchronous ones try once and do not wait for
+ * this long, while the same lock file is there. Callers write several keys in a
+ * row (a sign-out writes five), often right after `waitUntilWritable`, and each
+ * would otherwise stop the thread again for the same holder.
+ */
+const SYNC_WAIT_PAUSE_MS = 30_000;
+const lastTimeouts = new Map<string, { atMs: number; waitedMs: number; lock: CredentialFileStatSnapshot }>();
+
+/** Null also when it cannot be read: a folder that Windows refuses has no lock file, and gets the pause too. */
+const readLockStat = (lockPath: string): CredentialFileStatSnapshot => readCredentialFileStatSnapshot(lockPath) ?? null;
+
+function rememberTimeout(lockPath: string, waitedMs: number): void {
+  lastTimeouts.set(lockPath, { atMs: performance.now(), waitedMs, lock: readLockStat(lockPath) });
+}
+
+/** Whether a wait at least this long for this same lock file failed a moment ago. */
+function waitedInVain(lockPath: string, waitMs: number): boolean {
+  const last = lastTimeouts.get(lockPath);
+  return last !== undefined && last.waitedMs >= waitMs && performance.now() - last.atMs < SYNC_WAIT_PAUSE_MS
+    && isSameCredentialFileStat(readLockStat(lockPath), last.lock);
+}
 const LOCK_RETRY_MS = 25;
 
-type CredentialLockMetadata = {
-  pid?: number;
-  createdAt?: string;
-};
+/** Another live process kept the credential file lock for the whole wait. Nothing was written. */
+export class CredentialFileLockTimeoutError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super(`Timed out waiting for ${BRAND.NAME} credential store lock.`, options);
+    this.name = "CredentialFileLockTimeoutError";
+  }
+}
 
 export function ensureMode600(filePath: string): void {
   if (process.platform === "win32") return;
@@ -74,17 +113,24 @@ async function ensureDirMode700Async(dirPath: string): Promise<void> {
 /**
  * A crash right after the rename used to leave a zero-length credential file:
  * the bytes were never synced before the name moved. The refresh token in it
- * is spent the moment it was written, so that loss signs the machine out.
+ * is spent the moment it was written, so that loss signs the machine out. A
+ * flush that fails stops the write, and the old file stays.
  */
 function syncFileData(fd: number): void {
   try {
     fs.fsyncSync(fd);
-  } catch {
-    // Some filesystems do not support fsync; the rename still stands.
+  } catch (error) {
+    throwUnlessFsyncUnsupported(error);
   }
 }
 
-/** Persist the rename itself. Windows has no directory handle to flush. */
+/**
+ * Persist the rename itself. Windows has no directory handle to flush.
+ *
+ * A failure here is not reported: the new file is in place and every process
+ * reads it, and callers take a write that threw as one that did not happen (a
+ * sign-out would say "still signed in"). Only a power cut can still undo it.
+ */
 function syncParentDirectory(dirPath: string): void {
   if (process.platform === "win32") return;
   let fd: number | null = null;
@@ -92,7 +138,7 @@ function syncParentDirectory(dirPath: string): void {
     fd = fs.openSync(dirPath, "r");
     fs.fsyncSync(fd);
   } catch {
-    // Directory fsync is unavailable on some filesystems.
+    // See above.
   } finally {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch { /* best effort */ }
@@ -100,6 +146,7 @@ function syncParentDirectory(dirPath: string): void {
   }
 }
 
+/** See {@link syncParentDirectory}. */
 async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
   if (process.platform === "win32") return;
   let handle: fs.promises.FileHandle | null = null;
@@ -107,12 +154,37 @@ async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
     handle = await fs.promises.open(dirPath, "r");
     await handle.sync();
   } catch {
-    // Directory fsync is unavailable on some filesystems.
+    // See above.
   } finally {
     if (handle !== null) {
       await handle.close().catch(() => undefined);
     }
   }
+}
+
+/** Removes a file this process made. The error that led here is the one to report. */
+function removeQuietly(filePath: string): void {
+  try { retryWindowsSyncLock(() => fs.rmSync(filePath, { force: true })); } catch { /* see above */ }
+}
+
+/** Writes and flushes a file, or throws the first error and leaves no file. */
+function writeFlushed(filePath: string, contents: string | Buffer): void {
+  const fd = fs.openSync(filePath, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, contents);
+    syncFileData(fd);
+  } catch (error) {
+    try { fs.closeSync(fd); } catch { /* preserve the write error */ }
+    removeQuietly(filePath);
+    throw error;
+  }
+  try {
+    fs.closeSync(fd);
+  } catch (error) {
+    removeQuietly(filePath);
+    throw error;
+  }
+  ensureMode600(filePath);
 }
 
 export function writeFileAtomic(
@@ -122,22 +194,7 @@ export function writeFileAtomic(
 ): void {
   ensureDirMode700(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = fs.openSync(tmpPath, "w", 0o600);
-  try {
-    fs.writeFileSync(fd, contents);
-    syncFileData(fd);
-  } catch (error) {
-    try { fs.closeSync(fd); } catch { /* preserve the write error */ }
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* preserve the write error */ }
-    throw error;
-  }
-  try {
-    fs.closeSync(fd);
-  } catch (error) {
-    try { fs.rmSync(tmpPath, { force: true }); } catch { /* preserve the close error */ }
-    throw error;
-  }
-  ensureMode600(tmpPath);
+  writeFlushed(tmpPath, contents);
   try {
     if (options.retryOnWindows === false) {
       fs.renameSync(tmpPath, filePath);
@@ -150,6 +207,38 @@ export function writeFileAtomic(
   }
   ensureMode600(filePath);
   syncParentDirectory(path.dirname(filePath));
+}
+
+/**
+ * What a disk without hard links answers (exFAT, some network drives). Windows
+ * says EISDIR there: libuv gives that name to "invalid function".
+ */
+const NO_HARD_LINKS_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL", "EMLINK", "EISDIR"]);
+
+/**
+ * Creates the file with `contents`, whole and on the disk, or throws EEXIST and
+ * leaves the one that is there. The name is made only after the flush, so a
+ * power cut leaves no empty file (a disk without hard links still can, see below).
+ */
+export function createFileDurable(filePath: string, contents: string): void {
+  const dirPath = path.dirname(filePath);
+  ensureDirMode700(dirPath);
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  writeFlushed(tmpPath, contents);
+  try {
+    // A rename would go over another process's file; a link never does.
+    retryWindowsSyncLock(() => fs.linkSync(tmpPath, filePath));
+  } catch (error) {
+    if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
+    // Not whole at once. A rename would be, but it can replace the key that another process uses.
+    fs.copyFileSync(tmpPath, filePath, fs.constants.COPYFILE_EXCL);
+    // When this flush fails, the caller gets the error and the key stays: another process may use it.
+    const fd = retryWindowsSyncLock(() => fs.openSync(filePath, "r+"));
+    try { syncFileData(fd); } finally { fs.closeSync(fd); }
+  } finally {
+    removeQuietly(tmpPath);
+  }
+  syncParentDirectory(dirPath);
 }
 
 /**
@@ -166,11 +255,7 @@ export async function stageFileAtomicAsync(
   const handle = await fs.promises.open(tmpPath, "w", 0o600);
   try {
     await handle.writeFile(contents);
-    try {
-      await handle.sync();
-    } catch {
-      // Some filesystems do not support fsync; the rename still stands.
-    }
+    await handle.sync().catch(throwUnlessFsyncUnsupported);
   } catch (error) {
     await handle.close().catch(() => undefined);
     await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
@@ -561,144 +646,44 @@ export function subscribeCredentialFileChanges(
   };
 }
 
-function parseLockMetadata(raw: string): CredentialLockMetadata {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const record = parsed as Record<string, unknown>;
-    return {
-      pid: Number.isSafeInteger(record.pid) && Number(record.pid) > 0 ? Number(record.pid) : undefined,
-      createdAt: typeof record.createdAt === "string" ? record.createdAt : undefined,
-    };
-  } catch {
-    return {};
-  }
+/** One attempt: the lock, or null when a live process has it. Throws once the deadline has passed. */
+function tryClaimCredentialLock(lockPath: string, deadline: number): LockFileClaim | null {
+  const attempt = tryClaimLockFile(lockPath, isLockContention, { heldBriefly: true });
+  if (!("heldError" in attempt)) return attempt;
+  if (performance.now() < deadline) return null;
+  throw new CredentialFileLockTimeoutError({ cause: attempt.heldError });
 }
 
-function isProcessRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return !(
-      typeof error === "object"
-      && error !== null
-      && "code" in error
-      && (error as { code?: unknown }).code === "ESRCH"
-    );
-  }
-}
-
-function isSameLockStat(left: fs.Stats, right: fs.Stats): boolean {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs;
-}
-
-function removeStaleLock(lockPath: string): void {
-  let originalStat: fs.Stats;
-  let originalRaw: string;
-  try {
-    originalStat = fs.statSync(lockPath);
-    if (Date.now() - originalStat.mtimeMs <= LOCK_STALE_MS) return;
-    originalRaw = fs.readFileSync(lockPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const metadata = parseLockMetadata(originalRaw);
-  if (metadata.pid && isProcessRunning(metadata.pid)) return;
-
-  try {
-    const currentStat = fs.statSync(lockPath);
-    if (!isSameLockStat(currentStat, originalStat)) return;
-    if (fs.readFileSync(lockPath, "utf8") !== originalRaw) return;
-    fs.unlinkSync(lockPath);
-  } catch {
-    // Another process won the lock race or removed the stale file first.
-  }
-}
-
+/**
+ * Runs `fn` holding the lock. The wait blocks the thread, see
+ * {@link CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS}.
+ */
 export function withCredentialFileLock<T>(
   lockPath: string,
   fn: () => T,
   options: { timeoutMs?: number } = {},
 ): T {
   ensureDirMode700(path.dirname(lockPath));
-  const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
-  let fd: number | null = null;
-
-  while (fd === null) {
-    try {
-      const candidateFd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(
-          candidateFd,
-          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
-        );
-        fd = candidateFd;
-      } catch (error: unknown) {
-        try {
-          fs.closeSync(candidateFd);
-        } catch {
-          // ignore
-        }
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // ignore
-        }
-        throw error;
-      }
-      ensureMode600(lockPath);
-    } catch (error: unknown) {
-      if (!isLockContention(error)) throw error;
-      removeStaleLock(lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for ${BRAND.NAME} credential store lock.`, { cause: error });
-      }
+  const startedAt = performance.now();
+  const waitMs = options.timeoutMs ?? CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS;
+  const waitedAlready = waitedInVain(lockPath, waitMs);
+  const deadline = waitedAlready ? startedAt : startedAt + waitMs;
+  let claim: LockFileClaim | null;
+  try {
+    claim = tryClaimCredentialLock(lockPath, deadline);
+    while (claim === null) {
       sleepSync(LOCK_RETRY_MS);
+      claim = tryClaimCredentialLock(lockPath, deadline);
     }
+  } catch (error) {
+    if (error instanceof CredentialFileLockTimeoutError && !waitedAlready) rememberTimeout(lockPath, waitMs);
+    throw error;
   }
-
+  lastTimeouts.delete(lockPath);
   try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function removeStaleLockAsync(lockPath: string): Promise<void> {
-  let originalStat: fs.Stats;
-  let originalRaw: string;
-  try {
-    originalStat = await fs.promises.stat(lockPath);
-    if (Date.now() - originalStat.mtimeMs <= LOCK_STALE_MS) return;
-    originalRaw = await fs.promises.readFile(lockPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const metadata = parseLockMetadata(originalRaw);
-  if (metadata.pid && isProcessRunning(metadata.pid)) return;
-
-  try {
-    const currentStat = await fs.promises.stat(lockPath);
-    if (!isSameLockStat(currentStat, originalStat)) return;
-    if (await fs.promises.readFile(lockPath, "utf8") !== originalRaw) return;
-    await fs.promises.unlink(lockPath);
-  } catch {
-    // Another process won the lock race or removed the stale file first.
+    releaseLockFile(claim);
   }
 }
 
@@ -711,52 +696,32 @@ async function removeStaleLockAsync(lockPath: string): Promise<void> {
  */
 export async function withCredentialFileLockAsync<T>(
   lockPath: string,
-  fn: () => T | Promise<T>,
+  fn: () => T,
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
   await ensureDirMode700Async(path.dirname(lockPath));
-  const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
-  let fd: number | null = null;
-
-  while (fd === null) {
-    try {
-      const candidateFd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(
-          candidateFd,
-          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
-        );
-        fd = candidateFd;
-      } catch (error: unknown) {
-        try { fs.closeSync(candidateFd); } catch { /* ignore */ }
-        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-        throw error;
-      }
-      ensureMode600(lockPath);
-    } catch (error: unknown) {
-      if (!isLockContention(error)) throw error;
-      await removeStaleLockAsync(lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for ${BRAND.NAME} credential store lock.`, { cause: error });
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-    }
-  }
-
+  const waitMs = options.timeoutMs ?? CREDENTIAL_FILE_LOCK_TIMEOUT_MS;
+  const deadline = performance.now() + waitMs;
+  let claim: LockFileClaim | null;
   try {
-    const result = fn();
-    if (
-      result !== null
-      && (typeof result === "object" || typeof result === "function")
-      && "then" in result
-      && typeof (result as PromiseLike<T>).then === "function"
-    ) {
-      return await result;
+    claim = tryClaimCredentialLock(lockPath, deadline);
+    while (claim === null) {
+      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+      claim = tryClaimCredentialLock(lockPath, deadline);
     }
-    return result;
+  } catch (error) {
+    // A short wait does not take back what a longer one found.
+    if (error instanceof CredentialFileLockTimeoutError && !waitedInVain(lockPath, waitMs + 1)) {
+      rememberTimeout(lockPath, waitMs);
+    }
+    throw error;
+  }
+  // The holder that an earlier caller gave up on is done.
+  lastTimeouts.delete(lockPath);
+  try {
+    return fn();
   } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    releaseLockFile(claim);
   }
 }
 

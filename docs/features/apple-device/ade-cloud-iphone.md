@@ -27,7 +27,7 @@ access, credits and limits; clients only show the answer.
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
 | `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
-| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`), `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
+| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`): it opens watching, and its floating orb holds Take over, Placement, the device tiles, More and Exit viewer, like the simulator viewer's; `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
 
 ## Gotchas / fragile areas
 
@@ -151,9 +151,9 @@ credits when that switch is on. Out of credits with extra off, a start answers
   nobody pays for.
 - **Free-use cap:** a free-plan start is refused (503, unexplained) once the
   month's free use reaches the owner's cap.
-- **Agents:** people and attended chats use it freely within credits. Unattended
-  agents (full-auto chat, automation, DAEX MCP app) only when the agent limits
-  allow spending (`unattendedSpend`); plan-mode chats never. The RPC server
+- **Agents:** a person starts it freely within credits. An agent's start asks the
+  person on a card, a full-auto chat's too, unless a saved always-allow rule for
+  the iPhone covers it. An automation starts it without asking; plan-mode chats never. The RPC server
   stamps the caller on `CLOUD_PHONE_SPEND_ACTIONS`; `cloudPhoneAgentGuard` in
   `registry.ts` checks it.
 - **What agents read:** `daex cloud status` carries `credits`, `iphone` (access,

@@ -51,6 +51,14 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
   [IPC.aiStoreApiKey]: new Set(["key"]),
   [IPC.aiSetOpencodeProviderKey]: new Set(["key"]),
   [IPC.cloudSignInSaveKey]: new Set(["key"]),
+  // DAEX Voice BYO Gemini API key, ephemeral tokens, prompts, transcripts, and tool arguments.
+  [IPC.voiceSaveByoKey]: new Set(["key"]),
+  [IPC.voiceMintSession]: new Set(["systemInstruction"]),
+  [IPC.voiceExchangeWebRtcSdp]: new Set(["authToken", "offerSdp"]),
+  [IPC.voiceRevokeToken]: new Set(["authToken"]),
+  [IPC.agentChatGeminiVoiceSync]: new Set(["transcriptLines", "userSpokeText"]),
+  [IPC.agentChatGeminiVoiceStop]: new Set(["transcriptLines"]),
+  [IPC.agentChatGeminiVoiceTool]: new Set(["arguments"]),
   // MCP registry secrets carry the raw secret under `value`.
   [IPC.mcpRegistrySetSecret]: new Set(["value"]),
   // Passwords & Secrets: a saved value travels inside `args` (`saveSecret`'s
@@ -131,6 +139,40 @@ export function redactIpcResultForChannel(channel: string, result: unknown): unk
     if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
     const record = result as Record<string, unknown>;
     return "value" in record ? { ...record, value: "[redacted]" } : record;
+  }
+  if (channel === IPC.voiceMintSession) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return "authToken" in record ? { ...record, authToken: "[redacted]" } : record;
+  }
+  if (channel === IPC.voiceExchangeWebRtcSdp) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    const record = result as Record<string, unknown>;
+    return "body" in record ? { ...record, body: "[redacted]" } : record;
+  }
+  if (channel === IPC.voiceSample) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
+    const record = result as Record<string, unknown>;
+    return "audioBase64" in record ? { ...record, audioBase64: "[redacted]" } : record;
+  }
+  if (channel === IPC.agentChatGeminiVoiceStart) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return "systemInstruction" in record ? { ...record, systemInstruction: "[redacted]" } : record;
+  }
+  if (channel === IPC.agentChatGeminiVoiceSync) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return "pendingInputs" in record ? { ...record, pendingInputs: "[redacted]" } : record;
+  }
+  if (channel === IPC.agentChatGeminiVoiceTool) {
+    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    return {
+      ...record,
+      ...("result" in record ? { result: "[redacted]" } : {}),
+      ...("videoFrame" in record ? { videoFrame: "[redacted]" } : {}),
+    };
   }
   if (channel === IPC.syncGetPin) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";

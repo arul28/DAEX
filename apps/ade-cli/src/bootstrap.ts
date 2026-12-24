@@ -1,7 +1,8 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
-import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
+import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -10,6 +11,7 @@ import { registerProviderLoginRuntime } from "../../desktop/src/main/services/pr
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import {
   assertLocalProjectDataAvailable,
+  openLocalProjectHome,
   listMachineProjectsForReaders,
   recordLocalProjectDatabaseIdentity,
 } from "./services/projects/projectRegistry";
@@ -25,6 +27,7 @@ import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/c
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -42,6 +45,7 @@ import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
 import { resolveReleaseChannel } from "../../desktop/src/shared/packageChannel";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { disabledProviderSet } from "../../desktop/src/shared/providerEnablement";
 import { LAUNCH_PROFILE_TOOL_TYPE, type LaunchProfile } from "../../desktop/src/shared/cliLaunch";
 import { createFileLogger, type Logger } from "../../desktop/src/main/services/logging/logger";
 import { classifySqliteOpenError, openKvDb, type AdeDb } from "../../desktop/src/main/services/state/kvDb";
@@ -67,6 +71,7 @@ import {
   createAdeProjectService,
   initializeOrRepairAdeProject,
 } from "../../desktop/src/main/services/projects/adeProjectService";
+import { primeTrackedDataFiles, removeUntrackedData } from "../../desktop/src/main/services/projects/trackedDataFiles";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
 import { createLaneService, type LaneDeleteTeardownDeps } from "../../desktop/src/main/services/lanes/laneService";
@@ -75,6 +80,7 @@ import {
   createLaneHotSparePool,
   hotSpareConfigFromProjectConfig,
 } from "../../desktop/src/main/services/lanes/hotSparePool";
+import { sweepLaneTrashLeftBefore } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -112,10 +118,10 @@ import { resolveChatCreateModel } from "../../desktop/src/main/services/chat/cha
 import { fetchLaneStartBranch } from "../../desktop/src/main/services/chat/chatLaunchStartFetch";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { createLaneTemplateService } from "../../desktop/src/main/services/lanes/laneTemplateService";
-import { createCachedProjectOriginReader, createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createCachedProjectOriginReader } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
+import { createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/projectNewLaneSettings";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { createAutomationCloudRegistrar, type AutomationCloudRegistrar } from "../../desktop/src/main/services/automations/automationCloudRegistrar";
-import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "../../desktop/src/main/services/adeCloud/cloudSleep";
 import { resolveWebhookRelayBaseUrl } from "../../desktop/src/main/services/automations/customWebhookService";
 import { ACCOUNT_RELAY_TOKEN_HEADER } from "../../desktop/src/main/services/github/githubRelayConfig";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
@@ -130,7 +136,7 @@ import {
 import { createOAuthRedirectService } from "../../desktop/src/main/services/lanes/oauthRedirectService";
 import { createRuntimeDiagnosticsService } from "../../desktop/src/main/services/lanes/runtimeDiagnosticsService";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
-import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudLaneOfMainCheckout, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
 import {
@@ -146,8 +152,16 @@ import {
 import {
   applyShellConfigEnv,
   augmentProcessPathWithShellAndKnownCliDirs,
+  getPathEnvValue,
+  mergePathEntries,
+  onShellPathRefreshed,
+  primeShellPathCache,
   readCachedShellConfigEnv,
+  readSavedShellPaths,
+  saveShellPaths,
   setPathEnvValue,
+  SHELL_PATH_CACHE_FILE,
+  type ShellConfigEnv,
 } from "../../desktop/src/main/services/ai/cliExecutableResolver";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
 import { noteChatStarted } from "../../desktop/src/main/services/usage/chatStartedMarker";
@@ -175,7 +189,7 @@ import { chatLivenessReader, createPrMergeAutoSettlementService } from "../../de
 import { createCtoStateService } from "../../desktop/src/main/services/cto/ctoStateService";
 import { createCtoMemoryService } from "../../desktop/src/main/services/cto/ctoMemoryService";
 import { createCtoAccountCopyService, type CtoAccountCopyService } from "../../desktop/src/main/services/cto/ctoAccountCopyService";
-import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
+import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk, reportScoutRecovery } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import { reportToolHold } from "../../desktop/src/main/services/analytics/toolHoldProductAnalytics";
 import { reportCtoWorkAutoClosed } from "../../desktop/src/main/services/analytics/ctoLearningProductAnalytics";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
@@ -199,10 +213,7 @@ import {
   isKnownApiKeyProvider,
   saveOfferedApiKey,
 } from "../../desktop/src/main/services/ai/apiKeyStore";
-import {
-  moveLocalYamlApiKeys,
-  moveLocalYamlApiKeysForProject,
-} from "../../desktop/src/main/services/config/localYamlApiKeys";
+import { moveLocalYamlApiKeys } from "../../desktop/src/main/services/config/localYamlApiKeys";
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
@@ -215,7 +226,6 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
 import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
@@ -273,6 +283,7 @@ import {
   captureChatHandoffReplayAnalytics,
   captureChatSideChatAnalytics,
   captureAppControlAnalytics,
+  captureLiveSurfaceAnalytics,
   captureMacDesktopAnalytics,
   captureAppleDeviceAnalytics,
   captureAndroidDeviceAnalytics,
@@ -284,11 +295,13 @@ import {
   captureRemoteWorkAnalytics,
   captureSessionMetadataRegeneratedAnalytics,
 } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
+import { createFirstAgentRunReporter } from "../../desktop/src/main/services/account/firstAgentRunReport";
 import { addFeatureFoundSink, createFeatureFoundRecorder } from "../../desktop/src/main/services/onboarding/featureFound";
 import {
   captureAutomationRunOnChangedAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
+  captureModelFallbackAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
@@ -309,6 +322,7 @@ import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services
 import type { AppControlService } from "../../desktop/src/main/services/appControl/appControlService";
 import { resolveSessionLaneId } from "../../desktop/src/main/services/lanes/resolveSessionLaneId";
 import type { MacDesktopService } from "../../desktop/src/main/services/macDesktop/macDesktopService";
+import { removeLaneScreenData } from "../../desktop/src/main/services/macDesktop/laneScreenData";
 import { createMacDesktopLogger } from "../../desktop/src/main/services/macDesktop/macDesktopLogger";
 import type { BotSeatOwners } from "./services/bots/botsScopeRouting";
 import {
@@ -332,12 +346,21 @@ import {
 } from "./services/builtInBrowser/desktopBridgeClient";
 import { createAppControlRecorderBridgeClient } from "./services/builtInBrowser/appControlRecorderBridgeClient";
 import { createDemoEngineBridgeClient } from "./services/builtInBrowser/demoEngineBridgeClient";
+import { createLiveVideoBridgeClient } from "./services/builtInBrowser/liveVideoBridgeClient";
+import { createSurfaceStreamService, type SurfaceStreamService } from "./services/surfaceStream/surfaceStreamService";
 import { createDesktopSettingsBridgeClient } from "./services/builtInBrowser/desktopSettingsBridgeClient";
 import type { DesktopAppSettingsPort } from "../../desktop/src/shared/desktopAppSettings";
-import { createScenePreviewBridgeClient, type ScenePreviewer } from "./services/builtInBrowser/scenePreviewBridgeClient";
+import { desktopBridgeSocketMissing } from "./services/builtInBrowser/desktopBridgeConnection";
+import {
+  createScenePreviewBridgeClient,
+  createScenePreviewerWithHeadlessFallback,
+  type ScenePreviewer,
+} from "./services/builtInBrowser/scenePreviewBridgeClient";
 import { createCloudDesktopBridgeClient } from "./services/builtInBrowser/cloudDesktopBridgeClient";
 import type { CloudDesktopBridge } from "../../desktop/src/main/services/adeCloud/cloudAgentActions";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
+import { createAppControlScreencastRecorderHost } from "../../desktop/src/main/services/appControl/appControlScreencastRecorderHost";
+import { createHeadlessScenePreviewer } from "../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
 import type { BuiltInBrowserDesktopBridgeClient } from "./services/builtInBrowser/desktopBridgeMethods";
 import {
   createRemoteBrowserForwarder,
@@ -377,7 +400,8 @@ import {
 } from "../../desktop/src/shared/types/builtInBrowser";
 import { WORK_TOOLS_STATE_CHANGED_EVENT } from "../../desktop/src/shared/types/workTools";
 import { isTerminalSessionDone, sessionRestedAt } from "../../desktop/src/shared/types/sessions";
-import { getSessionWithChatProjection } from "../../desktop/src/main/services/sessions/chatSessionProjection";
+import { getSessionWithChatProjection, isChatToolType } from "../../desktop/src/main/services/sessions/chatSessionProjection";
+import { deleteSessionRowWithRuntimeCleanup } from "../../desktop/src/main/services/sessions/deleteTerminalSession";
 import {
   brainLogPath,
   installedAdeHomes,
@@ -393,7 +417,7 @@ import { migrateProjectAdeDirAtOpen } from "./services/projects/adeDirMigrationG
 import { repairRenamedProject } from "./services/projects/renamedFolder";
 import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
-import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
+import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
 import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
@@ -412,10 +436,11 @@ import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScr
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
-import { createAccountRuntimeLifecycle } from "./services/account/accountRuntimeLifecycle";
+import { createAccountRuntimeLifecycle, createHeadlessAccountVaultBridge } from "./services/account/accountRuntimeLifecycle";
 import type { AccountSettingsStore } from "./services/account/accountSettingsStore";
 import { createAppleStreamRelayForService } from "../../desktop/src/main/services/ios/appleStreamRelayForService";
 import { setActiveAppleStreamRouter } from "./services/sync/appleStreamListenerRoute";
+import { onSyncPairingsRevoked } from "./services/sync/syncPairingStore";
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey } from "../../desktop/src/shared/accountSettingsScope";
 import {
   HARNESS_PRESETS_SETTING_KEY,
@@ -433,6 +458,8 @@ import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
 import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { CLOUD_APPROVAL_NOTIFICATION_CATEGORY } from "../../desktop/src/shared/cloudExternalApproval";
+import { cloudExternalApprovalBroker } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { LANE_SHARE_PRESET_LABELS } from "../../desktop/src/shared/laneShareRights";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
@@ -448,6 +475,7 @@ import {
 import {
   appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
+  deviceWorkFor,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
   stopCloudExpoForLane,
@@ -472,8 +500,9 @@ import { AccountMachineDirectoryService } from "./services/account/accountMachin
 import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
-  registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
+import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
+import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
@@ -512,6 +541,7 @@ import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "../../d
 import { projectCtoBotId, runProjectSkillMigration, writeProjectCtoRows } from "./services/bots/botMigration";
 import { settleCtoHome } from "../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { githubRepoIdentityFromOrigin } from "../../desktop/src/shared/accountProject";
+import { readProjectSimModel } from "../../desktop/src/main/services/apple/applePlanPrefs";
 import { readOrCreateLocalDeviceId, thisMachineDisplayName } from "./services/sync/deviceRegistryService";
 import {
   noteChatDeletedForMcp,
@@ -545,8 +575,8 @@ function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: stri
   let providerReady: import("./services/account/cloudLaunchSignInWait").ProviderReady | null = null;
   return async (provider, modelId) => {
     if (!providerReady) {
-      const { createProviderReady } = await import("./services/account/cloudLaunchSignInWait");
-      providerReady = createProviderReady(async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options));
+      const { createBrainProviderReady } = await import("./services/account/cloudLaunchSignInWait");
+      providerReady = createBrainProviderReady(process.env);
     }
     if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
     const pull = (async () => {
@@ -613,6 +643,8 @@ export type AdeRuntimePaths = {
 
 /** How long a project's open waits to learn a repository's other addresses before it makes the project's CTO. */
 const CTO_ADDRESS_WAIT_MS = 2 * 60_000;
+/** Well after a project's start, which it must not slow down. */
+const LANE_TRASH_SWEEP_DELAY_MS = 90_000;
 
 export type AdeRuntimeSyncOptions = {
   enabled?: boolean;
@@ -729,7 +761,7 @@ export type AdeRuntime = {
   getScenePreviewer?: () => ScenePreviewer | null;
   /** Settings only this computer's desktop app holds. A call with no app open says so. */
   desktopAppSettings?: DesktopAppSettingsPort | null;
-  /** The attached desktop's cloud machine making (create, copy, move), or null with no desktop. */
+  /** The attached desktop's DAEX Cloud bridge (out-of-chat approval cards), or null with no desktop. */
   getCloudDesktop?: () => CloudDesktopBridge | null;
   macDesktopService?: MacDesktopService | null;
   /** A Scout on the person's own screen. */
@@ -757,6 +789,8 @@ export type AdeRuntime = {
   userBrowserAttachService?: UserBrowserAttachService | null;
   /** Read-only Work tools-pane state for iOS and the hosted web client. */
   workToolsStateService?: WorkToolsStateService | null;
+  /** Live video of the lane's app and browser tabs, for the sync host and a scout's tools. */
+  surfaceStreams?: SurfaceStreamService | null;
   /** Which tools each session uses now (`sessionToolUseRecord.ts`): the rows' and headers' marks. */
   sessionToolUse?: SessionToolUseRecord | null;
   /**
@@ -933,10 +967,10 @@ let adeCodeHomeLeftoversRemoved = false;
  */
 function removeAdeCodeLeftovers(projectRoot: string, logger: Logger): void {
   if (process.env.VITEST) return;
-  const targets = [
-    path.join(resolveProjectAdeDir(projectRoot), "cache", "ade-code"),
-    path.join(resolveProjectAdeDir(projectRoot), "cache", "ade-code-clipboard"),
-  ];
+  const cacheDir = path.join(resolveProjectAdeDir(projectRoot), "cache");
+  const targets = isAtOwnPlace(projectRoot, cacheDir)
+    ? [path.join(cacheDir, "ade-code"), path.join(cacheDir, "ade-code-clipboard")]
+    : [];
   if (!adeCodeHomeLeftoversRemoved) {
     adeCodeHomeLeftoversRemoved = true;
     const homeAde = resolveDefaultAdeHome(null);
@@ -950,6 +984,46 @@ function removeAdeCodeLeftovers(projectRoot: string, logger: Logger): void {
       });
     });
   }
+}
+
+let brainShellPathWarmed = false;
+
+/**
+ * Mirrors Desktop's `fixElectronShellPath` for the headless Brain: primes the
+ * shell PATH cache from disk on first boot, starts an off-thread login +
+ * interactive shell refresh, and updates `process.env` + the persisted cache
+ * when a fresh answer arrives.
+ */
+function ensureBrainShellPathWarmed(machineAdeDir: string): void {
+  if (brainShellPathWarmed) return;
+  brainShellPathWarmed = true;
+  if (process.platform !== "darwin" && process.platform !== "linux") return;
+  const cacheFile = path.join(machineAdeDir, SHELL_PATH_CACHE_FILE);
+  primeShellPathCache(readSavedShellPaths(cacheFile));
+  const launchEnv = { ...process.env };
+  const appliedShellConfigEnv: ShellConfigEnv = {};
+  const apply = (): void => {
+    const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
+      env: launchEnv,
+      includeInteractiveShell: true,
+      timeoutMs: 1_500,
+      nonBlocking: true,
+    });
+    if (nextPath) setPathEnvValue(process.env, nextPath);
+    applyShellConfigEnv({
+      target: process.env,
+      launchEnv,
+      shellEnv: readCachedShellConfigEnv({ env: launchEnv }),
+      applied: appliedShellConfigEnv,
+    });
+  };
+  apply();
+  onShellPathRefreshed(() => {
+    const current = getPathEnvValue(process.env);
+    apply();
+    setPathEnvValue(process.env, mergePathEntries(getPathEnvValue(process.env), current));
+    saveShellPaths(cacheFile);
+  });
 }
 
 export function createHeadlessAdeCliAgentEnv(
@@ -968,6 +1042,7 @@ export function createHeadlessAdeCliAgentEnv(
     env: next,
     includeInteractiveShell: true,
     timeoutMs: 1_000,
+    nonBlocking: true,
   });
   if (nextPath) setPathEnvValue(next, nextPath);
   applyShellConfigEnv({
@@ -1112,10 +1187,18 @@ export async function createAdeRuntime(args: {
   /** Disable project-oriented push/deep-link events for machine-scoped runtimes. */
   publishPushEvents?: boolean;
   syncRuntime?: AdeRuntimeSyncOptions;
+  /** Personal chats and scouts: `projectRoot` is DAEX's own folder in its home, and its settings stay in it. */
+  ownFolderInMachineHome?: true;
   /** The account settings of a runtime that does not sync (personal chats, scouts): it follows this computer's turned-off providers and the account-wide switches. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault of a runtime that does not sync (scouts): borrowed read/write access without owning sync, migrations or dispose. */
+  computerVault?: () => AccountVaultStore | null;
+  /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
+  computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+  /** The brain's read of every project's lanes, before a move deletes this computer. */
+  readComputerWork?: CrossMachineComputerWorkRead;
   /** The brain's way to let go of what a chat holds on other machines when its turn ends. */
   releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
   /** The brain's way to remove what an archived or deleted chat added on other machines. */
@@ -1229,24 +1312,37 @@ export async function createAdeRuntime(args: {
   assertLocalProjectDataAvailable(projectRoot);
   const projectAdeDir = resolveProjectAdeDir(projectRoot);
   const hadAdeDb = fs.existsSync(path.join(projectAdeDir, "ade.db"));
-  // On Windows each project's credential store is sealed with its own DPAPI
-  // key, decrypted in a PowerShell child on first read. Linear's status checks
-  // below read it synchronously, blocking the brain's event loop 440-690 ms
-  // for every project runtime it starts. Decrypt it off the loop here, beside
-  // the base-ref lookup; the key is cached, so those reads find it ready. Only an
-  // existing key is read (never created): a project without one is left as before.
+  const machineRuntimeLayout = resolveMachineAdeLayout();
+  ensureBrainShellPathWarmed(machineRuntimeLayout.adeDir);
+  // On Windows each project's and machine's credential store may be sealed with
+  // its own DPAPI key, decrypted in a PowerShell child on first read. Decrypt
+  // both off the event loop here, beside the base-ref lookup; the keys are
+  // cached, so synchronous reads find them ready. Only existing keys are read
+  // (never created): a store without one is left as before.
+  const projectSecretsDir = path.join(projectAdeDir, "secrets");
+  const warmMachineSecrets = process.platform === "win32"
+    && !pathsEqual(machineRuntimeLayout.secretsDir, projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
+    // For the project repair below, which leaves alone what the repository tracks.
+    primeTrackedDataFiles(projectRoot),
     process.platform === "win32"
-      ? readExistingOsBoundKeyMaterialAsync(path.join(projectAdeDir, "secrets")).catch(() => null)
+      ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
+      : null,
+    warmMachineSecrets
+      ? readExistingOsBoundKeyMaterialAsync(machineRuntimeLayout.secretsDir).catch(() => null)
       : null,
   ]);
   enterBootPhase("db_open");
   const paths = ensureAdePaths(projectRoot);
+  // Read before the database opens: an older DAEX's settings come over only
+  // when the database already names this folder.
+  const settingsDir = resolvedArgs.ownFolderInMachineHome
+    ? paths.adeDir
+    : openLocalProjectHome(projectRoot, migrationLogger);
   const runtimeSocketPath = typeof resolvedArgs.runtimeSocketPath === "string"
     ? resolvedArgs.runtimeSocketPath.trim() || paths.socketPath
     : paths.socketPath;
-  const machineRuntimeLayout = resolveMachineAdeLayout();
   // On Windows a machine brain also answers on its endpoint's older pipe names.
   const machineRuntimeEndpointNames = resolveMachineEndpointNames().runtime;
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(runtimeSocketPath, machineRuntimeEndpointNames);
@@ -1643,6 +1739,15 @@ export async function createAdeRuntime(args: {
     // the 3 s teardown step cap), then stops it and waits for git to exit. The
     // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
+    // Only Windows renames a lane's folder aside outside the worktrees folder.
+    const laneFoldersElsewhere = process.platform === "win32"
+      ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
+      : [];
+    teardown.push(sweepLaneTrashLeftBefore(
+      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      LANE_TRASH_SWEEP_DELAY_MS,
+      logger,
+    ));
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
@@ -1775,7 +1880,7 @@ export async function createAdeRuntime(args: {
 
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -1783,9 +1888,11 @@ export async function createAdeRuntime(args: {
       storeOfferedApiKey: saveOfferedApiKey,
     });
     projectConfigServiceRef = projectConfigService;
-    registerAccountConfigProjectRoot(projectRoot);
-    const accountAuthService = getSharedAccountAuthService({
-      projectRoots: () => [projectRoot],
+    const accountAuthService = getSharedAccountAuthService({ logger });
+    const reportFirstAgentRun = createFirstAgentRunReporter({
+      analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
+      account: () => accountAuthService,
+      baseUrl: () => getSharedAccountDirectoryBaseUrl(),
       logger,
     });
     const accountStoreAdeDir = resolveMachineAdeLayout().adeDir;
@@ -1814,6 +1921,15 @@ export async function createAdeRuntime(args: {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
+    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
+    const cloudRelayFilePath = path.join(
+      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
+      "sync-cloud-relay.json",
+    );
+    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
+    const getMachineKey = () => process.env.ADE_MACHINE_KEY?.trim() || cloudRelayStore.getMachineIdentity().machineKey;
+    cliGitTokenClient(accountAuthService, logger, accountStoreAdeDir, getMachineKey);
     // A dev brain runs with sync off, so it has no account stores and cannot
     // test anything saved to the account (MCP servers, the vault).
     // ADE_DEV_ACCOUNT_STORES=1 opens the two stores alone, in a folder of
@@ -1860,9 +1976,19 @@ export async function createAdeRuntime(args: {
     const {
       accountSettingsStore,
       accountVaultStore,
-      passwordService,
+      passwordService: accountPasswordService,
     } = accountRuntimeLifecycle;
+    const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
+    const computerVault = accountVaultStore || embeddedRuntime ? null : resolvedArgs.computerVault?.() ?? null;
+    const effectiveSettingsStore = accountSettingsStore ?? computerSettings;
+    const effectiveVaultStore = accountVaultStore ?? computerVault;
+    const borrowedVaultBridge = !accountVaultStore && computerVault
+      ? createHeadlessAccountVaultBridge(() => computerVault)
+      : null;
+    const getEffectiveAccountVault = borrowedVaultBridge
+      ? () => borrowedVaultBridge
+      : accountRuntimeLifecycle.getAccountVault;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
         backend: () => computerSettings,
@@ -1870,7 +1996,7 @@ export async function createAdeRuntime(args: {
         readOriginUrl: () => null,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
         noProject: true,
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
       });
     }
     if (accountSettingsStore) {
@@ -1885,53 +2011,40 @@ export async function createAdeRuntime(args: {
     }
     // The registry's secret values for the tracked agent CLIs this brain
     // starts (`trackedCliUserMcp.ts`): one account vault per brain process.
-    if (accountVaultStore) {
-      setTrackedCliRegistrySecretReader((vaultKey) => accountVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
+    if (effectiveVaultStore) {
+      setTrackedCliRegistrySecretReader((vaultKey) => effectiveVaultStore.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null);
     }
     const keepAwakeService = resolvedArgs.keepAwakeService ?? null;
-    initApiKeyStore(projectRoot, {
-      credentialStore: new EncryptedFileCredentialStore(),
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
-      getAccountUserId: () => accountAuthService.getStatus().userId,
-      logger,
-      analytics: productAnalyticsService,
-    });
-    // Provider keys in plain text in `.ade/local.yaml` move to this store
+    // Global per process: a scouts scope without a vault must not clear a project's vault reader.
+    if (!isBotsScope || effectiveVaultStore) {
+      initApiKeyStore(projectRoot, {
+        credentialStore: new EncryptedFileCredentialStore(),
+        getAccountVault: getEffectiveAccountVault,
+        getAccountUserId: () => accountAuthService.getStatus().userId,
+        logger,
+        analytics: productAnalyticsService,
+      });
+    }
+    // Provider keys in plain text in an older `local.yaml` move to this store
     // (localYamlApiKeys.ts). Only the runtime does it: its store is the one
     // chats read and Settings writes, while the desktop's own store (Electron
-    // safeStorage) is one this runtime cannot read. The project's file first,
-    // now; then the copies in its lane worktrees, once the lane list is read.
+    // safeStorage) is one this runtime cannot read.
     moveLocalYamlApiKeys({
-      localPath: path.join(paths.adeDir, "local.yaml"),
+      localPath: path.join(settingsDir, "local.yaml"),
       adopt: adoptPlaintextApiKey,
       isKnownProvider: isKnownApiKeyProvider,
       logger,
     });
-    void laneService
-      .list({ includeArchived: true, includeStatus: false })
-      .then((lanes) => moveLocalYamlApiKeysForProject({
-        projectRoot,
-        worktreePaths: lanes.map((lane) => lane.worktreePath).filter((worktreePath) => worktreePath && worktreePath !== projectRoot),
-        adopt: adoptPlaintextApiKey,
-        isKnownProvider: isKnownApiKeyProvider,
-        logger,
-      }))
-      .catch((error: unknown) => {
-        logger.warn("projectConfig.api_keys_move_failed", {
-          scope: "lane_worktrees",
-          error: error instanceof Error ? error.name : "unknown",
-        });
-      });
     // The project's view of Passwords & Secrets. Secrets saved by the old
     // per-project store move in on their own (again on each account sync, a
     // no-op once nothing old is left).
     const projectSecretService = createProjectSecretService(projectRoot, {
       getPasswordService: () => passwordService ?? null,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       logger,
     });
     projectSecretServiceForAccount = projectSecretService;
-    void projectSecretService.migrateLegacy();
+    if (accountVaultStore) void projectSecretService.migrateLegacy();
     const onboardingService = createOnboardingService({
       db,
       logger,
@@ -1950,11 +2063,11 @@ export async function createAdeRuntime(args: {
     });
 
     // New-lane defaults and templates follow the account, per repository
-    // (`repo:<origin>`). A brain without the account store keeps them in a
-    // file in this project's `.ade` folder instead.
+    // (`repo:<origin>`). Without the account they stay in this project's
+    // folder in DAEX's home.
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: paths.adeDir,
+      settingsDir,
       accountStore: accountSettingsStore,
       projectConfigService,
       logger,
@@ -1962,7 +2075,6 @@ export async function createAdeRuntime(args: {
       computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -1973,7 +2085,7 @@ export async function createAdeRuntime(args: {
 
     // Automation rules follow the account too: rows per rule under the
     // repository, each run only by its home computer. Rules already in
-    // `.ade/local.yaml` move once the store has synced (so another computer's
+    // `local.yaml` move once the store has synced (so another computer's
     // copy of the same rule is known) and again after a sign-in. After every
     // sync, rules re-homed here are claimed for this checkout and writes
     // another computer could have raced are confirmed.
@@ -1998,13 +2110,14 @@ export async function createAdeRuntime(args: {
             ruleSyncAgain = false;
             const confirmed = await ruleStore.syncedEverything({ sync: options.sync || !first });
             first = false;
+            if (newLaneSettings.splitTemplates()) ruleSyncAgain = true;
             if (confirmed) {
               // The account answered, so another computer's rows are known:
               // move this project's settings that follow the account
               // (write-if-absent), and the old per-computer new-lane choices.
               projectConfigService.moveSettingsToAccount();
               newLaneSettings.adoptLegacySettings();
-              // The old spend cap in `.ade/local.yaml` moves to the account once.
+              // The old spend cap in `local.yaml` moves to the account once.
               spendCapServiceRef?.moveLocalCapToAccount();
             }
             const moved = projectConfigService.migrateAutomationRulesToAccount();
@@ -2039,13 +2152,14 @@ export async function createAdeRuntime(args: {
       });
       const readProjectOrigin = createCachedProjectOriginReader(projectRoot);
       // Small project settings follow the account under the repository
-      // (`projectConfigAccountLayer.ts`); `.ade/local.yaml` keeps a mirror.
+      // (`projectConfigAccountLayer.ts`); `local.yaml` keeps a mirror.
       projectConfigService.setAccountSettingsStore({
         backend: () => accountStoreForRules,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
         readOriginUrl: readProjectOrigin,
         computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
-        statePath: path.join(paths.adeDir, "account-settings-move.state.json"),
+        statePath: path.join(settingsDir, "account-settings-move.state.json"),
+        newLaneSettings,
       });
       const ruleStore = createAutomationRuleAccountStore({
         backend: accountStoreForRules,
@@ -2061,7 +2175,7 @@ export async function createAdeRuntime(args: {
         },
         projectRoot,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
-        statePath: path.join(paths.adeDir, "automation-rules.state.json"),
+        statePath: path.join(settingsDir, "automation-rules.state.json"),
         // A write another computer may race is confirmed after the next sync.
         onWrite: () => scheduleAutomationRuleSync(),
         logger,
@@ -2169,10 +2283,10 @@ export async function createAdeRuntime(args: {
       logger,
       isEnabled: (feature) => jevEnabled(projectConfigService.get().effective.ai?.chat, feature),
       // Spending the user's own Zen balance is theirs to switch on: read the
-      // machine-local file only, never a repo's shared `.ade/ade.yaml`.
+      // machine-local file only, never the shared layer (`ade.yaml`).
       useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
-        baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+        baseUrl: () => getSharedAccountDirectoryBaseUrl(),
         accountToken: () => getAccountAccessToken(),
         signedIn: () => accountAuthService.getStatus().signedIn,
       },
@@ -2483,6 +2597,8 @@ export async function createAdeRuntime(args: {
     // starts anything: the id is a hash of the origin (or device and project).
     const scoutsArgs = typeof args === "string" ? null : args.scouts ?? null;
     const botsScopeArgs = scoutsArgs?.botsScope ?? null;
+    /** This computer and project, for links to this project's chats; none for a runtime with no project. */
+    const projectLinkOwnership = chatOnlyRuntime || botsScopeArgs ? undefined : () => localLinkOwnership(projectRoot, { logger });
     const readScoutsLink = (): ScoutsLink | null => {
       try {
         return scoutsArgs?.link() ?? null;
@@ -2502,13 +2618,13 @@ export async function createAdeRuntime(args: {
     }
     // A project with no origin names its CTO by this machine's id. A fresh
     // home may not have one yet at the first open: make it here the way the
-    // device registry would (same file, same legacy project file), so the
-    // first open's CTO is the same scout as every later one.
+    // device registry would (same file), so the first open's CTO is the same
+    // scout as every later one.
     const scoutDeviceId = !hostsProjectScout
       ? null
       : readSyncDeviceId() ?? (scoutProjectOrigin ? null : (() => {
           try {
-            return readOrCreateLocalDeviceId(syncDeviceIdPath, path.join(resolveAdeLayout(projectRoot).secretsDir, "sync-device-id"));
+            return readOrCreateLocalDeviceId(syncDeviceIdPath);
           } catch {
             return null;
           }
@@ -2700,6 +2816,8 @@ export async function createAdeRuntime(args: {
         // The lanes DB backs `lane_apple_devices`; without it a lane device is
         // remembered only for the life of the process.
         laneDeviceStore: db,
+        // The model the person chose for this project's new simulators (Settings or the plan card).
+        readPreferredDeviceType: () => readProjectSimModel(db, projectId),
         // The recording halves that live outside the simulator service: the
         // proof-drawer broker that files a pinned recording, and the overlay
         // switches from account settings. Without these the constructed
@@ -2891,31 +3009,56 @@ export async function createAdeRuntime(args: {
     };
     const desktopBridgeAttached = (): boolean => {
       const probe = readDesktopBridgeProbe();
-      if (probe?.attached === true) return true;
-      // A stale negative result should not win a race with a desktop that has
-      // just connected. The bridge clients are already live, so let the next
-      // operation use them while the fresh probe settles; an actually absent
-      // desktop will still return its normal bridge-unavailable error.
-      return Boolean(probe && desktopBridgeProbeInFlight && desktopBridgeHolder.current);
+      if (probe?.attached === true) {
+        if (desktopBridgeSocketMissing(builtInBrowserBridgeSocketPath)) {
+          void refreshDesktopBridgeProbe();
+          return false;
+        }
+        return true;
+      }
+      return false;
     };
     /** Why the desktop app does not answer; null while it does or before the first probe. */
     const desktopBridgeUnattachedReason = (): string | null => {
       const probe = readDesktopBridgeProbe();
-      if (desktopBridgeProbeInFlight) return null;
       return probe && !probe.attached ? probe.reason : null;
     };
-    // Windows/Linux App Control recording runs in the desktop's encoder, over
-    // the desktop bridge. Set once the bridge client exists (below); null
-    // while no desktop has attached here, which refuses a screencast start.
+    // Windows/Linux App Control recording prefers the desktop's encoder over
+    // the desktop bridge when attached, and falls back to a lazy Brain-local
+    // pure-Node `.aderaw` recorder when headless.
     const desktopBridgeHolder: {
       current: ReturnType<typeof createAppControlRecorderBridgeClient> | null;
       /** The desktop's Chromium demo engine, over the same bridge. */
       demoEngine: ReturnType<typeof createDemoEngineBridgeClient> | null;
       /** The desktop's scene previewer, over the same bridge. */
       scenePreview: ScenePreviewer | null;
-      /** The desktop's cloud machine making, over the same bridge. */
+      /** The desktop's DAEX Cloud bridge, over the same bridge. */
       cloud: (CloudDesktopBridge & { dispose(): void }) | null;
     } = { current: null, demoEngine: null, scenePreview: null, cloud: null };
+    let localScreencastRecorder: ReturnType<typeof createAppControlScreencastRecorderHost> | null = null;
+    const getLocalScreencastRecorder = () => {
+      localScreencastRecorder ??= createAppControlScreencastRecorderHost({ logger });
+      return localScreencastRecorder;
+    };
+    let headlessScenePreviewer: ScenePreviewer | null = null;
+    const getHeadlessScenePreviewer = (): ScenePreviewer => {
+      if (!headlessScenePreviewer) {
+        const moduleDir = path.dirname(currentModulePath);
+        const candidates = [
+          { appPath: path.resolve(moduleDir, "../../desktop"), rendererDir: path.resolve(moduleDir, "../../desktop/dist/renderer") },
+          { appPath: path.resolve(moduleDir, "../app.asar"), rendererDir: path.resolve(moduleDir, "../app.asar/dist/renderer") },
+          { appPath: path.resolve(moduleDir, ".."), rendererDir: path.resolve(moduleDir, "../renderer") },
+          { appPath: moduleDir, rendererDir: path.join(moduleDir, "renderer") },
+        ];
+        const matched = candidates.find((candidate) => fs.existsSync(candidate.rendererDir)) ?? candidates[0]!;
+        headlessScenePreviewer = createHeadlessScenePreviewer({
+          appPath: matched.appPath,
+          rendererDir: matched.rendererDir,
+          logger,
+        });
+      }
+      return headlessScenePreviewer;
+    };
     const appControlService = !devices
       ? null
       : devices.createAppControlService({
@@ -2934,7 +3077,7 @@ export async function createAdeRuntime(args: {
           return chatSession?.laneId ?? null;
         },
         getScreencastRecorder: () =>
-          desktopBridgeAttached() ? desktopBridgeHolder.current : null,
+          desktopBridgeAttached() ? desktopBridgeHolder.current : getLocalScreencastRecorder(),
         getChromiumDemoEngine: () =>
           desktopBridgeAttached() ? desktopBridgeHolder.demoEngine : null,
         // A lane may not attach to an app another lane's Mac Desktop holds.
@@ -2990,6 +3133,10 @@ export async function createAdeRuntime(args: {
       const cloud = desktopBridgeHolder.cloud;
       desktopBridgeHolder.cloud = null;
       cloud?.dispose();
+      localScreencastRecorder?.dispose();
+      localScreencastRecorder = null;
+      headlessScenePreviewer?.dispose();
+      headlessScenePreviewer = null;
     });
     teardown.push(() => appControlService?.dispose());
     if (appControlService) {
@@ -3210,14 +3357,17 @@ export async function createAdeRuntime(args: {
           noDesktopNextStep: (url) => (macDesktopService?.supportsLaneDisplaySync()
             ? scoutSeats
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`
-              : `Or open the page on this lane's own screen: daex screen open ${url} --text (then daex screen observe --text).`
+              : `Open the page on this lane's own screen instead: daex screen open ${url} --text (then daex screen observe --text).`
             : null),
           // A machine driven from the web or the phone has no desktop to take
-          // an agent's page; its lane screen does. A scout's screen is the
-          // scout's own to start, so it keeps the next step instead. The
-          // forwarder calls this only for a chat with its own lane.
-          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+          // an agent's page; its lane screen does, and so does a scout's own.
+          // The forwarder calls this only for a chat with its own lane. Every
+          // scout's chat has the scope's one lane, so a scout's screen goes by
+          // the scout: two scouts never share a browser profile.
+          openOnOwnScreen: async ({ url, laneId: chatLaneId, chatSessionId }) => {
             if (!macDesktopService?.supportsLaneDisplaySync()) return null;
+            const laneId = scoutSeats ? scoutSeats.ownerOfChat(chatSessionId) : chatLaneId;
+            if (!laneId) return null;
             const startedAtMs = Date.now();
             // A DAEX Cloud Linux computer is the account's alone, so its lane
             // Chromium may listen on a loopback DevTools port; the chat is
@@ -3247,7 +3397,7 @@ export async function createAdeRuntime(args: {
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
             return opened ?? {
-              nextStep: `This lane's own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
+              nextStep: `${scoutSeats ? "Your" : "This lane's"} own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
                 + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
                 + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
             };
@@ -3285,6 +3435,15 @@ export async function createAdeRuntime(args: {
             analytics: productAnalyticsService,
             properties: { action: "user_browser", outcome: "started" },
           }),
+          passwords: passwordService
+            ? {
+              loginsForPage: (pageUrl, options) => passwordService.loginsForPage(pageUrl, options),
+              resolveForFill: (input) => passwordService.resolveForFill(input),
+              sync: async () => { await passwordService.sync(); },
+              enabled: async () => (await passwordService.status()).enabled,
+              saveLogin: (input) => passwordService.saveLogin(input),
+            }
+            : null,
           // A person who took control of a lane screen holds its Chromium too.
           laneScreenHeldBy: (laneId) => macDesktopService?.personControlling(laneId) ?? null,
           // A chat attaching by directory to a lane screen's Chromium gets the
@@ -3298,6 +3457,15 @@ export async function createAdeRuntime(args: {
               ?? /[\\/]linux-desktop[\\/]lanes[\\/]([^\\/]+)[\\/]profiles(?:[\\/]|$)/.exec(resolved)?.[1]
               ?? /[\\/]common[\\/]daex-lanes[\\/]([^\\/]+)-[0-9a-f]{10}(?:[\\/]|$)/.exec(resolved)?.[1]
               ?? null;
+          },
+          getChromiumDemoEngine: () =>
+            desktopBridgeAttached() ? desktopBridgeHolder.demoEngine : null,
+          getChromiumUnavailableReason: () => desktopBridgeUnattachedReason(),
+          ingestArtifacts: (request) => computerUseArtifactBrokerService.ingest(request),
+          resolveChatLaneId: async (chatId) => {
+            if (!agentChatServiceHolder.current) return null;
+            const chatSession = await agentChatServiceHolder.current.getSessionSummary(chatId).catch(() => null);
+            return chatSession?.laneId ?? null;
           },
         }),
       };
@@ -3453,9 +3621,45 @@ export async function createAdeRuntime(args: {
       });
       teardown.push(() => unsubscribeScreenHolds());
     }
+    // Live video of the lane's app and the browser's tabs, for phones, the web
+    // client and desktops, with a controller's input on the same socket.
+    // App Control works with no desktop attached (its own pictures, as they are).
+    const surfaceStreams = appControlService || builtInBrowserBridge
+      ? createSurfaceStreamService({
+        logger,
+        appControl: appControlService
+          ? {
+              getStatus: appControlService.getStatus,
+              subscribeEvents: appControlEventsFromRuntimeBuffer(eventBuffer),
+              getLatestFrame: appControlService.getLatestFrame,
+              click: appControlService.click,
+            }
+          : null,
+        bridge: createLiveVideoBridgeClient({ socketPath: builtInBrowserBridgeSocketPath }),
+        desktopAttached: desktopBridgeAttached,
+        // The runtime projection holds this project's tabs only.
+        browserTabOpen: async (tabId) =>
+          (await builtInBrowserBridge?.getStatusForRuntime())?.tabs.some((tab) => tab.id === tabId) ?? false,
+        noteAppControlUse: (laneId) => macDesktopService?.noteLaneScreenUse?.(laneId),
+        onUse: (surface, outcome) =>
+          captureLiveSurfaceAnalytics({ analytics: productAnalyticsService, surface, outcome }),
+      })
+      : null;
+    if (surfaceStreams) {
+      const detachSurfaceStreamRoute = setActiveAppleStreamRouter(surfaceStreams.router);
+      // A view's socket is its own, so Forget device has to end it here too.
+      const stopWatchingPairings = onSyncPairingsRevoked((deviceIds) => surfaceStreams.endDevices(deviceIds));
+      teardown.push(() => {
+        stopWatchingPairings();
+        detachSurfaceStreamRoute();
+        surfaceStreams.dispose();
+      });
+    }
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
+      surfaceStreams,
       toolHolds,
+      seatOwnerOfChat: scoutSeats ? (chatSessionId) => scoutSeats.ownerOfChat(chatSessionId) : null,
       // A hand-off names a tool the chat has open: the lane's screen, or a
       // screen or device lease it holds. A host without the service can't tell.
       toolOpenForHandoff: async ({ kind, chatSessionId, laneId }) => {
@@ -3477,13 +3681,13 @@ export async function createAdeRuntime(args: {
         }
         if (kind === "android") {
           if (!androidEmulatorService || !laneId) return null;
-          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          const state = (await androidEmulatorService.getStatus({ laneId, known: true })).lane?.state ?? "none";
           return state === "booted" || state === "starting"
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
           if (!iosSimulatorService) return null;
-          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId, known: true });
           return /booted/i.test(status.activeDevice?.state ?? "")
             || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
@@ -3556,8 +3760,10 @@ export async function createAdeRuntime(args: {
     // Late-bound: the PR poller is built after the PR service it watches.
     let prPollingServiceForHotRefresh: { poke: () => void } | null = null;
     const headlessLinearServices = createHeadlessLinearServices({
+      getMachineKey,
       projectRoot,
       adeDir: paths.adeDir,
+      settingsDir,
       paths,
       projectId,
       db,
@@ -3570,10 +3776,11 @@ export async function createAdeRuntime(args: {
       onGitHubStatusChanged: (status) =>
         pushEvent("runtime", { type: "github_status_changed", event: status }),
       getAccountAccessToken,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
-      getAccountSetting: (scope, key) => accountSettingsStore?.get(scope, key),
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
+      getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
+      productAnalyticsService,
       getDeviceId: readSyncDeviceId,
       onPrHotRefreshChanged: () => prPollingServiceForHotRefresh?.poke(),
       refreshDefaultBranchAfterMerge: embeddedRuntime
@@ -3595,7 +3802,7 @@ export async function createAdeRuntime(args: {
       credentialStore: new EncryptedFileCredentialStore({ secretsDir: path.join(paths.adeDir, "secrets"), projectRoot }),
       legacyCredentialStore: new EncryptedFileCredentialStore(),
       projectRoot,
-      getAccountVault: accountRuntimeLifecycle.getAccountVault,
+      getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       logger,
     });
@@ -3619,6 +3826,7 @@ export async function createAdeRuntime(args: {
       // teardown step never has to know what host it is on.
       laneTeardownDeps.macDesktopService = {
         destroyForLane: (laneId: string) => macDesktopService.destroyForLane(laneId),
+        removeLaneData: (laneId: string) => removeLaneScreenData(laneId, resolveMachineAdeLayout().adeDir),
       };
     }
     if (androidEmulatorService) {
@@ -3640,6 +3848,7 @@ export async function createAdeRuntime(args: {
       void linearOAuthService.dispose().catch(() => {});
     });
 
+    let automationPlannerRef: ReturnType<typeof createAutomationPlannerService> | null = null;
     let automationServiceRef: ReturnType<typeof createAutomationService> | null = null;
     // Built after the chat service; smart balance and the usage-limit account
     // switch read it through this late binding.
@@ -3675,7 +3884,7 @@ export async function createAdeRuntime(args: {
           overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
           logger,
           fetchSnapshot: createWorkerRegistryFetcher({
-            baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
             getToken: async () => {
               const token = await getAccountAccessToken();
               if (!token) throw new Error("not signed in");
@@ -3693,12 +3902,20 @@ export async function createAdeRuntime(args: {
     const modelRouter = sharedModelRouter.service;
 
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
+    /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
+    let savedEditsReady = false;
+    /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */
+    const settleFromAccount = async (sessionId: string, settledAt: string): Promise<boolean> => {
+      const { settled, abortedBy } = await sessionService.settleSessionReportingAbort(sessionId, { settledAt, source: "user" });
+      if (abortedBy) throw new Error(`settle_${abortedBy}`);
+      return settled;
+    };
     // Saved chats: a cloud computer only. Fed by the chat service's events below.
     const cloudChatUploader = isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
       ? createCloudChatUploader({
           adeDir: paths.adeDir,
           chatTranscriptsDir: paths.chatTranscriptsDir,
-          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
           getAccessToken: () => getAccountAccessToken(),
           getMachineKey: () => {
             try {
@@ -3718,15 +3935,16 @@ export async function createAdeRuntime(args: {
             const liveStatus = summary?.status ?? row.status ?? null;
             // The lane's color, so a client shows this lane in it while the computer rests (the list is cached).
             // Undefined when the list can't be read: unknown, so the uploader keeps the color the copy has.
-            const lanes = row.laneId ? await laneService.list({ includeArchived: false, includeStatus: false }).catch((error) => {
+            const shownLane = cloudLaneOfMainCheckout(laneService, row.laneId);
+            const lanes = row.laneId && !shownLane ? await laneService.list({ includeArchived: false, includeStatus: false }).catch((error) => {
               logger.warn("cloud.chat_lane_color_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
               return null;
             }) : null;
-            const laneColor = !row.laneId ? null : lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === row.laneId)?.color) : undefined;
+            const laneColor = !row.laneId ? null : shownLane ? cloudLaneColorOf(shownLane.color) : lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === row.laneId)?.color) : undefined;
             return {
               title: redactSecrets(row.title ?? row.goal ?? ""),
-              laneId: row.laneId ?? null,
-              laneName: redactSecrets(row.laneName ?? ""),
+              laneId: shownLane?.id ?? row.laneId ?? null,
+              laneName: redactSecrets(shownLane?.name ?? row.laneName ?? ""),
               // A last turn that ADE stopped for a sleep, a stop or a delete
               // (`prepare-stop`) reads "interrupted", and one that died on an
               // error reads "failed". So while the computer rests the saved
@@ -3758,6 +3976,8 @@ export async function createAdeRuntime(args: {
               settings: cloudChatRowSettingsOf(summary),
               laneColor,
               settledAt: row.settledAt ?? null,
+              pinned: row.pinned === true,
+              snoozedUntil: row.snoozedUntil ?? null,
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -3768,10 +3988,36 @@ export async function createAdeRuntime(args: {
             if (!row) return false;
             if (settledAt) {
               if (row.settledAt) return false;
-              return await sessionService.settleSession(sessionId, { settledAt, source: "user" });
+              return await settleFromAccount(sessionId, settledAt);
             }
             if (!row.settledAt && !row.settleOverride) return false;
             return sessionService.unsettleSession(sessionId);
+          },
+          applySavedEdit: async (edit) => {
+            const { sessionId } = edit;
+            const row = sessionService.get(sessionId);
+            if (!row) return false;
+            if (!savedEditsReady || !agentChatService) throw new Error("chat service not ready");
+            if (edit.deleted) {
+              if (isChatToolType(row.toolType)) await agentChatService.deleteSession({ sessionId });
+              else await deleteSessionRowWithRuntimeCleanup({ sessionId, sessionService, ptyService, agentChatService });
+              return true;
+            }
+            if (edit.title !== undefined) {
+              if (isChatToolType(row.toolType)) await agentChatService.updateSession({ sessionId, title: edit.title, manuallyNamed: true });
+              else sessionService.updateMeta({ sessionId, title: edit.title, manuallyNamed: true });
+            }
+            if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
+            if (edit.snoozedUntil) {
+              if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+              // It ended while the computer slept, and so does the longer snooze it took the place of.
+              else sessionService.wakeSession(sessionId, "timer");
+            } else if (edit.snoozedUntil === null) {
+              sessionService.wakeSession(sessionId, "manual");
+            }
+            if (edit.settledAt) await settleFromAccount(sessionId, edit.settledAt);
+            else if (edit.settledAt === null) sessionService.unsettleSession(sessionId);
+            return true;
           },
           flushTranscript: () => flushAllQueuedTranscriptWrites(),
           redactSecrets,
@@ -3780,15 +4026,8 @@ export async function createAdeRuntime(args: {
       : null;
     cloudChatUploaderRef.current = cloudChatUploader;
     teardown.push(() => cloudChatUploader?.dispose());
-    // After a wake: settle or unsettle the chats a client changed on the account
-    // while this computer rested, before its own rows could overwrite that.
-    void cloudChatUploader?.applySavedSettles().then((applied) => {
-      if (applied > 0) logger.info("cloud.chat_settles_applied", { applied });
-    }).catch((error: unknown) => {
-      logger.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
-    });
     if (isAdeCloudComputer() && process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
-      const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+      const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
       const laneNameClient = createCloudServerProvider({
         accessToken: async () => (await getAccountAccessToken().catch(() => null)) ?? null,
         baseUrl: laneNameBaseUrl,
@@ -3801,7 +4040,7 @@ export async function createAdeRuntime(args: {
         client: async () => laneNameClient,
         // This computer's own machine, as the signed-in account (the directory scopes it to the account).
         renameMachine: async (machineKey, name) => await new AccountMachineDirectoryService(accountAuthService, {
-          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+          directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
         }).renameMachine(machineKey, name),
         logger,
       });
@@ -3861,6 +4100,7 @@ export async function createAdeRuntime(args: {
     let linearAgentRuntime: LinearAgentRuntime | null = null;
     if (resolvedArgs.chatRuntime === "agent") {
       agentChatService = createAgentChatService({
+        projectHomeDir: resolvedArgs.ownFolderInMachineHome ? null : settingsDir,
         mcpHubProjectId: mcpProjectId,
         sessionToolUse,
         listActivePrWatches: () => headlessLinearServices.prService.chatWatchStore.activeBySession(),
@@ -3877,6 +4117,7 @@ export async function createAdeRuntime(args: {
           if (typeof call !== "function") throw new Error("Connected apps unavailable");
           return call(input);
         },
+        getVoiceActionServices: () => (runtimeForCtoActions ? getAdeActionDomainServices(runtimeForCtoActions) : null),
         machineAdeHome: resolveMachineAdeLayout().adeDir,
         // One value per machine: this brain decides its own resumes.
         readContinueAfterRestart: () => resolveContinueAfterRestart(),
@@ -3885,11 +4126,11 @@ export async function createAdeRuntime(args: {
         embeddedProviderLoginsIsolated: shouldIsolateEmbeddedProviderLogins(runtimeProfileLabel, process.env),
         jevDecide: jevService.decide,
         // The MCP registry's secret values: the generic vault kind, account-wide.
-        readAccountSecret: (vaultKey) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
+        readAccountSecret: (vaultKey) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
         adoptHarnessPreset: (preset) => {
-          if (!accountSettingsStore) return null;
+          if (!effectiveSettingsStore) return null;
           const next = mergeHarnessPresetSnapshot(
-            accountSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
+            effectiveSettingsStore.get(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY),
             preset,
           );
           if (!next) return null;
@@ -3898,20 +4139,20 @@ export async function createAdeRuntime(args: {
             logger.warn("harness_presets_adoption_too_large", { chars });
             return "This custom provider could not be copied here because your account's provider list is too large to sync. Remove a logo or provider in Settings, then try again.";
           }
-          accountSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
+          effectiveSettingsStore.set(ACCOUNT_SCOPE_ALL, HARNESS_PRESETS_SETTING_KEY, next);
           return null;
         },
         resolveMcpAuthToken: createMcpRegistryAuthTokenResolver({
           adeHome: resolveMachineAdeLayout().adeDir,
-          readSecret: (key) => accountVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
-          writeSecret: (key, value, refreshOwner) => accountVaultStore?.set(
+          readSecret: (key) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, key) ?? null,
+          writeSecret: (key, value, refreshOwner) => effectiveVaultStore?.set(
             "all",
             MCP_SECRET_VAULT_KIND,
             key,
             value,
             refreshOwner ? { refreshOwner } : undefined,
           ) ?? false,
-          getVault: () => accountRuntimeLifecycle.getAccountVault(),
+          getVault: () => getEffectiveAccountVault(),
           logger,
         }),
         runtimeBudget: chatRuntimeBudget,
@@ -3934,6 +4175,10 @@ export async function createAdeRuntime(args: {
             return null;
           }
         },
+        // Notice links name this computer and project, so another computer
+        // opens the chat without a search. A runtime with no project (personal
+        // chats, scouts) has nothing to name.
+        getLinkOwnership: projectLinkOwnership,
         fileService: headlessLinearServices.fileService,
         linearIssueTracker: headlessLinearServices.linearIssueTracker,
         githubService: headlessLinearServices.githubService,
@@ -3948,12 +4193,12 @@ export async function createAdeRuntime(args: {
         // The CTO's getBudgetStatus tool reads the same caps and spend.
         getBudgetService: () => spendCapServiceRef,
         // An ADE Cloud computer that the server deletes now takes no new turn (`cloudDeleteFreeze.ts`).
-        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal() } : {}),
+        ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: (sessionId) => cloudChatUploader?.savedChangesHold(sessionId) ?? null } : {}),
         // A scheduled wake on an ADE Cloud computer that just started: when the chat's provider isn't
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
         // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
         // with "couldn't sign in" while the Claude pass was still on its way.
-        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(accountVaultStore ?? null) } : {}),
+        ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(effectiveVaultStore ?? null) } : {}),
         // ADE Free Models: one relay for every project scope of this brain. On
         // an ADE Cloud computer the account is `ADE_ACCOUNT_TOKEN`, refreshed as
         // it nears expiry.
@@ -3976,6 +4221,7 @@ export async function createAdeRuntime(args: {
           }
         },
         ptyService,
+        getAutomationPlannerService: () => automationPlannerRef,
         getAutomationService: () => automationServiceRef,
         getGitService: () => gitService,
         getAccountUsage: () => usageTrackingServiceRef,
@@ -4046,20 +4292,19 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: args.crossMachineHandoffTransport }
           : {}),
+        ...(typeof args !== "string" && args.readComputerWork ? { readComputerWork: args.readComputerWork } : {}),
         // A lane a batch move imported here gets the same setup a new lane
         // does: the default lane template, else the project's lane env config.
-        runCrossMachineLaneSetup: async (laneId) => {
-          await runDefaultLaneEnvironmentSetup(
-            {
-              laneService,
-              projectConfigService,
-              portAllocationService,
-              laneEnvironmentService,
-              laneTemplateService,
-            },
-            laneId,
-          );
-        },
+        runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+          {
+            laneService,
+            projectConfigService,
+            portAllocationService,
+            laneEnvironmentService,
+            laneTemplateService,
+          },
+          laneId,
+        ),
         // An agent asked to move a chat, or an agent-started or queued move
         // ended while the person may be away.
         notifyCrossMachineHandoff: ({ sessionId, record, title }) => {
@@ -4085,6 +4330,7 @@ export async function createAdeRuntime(args: {
         getLocalGitHubToken: () => headlessLinearServices.githubService.getGitTransportTokenOrThrowAsync(),
         onLinearIssueChatLinked: publishLinearChatLink,
         onEvent: (event) => {
+          noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
           feedDemoTrackFromChatEvent(event);
           noteCloudPhoneChatTurn(event);
           noteChatEventForMcp(mcpProjectId, event);
@@ -4137,6 +4383,8 @@ export async function createAdeRuntime(args: {
             projectId,
             event,
           });
+          // A Gravity ad that brought the account is credited with its first agent run.
+          reportFirstAgentRun(event);
         },
         // The `ade chat ask` path, once the runtime exists; before that the
         // chat service writes the same marker without the phone push.
@@ -4167,7 +4415,7 @@ export async function createAdeRuntime(args: {
         accountMachineMentions: {
           listAccountMachines: () => new AccountMachineDirectoryService(accountAuthService, {
             appVersion: process.env.ADE_CLI_VERSION?.trim() || BUNDLED_ADE_VERSION || "0.0.0",
-            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
+            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
           }).listMachines({ timeoutMs: 4_000 }),
           getAccountActivity: async () => {
             const first = await pushPublisherService.getAttentionSnapshot(0);
@@ -4186,7 +4434,7 @@ export async function createAdeRuntime(args: {
             return { ...latest, items: [...byId.values()], itemsTruncated: latest.itemsTruncated };
           },
           listSavedCloudChats: async () => {
-            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
             const userId = accountAuthService.getStatus().userId ?? null;
             if (!userId) return [];
             const token = await getAccountAccessToken().catch(() => null);
@@ -4206,6 +4454,26 @@ export async function createAdeRuntime(args: {
               cursor = listed.nextCursor;
             }
             return chats;
+          },
+          listCloudMachineKeys: async () => {
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
+            const userId = accountAuthService.getStatus().userId ?? null;
+            if (!userId) return new Set<string>();
+            const token = await getAccountAccessToken();
+            if (!token) throw new Error("Account access token unavailable");
+            const client = createCloudServerProvider({
+              accessToken: async () => token,
+              baseUrl,
+              account: cloudAccessKey(baseUrl(), userId),
+              logger,
+            });
+            const instances = await client.listInstances();
+            const keys = new Set<string>();
+            for (const instance of instances) {
+              const machineKey = instance.metadata?.ade_machine_key?.trim();
+              if (machineKey) keys.add(machineKey.toLowerCase());
+            }
+            return keys;
           },
           getLocalMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
         },
@@ -4278,6 +4546,12 @@ export async function createAdeRuntime(args: {
           outcome,
           provider,
         }),
+        onModelFallback: ({ provider, outcome }) => captureModelFallbackAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          outcome,
+          provider,
+        }),
         onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
@@ -4295,6 +4569,7 @@ export async function createAdeRuntime(args: {
       }
     }
     agentChatServiceHolder.current = agentChatService;
+    savedEditsReady = true;
     if (agentChatService) {
       // The headless chat service (no agent runtime) has neither: it runs no
       // chat, so nothing shares a process and no header waits on a push.
@@ -4396,7 +4671,7 @@ export async function createAdeRuntime(args: {
             sessionId: async () => (await chatServiceForCtoCopy.listBotSessions(projectScoutId))[0]?.sessionId ?? null,
             logger,
           }),
-          replaceRoutines: (routines) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId),
+          replaceRoutines: (routines, recoveryKey) => chatServiceForCtoCopy.replaceCtoRoutines(routines, projectScoutId, recoveryKey),
           importConversation: async ({ copy, fromHome }) => {
             const link = readScoutsLink();
             const botId = scoutIdNow();
@@ -4413,6 +4688,7 @@ export async function createAdeRuntime(args: {
           },
           startFreshThread: () => chatServiceForCtoCopy.startFreshCtoThread(projectScoutId),
           threadIsBusy: () => chatServiceForCtoCopy.isCtoThreadBusy(projectScoutId),
+          onRecovery: (outcome) => reportScoutRecovery(productAnalyticsService, outcome),
           onMoveLanded: (outcome) => reportCtoHomeMove(productAnalyticsService, outcome),
           logger,
         })
@@ -4620,8 +4896,9 @@ export async function createAdeRuntime(args: {
             }
             // Close the SQLite archive handle before removing `.ade/cto/` (required on Windows).
             ctoMemoryService.close();
-            await fs.promises
-              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+            // A file the repository tracks there stays: it is the team's, and
+            // its delete would be an unsaved change on every computer.
+            await removeUntrackedData(projectRoot, path.join(paths.adeDir, "cto"))
               .catch((error: unknown) => {
                 complete = false;
                 logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -4816,6 +5093,7 @@ export async function createAdeRuntime(args: {
       laneTeardownDeps.agentChatService = {
         countActiveForLane: (laneId) => agentChatService.countActiveForLane(laneId),
         listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
+        sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
         persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
@@ -4863,7 +5141,7 @@ export async function createAdeRuntime(args: {
             defaultTemplate: template,
           });
         },
-        runEnvironment: ({ laneId, templateId, background }) =>
+        runEnvironment: ({ laneId, templateId, background, signal }) =>
           runLaneEnvironmentSetup(
             {
               laneService,
@@ -4872,7 +5150,7 @@ export async function createAdeRuntime(args: {
               laneEnvironmentService,
               laneTemplateService,
             },
-            { laneId, templateId, ...(background ? { background } : {}) },
+            { laneId, templateId, ...(background ? { background } : {}), ...(signal ? { signal } : {}) },
           ),
         onEnvironmentEvent: (listener) => laneEnvironmentService.onEvent(listener),
         abortEnvironment: ({ laneId, worktreePath }) => {
@@ -4931,7 +5209,7 @@ export async function createAdeRuntime(args: {
     if (automationService) {
       // A rule edited, added, deleted or re-homed on another computer reaches
       // this one through the account store; reschedule and tell the editor.
-      // The account's rows and `.ade/local.yaml` together: a move that only
+      // The account's rows and `local.yaml` together: a move that only
       // drops a file copy changes which rules run here without touching the account.
       const automationRulesFingerprint = () =>
         `${projectConfigService.accountAutomationRulesFingerprint() ?? ""}|${projectConfigService.get().trust.localHash}`;
@@ -4966,14 +5244,14 @@ export async function createAdeRuntime(args: {
           return { spec: { ...compiled.spec, channel: track } };
         },
         api: () => {
-          const baseUrl = getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] });
+          const baseUrl = getSharedAccountDirectoryBaseUrl();
           if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
           return createCloudApiClient({ baseUrl, accessToken: async (options) => (await getAccountAccessToken(options).catch(() => null)) ?? null });
         },
         setHookForward: async (hookId, forward) => {
           const token = await getAccountAccessToken().catch(() => null);
           if (!token) throw new Error(`Sign in to ${BRAND.NAME} to point this webhook at ${BRAND.CLOUD_NAME}.`);
-          const response = await fetch(`${resolveWebhookRelayBaseUrl(db)}/hooks/forward`, {
+          const response = await fetch(`${resolveWebhookRelayBaseUrl()}/hooks/forward`, {
             method: "POST",
             headers: { "content-type": "application/json", [ACCOUNT_RELAY_TOKEN_HEADER]: token },
             body: JSON.stringify({ hookId, forward }),
@@ -4991,27 +5269,12 @@ export async function createAdeRuntime(args: {
       cloudAutomationRegistrarRef = registrar;
       automationService.setCloudHome({ stateFor: (ruleId) => registrar.stateFor(ruleId), runNow: (rule) => registrar.runNow(rule) });
       teardown.push(automationService.onRuleDeleted((rule) => void registrar.forget(rule)));
-      // The server reads the agent limits when a rule is registered: a change of
-      // them (on any computer) sends the cloud rules again, so it takes effect.
-      if (accountVaultStore) {
-        const vault = accountVaultStore;
-        let limitsSeen: string | null | undefined;
-        teardown.push(vault.startPeriodicSync(undefined, (status) => {
-          if (status !== "ready") return;
-          const limits = vault.get(ACCOUNT_SCOPE_ALL, "integration", CLOUD_AGENT_LIMITS_VAULT_KEY);
-          if (limitsSeen !== undefined && limits !== limitsSeen) {
-            logger.info("automations.cloud_home_limits_changed", {});
-            void registrar.resendAll();
-          }
-          limitsSeen = limits;
-        }));
-      }
       void registrar.reconcile();
       teardown.push(() => registrar.dispose());
     }
     teardown.push(() => automationService?.dispose());
     const automationSecretService = createAutomationSecretService({
-      adeDir: paths.adeDir,
+      settingsDir,
       logger,
     });
     // The ingress runs even when the automations feature is unavailable: its
@@ -5134,6 +5397,7 @@ export async function createAdeRuntime(args: {
         getAccountAccessToken,
         cursorStore: createKvIngressCursorStore(db),
         hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+        eventWaits: automationService.eventWaits,
         getAgentSubscribeTarget: () => linearAgentRuntime?.relay.subscribeTarget() ?? Promise.resolve(null),
         // Linear-linked lanes stay in step with Linear even with no rules.
         wantsLinearEvents: () => {
@@ -5148,7 +5412,7 @@ export async function createAdeRuntime(args: {
           return credentials.getStatus().authMode === "oauth"
             && credentials.getOAuthClientSource() === "ade-app";
         },
-        dispatch: async (record) => {
+        dispatch: async (record, dispatches) => {
           const issuePatch = linearIssuePatchFromEvent(record);
           if (issuePatch) {
             try {
@@ -5162,7 +5426,7 @@ export async function createAdeRuntime(args: {
           // Rule dispatch is awaited so the relay cursor only advances once
           // every trigger for the delivery has been handed to the engine; a
           // failing rule logs and never wedges polling.
-          await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+          await Promise.all(dispatches.map((dispatch) =>
             automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
               logger.warn("automations.linear_relay_dispatch_failed", {
                 eventId: record.eventId,
@@ -5277,9 +5541,8 @@ export async function createAdeRuntime(args: {
     });
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,
@@ -5297,7 +5560,7 @@ export async function createAdeRuntime(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    const automationPlannerService = automationFeatureEnabled && automationService
+    const automationPlannerService = automationPlannerRef = automationFeatureEnabled && automationService
       ? createAutomationPlannerService({
         logger,
         projectRoot,
@@ -5382,6 +5645,7 @@ export async function createAdeRuntime(args: {
     teardown.push(() => settledLaneRelease.dispose());
 
     // PR Watch / Ship: wakes a chat on this brain when its watched PR changes.
+    const { noteProjectWatch } = await import("../../desktop/src/main/services/runtime/liveTurnProjects");
     const chatForPrWatch = agentChatService;
     const prWatchService = chatForPrWatch
       ? createPrWatchService({
@@ -5390,6 +5654,8 @@ export async function createAdeRuntime(args: {
         sessionService,
         messageSession: (args) => chatForPrWatch.messageSession(args),
         getChatLiveness: chatLivenessReader(chatForPrWatch),
+        isChatMovedAway: (sessionId) => Boolean(chatForPrWatch.getCrossMachineMoveLock?.(sessionId, "pr_watch")),
+        onPresence: (active) => noteProjectWatch(projectRoot, "pr", active),
         emitPrEvent,
         getGithubBackgroundPauseUntilMs: () =>
           headlessLinearServices.githubService.getBackgroundRequestPauseUntilMs(),
@@ -5406,6 +5672,7 @@ export async function createAdeRuntime(args: {
         sessionService,
         messageSession: (args) => chatForTerminalWatch.messageSession(args),
         getChatLiveness: chatLivenessReader(chatForTerminalWatch),
+        onPresence: (active) => noteProjectWatch(projectRoot, "terminal", active),
         // The headless chat stand-in (no agent chat runtime) has no move locks.
         isChatMovedAway: (sessionId) => Boolean(chatForTerminalWatch.getCrossMachineMoveLock?.(sessionId, "terminal_watch")),
       })
@@ -5487,13 +5754,13 @@ export async function createAdeRuntime(args: {
     // This is also the canonical account-directory identity used to route an
     // Attention click back to this exact machine, even when another machine has
     // a project at the same path.
-    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
-    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
-    const cloudRelayFilePath = path.join(
-      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
-      "sync-cloud-relay.json",
-    );
-    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
+    // What a client did to this project's chats while the computer rested, before
+    // their own rows could go up over it. A wake does the same (`cloudComputerRest.ts`).
+    void cloudChatUploader?.applySavedChanges().then((applied) => {
+      if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
+    }).catch((error: unknown) => {
+      logger.warn("cloud.saved_changes_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
+    });
     const pushPublisherService = getSharedPushPublisherService(pushRelayFilePath, () => {
       const store = createPushRegistrationStore({ filePath: pushRelayFilePath, logger });
       return {
@@ -5598,6 +5865,39 @@ export async function createAdeRuntime(args: {
         logger.warn("push.start_failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }
+    const unregisterCloudExternalApprovalHooks = cloudExternalApprovalBroker.registerHooks({
+      // Only advertise availability when a live desktop window or a locally
+      // paired iPhone with actionable `ADE_CLOUD_APPROVAL` push can actually
+      // answer; otherwise callers decline immediately instead of waiting 5 min.
+      isAvailable: () => Boolean(desktopBridgeAttached() || (publishPushEvents && pushPublisherService.canDeliverActionableAlerts())),
+      onChange: (pending) => {
+        if (desktopBridgeAttached()) {
+          void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+            logger.warn("cloud.external_approval_bridge_notify_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      },
+      onPush: (request) => {
+        if (!publishPushEvents || !pushPublisherService.canDeliverActionableAlerts()) return;
+        const machineKey = cloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+        const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+        const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+        const body = request.body.slice(0, 220);
+        pushPublisherService.handleSessionNotice({
+          sessionId: null,
+          dedupeKey: `cloud-approval:${request.id}`,
+          title: request.question,
+          body,
+          deepLink,
+          itemId: request.id,
+          category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+          collapseId: `cloud-approval:${request.id}`,
+        });
+      },
+    });
+    teardown.push(() => unregisterCloudExternalApprovalHooks());
 
     let lastDailyAnalyticsDay: string | null = null;
     let dailyAnalyticsInFlight: Promise<void> | null = null;
@@ -5648,6 +5948,7 @@ export async function createAdeRuntime(args: {
         db,
         projectRoot,
         logger,
+        disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
         onUpdate: (snapshot) => {
           pushEvent("runtime", { type: "usage", snapshot });
           // A chat waiting out a usage limit may resume early on this reading.
@@ -5787,7 +6088,7 @@ export async function createAdeRuntime(args: {
       projectRoot,
       // The account's cap (repository and all-projects rows) and its counted
       // dollars; signed out, or a folder with no GitHub origin, keeps this
-      // computer's cap in `.ade/local.yaml`.
+      // computer's cap in `local.yaml`.
       account: accountSettingsStore
         ? {
             readSetting: (scope, key) => accountSettingsStore.get(scope, key),
@@ -5879,7 +6180,7 @@ export async function createAdeRuntime(args: {
         runtimeKind: syncRuntimeOptions.runtimeKind ?? "headless",
         sessionActivityReportingEnabled,
         localDeviceIdPath: syncRuntimeOptions.localDeviceIdPath,
-        phonePairingStateDir: syncRuntimeOptions.phonePairingStateDir,
+        phonePairingStateDir: syncRuntimeOptions.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
         fileService: headlessLinearServices.fileService,
         laneService,
         gitService,
@@ -5911,21 +6212,7 @@ export async function createAdeRuntime(args: {
         ctoMemoryService,
         ctoAccountCopyService: () => ctoAccountCopyRef.current,
         // DAEX Scouts for the phone and the web client: the brain's host, read at each call.
-        bots: scoutsArgs
-          ? () => {
-              const link = readScoutsLink();
-              return link
-                ? {
-                    list: () => link.registry.read(),
-                    available: () => link.registry.available(),
-                    call: link.call,
-                    writeRegistry: (writes) => link.registry.write(writes),
-                    subscribe: link.subscribe,
-                    chatTarget: link.chatTarget,
-                  }
-                : null;
-            }
-          : null,
+        bots: scoutsArgs ? () => readScoutsLink()?.syncHost() ?? null : null,
         linearCredentialService: headlessLinearServices.linearCredentialService,
         linearOAuthService,
         getLinearIssueTracker: () => headlessLinearServices.linearIssueTracker,
@@ -5962,6 +6249,7 @@ export async function createAdeRuntime(args: {
         appleDeviceService: iosSimulatorService,
         androidDeviceService: androidEmulatorService,
         androidStreamRelay,
+        surfaceStreams,
         getWebhookAutomations: () => createWebhookRemoteSource({
           automationService,
           webhooks: automationIngressService?.webhooks,
@@ -6051,6 +6339,8 @@ export async function createAdeRuntime(args: {
     }
 
     const searchService = createProjectSearchService({
+      automations: automationService,
+      linkOwnership: projectLinkOwnership,
       cacheDir: paths.cacheDir,
       transcriptsDir: paths.transcriptsDir,
       chatTranscriptsDir: paths.chatTranscriptsDir,
@@ -6209,7 +6499,16 @@ export async function createAdeRuntime(args: {
       iosSimulatorService,
       appControlService,
       desktopAppSettings,
-      getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
+      getScenePreviewer: () => createScenePreviewerWithHeadlessFallback({
+        getDesktopPreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
+        getHeadlessPreviewer: getHeadlessScenePreviewer,
+        onFallback: (error) => {
+          logger.warn("scene_preview.desktop_bridge_fallback_headless", {
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          void refreshDesktopBridgeProbe();
+        },
+      }),
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
       copilotService,
@@ -6220,13 +6519,24 @@ export async function createAdeRuntime(args: {
       builtInBrowserService: builtInBrowserBridge,
       userBrowserAttachService,
       workToolsStateService,
+      surfaceStreams,
       sessionToolUse,
       botServices,
       projectScoutId,
       noteDesktopAppConnected: () => {
         // A probe already in flight may have started before this desktop was
         // listening, so ask again once it settles.
-        void (desktopBridgeProbeInFlight ?? Promise.resolve()).then(() => refreshDesktopBridgeProbe());
+        void (desktopBridgeProbeInFlight ?? Promise.resolve())
+          .then(() => refreshDesktopBridgeProbe())
+          .then(() => {
+            if (!desktopBridgeAttached()) return;
+            const pending = cloudExternalApprovalBroker.listPending();
+            void desktopBridgeHolder.cloud?.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              logger.warn("cloud.external_approval_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          });
       },
       eventBuffer,
       isPackaged: !isSourceCheckoutRuntimeModule(currentModulePath),
@@ -6243,6 +6553,8 @@ export async function createAdeRuntime(args: {
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
     runtimeForCtoActions = runtime;
+    // Now, not at the first device command: a card a restart left open must take its answer.
+    deviceWorkFor(runtime);
 
     usageTrackingService.start();
     if (!callerClock) {

@@ -549,6 +549,9 @@ final class RealInput {
     ) throws {
         try authorize(laneId: laneId, holderId: holderId)
         guard let keyCode = KeyCodes.code(for: key) else {
+            if KeyCodes.isTyped(key, modifiers: modifiers) {
+                return try text(laneId: laneId, holderId: holderId, text: key, targetPid: targetPid)
+            }
             throw DriverError(
                 code: DriverErrorCode.invalidArgument,
                 message: "\"\(key)\" is not a key this driver knows."

@@ -124,11 +124,12 @@ jobs:
     steps:
       # Full history and every tag: the resolver walks main's first-parent
       # history and reads each beta's commit from its tag.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          filter: blob:none
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -336,9 +337,9 @@ jobs:
       TAG_NAME: ${{ needs.resolve.outputs.tag }}
       TARGET_SHA: ${{ needs.resolve.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -386,8 +387,6 @@ jobs:
           gh release edit beta-feed --prerelease --latest=false
           # Updater manifests first, beta.json last: a reader that sees the new
           # beta.json then finds the manifests already pointing at that build.
-          # A file being replaced is briefly missing; clients read a 404 as
-          # "no beta right now" and check again later.
           manifests=("$out/latest-mac.yml")
           # Read the names once, then test with a here-string: under pipefail,
           # `gh | grep -q` can fail with SIGPIPE and skip the delete.
@@ -401,8 +400,38 @@ jobs:
               gh release delete-asset beta-feed "$manifest" --yes
             fi
           done
-          gh release upload beta-feed "${manifests[@]}" --clobber
-          gh release upload beta-feed "$out/beta.json" --clobber
+          # `gh release upload --clobber` deletes a file before it uploads the
+          # new one, so the feed would lose it for the whole upload. Each file
+          # goes up under a `next-` name and takes the real name by rename: it
+          # is missing only between two renames, and a failed one is undone.
+          files=("${manifests[@]}" "$out/beta.json")
+          mkdir -p "$out/staged"
+          for file in "${files[@]}"; do cp "$file" "$out/staged/next-$(basename "$file")"; done
+          gh release upload beta-feed "$out"/staged/next-* --clobber
+          listed="$(gh api "repos/$GH_REPO/releases/tags/beta-feed" --jq '.assets[] | "\(.id) \(.name)"')"
+          asset_id() { awk -v n="$1" '$2 == n { print $1 }' <<< "$listed"; }
+          assets_api="repos/$GH_REPO/releases/assets"
+          for file in "${files[@]}"; do
+            name="$(basename "$file")"
+            old_id="$(asset_id "$name")"
+            new_id="$(asset_id "next-$name")"
+            # Left by a run that stopped early: spare beside the real file, else the copy to go back to.
+            stale_id="$(asset_id "old-$name")"
+            if [ -z "$old_id" ]; then
+              old_id="$stale_id"
+            else
+              if [ -n "$stale_id" ]; then gh api -X DELETE "$assets_api/$stale_id"; fi
+              gh api -X PATCH "$assets_api/$old_id" -f name="old-$name" --silent
+            fi
+            if ! gh api -X PATCH "$assets_api/$new_id" -f name="$name" --silent; then
+              if [ -n "$old_id" ]; then gh api -X PATCH "$assets_api/$old_id" -f name="$name" --silent; fi
+              echo "::error::Could not publish $name on beta-feed; the previous one stays."
+              exit 1
+            fi
+            if [ -n "$old_id" ] && ! gh api -X DELETE "$assets_api/$old_id"; then
+              echo "::warning::old-$name stays on beta-feed until the next beta removes it."
+            fi
+          done
           feed_tag="$(gh release download beta-feed --pattern beta.json --output - | jq -r .tag)"
           if [ "$feed_tag" != "$TAG_NAME" ]; then
             echo "::error::beta-feed's beta.json names $feed_tag, not $TAG_NAME."
@@ -459,14 +488,15 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
     secrets: inherit
 
-  # Moves the `founder` ring to this beta, only when the owner marked one of
-  # its pins for automatic layer offers
-  # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`
-  # and/or `--platform win32 --auto`): the signed JS layer offer AND the ring's
+  # Moves beta's `default` and `founder` rings to this beta, each only when the
+  # owner marked one of its pins for automatic layer offers
+  # (`rollout-rings.mjs set-layer-offer beta default <v> --auto`, or
+  # `--platform darwin|win32 --auto`): the signed JS layer offer AND the ring's
   # full-update pins together, so a machine whose shell no longer matches the
-  # layer gets this beta's full update rather than the build first pinned.
-  # Never backwards, never `default` or `friends`: Traffic Cop refuses
-  # `default`, and this job names no other ring. The CLI checks the layer-release.json signature
+  # layer gets this beta's full update rather than the build first pinned. A
+  # ring with no auto pin is left exactly as it is (a no-op). Never backwards,
+  # never `friends` (this job names no other ring), never stable (that is
+  # release-sync-rings.yml, on a Stable publish). The CLI checks the layer-release.json signature
   # before it offers anything. A Traffic Cop problem never fails the beta.
   layer-offer:
     if: ${{ !cancelled() && needs.feed.result == 'success' && needs.resolve.outputs.preview == 'false' }}
@@ -476,15 +506,15 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
-      - name: Move founder pins marked auto to this beta
+      - name: Move beta default and founder pins marked auto to this beta
         env:
           CLOUD_OWNER_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
           ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
@@ -498,7 +528,15 @@ jobs:
           fi
           ADE_ACCOUNT_ORIGIN="$(node -p 'new URL(process.env.ADE_RING_PINS_URL).origin')"
           export ADE_ACCOUNT_ORIGIN
-          node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta founder "${TAG_NAME#v}" --repo "$GH_REPO"
+          # Each ring syncs on its own: one ring's failure never skips the other.
+          status=0
+          for ring in default founder; do
+            if ! node scripts/release-tools/rollout-rings.mjs sync-auto-ring beta "$ring" "${TAG_NAME#v}" --repo "$GH_REPO"; then
+              echo "::warning::sync-auto-ring beta $ring failed."
+              status=1
+            fi
+          done
+          exit "$status"
 
   prune:
     if: ${{ !cancelled() && needs.feed.result == 'success' }}
@@ -509,9 +547,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 

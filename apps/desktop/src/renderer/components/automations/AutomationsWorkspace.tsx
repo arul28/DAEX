@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
+import { isUnsupportedAdeActionError } from "../../../shared/codedError";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor } from "../../../shared/modelRegistry";
 import type {
   AiSettingsStatus,
@@ -34,12 +36,19 @@ import { TemplateGallery } from "./templates/TemplateGallery";
 import { RuleMachineField } from "./builder/RuleMachineField";
 import { machineRuleKey, ruleListKey, useAutomationMachines, type MachineRule } from "./useAutomationMachines";
 import { followsAccount, ruleElsewhereReason, ruleSyncLine } from "./ruleSync";
+import { confirmCancelEventWait } from "./confirmCancelEventWait";
+import { EventWaitDetail, EventWaitEmptyDetail } from "./EventWaitDetail";
+import { blankEventWaitDraft, EventWaitForm, type EventWaitDraft } from "./EventWaitForm";
+import { EventWaitList } from "./EventWaitList";
+import { isActiveEventWait } from "./eventWaitPresentation";
+import { useEventWaits, type EventWaitEntry } from "./useEventWaits";
+import { plainErrorText } from "../../lib/plainError";
 import { AUTOMATION_HOME_HANDOVER_MINUTES, isAdeCloudHome } from "../../../shared/automationHome";
 import { automationCloudHomeProblem } from "../../../shared/automationCloud";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import type { LaneMachine } from "../../state/laneMachineRouting";
 import { onMachine } from "../../state/projectMachines";
-import { parseMachineScopedId } from "../../state/foreignMachineReads";
+import { parseMachineScopedId, type MachineReadLoad } from "../../state/foreignMachineReads";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { useActiveRepositoryTab, useTabCopyPin } from "../../state/repositoryScope";
 import {
@@ -167,6 +176,9 @@ function ruleMatchesSearch(rule: AutomationRuleSummary, query: string): boolean 
 
 type DetailView = "builder" | "history";
 
+/** Saved rules, the chats' one-time waits that are still open, and the recent waits. */
+type WorkspaceView = "saved" | "waits" | "activity";
+
 export async function readCursorCloudConnectionForAutomation(
   getStatus: () => Promise<AiSettingsStatus>,
 ): Promise<boolean> {
@@ -226,6 +238,9 @@ export function AutomationsWorkspace({
   const refreshSeqRef = useRef(0);
   const lastTabPinKeyRef = useRef<string | null>(tabPinKey);
 
+  const [pickedView, setPickedView] = useState<WorkspaceView>("saved");
+  // The template gallery makes a saved rule, so it always sits beside those.
+  const view: WorkspaceView = templatesOpen ? "saved" : pickedView;
   const [detailView, setDetailView] = useState<DetailView>("builder");
   const [rules, setRules] = useState<AutomationRuleSummary[]>(() => initialWarm?.rules ?? []);
   const [lanes, setLanes] = useState<LaneSummary[]>(() => initialWarm?.lanes ?? []);
@@ -293,6 +308,15 @@ export function AutomationsWorkspace({
     refreshForeign,
     refreshMachine,
   } = useAutomationMachines({ active, rules, setRules, lanes });
+  // ── One-time event waits ────────────────────────────────────
+  const eventWaits = useEventWaits({ active, open: view !== "saved", machines, tabPin });
+  const { cancel: cancelEventWait, refresh: refreshEventWaits, refreshTab: refreshTabEventWaits } = eventWaits;
+  const [selectedWaitKey, setSelectedWaitKey] = useState<string | null>(null);
+  /** The wait being set up. Closing the form to look at another wait keeps it. */
+  const [waitForm, setWaitForm] = useState<{ draft: EventWaitDraft; open: boolean } | null>(null);
+  const waitFormRef = useRef(waitForm);
+  waitFormRef.current = waitForm;
+  const [cancellingWaitKey, setCancellingWaitKey] = useState<string | null>(null);
   /** The pin of a machine, or of the tab's machine for null. Throws when there is none. */
   const machinePin = useCallback((machine: LaneMachine | null): OpenProjectBinding => {
     const pin = machine ? machine.pin : tabPinRef.current;
@@ -505,6 +529,8 @@ export function AutomationsWorkspace({
     setDraftTarget(null);
     setLinkedRun(null);
     setManualRunRule(null);
+    setSelectedWaitKey(null);
+    setWaitForm(null);
     setError(null);
     setLoading(false);
   });
@@ -540,6 +566,8 @@ export function AutomationsWorkspace({
     if (!pin) return;
     const unsubscribe = window.ade.automations.onEvent((event) => {
       if (event.type === "ingress-updated") void refreshIngressRef.current();
+      // A wait is not a rule: its own view reads it, and only while that is open.
+      else if (event.type === "event-waits-updated") void refreshTabEventWaits();
       else void loadRef.current?.();
     }, pin);
     return () => {
@@ -549,7 +577,7 @@ export function AutomationsWorkspace({
         // ignore
       }
     };
-  }, [active, tabPinKey]);
+  }, [active, refreshTabEventWaits, tabPinKey]);
 
   /**
    * A new draft names its machine in the recipe ("Runs on"), not in a popup.
@@ -574,6 +602,7 @@ export function AutomationsWorkspace({
     if (!active || !pendingDraft) return;
     const seeded = pendingDraft;
     onDraftConsumed();
+    setPickedView("saved");
     setSelectedRuleId(null);
     startNewDraftMachine();
     setDraft(seeded);
@@ -629,6 +658,7 @@ export function AutomationsWorkspace({
     next.delete("run");
     setSearchParams(next, { replace: true });
     if (!key) return;
+    setPickedView("saved");
     const opensRule = key !== selectedRuleId;
     // Opening the rule, or its History, leaves the builder: ask first, as the
     // History tab does.
@@ -1047,7 +1077,7 @@ export function AutomationsWorkspace({
           ),
           entry.machine,
         );
-        // ADE Cloud answers a refusal (agent limits, the storm stop, one already waiting) as the run, not an error.
+        // ADE Cloud answers a refusal (no credits, the storm stop, one already waiting) as the run, not an error.
         if (run.triggerMetadata?.runsOn === "ade-cloud" && (run.status === "failed" || run.status === "cancelled")) {
           showToast({
             tone: "warning",
@@ -1140,28 +1170,37 @@ export function AutomationsWorkspace({
   const builderIngress = draftForeignTarget?.pin ? draftMachineIngress : ingressStatus;
   const draftMachineBlocked = blockedReason(draftTarget);
   const noComputerOnline = !tabPin && !machines.some((machine) => machine.online && machine.pin);
-  const machineNotes = Object.keys(foreignLoads).length > 0 || noComputerOnline ? (
-    <div
-      className="flex shrink-0 flex-wrap gap-x-3 gap-y-0.5 border-b border-fg/[0.04] px-3 py-1 text-[10.5px] text-muted-fg/50"
-      data-testid="automations-machine-notes"
-    >
-      {noComputerOnline ? <span>{NO_COMPUTER_ONLINE}</span> : null}
-      {Object.entries(foreignLoads).map(([key, load]) => (
-        <span key={key} title={load.message ?? undefined}>
-          {load.status === "loading"
-            ? `Loading ${load.machineName}…`
-            : load.status === "offline"
-              ? `${load.machineName} is offline`
-              : `Couldn't reach ${load.machineName}`}
-        </span>
-      ))}
-    </div>
-  ) : null;
+
+  const visibleWaits = useMemo(
+    () => (view === "waits" ? eventWaits.entries.filter((entry) => isActiveEventWait(entry.wait)) : eventWaits.entries),
+    [eventWaits.entries, view],
+  );
+  // The picked wait stays open when it ends, so what it came to can be read.
+  const selectedWait = eventWaits.entries.find((entry) => entry.key === selectedWaitKey) ?? visibleWaits[0] ?? null;
+  const openWaitForm = () => setWaitForm((current) => ({ draft: current?.draft ?? blankEventWaitDraft(machines), open: true }));
+  const cancelWait = async (entry: EventWaitEntry) => {
+    if (!(await confirmCancelEventWait(entry.wait))) return;
+    setCancellingWaitKey(entry.key);
+    try {
+      await cancelEventWait(entry);
+    } catch (err) {
+      showToast({
+        tone: "error",
+        title: "Couldn't cancel the wait",
+        message: plainErrorText(err, "Try again in a moment.", entry.machine.isThisMachine ? null : entry.machine.machineName),
+      });
+      // It may have ended meanwhile; show what it came to.
+      refreshEventWaits();
+    } finally {
+      setCancellingWaitKey(null);
+    }
+  };
 
   // The workspace stays mounted behind the template gallery, so an unsaved
   // draft survives a visit there; only picking a template replaces it.
   const applyTemplate = async (templateDraft: Omit<AutomationRuleDraft, "id">) => {
     if (!(await confirmDiscardIfDirty())) return;
+    setPickedView("saved");
     setSelectedRuleId(null);
     startNewDraftMachine();
     const seeded = { ...templateDraft } as AutomationRuleDraft;
@@ -1215,23 +1254,87 @@ export function AutomationsWorkspace({
       }}
       ruleKey={ruleKeyOf}
       machineOf={machineOfRule}
-      machineNotes={machineNotes}
+      machineNotes={<MachineNotes loads={foreignLoads} noComputerOnline={noComputerOnline} />}
     />
+  );
+
+  const showView = (next: WorkspaceView) => {
+    if (next === "waits" && view !== next && selectedWait && !isActiveEventWait(selectedWait.wait)) {
+      setSelectedWaitKey(null);
+    }
+    setPickedView(next);
+    onCloseTemplates?.();
+  };
+  const sidebar = (
+    <>
+      <nav className="flex shrink-0 items-center border-b border-fg/[0.06] px-1" aria-label="Automations">
+        <DetailTab active={view === "saved"} label="Saved" onClick={() => showView("saved")} />
+        <DetailTab active={view === "waits"} label="Active waits" onClick={() => showView("waits")} />
+        <DetailTab active={view === "activity"} label="Activity" onClick={() => showView("activity")} />
+      </nav>
+      {view === "saved" ? ruleList : (
+        <EventWaitList
+          view={view}
+          active={active}
+          entries={visibleWaits}
+          selectedKey={waitForm?.open ? null : selectedWait?.key ?? null}
+          loading={eventWaits.loading}
+          loadingFirst={eventWaits.loadingFirst}
+          error={eventWaits.error}
+          machineNotes={<MachineNotes loads={eventWaits.loads} noComputerOnline={noComputerOnline} />}
+          onSelect={(key) => {
+            setSelectedWaitKey(key);
+            setWaitForm((current) => (current ? { ...current, open: false } : null));
+          }}
+          onCancel={(entry) => void cancelWait(entry)}
+          onNew={openWaitForm}
+          onRefresh={refreshEventWaits}
+        />
+      )}
+    </>
   );
 
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }} className="flex h-full min-h-0">
       {hasProjectSidebar ? (
-        <ProjectSidebarSlot active={active}>{ruleList}</ProjectSidebarSlot>
+        <ProjectSidebarSlot active={active}>{sidebar}</ProjectSidebarSlot>
       ) : (
         <div className="flex min-h-0 w-[340px] shrink-0 flex-col border-r border-fg/[0.06] bg-fg/[0.01]">
-          {ruleList}
+          {sidebar}
         </div>
       )}
 
       {templatesOpen ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="automations-templates-page">
           <TemplateGallery onUseTemplate={applyTemplate} onBack={onCloseTemplates} />
+        </div>
+      ) : view !== "saved" ? (
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+          {waitForm?.open ? (
+            <EventWaitForm
+              draft={waitForm.draft}
+              machines={machines}
+              onChange={(draft) => setWaitForm({ draft, open: true })}
+              onCreate={async (machine, args) => {
+                const key = await eventWaits.create(machine, args);
+                // Each edit and reopen creates a new form, even with the same draft.
+                if (waitFormRef.current !== waitForm) return;
+                setWaitForm(null);
+                setSelectedWaitKey(key);
+              }}
+              onDiscard={() => setWaitForm(null)}
+            />
+          ) : selectedWait ? (
+            <EventWaitDetail
+              key={selectedWait.key}
+              entry={selectedWait}
+              active={active}
+              cancelling={cancellingWaitKey === selectedWait.key}
+              onCancel={() => void cancelWait(selectedWait)}
+            />
+          ) : (
+            <EventWaitEmptyDetail onNew={openWaitForm} />
+          )}
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1477,21 +1580,46 @@ function DetailTab({
 }: {
   active: boolean;
   label: string;
-  icon: React.ElementType;
+  icon?: React.ElementType;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
+      aria-current={active ? "true" : undefined}
       onClick={onClick}
       className={cn(
-        "flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-[11px] font-semibold transition-colors",
+        "flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-1.5 text-[11px] font-semibold transition-colors",
         active ? "border-b-accent text-fg" : "border-b-transparent text-muted-fg/60 hover:text-fg",
       )}
     >
-      <Icon size={12} weight={active ? "bold" : "regular"} />
+      {Icon ? <Icon size={12} weight={active ? "bold" : "regular"} /> : null}
       {label}
     </button>
+  );
+}
+
+/** Quiet per-machine status ("Loading Mac Studio…"), above a list merged from every machine. */
+function MachineNotes({ loads, noComputerOnline }: { loads: Readonly<Record<string, MachineReadLoad>>; noComputerOnline: boolean }) {
+  if (Object.keys(loads).length === 0 && !noComputerOnline) return null;
+  return (
+    <div
+      className="flex shrink-0 flex-wrap gap-x-3 gap-y-0.5 border-b border-fg/[0.04] px-3 py-1 text-[10.5px] text-muted-fg/50"
+      data-testid="automations-machine-notes"
+    >
+      {noComputerOnline ? <span>{NO_COMPUTER_ONLINE}</span> : null}
+      {Object.entries(loads).map(([key, load]) => (
+        <span key={key} title={load.message ?? undefined}>
+          {load.status === "loading"
+            ? `Loading ${load.machineName}…`
+            : load.status === "offline"
+              ? `${load.machineName} is offline`
+              : isUnsupportedAdeActionError(load.message)
+                ? `${load.machineName} needs a newer ${BRAND.NAME}`
+                : `Couldn't reach ${load.machineName}`}
+        </span>
+      ))}
+    </div>
   );
 }
 
@@ -1573,7 +1701,7 @@ function ManualRunModal({
           {deletes ? <option value="">Choose a lane</option> : null}
           {choices.map((lane) => (
             <option key={lane.id} value={lane.id}>
-              {lane.name}
+              {laneDisplayName(lane)}
             </option>
           ))}
         </select>

@@ -17,6 +17,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 import { noteCloudSavedChatsDeleted } from "../../state/cloudSavedChatsSync";
 import { requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
+import { useRowsWithoutUpstream } from "../../state/upstreamLanes";
 import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
@@ -148,11 +149,12 @@ export function useCloudLanesWithoutComputerRows(): CloudLaneWithoutComputerRow[
   const { lanes: keptLanes } = useCloudLanesWithoutComputer(enabled && cloudLaneLifeAvailable());
   const accountList = useAccountProjectList();
   const accountProjects = accountList.state === "ready" ? accountList.projects : null;
-  return useMemo(() => {
-    const rows = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects) : NO_ROWS;
+  const rows = useMemo(() => {
+    const built = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects) : NO_ROWS;
     // None is the common case: one empty list, so memos keyed on it hold.
-    return rows.length ? rows : NO_ROWS;
+    return built.length ? built : NO_ROWS;
   }, [enabled, entries, identity, keptLanes, accountProjects]);
+  return useRowsWithoutUpstream(rows);
 }
 
 /** One lane's row as the stores hold it now, read at the moment of a click (no subscription). */
@@ -460,7 +462,7 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
     message: row.kept
-      ? `${BRAND.NAME} stops listing the lane and deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays on GitHub.`
+      ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
       : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
     icon: <CloudMark size={16} brand />,
     confirmLabel: CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,

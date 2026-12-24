@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { captureError } from "../../../shared/sentry/capture";
 import { useLaneBackgroundSetups } from "../../state/chatLaunchStore";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneDiffMode, OpenProjectBinding } from "../../../shared/types";
@@ -25,6 +26,7 @@ import {
   consumeCreatingIssues,
   subscribeCreatingIssues,
   clearCreatingIssue,
+  matchesLaunchedLanesScope,
   type CreatingIssuePlaceholder,
 } from "../../lib/launchedLanesHighlight";
 import { LaneGitActionsPane } from "./LaneGitActionsPane";
@@ -92,6 +94,7 @@ import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { useLanesPageMachines } from "./useLanesPageMachines";
 import { laneCompareBase, laneRebaseLine, useLaneRebaseNeeds, type LaneRebaseLine, type LaneRebaseScanMachine } from "./laneRebaseNeeds";
 import { confirmForeignLaneDeleted, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { deleteCloudLaneWithCheck, useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
 import { RestingCloudLaneDetail } from "./RestingCloudLaneDetail";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -282,6 +285,12 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [location.search]);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
+  // The store exposes a failed read. A relay drop after a successful edit or
+  // delete must not also reject a detached callback.
+  const refreshLaneListInBackground = useCallback(
+    () => refreshLanes({ includeStatus: false }).catch(() => {}),
+    [refreshLanes],
+  );
   const setLaneInspectorTab = useAppStore((s) => s.setLaneInspectorTab);
   const clearLaneInspectorTab = useAppStore((s) => s.clearLaneInspectorTab);
   const setWorkViewState = useAppStore((s) => s.setWorkViewState);
@@ -1172,7 +1181,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }, pin);
     const unsubChat = window.ade.agentChat.onEvent((event) => {
       if (shouldRefreshSessionListForChatEvent(event)) scheduleRefresh("lifecycle");
-    }, pin);
+    }, pin, { mode: "lifecycle" });
     const intervalId = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       if (!hasActiveLaneRuntimeRef.current) return;
@@ -1314,8 +1323,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }
     setLaneBulkMenu(null);
     const foreignRow = foreignRowByKey.get(laneId);
-    // Nothing on an unreachable machine can be acted on.
-    if (foreignRow && machineBlockedReason(foreignRow)) return;
+    // Nothing on an unreachable machine can be acted on, but a sleeping DAEX
+    // Cloud computer's lane is the account's to wake, free or delete.
+    if (foreignRow && machineBlockedReason(foreignRow) && !cloudMachineKeyAtRest(foreignRow.pin)) return;
     setLaneContextMenu({ laneId, x: event.clientX, y: event.clientY });
   }, [foreignRowByKey, multiSelectedLaneIds]);
 
@@ -1593,11 +1603,13 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
             keepChats: options?.keepChats,
             onDeleted: () => {
               if (entry.machineId) requestCrossMachineLanesForMachine(entry.machineId);
-              else void refreshLanes({ includeStatus: false });
+              else void refreshLaneListInBackground();
             },
           });
         }
-      })();
+      })().catch((err) => {
+        setLaneActionError({ message: machineErrorText(err), kind: "failure" });
+      });
     }
     if (actionable.length === 0) return;
 
@@ -2062,11 +2074,14 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     focusSession(urlLaneDeeplinks.sessionId);
   }, [urlLaneDeeplinks.sessionId, focusSession]);
 
+  const lanesProjectScopeKey = projectBinding?.key?.trim() || activeProjectRoot?.trim() || null;
+
   // Consume the "just launched" marker so new lanes show a spinner until
   // their headless agent session lands. A safety TTL drops the marker even if
   // the session never surfaces (e.g. the launch failed after the lane existed).
   useEffect(() => {
-    const apply = (highlight: { laneIds: string[]; sessionIds: string[] }) => {
+    const apply = (highlight: { laneIds: string[]; sessionIds: string[]; projectScopeKey?: string | null }) => {
+      if (!matchesLaunchedLanesScope(highlight.projectScopeKey, lanesProjectScopeKey)) return;
       if (!highlight.laneIds.length) return;
       const newLaneIds = highlight.laneIds;
       setCreatingLaneIds((prev) => {
@@ -2086,10 +2101,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     // A parked page leaves the queue to the page on screen; it drains what
     // waits when it is shown again.
     if (!active) return;
-    const pending = consumeLaunchedLanesHighlight();
+    const pending = consumeLaunchedLanesHighlight(lanesProjectScopeKey);
     if (pending) apply(pending);
     return subscribeLaunchedLanesHighlight(apply);
-  }, [active]);
+  }, [active, lanesProjectScopeKey]);
 
   // Drop the "creating" marker once a lane has a live agent session, or when
   // the lane is gone.
@@ -2113,9 +2128,11 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     // Parked: no listener (it would render the parked page); the snapshot is
     // read again when the page is shown.
     if (!active) return;
-    setCreatingIssues(consumeCreatingIssues());
-    return subscribeCreatingIssues(setCreatingIssues);
-  }, [active]);
+    setCreatingIssues(consumeCreatingIssues(lanesProjectScopeKey));
+    return subscribeCreatingIssues((all) => {
+      setCreatingIssues(all.filter((entry) => matchesLaunchedLanesScope(entry.projectScopeKey, lanesProjectScopeKey)));
+    });
+  }, [active, lanesProjectScopeKey]);
 
   // Index real lanes by the Linear issue they carry so a placeholder row can
   // resolve into its real lane the moment that lane materializes, on any machine.
@@ -2134,9 +2151,11 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   );
   useEffect(() => {
     for (const placeholder of creatingIssues) {
-      if (laneIdByLinearIssueId.has(placeholder.issueId)) clearCreatingIssue(placeholder.issueId);
+      if (laneIdByLinearIssueId.has(placeholder.issueId)) {
+        clearCreatingIssue(placeholder.issueId, placeholder.projectScopeKey ?? lanesProjectScopeKey);
+      }
     }
-  }, [creatingIssues, laneIdByLinearIssueId]);
+  }, [creatingIssues, laneIdByLinearIssueId, lanesProjectScopeKey]);
 
   const handleCreateDialogOpenChange = useCallback((open: boolean) => {
     setCreateOpen(open);
@@ -2216,11 +2235,17 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   /* ---- Lanes on other machines: manage, archive, delete ---- */
 
   const foreignManageRow = foreignManageKey ? foreignRowByKey.get(foreignManageKey) ?? null : null;
+  const foreignManageMachineId = foreignManageRow?.machineId ?? null;
+  const foreignManageSessions = useRootAppStore((state) =>
+    foreignManageMachineId
+      ? (state.crossMachineLanesByMachineId[foreignManageMachineId]?.sessions ?? null)
+      : null,
+  );
   const foreignManageSessionCount = useMemo(() => {
     if (!foreignManageRow) return undefined;
-    const sessions = allMachineLanes.sessionsByMachineId.get(foreignManageRow.machineId) ?? [];
+    const sessions = foreignManageSessions ?? [];
     return sessions.filter((session) => session.laneId === foreignManageRow.lane.id && session.status === "running").length;
-  }, [allMachineLanes.sessionsByMachineId, foreignManageRow]);
+  }, [foreignManageRow, foreignManageSessions]);
   // The lane left its machine's list (deleted elsewhere, machine gone): close.
   useEffect(() => {
     if (foreignManageKey && !foreignManageRow && !laneActionBusy) setForeignManageKey(null);
@@ -2346,7 +2371,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       .catch(async (error) => {
         // The answer was lost, not the delete: the row stays "deleting" while
         // that machine is checked, and a lane that left was deleted after all.
-        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id)) {
+        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id).catch((confirmError) => {
+          captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
+          return false;
+        })) {
           clearForeignSelection(target.key);
           return;
         }
@@ -2418,7 +2446,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     onClose: closeManageDialog,
   });
 
-  const refreshLaneAppearance = useCallback(() => refreshLanes({ includeStatus: false }).catch(() => {}), [refreshLanes]);
   const clearMultiSelection = useCallback(() => setMultiSelectedLaneIds(EMPTY_LANE_ID_SET), []);
   const closeContextMenu = useCallback(() => setLaneContextMenu(null), []);
   // Row keys across machines; batch manage splits them per machine.
@@ -2589,7 +2616,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
                 >
                   <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailForeignRow.lane)}</div>
                   <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                    {machineBlockedReason(detailForeignRow)}. Its lane is shown as last reported and cannot be acted on.
+                    <span>{machineBlockedReason(detailForeignRow)}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                   </div>
                 </div>
               ) : (
@@ -2647,7 +2674,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
               >
                 <div className="text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(detailLane)}</div>
                 <div className="text-[12px]" style={{ color: COLORS.textMuted }}>
-                  {machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}. Its lane is shown as last reported and cannot be acted on.
+                  <span>{machineBlockedReason(allMachineLanes.machines[0]) ?? "This lane's computer is not connected"}</span><span>. Its lane is shown as last reported and cannot be acted on.</span>
                 </div>
               </div>
             ) : (
@@ -2737,7 +2764,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onClose={closeContextMenu}
           onManage={openManageDialog}
           selectLane={selectDetailLane}
-          onAppearanceChanged={refreshLaneAppearance}
+          onAppearanceChanged={refreshLaneListInBackground}
           onStartChatInLane={startChatInLane}
           onOpenHistory={(id) => navigate(historyCommitsPath(id))}
         />
@@ -2775,7 +2802,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
         laneActionKind={laneActionKind}
         onArchive={() => archiveManagedLanes().catch(() => false)}
         onDelete={(options) => { deleteManagedLanes(options).catch(() => {}); }}
-        onAppearanceChanged={refreshLaneAppearance}
+        onAppearanceChanged={refreshLaneListInBackground}
         initialTab={manageInitialTab}
         runtimePin={tabLanePin}
         cloudLaneIds={managedCloudLaneIds}

@@ -233,4 +233,43 @@ describe("saved chats settle/unsettle (ADE-325)", () => {
     const listAfterBody = await listAfter.json() as { chats: Array<{ chatId: string; settledAt: string | null }> };
     expect(listAfterBody.chats[0]?.settledAt).toBeNull();
   });
+
+  it("moves and deletes a chat's subagents' transcripts with it, also one left under the old key, and nothing else", async () => {
+    const { DB, exec, rows } = sqliteD1();
+    const r2 = memoryR2();
+    const env = { DB, CLOUD_CHATS: r2.bucket, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as unknown as CloudEnv;
+    const now = 1_700_000_000_000;
+    for (const name of ["old", "new"]) {
+      exec(
+        `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+         values (?, 'user-1', ?, 'Box', 'container', 2, 4, 20, 1000, 'running', ?, ?)`,
+        `${name}box1234`, `key-${name}`, now, now,
+      );
+    }
+    const send = async (method: string, path: string, body?: unknown) => {
+      const url = new URL(`https://dir.test/cloud/chats/${path}`);
+      const response = await routeSavedChats(new Request(url, { method, ...(body ? { body: JSON.stringify(body) } : {}) }), url, url.pathname, env, "user-1", now);
+      expect([path, response.status]).toEqual([path, 200]);
+      return await response.json() as { deleted?: boolean; parts?: Array<{ text: string }> };
+    };
+    const save = (chatId: string, parentChatId: string | null = null, spawnKind: string | null = null) =>
+      send("PUT", `key-old/${chatId}/parts/1`, { instanceId: "oldbox1234", text: `${chatId}\n`, row: { laneId: "lane-1", parentChatId, spawnKind } });
+    await save("c1");
+    await save("c1:sub:a", "c1", "native_subagent");
+    // A chat of its own that c1 started, and another chat's subagent.
+    await save("child", "c1", "subagent");
+    await save("c2:sub:a", "c2", "native_subagent");
+
+    await send("POST", "key-old/c1/move", { toMachineKey: "key-new", instanceId: "newbox1234" });
+    expect(rows("select chat_id from cloud_chat_copies where machine_key = 'key-new' order by chat_id")).toEqual([{ chat_id: "c1" }, { chat_id: "c1:sub:a" }]);
+    expect((await send("GET", "key-new/c1:sub:a")).parts?.map((part) => part.text)).toEqual(["c1:sub:a\n"]);
+
+    await save("c1:sub:b", "c1", "native_subagent");
+    expect((await send("DELETE", "key-new/c1")).deleted).toBe(true);
+    // One a delete that failed part way left behind goes with the next delete of the chat.
+    await save("c1:sub:c", "c1", "native_subagent");
+    expect((await send("DELETE", "key-new/c1")).deleted).toBe(false);
+    expect(rows("select chat_id from cloud_chat_copies order by chat_id")).toEqual([{ chat_id: "c2:sub:a" }, { chat_id: "child" }]);
+    expect(r2.store.size).toBe(2);
+  });
 });

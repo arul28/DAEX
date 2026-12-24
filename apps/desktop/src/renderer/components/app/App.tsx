@@ -1,4 +1,5 @@
 import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -19,6 +20,8 @@ import { openLaneShareByGrantId } from "../laneShare/guest/laneShareOpen";
 import { shallow } from "zustand/shallow";
 import { useShallow } from "zustand/react/shallow";
 
+import { isAdeAvailable } from "../../lib/adeAvailability";
+import { landSearchResult, waitForSearchProject } from "./searchResultNavigation";
 import { AppShell } from "./AppShell";
 import {
   ACCOUNT_SETTINGS_ROUTE,
@@ -54,8 +57,23 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { HELD_CALL_TTL_MS, showCallNotStarted, targetAfterHold } from "./callLinkNotice";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
+import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
+const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResourceDialog").then((module) => ({ default: module.CopyToResourceDialog })));
+
+function CopyToResourceDialogHost() {
+  const request = useCopyToResourceRequest();
+  if (!request) return null;
+  const dialogKey = `${request.sourcePin.key}:${request.sourceWorkspaceId}:${request.sourcePath}:${request.isDirectory ? "d" : "f"}`;
+  return (
+    <React.Suspense fallback={null}>
+      <CopyToResourceDialog key={dialogKey} />
+    </React.Suspense>
+  );
+}
 
 function HarnessArtifactPreviewHost() {
   const request = useHarnessArtifactPreviewRequest();
@@ -67,6 +85,7 @@ function HarnessArtifactPreviewHost() {
   );
 }
 const BrowserAgentAccessPromptHost = React.lazy(() => import("./BrowserAgentAccessPrompt").then((module) => ({ default: module.BrowserAgentAccessPromptHost })));
+const CloudExternalApprovalHost = React.lazy(() => import("./CloudExternalApprovalHost").then((module) => ({ default: module.CloudExternalApprovalHost })));
 const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module) => ({ default: module.QuitPromptHost })));
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
 const LeftoverWorktreeDialogHost = React.lazy(() => import("../lanes/LeftoverWorktreeDialogHost").then((module) => ({ default: module.LeftoverWorktreeDialogHost })));
@@ -229,6 +248,9 @@ const BrowserPage = React.lazy(() =>
 const MusicPage = React.lazy(() =>
   import("../music/MusicPage").then((m) => ({ default: m.MusicPage }))
 );
+const UpstreamPage = React.lazy(() =>
+  import("../upstream/UpstreamPage").then((m) => ({ default: m.UpstreamPage }))
+);
 const AccountPage = React.lazy(() =>
   import("../account/AccountPage").then((m) => ({ default: m.AccountPage }))
 );
@@ -256,6 +278,7 @@ import {
   createProjectAppStore,
   hasKnownProjectInfo,
   hydrateProjectAppStore,
+  projectSurfacePreferences,
   releaseProjectAppStore,
   retainProjectAppStoreState,
   selectActiveProjectRoot,
@@ -286,16 +309,18 @@ import {
 } from "../../lib/openExternal";
 import { isBrowserTabRoute } from "../browser/browserTab";
 import { isMusicTabRoute } from "../music/musicTab";
+import { isUpstreamRoute, upstreamChatOfRoute, upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { openTargetBesideUpstreamChat } from "../upstream/upstreamChatLinks";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
 import {
   githubRepoSlugsEqual,
   parseGithubRemoteUrl,
   type GithubRepoSlug,
 } from "../../../shared/githubRemote";
 import {
-  accountProjectIdOfTarget,
+  deeplinkNamesItsPlace,
   deeplinkToNavigationTarget,
   isValidRepoRelativePath,
-  ownershipOfTarget,
   parseDeeplink,
 } from "../../../shared/deeplinks";
 import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toastStore";
@@ -306,10 +331,14 @@ import { useTabCopyPin } from "../../state/repositoryScope";
 import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
-import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
+import { StartupProgress } from "./StartupProgress";
+import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
+import { scoutsByChatId } from "../../state/botsStore";
+import { scoutRoute } from "../bots/useMainScout";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
+import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { SAVED_CHAT_OPEN_FAILED_MESSAGE } from "../../../shared/savedChatRoute";
@@ -336,18 +365,20 @@ const usesBrowserRouter =
   import.meta.env.BASE_URL === "/";
 const Router = usesBrowserRouter ? BrowserRouter : HashRouter;
 
-const StartupSplashScreen = (
-  <div className="flex h-full w-full flex-col items-center justify-center relative overflow-hidden" style={{ background: "var(--color-bg)" }}>
-    <div className="relative z-10 flex flex-col items-center animate-fade-in-up">
-      {/* The canvas paints the page colour itself, so no glow sits behind it. */}
-      <BootSplashReveal tileSize={300} className="mb-2 h-[460px] w-[520px] max-h-[58vh] max-w-[80vw]" />
-      <div className="flex flex-col items-center gap-2">
-        <div className="text-xl font-bold tracking-tight text-fg">Starting {BRAND.NAME}</div>
-        <div className="text-[12px] font-mono text-muted-fg/70 animate-pulse">Initializing local workspace...</div>
+function StartupSplashScreen({ launching }: { launching: boolean }) {
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center relative overflow-hidden" style={{ background: "var(--color-bg)" }}>
+      <div className="relative z-10 flex flex-col items-center animate-fade-in-up">
+        {/* The canvas paints the page colour itself, so no glow sits behind it. */}
+        <BootSplashReveal tileSize={300} className="mb-2 h-[460px] w-[520px] max-h-[58vh] max-w-[80vw]" />
+        <div className="flex flex-col items-center gap-2">
+          <div className="text-xl font-bold tracking-tight text-fg">Starting {BRAND.NAME}</div>
+          {launching ? <StartupProgress /> : <div className="h-5" />}
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+}
 
 const RouteLoadingFallback = (
   <div
@@ -389,15 +420,54 @@ const RouteLoadingFallback = (
 
 /**
  * Used by React.lazy Suspense boundaries while route chunks load. The web
- * client has its own start screens, so the logo reveal (and its "local
- * workspace" line) never plays there. Neither does the public demo on the
+ * client has its own start screens, so the logo reveal and startup
+ * progress never appear there. Neither does the public demo on the
  * website: it is a mock with nothing to start, and the reveal would hold the
  * splash for seconds after the page's poster has faded.
  */
-const GuardLoadingFallback =
-  isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
+function StartupFallback({ launching = false }: { launching?: boolean }) {
+  return isWebClientMode() || import.meta.env.MODE === "demo" || skipBootSplash()
+    ? RouteLoadingFallback
+    : <StartupSplashScreen launching={launching} />;
+}
+const GuardLoadingFallback = <StartupFallback />;
 
 const LazyFallback = RouteLoadingFallback;
+
+/** How long a window that just opened for a link waits for its project. */
+const LINK_WINDOW_BINDING_WAIT_MS = 8_000;
+
+/** A request that names its computer (and project), or a file in a project: main sent it to a window for that project. */
+function namesOwner(target: AppNavigationTarget): boolean {
+  if (target.kind === "files-external") return target.inProject === true;
+  return "ownership" in target && Boolean(target.ownership?.accountMachineKey);
+}
+
+/**
+ * Main sends a link that names its computer to a window it has just bound to
+ * that project, and the binding can reach this window a beat after the link.
+ * The link waits for it (briefly), so it opens in that project, not in none.
+ */
+function whenWindowBoundFor(target: AppNavigationTarget): Promise<void> {
+  if (!namesOwner(target) || useAppStore.getState().projectBinding) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = window.setTimeout(finish, LINK_WINDOW_BINDING_WAIT_MS);
+    const unsubscribe = useAppStore.subscribe((state) => {
+      if (state.projectBinding) finish();
+    });
+  });
+}
+
+/** Routes a window starts on and redirects away from by itself (to Work). */
+const SHELL_START_PATHS: ReadonlySet<string> = new Set(["/", "/startup", "/onboarding"]);
 
 function isWorkRoutePath(pathname: string): boolean {
   return pathname === "/work" || pathname.startsWith("/work/") || isCtoPathname(pathname);
@@ -713,6 +783,8 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
       setWorkViewState(projectRoot, { workSidebarOpen: true });
       requestWorkTool("browser");
       if (!isWorkRoute || isCtoRoute) navigate("/work");
+      // The web client's pane only shows what the desktop's browser does.
+      if (detail && !isWebClientMode()) detail.workPaneOpening = true;
     };
     const handleBrowserEvent = (event: unknown) => {
       if (
@@ -1121,33 +1193,7 @@ function ProjectTabHost() {
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots ?? EMPTY_PROJECT_TAB_ROOTS);
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot ?? EMPTY_PROJECT_INFO_BY_ROOT);
-  const rootPrefs = useAppStore(useShallow((s) => ({
-    theme: s.theme,
-    themeId: s.themeId,
-    customThemes: s.customThemes,
-    themeFollowsSystem: s.themeFollowsSystem,
-    interfacePreferences: s.interfacePreferences,
-    systemColorScheme: s.systemColorScheme,
-    terminalPreferences: s.terminalPreferences,
-    codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
-    agentTurnCompletionSound: s.agentTurnCompletionSound,
-    agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
-    agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
-    chatFontSizePx: s.chatFontSizePx,
-    chatUserMinimapEnabled: s.chatUserMinimapEnabled,
-    chatTranscriptDensity: s.chatTranscriptDensity,
-    chatChromeTint: s.chatChromeTint,
-    chatUserBubbleFill: s.chatUserBubbleFill,
-    chatShellGeometry: s.chatShellGeometry,
-    smartTooltipsEnabled: s.smartTooltipsEnabled,
-    promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
-    launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
-    draftsButtonEnabled: s.draftsButtonEnabled,
-    voiceInputEnabled: s.voiceInputEnabled,
-    codexVoice: s.codexVoice,
-    appleDevice: s.appleDevice,
-    androidDevice: s.androidDevice,
-  })));
+  const rootPrefs = useAppStore(useShallow(projectSurfacePreferences));
   const storesRef = React.useRef(new Map<string, AppStoreApi>());
   const bindingsRef = React.useRef(new Map<string, OpenProjectBinding>());
   const filesCacheKeysRef = React.useRef(new Map<string, string>());
@@ -1159,7 +1205,9 @@ function ProjectTabHost() {
   const isMusicRoute = !webMode && isMusicTabRoute(location.pathname);
   // Lanes other accounts share with me: an account page, not a project's.
   const isSharedLanesRoute = location.pathname === "/shared";
-  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isSharedLanesRoute;
+  // DAEX Upstream: other people's open source projects, not the open one.
+  const isUpstream = isUpstreamRoute(location.pathname);
+  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstream || isSharedLanesRoute;
   const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   // Settings with no project open: the welcome screen's own Settings entry
   // sends you here, and the machine-scoped sections of the page are the only
@@ -1479,7 +1527,7 @@ function ProjectTabHost() {
   }
 
   if ((!projectHydrated && !activeProject) || bootSplashHeld) {
-    return GuardLoadingFallback;
+    return <StartupFallback launching={!projectHydrated && !activeProject} />;
   }
 
   const standaloneSettingsRoute = isSettingsRoute && !activeProject?.rootPath && standaloneSettingsOpen;
@@ -1571,6 +1619,13 @@ function ProjectTabHost() {
           </React.Suspense>
         </PageErrorBoundary>
       ) : null}
+      {isUpstream ? (
+        <PageErrorBoundary>
+          <React.Suspense fallback={LazyFallback}>
+            <UpstreamPage />
+          </React.Suspense>
+        </PageErrorBoundary>
+      ) : null}
       {isSharedLanesRoute ? (
         <PageErrorBoundary>
           <React.Suspense fallback={LazyFallback}>
@@ -1634,9 +1689,14 @@ function CrossMachineLookupSync(): null {
  */
 const LOCAL_SESSION_LOOKUP_MS = 4_000;
 
+const SearchProofDialog = React.lazy(() => import("./SearchProofDialog").then((module) => ({ default: module.SearchProofDialog })));
+
 function AppNavigationBridge() {
+  const [proof, setProof] = React.useState<{ id: string; pin: OpenProjectBinding } | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
+  const upstreamChatRef = React.useRef(upstreamChatOfRoute(location.pathname));
+  upstreamChatRef.current = upstreamChatOfRoute(location.pathname);
   const thisMachineKey = useThisMachineKey(true);
   const thisMachineKeyRef = React.useRef<string | null>(thisMachineKey);
   thisMachineKeyRef.current = thisMachineKey;
@@ -1739,16 +1799,29 @@ function AppNavigationBridge() {
   React.useEffect(() => {
     const nextLocationKey = `${location.pathname}${location.search}`;
     if (nextLocationKey !== lastLocationKeyRef.current) {
+      // A window that just opened for a link redirects from its start route on
+      // its own: that is not the person moving on, so the link keeps opening.
+      const fromStartRoute = SHELL_START_PATHS.has(lastLocationKeyRef.current.split("?", 1)[0] ?? "");
       lastLocationKeyRef.current = nextLocationKey;
-      navigationSeqRef.current += 1;
+      if (!fromStartRoute) navigationSeqRef.current += 1;
     }
   }, [location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
   const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
+  /** A link main sent before this window had a project: its first binding is the link's, not a switch. */
+  const linkAwaitsFirstBindingRef = React.useRef(false);
   React.useEffect(() => {
     const nextBindingKey = projectBinding?.key ?? null;
     if (nextBindingKey !== lastProjectBindingKeyRef.current) {
+      // A window opened for a link gets that link's project first: the link
+      // waiting in it goes on.
+      const linkBinding = lastProjectBindingKeyRef.current == null && linkAwaitsFirstBindingRef.current;
       lastProjectBindingKeyRef.current = nextBindingKey;
+      if (linkBinding) {
+        linkAwaitsFirstBindingRef.current = false;
+        if (expectedProgrammaticBindingKeyRef.current === nextBindingKey) expectedProgrammaticBindingKeyRef.current = null;
+        return;
+      }
       // Switching to a Cloud tab initiated by our own deeplink handoff is
       // expected and must NOT cancel the in-flight saved-copy open; any other
       // user-initiated project switch immediately bumps `navigationSeqRef`.
@@ -1794,6 +1867,21 @@ function AppNavigationBridge() {
         || (entry?.targetId && sameMachineKey(entry.targetId, ownerMachineKey)),
       );
     };
+    // A window that just opened for a link may not have read its connections
+    // yet: it asks for them once before deciding its computer isn't the link's.
+    const bindingMatchesOwnerNow = async (): Promise<boolean> => {
+      if (activeBindingMatchesOwner()) return true;
+      const binding = useAppStore.getState().projectBinding ?? projectBindingRef.current;
+      if (!ownerMachineKey || !binding || binding.kind === "local") return false;
+      const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch((error: unknown) => {
+        logRendererDebugEvent("deeplink.connection_snapshot_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      const machineKey = snapshot?.connections
+        ?.find((conn) => conn.target.id === binding.targetId)
+        ?.target.pairedMachine?.machineKey?.trim();
+      return Boolean(machineKey && sameMachineKey(machineKey, ownerMachineKey));
+    };
     const laneById = (laneId: string | null | undefined) => {
       if (!laneId) return null;
       const liveLanes = useAppStore.getState().lanes;
@@ -1825,16 +1913,24 @@ function AppNavigationBridge() {
     // "cannot find" modal. A project-switch retry does not wait for them: it
     // already retries on its own.
     const mayWaitForOtherMachines = !options.forceLocal && !options.suppressUnresolved;
-    const onOtherMachines = <T,>(find: (other: OtherMachines) => T | null) =>
+    const onOtherMachines = <T,>(
+      find: (other: OtherMachines) => T | null,
+      allowedMachineIds?: readonly string[] | null,
+    ) =>
       mayWaitForOtherMachines
-        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait)
+        ? findOnOtherMachines(readOtherMachinesNow, find, onOtherMachineWait, { allowedMachineIds })
         : Promise.resolve(find(readOtherMachinesNow()));
     const otherMachineIdForLane = (
       laneId: string | null | undefined,
       machineId: string | null | undefined,
       allowedMachineIds?: readonly string[] | null,
     ) =>
-      laneId ? onOtherMachines((other) => other.machineIdForLane(laneId, machineId, allowedMachineIds)) : Promise.resolve(null);
+      laneId
+        ? onOtherMachines(
+            (other) => other.machineIdForLane(laneId, machineId, allowedMachineIds),
+            allowedMachineIds ?? (machineId ? [machineId] : null),
+          )
+        : Promise.resolve(null);
     // A saved chat that did not open: one sentence that stays until it is
     // closed, and a Retry that runs this same open again.
     const showSavedCopyFailure = (sessionId: string) => {
@@ -1846,6 +1942,8 @@ function AppNavigationBridge() {
         actions: [{ label: "Retry", onClick: () => { void dispatchTargetRef.current(target, options); } }],
       });
     };
+    const wantsCall = "startVoiceCall" in target && target.startVoiceCall === true;
+    const callStillFresh = () => options.callOpenedAtMs == null || Date.now() - options.callOpenedAtMs <= HELD_CALL_TTL_MS;
     // From Activity: a chat whose computer can't answer (deleted, asleep or
     // unreachable) lists only from the account's saved copy, so Work opens it
     // once that copy lists, as its row there does. When it never lists, the
@@ -1868,6 +1966,17 @@ function AppNavigationBridge() {
         superseded()
         || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
+      // A scout's saved chat is no Work row: its own page shows it.
+      const scoutId = (await scoutsByChatId()).get(sessionId);
+      if (isAbandoned()) return true;
+      if (scoutId) {
+        dismissToast(`saved-chat-open-failed:${sessionId}`);
+        // Its page holds the call until the scout's home answers.
+        const freshCall = wantsCall && callStillFresh();
+        if (wantsCall && !freshCall) showCallNotStarted("slow");
+        navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
+        return true;
+      }
       if (openOptions.savedRow) {
         hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
       } else {
@@ -1900,6 +2009,8 @@ function AppNavigationBridge() {
       if (openOptions.event != null) params.set("event", String(openOptions.event));
       if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
       navigate(`/work?${params.toString()}`);
+      // A saved copy has no computer to run a call on, and opening it wakes none.
+      if (wantsCall) showCallNotStarted("computer_away");
       return true;
     };
 
@@ -1925,8 +2036,10 @@ function AppNavigationBridge() {
       isCancelled: () => boolean,
     ) => {
       for (let attempt = 0; attempt < 6 && !isCancelled(); attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 150 : 500));
-        if (isCancelled()) return null;
+        if (attempt > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, attempt === 1 ? 150 : 500));
+          if (isCancelled()) return null;
+        }
         const session = await window.ade?.sessions?.get?.(sessionId, pin).catch(() => null);
         // A late answer is not this request's anymore.
         if (isCancelled()) return null;
@@ -1935,12 +2048,24 @@ function AppNavigationBridge() {
       return null;
     };
 
+    if (upstreamChatRef.current && openTargetBesideUpstreamChat(upstreamChatRef.current, target)) return true;
     if (target.kind === "chat" || target.kind === "work") {
+      // A chat of a donated task opens in the Upstream tab, never in a project tab.
+      const upstreamRoute = upstreamChatRouteOf(cloudAccountNow()?.upstream, target);
+      if (upstreamRoute) {
+        navigate(upstreamRoute);
+        return true;
+      }
       if (target.sessionId && target.savedCopy && !options.forceLocal) {
         return await openFromSavedCopy(target.sessionId, target.laneId, {
           event: target.event,
           offset: target.offset,
         });
+      }
+      // Its computer already answered that it has no such chat.
+      if (target.sessionId && target.missingOnMachine && !options.forceLocal) {
+        setInboundTarget({ kind: "foreign", entity: "chat", envelope: target.envelope ?? null, original: target });
+        return true;
       }
       if (target.sessionId && !options.forceLocal) {
         const sessionId = target.sessionId;
@@ -1959,7 +2084,7 @@ function AppNavigationBridge() {
         // Work lists the chats of every connected machine, so a chat that one
         // of them holds opens there like a local one — constrained to the
         // explicit owner machine whenever ownership is declared on the link.
-        const allowLocalMatch = activeBindingMatchesOwner();
+        const allowLocalMatch = await bindingMatchesOwnerNow();
         let found = readOtherMachinesNow().hasSession(sessionId, allowedOwnerMachines);
         if (!found && ((allowLocalMatch && requestPin) || mayWaitForOtherMachines)) {
           let cancelled = false;
@@ -1988,7 +2113,10 @@ function AppNavigationBridge() {
                 .then((session) => (session ? finish(true) : miss()));
             }
             if (mayWaitForOtherMachines) {
-              void onOtherMachines((other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null))
+              void onOtherMachines(
+                (other) => (other.hasSession(sessionId, allowedOwnerMachines) ? true : null),
+                allowedOwnerMachines,
+              )
                 .then((hit) => (hit === true ? finish(true) : miss()));
             }
           });
@@ -1997,6 +2125,31 @@ function AppNavigationBridge() {
         // window no longer owns the request, so nothing opens and nothing says
         // the chat is missing.
         if (abandoned()) return true;
+        // When `hasSession` matched ONLY a `cloud-saved:` entry for an explicit
+        // owner machine (no live connection yet), navigate immediately for 0 ms
+        // paint AND trigger a non-blocking zero-wake background connect so an
+        // awake cloud box upgrades live right away instead of waiting on 15 s
+        // background retry timers.
+        if (
+          found
+          && mayWaitForOtherMachines
+          && ownerMachineKey
+          && !readOtherMachinesNow().hasLiveSession(sessionId, allowedOwnerMachines)
+        ) {
+          const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
+            ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
+            : null;
+          void (async () => {
+            const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo().catch(() => null);
+            const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
+            await connectOnlineUnconnectedMachinesForTarget({
+              sessionId,
+              laneId: target.laneId ?? null,
+              accountMachineKey: ownerMachineKey,
+              repoOrigin: activeOrigin,
+            });
+          })().catch(() => undefined);
+        }
         if (!found && mayWaitForOtherMachines) {
           const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
             ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
@@ -2024,7 +2177,10 @@ function AppNavigationBridge() {
             const allowedMachines = autoConnect.targetIds.length > 0
               ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
               : autoConnect.machineKeys;
-            const hit = await onOtherMachines((other) => (other.hasSession(sessionId, allowedMachines) ? true : null));
+            const hit = await onOtherMachines(
+              (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
+              allowedMachines,
+            );
             if (abandoned()) return true;
             if (hit === true) {
               found = true;
@@ -2054,11 +2210,19 @@ function AppNavigationBridge() {
           if (handled) return true;
         }
       }
+      if (target.startVoiceCall && target.sessionId) {
+        if (callStillFresh()) {
+          requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
+        } else {
+          showCallNotStarted("slow");
+        }
+      }
       const params = new URLSearchParams();
       if (target.sessionId) params.set("sessionId", target.sessionId);
       if (target.laneId) params.set("laneId", target.laneId);
       if (target.event != null) params.set("event", String(target.event));
       if (target.offset != null) params.set("offset", String(target.offset));
+      if (target.startVoiceCall) params.set("call", "1");
       navigate(`/work${params.toString() ? `?${params.toString()}` : ""}`);
       return true;
     }
@@ -2068,26 +2232,106 @@ function AppNavigationBridge() {
       // app/navigate RPC path bypasses URL parsing — never compose a path
       // that could escape the resolved root.
       if (!isValidRepoRelativePath(target.path)) return true;
-      let lane = laneById(target.laneId);
-      if (target.laneId && !lane) {
-        // An explicit lane must never silently degrade to the project root —
-        // the same relative path exists in every worktree.
-        lane = await waitForLane(() => laneById(target.laneId));
-        if (!lane) {
-          if (options.suppressUnresolved) return false;
-          navigate("/files");
+      const requestProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const fileState = (opts: { laneId?: string | null; filesPin?: OpenProjectBinding | null; preferPrimary?: boolean }) => ({
+        openFilePath: target.path,
+        ...(opts.laneId ? { laneId: opts.laneId } : {}),
+        ...(opts.preferPrimary ? { preferPrimary: true } : {}),
+        ...(target.line != null ? { startLine: target.line } : {}),
+        ...(opts.filesPin ? { filesPin: opts.filesPin } : {}),
+      });
+
+      // Explicit pin from the caller (e.g., a chat chip on another machine) wins.
+      if (target.filesPin) {
+        navigate("/files", {
+          state: fileState({
+            laneId: target.laneId,
+            filesPin: target.filesPin,
+            preferPrimary: !target.laneId,
+          }),
+        });
+        return true;
+      }
+
+      const activeBinding = useAppStore.getState().projectBinding ?? null;
+      const activeMachineId = activeBinding ? machineIdForBinding(activeBinding) : null;
+      const bindingForMachineId = (machineId: string | null | undefined): OpenProjectBinding | null => {
+        if (!machineId) return null;
+        const entries = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
+        const direct = entries[machineId];
+        if (direct?.binding) return direct.binding;
+        for (const entry of Object.values(entries)) {
+          if (
+            entry.machineId === machineId
+            || entry.targetId === machineId
+            || (entry.accountMachineKey && sameMachineKey(entry.accountMachineKey, machineId))
+          ) {
+            if (entry.binding) return entry.binding;
+          }
+        }
+        if (activeBinding && activeMachineId === machineId) {
+          return activeBinding;
+        }
+        return null;
+      };
+
+      const targetsOtherMachine = Boolean(target.machineId && target.machineId !== activeMachineId);
+      const explicitMachinePin = target.machineId ? bindingForMachineId(target.machineId) : null;
+      const local = localLane(target.laneId, target.machineId);
+      if (local && !explicitMachinePin && !targetsOtherMachine) {
+        navigate("/files", { state: fileState({ laneId: local.id }) });
+        return true;
+      }
+
+      if (target.laneId) {
+        const fileMachineId = await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+        if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
           return true;
         }
+        if (fileMachineId) {
+          const pin = bindingForMachineId(fileMachineId);
+          if (pin) {
+            navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: pin }) });
+            return true;
+          }
+        }
+        if (!targetsOtherMachine) {
+          const waitedLocal = await waitForLane(() => localLane(target.laneId, target.machineId));
+          if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
+            return true;
+          }
+          if (waitedLocal) {
+            navigate("/files", { state: fileState({ laneId: waitedLocal.id }) });
+            return true;
+          }
+        }
+        if (explicitMachinePin) {
+          navigate("/files", { state: fileState({ laneId: target.laneId, filesPin: explicitMachinePin }) });
+          return true;
+        }
+        if (options.suppressUnresolved) return false;
       }
-      const root = lane?.worktreePath || projectRootRef.current || "";
-      const localPath = root
-        ? `${root.replace(/\/+$/, "")}/${target.path.replace(/^\/+/, "")}`
-        : target.path;
-      const params = new URLSearchParams();
-      params.set("externalPath", localPath);
-      params.set("externalOpen", String(Date.now()));
-      if (target.line != null) params.set("line", String(target.line));
-      navigate(`/files?${params.toString()}`);
+
+      // Never fall through to the local tab when the link explicitly targeted
+      // another machine whose binding could not be resolved — lane ids are only
+      // unique per machine, so opening locally could show the wrong file.
+      if (targetsOtherMachine && !explicitMachinePin) {
+        showToast({
+          tone: "info",
+          title: "Computer not connected",
+          message: "That file lives on another computer that isn't reachable right now.",
+          report: false,
+        });
+        return true;
+      }
+
+      navigate("/files", {
+        state: fileState({
+          laneId: target.laneId ?? null,
+          filesPin: explicitMachinePin,
+          preferPrimary: !target.laneId,
+        }),
+      });
       return true;
     }
 
@@ -2103,7 +2347,7 @@ function AppNavigationBridge() {
         navigate(`/lanes?${params.toString()}`);
         return true;
       }
-      const commitMachineId = await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+      const commitMachineId = options.forceLocal ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
       if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) {
         return true;
       }
@@ -2140,9 +2384,9 @@ function AppNavigationBridge() {
     }
 
     if (target.kind === "artifact") {
-      // History does not expose a stable focused-artifact URL yet; route to the
-      // local proof/history surface optimistically.
-      navigate("/history");
+      const pin = useAppStore.getState().projectBinding;
+      if (!pin) return false;
+      setProof({ id: target.artifactId, pin });
       return true;
     }
 
@@ -2203,6 +2447,7 @@ function AppNavigationBridge() {
         const sessionId = target.sessionId?.trim();
         if (!sessionId || !target.savedCopy) {
           void useAppStore.getState().openAdeCloudProject(tab).catch(() => undefined);
+          if (wantsCall) showCallNotStarted("computer_away");
           return true;
         }
         // From Activity: the chat opens from its saved copy on its
@@ -2306,7 +2551,7 @@ function AppNavigationBridge() {
       if (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey) {
         return true;
       }
-      const laneMachineId = lane ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
+      const laneMachineId = lane || options.forceLocal ? null : await otherMachineIdForLane(target.laneId, target.machineId, allowedOwnerMachines);
       if (superseded()) return true;
       if (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey) {
         return true;
@@ -2425,6 +2670,21 @@ function AppNavigationBridge() {
   );
 
   React.useEffect(() => {
+    const onSearchResult = window.ade?.app?.onOpenSearchResult;
+    if (!isAdeAvailable(onSearchResult)) return;
+    return onSearchResult(async (request, onRetire) => {
+      const controller = new AbortController();
+      onRetire(() => controller.abort());
+      const seqAtArrival = navigationSeqRef.current;
+      if (lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      const ready = await waitForSearchProject(request.pin, controller.signal);
+      if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
+      if (!ready || controller.signal.aborted || navigationSeqRef.current !== seqAtArrival) return false;
+      return landSearchResult(request, (target) => dispatchLatest(target, { forceLocal: true }));
+    });
+  }, [dispatchLatest]);
+
+  React.useEffect(() => {
     const onNavigate = window.ade?.app?.onNavigate;
     if (!onNavigate) return;
     return onNavigate((request: AppNavigationRequest) => {
@@ -2432,7 +2692,17 @@ function AppNavigationBridge() {
       // tags those `deeplink:*`) that landed on its target. A notification's
       // own jump is not a link someone opened.
       const isLink = request.source?.startsWith("deeplink:") === true;
-      void dispatchLatest(request.target).then((landed) => {
+      const openedAt = Date.now() - Math.max(0, request.heldMs ?? 0);
+      const target = targetAfterHold(request.target, Date.now() - openedAt);
+      const seqAtArrival = navigationSeqRef.current;
+      if (namesOwner(target) && lastProjectBindingKeyRef.current == null) linkAwaitsFirstBindingRef.current = true;
+      void whenWindowBoundFor(target).then(() => {
+        // No project came: a later one the person picks is theirs.
+        if (!useAppStore.getState().projectBinding) linkAwaitsFirstBindingRef.current = false;
+        // The person went elsewhere while the window waited for its project.
+        if (navigationSeqRef.current !== seqAtArrival) return false;
+        return dispatchLatest(targetAfterHold(target, Date.now() - openedAt), { callOpenedAtMs: openedAt });
+      }).then((landed) => {
         if (landed && isLink) markFoundHere("deep-links");
       });
     });
@@ -2499,11 +2769,22 @@ function AppNavigationBridge() {
       const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
       if (!url) return;
       const parsed = parseDeeplink(url);
-      if (!parsed.ok) return;
+      if (!parsed.ok) {
+        // In-app link clicks come here instead of a browser, so a broken one says so.
+        showToast({
+          id: "deeplink-unreadable",
+          tone: "error",
+          title: `${BRAND.NAME} can't read this link`,
+          message: "Ask for a new link, or update DAEX.",
+          report: false,
+        });
+        return;
+      }
       const target = deeplinkToNavigationTarget(parsed.target);
       // A link that names an account project goes through main too: main
-      // reads the account list and picks the copy (L33).
-      if (!ownershipOfTarget(parsed.target) && !accountProjectIdOfTarget(parsed.target)) {
+      // reads the account list and picks the copy (L33). So does a chat link
+      // that names only its computer: main asks that computer for the project.
+      if (!deeplinkNamesItsPlace(parsed.target)) {
         void openLink(target);
         return;
       }
@@ -2538,6 +2819,16 @@ function AppNavigationBridge() {
   }, [dispatchLatest]);
 
   const lookupSync = otherMachineLookups > 0 ? <CrossMachineLookupSync /> : null;
+  React.useEffect(() => {
+    if (proof && proof.pin.key !== projectBinding?.key) setProof(null);
+  }, [proof, projectBinding?.key]);
+  if (proof && proof.pin.key === projectBinding?.key) {
+    return (
+      <React.Suspense fallback={null}>
+        <SearchProofDialog id={proof.id} pin={proof.pin} close={() => setProof(null)} />
+      </React.Suspense>
+    );
+  }
   if (!inboundTarget) return lookupSync;
   return (
     <>
@@ -2752,12 +3043,14 @@ export function App() {
             <SpotlightHost />
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
+            <CopyToResourceDialogHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
             {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
+                <CloudExternalApprovalHost />
                 <QuitPromptHost />
                 <LeftoverWorktreeDialogHost />
               </>

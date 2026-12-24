@@ -5,26 +5,21 @@ description: "Before capturing anything people see: proof, demo, screenshots, vi
 
 # DAEX proof and artifacts
 
-Keep scratch checks out of the drawer and PRs. When asked for evidence, capture fresh proof for the active lane and chat. Show visible fixes before and after. Use a still for state and a video for behavior. Internal changes may need neither. Never capture the user's real screen as a fallback.
+Keep scratch checks out of the drawer and PRs. Always invoke `"$DAEX_CLI_PATH"` (PowerShell: `& "$env:DAEX_CLI_PATH"`). When asked for evidence, capture **fresh** proof for the active lane and chat (still for state, video for behavior, before/after for visible fixes; internal changes may need neither). Never capture the user's real screen as a fallback, never include secrets, never substitute old/duplicate files, and never use `.ade/secrets` or bypass path checks.
 
-## Stage and capture
-
-1. Inspect a scratch frame. Keep the subject, remove unrelated overlays, menus, notices and distractions using dismiss controls only. Never accept, subscribe, upgrade, enable, delete, sign in, change settings or start a trial to clear a screen. For consent on test sites choose least sharing. Leave live choices to the user. Crop or disclose unavoidable clutter. Recheck before every capture.
-2. Frame the whole subject at readable phone size. Start with data loaded. No secrets, keys, tokens, passwords or private messages. State when using demo data.
-3. Use `daex browser proof`, `daex app-control proof` or `daex screen proof` with `--caption "…"`. Use `apple screenshot` or `android screenshot` on devices. Cloud uses `apple screenshot --machine cloud`. Follow each surface skill.
-4. For a demo use `record start --caption "…"` and `record stop` or mobile `record-start` and `record-stop`. Cloud uses `apple record start --machine cloud` and `apple record stop --machine cloud`. Script 3–6 beats and mark each with `daex proof step "<caption>"` (up to 60 characters). Verify the final state, stop and redo mistakes. Check the proof ID and report errors.
-
-## File and verify
+## Golden Loop
+1. **Stage & clear** — inspect a scratch frame; dismiss unrelated overlays, toasts, popups, promos, menus and consent bars using **hide/dismiss controls only** (never Accept, Upgrade, Start trial, Subscribe, Enable, Sign in, or Delete); frame the whole subject at readable phone size with data loaded.
+2. **Capture or record with `--caption`** — `browser proof`, `app-control proof`, `screen proof`, `apple proof`/`apple screenshot --caption`, `android screenshot --caption`; Cloud uses `apple screenshot --machine cloud` and `apple record start/stop --machine cloud` (`apple record stop --machine cloud`). Script 3–6 demo beats with `daex proof step "<caption>"` (<= 60 chars).
+3. **File & confirm** — save captures in the current lane workspace or an authorized OS temporary directory before attaching. A picture or video elsewhere on this computer (`~/Desktop`) attaches by its path too; logs and other files, links, and folders with credentials or agent data do not. Keep secrets out of captures and paths. verify the filing confirmation (`Attached 1 artifact …` for `proof attach`, `proof: filed` + `cite:` for `android screenshot --caption`, or the returned `cite:` / proof ID for other surfaces) AND confirm the row exists in `daex proof list --text`.
+4. **Visually review** — run `daex proof review <id> --text` and open the image before citing; recapture anything clipped, unreadable, or cluttered.
+5. **Cite & clean stale** — paste `cite:` on its own line under each claim (or `proof-compare` for before/after), run `daex proof list --text`, and `daex proof rm <id> --text` stale/replaced proof of this work.
 
 ```bash
-daex proof attach <file> --text
+daex proof attach "$TMPDIR/checkout.png" --caption "Checkout completes" --text
 daex proof list --text
 daex proof review <id> --text
+daex proof rm <stale-id> --text
 ```
-
-Attach only unfiled evidence. Use a permitted project, worktree or temp path. Never use `.ade/secrets` or bypass path checks. Read the attachment confirmation, verify the correct lane and chat and find the row in the list. Check every still and video by opening the review image. Recapture failed, misleading or unreadable results. Never substitute old files or bypass duplicate detection. Repeat any older-video warning.
-
-Paste the returned `cite:` line on its own beneath each claim. Explain limitations. Compare paired pictures with
 
 ```proof-compare
 before: <artifact-id> Previous state
@@ -32,4 +27,11 @@ after: <artifact-id> Current state
 caption: What changed
 ```
 
-Before replying, list again. Remove failed, stale or replaced proof of this work only with `daex proof rm <id> --text`. Use `daex prs create` or `daex prs body` for PRs. Read `references/guide.md` for review criteria, allowed roots, imports, retention, recording options and PR publishing.
+For PRs use `daex prs create` / `daex prs body` (or `daex proof publish --pr`). Repeat any older-video warning; disclose demo data or limitations.
+
+## Read on demand (`references/`)
+
+| Topic | File |
+|---|---|
+| Scratch vs showcase, 4-step screen-clearing checklist, framing, demo beats (`--focus`), per-surface capture table, `--plain` | `references/staging-and-capture.md` |
+| Allowed import roots, confirming attachment, `proof review`, `PROOF_DUPLICATE`/provenance, chat citations, PR publishing, drawer cleanup | `references/filing-review-and-prs.md` |

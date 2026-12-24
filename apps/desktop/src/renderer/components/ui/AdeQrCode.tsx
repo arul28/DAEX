@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import type { CSSProperties } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
@@ -9,8 +10,15 @@ import { publicAssetUrl } from "../../lib/publicAssetUrl";
  *
  * First-run setup draws it inline, on its own white inset.
  */
-export function AdeQrCode({ value, title, size }: { value: string; title: string; size: number }) {
-  const markSize = Math.round(size * (32 / 148));
+export function AdeQrCode({ value, title, size, mark }: { value: string; title: string; size: number; /** A picture for the middle, in place of the DAEX mark. */ mark?: string }) {
+  if (useStreamerMode()) {
+    return (
+      <span style={{ display: "grid", placeItems: "center", width: size, height: size, color: "#374151", fontSize: 12, lineHeight: 1.25, textAlign: "center" }}>
+        QR code hidden
+      </span>
+    );
+  }
+  const markSize = Math.round(size * ((mark ? 40 : 32) / 148));
   return (
     <QRCodeSVG
       value={value}
@@ -21,7 +29,7 @@ export function AdeQrCode({ value, title, size }: { value: string; title: string
       fgColor="#111827"
       title={title}
       imageSettings={{
-        src: publicAssetUrl("welcome/ade-icon.webp"),
+        src: mark ?? publicAssetUrl("welcome/ade-icon.webp"),
         height: markSize,
         width: markSize,
         excavate: true,

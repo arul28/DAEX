@@ -19,7 +19,7 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     laneName: row.laneName ?? "Saved terminals",
     ptyId: null,
     tracked: row.kind === "cli",
-    pinned: false,
+    pinned: row.pinned === true,
     goal: null,
     toolType: (row.kind === "shell" ? "shell" : row.toolType ?? "shell") as TerminalSessionSummary["toolType"],
     title: row.title ?? (row.kind === "shell" ? "Shell" : "CLI"),
@@ -36,6 +36,8 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     resumeCommand: null,
     runtimeState: "idle",
     cloudSavedCopy: true,
+    ...(row.settledAt ? { settledAt: row.settledAt } : {}),
+    ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
     ...(row.parentChatId ? { orchestrationParentSessionId: row.parentChatId } : {}),
   };
 }

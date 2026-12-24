@@ -4,7 +4,8 @@ import type {
   AgentChatProvider,
   AgentChatReplayForkDisclosure,
 } from "../../../shared/types/chat";
-import { canonicalSteerRows, steerReachedModel } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, canonicalSteerRows, steerReachedModel } from "../../../shared/chatTranscript";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 
 /**
  * Cross-provider (and native-fork-unsupported) transcript replay.
@@ -55,6 +56,8 @@ export type TranscriptReplayOptions =
       missedTurns?: false;
       /** The chat whose transcript this is, so a trimmed replay can say where the rest is. */
       sourceSessionId?: string | null;
+      /** True when the fork landed in a different/new lane (separate git worktree and branch). */
+      differentLane?: boolean;
     }
   | {
       detail: "compact";
@@ -62,7 +65,13 @@ export type TranscriptReplayOptions =
       missedTurns?: boolean;
       /** The chat whose transcript this is, so a trimmed replay can say where the rest is. */
       sourceSessionId?: string | null;
+      /** True when the fork landed in a different/new lane (separate git worktree and branch). */
+      differentLane?: boolean;
     };
+
+/** Single-line caveat appended when a fork replays into a different lane's worktree. */
+const REPLAY_DIFFERENT_LANE_NOTE =
+  "This chat was forked into a different lane (separate git worktree and branch) from the source chat; uncommitted edits or file state from the prior lane may not be present here — inspect this lane's files and git status before relying on earlier changes.";
 
 function replayHeaderFor(options: TranscriptReplayOptions | undefined): string {
   const base = options?.missedTurns
@@ -70,8 +79,11 @@ function replayHeaderFor(options: TranscriptReplayOptions | undefined): string {
     : options?.detail === "compact"
       ? COMPACT_REPLAY_HEADER
       : CROSS_PROVIDER_REPLAY_HEADER;
+  const parts = [base];
+  if (options?.differentLane) parts.push(REPLAY_DIFFERENT_LANE_NOTE);
   const source = options?.sourceSessionId?.trim();
-  return source && base !== CROSS_PROVIDER_REPLAY_HEADER ? `${base} ${replayReadHint(source)}` : base;
+  if (source && base !== CROSS_PROVIDER_REPLAY_HEADER) parts.push(replayReadHint(source));
+  return parts.join(" ");
 }
 
 /**
@@ -93,6 +105,9 @@ export const CROSS_PROVIDER_REPLAY_USER_DIVIDER = "End of prior transcript.\n\nU
 /** Stands in for the middle of a trimmed replay, after the pinned first request. */
 export const REPLAY_OMITTED_TURNS_MARKER = "[some turns omitted here to fit]";
 
+/** Stands in for the middle of the newest turn, when that turn alone is over a byte limit. */
+export const REPLAY_OMITTED_TURN_MIDDLE_MARKER = "[part of this turn omitted here to fit]";
+
 /** Longest tool-call argument text a replay carries. */
 const REPLAY_TOOL_ARGS_MAX_CHARS = 500;
 
@@ -104,10 +119,32 @@ const REPLAY_TOOL_ARGS_MAX_CHARS = 500;
 export const CODEX_REPLAY_MAX_CHARS = 1_000_000;
 export const CODEX_APP_SERVER_INPUT_MAX_CHARS = 1_048_576;
 
+/**
+ * Antigravity keeps the first 192,000 UTF-8 bytes of one prompt request, all
+ * its text blocks together, and drops the rest with no error (measured on agy
+ * 1.6.1, 2026-12-22, and the same cut in saved chats from the weeks before). The replay goes first in the prompt, so one over the
+ * limit pushes out the person's new message.
+ */
+export const ANTIGRAVITY_PROMPT_MAX_BYTES = 192_000;
+/** Leaves 72,000 bytes for the new message, DAEX's lane guidance and continuity context. */
+export const ANTIGRAVITY_REPLAY_MAX_BYTES = 120_000;
+
+/** A provider limit counted in UTF-8 bytes, where a plain number counts characters. */
+export type ReplayByteLimit = { maxUtf8Bytes: number };
+
+/** The provider's own input limit for a replay, for {@link buildFittedTranscriptReplay}. */
+export function replayMaxCharsForProvider(
+  provider: Exclude<AgentChatProvider, "antigravity"> | null | undefined,
+): number | undefined;
 export function replayMaxCharsForProvider(
   provider: AgentChatProvider | null | undefined,
-): number | undefined {
-  return provider === "codex" ? CODEX_REPLAY_MAX_CHARS : undefined;
+): number | ReplayByteLimit | undefined;
+export function replayMaxCharsForProvider(
+  provider: AgentChatProvider | null | undefined,
+): number | ReplayByteLimit | undefined {
+  if (provider === "codex") return CODEX_REPLAY_MAX_CHARS;
+  if (provider === "antigravity") return { maxUtf8Bytes: ANTIGRAVITY_REPLAY_MAX_BYTES };
+  return undefined;
 }
 
 /**
@@ -186,6 +223,8 @@ export type TranscriptReplayDocument = {
    * turns.
    */
   firstUserEntry?: string | null;
+  /** The newest turn's opening `[user]` entry, null when that turn opens with no message. */
+  newestUserEntry?: string | null;
 };
 
 export type TranscriptReplayFit = {
@@ -322,7 +361,7 @@ function compactEventText(event: AgentChatEvent, outputRef = ""): string | null 
 function eventText(event: AgentChatEvent): string | null {
   switch (event.type) {
     case "user_message": {
-      const text = nonEmpty(event.displayText) ?? nonEmpty(event.text);
+      const text = nonEmpty(userMessageTextWithReview(event));
       // An attachment's bytes do not travel; its name does, so the new model
       // knows the message had one (and an image-only message still replays).
       const attached = (event.attachments ?? [])
@@ -390,6 +429,7 @@ export function buildTranscriptReplayDocument(
   envelopes: readonly AgentChatEventEnvelope[],
   options?: TranscriptReplayOptions,
 ): TranscriptReplayDocument {
+  envelopes = envelopes.filter(isParentVisibleTranscriptEnvelope);
   const compact = options?.detail === "compact" || Boolean(options?.missedTurns);
   const render = compact ? compactEventText : eventText;
   // A compact line names its call's transcript sequence (`#n`) when the
@@ -432,6 +472,7 @@ export function buildTranscriptReplayDocument(
     else messages.push({ role, text });
   };
   let firstUserEntry: string | null = null;
+  let newestUserEntry: string | null = null;
   // The open assistant text entry in `current`, so the next chunk of the same
   // message joins it. ADE stores a streamed message as one row per 100 ms
   // flush; replayed row by row, one answer read as dozens of fragments.
@@ -547,6 +588,7 @@ export function buildTranscriptReplayDocument(
     openText = null;
     const entry = `[${roleLabel(event)}]\n${body}`;
     if (event.type === "user_message" && !turns.length && !current.length) firstUserEntry = entry;
+    if (event.type === "user_message") newestUserEntry = entry;
     current.push(entry);
     addMessageText(event.type === "user_message" ? "user" : "assistant", body);
   }
@@ -561,6 +603,7 @@ export function buildTranscriptReplayDocument(
     turnCount: turns.length,
     text,
     firstUserEntry,
+    newestUserEntry,
   };
 }
 
@@ -587,12 +630,77 @@ export function replayBudgetChars(contextWindowTokens: number | null | undefined
   return replayBudgetTokens(contextWindowTokens) * REPLAY_CHARS_PER_TOKEN;
 }
 
+/**
+ * The end of `text`, from the start of a line, in at most `maxChars`
+ * characters and `maxUtf8Bytes` bytes. Empty when no whole line fits.
+ */
+function newestLinesWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  let start = text.length;
+  let chars = 0;
+  let bytes = 0;
+  while (start > 0) {
+    // From before this line's own line end (`start - 1`).
+    const lineStart = start > 1 ? text.lastIndexOf("\n", start - 2) + 1 : 0;
+    const line = text.slice(lineStart, start);
+    chars += line.length;
+    bytes += Buffer.byteLength(line, "utf8");
+    if (chars > maxChars || bytes > maxUtf8Bytes) break;
+    start = lineStart;
+  }
+  return text.slice(start);
+}
+
+/** The start of `text` in at most `maxChars` characters and `maxUtf8Bytes` bytes, never half a character. */
+function startWithin(text: string, maxChars: number, maxUtf8Bytes: number): string {
+  if (text.length <= maxChars && Buffer.byteLength(text, "utf8") <= maxUtf8Bytes) return text;
+  return Buffer.from(text.slice(0, maxChars), "utf8").subarray(0, maxUtf8Bytes).toString("utf8").replace(/\uFFFD+$/, "");
+}
+
+/**
+ * The newest turn cut to fit: its message, then its last lines. A message that
+ * does not fit keeps its start, in half the room, so the end of the turn (often
+ * the question under a pasted log) stays too. Null when the turn opens with no
+ * message or there is no room.
+ */
+function shortenedNewestTurn(
+  document: TranscriptReplayDocument,
+  maxChars: number,
+  maxUtf8Bytes: number,
+): TranscriptReplayTurn | null {
+  const newest = document.turns[document.turns.length - 1];
+  const message = document.newestUserEntry;
+  if (!newest || !message || !newest.text.startsWith(message)) return null;
+  const marker = `\n${REPLAY_OMITTED_TURN_MIDDLE_MARKER}\n`;
+  const frame = `${document.header}\n\n${marker}`;
+  const chars = maxChars - frame.length;
+  const bytes = maxUtf8Bytes - Buffer.byteLength(frame, "utf8");
+  if (chars <= 0 || bytes <= 0) return null;
+  const whole = message.length <= chars && Buffer.byteLength(message, "utf8") <= bytes;
+  const start = whole ? message : startWithin(message, Math.floor(chars / 2), Math.floor(bytes / 2));
+  const end = newestLinesWithin(
+    newest.text.slice(start.length),
+    chars - start.length,
+    bytes - Buffer.byteLength(start, "utf8"),
+  );
+  return { text: `${start}${marker}${end.trimStart()}`.trimEnd() };
+}
+
 export function fitTranscriptReplayToBudget(
   document: TranscriptReplayDocument,
   maxChars: number,
+  /** A second limit, in bytes, for a provider that counts them. */
+  byteLimit?: ReplayByteLimit & {
+    /** Shorten a newest turn that is over the limits on its own, instead of leaving it out. */
+    shortenNewestTurn?: boolean;
+  },
 ): TranscriptReplayFit {
   const budget = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
-  if (document.text.length <= budget) {
+  const byteBudget = byteLimit?.maxUtf8Bytes ?? Infinity;
+  /** 0 with no byte limit: most replays never need the count. */
+  const bytesOf = (text: string): number => (byteLimit ? Buffer.byteLength(text, "utf8") : 0);
+  const fits = (text: string, share = 1): boolean =>
+    text.length <= Math.floor(budget / share) && bytesOf(text) <= byteBudget / share;
+  if (fits(document.text)) {
     return {
       text: document.text,
       turnCount: document.turnCount,
@@ -607,7 +715,7 @@ export function fitTranscriptReplayToBudget(
   const pinnedText = document.firstUserEntry
     ? `${document.firstUserEntry}\n\n${REPLAY_OMITTED_TURNS_MARKER}`
     : null;
-  let pin: TranscriptReplayTurn | null = pinnedText && pinnedText.length <= Math.floor(budget / 4)
+  let pin: TranscriptReplayTurn | null = pinnedText && fits(pinnedText, 4)
     ? { text: pinnedText }
     : null;
 
@@ -616,13 +724,20 @@ export function fitTranscriptReplayToBudget(
   // sending it anyway would overflow the target context window. With a pin the
   // first turn is left to it.
   const fitNewest = (lead: TranscriptReplayTurn[]): TranscriptReplayTurn[] => {
-    const fitted: TranscriptReplayTurn[] = [];
-    for (let index = document.turns.length - 1; index >= (lead.length ? 1 : 0); index -= 1) {
-      const turn = document.turns[index]!;
-      if (renderReplayDocument(document.header, [...lead, turn, ...fitted]).length > budget) break;
-      fitted.unshift(turn);
+    // Each turn adds one blank line and its text. Rebuilding the whole
+    // string for each candidate was quadratic on long imported chats.
+    const opening = renderReplayDocument(document.header, lead);
+    let chars = opening.length;
+    let bytes = bytesOf(opening);
+    let start = document.turns.length;
+    while (start > (lead.length ? 1 : 0)) {
+      const turn = document.turns[start - 1]!.text;
+      chars += 2 + turn.length;
+      bytes += 2 + bytesOf(turn);
+      if (chars > budget || bytes > byteBudget) break;
+      start--;
     }
-    return fitted;
+    return document.turns.slice(start);
   };
   let kept = fitNewest(pin ? [pin] : []);
   // The newest turn outranks the pin: when only it fits, the pin goes.
@@ -633,15 +748,28 @@ export function fitTranscriptReplayToBudget(
       pin = null;
     }
   }
+  if (!kept.length && byteLimit?.shortenNewestTurn) {
+    const shortened = shortenedNewestTurn(document, budget, byteBudget);
+    if (shortened) {
+      return {
+        text: renderReplayDocument(document.header, [shortened]),
+        turnCount: document.turnCount,
+        keptTurnCount: 1,
+        // Something was left out even when this is the only turn.
+        truncatedTurnCount: Math.max(1, document.turnCount - 1),
+        truncated: true,
+      };
+    }
+  }
   // The pin is part of a turn, not one: the counts are of whole turns.
   const keptTurnCount = kept.length;
-  if (pin && renderReplayDocument(document.header, [pin, ...kept]).length <= budget) kept.unshift(pin);
+  if (pin && fits(renderReplayDocument(document.header, [pin, ...kept]))) kept.unshift(pin);
 
   // With no turns retained the header alone is the bounded representation; when
   // even that does not fit there is nothing safe left to prefix.
   const text = kept.length
     ? renderReplayDocument(document.header, kept)
-    : document.header.length <= budget
+    : fits(document.header)
       ? document.header
       : "";
   const truncatedTurnCount = Math.max(0, document.turnCount - keptTurnCount);
@@ -657,17 +785,20 @@ export function fitTranscriptReplayToBudget(
 export function buildFittedTranscriptReplay(
   envelopes: readonly AgentChatEventEnvelope[],
   contextWindowTokens: number | null | undefined,
-  /** Optional provider wire cap; the effective budget is the lower of both limits. */
-  maxChars?: number,
+  /** Optional provider limit ({@link replayMaxCharsForProvider}); the replay stays under both it and the context window. */
+  providerLimit?: number | ReplayByteLimit,
   options?: TranscriptReplayOptions,
 ): TranscriptReplayFit {
   const contextBudget = replayBudgetChars(contextWindowTokens);
-  const budget = maxChars === undefined
-    ? contextBudget
-    : Math.min(contextBudget, maxChars);
+  const document = buildTranscriptReplayDocument(envelopes, options);
+  if (typeof providerLimit === "object") {
+    // Missed turns that do not all fit are never sent (the chat starts a new
+    // thread with the whole conversation), so they are never shortened.
+    return fitTranscriptReplayToBudget(document, contextBudget, { ...providerLimit, shortenNewestTurn: !options?.missedTurns });
+  }
   return fitTranscriptReplayToBudget(
-    buildTranscriptReplayDocument(envelopes, options),
-    budget,
+    document,
+    providerLimit === undefined ? contextBudget : Math.min(contextBudget, providerLimit),
   );
 }
 
@@ -691,7 +822,7 @@ export function envelopesAfterSequence(
     const sequence = envelope.sequence;
     if (typeof sequence !== "number") continue;
     const start = typeof envelope.sequenceStart === "number" ? envelope.sequenceStart : sequence;
-    if (anchor >= start && anchor <= sequence) return envelopes.slice(index + 1);
+    if (anchor >= start && anchor <= sequence) return envelopes.slice(index + 1).filter(isParentVisibleTranscriptEnvelope);
   }
   return null;
 }
@@ -755,6 +886,7 @@ export function sliceTranscriptThroughTurn(
   envelopes: readonly AgentChatEventEnvelope[],
   turnId: string,
 ): TranscriptForkPoint | null {
+  envelopes = envelopes.filter(isParentVisibleTranscriptEnvelope);
   const turnOf = (envelope: AgentChatEventEnvelope): string | null => {
     const id = (envelope.event as { turnId?: unknown }).turnId;
     return typeof id === "string" && id.length ? id : null;

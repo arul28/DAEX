@@ -11,6 +11,8 @@ import {
   APPLE_PLAN_OPTION_QUESTION_ID,
   APPLE_PLAN_REMEMBER_QUESTION_ID,
   APPLE_PLAN_REPLACED,
+  APPLE_PLAN_SEVERAL_APPS,
+  APPLE_PLAN_SIM_MODEL_QUESTION_ID,
   APPLE_PLAN_WAITING_LINE,
   APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
   APPLE_PLAN_SPEND_CONFIRM_VALUE,
@@ -24,6 +26,7 @@ import {
   type ApplePlanPeerMac,
   type ApplePlanPhysicalIphone,
   type ApplePlanPrefSlot,
+  type ApplePlanPrefSource,
   type ApplePlanRequestArgs,
   type AppleRequesterSurfaceKind,
   type AppleSpendConsentResource,
@@ -39,11 +42,23 @@ import {
   applePlanPriceKey,
   APPLE_PLAN_UNPRICED,
 } from "../../../shared/applePlan";
-import { isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
+import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
 import { quoteShellArg } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
+import { isForeignUncPath } from "../shared/utils";
+import {
+  DEVICE_PLACE_CLOUD_IPHONE,
+  DEVICE_PLACE_CLOUD_MAC,
+  DEVICE_PLACE_EXPO_GO,
+  DEVICE_PLACE_HERE,
+  devicePickPriceHolds,
+  machinePlace,
+  type DevicePickScope,
+} from "../../../shared/devicePicks";
+import type { DevicePickService, WherePlace } from "../devicePicks/devicePickService";
+import { borrowedCloudOff } from "../devicePicks/devicePlaces";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -56,8 +71,26 @@ import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
 import { appIconCheck } from "./appleReleasePreflight";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
+import {
+  applicationTargets,
+  iosBuildSetting,
+  iphoneApplicationTargets,
+  literalBundleId,
+  literalTeamId,
+  readXcodeProject,
+  releaseConfiguration,
+  type XcodeProjectFile,
+} from "./xcodeProjectFile";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
+import {
+  buildApplePlanSimulatorModel,
+  cardSimulatorModel,
+  newLaneSimulatorOptionIds,
+  saveSimulatorModelPick,
+  simulatorModelQuestion,
+  type AppleSimulatorModels,
+} from "./applePlanSimulatorLine";
 import { EXPO_NODE_REQUIREMENT } from "../expo/expoNodeRuntime";
 
 const execFileAsync = promisify(execFile);
@@ -117,6 +150,8 @@ export type RawCloudIphoneFact = {
   reason: string | null;
 };
 
+export type RawCloudMacFact = NonNullable<MobilePlanFacts["cloudMac"]>;
+
 export type RawAscFact = {
   connected: boolean;
   offHere?: boolean;
@@ -127,6 +162,7 @@ export type RawAscFact = {
   defaultTeamName?: string | null;
   role?: string | null;
   storage?: MobilePlanFacts["asc"]["storage"];
+  allowLocalAscLogin?: boolean;
   teams?: Array<{ id: string; name: string | null }>;
 };
 
@@ -141,17 +177,20 @@ export type ApplePlanResolverDeps = {
   probeHost?: (input: { laneId: string | null; minXcodeVersion: string | null }) => Promise<RawHostProbeResult>;
   probeFleet?: (input: { laneId: string | null; projectRoot: string | null }) => Promise<RawPeerMacFact[]>;
   probeCloudIphone?: (input: { chatSessionId: string | null; laneId?: string | null }) => Promise<RawCloudIphoneFact>;
+  /** The cloud Mac this chat can borrow, or null when none is on offer. */
+  probeCloudMac?: (input: { chatSessionId: string | null }) => Promise<RawCloudMacFact | null>;
   /** O(1) live human-hold check run outside cache so a human hold is never stale. */
   hasHumanCloudPhoneHold?: (input: { chatSessionId: string | null; laneId: string | null }) => boolean;
   probeAsc?: (input: { projectId: string; projectRoot: string | null }) => Promise<RawAscFact>;
   probePhysicalIphones?: PhysicalIphoneProbe;
   getAccountId?: () => string | null;
   checkExpoGo?: typeof checkExpoGoPhysicalCompatibility;
-  readChatIosOverride?: (chatSessionId: string) => string | null;
-  setChatIosOverride?: (
-    chatSessionId: string,
-    target: { kind: "here" } | { kind: "cloud" } | { kind: "machine"; machineKey: string; machineName: string },
-  ) => Promise<void> | void;
+  /**
+   * Where the person said iPhone work runs, and how to ask them. A preview or
+   * a test follows it and asks through it, so both share one card and one
+   * pick with everything else that uses an iPhone.
+   */
+  where?: Pick<DevicePickService, "resolve" | "ask" | "noteUse" | "isAutomationRun"> | null;
   requestChatInput?: CardRequestChatInput | null;
   /** Tells the chat's agent something in DAEX's words (a pick made after it moved on). */
   tellAgent?: ((chatSessionId: string, text: string) => Promise<void>) | null;
@@ -166,11 +205,20 @@ export type ApplePlanResolverDeps = {
     answers: Record<string, string[]>;
   }) => Promise<void> | void) | null;
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
-  lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null }) => Promise<AscAppRecordLookup>) | null;
+  lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null } & AscSigningQuestion) => Promise<AscAppRecordLookup>) | null;
   /** This machine's memory stress. A free local run is picked without a card only when it is "ok". */
   readMemoryStress?: (() => Promise<MachineMemoryStressLevel | null>) | null;
   /** This computer's Expo CLI sign-in; null when it can't be told. */
   readExpoAccount?: (() => { signedIn: boolean; username: string | null } | null) | null;
+  /**
+   * This Mac's installed simulator runtimes (with the models each runs) and
+   * the model this project's last lane device was made from, read for the
+   * plan's lane (never a guessed one). Null when it can't be read (not a Mac,
+   * no Xcode): the card then has no simulator line.
+   */
+  readSimulatorModels?: ((laneId: string) => Promise<AppleSimulatorModels | null>) | null;
+  /** Live read of this project's last-used simulator model, outside the runtime cache. */
+  readLastSimulatorModel?: (() => string | null) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -523,6 +571,22 @@ function appDisplayName(app: MobilePlanFacts["app"]): string {
   return base && base !== "." ? base : "your app";
 }
 
+const SHARED_FOLDER_NAME = /^(?:ios|iphone|apple|app|apps|client|mobile|native|packages|projects|src|xcode)$/i;
+
+/**
+ * The app a card's title names: its folder, with its parents while that name
+ * could be another app's too (`customer/ios`, not `ios`), up to the lane's root
+ * (null for a folder outside the lane).
+ */
+function appTitleName(appRoot: string, laneRoot: string | null): string | undefined {
+  const parts: string[] = [];
+  for (let dir = appRoot; dir !== laneRoot && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    parts.unshift(path.basename(dir));
+    if (!SHARED_FOLDER_NAME.test(parts[0]!)) break;
+  }
+  return parts.join("/") || undefined;
+}
+
 function pathFlags(appPath: string | null | undefined): string[] {
   return appPath && appPath.trim() ? ["--path", appPath.trim()] : [];
 }
@@ -531,6 +595,28 @@ function nativeProjectRootFlags(appRoot: string | null | undefined, explicitSubp
   if (!explicitSubpath || !explicitSubpath.trim()) return [];
   const root = appRoot?.trim();
   return root ? ["--project-root", root] : [];
+}
+
+function localTestProjectFlags(app: MobilePlanFacts["app"], effectiveProjectRoot?: string | null): string[] {
+  const rel = app.xcodeProjectPath?.trim();
+  if (!rel || path.isAbsolute(rel) || !/\.(?:xcodeproj|xcworkspace)$/u.test(rel)) return [];
+  if (rel.split(/[\\/]/).includes("..")) return [];
+  let projectArg = rel;
+  if (app.root) {
+    const resolved = path.resolve(app.root, rel);
+    if (!isPathInside(resolved, app.root)) return [];
+    const baseRoot = effectiveProjectRoot?.trim();
+    if (baseRoot && path.resolve(baseRoot) !== path.resolve(app.root)) {
+      if (!isPathInside(resolved, baseRoot)) return [];
+      const fromBase = path.relative(baseRoot, resolved).split(path.sep).join("/");
+      if (!fromBase || path.isAbsolute(fromBase) || fromBase.split("/").includes("..")) return [];
+      projectArg = fromBase;
+    }
+  }
+  const flags = ["--project", projectArg];
+  const scheme = app.xcodeScheme?.trim();
+  if (scheme) flags.push("--scheme", scheme);
+  return flags;
 }
 
 function isPhoneReady(device: ApplePlanPhysicalIphone): boolean {
@@ -699,7 +785,14 @@ function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
 }
 
 const TESTFLIGHT_COST = { kind: "free" as const, label: "Paid Apple account", outsideAccount: true, requiresSpendConsent: false };
-const TESTFLIGHT_EXPLAINER = "TestFlight: Apple’s app for test builds.";
+const TESTFLIGHT_EXPLAINER = "TestFlight is Apple’s app for test builds.";
+
+function formatOnMachineLabel(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "On your Mac";
+  if (/^(?:your\b|[^'\u2019]+['\u2019]s\b)/i.test(trimmed)) return `On ${trimmed}`;
+  return `On your ${trimmed}`;
+}
 
 function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   if (app.platformTargets.length === 0) return true;
@@ -713,18 +806,22 @@ function laneFlags(laneId: string | null | undefined): string[] {
 /** An option that isn't ready but can be: it has setup steps to show. */
 const settable = (option: MobilePlanOption) => Boolean(option.unavailable && option.setup?.length);
 
+function targetFlags(preference?: string): string[] {
+  return preference ? ["--target", preference] : [];
+}
+
 /**
  * Nothing can run yet, but something can be set up: the card still posts,
  * every row with its Set it up steps, and Check again plans afresh so a row
  * that's ready by then can be picked. The agent waits on it as on any card.
  */
-function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined): MobilePlanOption {
+function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined, preference?: string): MobilePlanOption {
   return {
     id: "check-again", label: "Check again",
     subtitle: "Looks again for what’s ready.",
     eta: "A few seconds",
     cost: { kind: "free", label: "Free", requiresSpendConsent: false }, recommended: false, caveats: [], requires: [],
-    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), "--ask"] }],
+    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), ...targetFlags(preference), "--ask"] }],
   };
 }
 
@@ -740,9 +837,10 @@ function previewOrTestSteps(input: {
   intent: "preview" | "test";
   app: MobilePlanFacts["app"];
   explicitSubpath: string | null;
+  workspaceRoot?: string | null;
   laneId?: string | null;
   workspaceCli: string[];
-  target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "peer" | "cloud-mac"; machineTarget: string; label: string; cli: string[] };
+  target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "cloud-mac"; label: string; cli: string[] } | { kind: "peer"; machineTarget: string; label: string; cli: string[] };
 }): MobilePlanOption["steps"] {
   const lFlags = laneFlags(input.laneId);
   const pFlags = pathFlags(input.explicitSubpath);
@@ -753,7 +851,11 @@ function previewOrTestSteps(input: {
   if (input.target.kind === "local") {
     const local = localSimulatorFlags(input.laneId);
     if (input.intent === "test") {
-      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, "--text"] }];
+      const projectFlags = localTestProjectFlags(
+        input.app,
+        nativeRootFlags.length > 0 ? input.app.root : input.workspaceRoot,
+      );
+      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, ...projectFlags, "--text"] }];
     }
     if (isExpo) {
       // A fresh app with no node_modules fails `deps_missing` without it.
@@ -771,25 +873,32 @@ function previewOrTestSteps(input: {
   }
 
   if (input.target.kind === "peer" || input.target.kind === "cloud-mac") {
-    const { machineTarget: machine, label, cli } = input.target;
+    const { label, cli } = input.target;
+    // This chat's own borrowed cloud Mac: made, or woken, by the first command that names it.
+    const machine = input.target.kind === "cloud-mac" ? ["cloud", "--os", "mac"] : [input.target.machineTarget];
     // A peer receives a work copy, with its own lane and absolute paths.
     // A trailing slash distinguishes an app folder from an Xcode container.
-    const peerProject = input.explicitSubpath ? ["--project", `${input.explicitSubpath}/`] : [];
+    const peerProject = input.explicitSubpath
+      ? ["--project", `${input.explicitSubpath.split(path.sep).join("/").replace(/\/+$/, "")}/`] : [];
     if (input.intent === "test") {
+      // The same project and scheme this computer would test, so the other Mac
+      // doesn't pick between several. A generated project (XcodeGen) may not be
+      // in the copy it receives: it gets the folder and makes its own.
+      const exact = input.app.xcodeGenSpec ? [] : localTestProjectFlags(input.app, input.workspaceRoot);
       return [
-        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", machine, ...peerProject, "--text"] },
+        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", ...machine, ...(exact.length ? exact : peerProject), "--text"] },
       ];
     }
     if (isExpo) {
       return [
         {
           label: isExpoGo ? `Preview in Expo Go on ${label}` : `Build and preview Expo dev client on ${label}`,
-          argv: [...cli, "expo", "preview", "--machine", machine, ...pFlags, "--text"],
+          argv: [...cli, "expo", "preview", "--machine", ...machine, ...pFlags, "--text"],
         },
       ];
     }
     return [
-      { label: `Build and launch on ${label}`, argv: [...cli, "apple", "launch", "--machine", machine, ...peerProject, "--open-drawer", "--text"] },
+      { label: `Build and launch on ${label}`, argv: [...cli, "apple", "launch", "--machine", ...machine, ...peerProject, "--open-drawer", "--text"] },
     ];
   }
 
@@ -838,18 +947,6 @@ function findMatchingOption(
     }
   }
   return null;
-}
-
-function isSavedFreeTarget(savedValue: string, peers: readonly ApplePlanPeerMac[]): boolean {
-  const lower = savedValue.trim().toLowerCase();
-  if (!lower) return false;
-  if (lower === "cloud" || lower === "ios@cloud" || lower === "cloud-iphone" || lower.startsWith("cloud-mac:")) {
-    return false;
-  }
-  const stripped = lower.replace(/^peer-mac:/, "").replace(/^machine:/, "").replace(/^ios@/, "");
-  const matchedPeer = peers.find((p) => p.machineKey.toLowerCase() === stripped || p.name.toLowerCase() === stripped);
-  if (matchedPeer?.isCloudMac) return false;
-  return true;
 }
 
 function savedTargetDisplayName(
@@ -976,15 +1073,18 @@ export function resolveMobilePlan(input: {
   eligibility?: CloudPhoneEligibilityFacts;
   /** The person asked to change a remembered choice: ask, even with one saved. */
   change?: boolean;
+  /** The request may post a card: the command that names an app keeps it. */
+  ask?: boolean;
+  /** An automation run: nobody is there to ask, so a preview or test takes the best place itself. */
+  automation?: boolean;
+  targetPreference?: string;
   now?: Date;
 }): MobilePlan {
   const now = input.now ?? new Date();
   const generatedAt = now.toISOString();
   const validUntil = new Date(now.getTime() + MOBILE_PLAN_VALIDITY_MS).toISOString();
   const { intent, facts } = input;
-  // An explicit null means detection already considered (or overrode) the saved app.
-  const explicitSubpath = input.explicitSubpath === undefined
-    ? facts.preferences.resolved.target_app?.value ?? null : input.explicitSubpath?.trim() || null;
+  const explicitSubpath = input.explicitSubpath?.trim() || null;
   const laneId = input.laneId?.trim() || null;
   // --workspace-root selects the checkout to copy here. --lane would name
   // a lane on the peer and suppress copying the inspected source entirely.
@@ -1035,7 +1135,7 @@ export function resolveMobilePlan(input: {
     }
 
     // Headless fallback is ALWAYS $0 or "stop" — NEVER quietly spends.
-    const fallbackOptionId = resolveFreeFallbackId(intent, normalizedOptions);
+    const fallbackOptionId = input.targetPreference && draft.mode === "ask" ? "stop" : resolveFreeFallbackId(intent, normalizedOptions);
     let chosen = draft.chosen ?? null;
     if (!chosen && draft.mode === "ask" && !finalFacts.surface.interactive) {
       chosen = {
@@ -1059,6 +1159,7 @@ export function resolveMobilePlan(input: {
       generatedAt,
       validUntil,
       intent,
+      ...(input.targetPreference ? { targetPreference: input.targetPreference } : {}),
       mode: draft.mode,
       why: draft.why,
       facts: finalFacts,
@@ -1094,28 +1195,39 @@ export function resolveMobilePlan(input: {
     });
   }
 
-  // 1. Monorepo multi-target disambiguation (unless user passed --path or saved target_app)
-  if (facts.app.stack === "monorepo-multi-target" && !explicitSubpath && facts.app.candidateTargets.length > 1) {
-    const options: MobilePlanOption[] = facts.app.candidateTargets.map((cand, idx) => ({
+  // 1. Several apps and none named: the agent's call, never a card. A person
+  // asked "Which app?" could not say "both", and read it as a limit on the task.
+  if (facts.app.stack === "monorepo-multi-target") {
+    const apps = facts.app.candidateTargets;
+    const options: MobilePlanOption[] = apps.map((cand) => ({
       id: `target:${cand.path}`,
-      label: `${cand.name} · Free`,
+      label: cand.name,
       subtitle: cand.path,
-      recommended: idx === 0,
+      recommended: false,
       cost: { kind: "free", label: "Free", requiresSpendConsent: false },
       caveats: [],
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, "--ask"],
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, ...targetFlags(input.targetPreference),
+          ...(input.change ? ["--change"] : []), ...(input.ask ? ["--ask"] : []), "--text"],
       }],
-      prefWrite: { slot: "target_app", value: cand.path, label: cand.name },
     }));
+    const message = `This repository has ${apps.length} apps: ${apps.map((cand) => cand.path).join(", ")}.`;
     return finalize({
-      mode: "ask",
-      why: "This workspace has multiple Apple apps — pick which one to target.",
+      mode: "block",
+      why: message,
       options,
-      rememberSlot: "target_app",
+      rememberSlot: null,
       supportsSpendConsent: false,
+      block: {
+        code: APPLE_PLAN_SEVERAL_APPS,
+        message,
+        nextSteps: [
+          "Choose the app from your task and plan again with --path <app>. Don't ask the person which app.",
+          "If the task covers more than one app, do this for each app, one at a time.",
+        ],
+      },
     });
   }
 
@@ -1134,7 +1246,15 @@ export function resolveMobilePlan(input: {
     return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
       block: { code: "missing_xcode_project", message, nextSteps: [] } });
   }
-  const wakeableCloudMacs = facts.fleet.peers.filter((p) => p.isCloudMac && (p.online || p.wakeable));
+  // DAEX lists what it can launch or test from this file: with none readable
+  // the run would only fail later, on every computer.
+  if (facts.app.xcodeProjectUnreadable && !facts.app.xcodeGenSpec && (intent === "preview" || intent === "test")
+    && facts.app.stack !== "expo-go-compatible" && facts.app.stack !== "native-expo") {
+    const name = facts.app.xcodeProjectPath ? path.posix.basename(facts.app.xcodeProjectPath) : "The Xcode project";
+    const message = `${name} can't be read. Its project.pbxproj may be cut off or hold a merge conflict.`;
+    return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+      block: { code: "unreadable_xcode_project", message, nextSteps: ["Fix project.pbxproj (look for <<<<<<< lines) so Xcode opens the project, then plan again."] } });
+  }
   const localReady = isLocalMacReady(facts.host.readiness);
   const canArchive = localReady || facts.host.readiness === "no-runtime";
   const capsCaveats = capabilityCaveats(facts.app);
@@ -1191,6 +1311,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "local" },
@@ -1213,7 +1334,9 @@ export function resolveMobilePlan(input: {
         needs: macNeeds(intent, place, false),
         recommended: !off && lead(),
         cost: { kind: "free", label: "Free", requiresSpendConsent: false },
-        caveats: peer.xcodeMeetsProject ? capsCaveats : [...capsCaveats, `Verify Xcode version on ${peer.name}.`],
+        // A known too-old Xcode makes the row unavailable (peerUnavailable); an
+        // unknown version is no reason to warn: the build says so if it fails.
+        caveats: capsCaveats,
         requires: [],
         machineKey: peer.machineKey,
         ...(off ? off : {}),
@@ -1221,6 +1344,7 @@ export function resolveMobilePlan(input: {
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
           target: { kind: "peer", cli: peerCli, machineTarget, label: peer.name },
@@ -1289,39 +1413,38 @@ export function resolveMobilePlan(input: {
       });
     }
 
-    for (const cloudMac of wakeableCloudMacs) {
-      const machineTarget = cloudMac.machineKey;
-      const name = wakeableCloudMacs.length > 1 ? `${BRAND.CLOUD_NAME} Mac (${cloudMac.name})` : `${BRAND.CLOUD_NAME} Mac`;
+    // A Mac of this chat's own, made for it when picked. Another lane's cloud
+    // Mac is that lane's: its files and its bill are not this chat's to use.
+    const cloudMac = facts.cloudMac;
+    if (cloudMac && !facts.host.isCloudHost) {
+      const name = `${BRAND.CLOUD_NAME} Mac`;
+      const off = borrowedCloudOff(cloudMac);
       options.push({
-        id: `cloud-mac:${cloudMac.machineKey}`,
-        machineKey: cloudMac.machineKey,
+        id: DEVICE_PLACE_CLOUD_MAC,
         label: name,
         subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
-        eta: peerEta(cloudMac, intent),
-        needs: [cloudMac.billingNote ?? "Uses credits while it runs.", "Stops billing once it sleeps."],
-        recommended: lead(),
+        eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
+        needs: [`${BRAND.NAME} starts one just for this chat.`, "It uses credits while it runs.", "It stops by itself when it’s idle."],
+        recommended: !off && lead(),
         cost: {
           kind: "credits",
-          label: cloudMac.billingNote ?? "Uses credits",
+          label: cloudMac.rateLabel ?? "Uses credits",
           ratePerMin: cloudMac.ratePerMin,
           requiresSpendConsent: true,
         },
-        caveats: cloudMac.sleeping ? [...capsCaveats, "This computer is asleep — waking bills hours while it runs."] : capsCaveats,
+        ...(off ?? {}),
+        caveats: capsCaveats,
         requires: [],
         steps: previewOrTestSteps({
           intent,
           app: facts.app,
           explicitSubpath,
+          workspaceRoot: input.workspaceRoot,
           laneId,
           workspaceCli: peerCli,
-          target: { kind: "cloud-mac", cli: peerCli, machineTarget, label: cloudMac.name },
+          target: { kind: "cloud-mac", cli: peerCli, label: name },
         }),
-        prefWrite: {
-          slot: "sim_target",
-          value: `cloud-mac:${cloudMac.machineKey}`,
-          label: cloudMac.name,
-          spendResource: "cloud_mac",
-        },
+        prefWrite: { slot: "sim_target", value: DEVICE_PLACE_CLOUD_MAC, label: name, spendResource: "cloud_mac" },
       });
     }
 
@@ -1329,7 +1452,7 @@ export function resolveMobilePlan(input: {
     // Nothing usable yet, but something can be set up: the card shows how.
     if (available.length === 0 && options.some(settable)) {
       return finalize({
-        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: "sim_target", supportsSpendConsent: false,
       });
     }
@@ -1381,130 +1504,73 @@ export function resolveMobilePlan(input: {
     }
 
     const supportsSpendConsent = available.some((o) => o.cost.requiresSpendConsent);
-    // The person asked to change their remembered choice: show the card.
-    if (input.change) {
-      return finalize({ mode: "ask", why: "Choose where to run your app.", options, rememberSlot: "sim_target", supportsSpendConsent });
-    }
-
-    // Evaluate saved preference (chat override > lane default > project default)
-    const savedPref = facts.preferences.resolved.sim_target;
-    if (savedPref) {
-      const matched = findMatchingOption(available, savedPref.value);
-      if (matched) {
-        const ordered = [matched, ...options.filter((o) => o.id !== matched.id)].map((o) => ({ ...o, recommended: o.id === matched.id }));
-        // A remembered paid choice is reused at the price the person agreed
-        // to; any other price is a new choice, asked on a new card.
-        const price = applePlanPriceKey(matched.cost);
-        if (!price || (price !== APPLE_PLAN_UNPRICED && savedPref.price === price)) {
-          return finalize({
-            mode: "auto",
-            why: `Using your saved choice: ${matched.label}.`,
-            options: ordered,
-            chosen: { optionId: matched.id, source: "saved-pref" },
-            rememberSlot: "sim_target",
-            supportsSpendConsent,
-          });
-        }
-        return finalize({
-          mode: "ask",
-          why: savedPref.price
-            ? `The price of ${matched.label} changed since the person chose it. Ask again.`
-            : `Confirm before spending credits on ${matched.label}.`,
-          options: ordered,
-          rememberSlot: "sim_target",
-          supportsSpendConsent: true,
-        });
-      }
-
-      // Saved choice is NOT currently available (e.g. saved free Mac went offline)!
-      const savedPrefRecord = facts.preferences.laneDefaults.sim_target ?? facts.preferences.projectDefaults.sim_target;
-      const missingName = savedTargetDisplayName(savedPref.value, savedPrefRecord?.label, facts.fleet.peers);
-      const notice = `${missingName} is offline.`;
-
-      if (isSavedFreeTarget(savedPref.value, facts.fleet.peers)) {
-        const freeOptions = available.filter((o) => o.cost.kind === "free" && !o.cost.requiresSpendConsent);
-        // A lone free fallback runs on its own, but not onto this Mac while
-        // it is low on memory.
-        if (freeOptions.length === 1 && freeOptions[0]!.id !== "expo-go-phone" && !(freeOptions[0]!.id === "local-mac" && hostMemoryTight(facts.host))) {
-          const fallbackFree = freeOptions[0]!;
-          return finalize({
-            mode: "auto",
-            why: `${missingName} is offline, so I switched to ${fallbackFree.label} (free).`,
-            options: [fallbackFree, ...options.filter((o) => o.id !== fallbackFree.id)].map((o) => ({ ...o, recommended: o.id === fallbackFree.id })),
-            chosen: { optionId: fallbackFree.id, source: "auto" },
-            rememberSlot: "sim_target",
-            supportsSpendConsent,
-            offlineFallbackNotice: notice,
-          });
-        }
-        // Multiple free Macs or ONLY paid Cloud options left -> NEVER auto-spend; ask cleanly!
-        return finalize({
-          mode: "ask",
-          why: freeOptions.length > 1 || freeOptions[0]?.id === "local-mac"
-            ? `${missingName} is offline — pick another Mac to use.`
-            : `${missingName} is offline. Use ${BRAND.CLOUD_NAME} credits instead?`,
-          options,
-          rememberSlot: "sim_target",
-          supportsSpendConsent,
-          offlineFallbackNotice: notice,
-        });
-      }
-    }
-
-    // No saved preference -> obvious free zero-surprise path runs automatically; anything with a real decision or credit cost asks!
-    const readyFreeMacs = available.filter((o) => o.id === "local-mac" || o.id.startsWith("peer-mac:"));
-    // This Mac is the obvious pick only while it has room: under memory
-    // pressure a simulator build makes it worse, so the person chooses.
-    if (localReady && hostMemoryTight(facts.host)) {
-      return finalize({
-        mode: "ask",
-        why: `${facts.host.machineName || "This Mac"} is low on memory. Choose where to run your app.`,
-        options,
-        rememberSlot: "sim_target",
-        supportsSpendConsent,
-      });
-    }
-    if (localReady) {
-      const localOpt = options[0]!;
-      return finalize({
-        mode: "auto",
-        why: `Running on ${facts.host.machineName || "this Mac"} (free).`,
-        options,
-        chosen: { optionId: localOpt.id, source: "auto" },
-        rememberSlot: "sim_target",
-        supportsSpendConsent: false,
-      });
-    }
-
-    if (readyFreeMacs.length === 1) {
-      const peerOpt = readyFreeMacs[0]!;
-      return finalize({
-        mode: "auto",
-        why: `Running on ${peerOpt.label} (free).`,
-        options,
-        chosen: { optionId: peerOpt.id, source: "auto" },
-        rememberSlot: "sim_target",
-        supportsSpendConsent,
-      });
-    }
-
-    if (readyFreeMacs.length > 1) {
-      return finalize({
-        mode: "ask",
-        why: intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app.",
-        options,
-        rememberSlot: "sim_target",
-        supportsSpendConsent,
-      });
-    }
-
-    // Only credit-spending options (or Expo Go) exist -> ALWAYS ask!
-    return finalize({
-      mode: "ask",
-      why: `No ready Mac is online. Run on ${BRAND.CLOUD_NAME} instead?`,
-      options,
+    const settle = (draft: { mode: "auto" | "ask"; why: string; top?: MobilePlanOption | null; source?: MobilePlanChosen["source"]; notice?: string }): MobilePlan => finalize({
+      mode: draft.mode,
+      why: draft.why,
+      options: draft.top
+        ? [draft.top, ...options.filter((option) => option !== draft.top)].map((option) => ({ ...option, recommended: option === draft.top }))
+        : options,
+      ...(draft.mode === "auto" && draft.top ? { chosen: { optionId: draft.top.id, source: draft.source ?? "auto" } } : {}),
       rememberSlot: "sim_target",
       supportsSpendConsent,
+      ...(draft.notice ? { offlineFallbackNotice: draft.notice } : {}),
+    });
+    const named = (value: string): MobilePlanOption | null => {
+      const wanted = value.trim().toLowerCase();
+      const matches = options.filter((option) => wanted === "here" ? option.id === "local-mac"
+        : wanted === "cloud" ? option.id === "cloud-iphone"
+          : [option.machineKey, option.label, option.id].some((name) => name?.toLowerCase() === wanted));
+      return matches.length === 1 ? matches[0]! : null;
+    };
+    const target = input.targetPreference ? named(input.targetPreference) : null;
+    const aimed = target && !target.unavailable ? target : null;
+    const runnable = available.filter((option) => option.id !== "expo-go-phone");
+    const localOpt = available.find((option) => option.id === "local-mac") ?? null;
+    const savedPref = facts.preferences.resolved.sim_target;
+    const saved = savedPref ? findMatchingOption(available, savedPref.value) : null;
+
+    // Nobody is there to ask: the person's pick if it can run, else the best place there is.
+    if (input.automation && runnable.length) {
+      const top = saved ?? aimed ?? localOpt ?? runnable.find((option) => option.cost.kind === "free") ?? runnable[0]!;
+      return settle({ mode: "auto", why: `Running on ${top.label}.`, top, source: saved ? "saved-pref" : "auto" });
+    }
+    // The person asked to change their pick: show the card.
+    if (input.change) return settle({ mode: "ask", why: "Choose where to run your app.", top: aimed });
+
+    // The person's pick, wherever they kept it. Nothing else is chosen for
+    // them while it can't be used: the card says what is wrong with it.
+    if (savedPref) {
+      const pickName = savedTargetDisplayName(savedPref.value, savedPref.label ?? null, facts.fleet.peers);
+      if (saved) {
+        const price = applePlanPriceKey(saved.cost);
+        // One yes covers this place until its price goes up.
+        if (!price || (price !== APPLE_PLAN_UNPRICED && devicePickPriceHolds(savedPref.price, price))) {
+          const elsewhere = input.targetPreference && target !== saved
+            ? ` The person picked it, so it runs there and not on ${target?.label ?? input.targetPreference}. If it can't do this, ask them to change it: plan again with --ask --change --why "<reason>".` : "";
+          return settle({ mode: "auto", why: `Using the person's pick: ${saved.label}.${elsewhere}`, top: saved, source: "saved-pref" });
+        }
+        const notice = savedPref.price ? `The price of ${saved.label} changed.` : `${saved.label} uses credits.`;
+        return settle({ mode: "ask", why: `${notice} Ask the person again.`, top: saved, notice });
+      }
+      const off = findMatchingOption(options, savedPref.value)?.unavailable;
+      const notice = off ? `${pickName} isn’t available now (${off.toLowerCase()}).` : `${pickName} isn’t available for this.`;
+      return settle({ mode: "ask", why: `${notice} Ask the person where to run it.`, top: aimed, notice });
+    }
+
+    // Nothing picked. This Mac is the obvious place while it has room: under
+    // memory pressure a simulator build makes it worse, so the person chooses.
+    if (localOpt && !hostMemoryTight(facts.host) && (!input.targetPreference || target === localOpt)) {
+      return settle({ mode: "auto", why: `Running on ${localOpt.label} (free).`, top: localOpt });
+    }
+    // Any other place, another of the person's own computers included, is theirs to give.
+    return settle({
+      mode: "ask",
+      why: localOpt && hostMemoryTight(facts.host)
+        ? `${localOpt.label} is low on memory. Choose where to run your app.`
+        : intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app.",
+      top: aimed,
+      ...(input.targetPreference && !aimed
+        ? { notice: `${target?.label ?? input.targetPreference} isn’t available for this${target?.unavailable ? ` (${target.unavailable.toLowerCase()})` : ""}.` } : {}),
     });
   }
 
@@ -1647,6 +1713,48 @@ export function resolveMobilePlan(input: {
       if (expoGo) options.push(expoGo);
     }
 
+    // Watch it in DAEX Mobile: the app runs on this Mac's simulator and the
+    // phone streams it live (touch works). Nothing installs, any app, free.
+    if (phone && iosApp && facts.host.platform === "darwin") {
+      const label = `Stream to ${BRAND.NAME} Mobile`;
+      const steps = previewOrTestSteps({
+        intent: "preview", app, explicitSubpath, workspaceRoot: input.workspaceRoot, laneId,
+        workspaceCli: peerCli, target: { kind: "local" },
+      }).map((step) => ({ ...step, argv: [...step.argv.filter((arg) => arg !== "--text"), "--watch-on-phone", "--text"] }));
+      options.push({
+        id: "watch-in-mobile",
+        label,
+        subtitle: "Live from your Mac. Nothing to install.",
+        needs: [
+          `Your Mac’s simulator, streamed to ${BRAND.NAME} on your iPhone.`,
+          "Tap and type on it like a phone.",
+          "Camera and haptics act like a simulator.",
+          "Keep your Mac on while you watch.",
+        ],
+        // Read on the phone itself: it opens right here.
+        onPhone: {
+          label: "Stream it here",
+          subtitle: "Live from your Mac. Nothing to install.",
+          needs: [
+            "Your Mac’s simulator, streamed here.",
+            "Tap and type on it like a phone.",
+            "Camera and haptics act like a simulator.",
+            "Keep your Mac on while you watch.",
+          ],
+        },
+        eta: facts.host.hasLaneSimulator ? "About 1 min" : "2–4 min",
+        cost: free,
+        recommended: false,
+        caveats: capsCaveats,
+        requires: [],
+        ...(needsLane
+          ?? (localReady ? null : { unavailable: "No simulator here", setup: ["Install Xcode and an iPhone simulator.", "Then ask me again."] })
+          ?? {}),
+        steps,
+        prefWrite: { slot, value: "watch-in-mobile", label },
+      });
+    }
+
     // TestFlight: Apple's own app. Needs the person's paid Apple account;
     // without it, picking it leads to connecting that account first.
     if (iosApp) {
@@ -1703,7 +1811,7 @@ export function resolveMobilePlan(input: {
     if (!available.length && options.some(settable)) {
       return finalize({
         mode: "ask", why: [...notices, SETUP_ONLY_WHY].join(" "),
-        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath, input.targetPreference)],
         rememberSlot: slot, supportsSpendConsent: false,
       });
     }
@@ -1815,6 +1923,22 @@ export function resolveMobilePlan(input: {
         ]),
       });
   }
+  // The Team ID Xcode signs with: the project's own, else the one Apple has
+  // for the App Store Connect team that uploads.
+  const developerTeams = facts.asc.developerTeams ?? {};
+  const signingTeam = facts.asc.appRecordTeamId ? developerTeams[facts.asc.appRecordTeamId] : Object.values(developerTeams)[0];
+  const appleAnswered = facts.asc.appRecord === "found" || facts.asc.appRecord === "missing";
+  if (connected && facts.app.release?.developmentTeam === null && appleAnswered) {
+    checklist.push(signingTeam
+      ? { id: "signing-team", label: `Signs with Apple team ${signingTeam.id}`, ok: true }
+      : {
+        id: "signing-team", label: "No Apple team set for signing.", ok: false, fixLabel: "Fix it for me",
+        fixOptionId: fix("fix-signing-team", "signing-team", "Set the Apple team that signs", [planShipAgain], [
+          `The project names no team and Apple's answer had none. ${facts.asc.appRecord === "missing" ? "Create the app first: that gives its bundle ID a team, and the next check finds it. Otherwise ask" : "Ask"} `
+            + `the person for their ten-character Team ID (developer.apple.com › Membership), then set ${expoApp ? "expo.ios.appleTeamId in app.json" : "DEVELOPMENT_TEAM on each target"}. Never guess one or reuse another project's.`,
+        ]),
+      });
+  }
   if (connected && bundleOk && facts.asc.appRecord) {
     const record = facts.asc.appRecord;
     // Several teams: the team this record was read for, by name.
@@ -1825,7 +1949,13 @@ export function resolveMobilePlan(input: {
       : record === "missing"
         ? {
           id: "app-record", label: "App isn’t in App Store Connect yet.", ok: false, fixLabel: "Set it up for me",
-          fixOptionId: fix("fix-asc-app", "app-record", "Create the app in App Store Connect", [
+          // Creating the app needs the computer's own asc login, which only the person can turn on.
+          fixOptionId: facts.asc.allowLocalAscLogin === false ? fix("fix-asc-app", "app-record", "Allow local asc login, then create the app", [planShipAgain], [
+            `Nothing can be created yet: "Use this ${facts.host.platform === "darwin" ? "Mac" : "computer"}'s local asc login" is off, and only the person can turn it on. `
+              + "Give them this link, daex://settings/integrations.appstore (Settings › Integrations › App Store Connect), and wait for them. "
+              + "Then plan again: this line's fix creates the app.",
+            "Or they can create the app themselves at appstoreconnect.apple.com › Apps › +.",
+          ]) : fix("fix-asc-app", "app-record", "Create the app in App Store Connect", [
             // The web session creates under whichever team it has selected: with several, check it first.
             ...(recordTeamName ? [{ label: `Check the Apple web session is on ${recordTeamName}`, argv: ["daex", "asc", "web", "auth", "status"] }] : []),
             { label: `Create the App Store Connect app record for ${bundleId}`, argv: ["daex", "asc", "web", "apps", "create", "--name", appName, "--bundle-id", bundleId!, "--sku", bundleId!.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 40)] },
@@ -1881,6 +2011,9 @@ export function resolveMobilePlan(input: {
   if (blocked) caveats.unshift("Not while any readiness line is open: nothing uploads until every line is ok.");
   if (facts.app.existingTooling.easJson) caveats.push("Found eas.json. This release uses App Store Connect directly.");
   if (facts.app.existingTooling.matchfile) caveats.push("Found a Fastlane Matchfile in this repository.");
+  for (const id of facts.asc.appGroupsOff ?? []) {
+    caveats.push(`${id} uses App Groups, but App Groups is off for it at Apple. The upload may fail to sign; turn it on for that ID (developer.apple.com › Identifiers).`);
+  }
   // The cloud release runner shares the XcodeGen step with the unsigned
   // builder. A Mac release still needs an existing project or workspace.
   const destinations: Array<{ id: string; name: string; machine: string | null; machineKey: string | null; off: { unavailable: string; setup: string[] } | null }> = [
@@ -1923,16 +2056,18 @@ export function resolveMobilePlan(input: {
           : record === "key-refused"
             ? { unavailable: "Key refused", setup: ["Open Settings › Integrations.", "Reconnect App Store Connect.", "Then ask me again."] }
             : { unavailable: "Couldn’t check", setup: ["Couldn’t reach App Store Connect.", "Then ask me again."] };
+      const developerTeam = signTeam ? developerTeams[signTeam] : undefined;
       const argv = [
-        ...(machine ? peerCli : ["daex"]), "apple", "release",
+        ...(machine ? peerCli : ["daex"]), "apple", "release", "--upload",
         ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
-        ...(!cloud && team.id ? ["--team", team.id] : []), "--text",
+        ...(!cloud && team.id ? ["--team", team.id] : []),
+        ...(developerTeam ? ["--team-id", developerTeam.id] : []), "--text",
       ];
       shipOptions.push({
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
-        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : `On your ${name}`,
+        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : formatOnMachineLabel(name),
         subtitle: cloud
           ? "Builds in the cloud."
           : "Builds and uploads. Keep it on.",
@@ -1948,6 +2083,8 @@ export function resolveMobilePlan(input: {
         ...(destination.machineKey ? { machineKey: destination.machineKey } : {}),
         ...(destination.off ?? teamOff ?? recordOff ?? {}),
         caveats: [...caveats, ...(cloudBuilder && !cloudAllowed ? [cloudNote] : []),
+          ...(developerTeam?.source === "app-id-prefix"
+            ? [`Team ID ${developerTeam.id} is the bundle ID's App ID prefix. On an older Apple account the two can differ: check developer.apple.com › Membership if signing finds no such team.`] : []),
           ...(machine && !cloud ? ["Verify the selected App Store Connect key is available on the destination Mac."] : [])],
         requires: ["Apple Developer signing and App Store Connect upload access"],
         steps: [{ label: `Archive, sign and upload to TestFlight with ${teamLabel}`, argv }],
@@ -2007,6 +2144,15 @@ export function resolveMobilePlan(input: {
 
 /* ───────────────────────── Non-Technical Question Card Builder ───────────────────────── */
 
+/** The title when the agent chose the app: it names that app, so a wrong one is caught on the card. */
+const NAMED_QUESTION_BY_INTENT: Record<MobilePlanIntent, (app: string) => string> = {
+  preview: (app) => `Where should I open the ${app} app?`,
+  "my-iphone": (app) => `How do you want to test the ${app} app?`,
+  share: (app) => `How do you want to share the ${app} app?`,
+  ship: (app) => `Send the ${app} app to TestFlight`,
+  test: (app) => `Where should I test the ${app} app?`,
+};
+
 const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   preview: "Where should I open your app?",
   "my-iphone": "How do you want to test the app on your phone?",
@@ -2047,9 +2193,11 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
 }
 
 export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetadata {
-  const question = plan.facts.app.stack === "monorepo-multi-target" && plan.options.every((o) => o.id.startsWith("target:"))
-    ? "Which app should I work on?"
-    : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const { appName } = plan;
+  const question = appName ? NAMED_QUESTION_BY_INTENT[plan.intent](appName) : QUESTION_TITLE_BY_INTENT[plan.intent];
+  const questionNarrow = appName
+    ? question.replace(`the ${appName} app`, () => appName) : QUESTION_NARROW_BY_INTENT[plan.intent];
+  const simulatorModel = cardSimulatorModel(plan);
   // No note under the question: a reason (a Mac offline, a changed price)
   // lives on its own row, as that row's status and setup steps.
   return {
@@ -2057,8 +2205,8 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     planId: plan.planId,
     intent: plan.intent,
     question,
-    ...(question === QUESTION_TITLE_BY_INTENT[plan.intent] && QUESTION_NARROW_BY_INTENT[plan.intent]
-      ? { questionNarrow: QUESTION_NARROW_BY_INTENT[plan.intent] } : {}),
+    ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(plan.explainer ? { explainer: plan.explainer } : {}),
     ...(plan.checklist?.length
       ? {
@@ -2074,6 +2222,7 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     canRemember: plan.remember.supportsLaneDefault,
     rememberScopeLabel: plan.remember.defaultScope === "lane" ? "Use this next time" : "Use this next time in this project",
     defaultSpendCapMinutes: APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
+    ...(simulatorModel ? { simulatorModel } : {}),
   };
 }
 
@@ -2082,6 +2231,7 @@ function receiptAction(intent: MobilePlanIntent, option: MobilePlanOption): stri
   if (option.id === "appdrop") return "Making an install link";
   if (option.id.includes("testflight")) return "Sending to TestFlight";
   if (option.id === "expo-go-phone") return "Opening in Expo Go";
+  if (option.id === "watch-in-mobile") return `Streaming to ${BRAND.NAME} Mobile`;
   if (intent === "ship") return `Sending to TestFlight ${option.label.replace(/^On /, "from ").replace(/^In /, "from ")}`;
   if (intent === "test") return `Running tests on ${option.label}`;
   if (intent === "my-iphone") return `Installing on ${option.label}`;
@@ -2097,12 +2247,15 @@ export function buildApplePlanReceiptMetadata(plan: MobilePlan): ApplePlanCardMe
   const option = plan.chosen ? plan.options.find((o) => o.id === plan.chosen!.optionId) ?? null : null;
   if (!option || (plan.chosen?.source !== "saved-pref" && plan.chosen?.source !== "auto")) return null;
   const price = option.cost.kind === "credits" ? option.cost.label : null;
-  const card = buildApplePlanCardMetadata(plan);
+  // A new lane device is made: the receipt names the model it will be.
+  const line = cardSimulatorModel(plan);
+  const model = line?.optionIds.includes(option.id) ? line.current?.label ?? null : null;
+  const { simulatorModel: _line, ...card } = buildApplePlanCardMetadata(plan);
   return {
     ...card,
     options: [cardOption(option)],
     canRemember: false,
-    receipt: [receiptAction(plan.intent, option), price].filter(Boolean).join(" · "),
+    receipt: [receiptAction(plan.intent, option), plan.appName, model, price].filter(Boolean).join(" · "),
   };
 }
 
@@ -2160,34 +2313,98 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack, bundl
   return readNativeReleaseFacts(appRoot, bundleId);
 }
 
+/** The app target that ships as `bundleId`, or the project's only iPhone app when no ID is known. */
+function releaseAppTarget(project: XcodeProjectFile, bundleId: string | null) {
+  const apps = applicationTargets(project);
+  const settingsOf = (target: (typeof apps)[number]) => releaseConfiguration(target)?.settings ?? {};
+  if (bundleId) return apps.find((target) => iosBuildSetting(settingsOf(target), "PRODUCT_BUNDLE_IDENTIFIER") === bundleId) ?? null;
+  const iphone = iphoneApplicationTargets(project);
+  return iphone.length === 1 ? iphone[0]! : null;
+}
+
+/** A path build setting (`INFOPLIST_FILE`, `CODE_SIGN_ENTITLEMENTS`) on disk; null when a variable hides it or it is on another computer. */
+function settingPath(projectDir: string, value: string): string | null {
+  const file = value.replace(/^\$[({](?:SRCROOT|PROJECT_DIR)[)}]\//, "");
+  return file.includes("$") || isForeignUncPath(projectDir, file) ? null : path.resolve(projectDir, file);
+}
+
 /**
  * Whether the app's own target (by its bundle ID) declares Apple's encryption
  * answer, in its build settings or its Info.plist: a sibling target's answer
  * is not the release's. Null when the target or its plist can't be read.
  */
-async function appTargetDeclaresEncryption(files: string[], bundleId: string, inheritable: boolean): Promise<boolean | null> {
-  // Missing from the target and its plist: no answer, unless an .xcconfig may hand it down (unknown then).
-  const missing = inheritable ? null : false;
-  for (const file of files.filter((name) => path.basename(name) === "project.pbxproj")) {
-    const text = await fs.promises.readFile(file, "utf8").catch(() => "");
-    const blocks = [...text.matchAll(/buildSettings = \{([^}]*)\};\s*name = "?([^";]+)"?;/g)]
-      .map((match) => ({ settings: match[1]!, name: match[2]! }))
-      .filter((block) => new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?${bundleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"?;`).test(block.settings));
-    if (!blocks.length) continue;
-    const release = blocks.filter((block) => /release/i.test(block.name));
-    const projectDir = path.dirname(path.dirname(file));
-    for (const block of release.length ? release : blocks) {
-      if (/ITSAppUsesNonExemptEncryption/.test(block.settings)) continue;
-      const plist = block.settings.match(/INFOPLIST_FILE = "?([^";]+)"?;/)?.[1]?.replace(/^\$[({]SRCROOT[)}]\//, "");
-      if (!plist) return missing;
-      if (plist.includes("$")) return null;
-      const plistText = await fs.promises.readFile(path.resolve(projectDir, plist), "utf8").catch(() => null);
-      if (plistText == null) return null;
-      if (!/ITSAppUsesNonExemptEncryption/.test(plistText)) return missing;
-    }
-    return true;
+async function appTargetDeclaresEncryption(projects: DiskProject[], bundleId: string, inheritable: boolean): Promise<boolean | null> {
+  for (const { dir, project } of projects) {
+    const target = releaseAppTarget(project, bundleId);
+    const configuration = target ? releaseConfiguration(target) : null;
+    if (!configuration) continue;
+    if (Object.entries(configuration.settings).some(([key, value]) => /ITSAppUsesNonExemptEncryption/.test(key) && value)) return true;
+    // Missing from the target and its plist: no answer, unless an .xcconfig may hand it down (unknown then).
+    const missing = inheritable || configuration.unreadConfigFile ? null : false;
+    const plist = iosBuildSetting(configuration.settings, "INFOPLIST_FILE");
+    if (!plist) return missing;
+    const file = settingPath(dir, plist);
+    const text = file ? await fs.promises.readFile(file, "utf8").catch(() => null) : null;
+    if (text == null) return null;
+    return /ITSAppUsesNonExemptEncryption/.test(text) ? true : missing;
   }
   return null;
+}
+
+type DiskProject = { dir: string; project: XcodeProjectFile };
+
+/** Every Xcode project under `root` this can read, dependency folders skipped. */
+async function readDiskProjects(root: string): Promise<DiskProject[]> {
+  const files = await findReleaseFiles(root, (name) => name === "project.pbxproj");
+  return files.flatMap((file) => {
+    const container = path.dirname(file);
+    const project = readXcodeProject(container);
+    return project ? [{ dir: path.dirname(container), project }] : [];
+  });
+}
+
+/**
+ * What signing the app needs, read from the project each time (Windows too):
+ * its Developer Team ID, and the bundle IDs of the targets that use App
+ * Groups. `team` is null when the project names none, and undefined when
+ * something here can't show it (an app.config, an .xcconfig out of the repo).
+ */
+async function readSigningFacts(appRoot: string, stack: AppleAppStack, bundleId: string | null): Promise<{ team: string | null | undefined; appGroupBundleIds: string[] }> {
+  const expo = stack === "expo-go-compatible" || stack === "native-expo";
+  const projects = await readDiskProjects(appRoot);
+  const appGroupBundleIds = new Set<string>();
+  let team: string | null | undefined;
+  for (const { dir, project } of projects) {
+    const app = releaseAppTarget(project, bundleId);
+    if (!app) continue;
+    const configuration = releaseConfiguration(app);
+    const written = iosBuildSetting(configuration?.settings ?? {}, "DEVELOPMENT_TEAM");
+    team = literalTeamId(written) ?? (written || !configuration || configuration.unreadConfigFile ? undefined : null);
+    for (const target of project.targets) {
+      const settings = releaseConfiguration(target)?.settings ?? {};
+      const id = literalBundleId(iosBuildSetting(settings, "PRODUCT_BUNDLE_IDENTIFIER"));
+      const entitlements = iosBuildSetting(settings, "CODE_SIGN_ENTITLEMENTS");
+      const file = entitlements ? settingPath(dir, entitlements) : null;
+      if (!id || !file) continue;
+      const text = await fs.promises.readFile(file, "utf8").catch(() => "");
+      if (/com\.apple\.security\.application-groups/.test(text)) appGroupBundleIds.add(id);
+    }
+    break;
+  }
+  if (expo) {
+    const appJson = await readJsonOrNull<{ expo?: { ios?: { appleTeamId?: unknown } } }>(path.join(appRoot, "app.json"));
+    const named = appJson?.expo?.ios?.appleTeamId;
+    const dynamic = ["app.config.js", "app.config.ts", "app.config.cjs", "app.config.mjs"].some((name) => fs.existsSync(path.join(appRoot, name)));
+    // A committed ios/ project signs with its own team; without one, prebuild writes app.json's.
+    if (!team) team = (typeof named === "string" ? literalTeamId(named) : null) ?? (dynamic || (projects.length && team === undefined) ? undefined : null);
+  } else if (!projects.length) {
+    // XcodeGen: the team is plain text in the spec, or a file or variable this doesn't follow.
+    const spec = await fs.promises.readFile(path.join(appRoot, "project.yml"), "utf8").catch(() => null);
+    const written = spec ? [...spec.matchAll(/^\s*["']?DEVELOPMENT_TEAM["']?\s*:\s*["']?([^"'\s#]*)/gm)].map((match) => match[1]!) : [];
+    team = written.length && new Set(written).size === 1 ? literalTeamId(written[0]) ?? undefined
+      : spec && !written.length && !/^\s*(?:configFiles|include)\s*:/m.test(spec) ? null : undefined;
+  }
+  return { team, appGroupBundleIds: [...appGroupBundleIds] };
 }
 
 async function readNativeReleaseFacts(projectRoot: string, bundleId: string | null = null): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
@@ -2196,19 +2413,27 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   let declared = false;
   let inheritable = false;
   const iconNames = new Set<string>();
+  const projects = await readDiskProjects(projectRoot);
   // .xcconfig files the project names but the scan didn't read (outside its folder, say).
   const scannedConfigs = new Set(files.filter((file) => file.endsWith(".xcconfig")).map((file) => path.basename(file)));
   let unscannedConfig = false;
   for (const file of files) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
     if (path.basename(file) === "project.pbxproj" || file.endsWith(".xcconfig")) {
-      for (const match of text.matchAll(/([^\s"=;]+\.xcconfig)\b/g)) if (!scannedConfigs.has(path.basename(match[1]!))) unscannedConfig = true;
+      for (const match of text.matchAll(/([^\s"=;<>]+\.xcconfig)\b/g)) if (!scannedConfigs.has(path.basename(match[1]!))) unscannedConfig = true;
     }
     if (/ITSAppUsesNonExemptEncryption/.test(text)) {
       declared = true;
       if (file.endsWith(".xcconfig")) inheritable = true;
     }
+    if (path.basename(file) === "project.pbxproj") continue;
     for (const match of text.matchAll(/ASSETCATALOG_COMPILER_APPICON_NAME\s*[:=]\s*"?([^";\s]+)"?/g)) iconNames.add(match[1]!);
+  }
+  for (const { project } of projects) {
+    for (const settings of project.allSettings) {
+      const name = settings.ASSETCATALOG_COMPILER_APPICON_NAME?.trim();
+      if (name) iconNames.add(name);
+    }
   }
   // Xcode's default set is AppIcon. A name built from variables, or targets
   // that disagree, leave the icon line unknown rather than guessed.
@@ -2220,7 +2445,7 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   // Declared somewhere: it counts only once it's the app target's own answer.
   // A setting that may come from an unread .xcconfig is unknown, never missing.
   const exportComplianceDeclared = !declared ? (unscannedConfig ? null : false)
-    : bundleId ? await appTargetDeclaresEncryption(files, bundleId, inheritable || unscannedConfig) : null;
+    : bundleId ? await appTargetDeclaresEncryption(projects, bundleId, inheritable || unscannedConfig) : null;
   return { exportComplianceDeclared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
@@ -2394,7 +2619,7 @@ const OUTSIDE_FOLDER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
  * the folder travels without `node_modules`).
  */
 function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
-  if (plan.mode === "block") return plan;
+  if (plan.mode === "block" && !plan.options.length) return plan;
   const named = (argv: readonly string[]): string[] => {
     if (argv[0] !== "daex") return [...argv];
     // `daex --workspace-root <folder> apple …` (a step for another computer) already names it.
@@ -2402,7 +2627,7 @@ function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
     while (argv[at] === "--workspace-root" || argv[at] === "--project-root") at += 2;
     const [family, verb] = [argv[at], argv[at + 1]];
     const machineAt = argv.indexOf("--machine");
-    const otherMac = machineAt >= 0 && argv[machineAt + 1] !== "cloud" && (family === "apple" || family === "expo");
+    const otherMac = machineAt >= 0 && (argv[machineAt + 1] !== "cloud" || argv.includes("--os")) && (family === "apple" || family === "expo");
     if (!family || !verb || (!otherMac && !OUTSIDE_FOLDER_VERBS[family]?.has(verb))) return [...argv];
     const flags = [
       ...(argv.includes("--project-root") || argv.includes("--workspace-root") ? [] : ["--project-root", root]),
@@ -2500,6 +2725,46 @@ function nextPlanAskSeq(chatSessionId: string): number {
   return planAskCounter;
 }
 
+/** How many times one request asks again when the person's answer can't run its app. */
+const WHERE_ASK_ROUNDS = 3;
+
+const PICK_SOURCE: Readonly<Record<DevicePickScope, ApplePlanPrefSource>> = {
+  chat: "chat-override",
+  lane: "lane-default",
+  project: "project-default",
+  everywhere: "account-default",
+};
+
+/** A plain iPhone app: what "where can iPhone work run?" is asked for when no app is named. */
+const ANY_IPHONE_APP: MobilePlanFacts["app"] = {
+  root: null,
+  stack: "swiftui-xcode",
+  platformTargets: ["ios"],
+  bundleIdentifier: null,
+  expoSdkMajor: null,
+  hasXCTestTarget: true,
+  dynamicConfigState: "none",
+  capabilities: { push: false, iap: false, appGroups: false, widgets: false, icloud: false },
+  capabilityEvidence: [],
+  existingTooling: { easJson: false, matchfile: false },
+  candidateTargets: [],
+  minXcodeVersion: null,
+  reasons: [],
+};
+
+/** The place an option of a preview or test plan runs at. */
+function placeOfOption(option: MobilePlanOption): string {
+  if (option.id === "local-mac") return DEVICE_PLACE_HERE;
+  if (option.id === "cloud-iphone") return DEVICE_PLACE_CLOUD_IPHONE;
+  if (option.id === "expo-go-phone") return DEVICE_PLACE_EXPO_GO;
+  return option.id.startsWith("peer-mac:") ? machinePlace(option.id.slice("peer-mac:".length)) : option.id;
+}
+
+/** A preview or test plan's options as places the "where" card offers. */
+function planPlaces(plan: Pick<MobilePlan, "options">): WherePlace[] {
+  return plan.options.map((option) => ({ place: placeOfOption(option), priceKey: applePlanPriceKey(option.cost), option: cardOption(option) }));
+}
+
 export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const now = deps.now ?? (() => new Date());
   const freshMs = deps.snapshotFreshMs ?? DEFAULT_SNAPSHOT_FRESH_MS;
@@ -2508,10 +2773,12 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const hostCache = snapshotCache<RawHostProbeResult>(now, freshMs, maxStaleMs);
   const fleetCache = snapshotCache<RawPeerMacFact[]>(now, freshMs, maxStaleMs);
   const cloudCache = snapshotCache<RawCloudIphoneFact>(now, freshMs, maxStaleMs);
+  const cloudMacCache = snapshotCache<RawCloudMacFact | null>(now, freshMs, maxStaleMs);
   // A just-created app record shows up on the next check: never stale past a minute.
   const appRecordCache = snapshotCache<AscAppRecordLookup>(now, 60_000, 60_000);
   // Never recommend a disconnected phone from a stale-while-revalidate result.
   const physicalCache = snapshotCache<PhysicalSnapshot>(now, 12_000, 12_000);
+  const simulatorModelCache = snapshotCache<AppleSimulatorModels | null>(now, freshMs, maxStaleMs);
   // Mtime-fingerprinted cache for app-stack detection so warm `daex apple plan` skips repeated monorepo scans
   // while immediately invalidating if manifests, app directories, or Xcode containers change.
   const APP_FACT_CACHE_MAX = 16;
@@ -2603,6 +2870,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift" ? 0 : name === "ios" ? 1 : 2;
     const isTrackedAppleFile = (name: string): boolean =>
       name.endsWith(".entitlements")
+      || name.endsWith(".xcconfig")
       || name === "project.pbxproj"
       || name === "Package.swift"
       || name === "project.yml"
@@ -2697,9 +2965,15 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
   const plan = async (
     rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string; outsideFolders?: boolean; livePrice?: boolean },
-    /** Internal only: a repriced retry keeps its request's place in the chat's order. */
-    retry?: { askSeq: number },
+    /**
+     * Internal only: a repriced retry keeps its request's place in the chat's
+     * order, a question asked again counts its rounds, and `anyApp` looks at
+     * the computers alone.
+     */
+    retry?: { askSeq?: number; round?: number; anyApp?: boolean },
   ): Promise<TargetedMobilePlan> => {
+    // A preview or a test runs where the person said iPhone work runs.
+    const where = rawArgs.intent === "preview" || rawArgs.intent === "test" ? deps.where ?? null : null;
     const laneId = typeof rawArgs.laneId === "string" && rawArgs.laneId.trim() ? rawArgs.laneId.trim() : null;
     const chatSessionId = typeof rawArgs.chatSessionId === "string" && rawArgs.chatSessionId.trim()
       ? rawArgs.chatSessionId.trim()
@@ -2709,15 +2983,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // Newest request wins in a chat: an older one still probing never replaces its card.
     const askSeq = rawArgs.ask && chatSessionId ? retry?.askSeq ?? nextPlanAskSeq(chatSessionId) : 0;
 
-    // 1. Read saved preferences FIRST so a saved `target_app` drives app detection in monorepos!
-    const chatIosOverride = chatSessionId && deps.readChatIosOverride
-      ? deps.readChatIosOverride(chatSessionId)
-      : null;
-    const prefState = deps.prefs.getPreferences({
-      projectId: deps.projectId,
-      laneId,
-      chatIosOverride,
-    });
+    const prefState = deps.prefs.getPreferences({ projectId: deps.projectId, laneId });
+    const pick = where?.resolve({ kind: "ios", chatSessionId, laneId }) ?? null;
+    if (where) {
+      if (pick) prefState.resolved.sim_target = { value: pick.place, source: PICK_SOURCE[pick.scope], label: pick.label, ...(pick.price ? { price: pick.price } : {}) };
+      else delete prefState.resolved.sim_target;
+    }
+    const automation = Boolean(where && chatSessionId && await where.isAutomationRun(chatSessionId).catch(() => false));
     // Resolve the selected lane first. A root inside it is used as it is; a
     // folder outside it (a person's own app folder) only through
     // `resolveOutsidePlanRoot`, and only when the caller may name one.
@@ -2750,14 +3022,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const cwd = outside.root || outside.note || rawArgs.path || rawArgs.projectRoot || rawArgs.cwd == null
       ? null : appleWorkspacePath(workspace, rawArgs.cwd);
     const discoveryRoot = cwd ?? base;
-    // A saved target app is a subfolder of the lane: never applied to a folder outside it.
     // `--path` stays relative to the folder named (a repository subfolder planned from its top).
     const requested = (rawArgs.path && outside.subpath ? path.posix.join(outside.subpath, rawArgs.path.replace(/\\/g, "/")) : null)
-      ?? rawArgs.path ?? outside.subpath ?? (rawArgs.projectRoot || outside.root || discoveryRoot !== effectiveRoot
-      ? null : prefState.resolved.target_app?.value) ?? null;
+      ?? rawArgs.path ?? outside.subpath ?? null;
     // A cwd is a discovery hint, not an explicit app. Scan its children
     // (e.g. apps/) and, from a source folder, find the nearest enclosing app.
     const detect = async () => {
+      if (retry?.anyApp) return structuredClone(ANY_IPHONE_APP);
       const discoveryMode = cwd ? "cwd" : "explicit";
       const cacheKey = JSON.stringify([discoveryMode, discoveryRoot, requested ?? "", effectiveRoot]);
       const buildRootsToCheck = (detectedRoot: string | null): string[] => {
@@ -2840,7 +3111,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         return Array.isArray(result) ? { devices: result } : result;
       }, { devices: [], hint: "Could not check connected iPhones. Retry apple devices --physical." })
       : null;
-    const [appFact, hostSnap, fleetSnap, cloudSnap, ascRaw, phones] = await Promise.all([
+    const [appFact, hostSnap, fleetSnap, cloudSnap, ascRaw, phones, cloudMacSnap] = await Promise.all([
       detect(),
       hostCache.read(laneId ?? "", () => (deps.probeHost ?? defaultProbeHost)({ laneId, minXcodeVersion: null }), {
         platform: process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux",
@@ -2853,6 +3124,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       (deps.probeAsc?.({ projectId: deps.projectId, projectRoot: effectiveRoot })
         ?? Promise.resolve<RawAscFact>({ connected: false })).catch((): RawAscFact => ({ connected: false })),
       readPhones(),
+      where && deps.probeCloudMac
+        ? cloudMacCache.read(JSON.stringify([account, chatSessionId]), () => deps.probeCloudMac!({ chatSessionId }), null)
+        : null,
     ]);
     // The app the plan picked inside a folder outside the lane is checked too:
     // an allowed folder can hold another project or another lane in a subfolder.
@@ -2892,10 +3166,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
     const rankedPeers = rankPeerMacs(fleetSnap.value, appFact.minXcodeVersion);
     const savedSimVal = prefState.resolved.sim_target?.value ?? "";
-    const savedBareKey = savedSimVal.replace(/^(?:peer-mac|cloud-mac|machine):/i, "").replace(/^ios@/i, "");
-    const savedMatchesCloudMac = savedSimVal.startsWith("cloud-mac:")
-      || rankedPeers.some((p) => p.isCloudMac && (p.machineKey === savedBareKey || p.name.toLowerCase() === savedBareKey.toLowerCase()));
-    const savedResource: AppleSpendConsentResource = savedMatchesCloudMac ? "cloud_mac" : "cloud_iphone";
+    const savedResource: AppleSpendConsentResource = savedSimVal.startsWith(DEVICE_PLACE_CLOUD_MAC) ? "cloud_mac" : "cloud_iphone";
     // NEVER pass Cloud iPhone usage to Cloud Mac daily cap checks!
     const usedTodayForResource = savedResource === "cloud_iphone"
       ? (cloudSnap.value.usedMinutesToday ?? null)
@@ -2909,7 +3180,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
     const surfaceKind: AppleRequesterSurfaceKind = rawArgs.surface
       ?? (chatSessionId ? "desktop-host" : "headless");
-    const interactive = surfaceKind !== "headless" && Boolean(chatSessionId && deps.requestChatInput);
+    const canAsk = rawArgs.intent === "preview" || rawArgs.intent === "test" ? where : deps.requestChatInput;
+    const interactive = surfaceKind !== "headless" && Boolean(chatSessionId && canAsk);
 
     const liveHumanHold = deps.hasHumanCloudPhoneHold
       ? deps.hasHumanCloudPhoneHold({ chatSessionId, laneId })
@@ -2959,6 +3231,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         humanHoldActive: liveHumanHold || cloudSnap.value.humanHoldActive,
         reason: cloudSnap.value.reason,
       },
+      cloudMac: cloudMacSnap?.value ?? null,
       app: appFact,
       asc: {
         connected: ascRaw.connected,
@@ -2970,15 +3243,16 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         defaultTeamName: ascRaw.defaultTeamName ?? null,
         role: ascRaw.role ?? null,
         storage: ascRaw.storage,
+        ...(ascRaw.allowLocalAscLogin !== undefined ? { allowLocalAscLogin: ascRaw.allowLocalAscLogin } : {}),
         teams: ascRaw.teams,
         multiTeamUnbound: ascRaw.connected && teamCount > 1 && !ascRaw.boundTeamId,
       },
       preferences: {
-        chatOverride: { ios: chatIosOverride },
+        chatOverride: { ios: pick?.scope === "chat" ? pick.place : null },
         laneDefaults: prefState.laneDefaults,
         projectDefaults: prefState.projectDefaults,
         resolved: Object.fromEntries(
-          Object.entries(prefState.resolved).map(([k, v]) => [k, { value: v!.value, source: v!.source, ...(v!.price ? { price: v!.price } : {}) }]),
+          Object.entries(prefState.resolved).map(([k, v]) => [k, { value: v!.value, source: v!.source, ...(v!.label ? { label: v!.label } : {}), ...(v!.price ? { price: v!.price } : {}) }]),
         ),
         offlineFallbackNotice: null,
       },
@@ -3016,14 +3290,20 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         ...(lookupTeam ? [lookupTeam] : []),
         ...((facts.asc.teams?.length ?? 0) > 1 ? facts.asc.teams!.map((team) => team.id) : []),
       ])];
-      const lookup = (teamId: string) => appRecordCache.read(JSON.stringify([account, teamId, bundleId]),
-        () => deps.lookupAscAppRecord!({ bundleId: bundleId!, teamId }),
+      const signing = await readSigningFacts(appFact.root, appFact.stack, bundleId || null).catch(() => null);
+      // Apple is asked for the team only when the project names none.
+      const question: AscSigningQuestion = {
+        ...(signing?.team === null ? { developerTeam: true } : {}),
+        ...(signing && signing.appGroupBundleIds.length > 0 ? { appGroupBundleIds: signing.appGroupBundleIds } : {}),
+      };
+      const lookup = (teamId: string) => appRecordCache.read(JSON.stringify([account, teamId, bundleId, question]),
+        () => deps.lookupAscAppRecord!({ bundleId: bundleId!, teamId, ...question }),
         { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false }).then((snap) => snap.value);
       const [release, records] = await Promise.all([
         readReleaseDiskFacts(appFact.root, appFact.stack, appFact.bundleIdentifier?.trim() || null).catch(() => null),
         canLookup ? Promise.all(teamIds.map(lookup)) : Promise.resolve([]),
       ]);
-      if (release) facts.app.release = release;
+      if (release) facts.app.release = { ...release, ...(signing?.team !== undefined ? { developmentTeam: signing.team } : {}) };
       const recordState = (record: (typeof records)[number]) => record.state === "found" ? "found" as const
         : record.state === "no_app" ? "missing" as const : record.keyRefused ? "key-refused" as const : "unchecked" as const;
       const byTeam = Object.fromEntries(teamIds.map((teamId, index) => [teamId, records[index]]).filter(([, record]) => record)
@@ -3033,6 +3313,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         facts.asc.appRecordTeamId = lookupTeam;
       }
       if (teamIds.length > 1 && records.length) facts.asc.appRecordByTeam = byTeam;
+      const answered = records.map((record, index) => ({ teamId: teamIds[index]!, record }))
+        .flatMap(({ teamId, record }) => record.state === "unchecked" ? [] : [{ teamId, record }]);
+      const developerTeams = answered.flatMap(({ teamId, record }) => record.developerTeam ? [[teamId, record.developerTeam] as const] : []);
+      if (developerTeams.length) facts.asc.developerTeams = Object.fromEntries(developerTeams);
+      // Warned about for the team that ships it; another team's Apple account doesn't hold these IDs.
+      const shipping = answered.find(({ teamId, record }) => teamId === lookupTeam || (!lookupTeam && record.state === "found"));
+      if (shipping?.record.appGroupsOff?.length) facts.asc.appGroupsOff = shipping.record.appGroupsOff;
     }
 
     const planResult = resolveMobilePlan({
@@ -3045,23 +3332,63 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       cloudSupportsTests: cloudSnap.value.supportsTests,
       eligibility: cloudSnap.value.eligibility,
       change: rawArgs.change === true,
+      ask: rawArgs.ask === true,
+      automation,
+      targetPreference: rawArgs.targetPreference,
       now: now(),
     });
+    // The agent chose this app (a --path, a --project-root or its shell's folder), not the repository's one app.
+    const agentChoseApp = appFact.stack !== "monorepo-multi-target" && (outside.root !== null
+      || Boolean(requestArgs.path || requestArgs.projectRoot || (cwd && cwd !== effectiveRoot)));
+    const appName = agentChoseApp && appFact.root ? appTitleName(appFact.root, outside.root ? null : effectiveRoot) : undefined;
 
-    const resolved: TargetedMobilePlan = {
+    let resolved: TargetedMobilePlan = {
       ...(outside.root ? withOutsidePlanRoot(planResult, outside.root) : planResult),
       ...(outside.note ? { why: `${outside.note} ${planResult.why}`.trim() } : {}),
+      ...(appName ? { appName } : {}),
       target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
     };
+
+    // A new lane device on this Mac: which model it would be, and the models
+    // the person can pick instead (the card's "Simulator: <model> · Change").
+    const simulatorOptionIds = newLaneSimulatorOptionIds(resolved, laneId);
+    const readSimulatorModels = deps.readSimulatorModels;
+    if (laneId && simulatorOptionIds.length && readSimulatorModels) {
+      const models = (await simulatorModelCache.read("", () => readSimulatorModels(laneId), null)).value;
+      // Read the mutable last-used model live (outside the runtime cache) so a
+      // newly created primary device on another lane updates the next plan at once.
+      const lastDeviceType = deps.readLastSimulatorModel ? deps.readLastSimulatorModel() : (models?.lastDeviceType ?? null);
+      const simulatorModel = models
+        ? buildApplePlanSimulatorModel({
+          optionIds: simulatorOptionIds,
+          runtimes: models.runtimes,
+          preferred: prefState.projectDefaults.sim_model?.value ?? null,
+          last: lastDeviceType,
+        })
+        : null;
+      if (simulatorModel) {
+        resolved = { ...resolved, simulatorModel };
+        // This project has no model yet and a new device would be made without
+        // a card: ask once, so the person picks the model. Only a request that
+        // can show a card to a person; a headless one runs as before.
+        // Never over a place the person already picked: that card would ask them again.
+        const autoPick = resolved.mode === "auto" && resolved.chosen?.source !== "saved-pref" ? resolved.chosen?.optionId ?? null : null;
+        if (!simulatorModel.current && autoPick && simulatorModel.optionIds.includes(autoPick)
+          && rawArgs.ask && interactive) {
+          resolved = { ...resolved, mode: "ask", chosen: null, why: "Choose a simulator model for this project, then where to run your app." };
+        }
+      }
+    }
 
     // A remembered paid choice is reused only at its live price, never a cached one.
     const savedPick = resolved.mode === "auto" && resolved.chosen?.source === "saved-pref"
       ? resolved.options.find((option) => option.id === resolved.chosen!.optionId) ?? null : null;
     if (savedPick?.cost.requiresSpendConsent && !rawArgs.livePrice) {
       cloudCache.clear();
+      cloudMacCache.clear();
       fleetCache.clear();
       // The same request priced again keeps its place in the chat's order.
-      return await plan({ ...rawArgs, livePrice: true }, { askSeq });
+      return await plan({ ...rawArgs, livePrice: true }, { ...retry, askSeq });
     }
 
     const appKey = appFact.root ?? explicitSubpath ?? "";
@@ -3073,7 +3400,65 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const replayPath = requestArgs.projectRoot ? requestArgs.path
       : !outside.root ? requestArgs.path ?? explicitSubpath ?? undefined
         : rawArgs.projectRoot ? rawArgs.path : rawArgs.path ?? outside.subpath;
-    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000") : "";
+    // The same request again, for the same app (by its folder: the agent's
+    // shell folder is not forwarded once a folder is named), quoted for this
+    // shell, as the agent wrote it, so it resolves to the same steps.
+    const resumeCommand = [BRAND.CLI, "apple", "plan", rawArgs.intent,
+      // The card's own lane: a --path is relative to it, and the answer is kept under it.
+      ...(laneId ? ["--lane", laneId] : []),
+      ...(replayRoot ? ["--project-root", replayRoot] : []),
+      ...(replayPath ? ["--path", replayPath] : []),
+      ...(where ? [] : targetFlags(rawArgs.targetPreference)),
+      "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
+
+    // A preview or a test asks through the one "Where should iPhone work run?" card.
+    if (rawArgs.intent === "preview" || rawArgs.intent === "test") {
+      if (!where || !chatSessionId || !rawArgs.ask) return resolved;
+      const target = { kind: "ios" as const, chatSessionId, laneId };
+      const noteChoice = (done: TargetedMobilePlan, scope: DevicePickScope | null) => {
+        const option = done.options.find((entry) => entry.id === done.chosen?.optionId);
+        // Said only when it could have run somewhere else.
+        if (option && (scope || done.options.some((entry) => entry !== option && !entry.unavailable))) {
+          where.noteUse(target, { place: placeOfOption(option), label: option.label, price: applePlanPriceKey(option.cost), scope });
+        }
+      };
+      if (resolved.mode === "auto") noteChoice(resolved, resolved.chosen?.source === "saved-pref" ? pick?.scope ?? null : null);
+      if (resolved.mode !== "ask" || !interactive) return resolved;
+      const outcome = await where.ask({
+        ...target,
+        places: planPlaces(resolved),
+        reread: async () => {
+          invalidateCache();
+          return planPlaces(await plan({ ...rawArgs, ask: false }));
+        },
+        reason: rawArgs.why?.trim() || (rawArgs.intent === "test" ? `Run the ${appName ? `${appName} ` : ""}tests` : `Open ${appName ? `the ${appName} app` : "the app"}`),
+        notice: resolved.facts.preferences.offlineFallbackNotice,
+        waitMs: rawArgs.timeoutMs ?? null,
+        resume: resumeCommand,
+        simulatorModel: resolved.simulatorModel ?? null,
+        onAnswers: (picked, answers) => {
+          const line = resolved.simulatorModel;
+          if (line?.optionIds.includes(picked.option.id)) {
+            saveSimulatorModelPick({ prefs: deps.prefs, projectId: deps.projectId, line, modelId: firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID) });
+          }
+        },
+      });
+      if (outcome.state === "no") return { ...resolved, chosen: { optionId: "stop", source: "user-card", declined: true }, answerWait: null, why: outcome.message };
+      if (outcome.state !== "picked") return { ...resolved, chosen: null, answerWait: { state: outcome.state, answerableUntil: null, message: outcome.message } };
+      // Planned again with the pick in place: another chat's question may have
+      // been answered here, and this app's own steps are what runs.
+      const { targetPreference: _aimed, ...again } = rawArgs;
+      const next = await plan({ ...again, ask: false, change: false, livePrice: true });
+      if (next.mode !== "auto" || !next.chosen) {
+        const round = (retry?.round ?? 0) + 1;
+        return round < WHERE_ASK_ROUNDS ? await plan({ ...again, change: false }, { askSeq, round }) : next;
+      }
+      noteChoice(next, outcome.pick.scope);
+      const paid = next.options.find((option) => option.id === next.chosen!.optionId)?.cost.requiresSpendConsent === true;
+      return { ...next, chosen: { optionId: next.chosen.optionId, source: "user-card", remembered: outcome.pick.scope !== "chat", ...(paid ? { creditsConfirmed: true } : {}) } };
+    }
+
+    const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey, rawArgs.targetPreference ?? ""].join("\u0000") : "";
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
 
@@ -3101,7 +3486,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     }
 
     // Picked on this chat's card minutes ago and still offered as the same route: run it again, no second card.
-    const again = !pendingAsk && !rawArgs.change && askKey && rawArgs.intent !== "ship"
+    const again = !pendingAsk && !rawArgs.change && !rawArgs.targetPreference && askKey && rawArgs.intent !== "ship"
       ? recentPickStillOffered(askKey, resolved, now().getTime()) : null;
     if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
 
@@ -3165,16 +3550,6 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         // came after every run stopped waiting means the agent ended its turn.
         const late = created.waiters === 0;
         if (!late || !deps.tellAgent || !settled.chosen) return;
-        // The same request again, for the same app (by its folder: the agent's
-        // shell folder is not forwarded once a folder is named), quoted for this shell.
-        // The request as the agent wrote it, so it resolves to this same card
-        // and the same steps (the agent runs it from the same shell).
-        const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
-          // The card's own lane: a --path is relative to it, and the answer is kept under it.
-          ...(laneId ? ["--lane", laneId] : []),
-          ...(replayRoot ? ["--project-root", replayRoot] : []),
-          ...(replayPath ? ["--path", replayPath] : []),
-          "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
         const tell = deps.tellAgent;
         // On the next tick: a run that read the answer from the open card meanwhile wins.
         setTimeout(() => {
@@ -3192,7 +3567,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           const price = pick.cost.kind === "credits" ? ` They agreed to its price on the card (${pick.cost.label}).` : "";
           void tell(chatSessionId, [
             `The person picked "${pick.label}" on your Apple card.${price}`,
-            `Run \`${command}\` now to get its steps, then carry on with them.`,
+            `Run \`${resumeCommand}\` now to get its steps, then carry on with them.`,
           ].join(" ")).catch(() => {});
         }, 0);
       }, evict);
@@ -3267,6 +3642,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     /** The pick's saved choice: written only once the card is accepted, so a Stop saves nothing. */
     const commitChoice: { run: (() => Promise<void>) | null } = { run: null };
     const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
+    const simulatorQuestion = simulatorModelQuestion(card);
 
     const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
       {
@@ -3298,6 +3674,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
             ],
           }]
         : []),
+      // The model a new lane device starts as, for the options the line belongs to.
+      ...(simulatorQuestion ? [simulatorQuestion] : []),
       ...(hasAnySpendOption
         ? [{
             id: APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
@@ -3356,28 +3734,6 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         throw new Error("Confirm the credit cost to continue.");
       }
 
-      // Re-verify Cloud iPhone is not under an active human hold right before accepting!
-      if (found.id === "cloud-iphone") {
-        const liveHold = deps.hasHumanCloudPhoneHold?.({ chatSessionId, laneId }) === true;
-        if (liveHold) {
-          throw new Error("Someone else is using the cloud iPhone.");
-        }
-        if (deps.probeCloudIphone) {
-          const liveCloud = await deps.probeCloudIphone({ chatSessionId, laneId }).catch(() => null);
-          if (liveCloud?.humanHoldActive) {
-            throw new Error("Someone else is using the cloud iPhone.");
-          }
-          if (!liveCloud?.available || liveCloud.kindA !== "ok") {
-            throw new Error("The cloud iPhone isn’t available now.");
-          }
-          // The last look at the price: a changed (or unknown) rate is a new choice to confirm.
-          if (found.cost.requiresSpendConsent && (liveCloud.ratePerMin ?? null) !== (found.cost.ratePerMin ?? null)) {
-            expiredSeen = true;
-            throw new Error("These options have expired. New price.");
-          }
-        }
-      }
-
       // Replaced or closed while this answer was being checked: it writes nothing.
       if (scope.signal.aborted) throw new Error("A newer question replaced this one.");
 
@@ -3420,22 +3776,15 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         else if (prefs.projectDefaults[slot]) deps.prefs.clearPreference({ projectId: deps.projectId, laneId: null, slot }, { writer: "plan-ask-card" });
       }
 
-      // The chat's device override routes later commands without a plan, so
-      // only a free destination may become it. Any other new choice (or a
-      // Change made just for this once) clears it, so it can't outrank the pick.
-      const freeMac = !found.cost.requiresSpendConsent && (found.id === "local-mac" || found.id.startsWith("peer-mac:"));
-      if (found.prefWrite?.slot === "sim_target" && deps.setChatIosOverride && resolved.facts.preferences.chatOverride.ios
-        && (rawArgs.change || wantsRemember) && !(wantsRemember && freeMac)) {
-        await deps.setChatIosOverride(chatSessionId, { kind: "here" });
-      }
-      if (wantsRemember && found.prefWrite?.slot === "sim_target" && deps.setChatIosOverride && !found.cost.requiresSpendConsent) {
-        if (found.id === "local-mac") {
-          await deps.setChatIosOverride(chatSessionId, { kind: "here" });
-        } else if (found.id.startsWith("peer-mac:")) {
-          const machineKey = found.id.slice("peer-mac:".length);
-          const machineName = found.prefWrite.label?.trim() || machineKey;
-          await deps.setChatIosOverride(chatSessionId, { kind: "machine", machineKey, machineName });
-        }
+      // The model on the card's simulator line is this project's from now on,
+      // checked against the models this card offered.
+      if (card.simulatorModel?.optionIds.includes(found.id)) {
+        saveSimulatorModelPick({
+          prefs: deps.prefs,
+          projectId: deps.projectId,
+          line: card.simulatorModel,
+          modelId: firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID),
+        });
       }
       };
     };
@@ -3494,6 +3843,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   };
 
   const invalidateCache = (): void => {
+    cloudMacCache.clear();
+    simulatorModelCache.clear();
     fleetCache.clear();
     cloudCache.clear();
     physicalCache.clear();
@@ -3504,6 +3855,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   return {
     // One argument from outside: the retry slot stays internal.
     plan: (rawArgs: Parameters<typeof plan>[0]) => plan(rawArgs),
+    /** Every place iPhone work can run now, for no app in particular. */
+    places: async (input: { chatSessionId: string | null; laneId: string | null; fresh: boolean }): Promise<WherePlace[]> => {
+      if (input.fresh) invalidateCache();
+      return planPlaces(await plan({ intent: "preview", chatSessionId: input.chatSessionId, laneId: input.laneId, change: true, livePrice: true }, { anyApp: true }));
+    },
     invalidateCache,
     prefs: deps.prefs,
   };

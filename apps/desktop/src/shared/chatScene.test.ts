@@ -115,6 +115,7 @@ describe("buildSceneDocument", () => {
   it("forbids every network route", () => {
     expect(SCENE_CONTENT_SECURITY_POLICY).toContain("default-src 'none'");
     expect(SCENE_CONTENT_SECURITY_POLICY).toContain("connect-src 'none'");
+    expect(SCENE_CONTENT_SECURITY_POLICY).toContain("font-src ade-scene: data:");
     expect(SCENE_CONTENT_SECURITY_POLICY).not.toContain("https:");
     expect(SCENE_CONTENT_SECURITY_POLICY).not.toContain("'unsafe-eval'");
   });

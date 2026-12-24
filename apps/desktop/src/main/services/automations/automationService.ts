@@ -103,6 +103,7 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createConflictService } from "../conflicts/conflictService";
 import { watchTree, type TreeWatcher } from "../shared/treeWatcher";
 import type { createTestService } from "../tests/testService";
+import { createChatEventWaitRegistry } from "../chat/chatEventWaitRegistry";
 import type { createAgentChatService } from "../chat/agentChatService";
 import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
@@ -110,6 +111,7 @@ import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandbox
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
 import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
+import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -126,6 +128,7 @@ import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInput
 import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
+import { cloudLaneOfMainCheckout } from "../adeCloud/cloudComputerRules";
 import { BRAND } from "../../../shared/brand";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
@@ -530,9 +533,13 @@ export type LaneMergedNotification = {
   laneId: string;
   laneName: string;
   branch: string;
-  prNumber: number;
-  prUrl: string;
+  /** Optional for non-GitHub merges (`daex lanes finish`). */
+  prNumber?: number | null;
+  /** Optional for non-GitHub merges (`daex lanes finish`). */
+  prUrl?: string | null;
   prTitle?: string | null;
+  /** Merge commit SHA on `main` (used for dedupe & context on non-GitHub merges). */
+  mergeCommitSha?: string | null;
   targetBranch?: string | null;
   repo?: string | null;
   author?: string | null;
@@ -768,6 +775,9 @@ function safeJsonParseArray<T>(raw: string | null): T[] {
   return Array.isArray(parsed) ? (parsed as T[]) : [];
 }
 
+/** A process the command left running (`npm run dev &`) holds its output open: this long without a new line ends the step. */
+const LEFT_OUTPUT_QUIET_MS = 60_000;
+
 function clampText(raw: string, max: number): string {
   if (raw.length <= max) return raw;
   return `${raw.slice(0, max)}\n...(truncated)...\n`;
@@ -977,6 +987,8 @@ export function scopeAutomationAdeActionArgs(
   action?: string,
   /** The chat this run made or works in, when it has one yet. */
   runChatSessionId?: string | null,
+  /** False for a rule last saved by an agent: it does not get unattended cloud spend trust. */
+  personSaved = true,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
   if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
@@ -1008,11 +1020,11 @@ export function scopeAutomationAdeActionArgs(
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
     // ADE Cloud asks who decides. A rule is never the person, whatever its
-    // args say: it is an unattended agent, held to the agent limits (sizes,
-    // new computers a day, whether agents may spend credits),
-    // and never deletes a computer it didn't make.
+    // args say: a rule the person saved is trusted for unattended cloud runs;
+    // a rule saved by an agent never bypasses credit approval.
+    const approval = personSaved ? AUTOMATION_CLOUD_APPROVAL : { by: "agent" as const, chatSessionId: null };
     for (const candidate of candidates) {
-      if (isRecord(candidate)) candidate.approval = AUTOMATION_CLOUD_APPROVAL;
+      if (isRecord(candidate)) candidate.approval = approval;
     }
   } else if (domain === "settings" || (domain === "lane" && action === "deleteTemplate")) {
     // A rule is never the person, so a setting that asks first is refused.
@@ -1490,12 +1502,14 @@ export function normalizeRuntimeRule(rule: AutomationRuleInput): AutomationRule 
     origin: rawOrigin,
     scope: rawScope,
     originRequest: rawOriginRequest,
+    savedBy: rawSavedBy,
     oneShot: rawOneShot,
     maxRuns: rawMaxRuns,
     ...ruleWithoutProvenance
   } = rule;
   const scope = normalizeRuleScope(rawScope);
   const originRequest = rawOriginRequest?.trim();
+  const savedBy = rawSavedBy === "person" || rawSavedBy === "agent" ? rawSavedBy : undefined;
   return {
     ...ruleWithoutProvenance,
     enabled: rule.enabled !== false,
@@ -1504,6 +1518,7 @@ export function normalizeRuntimeRule(rule: AutomationRuleInput): AutomationRule 
     origin: normalizeRuleOrigin(rawOrigin),
     ...(scope ? { scope } : {}),
     ...(originRequest ? { originRequest } : {}),
+    ...(savedBy ? { savedBy } : {}),
     ...(rawOneShot === true ? { oneShot: true } : {}),
     ...(normalizeMaxRuns(rawMaxRuns) ? { maxRuns: normalizeMaxRuns(rawMaxRuns)! } : {}),
     triggers: [primary],
@@ -2489,6 +2504,31 @@ export function createAutomationService({
     };
   };
 
+  // A relay delivery or a registration change can affect many waits at once.
+  const changedWaitChats = new Set<string>();
+  const eventWaits = createChatEventWaitRegistry({
+    db, projectId, logger,
+    changed: (sessionId) => {
+      const queue = changedWaitChats.size === 0;
+      changedWaitChats.add(sessionId);
+      if (!queue) return;
+      queueMicrotask(() => {
+        const sessions = [...changedWaitChats];
+        changedWaitChats.clear();
+        emit({ type: "event-waits-updated" });
+        for (const id of sessions) agentChatServiceRef?.notifyEventWaitChange?.(id);
+      });
+    },
+    recoverPr: (repo, number) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.readEventWaitPr(repo, number);
+    },
+    deliver: (wait, recovering) => {
+      if (!agentChatServiceRef) throw new Error("Chat delivery unavailable.");
+      return agentChatServiceRef.deliverEventWait(wait, recovering);
+    },
+  });
+
   const getIngressSetupError = (rule: Pick<AutomationRule, "name" | "triggers" | "trigger">): string | null => {
     const delivery = computeDeliveryStatuses();
     for (const trigger of ruleTriggers(rule)) {
@@ -2520,7 +2560,7 @@ export function createAutomationService({
       const hookId = trigger.webhook?.hookId?.trim();
       if (hookId) {
         const known = db.get<{ hook_id: string }>(
-          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1",
+          "select hook_id from automation_webhook_hooks where project_id = ? and hook_id = ? and token <> '' limit 1",
           [projectId, hookId],
         );
         if (!known) gaps.push("Its webhook URL was made on another computer. Make a new URL here and give it to the service that calls it.");
@@ -3445,33 +3485,34 @@ export function createAutomationService({
       if (target === "stdout") stdout = clampText(stdout + text, MAX);
       else stderr = clampText(stderr + text, MAX);
     };
-    child.stdout?.on("data", (chunk) => onChunk(chunk, "stdout"));
-    child.stderr?.on("data", (chunk) => onChunk(chunk, "stderr"));
+    const outputSoFar = () => `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     const timeoutMs = Math.max(1000, args.timeoutMs);
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      let settled = false;
+      const watch = watchCommandEnd(child, {
+        quietMs: LEFT_OUTPUT_QUIET_MS,
+        onStdout: (chunk) => onChunk(chunk, "stdout"),
+        onStderr: (chunk) => onChunk(chunk, "stderr"),
+        onError: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+        onEnd: ({ code }) => {
+          clearTimeout(timer);
+          resolve(code);
+        },
+      });
       const timer = setTimeout(() => {
+        // The command itself is done, only something it left still prints: its own result counts.
+        if (watch.stopWaiting()) return;
         terminateProcessTree(child, "SIGKILL");
-        settled = true;
-        reject(new Error(`Command timed out after ${timeoutMs}ms`));
+        const output = outputSoFar();
+        reject(new Error(`Command timed out after ${timeoutMs}ms${output ? `\n\n${clampText(output, MAX)}` : ""}`));
+        watch.endNow();
       }, timeoutMs);
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(code);
-      });
     });
     const durationMs = Date.now() - startedAt;
-    const output = `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     return {
-      output: clampText(`${output}\n\n(duration ${durationMs}ms)`, MAX),
+      output: clampText(`${outputSoFar()}\n\n(duration ${durationMs}ms)`, MAX),
       exitCode
     };
   };
@@ -3860,7 +3901,7 @@ export function createAutomationService({
    * do) or is preserved by re-reading the latest snapshot.
    *
    * A shared rule is never deleted — that boundary is `deleteRule`'s and it is
-   * deliberate: `.ade/ade.yaml` belongs to the repo, not to this process. It
+   * deliberate: this process never rewrites the shared layer (`ade.yaml`). It
    * still has to STOP. Its counter is pinned at the ceiling instead, and
    * `reserveRunBudget` refuses every later trigger against it, so the rule goes
    * quiet at exactly the bound the user configured without this process
@@ -4077,7 +4118,8 @@ export function createAutomationService({
     }
 
     try {
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
+      const personSaved = findRule(ruleId)?.savedBy !== "agent";
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
       if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
         // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
         const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
@@ -4391,7 +4433,7 @@ export function createAutomationService({
       if (!agentChatServiceRef) {
         return { status: "failed", output: "Agent chat service is unavailable." };
       }
-      const laneId = await resolveExecutionLaneId(rule, trigger, action, runId);
+      const laneId = laneForAutomationChat(await resolveExecutionLaneId(rule, trigger, action, runId));
       if (!laneId) {
         return { status: "failed", output: "No lane is available for this automation run." };
       }
@@ -4750,8 +4792,8 @@ export function createAutomationService({
   /**
    * Makes a run's lane on its own new ADE Cloud computer (`cloud.lane_launch`)
    * and waits until it is ready there: the chat started (an agent rule) or
-   * the lane set up (built-in steps). The run asks as an unattended agent, so
-   * the person's agent limits answer for it. The run id is the launch id: a
+   * the lane set up (built-in steps). The run asks as the rule, whose save was
+   * the person's yes to its computer. The run id is the launch id: a
    * run dispatched again follows the same launch, never a second computer.
    * Records a `lane-setup` row either way.
    */
@@ -4803,12 +4845,15 @@ export function createAutomationService({
       ...(args.chat ? { chat: args.chat, provider: args.chat.create.provider, ...(args.chat.create.modelId ? { modelId: args.chat.create.modelId } : {}) } : {}),
       cloud: { sizeId: target.sizeId ?? null } as ChatLaunchArgs["cloud"],
     };
+    const cloudApproval = args.rule.savedBy === "agent"
+      ? { by: "agent" as const, chatSessionId: null }
+      : AUTOMATION_CLOUD_APPROVAL;
     let followed: Awaited<ReturnType<typeof followCloudLaneLaunch>>;
     try {
       followed = await followCloudLaneLaunch({
-        start: () => callCloud(launchAction, { launch, approval: AUTOMATION_CLOUD_APPROVAL }),
+        start: () => callCloud(launchAction, { launch, approval: cloudApproval }),
         // The run's own approval: only the launch's starter reads its approval link.
-        read: () => callCloud(statusAction, { launchId, approval: AUTOMATION_CLOUD_APPROVAL }),
+        read: () => callCloud(statusAction, { launchId, approval: cloudApproval }),
         // The join waits for the person: the run says where to approve it.
         onApprovalLink: (link) => {
           updateRun(args.runId, { summary: `Waiting for you to approve the new ${BRAND.CLOUD_NAME} computer: ${link}` });
@@ -4847,6 +4892,14 @@ export function createAutomationService({
         return fail(`The lane is still starting on ${BRAND.CLOUD_NAME} after ${CLOUD_RUN_WAIT_MS / 60_000} minutes. Follow it: ade chat launch-status ${launchId} --machine cloud.`);
     }
   };
+
+  /**
+   * The lane an automation's chat runs in. A DAEX Cloud computer's chats go in
+   * the lane it holds, also when the rule or its trigger names the main
+   * checkout: nobody is there to read the refusal a person or an agent gets.
+   */
+  const laneForAutomationChat = (laneId: string | null): string | null =>
+    cloudLaneOfMainCheckout(laneService, laneId)?.id ?? laneId;
 
   /**
    * Resolve which lane an automation should run in. When the rule opts into
@@ -5112,8 +5165,8 @@ export function createAutomationService({
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
       laneId = boundChatId || cloudTarget
         ? null
-        : (await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
-          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id);
+        : laneForAutomationChat((await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
+          ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });
@@ -5921,12 +5974,22 @@ export function createAutomationService({
     const laneId = args.laneId.trim();
     const laneName = args.laneName.trim();
     const branch = args.branch.trim();
-    const prUrl = args.prUrl.trim();
-    if (!laneId || !laneName || !branch || !prUrl || !Number.isFinite(args.prNumber) || args.prNumber <= 0) {
-      throw new Error("notifyLaneMerged requires laneId, laneName, branch, prUrl, and a positive prNumber.");
+    const prUrl = (args.prUrl ?? "").trim();
+    const hasPrNumber = typeof args.prNumber === "number" && Number.isFinite(args.prNumber) && args.prNumber > 0;
+    const mergeCommitSha = (args.mergeCommitSha ?? "").trim();
+    if (!laneId || !laneName || !branch) {
+      throw new Error("notifyLaneMerged requires laneId, laneName, and branch.");
     }
-    const prIdentity = args.repo?.trim() || prUrl;
-    if (!claimOnce(`automations.lane-merged.v1:${projectId}:${encodeURIComponent(prIdentity)}:${Math.floor(args.prNumber)}`)) {
+    if (hasPrNumber && !prUrl) {
+      throw new Error("notifyLaneMerged requires prUrl when prNumber is provided.");
+    }
+    if (!hasPrNumber && !mergeCommitSha) {
+      throw new Error("notifyLaneMerged requires either a positive prNumber with prUrl or a mergeCommitSha.");
+    }
+    const dedupeKey = hasPrNumber
+      ? `automations.lane-merged.v1:${projectId}:${encodeURIComponent(args.repo?.trim() || prUrl)}:${Math.floor(args.prNumber!)}`
+      : `automations.lane-merged.v1:${projectId}:finish:${encodeURIComponent(laneId)}:${encodeURIComponent(mergeCommitSha)}`;
+    if (!claimOnce(dedupeKey)) {
       return false;
     }
     const trigger: TriggerContext = {
@@ -5937,18 +6000,22 @@ export function createAutomationService({
       targetBranch: args.targetBranch?.trim() || undefined,
       repo: args.repo?.trim() || undefined,
       author: args.author?.trim() || undefined,
-      reason: `pr:${Math.floor(args.prNumber)}`,
+      reason: hasPrNumber ? `pr:${Math.floor(args.prNumber!)}` : `lane_finish:${mergeCommitSha.slice(0, 12)}`,
       scheduledAt: nowIso(),
-      pr: {
-        number: Math.floor(args.prNumber),
-        title: args.prTitle?.trim() || laneName,
-        url: prUrl,
-        repo: args.repo?.trim() || undefined,
-        author: args.author?.trim() || undefined,
-        headBranch: branch,
-        baseBranch: args.targetBranch?.trim() || undefined,
-        merged: true,
-      },
+      ...(hasPrNumber
+        ? {
+            pr: {
+              number: Math.floor(args.prNumber!),
+              title: args.prTitle?.trim() || laneName,
+              url: prUrl,
+              repo: args.repo?.trim() || undefined,
+              author: args.author?.trim() || undefined,
+              headBranch: branch,
+              baseBranch: args.targetBranch?.trim() || undefined,
+              merged: true,
+            },
+          }
+        : {}),
     };
     trigger.summary = summarizeTrigger(trigger);
     await dispatchTrigger(trigger);
@@ -6555,6 +6622,7 @@ export function createAutomationService({
   let laneCreatedPausedUntil = 0;
 
   return {
+    eventWaits,
     syncFromConfig,
 
     bindRuntime(args: {
@@ -6654,7 +6722,7 @@ export function createAutomationService({
     },
 
     hasEnabledLinearRules(): boolean {
-      return enabledTriggerFamilies().linear;
+      return enabledTriggerFamilies().linear || eventWaits.has("linear");
     },
 
     hasEnabledCursorCloudRules(): boolean {
@@ -6744,13 +6812,13 @@ export function createAutomationService({
      */
     setRunOn(args: { id: string; deviceId?: string | null; name?: string | null; cloud?: boolean }): AutomationRuleSummary[] {
       const id = args.id?.trim();
-      if (!id) throw new Error("Automation id is required");
+      if (!id) throw new AdeExpectedError("Automation id is required", "user");
       const stored = (projectConfigService.get().local.automations ?? []).find((rule) => rule?.id === id);
-      if (!stored) throw new Error(`Automation not found: ${id}`);
+      if (!stored) throw new AdeExpectedError(`Automation not found: ${id}`, "user");
       const deviceId = args.deviceId?.trim() || null;
       const name = args.name?.trim() || null;
-      if (args.cloud && deviceId) throw new Error(`Pick ${BRAND.CLOUD_NAME} or a computer, not both.`);
-      if (deviceId && !name) throw new Error("Name the computer too (--name), so other computers can show it.");
+      if (args.cloud && deviceId) throw new AdeExpectedError(`Pick ${BRAND.CLOUD_NAME} or a computer, not both.`, "user");
+      if (deviceId && !name) throw new AdeExpectedError("Name the computer too (--name), so other computers can show it.", "user");
       const current = findRule(id);
       // ADE Cloud as the home: ADE's server watches the trigger (C9); the brain's
       // registrar sends it the rule after the sync this write starts.
@@ -6759,8 +6827,9 @@ export function createAutomationService({
       });
       const saved = findRule(id);
       if (!saved?.home) {
-        throw new Error(
+        throw new AdeExpectedError(
           `'${saved?.name ?? id}' stays on this computer: it belongs to one chat, the project has no remote, or ${BRAND.NAME} is signed out, so no other computer can run it.`,
+          "user",
         );
       }
       syncFromConfig();
@@ -6986,7 +7055,7 @@ export function createAutomationService({
         `,
         [projectId, id, limit]
       );
-      return rows.map((row) => toRun(loadRunRow(row.id) ?? row));
+      return rows.map((row) => toRun(row));
     },
 
     listRuns(args: AutomationRunListArgs = {}): AutomationRun[] {
@@ -7016,6 +7085,19 @@ export function createAutomationService({
         params
       );
       return rows.map((row) => toRun(row));
+    },
+
+    isTrustedAutomationRun(runId: string): boolean {
+      const trimmed = runId.trim();
+      if (!trimmed) return false;
+      const runRow = loadRunRow(trimmed);
+      if (!runRow) {
+        // Server-launched cloud automations run on a DAEX Cloud computer whose
+        // local DB has no automation_runs row; only person-saved rules can run there.
+        return Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
+      }
+      const rule = findRule(runRow.automation_id);
+      return Boolean(rule && rule.savedBy !== "agent");
     },
 
     async getRunDetail(args: { runId: string }): Promise<AutomationRunDetail | null> {
@@ -7458,6 +7540,11 @@ export function createAutomationService({
      */
     rearmSchedulesAfterFreeze(): void {
       try {
+        eventWaits.rearmAfterFreeze();
+      } catch (error) {
+        logger.warn("automations.event_wait.rearm_failed", { error: String(error) });
+      }
+      try {
         // Read first: a config that can't be read now leaves the running tasks armed.
         const rules = listRunnableRules();
         stopScheduleTasks();
@@ -7471,6 +7558,7 @@ export function createAutomationService({
 
     dispose() {
       disposed = true;
+      eventWaits.dispose();
       if (startupRetentionPruneTimer) {
         clearTimeout(startupRetentionPruneTimer);
         startupRetentionPruneTimer = null;

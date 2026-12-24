@@ -1,4 +1,7 @@
 import type { ListSessionsArgs, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import { normalizeSettledCursor } from "../../shared/sessionPagination";
+import { isChatToolType } from "../../shared/sessionSpawnNesting";
+import { isHiddenFromWork } from "../../shared/types/sessions";
 import {
   selectActiveProjectRoot,
   selectActiveProjectStateKey,
@@ -17,7 +20,18 @@ type CacheEntry = {
 };
 
 const DEFAULT_SESSION_LIST_TTL_MS = 1_500;
+/**
+ * Shared Work / Attention / Notch session list query so all three live host
+ * readers share one cache entry and coalesce concurrent in-flight IPC reads.
+ */
+export const WORK_SESSION_LIST_QUERY: Readonly<ListSessionsArgs> = Object.freeze({
+  limit: 500,
+  settledLimit: 60,
+  includeArchived: false,
+  excludeSettledSubagents: true,
+});
 const cache = new Map<string, CacheEntry>();
+const inFlightSessionGet = new Map<string, Promise<TerminalSessionSummary | null>>();
 type SessionListCacheScope = {
   projectRoot?: string | null;
   laneId?: string | null;
@@ -28,7 +42,23 @@ function normalizeArgs(args?: ListSessionsArgs): ListSessionsArgs {
   const normalized: ListSessionsArgs = {};
   if (typeof args.laneId === "string" && args.laneId.trim().length > 0) normalized.laneId = args.laneId.trim();
   if (typeof args.status === "string" && args.status.trim().length > 0) normalized.status = args.status;
-  if (typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0) normalized.limit = Math.floor(args.limit);
+  if (args.limit === null) {
+    normalized.limit = null;
+  } else if (typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0) {
+    normalized.limit = Math.floor(args.limit);
+  }
+  if (typeof args.settledLimit === "number" && Number.isFinite(args.settledLimit) && args.settledLimit >= 0) {
+    normalized.settledLimit = Math.floor(args.settledLimit);
+  }
+  if (typeof args.chatSessionId === "string" && args.chatSessionId.trim().length > 0) {
+    normalized.chatSessionId = args.chatSessionId.trim();
+  }
+  if (args.includeArchived === false) normalized.includeArchived = false;
+  if (args.openOnly === true) normalized.openOnly = true;
+  if (args.excludeSettledSubagents === true) normalized.excludeSettledSubagents = true;
+  if (args.settledOnly === true) normalized.settledOnly = true;
+  const normalizedCursor = normalizeSettledCursor(args.settledBefore);
+  if (normalizedCursor) normalized.settledBefore = normalizedCursor;
   if (Array.isArray(args.toolTypes)) {
     const toolTypes = Array.from(
       new Set(
@@ -52,6 +82,13 @@ function cacheKey(args: ListSessionsArgs | undefined, pin: OpenProjectBinding): 
     machine: pin.key,
     laneId: normalized.laneId ?? null,
     status: normalized.status ?? null,
+    chatSessionId: normalized.chatSessionId ?? null,
+    includeArchived: normalized.includeArchived ?? null,
+    openOnly: normalized.openOnly ?? null,
+    settledLimit: normalized.settledLimit ?? null,
+    excludeSettledSubagents: normalized.excludeSettledSubagents ?? null,
+    settledOnly: normalized.settledOnly ?? null,
+    settledBefore: normalized.settledBefore ?? null,
     toolTypes: normalized.toolTypes ?? null,
   });
 }
@@ -90,6 +127,9 @@ export async function listSessionsCached(
   pin: OpenProjectBinding | null,
 ): Promise<TerminalSessionSummary[]> {
   if (!pin) return [];
+  // History belongs to the visible Work list. Never cache a cursor page
+  // under the head key or retain a second copy of every page in this cache.
+  if (args?.workPage) return window.ade.sessions.list(args, pin, { authoritative: true });
   const key = cacheKey(args, pin);
   const ttlMs = options?.ttlMs ?? DEFAULT_SESSION_LIST_TTL_MS;
   const limit = requestedLimit(args);
@@ -172,8 +212,244 @@ export function invalidateSessionListCache(scope?: SessionListCacheScope): void 
 }
 
 /**
+ * Coalesce concurrent authoritative `sessions.get(sessionId)` reads triggered
+ * by the SAME synchronous `sessions.onChanged` dispatch wave (e.g.
+ * `useWorkSessions` and `useAppWideSessionAttention` reacting to one event).
+ *
+ * The coalescing key is cleared on the immediately following microtask so any
+ * later `sessions.onChanged` arriving on a subsequent IPC turn ALWAYS starts a
+ * fresh authoritative read instead of riding a pre-mutation in-flight promise.
+ *
+ * It reads rows for lists, so a chat no list shows (`isHiddenFromWork`) answers
+ * null, like a deleted one: a list that somehow holds it drops it. A terminal
+ * such a chat opened still answers, for the tab it may be open in.
+ */
+export function getSessionAuthoritativeCoalesced(
+  sessionId: string,
+  pin: OpenProjectBinding | null,
+): Promise<TerminalSessionSummary | null> {
+  if (!pin || typeof window === "undefined" || typeof window.ade?.sessions?.get !== "function") {
+    return Promise.resolve(null);
+  }
+  const key = `${pin.key}\0${sessionId}`;
+  const existing = inFlightSessionGet.get(key);
+  if (existing) return existing;
+  const request = Promise.resolve(
+    window.ade.sessions.get(sessionId, pin, { authoritative: true }),
+  ).then((row) => (row && isHiddenFromWork(row) && isChatToolType(row.toolType) ? null : row)).finally(() => {
+    if (inFlightSessionGet.get(key) === request) {
+      inFlightSessionGet.delete(key);
+    }
+  });
+  inFlightSessionGet.set(key, request);
+  queueMicrotask(() => {
+    if (inFlightSessionGet.get(key) === request) {
+      inFlightSessionGet.delete(key);
+    }
+  });
+  return request;
+}
+
+function isSettledNestedSubagentSession(session: TerminalSessionSummary): boolean {
+  return Boolean(
+    session.settledAt
+    && session.spawnKind === "subagent"
+    && session.settleOverride !== "active"
+    && !session.attentionRequestedAt
+    && session.attentionSource !== "provider_structured",
+  );
+}
+
+/**
+ * Patch a known session row across cached session lists for the active project
+ * and machine binding after a single-row `sessions.get` read, avoiding a full
+ * `sessions.list` refetch when only an existing row's metadata changed.
+ *
+ * Preserves each cache entry's original `timestamp` so single-row ticks never
+ * indefinitely extend the full-list TTL, and invalidates filtered entries when
+ * a previously absent row now satisfies their filter.
+ */
+export function patchSessionListCacheRow(
+  pin: OpenProjectBinding | null,
+  session: TerminalSessionSummary,
+): boolean {
+  if (!pin) return false;
+  const state = useAppStore.getState();
+  const activeProjectRoot = selectActiveProjectRoot(state);
+  const activeProjectKey = selectActiveProjectStateKey(state);
+  let patchedAny = false;
+
+  for (const key of [...cache.keys()]) {
+    let parsed: {
+      projectRoot?: string | null;
+      projectKey?: string | null;
+      machine?: string | null;
+      laneId?: string | null;
+      status?: string | null;
+      chatSessionId?: string | null;
+      includeArchived?: boolean | null;
+      openOnly?: boolean | null;
+      settledLimit?: number | null;
+      excludeSettledSubagents?: boolean | null;
+      settledOnly?: boolean | null;
+      toolTypes?: string[] | null;
+    };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      parsed.machine !== pin.key
+      || parsed.projectRoot !== activeProjectRoot
+      || parsed.projectKey !== activeProjectKey
+    ) {
+      continue;
+    }
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.inFlight) {
+      // An in-flight full list read may carry pre-mutation state; drop it so
+      // the next caller fetches fresh data instead of caching stale rows.
+      cache.delete(key);
+      continue;
+    }
+    if (!entry.value) continue;
+
+    const excluded = Boolean(
+      (parsed.includeArchived === false && session.archivedAt)
+      || (parsed.openOnly === true && session.endedAt)
+      || (parsed.laneId != null && session.laneId !== parsed.laneId)
+      || (parsed.status != null && session.status !== parsed.status)
+      || (parsed.chatSessionId != null && session.chatSessionId !== parsed.chatSessionId)
+      || (parsed.settledOnly === true && !session.settledAt)
+      || (
+        parsed.excludeSettledSubagents === true
+        && parsed.laneId == null
+        && parsed.chatSessionId == null
+        && isSettledNestedSubagentSession(session)
+      )
+      || (
+        Array.isArray(parsed.toolTypes)
+        && (!session.toolType || !parsed.toolTypes.includes(session.toolType))
+      ),
+    );
+
+    const index = entry.value.findIndex((row) => row.id === session.id);
+    if (index < 0) {
+      // A row not previously in a filtered cache entry may now match that
+      // filter (e.g. settled into `settledOnly`, or status transitioned into
+      // `status: "running"`); invalidate so the next read includes it.
+      const hasNarrowFilter = Boolean(
+        parsed.laneId != null
+        || parsed.status != null
+        || parsed.chatSessionId != null
+        || parsed.openOnly === true
+        || parsed.settledOnly === true
+        || parsed.settledLimit != null
+        || parsed.excludeSettledSubagents === true
+        || Array.isArray(parsed.toolTypes),
+      );
+      if (hasNarrowFilter && !excluded) {
+        cache.delete(key);
+      }
+      continue;
+    }
+
+    const previous = entry.value[index]!;
+    // For settled-paged lists (`settledLimit != null`), changing a row's
+    // settlement membership or excluding a settled row shifts the settled page
+    // count that `useWorkSessions` uses for its older-history paging heuristic;
+    // invalidate that paged cache entry instead of mutating its settled count.
+    if (
+      parsed.settledLimit != null
+      && (
+        Boolean(previous.settledAt) !== Boolean(session.settledAt)
+        || (excluded && Boolean(previous.settledAt))
+      )
+    ) {
+      cache.delete(key);
+      continue;
+    }
+
+    const nextValue = excluded
+      ? entry.value.filter((row) => row.id !== session.id)
+      : entry.value.map((row, rowIndex) => (rowIndex === index ? session : row));
+    cache.set(key, {
+      ...entry,
+      value: nextValue,
+    });
+    patchedAny = true;
+  }
+
+  return patchedAny;
+}
+
+/**
+ * Remove a deleted or archived session row across cached lists for the active
+ * project and machine binding (preserving each entry's original TTL timestamp).
+ */
+export function removeSessionListCacheRow(
+  pin: OpenProjectBinding | null,
+  sessionId: string,
+): boolean {
+  if (!pin) return false;
+  const state = useAppStore.getState();
+  const activeProjectRoot = selectActiveProjectRoot(state);
+  const activeProjectKey = selectActiveProjectStateKey(state);
+  let removedAny = false;
+
+  for (const key of [...cache.keys()]) {
+    let parsed: {
+      projectRoot?: string | null;
+      projectKey?: string | null;
+      machine?: string | null;
+      settledLimit?: number | null;
+    };
+    try {
+      parsed = JSON.parse(key) as typeof parsed;
+    } catch {
+      continue;
+    }
+    if (
+      parsed.machine !== pin.key
+      || parsed.projectRoot !== activeProjectRoot
+      || parsed.projectKey !== activeProjectKey
+    ) {
+      continue;
+    }
+    const entry = cache.get(key);
+    if (!entry) continue;
+    if (entry.inFlight) {
+      cache.delete(key);
+      continue;
+    }
+    if (!entry.value) continue;
+    const existing = entry.value.find((row) => row.id === sessionId);
+    if (!existing) continue;
+    if (parsed.settledLimit != null && Boolean(existing.settledAt)) {
+      cache.delete(key);
+      continue;
+    }
+    cache.set(key, {
+      ...entry,
+      value: entry.value.filter((row) => row.id !== sessionId),
+    });
+    removedAny = true;
+  }
+
+  return removedAny;
+}
+
+/**
  * A sign-out or another account: the session lists of other machines' copies
  * go. A read on its way writes only into its own entry (`inFlight === request`
  * above), so one that started before the change cannot refill it.
  */
-registerAccountOwnedCache("sessionListCache", () => deleteAccountOwnedKeys(cache, copyKeyOf));
+registerAccountOwnedCache("sessionListCache", () => {
+  deleteAccountOwnedKeys(cache, copyKeyOf);
+  deleteAccountOwnedKeys(inFlightSessionGet, (key) => {
+    const sep = key.indexOf("\0");
+    return sep >= 0 ? key.slice(0, sep) : null;
+  });
+});

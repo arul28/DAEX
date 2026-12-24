@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-11T16:30:00Z",
+  "updatedAt": "2026-12-23T02:30:00Z",
   "defaults": {
     "free": [
       {
@@ -9,11 +9,19 @@
     ],
     "app": [
       {
+        "model": "anthropic/claude-opus-5-6",
+        "minAdeVersion": "1.2.151"
+      },
+      {
         "model": "anthropic/claude-opus-5-5"
       }
     ],
     "providers": {
       "claude": [
+        {
+          "model": "anthropic/claude-opus-5-6",
+          "minAdeVersion": "1.2.151"
+        },
         {
           "model": "anthropic/claude-opus-5-5"
         }
@@ -26,6 +34,122 @@
     }
   },
   "models": [
+    {
+      "id": "anthropic/claude-opus-5-6",
+      "after": "anthropic/claude-fable-5-2",
+      "minAdeVersion": "1.2.81",
+      "fields": {
+        "shortId": "opus",
+        "aliases": [
+          "opus",
+          "opus-5.6",
+          "opus-5-6",
+          "claude-opus-5-6",
+          "anthropic/claude-opus-5-6-api"
+        ],
+        "displayName": "Claude Opus 5.6",
+        "family": "anthropic",
+        "authTypes": [
+          "cli-subscription"
+        ],
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true
+        },
+        "reasoningTiers": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultracode"
+        ],
+        "defaultReasoningEffort": "medium",
+        "color": "#D97706",
+        "providerRoute": "claude-cli",
+        "providerModelId": "claude-opus-5-6",
+        "cliCommand": "claude",
+        "isCliWrapped": true,
+        "inputPricePer1M": 4,
+        "outputPricePer1M": 20,
+        "costTier": "very_high"
+      }
+    },
+    {
+      "id": "anthropic/claude-sonnet-5-6",
+      "after": "anthropic/claude-opus-5-6",
+      "minAdeVersion": "1.2.81",
+      "fields": {
+        "shortId": "sonnet",
+        "aliases": [
+          "sonnet",
+          "sonnet-5.6",
+          "sonnet-5-6",
+          "claude-sonnet-5-6",
+          "anthropic/claude-sonnet-5-6-api"
+        ],
+        "displayName": "Claude Sonnet 5.6",
+        "family": "anthropic",
+        "authTypes": [
+          "cli-subscription"
+        ],
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true
+        },
+        "reasoningTiers": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultracode"
+        ],
+        "defaultReasoningEffort": "medium",
+        "color": "#8B5CF6",
+        "providerRoute": "claude-cli",
+        "providerModelId": "claude-sonnet-5-6",
+        "cliCommand": "claude",
+        "isCliWrapped": true,
+        "inputPricePer1M": 2,
+        "outputPricePer1M": 10,
+        "costTier": "medium"
+      }
+    },
+    {
+      "id": "anthropic/claude-opus-5-5",
+      "minAdeVersion": "1.2.81",
+      "fields": {
+        "shortId": "opus-5-5",
+        "aliases": [
+          "opus-5.5",
+          "opus-5-5",
+          "claude-opus-5-5",
+          "anthropic/claude-opus-5-5-api"
+        ]
+      }
+    },
+    {
+      "id": "anthropic/claude-sonnet-5-5",
+      "minAdeVersion": "1.2.81",
+      "fields": {
+        "shortId": "sonnet-5-5",
+        "aliases": [
+          "sonnet-5.5",
+          "sonnet-5-5",
+          "claude-sonnet-5-5",
+          "anthropic/claude-sonnet-5-5-api"
+        ]
+      }
+    },
     {
       "id": "openai/gpt-6.3-astra",
       "after": "anthropic/claude-opus-5",

@@ -1,7 +1,7 @@
 /**
  * What a scout's account copy records for screens to show while its DAEX
  * Cloud computer rests (DAEX Scouts, `bot` in code): the tools it had open at
- * its last save (the Computer tab), and its home's model list (the Brain
+ * its last save (its Activity tab), and its home's model list (the Brain
  * picker), so neither needs the computer awake.
  *
  * The home writes both into the copy it already saves after each turn

@@ -60,7 +60,7 @@ export type PushRelayEnv = {
   /**
    * Hard ceiling on total relay requests per UTC day — the spend backstop.
    * Once exceeded, every request is rejected 429 until midnight UTC. Sized so a
-   * full month at the cap stays well under ~$10 of Cloudflare overage; see the
+   * full month at the cap stays under ~$75 of Cloudflare overage; see the
    * `DEFAULT_DAILY_REQUEST_BUDGET` note. Override via `wrangler.jsonc` vars.
    */
   DAILY_REQUEST_BUDGET?: string;
@@ -743,6 +743,32 @@ async function legacyMutedAlertDevices(env: PushRelayEnv, machineKey: string): P
   return new Set(results.map((row) => row.device_id));
 }
 
+/**
+ * One outcome for each phone the machine named that gets no send at all: it
+ * left this machine (or its token died), or its account muted the machine.
+ *
+ * A machine reads outcomes by position, one for each phone it named, so a
+ * missing one makes every phone after it look failed. Reported as suppressed:
+ * a machine that does not know the `skipped` reason must not retry it.
+ */
+function unreachableAlertOutcomes(
+  item: AlertPublishItem,
+  reachable: Set<string>,
+  muted: Set<string>,
+): DeliveryOutcome[] {
+  return (item.deviceIds ?? [])
+    .filter((deviceId) => !reachable.has(deviceId) || muted.has(deviceId))
+    .map((deviceId) => ({
+      deviceId,
+      kind: "alert" as const,
+      delivered: false,
+      suppressed: true,
+      skipped: reachable.has(deviceId) ? "muted" : "not_registered",
+      status: null,
+      reason: null,
+    }));
+}
+
 async function deliverAlertItem(
   env: PushRelayEnv,
   config: ApnsKeyConfig,
@@ -1040,6 +1066,39 @@ async function handleDeviceDelete(
   return json({ ok: true, deviceId });
 }
 
+/**
+ * A phone takes itself off one machine's alert list.
+ *
+ * Only the machine can sign for its own rows, and a phone that unpairs from a
+ * computer that is off has nobody to ask. Its APNs token is the proof: only
+ * the phone, the machines it registered with and this relay know it. The
+ * answer is the same whether a row matched or not, so it tells a caller
+ * nothing about who is registered where.
+ */
+async function handleDeviceLeave(request: Request, env: PushRelayEnv, machineKey: string): Promise<Response> {
+  const body = await request.arrayBuffer();
+  if (body.byteLength > MAX_BODY_BYTES) {
+    return json({ ok: false, error: "payload too large" }, { status: 413 });
+  }
+  const payload = parseBodyJson(body);
+  const apnsToken = payload ? readString(payload, "apnsToken") : "";
+  if (!APNS_TOKEN_PATTERN.test(apnsToken)) {
+    return json({ ok: false, error: "invalid apnsToken" }, { status: 400 });
+  }
+  await env.DB.batch([
+    env.DB.prepare(`
+      delete from live_activity_tokens
+       where machine_key = ?
+         and device_id in (
+           select device_id from device_registrations where machine_key = ? and apns_token = ?
+         )
+    `).bind(machineKey, machineKey, apnsToken),
+    env.DB.prepare("delete from device_registrations where machine_key = ? and apns_token = ?")
+      .bind(machineKey, apnsToken),
+  ]);
+  return json({ ok: true });
+}
+
 async function handleDeviceList(request: Request, env: PushRelayEnv, machineKey: string): Promise<Response> {
   const body = await request.arrayBuffer();
   if (body.byteLength > MAX_BODY_BYTES) {
@@ -1176,7 +1235,9 @@ async function handlePublish(request: Request, env: PushRelayEnv, machineKey: st
       legacyMutedAlertDevices(env, machineKey),
     ]);
     const alertDevices = devices.filter((device) => !muted.has(device.device_id));
+    const reachable = new Set(devices.filter((device) => device.apns_token).map((device) => device.device_id));
     for (const item of alerts) {
+      outcomes.push(...unreachableAlertOutcomes(item, reachable, muted));
       outcomes.push(...await deliverAlertItem(env, config, machineKey, alertDevices, item, defaultTopic, suppressions));
     }
   }
@@ -1456,6 +1517,9 @@ async function routeRequest(request: Request, env: PushRelayEnv): Promise<Respon
       return await handleDeviceDelete(request, env, machineKey, deviceId);
     }
     return text("method not allowed", 405);
+  }
+  if (rest.length === 1 && rest[0] === "leave" && request.method === "POST") {
+    return await handleDeviceLeave(request, env, machineKey);
   }
   if (rest.length === 1 && rest[0] === "live-activity-tokens" && request.method === "POST") {
     return await handleActivityTokenUpsert(request, env, machineKey);

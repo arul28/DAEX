@@ -63,7 +63,7 @@ struct AppControlStreamFrame {
 // MARK: - Session
 
 /// One lane's App Control subscription. Frames arrive through
-/// `SyncService.registerAppControlStream`; when to start and stop is the
+/// `SyncService.registerAppControlStream`; when to start, pause and stop is the
 /// view's decision (on screen, foreground, connected, app attached).
 @MainActor
 final class AppControlLiveSession: ObservableObject {
@@ -73,13 +73,21 @@ final class AppControlLiveSession: ObservableObject {
     /// Subscribed, no frame yet. The app may simply not have repainted.
     case waitingForFrame
     case live
+    /// No frames for now (this app went to the background, the connection
+    /// dropped); the last picture stays until `start` brings a new one.
+    case paused
     case ended(reason: String, message: String?)
     case failed(String)
   }
 
   let laneId: String
-  let subscriptionId: String
+  /// This run's own id, new on every start. A late unsubscribe from an earlier
+  /// run, card or viewer can then never end the one that shows now.
+  private(set) var subscriptionId = AppControlLiveSession.newSubscriptionId()
   let viewerLabel: String?
+  /// False while live video shows the app: this subscription then only backs
+  /// the app's commands and its log, and never gets a frame.
+  let pictures: Bool
 
   @Published private(set) var phase: Phase = .idle
   @Published private(set) var image: UIImage?
@@ -101,15 +109,15 @@ final class AppControlLiveSession: ObservableObject {
 
   private var lastSeq = -1
   private var isStarting = false
+  /// Set by `stop` for good: a start still on its way must not subscribe.
   private var stopped = false
   /// Bumped by every stop so a subscribe in flight cannot land on a session
   /// that was torn down while it waited.
   private var generation = 0
 
-  init(laneId: String) {
+  init(laneId: String, pictures: Bool = true) {
     self.laneId = laneId
-    // A late unsubscribe from a previous card or viewer must never end this one.
-    subscriptionId = "ios-app-control-\(UUID().uuidString)"
+    self.pictures = pictures
     viewerLabel = MacDesktopLiveSession.defaultViewerLabel()
   }
 
@@ -124,33 +132,41 @@ final class AppControlLiveSession: ObservableObject {
 
   var hasFrame: Bool { image != nil }
 
+  /// The picture is from before a pause: worth showing, marked as not live,
+  /// and no input goes by it.
+  var holdsOldPicture: Bool { appControlHoldsOldPicture(phase: phase, hasFrame: hasFrame) }
+
   func start(using service: SyncService) async {
     guard !isStarting, !stopped else { return }
+    isStarting = true
+    generation += 1
+    let token = generation
+    // A start that a pause overtook must not clear the flag of the next one.
+    defer { if token == generation { isStarting = false } }
+    service.unregisterAppControlStream(subscriptionId: subscriptionId)
+    let id = Self.newSubscriptionId()
+    subscriptionId = id
+    // Every start: a closed connection took the handlers with it.
     service.registerAppControlStream(
-      laneId: laneId, subscriptionId: subscriptionId,
+      laneId: laneId,
+      subscriptionId: id,
       onFrame: { [weak self] frame in self?.consume(frame) },
       onEnded: { [weak self] ended in self?.noteEnded(ended) }
     )
-    isStarting = true
-    defer { isStarting = false }
-    generation += 1
-    let token = generation
     lastSeq = -1
     shownFrame = nil
     phase = .connecting
     do {
       let reply = try await service.appControlStreamSubscribe(
         laneId: laneId,
-        subscriptionId: subscriptionId,
-        viewerLabel: viewerLabel
+        subscriptionId: id,
+        viewerLabel: viewerLabel,
+        pictures: pictures
       )
       guard token == generation else {
         // Stop may have reached the host before this subscription existed.
-        // Each viewer has its own id, so releasing it twice is safe.
-        if service.isLaneMachineConnected(laneId: laneId) {
-          let id = subscriptionId
-          Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
-        }
+        // Each run has its own id, so releasing it twice is safe.
+        unsubscribe(id, using: service)
         return
       }
       if let width = reply.width, let height = reply.height, width > 0, height > 0 {
@@ -160,6 +176,8 @@ final class AppControlLiveSession: ObservableObject {
       controlCapabilities = reply.control
       if phase == .connecting { phase = .waitingForFrame }
     } catch {
+      // The host may have it all the same, when only the reply was lost.
+      unsubscribe(id, using: service)
       guard token == generation else { return }
       phase = .failed(Self.message(for: error))
     }
@@ -169,24 +187,46 @@ final class AppControlLiveSession: ObservableObject {
   func stop(using service: SyncService) {
     guard !stopped else { return }
     stopped = true
+    release(using: service)
+    phase = .idle
+    image = nil
+  }
+
+  /// Ends the subscription and keeps the picture, for a return that is coming.
+  func pause(using service: SyncService) {
+    guard phase != .paused, !stopped else { return }
+    release(using: service)
+    phase = .paused
+  }
+
+  private func release(using service: SyncService) {
     generation += 1
     isStarting = false
     service.unregisterAppControlStream(subscriptionId: subscriptionId)
-    if service.isLaneMachineConnected(laneId: laneId), service.supportsAppControlStream(laneId: laneId) {
-      let id = subscriptionId
-      Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
-    }
-    phase = .idle
-    image = nil
+    unsubscribe(subscriptionId, using: service)
     lastSeq = -1
     shownFrame = nil
+  }
+
+  private func unsubscribe(_ id: String, using service: SyncService) {
+    guard service.isLaneMachineConnected(laneId: laneId), service.supportsAppControlStream(laneId: laneId) else { return }
+    Task { [laneId] in try? await service.appControlStreamUnsubscribe(laneId: laneId, subscriptionId: id) }
+  }
+
+  private static func newSubscriptionId() -> String { "ios-app-control-\(UUID().uuidString)" }
+
+  /// Drops a picture kept over a pause once the app it shows is no longer
+  /// attached: no frame is coming to replace it.
+  func dropPictureOfDetachedApp() {
+    guard phase == .waitingForFrame, image != nil else { return }
+    image = nil
   }
 
   func consume(_ frame: AppControlStreamFrame) {
     // Decodes finish out of order; an older frame never replaces a newer one.
     guard frame.subscriptionId == subscriptionId, frame.seq > lastSeq else { return }
     switch phase {
-    case .idle, .failed, .ended: return
+    case .idle, .paused, .failed, .ended: return
     default: break
     }
     lastSeq = frame.seq
@@ -219,11 +259,18 @@ final class AppControlLiveSession: ObservableObject {
   }
 }
 
+/// Whether the picture on screen is from before the running subscription.
+func appControlHoldsOldPicture(phase: AppControlLiveSession.Phase, hasFrame: Bool) -> Bool {
+  switch phase {
+  case .paused, .connecting, .waitingForFrame: return hasFrame
+  case .idle, .live, .ended, .failed: return false
+  }
+}
+
 /// Frames flow only while the app is attached over CDP.
 func appControlIsLive(_ appControl: WorkToolsAppControlState?) -> Bool {
   appControl?.status == "connected"
 }
-
 
 // MARK: - Card picture
 
@@ -233,6 +280,14 @@ struct AppControlLivePicture: View {
   @ObservedObject var session: AppControlLiveSession
   /// The app is attached; drives the Live/Off tag.
   var live: Bool
+  /// The computer is really gone, not on its way back.
+  var offline = false
+
+  /// Not the screen as it is now. The card subscribes again by itself after an
+  /// end or a failure, so those read as reconnecting too.
+  private var isOldPicture: Bool {
+    session.hasFrame && session.phase != .live && (live || session.phase == .paused)
+  }
 
   var body: some View {
     ZStack {
@@ -242,7 +297,7 @@ struct AppControlLivePicture: View {
           .scaledToFit()
           .opacity(live ? 1 : 0.55)
       } else {
-        AppControlWaitingLine(phase: session.phase, live: live, onDark: false)
+        AppControlWaitingLine(phase: session.phase, live: live)
       }
     }
     .frame(maxWidth: .infinity)
@@ -250,12 +305,22 @@ struct AppControlLivePicture: View {
     .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(alignment: .topTrailing) {
-      AppControlLiveTag(live: live && session.phase != .idle)
-        .padding(8)
-        .allowsHitTesting(false)
+      Group {
+        if isOldPicture {
+          LiveHeldPictureTag(offline: offline)
+        } else {
+          AppControlLiveTag(live: live && session.phase != .idle)
+        }
+      }
+      .padding(8)
+      .allowsHitTesting(false)
     }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(live ? "App, live" : "App, off")
+    .accessibilityLabel(
+      isOldPicture ? (offline ? "App, last picture, not connected" : "App, last picture, reconnecting")
+        : live ? "App, live" : "App, off"
+    )
+    .dropsPictureOfDetachedApp(session: session, attached: live)
   }
 }
 
@@ -263,22 +328,24 @@ struct AppControlLivePicture: View {
 struct AppControlWaitingLine: View {
   let phase: AppControlLiveSession.Phase
   let live: Bool
-  let onDark: Bool
 
   var body: some View {
     VStack(spacing: 6) {
       switch phase {
       case .connecting:
-        ProgressView().tint(onDark ? .white : nil)
+        ProgressView()
         Text("Connecting to the computer…")
       case .waitingForFrame:
         if live {
-          ProgressView().tint(onDark ? .white : nil)
+          ProgressView()
           Text("Waiting for the first picture…")
         } else {
           Image(systemName: "macwindow").foregroundStyle(ADEColor.textMuted)
           Text("The app isn't attached.")
         }
+      case .paused:
+        ProgressView()
+        Text("Reconnecting…")
       case .ended:
         Image(systemName: "pause.circle").foregroundStyle(ADEColor.textMuted)
         Text("The stream stopped.")
@@ -290,7 +357,7 @@ struct AppControlWaitingLine: View {
       }
     }
     .font(.caption)
-    .foregroundStyle(onDark ? .white.opacity(0.85) : ADEColor.textSecondary)
+    .foregroundStyle(ADEColor.textSecondary)
     .multilineTextAlignment(.center)
     .padding(8)
   }
@@ -310,6 +377,52 @@ struct AppControlLiveTag: View {
   }
 }
 
+/// Marks a live view's last picture while the stream is away: it is what the
+/// screen showed, not what it shows.
+struct LiveHeldPictureTag: View {
+  /// The computer is really gone; nothing is about to replace the picture.
+  var offline = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      if offline {
+        Image(systemName: "pause.circle")
+      } else {
+        ProgressView()
+          .controlSize(.mini)
+          .tint(.white)
+      }
+      Text(offline ? "Not connected" : "Reconnecting…")
+    }
+    .font(.caption2.weight(.semibold))
+    .foregroundStyle(.white)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 5)
+    .background(.black.opacity(0.62), in: Capsule())
+  }
+}
+
+extension View {
+  /// The app can go away while this phone is: the picture held for the return
+  /// is then of an app that is gone, and must not wait for a frame of it.
+  func dropsPictureOfDetachedApp(session: AppControlLiveSession, attached: Bool) -> some View {
+    onChange(of: session.phase == .waitingForFrame && !attached, initial: true) { _, detached in
+      if detached { session.dropPictureOfDetachedApp() }
+    }
+  }
+
+  /// Calls `drop` when the person leaves the project or the account a held
+  /// picture belongs to: it is another computer's screen, and must not outlive
+  /// the right to see it.
+  func dropsHeldPicture(using service: SyncService, _ drop: @escaping () -> Void) -> some View {
+    onChange(of: service.screenScope) { _, _ in drop() }
+      .onReceive(
+        AccountService.shared.$identity.map { $0?.userId }.removeDuplicates().dropFirst()
+          .receive(on: DispatchQueue.main)
+      ) { _ in drop() }
+  }
+}
+
 // MARK: - Session mirror
 
 /// The parts of a session the viewer lays out and decides by. They change a
@@ -319,6 +432,8 @@ struct AppControlSessionSnapshot: Equatable {
   var phase: AppControlLiveSession.Phase = .idle
   var hasFrame = false
   var capabilities: AppControlControlCapabilities?
+
+  var holdsOldPicture: Bool { appControlHoldsOldPicture(phase: phase, hasFrame: hasFrame) }
 
   var offersReconnect: Bool {
     switch phase {
@@ -332,6 +447,7 @@ struct AppControlSessionSnapshot: Equatable {
 /// new frame redraws only the picture.
 struct AppControlSessionMirror: View {
   @ObservedObject var session: AppControlLiveSession
+  let attached: Bool
   let report: (AppControlSessionSnapshot) -> Void
 
   private var snapshot: AppControlSessionSnapshot {
@@ -347,6 +463,7 @@ struct AppControlSessionMirror: View {
     Color.clear
       .frame(width: 0, height: 0)
       .onChange(of: snapshot, initial: true) { _, next in report(next) }
+      .dropsPictureOfDetachedApp(session: session, attached: attached)
       .accessibilityHidden(true)
   }
 }
@@ -376,7 +493,7 @@ struct AppControlViewerPreview {
   /// Draws the controlling bar and menus (`-adePreviewScreen app-control-viewer-control`).
   var controlling = false
   /// Nil draws an older host: plain keys only, no right-click or drag.
-  var capabilities: AppControlControlCapabilities? = .preview
+  var capabilities: AppControlControlCapabilities? = .live
   var windows: [AppControlSyncWindow] = [
     AppControlSyncWindow(id: "page-1", title: "Ghost", active: true),
     AppControlSyncWindow(id: "page-2", title: "Settings", active: false),
@@ -424,81 +541,15 @@ struct AppControlPreviewPicture: View {
 }
 #endif
 
-/// The status and reconnect action shown over the App Control stream.
-struct AppControlStageMessage: View {
-  let isPreview: Bool
-  let supported: Bool
-  let hasApp: Bool
-  let loaded: Bool
-  let connected: Bool
-  let subscribed: Bool
-  let mirror: AppControlSessionSnapshot
-  let isLive: Bool
-  let reconnect: () -> Void
-  @State private var waitingTooLong = false
-
-  @ViewBuilder
-  var body: some View {
-    if isPreview {
-      EmptyView()
-    } else if !supported {
-      stageText("Live App Control isn't available from this computer.")
-    } else if !hasApp {
-      if loaded {
-        stageText("No app is attached in this lane.")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if !subscribed {
-      if !connected {
-        stageText("Waiting for the connection to your computer…")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if !mirror.hasFrame || mirror.offersReconnect {
-      VStack(spacing: 12) {
-        AppControlWaitingLine(phase: mirror.phase, live: isLive, onDark: true)
-          .task(id: mirror.phase) {
-            waitingTooLong = false
-            guard mirror.phase == .waitingForFrame else { return }
-            try? await Task.sleep(for: .seconds(8))
-            if !Task.isCancelled { waitingTooLong = true }
-          }
-        if mirror.offersReconnect || (waitingTooLong && mirror.phase == .waitingForFrame) {
-          Button {
-            ADEHaptics.light()
-            reconnect()
-          } label: {
-            Text("Reconnect")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .padding(.vertical, 9)
-              .background(Color.white.opacity(0.16), in: Capsule())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.vertical, 14)
-      .padding(.horizontal, 10)
-      .background(.black.opacity(mirror.hasFrame ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-  }
-
-  private func stageText(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(.white.opacity(0.85))
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 32)
-  }
-}
-
 extension AppControlLiveSession {
   /// One log read, on this phone's subscription and the app it shows.
-  func logReader(service: SyncService) -> @MainActor () async throws -> AppControlLogsResult {
+  /// `appSessionId` names the app when the picture comes as live video.
+  func logReader(
+    service: SyncService,
+    appSessionId: @escaping @MainActor () -> String?
+  ) -> @MainActor () async throws -> AppControlLogsResult {
     return { @MainActor [weak session = self] in
-      guard let session, let appSessionId = session.shownFrame?.sessionId else {
+      guard let session, let appSessionId = appSessionId() ?? session.shownFrame?.sessionId else {
         throw NSError(domain: "ADE", code: 6, userInfo: [
           NSLocalizedDescriptionKey: "The app is no longer connected.",
           "ADEErrorCode": "app_control_input_not_connected",

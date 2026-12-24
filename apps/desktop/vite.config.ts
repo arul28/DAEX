@@ -1,7 +1,8 @@
 import { defineConfig, type Plugin } from "vite";
-import react from "@vitejs/plugin-react";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { adeReactPlugins } from "./vite.reactCompiler";
+import { workerOptions } from "./vite.workerOptions";
 import { sceneThreePlugin } from "./vite.sceneThree";
 import { linearPreloadHelperPlugin } from "./vite.preloadHelper";
 import { asciiChunksPlugin } from "./vite.asciiChunks";
@@ -77,17 +78,26 @@ function vendorChunk(id: string): string | undefined {
 /** The Electron build's startup chunks (`vite.bootChunks.ts`); the demo keeps its own groups. */
 const startupChunks = bootChunks();
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig(({ command, mode }) => ({
   root: "src/renderer",
   base: "./",
-  plugins: [
-    react({
-      babel: {
-        plugins: [
-          ["babel-plugin-react-compiler", { target: "18" }],
-        ],
+  resolve: {
+    alias: [
+      // `@lobehub/icons` only imports `Center` and `Flexbox` from `@lobehub/ui`,
+      // whose root barrel crawls ~14,000 dead modules (antd, lucide-react, all Lobe icons).
+      {
+        find: /^@lobehub\/ui$/,
+        replacement: path.resolve(__dirname, "node_modules/@lobehub/ui/es/Flex/index.mjs"),
       },
-    }),
+      // `IconAvatar` only reads `useThemeMode().isDarkMode` (default `false` with no ThemeProvider).
+      {
+        find: /^antd-style$/,
+        replacement: path.resolve(__dirname, "vite.antdStyleStub.ts"),
+      },
+    ],
+  },
+  plugins: [
+    ...adeReactPlugins(command),
     skipBrowserMockSnapshotForAppWindow(),
     sceneThreePlugin(),
     phosphorPrunePlugin([
@@ -100,6 +110,7 @@ export default defineConfig(({ mode }) => ({
     ...(mode !== "demo" ? [startupChunks.plugin] : []),
     asciiChunksPlugin(),
   ],
+  worker: workerOptions,
   optimizeDeps: {
     // Loaded lazily by the first terminal, so the dep scan misses it; found at
     // runtime, Vite re-optimizes and the open page's import fails with

@@ -304,13 +304,36 @@ struct WorkUnifiedToolsDrawer: View {
     .accessibilityIdentifier("WorkToolsDrawer")
   }
 
+  /// The browser's live page with its orb, like the other live tools here. A
+  /// computer that serves no picture of a tab gets its tabs as a list.
+  @ViewBuilder
+  private var drawerBrowser: some View {
+    if SyncService.shared?.supportsWorkToolsBrowserTabFrame(laneId: laneId) == true {
+      WorkToolsSheet(
+        laneId: laneId,
+        tool: .browser,
+        stage: WorkToolsBrowserStageHost(
+          chatSessionId: sessionId, presentation: .pane(.beside), chromeInsets: EdgeInsets()
+        ),
+        onOpenStage: { tabId in
+          dismiss()
+          onOpenLiveStage(.browser(nil, tabId: tabId), laneId)
+        }
+      )
+      .environment(\.liveStageTransparentBackdrop, true)
+      .environment(\.liveStageEmbeddedInDrawer, true)
+    } else {
+      WorkToolsSheet(laneId: laneId, tool: .browser, embedded: true)
+    }
+  }
+
   @ViewBuilder
   private func activeTabContent(_ tab: WorkUnifiedToolTab) -> some View {
     switch tab {
     case .git:
       WorkDrawerGitTabView(laneId: laneId, lanes: lanes)
     case .files:
-      FilesRootScreen(isTabActive: true, preferredLaneId: laneId.isEmpty ? nil : laneId, embeddedInPane: true)
+      FilesRootScreen(preferredLaneId: laneId.isEmpty ? nil : laneId, embeddedInPane: true)
     case .proof:
       WorkProofSheet(
         artifacts: artifacts,
@@ -369,7 +392,7 @@ struct WorkUnifiedToolsDrawer: View {
         }
       )
     case .browser:
-      WorkToolsSheet(laneId: laneId, tool: .browser, embedded: true)
+      drawerBrowser
     case .appControl:
       WorkAppControlDeviceToolTabView(
         laneId: laneId,

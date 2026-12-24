@@ -32,6 +32,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathsEqual } from "../shared/pathCompare";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatCodexRealtimeStartArgs,
@@ -45,12 +46,16 @@ import type {
   AgentChatProvider,
   AgentChatSendArgs,
   AgentChatSteerArgs,
+  AgentChatVoiceEndCause,
+  AgentChatVoiceEndReason,
 } from "../../../shared/types";
 import {
   buildCodexVoicePrompt,
   codexPlanIncludesVoice,
   formatCodexVoiceDuration,
+  formatVoiceEndReason,
   normalizeCodexVoicePreferences,
+  VOICE_CALL_LIMIT_MS,
 } from "../../../shared/codexVoice";
 import { activeTurnDispatchModes } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
@@ -59,16 +64,18 @@ import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { invalidateActiveCopilotForChat } from "../cua/copilot/copilotService";
 import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
-import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
+import { createVoiceNarration, VOICE_CALL_LIMIT_PROMPT, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
+import { scrubVoiceFileContent, scrubVoiceUserMessage } from "./voiceLiveTrace";
 import { markExpected } from "../../../shared/expectedError";
 
 const ANSWER_TIMEOUT_MS = 20_000;
 /** Best-effort cap for syncing account voice preferences before call start. */
 const VOICE_SETTINGS_WRITE_TIMEOUT_MS = 5_000;
 const CAPTION_LIMIT = 4;
-const ENDED_RETENTION_MS = 60_000;
+/** Long enough for a client that slept to still learn how its call ended. */
+const ENDED_RETENTION_MS = 60 * 60_000;
 /** A hand-off starts its turn within a second or two; older requests never got one. */
 const REQUEST_CLAIM_MS = 15_000;
 /** Identical normalized handoff_request duplicates within this window are dropped. */
@@ -231,6 +238,8 @@ type VoiceSession<TRuntime> = {
   startedAt: number;
   live: boolean;
   finished: boolean;
+  fallbackFrom: "daex" | "codex" | null;
+  endCause: AgentChatVoiceEndCause | null;
   answer: { resolve: (sdp: string) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | null;
   captions: AgentChatCodexRealtimeCaption[];
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
@@ -268,8 +277,8 @@ export function createCodexVoiceSessions<
 >(deps: CodexVoiceSessionDeps<TChat, TRuntime>) {
   const { logger } = deps;
   const sessions = new Map<string, VoiceSession<TRuntime>>();
-  // How a recent session ended, so its renderer can show why after the state is gone.
-  const ended = new Map<string, { error: string | null; at: number }>();
+  // How each recent call ended, by its token, so its client can show why after the state is gone.
+  const ended = new Map<string, { error: string | null; cause: AgentChatVoiceEndCause | null; at: number }>();
 
   const invalidateVoiceActions = (sessionId: string, reason: "speech_start" | "stop" | "correction"): void => {
     try {
@@ -299,16 +308,19 @@ export function createCodexVoiceSessions<
   /**
    * Ends a session exactly once. Its resources are always released; only the
    * chat's current session is removed from the map and gets a summary line.
+   * `cause` is null when OpenAI closed the call without saying why.
    */
   const finish = (
     chat: TChat,
     session: VoiceSession<TRuntime>,
     error: string | null,
     userInitiated: boolean,
+    cause: AgentChatVoiceEndCause | null,
     immediate = false,
   ): void => {
     if (session.finished) return;
     session.finished = true;
+    session.endCause = cause;
     if (session.orphanTimer) clearInterval(session.orphanTimer);
     session.narration.clearTimers();
     if (session.answer) {
@@ -320,10 +332,10 @@ export function createCodexVoiceSessions<
     if (sessions.get(chat.session.id) !== session) return;
     sessions.delete(chat.session.id);
     const now = Date.now();
-    for (const [sessionId, entry] of ended) {
-      if (now - entry.at > ENDED_RETENTION_MS) ended.delete(sessionId);
+    for (const [token, entry] of ended) {
+      if (now - entry.at > ENDED_RETENTION_MS) ended.delete(token);
     }
-    ended.set(chat.session.id, { error, at: now });
+    ended.set(session.token, { error, cause, at: now });
     logger.info("agent_chat.codex_realtime_finished", {
       sessionId: chat.session.id,
       mode: session.mode,
@@ -331,6 +343,7 @@ export function createCodexVoiceSessions<
       durationMs: now - session.startedAt,
       lines: session.transcript.length,
       handoffs: session.handoffs,
+      cause,
       error,
     });
     // A session that never went live failed to start; the renderer shows why.
@@ -340,6 +353,10 @@ export function createCodexVoiceSessions<
     const parts = [`Voice conversation · ${formatCodexVoiceDuration(now - session.startedAt)}`];
     if (requests) parts.push(`${requests} ${requests === 1 ? "request" : "requests"}`);
     if (session.handoffs) parts.push(`${session.handoffs} handed to the agent`);
+    // The card has no words for a handover: it reads as a normal end.
+    const endReason: AgentChatVoiceEndReason | null = cause === "replaced" || cause === "unknown_session" ? "user" : cause;
+    const reasonNote = formatVoiceEndReason(endReason, session.narration.endedByVoice());
+    if (reasonNote && !error) parts.push(reasonNote);
     const transcript = session.transcript
       .map((line) => `${line.role === "user" ? "You" : "Voice"}: ${line.text}`)
       .join("\n");
@@ -358,8 +375,11 @@ export function createCodexVoiceSessions<
         durationMs: now - session.startedAt,
         requests,
         handoffs: session.handoffs,
-        endedByVoice: session.narration.endedByVoice(),
+        endedByVoice: endReason === "voice" || session.narration.endedByVoice(),
         error,
+        engine: "codex",
+        fallbackFrom: session.fallbackFrom,
+        endReason,
         transcript: session.transcript.map((line) => ({ role: line.role, text: line.text })),
       },
     });
@@ -602,11 +622,12 @@ export function createCodexVoiceSessions<
         return;
       }
       case "thread/realtime/error":
-        finish(chat, session, humanizeError(typeof params.message === "string" ? params.message : ""), false);
+        finish(chat, session, humanizeError(typeof params.message === "string" ? params.message : ""), false, "error");
         return;
       case "thread/realtime/closed": {
         const reason = typeof params.reason === "string" ? params.reason : "";
-        finish(chat, session, reason && reason !== "requested" ? `closed (${reason})` : null, false);
+        const error = reason && reason !== "requested" ? `closed (${reason})` : null;
+        finish(chat, session, error, false, error ? "error" : session.narration.endedByVoice() ? "voice" : null);
         return;
       }
       case "thread/realtime/started":
@@ -746,18 +767,22 @@ export function createCodexVoiceSessions<
       `Chat: ${summary?.title?.trim() || "Untitled"}`,
       `Agent: ${providerDisplayLabel(provider, String(provider))} (${chat.session.model})`,
       summary?.laneName && `Lane: ${summary.laneName}`,
-      chat.laneWorktreePath && chat.laneWorktreePath !== homedir() && `Worktree: ${chat.laneWorktreePath}`,
+      chat.laneWorktreePath && !pathsEqual(chat.laneWorktreePath, homedir()) && `Worktree: ${chat.laneWorktreePath}`,
       `[STATUS] Agent: ${deps.chatIsRunning(chat) ? "working" : "idle"}`,
       SCREEN_CONTROL_VOICE_GUIDANCE,
       visibleApps.length > 0 && `Open apps on this computer: ${visibleApps.join(", ")}`,
       glossaryTerms.length > 0 && `Vocabulary / proper nouns: ${glossaryTerms.join(", ")}`,
       "Subagents can outlive the current turn. Wait for their own results.",
+      VOICE_CALL_LIMIT_PROMPT,
       "Your settings are under Settings, Chat, Voice conversations. The following messages are recent chat history.",
     ].filter(Boolean).join("\n");
     const history = chat.recentConversationEntries
       .slice(-HISTORY_ENTRIES)
       .map((entry) => {
-        const text = (entry.displayText ?? entry.text).trim();
+        // Scrubbed before the cut: this leaves for the voice provider, which may not be the chat's own.
+        const text = (entry.role === "user"
+          ? scrubVoiceUserMessage(entry, HISTORY_ENTRY_CHARS)
+          : scrubVoiceFileContent(entry.text, Number.POSITIVE_INFINITY)).trim();
         return {
           role: entry.role,
           text: text.length > HISTORY_ENTRY_CHARS ? `${text.slice(0, HISTORY_ENTRY_CHARS)}…` : text,
@@ -811,7 +836,7 @@ export function createCodexVoiceSessions<
         if (sessions.get(chat.session.id) !== session) return;
         if (method.startsWith("thread/realtime/")) handleNotification(chat, method, params);
       },
-      onExit: (reason) => finish(chat, session, reason, false),
+      onExit: (reason) => finish(chat, session, reason, false, "error"),
     });
     return {
       kind: "host",
@@ -829,16 +854,30 @@ export function createCodexVoiceSessions<
     };
   };
 
-  const stop = async ({ sessionId, token }: AgentChatCodexRealtimeStopArgs): Promise<void> => {
-    const chat = deps.ensureChat(sessionId.trim());
-    const session = sessions.get(chat.session.id);
+  const stop = async ({ sessionId, token, endReason, error }: AgentChatCodexRealtimeStopArgs): Promise<void> => {
+    // Read before the chat: an ended call's chat may be gone.
+    const session = sessions.get(sessionId.trim());
     if (!session || (token && session.token !== token)) return;
+    const chat = deps.ensureChat(sessionId.trim());
     logger.info("agent_chat.codex_realtime_stop", {
       sessionId: chat.session.id,
       mode: session.mode,
       durationMs: Date.now() - session.startedAt,
     });
-    finish(chat, session, null, true);
+    finish(chat, session, error ?? null, true, endReason ?? (error ? "error" : "user"));
+  };
+
+  const recordStart = (chat: TChat, outcome: "completed" | "failed"): void => {
+    captureFeatureUsedAnalytics({
+      analytics: deps.analytics,
+      surface: "desktop",
+      feature: "chat",
+      action: "voice_conversation_started",
+      outcome,
+      provider: chat.session.provider,
+      sessionId: chat.session.id,
+      extraProperties: { mode: "codex_voice", ...(outcome === "failed" ? { reason: "start_failed" } : {}) },
+    });
   };
 
   const start = async ({
@@ -846,6 +885,7 @@ export function createCodexVoiceSessions<
     sdp,
     existingCall,
     preferences: rawPreferences,
+    fallbackFrom,
   }: AgentChatCodexRealtimeStartArgs): Promise<AgentChatCodexRealtimeStartResult> => {
     // Pass the offer through byte for byte: SDP lines end in CRLF, and a trimmed
     // offer loses the last one, which OpenAI's parser rejects as "EOF".
@@ -855,7 +895,7 @@ export function createCodexVoiceSessions<
     const preferences = normalizeCodexVoicePreferences(rawPreferences);
     const chat = deps.ensureChat(sessionId.trim());
     const previous = sessions.get(chat.session.id);
-    if (previous) finish(chat, previous, null, true);
+    if (previous) finish(chat, previous, null, true, "replaced");
     // The sink inside the narrator has to reach the session it narrates, and
     // the session has to hold the narrator. One holder breaks the cycle without
     // a placeholder session anyone could read from by mistake.
@@ -870,6 +910,8 @@ export function createCodexVoiceSessions<
       startedAt: Date.now(),
       live: false,
       finished: false,
+      fallbackFrom: fallbackFrom ?? null,
+      endCause: null,
       answer: null,
       captions: [],
       transcript: [],
@@ -913,7 +955,11 @@ export function createCodexVoiceSessions<
           },
           end: () => {
             const live = sessionRef.current;
-            if (live) finish(chat, live, null, true);
+            if (live) finish(chat, live, null, true, "voice");
+          },
+          timeUp: () => {
+            const live = sessionRef.current;
+            if (live) finish(chat, live, null, true, "ceiling_timeout");
           },
           isLive: () => Boolean(sessionRef.current?.live),
         },
@@ -926,7 +972,6 @@ export function createCodexVoiceSessions<
     sessionRef.current = session;
     // Registered before any await, so a stop or a second start can end it.
     sessions.set(chat.session.id, session);
-    ended.delete(chat.session.id);
     const stopped = () => new Error("Voice was stopped.");
     try {
       const transport = session.mode === "native"
@@ -979,7 +1024,7 @@ export function createCodexVoiceSessions<
       // slow `account/voiceSettings/write` does not consume the answer budget.
       const answer = callId ? Promise.resolve("") : new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
-          finish(chat, session, "Codex did not answer the voice offer in time.", true);
+          finish(chat, session, "Codex did not answer the voice offer in time.", true, "error");
         }, ANSWER_TIMEOUT_MS);
         session.answer = { resolve, reject, timer };
       });
@@ -1030,7 +1075,7 @@ export function createCodexVoiceSessions<
       session.orphanTimer = setInterval(() => {
         if (Date.now() - session.lastReadAt > ORPHAN_AFTER_MS) {
           logger.info("agent_chat.codex_realtime_orphaned", { sessionId: chat.session.id });
-          finish(chat, session, "The voice window went away.", true);
+          finish(chat, session, "The voice window went away.", true, "error");
         }
       }, ORPHAN_CHECK_MS);
       session.orphanTimer.unref?.();
@@ -1040,23 +1085,20 @@ export function createCodexVoiceSessions<
         answerBytes: answerSdp.length,
         latencyMs: Date.now() - session.startedAt,
       });
-      captureFeatureUsedAnalytics({
-        analytics: deps.analytics,
-        surface: "desktop",
-        feature: "chat",
-        action: "voice_conversation_started",
-        outcome: "completed",
-        provider: chat.session.provider,
-        sessionId: chat.session.id,
-      });
+      // The call's length counts from here, as its limit does.
+      session.startedAt = Date.now();
+      session.narration.startCallClock();
+      recordStart(chat, "completed");
       markFeatureFound("voice");
-      return { threadId: transport.threadId, sdp: answerSdp, token: session.token };
+      return { threadId: transport.threadId, sdp: answerSdp, token: session.token, limitMs: VOICE_CALL_LIMIT_MS };
     } catch (error) {
       const message = humanizeError(error instanceof Error ? error.message : String(error));
       // A start that fails releases whatever it opened, including a call the
       // app server already accepted.
-      finish(chat, session, message, true);
+      finish(chat, session, message, true, "error");
       logger.warn("agent_chat.codex_realtime_start_failed", { sessionId: chat.session.id, error: message });
+      // Hanging up while it connects, or calling again, is not a failed start.
+      if (session.endCause === "error") recordStart(chat, "failed");
       // A custom Codex base URL (a local gateway) with no realtime endpoint
       // answers 404 on `/live`: the person's setup, not a defect.
       const failure = new Error(message);
@@ -1066,12 +1108,20 @@ export function createCodexVoiceSessions<
 
   /** Read-only: what the renderer's voice bar shows. */
   const getState = ({ sessionId, token }: AgentChatCodexRealtimeStateArgs): AgentChatCodexRealtimeState => {
-    const chat = deps.ensureChat(sessionId.trim());
-    const session = sessions.get(chat.session.id);
+    const session = sessions.get(sessionId.trim());
     if (!session || session.token !== token) {
-      const entry = ended.get(chat.session.id);
-      return { status: "ended", working: false, captions: [], handoffs: 0, error: entry?.error ?? null };
+      const entry = ended.get(token);
+      const cause = entry ? entry.cause : session ? "replaced" : "unknown_session";
+      return {
+        status: "ended",
+        working: false,
+        captions: [],
+        handoffs: 0,
+        error: entry?.error ?? null,
+        ...(cause ? { endCause: cause } : {}),
+      };
     }
+    const chat = deps.ensureChat(sessionId.trim());
     session.lastReadAt = Date.now();
     const runtime = session.transport?.runtime ?? null;
     const working = session.mode === "native"
@@ -1089,21 +1139,40 @@ export function createCodexVoiceSessions<
   /** The chat is closing, or its Codex runtime is gone: end its voice session. */
   const endForChat = (chat: TChat, reason: string): void => {
     const session = sessions.get(chat.session.id);
-    if (session) finish(chat, session, reason, true);
+    if (session) finish(chat, session, reason, true, "error");
   };
 
-  /** A Codex runtime exited. A native session riding on it lost its call. */
-  const onRuntimeExit = (chat: TChat, runtime: TRuntime): void => {
+  /** Another engine takes this chat's call over: one microphone per chat. */
+  const endReplaced = (chat: TChat): void => {
     const session = sessions.get(chat.session.id);
-    if (session?.transport?.runtime === runtime) finish(chat, session, "Codex stopped during the voice session.", false);
+    if (session) finish(chat, session, null, true, "replaced");
+  };
+
+  /** True while the chat's own Codex runtime carries a call, or starts one. */
+  const hasNativeCall = (sessionId: string): boolean => sessions.get(sessionId)?.mode === "native";
+
+  /**
+   * A native session riding on this Codex runtime lost its call. `exited` is
+   * false when the chat only lets go of a process that other chats keep: the
+   * call has to be stopped there.
+   */
+  const onRuntimeExit = (chat: TChat, runtime: TRuntime, exited = true): void => {
+    const session = sessions.get(chat.session.id);
+    if (session?.transport?.runtime === runtime) {
+      finish(chat, session, "Codex stopped during the voice session.", !exited, "error");
+    }
   };
 
   /** Shutdown: end every session and close every host. */
   const endAll = (lookupChat: (sessionId: string) => TChat | undefined): void => {
     for (const [sessionId, session] of [...sessions]) {
       const chat = lookupChat(sessionId);
-      if (chat) finish(chat, session, `${BRAND.NAME} is shutting down.`, true, true);
-      else session.transport?.release(true, true);
+      if (chat) finish(chat, session, `${BRAND.NAME} is shutting down.`, true, "error", true);
+      else {
+        if (session.orphanTimer) clearInterval(session.orphanTimer);
+        session.narration.clearTimers();
+        session.transport?.release(true, true);
+      }
     }
   };
 
@@ -1115,6 +1184,8 @@ export function createCodexVoiceSessions<
     adoptTurn,
     observeChatEvent,
     endForChat,
+    endReplaced,
+    hasNativeCall,
     onRuntimeExit,
     endAll,
   };

@@ -526,7 +526,9 @@ function anyChatRunning(runtimes: AdeRuntime[]): boolean {
   return runtimes.some((runtime) => {
     try {
       const activity = summarizeRuntimeActivity(runtime);
-      return activity.activeAgentTurns > 0 || (activity.activeAgentCliSessions ?? 0) > 0;
+      return activity.activeAgentTurns > 0
+        || (activity.waitingOnPersonTurns ?? 0) > 0
+        || (activity.activeAgentCliSessions ?? 0) > 0;
     } catch {
       // Unknown counts as running: the release waits for the next check.
       return true;

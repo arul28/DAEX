@@ -37,6 +37,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 
 | File | Owns |
 |---|---|
+| `WorkToolsPane.tsx` | `useWorkToolsPane` (the tools pane's openness, width, tool requests and terminal pane, and the hosts of a visiting pull request or issue) and `WorkToolsFrame` (the chat with that pane beside it), for the Work page and DAEX Upstream's chat page. |
 | `WorkViewArea.tsx`, `WorkGridView.tsx` | Single session, grid, or draft; `SessionSurface`; `ClosedCliSessionSurface` for ended CLIs. |
 | `WorkStartSurface.tsx` | The empty draft surface (`AgentChatPane` in draft mode); `inline` sizes it to its content for the new-chat page's widgets layouts. |
 | `components/projectDashboard/` | The new-chat page around it: Focus or widgets ([new-chat-page.md](./new-chat-page.md)). |
@@ -128,7 +129,7 @@ headers, board, Focus grid, palette and iOS.
 - The list is the cross-machine union. It gets the unfiltered local roster, so a session never shows twice. Foreign lane keys are `<machineId>:<laneId>`.
 - Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin or Cursor Cloud lane shows a cloud mark.
 - Every foreign row carries its `OpenProjectBinding`, and context actions pass it.
-- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
+- A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects; a list left empty names the computer and offers Reconnect. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
 - Union reads stop while the window is hidden: chats every 10 s, lanes every 30 s (each costs a git status on that machine).
 
 ### `SessionCard.tsx`
@@ -271,8 +272,9 @@ unacknowledged failures ranked ahead of `Done`). It is the normal Work grid
 with these differences:
 
 - `SessionListPane` reports the members (`onFocusQueueChange`), so grid and list agree. Other machines' chats come with their row's binding, not the remembered pin.
-- No Tools pane; each header offers **Open in full view**.
-- Tiles keep their place (`stableFocusOrder`); layout is saved per set of chats.
+- No Tools pane; each header offers **Open in full view**. A web or file link clicked in a chat opens that chat in full view with the page or file beside it. An issue opens as a dialog above the grid.
+- A send in this window counts as Working while the machine wakes or starts the turn. Focus follows the send even after its tile closes. A failed or cancelled send, a sign-in request, or a fresh session update returns control to the session status.
+- A picked chat keeps its split and editor mounted while the queue changes. Other chats fill the remaining slots in urgency order. A vacant slot can wait for the next arrival. Changing pages, resizing the grid or sending the picked chat back to Working lets the grid reflow.
 - Pages: capacity from the measured grid box, one to `MAX_WORK_GRID_TILES`; **Chats per page** (`interfacePreferences.focusGridMaxChats`) can only lower it. Only the page on screen is mounted.
 
 ## Grid mode

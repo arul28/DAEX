@@ -1,17 +1,34 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import Papa from "papaparse";
+import React, { useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CaretDown, CaretUp, Code, MagnifyingGlass, Table } from "@phosphor-icons/react";
+import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, fgTint } from "../../../lanes/laneDesignTokens";
-import { CodeViewer } from "./CodeViewer";
+import { InlineErrorNotice } from "../../../ui/notice";
+import { SourceCodeViewer } from "./CodeViewer";
+import { parseCsv, parseSmallCsvNow, type CsvParseResult } from "./csvParse";
+import { streamFileText } from "../streamBytes";
+import { formatBytes } from "../../../../../shared/formatting";
 import type { ViewerProps } from "./types";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
 import { readViewerMode, rememberViewerMode } from "./viewerModeMemory";
 
 const ROW_HEIGHT = 26;
 const MAX_ROWS = 500_000;
+/** Bytes a streamed CSV reads at most; a larger file shows its first rows and says so. */
+const MAX_STREAM_BYTES = 64 * 1024 * 1024;
+/** Same order as `localeCompare`, without building a collator per comparison. */
+const CELL_COLLATOR = new Intl.Collator();
 
 type SortState = { col: number; dir: "asc" | "desc" } | null;
+/** The table and the status lines the effect's parse sets. */
+type ParseView = CsvParseResult & {
+  parsing: boolean;
+  byteCapped: boolean;
+  streamError: string | null;
+  parseError: string | null;
+};
+const NO_STATUS = { parsing: false, byteCapped: false, streamError: null, parseError: null } as const;
+const FIRST_PARSE: ParseView = { rows: [], truncated: false, ...NO_STATUS, parsing: true };
 type Mode = "table" | "source";
 
 /**
@@ -20,9 +37,13 @@ type Mode = "table" | "source";
  * Source is only offered when the payload round-trips as text (`!readOnly`):
  * an oversized streamed CSV keeps the table so a partial buffer can never be
  * saved back and truncate the file.
+ *
+ * `revision` is the reload `content` was read under: a large file whose first
+ * chunk is unchanged can still have changed after it, so a new revision reads
+ * the rest again (keeping the table on screen meanwhile).
  */
-export function CsvViewer(props: ViewerProps) {
-  const { files, workspaceId, tab, content, registry, readOnly } = props;
+export function CsvViewer(props: ViewerProps & { revision?: number }) {
+  const { files, workspaceId, tab, content, registry, readOnly, revision } = props;
   const [storedMode, setModeState] = useState<Mode>(() => readViewerMode<Mode>(tab.id, "table"));
   const setMode = (next: Mode) => {
     rememberViewerMode(tab.id, next);
@@ -32,90 +53,119 @@ export function CsvViewer(props: ViewerProps) {
   // edited (e.g. the file grew past the inline limit): normalize to the table
   // so the parse effect and the render agree on one mode.
   const mode: Mode = readOnly ? "table" : storedMode;
-  const [rows, setRows] = useState<string[][]>([]);
-  const [parsing, setParsing] = useState(true);
-  const [truncated, setTruncated] = useState(false);
+  const delimiter = tab.path.toLowerCase().endsWith(".tsv") ? "\t" : ",";
+  // The text to show: the dirty Monaco buffer when Source mode holds unsaved
+  // edits, else the readFile payload (plus streamed ranges when it is partial).
+  // A clean model is deliberately ignored: external edits reload `content`,
+  // not the parked model, so a clean model may be stale. Read per render so a
+  // table reparses when the same tab's Source buffer changes in a split group.
+  const liveText = registry.isDirty(tab.id) ? registry.getValue(tab.id) : null;
+  const baseText = liveText ?? content.content;
+  const streams = liveText == null && content.isPartial === true;
+  // Small, complete text parses during render, so the table paints at once.
+  const inlineParse = useMemo(
+    () => (mode === "table" && !streams ? parseSmallCsvNow(baseText, delimiter, MAX_ROWS) : null),
+    [mode, streams, baseText, delimiter],
+  );
+  // Larger or streamed text: parsed by the effect below (`parseCsv`: a bundled
+  // worker, and every outcome ends the loading state).
+  const [effectView, setEffectView] = useState<ParseView>(FIRST_PARSE);
+  // The last table parsed inline: a file that grows past the inline size
+  // keeps it on screen while its first effect parse runs.
+  const lastInlineRef = useRef<CsvParseResult | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<SortState>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  const delimiter = tab.path.toLowerCase().endsWith(".tsv") ? "\t" : ",";
-
-  // Assemble the full text (the dirty Monaco buffer when Source mode holds
-  // unsaved edits, else the authoritative readFile payload plus streamed
-  // ranges when the first chunk is partial) then parse off the main thread
-  // via papaparse's worker. A clean model is deliberately ignored: external
-  // edits reload `content`, not the parked model, so a clean model may be
-  // stale. `liveText` is computed per render and included in the effect deps
-  // so a table view reparses when the same tab's Source buffer changes in a
-  // split editor group (dirty-change notifications re-render the workbench).
-  const liveText = registry.isDirty(tab.id) ? registry.getValue(tab.id) : null;
-  useEffect(() => {
+  // A layout effect: the table on screen is swapped for the right one before
+  // the browser paints, never after a frame of an older table or none.
+  useLayoutEffect(() => {
+    if (inlineParse) {
+      lastInlineRef.current = inlineParse;
+      return;
+    }
     if (mode !== "table") return;
-    let cancelled = false;
-    setParsing(true);
-    setTruncated(false);
+    const lastInline = lastInlineRef.current;
+    lastInlineRef.current = null;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // A re-parse keeps the last table on screen until the new one is ready.
+    setEffectView((prev) => ({ ...(lastInline ?? prev), ...NO_STATUS, parsing: true }));
     (async () => {
-      const live = liveText;
-      let text = live ?? content.content;
-      let next: number | null = live == null && content.isPartial ? content.nextOffset ?? null : null;
-      let guard = 0;
-      while (next != null) {
-        const page = await files.readFileRange({ workspaceId, path: tab.path, offset: next, length: 512 * 1024 });
-        if (cancelled) return;
-        text += page.content;
-        next = page.nextOffset;
-        if (++guard > 10_000) break;
+      let text = baseText;
+      let byteCapped = false;
+      let streamError: string | null = null;
+      if (streams && content.nextOffset != null) {
+        const result = await streamFileText(files, workspaceId, tab.path, {
+          prefix: baseText,
+          startOffset: content.nextOffset,
+          endOffset: MAX_STREAM_BYTES,
+          isCancelled: () => signal.aborted,
+        });
+        if (signal.aborted || result.cancelled) return;
+        text = result.text;
+        if (result.error) {
+          streamError = plainErrorText(result.error, "Could not load the rest of this CSV.");
+        } else if (result.truncated) {
+          // Cut at the last whole line so the final row is not a fragment.
+          const lastNewline = text.lastIndexOf("\n");
+          if (lastNewline > 0) text = text.slice(0, lastNewline);
+          byteCapped = true;
+        }
       }
-      Papa.parse<string[]>(text, {
-        delimiter,
-        worker: true,
-        skipEmptyLines: true,
-        complete: (result) => {
-          if (cancelled) return;
-          let data = result.data as string[][];
-          if (data.length > MAX_ROWS) {
-            data = data.slice(0, MAX_ROWS);
-            setTruncated(true);
-          }
-          setRows(data);
-          setParsing(false);
-        },
-        error: () => {
-          if (!cancelled) setParsing(false);
-        },
-      });
+      if (signal.aborted) return;
+      try {
+        const result = await parseCsv({ text, delimiter, maxRows: MAX_ROWS, cutAtCap: byteCapped }, signal);
+        if (signal.aborted) return;
+        setEffectView({ ...result, parsing: false, byteCapped, streamError, parseError: null });
+      } catch (err) {
+        if (signal.aborted) return;
+        const parseError = plainErrorText(err, "This CSV could not be parsed.");
+        setEffectView({ rows: [], truncated: false, parsing: false, byteCapped, streamError, parseError });
+      }
     })();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [files, workspaceId, tab.id, tab.path, content.content, content.isPartial, content.nextOffset, delimiter, liveText, mode, registry]);
+  }, [files, workspaceId, tab.path, baseText, streams, content.nextOffset, delimiter, inlineParse, mode, retryNonce, revision]);
+
+  const { rows, truncated, parsing, byteCapped, streamError, parseError } = inlineParse ? { ...inlineParse, ...NO_STATUS } : effectView;
 
   const header = rows[0] ?? [];
   const bodyRows = useMemo(() => rows.slice(1), [rows]);
 
-  // Index-based filter + sort so we never copy row data.
+  // Index-based filter + sort so we never copy row data. The filter input
+  // stays responsive on large tables: React renders the keystroke first and
+  // re-filters with the deferred value.
+  const deferredFilter = useDeferredValue(filter);
   const visibleIndexes = useMemo(() => {
-    const needle = filter.trim().toLowerCase();
+    const needle = deferredFilter.trim().toLowerCase();
     let indexes = bodyRows.map((_, i) => i);
     if (needle) {
       indexes = indexes.filter((i) => bodyRows[i]!.some((cell) => cell.toLowerCase().includes(needle)));
     }
     if (sort) {
       const { col, dir } = sort;
-      indexes = [...indexes].sort((a, b) => {
-        const av = bodyRows[a]![col] ?? "";
-        const bv = bodyRows[b]![col] ?? "";
-        const an = Number(av);
-        const bn = Number(bv);
-        const cmp = Number.isFinite(an) && Number.isFinite(bn) && av !== "" && bv !== ""
+      const sign = dir === "asc" ? 1 : -1;
+      // Numbers sort numerically when both cells are numbers; parse each
+      // cell once rather than twice per comparison.
+      const numeric = new Float64Array(bodyRows.length);
+      for (const i of indexes) {
+        const cell = bodyRows[i]![col] ?? "";
+        numeric[i] = cell === "" ? Number.NaN : Number(cell);
+      }
+      indexes.sort((a, b) => {
+        const an = numeric[a]!;
+        const bn = numeric[b]!;
+        const cmp = Number.isFinite(an) && Number.isFinite(bn)
           ? an - bn
-          : av.localeCompare(bv);
-        return dir === "asc" ? cmp : -cmp;
+          : CELL_COLLATOR.compare(bodyRows[a]![col] ?? "", bodyRows[b]![col] ?? "");
+        return sign * cmp;
       });
     }
     return indexes;
-  }, [bodyRows, filter, sort]);
+  }, [bodyRows, deferredFilter, sort]);
 
   const virtualizer = useVirtualizer({
     count: visibleIndexes.length,
@@ -145,13 +195,15 @@ export function CsvViewer(props: ViewerProps) {
           {modeToggle}
         </div>
         <div className="min-h-0 min-w-0 flex-1">
-          <CodeViewer {...props} />
+          <SourceCodeViewer {...props} />
         </div>
       </div>
     );
   }
 
-  if (parsing) {
+  // A re-parse (the file changed on disk, or Source edits) keeps the last
+  // table on screen until the new one is ready.
+  if (parsing && rows.length === 0) {
     return <div className="flex h-full items-center justify-center text-sm" style={{ color: COLORS.textDim }}>Parsing CSV…</div>;
   }
 
@@ -169,9 +221,27 @@ export function CsvViewer(props: ViewerProps) {
             style={{ borderColor: COLORS.border, color: COLORS.textPrimary, minWidth: 180 }}
           />
         </div>
-        <span className="ml-auto text-xs" style={{ color: COLORS.textDim }}>
-          {visibleIndexes.length.toLocaleString()} / {bodyRows.length.toLocaleString()} rows
-          {truncated ? ` · capped at ${MAX_ROWS.toLocaleString()}` : ""}
+        <span className="ml-auto flex items-center gap-2 text-xs" style={{ color: COLORS.textDim }}>
+          {parsing ? <span>Updating…</span> : null}
+          {parseError ? <InlineErrorNotice id="files-csv-parse" message={parseError} maxWidth={320} /> : null}
+          {streamError ? (
+            <>
+              <InlineErrorNotice id="files-csv-stream" message={streamError} maxWidth={320} />
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="underline hover:opacity-80"
+                style={{ color: COLORS.textPrimary }}
+              >
+                Try again
+              </button>
+            </>
+          ) : null}
+          <span>
+            {visibleIndexes.length.toLocaleString()} / {bodyRows.length.toLocaleString()} rows
+            {truncated ? ` · capped at ${MAX_ROWS.toLocaleString()}` : ""}
+            {byteCapped ? ` · first ${formatBytes(MAX_STREAM_BYTES)} of the file` : ""}
+          </span>
         </span>
       </div>
 

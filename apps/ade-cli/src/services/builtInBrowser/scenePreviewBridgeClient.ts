@@ -1,4 +1,6 @@
 import type { ScenePreviewRequest, ScenePreviewResult } from "../../../../desktop/src/shared/scenePreview";
+import { JsonRpcResponseError } from "../../lib/jsonRpcClient";
+import { DesktopBridgeUnavailableError } from "./desktopBridgeClient";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -24,10 +26,66 @@ export function isScenePreviewBridgeMethod(name: string): name is ScenePreviewBr
 const RENDER_TIMEOUT_MS = 45_000;
 export const SCENE_PREVIEW_NO_DESKTOP = `Previewing a scene needs the ${BRAND.NAME} desktop app on this machine, and none is attached.`;
 
+const TRANSPORT_UNAVAILABLE_ERRNO = new Set([
+  "ENOENT",
+  "ECONNREFUSED",
+  "ENOTSOCK",
+  "EACCES",
+  "EPERM",
+  "EPIPE",
+  "ECONNRESET",
+  "ERR_STREAM_DESTROYED",
+]);
+
+/**
+ * True only when the desktop scene-preview bridge could not be reached over
+ * its socket/pipe. Application-level errors answered by Desktop (scene policy,
+ * validation, render failures) arrive as `JsonRpcResponseError` and are NEVER
+ * treated as transport unavailability.
+ */
+export function isScenePreviewTransportUnavailableError(error: unknown): boolean {
+  if (error instanceof JsonRpcResponseError) return false;
+  if (error instanceof DesktopBridgeUnavailableError) return true;
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && TRANSPORT_UNAVAILABLE_ERRNO.has(code)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (message === SCENE_PREVIEW_NO_DESKTOP) return true;
+  return /(?:timed out connecting to the .* desktop app|socket (?:is )?closed|socket hang up|\b(?:ENOENT|ECONNREFUSED|ENOTSOCK|EACCES|EPERM|EPIPE|ECONNRESET|ERR_STREAM_DESTROYED)\b)/i.test(message);
+}
+
 export type ScenePreviewer = {
   render(request: ScenePreviewRequest): Promise<ScenePreviewResult>;
   dispose(): void;
 };
+
+/**
+ * Prefer the desktop scene previewer when attached, falling back once to the
+ * headless Chromium previewer on verified transport-unavailable errors.
+ */
+export function createScenePreviewerWithHeadlessFallback(args: {
+  getDesktopPreviewer: () => ScenePreviewer | null;
+  getHeadlessPreviewer: () => ScenePreviewer;
+  onFallback?: (error: unknown) => void;
+}): ScenePreviewer {
+  return {
+    async render(request) {
+      const desktop = args.getDesktopPreviewer();
+      if (!desktop) {
+        return await args.getHeadlessPreviewer().render(request);
+      }
+      try {
+        return await desktop.render(request);
+      } catch (error) {
+        if (!isScenePreviewTransportUnavailableError(error)) throw error;
+        args.onFallback?.(error);
+        return await args.getHeadlessPreviewer().render(request);
+      }
+    },
+    dispose() {
+      // Owned by bootstrap lifecycle.
+    },
+  };
+}
 
 export function createScenePreviewBridgeClient(args: {
   socketPath: string;

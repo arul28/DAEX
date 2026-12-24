@@ -84,12 +84,13 @@ extension View {
   /// The Hub's single stack keeps its header across the top. The Duo's closed
   /// outer display would otherwise turn the bar into a vertical rail along its
   /// curved edge, which put the header's icons in a column of their own and
-  /// cost the grid, the filters and the composer that width.
+  /// cost the grid, the filters and the composer that width. `isOn` is a value,
+  /// not a condition around the stack: that would build it again on a fold.
   @ViewBuilder
-  func hubHeaderStaysOnTop() -> some View {
+  func hubHeaderStaysOnTop(_ isOn: Bool = true) -> some View {
     #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
     if #available(iOS 27.1, *) {
-      toolbarVerticalBehavior(.disabled)
+      toolbarVerticalBehavior(isOn ? .disabled : .automatic)
     } else {
       self
     }
@@ -104,9 +105,11 @@ extension View {
   /// a home indicator the composer's box sits as far above the bottom edge as
   /// a bottom bar does (the edge bar's concentric inset) instead of on top of
   /// the whole safe area, and the list above it runs down to meet it. The
-  /// keyboard still pushes the column up.
-  func hubComposerAtScreenBottom() -> some View {
-    modifier(HubComposerScreenBottom())
+  /// keyboard still pushes the column up. `isActive` false changes nothing: the
+  /// edge bar has its own (`duoEdgeBarAlignedBottom`), and a turn between the
+  /// two must keep the composer.
+  func hubComposerAtScreenBottom(isActive: Bool = true) -> some View {
+    modifier(HubComposerScreenBottom(isActive: isActive))
   }
 
   /// Keeps a header row out of the status bar, and off the screen's top edge
@@ -165,25 +168,32 @@ private struct HubComposerScreenBottom: ViewModifier {
     var cornerCamera = false
   }
 
-  @State private var bottom = Bottom()
+  let isActive: Bool
+  /// Read before the first layout: the window is up by then.
+  @State private var bottom = HubComposerScreenBottom.reading() ?? Bottom()
 
   func body(content: Content) -> some View {
+    let pastIndicator = isActive && bottom.homeIndicator
     content
-      .padding(.bottom, bottom.homeIndicator ? max(0, DuoEdgeBar.bottomInset - HubInlineComposer.bottomPadding) : 0)
-      .environment(\.hubComposerCornerClearance, bottom.cornerCamera ? HubComposerScreenBottom.cameraClearance : 0)
-      .ignoresSafeArea(.container, edges: bottom.homeIndicator ? .bottom : [])
+      .padding(.bottom, pastIndicator ? max(0, DuoEdgeBar.bottomInset - HubInlineComposer.bottomPadding) : 0)
+      .environment(\.hubComposerCornerClearance, isActive && bottom.cornerCamera ? HubComposerScreenBottom.cameraClearance : 0)
+      .ignoresSafeArea(.container, edges: pastIndicator ? .bottom : [])
       .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
-        guard let window = hubKeyWindowScene()?.windows.first else { return }
-        let inset = window.safeAreaInsets.bottom
-        let landscape = window.bounds.width > window.bounds.height
-        // Held landscape an iPhone's home indicator takes ~21pt; a far deeper
-        // bottom inset is the outer display's camera, in its corner.
-        let next = Bottom(
-          homeIndicator: inset > DuoEdgeBar.bottomInset,
-          cornerCamera: landscape && inset > 60
-        )
-        if next != bottom { bottom = next }
+        if let next = HubComposerScreenBottom.reading(), next != bottom { bottom = next }
       }
+  }
+
+  @MainActor
+  private static func reading() -> Bottom? {
+    guard let window = hubKeyWindowScene()?.windows.first else { return nil }
+    let inset = window.safeAreaInsets.bottom
+    let landscape = window.bounds.width > window.bounds.height
+    // Held landscape an iPhone's home indicator takes ~21pt; a far deeper
+    // bottom inset is the outer display's camera, in its corner.
+    return Bottom(
+      homeIndicator: inset > DuoEdgeBar.bottomInset,
+      cornerCamera: landscape && inset > 60
+    )
   }
 
   /// From the screen's trailing edge to clear of the outer display's camera,
@@ -215,8 +225,37 @@ struct HubComposerClearsCorner<Content: View>: View {
   }
 }
 
+/// What the Hub's header measured on each display, so the Hub built again (a
+/// fold, a project closed) has its header in place on its first frame. The
+/// live reading still corrects it.
+@MainActor
+final class HubHeaderPlace {
+  static let shared = HubHeaderPlace()
+
+  struct Reading {
+    /// The band beside the clock (`hubStatusBandReading`), nil for a row of its own.
+    var band: CGSize?
+    var clearance: CGFloat = 0
+  }
+
+  /// By the window's size: a display, and how it is held.
+  private var readings: [String: Reading] = [:]
+
+  private var key: String? {
+    guard let size = hubKeyWindowScene()?.windows.first?.bounds.size else { return nil }
+    return "\(Int(size.width))x\(Int(size.height))"
+  }
+
+  var reading: Reading { key.flatMap { readings[$0] } ?? Reading() }
+
+  func note(_ change: (inout Reading) -> Void) {
+    guard let key else { return }
+    change(&readings[key, default: Reading()])
+  }
+}
+
 private struct HubStatusBarClearance: ViewModifier {
-  @State private var clearance: CGFloat = 0
+  @State private var clearance = HubHeaderPlace.shared.reading.clearance
 
   func body(content: Content) -> some View {
     content
@@ -226,7 +265,9 @@ private struct HubStatusBarClearance: ViewModifier {
         let underStatus = status.isEmpty ? 0 : status.maxY - frame.minY
         let offEdge = 8 - frame.minY
         let next = max(0, underStatus, offEdge)
-        if abs(next - clearance) > 0.5 { clearance = next }
+        guard abs(next - clearance) > 0.5 else { return }
+        clearance = next
+        HubHeaderPlace.shared.note { $0.clearance = next }
       }
   }
 }
@@ -255,6 +296,7 @@ struct HubActivityToolbarButton: View {
 
 /// The signed-in account's picture. Opens Settings, where the account lives.
 struct HubAccountButton: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let action: () -> Void
 
@@ -265,7 +307,7 @@ struct HubAccountButton: View {
         .frame(width: 34, height: 34)
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Account: \(identity.displayName)")
+    .accessibilityLabel(streamerMode ? "Account" : "Account: \(identity.displayName)")
     .accessibilityHint("Opens Settings.")
   }
 }
@@ -488,7 +530,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
   /// and those sum to the chat count, so "6 lanes · 7 chats" printed a total
   /// beside its own breakdown.
   let metaLine: String
-  /// The meta line is an account note ("Not on a computer yet"), so the card
+  /// The meta line is a note ("No agents"), so the card
   /// has no agents to count and says nothing about them.
   let metaLineIsNote: Bool
   /// "2 need you · 3 working", or nil when the project is quiet — the same
@@ -504,6 +546,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
   /// They are all Done chats: the host keeps every other chat in the roster.
   let olderChatCount: Int
   fileprivate let renderSignature: Int
+  fileprivate let tileSignature: Int
 
   var id: String { project.id }
 
@@ -520,12 +563,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
   /// `buildHubProjectPresentation`, so folding the card away changes what is
   /// drawn and never what is counted. Child rows are counted too — see
   /// `HubChatRowPresentation.accumulateStateTally`.
-  var stateCounts: [HubStateCount] {
-    var tally: [ActivityBoardColumn: Int] = [:]
-    for lane in lanes { lane.accumulateStateTally(into: &tally) }
-    if olderChatCount > 0 { tally[.done, default: 0] += olderChatCount }
-    return hubTreeStateCounts(tally)
-  }
+  let stateCounts: [HubStateCount]
 
   init(
     project: MobileProjectSummary,
@@ -538,7 +576,9 @@ struct HubProjectPresentation: Equatable, Identifiable {
     attentionCount: Int = 0,
     runningCount: Int = 0,
     olderChatCount: Int = 0,
-    note: String? = nil
+    note: String? = nil,
+    /// A saved card keeps only its newest rows, so it brings its counts.
+    stateCounts: [HubStateCount]? = nil
   ) {
     self.project = project
     self.olderChatCount = olderChatCount
@@ -552,8 +592,27 @@ struct HubProjectPresentation: Equatable, Identifiable {
     self.runningCount = runningCount
     // An account project no reachable machine shows says where it is
     // instead of a lane count it cannot know.
-    self.metaLine = note ?? "\(laneCount) lane\(laneCount == 1 ? "" : "s")"
+    let metaLine = note ?? "\(laneCount) lane\(laneCount == 1 ? "" : "s")"
+    self.metaLine = metaLine
     self.metaLineIsNote = note != nil
+    let counts = stateCounts ?? {
+      var tally: [ActivityBoardColumn: Int] = [:]
+      for lane in lanes { lane.accumulateStateTally(into: &tally) }
+      if olderChatCount > 0 { tally[.done, default: 0] += olderChatCount }
+      return hubTreeStateCounts(tally)
+    }()
+    self.stateCounts = counts
+    var tile = Hasher()
+    tile.combine(project.id)
+    tile.combine(project.displayName)
+    tile.combine(project.rootPath)
+    tile.combine(hubProjectIconSignature(project.iconDataUrl))
+    tile.combine(isActive)
+    tile.combine(isSwitching)
+    tile.combine(metaLine)
+    tile.combine(note != nil)
+    tile.combine(counts)
+    self.tileSignature = tile.finalize()
     self.statusLine = hubProjectStatusLine(
       attentionCount: attentionCount,
       runningCount: runningCount
@@ -575,6 +634,12 @@ struct HubProjectPresentation: Equatable, Identifiable {
     lhs.renderSignature == rhs.renderSignature
   }
 
+  /// A tile shows counts, not chats: a chat's new time, title or preview
+  /// changes the card and leaves its tile as it is.
+  func drawsSameTile(as other: HubProjectPresentation) -> Bool {
+    tileSignature == other.tileSignature
+  }
+
   /// The same card under another name and icon: an account project's card
   /// shows the account's name, not the folder name of the machine that
   /// happened to come first.
@@ -594,7 +659,8 @@ struct HubProjectPresentation: Equatable, Identifiable {
       attentionCount: attentionCount,
       runningCount: runningCount,
       olderChatCount: olderChatCount,
-      note: metaLineIsNote ? metaLine : nil
+      note: metaLineIsNote ? metaLine : nil,
+      stateCounts: stateCounts
     )
   }
 }
@@ -1095,11 +1161,9 @@ struct HubProjectCard: View, Equatable {
 
       // The state breakdown stacked over the lane count, on the trailing edge.
       VStack(alignment: .trailing, spacing: 2) {
-        // Gated: a stack applies its spacing around an empty child. Bound to a
-        // local because `stateCounts` walks the whole lane tree on each ask.
-        let stateCounts = presentation.stateCounts
-        if !stateCounts.isEmpty {
-          HubStateSummary(counts: stateCounts)
+        // Gated: a stack applies its spacing around an empty child.
+        if !presentation.stateCounts.isEmpty {
+          HubStateSummary(counts: presentation.stateCounts)
         }
 
         Text(presentation.metaLine)
@@ -1175,34 +1239,61 @@ enum HubProjectGridMetrics {
   }
 }
 
+/// What a card says in place of its chevron while no computer that has its
+/// folder answers.
+enum HubFolderOfflineAction: Equatable {
+  case reconnect
+  /// The person disconnected the computer.
+  case resume
+  case reconnecting
+
+  var title: String {
+    switch self {
+    case .reconnect: return "Reconnect"
+    case .resume: return "Resume"
+    case .reconnecting: return "Reconnecting\u{2026}"
+    }
+  }
+}
+
+private struct HubFolderOfflineLabel: View {
+  let action: HubFolderOfflineAction
+
+  var body: some View {
+    HStack(spacing: 4) {
+      if action == .reconnecting { ProgressView().controlSize(.mini) }
+      Text(action.title)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+    }
+  }
+}
+
 /// One project as a grid tile, modelled on desktop's project cards: its icon,
-/// the machines it is on (a chip, when the user has more than one machine),
-/// its name, agent counts by state, lane count, and the open chevron.
-/// Tapping the tile opens the project and its lanes and chats. Long-press for Open, the
-/// project's other folders, Change icon…, Move to top, Copy path, Location,
-/// Hide on this iPhone, and Remove….
+/// its name and address, agent counts by state, lane count, and the open
+/// chevron. A tile never counts computers: a project is one thing wherever its
+/// folders are. Tapping the tile opens the project and its lanes and chats.
+/// Long-press for Open, Publish to GitHub, Change icon, Move to top, Location
+/// (with the project's other folders), Hide on this iPhone, and Remove.
 struct HubProjectTile: View, Equatable {
   let presentation: HubProjectPresentation
-  /// "Arul’s Mac Studio" or "2 machines": spoken, and the long-press menu's
-  /// header. nil when the user has one machine.
-  var machineLabel: String?
-  /// How many machines the project is on; the chip shows the count, which
-  /// never truncates in a narrow tile. 0 hides it.
-  var machineCount = 0
-  /// How many of those computers the phone can reach now, for an account
-  /// project (the chip reads "1/2", with a dot while one is). Nil: the chip
-  /// shows the count alone.
-  var machineLive: Int? = nil
-  /// The line under the name: the project's GitHub `owner/name`, never a
-  /// folder path. Nil shows none.
+  /// The line under the name: the project's GitHub `owner/name`, "Synced
+  /// privately", or where a local folder is. Never a folder path. Nil shows
+  /// none.
   var subtitle: String? = nil
   /// Nil while the list is not selecting; else whether this tile is ticked.
   /// While selecting, a tap ticks (the caller's `onOpenProject`) and the
   /// long-press menu is off.
   var selection: Bool? = nil
+  /// Dims a folder's card while its computer does not answer. Nil for every
+  /// account project: it always opens.
+  var offlineAction: HubFolderOfflineAction? = nil
   /// The project's machines can store a new icon (`projectIcon` feature).
   var canChangeIcon = false
   var canMoveToTop = true
+  /// A private project that is not on GitHub yet: "Publish to GitHub" shows.
+  var canPublish = false
   /// An account project: "Location" opens where its folders are.
   var canShowLocation = false
   /// The card's account project. The menu actions name it, so a card whose
@@ -1224,6 +1315,7 @@ struct HubProjectTile: View, Equatable {
   /// account). Nil hides the item.
   var onRemove: (() -> Void)? = nil
   var onLocation: () -> Void = {}
+  var onPublish: () -> Void = {}
 
   @State private var iconPickerShown = false
   @State private var pickedIcon: PhotosPickerItem?
@@ -1241,7 +1333,6 @@ struct HubProjectTile: View, Equatable {
   }
 
   var body: some View {
-    // One tree walk for the counts, live edge and spoken summary.
     let counts = presentation.stateCounts
     Button(action: onOpenProject) {
       VStack(alignment: .leading, spacing: 0) {
@@ -1278,12 +1369,13 @@ struct HubProjectTile: View, Equatable {
             .strokeBorder(ADEColor.accent.opacity(0.45), lineWidth: 1)
         }
       }
+      .opacity(offlineAction == nil ? 1 : 0.6)
       .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
       .contentShape(RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
     }
     .buttonStyle(ADEPressableCardStyle())
     .accessibilityLabel(tileSpokenLabel(counts: counts))
-    .accessibilityHint(selection == nil ? "Opens the project." : "Selects the project.")
+    .accessibilityHint(tileHint)
     .accessibilityAddTraits(selection == true ? .isSelected : [])
     .adeContextMenu {
       if selection == nil {
@@ -1313,36 +1405,23 @@ struct HubProjectTile: View, Equatable {
     }
   }
 
-  /// Other folders listed in the menu itself; more open in a submenu.
-  private static let inlineFolderLimit = 2
+  @ViewBuilder
+  private var folderButtons: some View {
+    ForEach(otherFolders) { folder in
+      Button { onOpenFolder(folder) } label: {
+        Label(folder.label, systemImage: "folder")
+      }
+    }
+  }
 
   @ViewBuilder
   private var menuItems: some View {
-      if let machineLabel {
-        Section("On \(machineLabel)") {}
-      }
       Button(action: onOpenProject) {
         Label("Open", systemImage: "arrow.up.forward.app")
       }
-      if otherFolders.count > Self.inlineFolderLimit {
-        // More folders open in a submenu instead of lengthening this one.
-        ADEMenu {
-          ForEach(otherFolders) { folder in
-            Button { onOpenFolder(folder) } label: {
-              Label(folder.label, systemImage: "folder")
-            }
-          }
-        } label: {
-          Label("Other folders", systemImage: "folder")
-          Text("\(otherFolders.count)")
-        }
-      } else if !otherFolders.isEmpty {
-        Section("Other folders") {
-          ForEach(otherFolders) { folder in
-            Button { onOpenFolder(folder) } label: {
-              Label(folder.label, systemImage: "folder")
-            }
-          }
+      if canPublish {
+        Button(action: onPublish) {
+          Label("Publish to GitHub\u{2026}", systemImage: "arrow.up.circle")
         }
       }
       if canChangeIcon {
@@ -1355,16 +1434,30 @@ struct HubProjectTile: View, Equatable {
           Label("Move to top", systemImage: "arrow.up.to.line")
         }
       }
-      if let rootPath {
+      // The Location page shows an account project's paths.
+      if let rootPath, !canShowLocation {
         Button {
           UIPasteboard.general.string = rootPath
         } label: {
           Label("Copy path", systemImage: "doc.on.doc")
         }
       }
-      if canShowLocation {
+      if canShowLocation, otherFolders.isEmpty {
         Button(action: onLocation) {
           Label("Location", systemImage: "folder")
+        }
+      } else if !otherFolders.isEmpty {
+        ADEMenu {
+          if canShowLocation {
+            Button(action: onLocation) {
+              Label("Show location", systemImage: "folder")
+            }
+            Section("Other folders") { folderButtons }
+          } else {
+            folderButtons
+          }
+        } label: {
+          Label(canShowLocation ? "Location" : "Other folders", systemImage: "folder")
         }
       }
       if onHide != nil || onRemove != nil {
@@ -1410,16 +1503,10 @@ struct HubProjectTile: View, Equatable {
         if let selection { HubSelectionMark(selected: selection) }
       }
     } else {
-      ViewThatFits(in: .horizontal) {
-        HStack(alignment: .top, spacing: 6) {
-          projectIcon
-          Spacer(minLength: 0)
-          trailingMark
-        }
-        VStack(alignment: .leading, spacing: 6) {
-          projectIcon
-          trailingMark
-        }
+      HStack(alignment: .top, spacing: 6) {
+        projectIcon
+        Spacer(minLength: 0)
+        if let selection { HubSelectionMark(selected: selection) }
       }
       projectName.padding(.top, 8)
     }
@@ -1428,7 +1515,8 @@ struct HubProjectTile: View, Equatable {
       Text(subtitle)
         .font(.caption)
         .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+        // An address shortens in its middle; "Only on <computer>" wraps.
+        .lineLimit(typeSize.isAccessibilitySize ? nil : subtitle.contains("/") ? 1 : 2)
         .truncationMode(.middle)
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
@@ -1451,68 +1539,65 @@ struct HubProjectTile: View, Equatable {
           .foregroundStyle(ADEColor.textMuted)
       }
 
-      let chipOnBottomLine = isShort && selection == nil && showsMachineChip
-      HStack(alignment: .lastTextBaseline, spacing: 6) {
-        Text(presentation.metaLine)
-          .font(.caption2)
-          .foregroundStyle(ADEColor.textMuted)
-          .multilineTextAlignment(.leading)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        if chipOnBottomLine { machineChip }
-        if presentation.isSwitching {
-          ProgressView().controlSize(.small)
-        } else if selection == nil, !chipOnBottomLine {
-          ADESettingsChevron()
+      if let offlineAction, selection == nil, !presentation.isSwitching {
+        // Wider than the chevron: on a narrow tile it takes the whole line.
+        ViewThatFits(in: .horizontal) {
+          HStack(alignment: .lastTextBaseline, spacing: 6) {
+            Text(presentation.metaLine)
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+            Spacer(minLength: 0)
+            HubFolderOfflineLabel(action: offlineAction)
+          }
+          HubFolderOfflineLabel(action: offlineAction)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+      } else {
+        HStack(alignment: .lastTextBaseline, spacing: 6) {
+          Text(presentation.metaLine)
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if presentation.isSwitching {
+            ProgressView().controlSize(.small)
+          } else if selection == nil {
+            ADESettingsChevron()
+          }
         }
       }
     }
   }
 
-  /// Top trailing: the tick while selecting, else the computer chip.
-  @ViewBuilder
-  private var trailingMark: some View {
-    if let selection {
-      HubSelectionMark(selected: selection)
-    } else {
-      machineChip
-    }
-  }
-
-  private var showsMachineChip: Bool { machineLabel != nil && machineCount > 0 }
-
-  @ViewBuilder
-  private var machineChip: some View {
-    if showsMachineChip {
-      HubProjectMachineChip(count: machineCount, live: machineLive)
-    }
+  private var tileHint: String {
+    if selection != nil { return "Selects the project." }
+    return offlineAction == nil ? "Opens the project." : "Connects its computer, then opens the project."
   }
 
   private func tileSpokenLabel(counts: [HubStateCount]) -> String {
     var parts = [project.displayName]
     if let subtitle { parts.append(subtitle) }
-    // Spoken like the chip: a count, never a machine name.
-    if machineLabel != nil, machineCount > 0, !presentation.metaLineIsNote {
-      parts.append(machineCount == 1 ? "on 1 computer" : "on \(machineCount) computers")
-    }
-    if let machineLive, machineCount > 0 { parts.append("\(machineLive) of \(machineCount) online") }
     if !counts.isEmpty { parts.append(hubStateSummaryLabel(counts)) }
     parts.append(presentation.metaLine)
+    if let offlineAction { parts.append(offlineAction == .reconnecting ? offlineAction.title : "Offline") }
     return parts.joined(separator: ", ")
   }
 
+  /// The closures are not compared, so they must look up what they act on when
+  /// they run, never keep the card they were made with.
   static func == (lhs: HubProjectTile, rhs: HubProjectTile) -> Bool {
-    lhs.presentation == rhs.presentation
-      && lhs.machineLabel == rhs.machineLabel
-      && lhs.machineCount == rhs.machineCount
-      && lhs.machineLive == rhs.machineLive
+    lhs.presentation.drawsSameTile(as: rhs.presentation)
       && lhs.canChangeIcon == rhs.canChangeIcon
       && lhs.canMoveToTop == rhs.canMoveToTop
+      && lhs.canPublish == rhs.canPublish
       && lhs.canShowLocation == rhs.canShowLocation
       && (lhs.onRemove == nil) == (rhs.onRemove == nil)
       && (lhs.onHide == nil) == (rhs.onHide == nil)
       && lhs.subtitle == rhs.subtitle
       && lhs.selection == rhs.selection
+      && lhs.offlineAction == rhs.offlineAction
       && lhs.accountProjectId == rhs.accountProjectId
       && lhs.otherFolders == rhs.otherFolders
   }
@@ -1538,71 +1623,39 @@ func hubFolderName(_ rootPath: String?) -> String? {
   return parts.last.map(String.init)
 }
 
-/// How many machines a project is on, as a quiet chip: a computer glyph and
-/// the count. The names are in the long-press menu and the spoken label.
-struct HubProjectMachineChip: View {
-  let count: Int
-  /// Reachable computers, for an account project: "1/2" with the reachable
-  /// count first; a green dot while at least one is reachable.
-  var live: Int? = nil
-
-  var body: some View {
-    HStack(spacing: 3) {
-      if let live, live > 0 {
-        Circle()
-          .fill(ADEColor.success)
-          .frame(width: 5, height: 5)
-      }
-      Image(systemName: count > 1 ? "macbook.and.iphone" : "desktopcomputer")
-        .font(.system(size: 10, weight: .semibold))
-      if let live, count > 1 || live < count {
-        (Text("\(live)").foregroundStyle(live > 0 ? ADEColor.textPrimary : ADEColor.textSecondary)
-          + Text("/\(count)").foregroundStyle(ADEColor.textMuted))
-          .font(.caption2.weight(.semibold))
-          .monospacedDigit()
-      } else {
-        Text("\(count)")
-          .font(.caption2.weight(.semibold))
-          .monospacedDigit()
-      }
-    }
-    .foregroundStyle(ADEColor.textSecondary)
-    .padding(.horizontal, 7)
-    .padding(.vertical, 3)
-    .background(ADEKit.track, in: Capsule())
-    .fixedSize()
-    .accessibilityHidden(true)
-  }
-}
-
 /// A picked photo as a project icon: square-cropped from the centre, at most
-/// 512 points, as PNG — well under the 2 MB a host accepts inline, and the
+/// 64 pixels, as PNG, well under the 2 MB a host accepts inline, and the
 /// same format every machine already renders.
 func hubProjectIconPNG(from data: Data) -> Data? {
   guard let image = UIImage(data: data) else { return nil }
   let side = min(image.size.width, image.size.height)
   guard side > 0 else { return nil }
-  let target = min(512, side)
   let format = UIGraphicsImageRendererFormat()
+  format.preferredRange = .standard
   format.scale = 1
-  let renderer = UIGraphicsImageRenderer(size: CGSize(width: target, height: target), format: format)
-  let scale = target / side
-  let drawSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-  return renderer.pngData { _ in
-    image.draw(in: CGRect(
-      x: (target - drawSize.width) / 2,
-      y: (target - drawSize.height) / 2,
-      width: drawSize.width,
-      height: drawSize.height
-    ))
+  for edge in [CGFloat(64), 48, 32] {
+    let target = min(edge, side)
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width: target, height: target), format: format)
+    let scale = target / side
+    let drawSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    let png = renderer.pngData { _ in
+      image.draw(in: CGRect(
+        x: (target - drawSize.width) / 2,
+        y: (target - drawSize.height) / 2,
+        width: drawSize.width,
+        height: drawSize.height
+      ))
+    }
+    if 22 + 4 * ((png.count + 2) / 3) <= 24 * 1024 { return png }
   }
+  return nil
 }
 
 struct HubProjectIcon: View {
   let iconDataUrl: String?
   let isActive: Bool
   var size: CGFloat = 22
-  /// Callers without a named project (such as the composer picker) keep the folder.
+  /// Callers without a named project keep the folder.
   var name: String? = nil
 
   var body: some View {
@@ -1869,14 +1922,11 @@ struct HubConnectingCard: View {
 }
 
 struct HubEmptyProjectsCard: View {
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-
   var body: some View {
     ADEEmptyStateView(
       symbol: "folder.badge.plus",
-      title: "No projects on \(syncService.hostName ?? "this computer")",
-      message: "Add a project to start vibecoding from your phone.",
+      title: "No projects yet",
+      message: "Add a project to start working from your phone.",
       centered: true
     )
   }
@@ -1956,7 +2006,7 @@ struct HubNoMachineState: View {
   var onConnectSuccess: () -> Void = {}
 
   var body: some View {
-    let failed = syncService.connectionState == .error
+    let failed = syncService.presentedConnectionState == .error
     HubCenteredPage {
       VStack(spacing: 16) {
         ADEEmptyStateView(
@@ -2025,7 +2075,7 @@ struct HubNoMachineState: View {
   }
 
   private var headline: String {
-    switch syncService.connectionState {
+    switch syncService.presentedConnectionState {
     case .error:
       return statusText
     default:
@@ -2034,7 +2084,7 @@ struct HubNoMachineState: View {
   }
 
   private var message: String {
-    if syncService.connectionState == .error {
+    if syncService.presentedConnectionState == .error {
       return "Check that \(Brand.name) is running on it and that both are online."
     }
     if hasSavedMachine {
@@ -2056,7 +2106,7 @@ struct HubNoMachineState: View {
   }
 
   private var statusText: String {
-    if syncService.connectionState == .error {
+    if syncService.presentedConnectionState == .error {
       let subject = syncConnectionSubjectMachineName(
         transport: .unreachable,
         attemptMachineName: syncService.connectAttemptTarget?.machineName,
@@ -2072,6 +2122,24 @@ struct HubNoMachineState: View {
 }
 
 // MARK: - Created toast (after a drawer send)
+
+extension View {
+  /// Shows `toast` over the bottom of the view. The animation stays inside the
+  /// overlay, so the list under it never moves with the toast.
+  func hubCreatedToast(_ toast: HubCreatedChat?, onOpen: @escaping (HubCreatedChat) -> Void, onDismiss: @escaping () -> Void) -> some View {
+    overlay(alignment: .bottom) {
+      ZStack(alignment: .bottom) {
+        if let toast {
+          HubCreatedToast(toast: toast, onOpen: { onOpen(toast) }, onDismiss: onDismiss)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 78)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+      }
+      .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
+    }
+  }
+}
 
 struct HubCreatedToast: View {
   let toast: HubCreatedChat

@@ -1,3 +1,6 @@
+import { copyOperations, type ProjectOperations } from "../../../shared/projectCopyPlan";
+import { assertWebRuntimePinRoutable } from "./runtimePinGuard";
+import { createManagedVoice } from "./voice";
 import type { AutoUpdateSnapshot, ProjectInfo } from "../../../shared/types";
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
@@ -35,14 +38,19 @@ import { createDiagnosticsNamespace } from "./diagnostics";
 import { createAnalyticsNamespace } from "./analytics";
 import { createAttentionNamespace } from "./attention";
 import { createAppNamespace, webKeepAwakeMethods, webUpdateMethods } from "./app";
+import { createExternalSessionsNamespace } from "./externalSessions";
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
 import { createAppStoreConnectNamespace } from "./appStoreConnect";
 import { CommandCaller } from "./infra/commandCaller";
 import { EventBus } from "./infra/eventBus";
-import { createInvalidationScheduler } from "./infra/invalidation";
-import { ALL_INVALIDATION_DOMAINS, type InvalidationDomain } from "./infra/invalidation";
+import {
+  ALL_INVALIDATION_DOMAINS,
+  createInvalidationScheduler,
+  isFullInvalidationTableSet,
+  type InvalidationDomain,
+} from "./infra/invalidation";
 import { createLocalState } from "./infra/localState";
 import { createProjectState } from "./infra/projectState";
 import { withFallbackProxy } from "./infra/proxy";
@@ -61,12 +69,13 @@ import { createSessionsPtyNamespaces } from "./sessionsPty";
 import { createWebCloudAccessNamespace, createWebCloudNamespace, createWebCloudLaunchesNamespace } from "./cloud";
 import { createWebProviderLoginsNamespace } from "./providerLogins";
 import { createWebCloudPhoneNamespace } from "./cloudPhone";
-import { createGithubAccountAppWebMethods } from "./githubStub";
+import { createGithubAccountAppWebMethods, createWebPublisher } from "./githubStub";
 import { createWebGithubDirectNamespace } from "../github/directAdapter";
 import type { AdapterEvents, AdapterInfra } from "./types";
 import { guardPreloadPassPinnedMembers } from "./preloadPassPins";
 import { createSearchNamespace } from "./search";
 import { BRAND } from "../../../shared/brand";
+import { remotePinMachineName, WEB_HOST_CAPABILITIES, type WebHostCapabilities } from "./hostCapabilities";
 
 export type AdeWebAdapter = {
   ade: Window["ade"];
@@ -121,12 +130,27 @@ export function createAdeWebAdapter(
   } else {
     void client.getProjectCatalog().then((catalog) => state.updateCatalog(catalog.projects)).catch(() => undefined);
   }
-  addDispose(
-    createInvalidationScheduler(
-      (listener) => client.onTablesChanged(listener),
-      events as never
-    )
+  // A reconnect can land on another host on the same machine (its project host
+  // taking over from the machine-wide one), whose answers no view has read:
+  // a cloud machine's lanes stayed "No lanes yet" until a reload. Everything
+  // is read again each time a restored connection is ready, never on the first.
+  // Deduplicate against `SyncConnection`'s synthetic `FULL_INVALIDATION_TABLES`
+  // emitted on `hello_ok` so a reconnect fires exactly one full invalidation
+  // instead of two (one synchronous on `ready` and one 250 ms later).
+  let lastReadiness: string = client.getStatus().readiness;
+  let readyBefore = lastReadiness === "ready";
+  let lastReconnectInvalidationAtMs = Number.NEGATIVE_INFINITY;
+  const invalidationScheduler = createInvalidationScheduler(
+    (listener) => client.onTablesChanged((tables) => {
+      if (isFullInvalidationTableSet(tables) && readyBefore) {
+        if (lastReadiness === "restoring") return;
+        if (Date.now() - lastReconnectInvalidationAtMs < 50) return;
+      }
+      listener(tables);
+    }),
+    events as never,
   );
+  addDispose(invalidationScheduler);
   addDispose(
     events.on("invalidation", (event) => {
       for (const domain of event.domains) {
@@ -134,17 +158,13 @@ export function createAdeWebAdapter(
       }
     })
   );
-  // A reconnect can land on another host on the same machine (its project host
-  // taking over from the machine-wide one), whose answers no view has read:
-  // a cloud machine's lanes stayed "No lanes yet" until a reload. Everything
-  // is read again each time a restored connection is ready, never on the first.
-  let lastReadiness: string = client.getStatus().readiness;
-  let readyBefore = lastReadiness === "ready";
   addDispose(client.subscribe((status) => {
     if (status.readiness === lastReadiness) return;
     lastReadiness = status.readiness;
     if (status.readiness !== "ready") return;
     if (readyBefore) {
+      lastReconnectInvalidationAtMs = Date.now();
+      invalidationScheduler.clearPending();
       events.emit("invalidation", {
         tables: [],
         domains: Object.keys(DOMAIN_EVENTS) as Array<keyof typeof DOMAIN_EVENTS>,
@@ -165,21 +185,61 @@ export function createAdeWebAdapter(
   const misc = createMiscNamespaces(infra);
   const accountClient = providedAccountClient ?? new BrowserAccountClient();
   const updateListeners = new Set<(snapshot: AutoUpdateSnapshot) => void>();
-  const analytics = createAnalyticsNamespace(infra);
+  const analytics = createAnalyticsNamespace(infra, accountClient);
   const githubDirect = createWebGithubDirectNamespace(accountClient);
   const accountSettings = createAccountSettingsNamespace(infra, accountClient);
 
+  const hostCapabilities: WebHostCapabilities = {
+    checkAction: (action, pin) => {
+      const machineName = remotePinMachineName(pin)
+        || client.getStatus().hostName?.trim()
+        || null;
+      if (!commands.knowsActions()) return { supported: null, machineName };
+      return { supported: commands.hasAction(action), machineName };
+    },
+  };
+
   const surface = {
+    [WEB_HOST_CAPABILITIES]: hostCapabilities,
     app: createAppNamespace(infra),
     account: createAccountNamespace(accountClient),
+    voice: createManagedVoice(infra, accountClient),
     accountSettings,
     attention: createAttentionNamespace(infra, accountClient),
     analytics,
     diagnostics: createDiagnosticsNamespace(analytics),
+    accountProjects: { list: () => accountClient.readAccountProjects() },
+    projects: {
+      ...copyOperations(async <T>(method: string, args: object) => await client.sendCommand(method, { ...args }, { projectId: null }) as T),
+      createHosted: async (args) => {
+        const requestId = (args as { requestId?: string }).requestId;
+        const body = requestId ? { ...args, requestId } : args;
+        return await accountClient.projectRequest("/account/projects/hosted", body) as Awaited<ReturnType<ProjectOperations["createHosted"]>>;
+      },
+      async nameFromPrompt(args, pin) {
+        if (pin && commands.hasAction("projects.nameFromPrompt")) {
+          assertWebRuntimePinRoutable("projects.nameFromPrompt", pin, infra);
+          return commands.call("projects.nameFromPrompt", args, { idempotent: false });
+        }
+        const name = args.prompt.toLowerCase().replace(/https?:\/\/\S+/g, " ").match(/[a-z][a-z0-9]+/g)
+          ?.filter((word) => !["please", "create", "build", "make", "an", "app", "for", "the"].includes(word)).slice(0, 4).join("-");
+        return { name: name?.slice(0, 48).replace(/-+$/, "") || "new-project", modelId: null, source: "fallback" };
+      },
+    } satisfies ProjectOperations,
     project: createProjectNamespace(infra),
     remoteRuntime: createRemoteRuntimeNamespace(infra),
     machineStats: createMachineStatsNamespace(infra),
-    lanes: createLanesNamespace(infra),
+    lanes: {
+      ...createLanesNamespace(infra),
+      async finish(args, pin) {
+        assertWebRuntimePinRoutable("lanes.finish", pin, infra);
+        return commands.call("lanes.finish", args, { idempotent: false });
+      },
+      async undoFinish(args, pin) {
+        assertWebRuntimePinRoutable("lanes.undoFinish", pin, infra);
+        return commands.call("lanes.undoFinish", args, { idempotent: false });
+      },
+    } satisfies Partial<Window["ade"]["lanes"]>,
     archive: createArchiveNamespace(infra),
     sessions,
     agentChat: createAgentChatNamespace(infra),
@@ -196,6 +256,7 @@ export function createAdeWebAdapter(
     diff,
     files: createFilesNamespace(infra),
     search: createSearchNamespace(infra),
+    externalSessions: createExternalSessionsNamespace(infra),
     git,
     conflicts,
     prs: createPrsNamespace(infra),
@@ -221,6 +282,7 @@ export function createAdeWebAdapter(
     // browser's own account session; no machine and no GitHub token.
     github: {
       ...misc.github,
+      publishCurrentProject: createWebPublisher(accountClient, state, misc.github.publishCurrentProject!),
       ...createGithubAccountAppWebMethods(
         (request) => accountClient.githubAppRequest(request),
         githubDirect.onGrantChanged,
@@ -253,6 +315,8 @@ export function createAdeWebAdapter(
     // fallback proxy otherwise hands back a truthy stand-in, so
     // `window.ade.music` checks would pass on web and offer a dead control.
     music: undefined,
+    // Its own window for a chat: only the desktop app has one (`popoutOffered`).
+    popout: undefined,
     builtInBrowser: misc.builtInBrowser,
     // All 7 "This Mac" apps are macOS-desktop only; web reports unsupported cleanly.
     macApps: {

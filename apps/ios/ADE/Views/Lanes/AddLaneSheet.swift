@@ -19,6 +19,8 @@ struct LaneCreateMachine: Identifiable, Equatable {
 struct LaneStartOnContext {
   let accountProjectId: String
   let projectName: String
+  /// Account project for presenting `PhoneCopySheet` so ambiguous/editable destinations are handled.
+  var accountProject: AccountProject? = nil
   /// In Start-on order (`resolveStartOn`).
   let candidates: [StartOnCandidate]
   /// The primary's key: its `LaneCreateMachine` has the id "".
@@ -28,6 +30,8 @@ struct LaneStartOnContext {
   /// Copies the project onto a computer and reads its lanes. Nil when done,
   /// or the reason.
   let copy: @MainActor (StartOnCandidate) async -> String?
+  /// Awaits lanes on the machine after `PhoneCopySheet` finishes copying.
+  var onCopied: (@MainActor (StartOnCandidate, String) async -> String?)? = nil
 }
 
 struct AddLaneSheet: View {
@@ -48,6 +52,7 @@ struct AddLaneSheet: View {
   /// does not take the selection back.
   @State private var startOnPicks = 0
   @State private var startOnError: String?
+  @State private var copySheetCandidate: StartOnCandidate?
 
   init(
     machines: [LaneCreateMachine],
@@ -116,6 +121,14 @@ struct AddLaneSheet: View {
           } else if machines.count > 1 {
             machinePicker
           }
+          if machines.isEmpty {
+            // This sheet lists no DAEX Cloud: a lane there starts with its chat.
+            Text("A chat you start on \(Brand.cloudName) in Work makes its own lane.")
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, 4)
+          }
           ADESettingsSection(machines.count > 1 || startOn != nil ? "Kind" : nil) {
           ADESettingsRows {
           ForEach(LaneCreateMode.allCases) { mode in
@@ -148,6 +161,21 @@ struct AddLaneSheet: View {
       .adeNavigationGlass()
       .navigationTitle("Add lane")
       .navigationBarTitleDisplayMode(.inline)
+      .sheet(item: $copySheetCandidate) { candidate in
+        if let startOn, let project = startOn.accountProject {
+          PhoneCopySheet(
+            project: project,
+            machineKey: candidate.accountMachineKey,
+            name: candidate.name,
+            onReady: { _, phoneKey in
+              guard let onCopied = startOn.onCopied else { return }
+              run(candidate) { cand in
+                await onCopied(cand, phoneKey)
+              }
+            }
+          )
+        }
+      }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { dismiss() }
@@ -200,11 +228,15 @@ struct AddLaneSheet: View {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       Button {
-        run(candidate, copy)
+        if startOn?.accountProject != nil, startOn?.onCopied != nil {
+          copySheetCandidate = candidate
+        } else {
+          run(candidate, copy)
+        }
       } label: {
         HStack(spacing: 8) {
           if busy { ProgressView().controlSize(.small) }
-          Text(busy ? "Copying to \(candidate.name)…" : "Copy to \(candidate.name)")
+          Text(busy ? "Copying to \(candidate.name)..." : "Copy to \(candidate.name)")
         }
       }
       .buttonStyle(ADEKitButtonStyle(prominent: true))

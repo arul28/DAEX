@@ -31,7 +31,7 @@ import {
   type ParsedLogin,
 } from "./providerLoginCarry";
 import { isLoginSetAside } from "../ai/agentCliLoginSetAside";
-import { notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
+import { notifyProviderLoginPass, notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import {
   PROVIDER_LOGIN_MAX_CHARS,
   PROVIDER_LOGIN_VAULT_KIND,
@@ -382,6 +382,13 @@ export function createCapture(s: SyncShared) {
       ...(takeover ? { takeover: true } : {}),
     });
     if (takeover) jobs.noteOwnedCopy(takeover.place, memo, payload.expiresAt);
+    else if (!deps.cloudComputer) {
+      const appliedAtPlace = s.appliedCache?.applied[cloudChoiceKey(provider, memo.slot)];
+      const replacedApplied = Boolean(appliedAtPlace && appliedAtPlace.source !== memo.key);
+      if ((previous && !ofSameSignIn(previous, memo, state)) || replacedApplied) {
+        restartProviderRuntimesWhenIdle(provider, provider === "codex" ? { instanceIds: ["codex"] } : undefined);
+      }
+    }
     return "captured";
   }
 

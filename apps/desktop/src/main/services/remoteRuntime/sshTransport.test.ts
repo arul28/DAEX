@@ -741,8 +741,9 @@ describe("buildSshConfig", () => {
   // handshake ("no passphrase given"), so a new machine could not even be scanned.
   it("scans the host key and connects past a default key that has a passphrase", async () => {
     const { Server, utils } = await import("ssh2");
-    const hostKey = utils.generateKeyPairSync("ed25519");
-    const locked = utils.generateKeyPairSync("ed25519", { passphrase: "secret", cipher: "aes256-ctr", rounds: 2 });
+    // Not ed25519: ssh2 writes about 1 in 270 of those keys in a form it cannot read back.
+    const hostKey = utils.generateKeyPairSync("ecdsa", { bits: 256 });
+    const locked = utils.generateKeyPairSync("ecdsa", { bits: 256, passphrase: "secret", cipher: "aes256-ctr", rounds: 2 });
     const unlocked = utils.generateKeyPairSync("rsa", { bits: 2048 });
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ssh-home-"));
     const sshDir = path.join(homeDir, ".ssh");
@@ -757,8 +758,10 @@ describe("buildSshConfig", () => {
     fs.writeFileSync(path.join(sshDir, "id_rsa"), unlocked.private, "utf8");
     expect(buildSshConfig(target, { env: {}, homeDir, sshConfigPath: null }).privateKey?.toString()).toBe(unlocked.private);
     // A locked key the person chose, with no agent: an answer, not an ssh2 crash.
+    // (A Windows computer whose agent service runs always has one.)
     const chosen = { ...target, sshKeyPath: path.join(sshDir, "id_ed25519") };
-    expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*ssh-agent/);
+    const windowsAgentRuns = process.platform === "win32" && fs.existsSync("\\\\.\\pipe\\openssh-ssh-agent");
+    if (!windowsAgentRuns) expect(() => buildSshConfig(chosen, { env: {}, homeDir, sshConfigPath: null })).toThrow(/has a passphrase.*(?:ssh-agent|OpenSSH Authentication Agent)/);
 
     const server = new Server({ hostKeys: [hostKey.private] }, (client) => {
       client.on("authentication", (ctx) => ctx.reject());
@@ -774,7 +777,7 @@ describe("buildSshConfig", () => {
         sshConfigPath: null,
       });
       expect(scan.key.length).toBeGreaterThan(0);
-      expect(scan.keyType).toBe("ssh-ed25519");
+      expect(scan.keyType).toBe("ecdsa-sha2-nistp256");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

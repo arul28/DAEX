@@ -1,46 +1,30 @@
-# Troubleshooting
+# Troubleshooting & error codes (`daex apple`)
+
+## Common CLI pitfalls
+
+- **`--text` vs `--text-match`:** bare `--text` sets human-readable CLI output; `--text-match "<str>"` matches an element's visible text.
+- **`--out` path rules:** `apple frame --out` must stay inside the lane/build root; `apple screenshot --out <path>` without `--caption` writes a scratch file (add `--caption "…"` to file proof).
+- **`APPLE_DEVICE_NOT_LANE_OWNED`:** the simulator belongs to another lane or wasn't created/attached by this lane. Use your lane's own device (`apple start`), or attach an unused simulator with `apple device-attach`.
 
 ## Error codes
 
-Three more (`APPLE_DEVICE_NOT_LANE_OWNED`, the `--out` path rule, and
-`--text` against `--text-match`) are under Gotchas in SKILL.md.
-
-- `APPLE_NO_INSTALLED_SIMULATORS` — no installed runtime. `daex apple runtimes`
-  shows what this Xcode needs; tell the user, then `daex apple runtimes install`
-  (about 8 GB, in the background). Never download one without telling them.
-- `APPLE_HELPER_UNAVAILABLE` — no usable helper on that Mac: missing (the message lists where DAEX looked) or from another DAEX version. Tell the user; updating ADE.app or the brain fixes it.
-  `status` → `tools.helper.present` is the check.
-- `APPLE_STREAM_NOT_RUNNING` — `frame` needs a live stream; use `screenshot`.
-- `APPLE_DEVICE_OFF` — the lane's device is powered off, and watching never
-  boots it. `apple start` (or `stream-start`) powers it on.
-- `APPLE_ROTATE_NOT_ADOPTED` — the device turned and the app on screen did
-  not. Launch a landscape-capable app first; it is not a fault to report.
-- `APPLE_ROTATE_UNMEASURABLE` — the screen could not be read, so the rotation
-  is unconfirmed either way. Check the device is still booted.
-- `APPLE_BUTTON_UNSUPPORTED` — that button has no helper or `simctl`
-  equivalent. Today: `shake`.
-- `APPLE_DEVICE_ATTACHED_NOT_DELETABLE` — `device-delete` without `--force` on
-  an attached simulator. `--force` detaches; it does not delete.
-- `APPLE_DEVICE_EXISTS` — this lane already owns a device. Use it, remove it
-  first, or add another model beside it with `device-create --extra`.
-- `APPLE_EXTRA_DEVICE_LIMIT` — the lane already has 2 extra devices. Delete
-  one with `device-delete --device <udid>`.
-- `APPLE_DEVICE_IS_EXTRA` — that command needs the lane's own device and you
-  named an extra. For a build on the extra, `install --device <udid>
-  --launch`; or run the `device-promote --device <udid>` the message prints
-  to make the extra the lane's device.
-- `APPLE_LANE_DEVICE_BUSY` — `device-promote` found the lane's device
-  streaming, recording, testing, launching or leased. Finish or stop that, then
-  promote again.
-- `APPLE_RUNTIME_NOT_INSTALLED` — the runtime or model you named is not on
-  this Mac. The message lists what is; DAEX never downloads one.
-- `APPLE_RUNTIME_ALREADY_INSTALLED` — `runtimes install --version` named a
-  runtime the Mac has. The message names the version the missing models need.
-- `APPLE_BUILD_BUSY` — a launch, a test run or an `install` is already
-  building in the lane's DerivedData. Wait for it, then run again.
-- `APPLE_WINDOWING_UNAVAILABLE` — `window` found no resizable window; see
-  `references/ipad-windows.md`.
-- `APPLE_TEST_RUN_BUSY` — another `apple test` is running. Wait and run again.
+- `APPLE_NO_INSTALLED_SIMULATORS` — no installed runtime. Run `daex apple runtimes` to see what Xcode needs; tell the user before running `daex apple runtimes install` (~8 GB background download).
+- `APPLE_HELPER_UNAVAILABLE` — no usable `ade-sim-helper` on that Mac (missing or mismatched DAEX version). Check `status` → `tools.helper.present`; updating ADE.app or the brain fixes it.
+- `APPLE_STREAM_NOT_RUNNING` — stream-only operation requested while no live stream is active. Use `apple frame` (works without a live stream) or `apple screenshot`, or start a stream with `apple stream-start`.
+- `APPLE_DEVICE_OFF` — the lane's device is powered off (viewing never boots it). Run `apple start` (or `stream-start`).
+- `APPLE_ROTATE_NOT_ADOPTED` — the device turned but the foreground app kept its orientation (Home Screen/Settings are portrait-only on iPhone). Launch a landscape-capable app first; not a simulator fault.
+- `APPLE_ROTATE_UNMEASURABLE` — screen could not be read; verify the device is still booted.
+- `APPLE_BUTTON_UNSUPPORTED` — button has no helper/`simctl` equivalent (today: `shake` on Mac simulator).
+- `APPLE_DEVICE_ATTACHED_NOT_DELETABLE` — `device-delete` without `--force` on an attached simulator (`--force` detaches; never deletes).
+- `APPLE_DEVICE_EXISTS` — lane already owns a device. Use it, remove it, or add a second model with `device-create --extra`.
+- `APPLE_EXTRA_DEVICE_LIMIT` — lane already has 2 extra devices. Remove one with `device-delete --device <udid>`.
+- `APPLE_DEVICE_IS_EXTRA` — command requires the lane's primary device. Use `install --device <udid> --launch` or `device-promote --device <udid>`.
+- `APPLE_LANE_DEVICE_BUSY` — `device-promote` found tests, a launch, an install, another chat's lease, or a recording someone wants on the lane device. The error lists every reason with the command that ends it; do them all, then retry. The live view and this chat's automatic recording are not reasons: `device-promote` ends them itself and reports them as `stopped`.
+- Device still in use after `apple shutdown` — the answer's `stillBusy` lists what uses it, each with its `nextAction`.
+- `APPLE_RUNTIME_NOT_INSTALLED` — requested runtime/model isn't installed; error lists installed ones (DAEX never auto-downloads).
+- `APPLE_RUNTIME_ALREADY_INSTALLED` — `runtimes install --version` named an already-installed runtime; error names the version missing models actually need.
+- `APPLE_BUILD_BUSY` — another launch/test/install is building in lane DerivedData. Wait and retry.
+- `APPLE_WINDOWING_UNAVAILABLE` — no resizable window in front; see `references/ipad-windows.md`.
+- `APPLE_TEST_RUN_BUSY` — another `apple test` is running on this Mac. Wait and retry.
 - `IOS_SIMULATOR_TARGET_ROOT_MISMATCH` — re-run `"$DAEX_CLI_PATH" apple apps --text`.
-- `IOS_SIMULATOR_NO_BUILDABLE_TARGET` — pass `--target-id` or `--bundle-id`
-  only when you deliberately want the installed app.
+- `IOS_SIMULATOR_NO_BUILDABLE_TARGET` — pass `--target-id` or `--bundle-id` only when intentionally targeting an installed app.

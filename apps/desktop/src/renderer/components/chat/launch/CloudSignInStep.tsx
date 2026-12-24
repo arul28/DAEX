@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 import { useState } from "react";
 import { cloudSignInStepWords, type CloudSignInStepFacts, type CloudSignInStepWords } from "../../../../shared/cloudSignInStep";
 import { extractError } from "../../../lib/format";
@@ -5,7 +6,7 @@ import { useTicker } from "../../../lib/ticker";
 import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
-import { CloudSignInCodeField } from "./CloudSignInCodeField";
+import { CloudSignInCodeField, CopyHiddenCloudCode } from "./CloudSignInCodeField";
 
 /**
  * A cloud start's provider sign-in step: what to do, what changed, the time
@@ -38,7 +39,8 @@ export function CloudSignInStep({
 }) {
   // The minutes left count down on the renderer's shared minute timer, only while the step names its end.
   const now = useTicker(60_000, signIn.expiresAt != null);
-  const words = cloudSignInStepWords(signIn, now);
+  const streamerMode = useStreamerMode();
+  const words = cloudSignInStepWords(signIn, now, streamerMode);
   const detail = words.detail ?? "";
   const meta = [words.timeLeft, words.charge].filter(Boolean).join(" ");
   return (
@@ -50,6 +52,7 @@ export function CloudSignInStep({
           tone: "info",
           title: words.title,
           ...(detail ? { detail } : {}),
+          extra: streamerMode && signIn.userCode ? <CopyHiddenCloudCode code={signIn.userCode} /> : undefined,
           ...(signIn.url ? { actions: [{ label: "Open sign-in", href: signIn.url }] } : {}),
         }}
       />
@@ -70,7 +73,7 @@ export function CloudSignInStep({
 }
 
 /** The ways out of the step, each only when the server's field says so: a free model (a launch only), Share my sign-ins. */
-export function CloudSignInWayOuts({ signIn, words, launchId, className, onChanged }: {
+function CloudSignInWayOuts({ signIn, words, launchId, className, onChanged }: {
   signIn: CloudSignInStepFacts;
   words: CloudSignInStepWords;
   launchId: string | null;

@@ -11,8 +11,6 @@ import { Trash } from "@phosphor-icons/react";
 import { keepEmptySet, useLatestCallback } from "../../lib/stableIdentity";
 import { parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
 import { useAutoDismiss } from "../../lib/useAutoDismiss";
-import { AnimatePresence, motion } from "motion/react";
-import { paneTransition } from "../../lib/motion";
 import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
@@ -24,32 +22,13 @@ import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
 import { WorkFocusGridEmpty, WorkFocusRoster } from "./WorkFocusGrid";
 import { useWorkFocusGrid } from "./useWorkFocusGrid";
-import { WorkLiveCornerCard } from "../work/WorkLiveCornerCard";
 import { WorkShortcutSheet } from "../work/WorkShortcutSheet";
 import { useWorkShortcuts } from "../work/workShortcuts";
 import { Banner } from "../ui/notice/Banner";
-import { WorkSidebar } from "./WorkSidebar";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
 import { PROJECT_SIDEBAR_DEFAULT_WIDTH, useProjectSidebarHidden } from "../app/projectSidebar/projectSidebarPrefs";
 import type { WorkSidebarContextTarget } from "./workToolContextInsertion";
-import { cn } from "../ui/cn";
-// The players' code loads when a device floats (WorkDeviceMiniPlayers).
-import { AppleDeviceMiniPlayer, AndroidDeviceMiniPlayer } from "./WorkDeviceMiniPlayers";
-import { useWorkShowRequests } from "./useWorkShowRequests";
-import { NativeToolFeedsProvider } from "./NativeToolFeedsContext";
-import { useRemoteDeviceTabs } from "./useRemoteDeviceTabs";
-import { useWorkSidebarTool } from "./useWorkSidebarTool";
-import {
-  clearPendingWorkToolRequest,
-  subscribeWorkToolRequests,
-  takePendingWorkToolRequest,
-} from "./workToolRequests";
-import { holdRemoteBrowserOpen, remoteBrowserOpenMatchesOwner } from "../../lib/pendingRemoteBrowserOpens";
-import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
-import { isAddressedToThisDesktop } from "../../lib/desktopClient";
-import { subscribeFilesOpenInTools } from "../files/v2/filesOpenRequests";
-import { registerIssueInPlaceHost, subscribeIssueToolRequests } from "../../lib/issueNavigation";
-import { registerVisitingPrHost } from "../chat/chatVisitingPrs";
+import { WorkToolsFrame, useWorkToolsPane } from "./WorkToolsPane";
 import { FilesPanelBesideChatContext } from "../chat/chatWorkspacePaths";
 import {
   SessionContextMenu,
@@ -76,6 +55,8 @@ import { diagnosticKeyMark, useWorkSidebarClickDiagnostics } from "./workSidebar
 import { remoteConnectionMarkNow, remoteTargetPhaseNow } from "../../state/projectMachines";
 import { cloudMachineWakesInFlightNow } from "../../lib/cloudMachineWake";
 import { isCloudConnectionTarget } from "../../state/cloudSavedChats";
+import { awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -137,27 +118,15 @@ const WORK_LANE_LIST_EVENTS: ReadonlySet<LaneLifecycleEvent["type"]> = new Set([
 function keepWorkLaneListEvent(current: LaneLifecycleEvent | null, next: LaneLifecycleEvent): LaneLifecycleEvent {
   return current && WORK_LANE_LIST_EVENTS.has(current.type) && !WORK_LANE_LIST_EVENTS.has(next.type) ? current : next;
 }
-import { ADE_OPEN_BUILT_IN_BROWSER_EVENT, navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
-import {
-  ADE_WORK_SIDEBAR_BROWSER_RESIZE_END_EVENT,
-  ADE_WORK_SIDEBAR_BROWSER_RESIZE_START_EVENT,
-} from "../../lib/workSidebarBrowserResize";
+import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
 import {
   buildHandoffLaunchJobsScopeKey,
   type HandoffLaunchJob,
 } from "../../lib/handoffLaunchJobs";
 import { getLaneDeleteStatusLabel } from "../../lib/laneDeleteProgress";
-import { clearSessionWokeMarker, renameSession } from "./sessionLifecycleActions";
-import {
-  beginWorkSidebarSplitterDrag,
-  clampWorkSidebarWidthPct,
-  MAX_WORK_SIDEBAR_WIDTH_PCT,
-  MIN_WORK_SIDEBAR_WIDTH_PCT,
-  nextWorkSidebarWidthPctForKey,
-} from "./workSidebarSplitter";
+import { clearSessionWokeMarker, deleteAtRest, renameSession, type AtRestDelete } from "./sessionLifecycleActions";
 import { useWorkLaneDeleteProgress } from "./useWorkLaneDeleteProgress";
-import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { buildForeignSessionLanes, foreignLaneKey } from "../../state/laneMachineRouting";
 import { buildPtyContinuationLaunchFields } from "./cliLaunch";
 import {
@@ -208,44 +177,6 @@ type SessionMutationOptions<T> = {
   refreshLabel: string;
   onSuccess?: (result: T) => void;
 };
-
-/**
- * The tools pane's flex box, found by attribute rather than held in a ref.
- *
- * It is the direct child of an `AnimatePresence`, and motion's `PopChild` reads
- * `children.props.ref` on that child unconditionally — which under React 18
- * trips the "`ref` is not a prop" warning for ANY ref, forwardRef included. The
- * resize drag only needs the node while a drag is in flight, so it queries for
- * it at mousedown instead of carrying one.
- */
-const WORK_SIDEBAR_PANE_ATTR = "data-work-sidebar-pane";
-
-/** The Apple column's pane, found the same way and for the same reason. */
-
-function dispatchWorkSidebarBrowserResizeEvent(type: "start" | "end"): void {
-  window.dispatchEvent(new Event(
-    type === "start"
-      ? ADE_WORK_SIDEBAR_BROWSER_RESIZE_START_EVENT
-      : ADE_WORK_SIDEBAR_BROWSER_RESIZE_END_EVENT,
-  ));
-}
-
-function browserEventProjectRoot(value: unknown): string | null | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  if ("collectionProjectRoot" in record) {
-    const root = record.collectionProjectRoot;
-    return typeof root === "string" && root.trim().length > 0 ? root : null;
-  }
-  return browserEventProjectRoot(record.status);
-}
-
-function browserEventMatchesProject(event: unknown, projectRoot: string | null): boolean {
-  const root = browserEventProjectRoot(event);
-  if (root === undefined) return projectRoot == null;
-  if (!projectRoot) return root === null;
-  return root === projectRoot;
-}
 
 function buildDraftContextTargetId(laneId: string, draftKind: WorkDraftKind): string {
   return `work:draft:${laneId}:${draftKind}`;
@@ -355,7 +286,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(new Set());
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
-  const workContentPaneRef = useRef<HTMLDivElement | null>(null);
   const hasProjectSidebar = useHasProjectSidebar();
   const projectSidebarHidden = useProjectSidebarHidden();
   const focusGridMode = !scoutOpen && work.workViewMode !== "board" && work.workFoldBusyLanes && work.workFocusGrid;
@@ -598,6 +528,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         : null;
       setSelectedSessionIds(keepEmptySet);
       setSelectionAnchorId(id);
+      pendingSessionFocusRef.current = null;
       work.setSelectedSessionId(id);
       work.openSessionTab(id);
       /* The board is an OVERVIEW, and opening a chat is diving out of it.
@@ -816,6 +747,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.setSelectedSessionId(sessionId);
   });
 
+  // Read the latest `sessionsById` after an async refresh/hydration finishes so
+  // the `.then()` continuation never evaluates a stale closure map.
+  const hasLoadedSession = useLatestCallback((sessionId: string) => work.sessionsById.has(sessionId));
+
   // A jump to a chat the list had not loaded yet. The refresh resolves before
   // React renders the new list, so focusing right after it still reads the
   // old one; this waits for the next list instead, then focuses (and selects
@@ -828,15 +763,25 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     if (work.sessionsById.has(pending.sessionId)) applySessionFocus(pending.sessionId, pending.laneHint);
   }, [applySessionFocus, work.sessionsById]);
 
+  const surfaceScopeKey = projectBinding?.key?.trim() || projectRoot?.trim() || null;
+
   // Jump-to-session bridge for spawned-chat deep links: `onOpenSession`
   // dispatches `ade:work:select-session`; this is the
   // listener that actually focuses the target chat in the Work tab. Without it
   // the buttons are dead (the event had no subscriber).
   useEffect(() => {
+    const matchesSurface = (detail?: { projectScopeKey?: string | null } | null): boolean => {
+      const requestedScope = detail?.projectScopeKey?.trim() || null;
+      if (requestedScope) {
+        return surfaceScopeKey ? requestedScope === surfaceScopeKey : workContentActive;
+      }
+      return workContentActive;
+    };
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{
         sessionId?: string;
         laneId?: string;
+        projectScopeKey?: string | null;
         /**
          * Set only by callers that can target a session on ANOTHER machine —
          * currently the command palette, whose thread search spans the same
@@ -846,6 +791,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
          */
         binding?: OpenProjectBinding | null;
       }>).detail;
+      // Ignore events aimed at another warm-mounted ProjectSurface BEFORE
+      // calling preventDefault(), so parked tabs never swallow or steal
+      // the active project's session focus.
+      if (!matchesSurface(detail)) return;
       const requestedId = detail?.sessionId?.trim() || null;
       // A child started from another computer names its parent by that
       // computer's address: open the parent's own row, on the parent's machine,
@@ -868,39 +817,67 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       }
       const laneHint = detail.laneId ?? null;
       const loaded = work.sessionsById.has(sessionId);
+      const isForeignTarget = Boolean(binding && binding.key !== projectBinding?.key);
+      // Start on-demand hydration BEFORE focusing so `hydratingSessionIds`
+      // protects this session from the open-tab pruner in the same render batch.
+      const hydrationPromise = !loaded
+        ? work.ensureSessionLoaded(sessionId, binding, laneHint)
+        : null;
       // Opening a chat dives out of the board and into its grid tile (or out
       // of the grid), as a row click does: otherwise it is selected and not shown.
       if (work.workViewMode === "board") work.setWorkViewMode("list");
       if (revealInFocusGrid(sessionId, true)) dropPendingGridReveal();
       else queueGridReveal(sessionId);
+      if (loaded) pendingSessionFocusRef.current = null;
       applySessionFocus(sessionId, laneHint);
-      // A chat created a moment ago (a cloud agent opened from its panel, often
-      // in a lane that is also new) is not in the loaded list yet. Load it,
-      // then focus again so the pane binds to the real session; the effect
-      // above repeats the focus once the new list renders.
+      // A chat created a moment ago or an older settled chat outside the
+      // bounded list page (e.g. opened from Lanes or "Open parent thread") is
+      // not in `sessionsById` yet. Hydrate it by id (and refresh local lists
+      // for local launches), then focus again once the row lands.
       if (!loaded) {
         const pending = { sessionId, laneHint, refreshed: false };
         pendingSessionFocusRef.current = pending;
         void Promise.all([
-          refreshLanes().catch(() => undefined),
-          work.refresh({ force: true }).catch(() => undefined),
-        ]).then(() => {
-          applySessionFocus(sessionId, laneHint);
+          hydrationPromise,
+          ...(isForeignTarget
+            ? []
+            : [
+                refreshLanes().catch(() => undefined),
+                work.refresh({ force: true }).catch(() => undefined),
+              ]),
+        ]).then(([hydrated]) => {
+          if (pendingSessionFocusRef.current !== pending) return;
+          const resolvedLaneHint = hydrated?.laneId ?? laneHint;
+          if (hydrated && binding) {
+            machineRouter.rememberSessionPin(
+              { id: sessionId, sessionId, laneId: resolvedLaneHint },
+              binding,
+            );
+          }
+          if (hydrated || hasLoadedSession(sessionId)) {
+            pendingSessionFocusRef.current = null;
+            applySessionFocus(sessionId, resolvedLaneHint);
+            return;
+          }
+          pending.laneHint = resolvedLaneHint;
           pending.refreshed = true;
         });
       }
     };
     window.addEventListener("ade:work:select-session", handler as EventListener);
     // A request sent before this tab first mounted (a window on Settings
-    // opening a chat): taken once, on the first run.
-    const pendingSelection = takePendingWorkSessionSelection();
+    // opening a chat): taken once, on the first run, only if aimed at this project.
+    const pendingSelection = takePendingWorkSessionSelection(matchesSurface);
     if (pendingSelection) handler(new CustomEvent("ade:work:select-session", { detail: pendingSelection }));
     return () => window.removeEventListener("ade:work:select-session", handler as EventListener);
-  }, [applySessionFocus, dropPendingGridReveal, machineRouter, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
+  }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, surfaceScopeKey, work, workContentActive]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
-  // rows) asks for it here, so there is still exactly one menu host.
+  // rows) asks for it here, so there is still exactly one menu host. Only the
+  // active Work surface listens so parked warm surfaces never stack portaled
+  // context menus on top of the active project.
   useEffect(() => {
+    if (!workContentActive) return;
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{
         session?: TerminalSessionSummary;
@@ -915,7 +892,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     };
     window.addEventListener("ade:work:open-session-menu", handler as EventListener);
     return () => window.removeEventListener("ade:work:open-session-menu", handler as EventListener);
-  }, [openSessionContextMenuAt]);
+  }, [openSessionContextMenuAt, workContentActive]);
 
   const handleGoToLane = useCallback(
     (
@@ -946,16 +923,37 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // After a delete: Undo reopens the chat on the machine it was deleted from
   // (the same pin), and the link opens Settings › Recently deleted there. A
   // chat that never reached its agent is not kept, so it gets neither.
+  // `takeBack`: its sleeping computer has not deleted it yet, so Undo takes the
+  // delete back at the account and Recently deleted does not list it.
   const showDeletedChatToast = useLatestCallback(
-    (session: TerminalSessionSummary, label: string, pin: OpenProjectBinding | null, recoverable: boolean) => {
+    (session: TerminalSessionSummary, label: string, pin: OpenProjectBinding | null, recoverable: boolean, takeBack?: AtRestDelete["takeBack"]) => {
       const toastId = `chat-deleted:${session.id}`;
       const noun = isTrackedAgentCliSession(session) ? "CLI session" : "Chat";
       if (!recoverable) {
         showToast({ id: toastId, tone: "info", title: `${noun} deleted`, message: label });
         return;
       }
+      const failed = (error: unknown) => {
+        showToast({
+          id: toastId,
+          tone: "error",
+          title: `Couldn't reopen that ${noun === "Chat" ? "chat" : "CLI session"}`,
+          message: formatMachineActionError(error, "Reopen"),
+          actions: [{ label: "Recently deleted", onClick: openRecentlyDeleted }],
+        });
+      };
+      const undoAtRest = (restore: AtRestDelete["takeBack"]) => {
+        void restore()
+          .then((restored) => {
+            // Its computer woke and deleted it: it comes back from there.
+            if (!restored) return undo();
+            showToast({ id: toastId, tone: "success", title: `${noun} restored`, message: label });
+          })
+          .catch(failed);
+      };
       const undo = () => {
-        void withChatPin(pin, (chatPin) => window.ade.agentChat.reopenDeleted({ id: session.id }, chatPin))
+        const id = savedTerminalAddress(session.id)?.sessionId ?? session.id;
+        void withChatPin(pin, async (chatPin) => window.ade.agentChat.reopenDeleted({ id }, await awakeSessionPin(chatPin, session.id)))
           .then(async (result) => {
             invalidateSessionListCache();
             // The select handler loads the seconds-old chat, then opens it.
@@ -965,15 +963,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             // A CLI that could not resume its conversation started fresh, and says why.
             showToast({ id: toastId, tone: "success", title: `${noun} reopened`, message: result.notice ? `${label}. ${result.notice}` : label });
           })
-          .catch((error: unknown) => {
-            showToast({
-              id: toastId,
-              tone: "error",
-              title: `Couldn't reopen that ${noun === "Chat" ? "chat" : "CLI session"}`,
-              message: formatMachineActionError(error, "Reopen"),
-              actions: [{ label: "Recently deleted", onClick: openRecentlyDeleted }],
-            });
-          });
+          .catch(failed);
       };
       const openRecentlyDeleted = () => navigateToAppTarget({
         kind: "settings",
@@ -988,8 +978,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         // Long enough to notice the mistake and press Undo.
         durationMs: READABLE_TOAST_DURATION_MS,
         actions: [
-          { label: "Undo", onClick: undo },
-          { label: "Recently deleted", onClick: openRecentlyDeleted },
+          { label: "Undo", onClick: takeBack ? () => undoAtRest(takeBack) : undo },
+          ...(takeBack ? [] : [{ label: "Recently deleted", onClick: openRecentlyDeleted }]),
         ],
       });
     },
@@ -1001,13 +991,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       runtimePin?: OpenProjectBinding | null,
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      // What the question says is what is agreed to: read once, for both.
+      const permanent = cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: "Delete chat?",
         // The chat's own title on one truncated line; the hint stays one line too.
         message: (
           <>
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
-            <span className="block whitespace-nowrap">A chat with messages can come back from Recently deleted.</span>
+            <span className="block whitespace-nowrap">
+              {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
+            </span>
+            <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
           </>
         ),
         icon: <Trash size={16} weight="duotone" />,
@@ -1043,8 +1039,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // in the active roster while its session lives elsewhere. Delete now
       // resolves the owning machine the same way resume/continue/stop already
       // do, instead of defaulting to whichever machine the tab is bound to.
-      const pin = runtimePin ?? resolveSessionRuntimePin(session);
-      const deletion = withChatPin(pin, (chatPin) => window.ade.agentChat.delete({ sessionId: session.id }, chatPin));
+      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
+        await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
+      ));
       void deletion
         .then(async (result) => {
           invalidateSessionListCache();
@@ -1059,7 +1056,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           setInfoPopover((current) => (current?.session.id === session.id ? null : current));
           // An older machine returns nothing: keep its Undo.
           const recoverable = result?.recoverable !== false;
-          showDeletedChatToast(session, label, pin ?? null, recoverable);
+          showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
           if (recoverable) noteTipMoment("deleted-chat");
           // Refresh is post-delete housekeeping; a failure here must not be
           // reported as "Delete failed" because the delete itself succeeded.
@@ -1085,10 +1082,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     ) => {
       const label = (session.goal ?? session.title).trim() || "this session";
       const agentCli = isTrackedAgentCliSession(session);
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const recoverable = agentCli && !cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
-        message: agentCli
-          ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it.`
+        message: recoverable
+          ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
           : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
         confirmLabel: "Delete",
         destructive: true,
@@ -1098,18 +1097,24 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError(null);
       setDeletingSessionId(session.id);
       // Same ownership resolution as `handleDeleteChat` — see the note there.
-      const pin = runtimePin ?? resolveSessionRuntimePin(session);
-      const deletion: Promise<{ recoverable: boolean } | void> = agentCli
-        ? deleteAgentCliSession(session.id, pin ?? null)
-        : withChatPin(pin, (chatPin) => window.ade.sessions.delete({ sessionId: session.id }, chatPin));
+      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable: boolean; takeBack?: AtRestDelete["takeBack"] } | void> => {
+        const atRest = await deleteAtRest(session.id, chatPin, !recoverable);
+        if (atRest) return atRest;
+        return agentCli
+          ? deleteAgentCliSession(session.id, chatPin)
+          : window.ade.sessions.delete({ sessionId: session.id }, chatPin);
+      });
       void deletion
         .then(async (result) => {
           invalidateSessionListCache();
+          if (pin && pin.key !== projectBinding?.key) {
+            cancelCrossMachineOptimisticChatSession(pin, session.id);
+          }
           work.removeSessionFromList(session.id);
           work.closeTab(session.id);
           setContextMenu((current) => (current?.session.id === session.id ? null : current));
           setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          if (agentCli) showDeletedChatToast(session, label, pin ?? null, result?.recoverable === true);
+          if (agentCli) showDeletedChatToast(session, label, pin ?? null, result?.recoverable === true, result?.takeBack);
           await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
             console.error("[TerminalsPage] refresh after session delete failed", { sessionId: session.id, refreshErr });
           });
@@ -1122,7 +1127,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           setDeletingSessionId((current) => (current === session.id ? null : current));
         });
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [projectBinding?.key, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const handleStopAndDeleteSession = useCallback(
@@ -1136,7 +1141,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const confirmed = await confirmDialog({
           title: "Stop and delete session",
           message: agentCli
-            ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it.`
+            ? `Stop "${label}" and delete it?\n\nIt can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
             : `Stop the runtime for "${label}" and permanently delete it?\n\nThis terminates the running process and removes the saved session from ${BRAND.NAME}.`,
           confirmLabel: "Stop & delete",
           destructive: true,
@@ -1154,6 +1159,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             await (window.ade.sessions.delete({ sessionId: session.id }, requireChatPin(pin)));
           }
           invalidateSessionListCache();
+          if (pin && pin.key !== projectBinding?.key) {
+            cancelCrossMachineOptimisticChatSession(pin, session.id);
+          }
           work.removeSessionFromList(session.id);
           work.closeTab(session.id);
           setContextMenu((current) => (current?.session.id === session.id ? null : current));
@@ -1170,7 +1178,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         }
       })();
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+    [projectBinding?.key, resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const selectedSessions = useMemo(
@@ -1196,10 +1204,15 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // machines sent every id to whichever machine the tab happened to be bound
   // to — the same misrouting the single-row path had.
   const deleteSelectedSession = useCallback(
-    async (session: TerminalSessionSummary) => {
+    async (session: TerminalSessionSummary, permanent: boolean) => {
       const pin = resolveSessionRuntimePin(session);
       if (hasPendingChatLaunch(session.id)) {
         await cancelChatLaunch(session.id, { restorePrompt: false });
+        return;
+      }
+      if (pin && await deleteAtRest(session.id, pin, permanent)) {
+        clearAgentChatSessionViewCacheForSessions([session.id]);
+        releaseRetainedChatSession(session.id);
         return;
       }
       if (isChatToolType(session.toolType)) {
@@ -1212,9 +1225,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (isTrackedAgentCliSession(session)) {
         // Kept in Recently deleted, like a chat in the same selection.
         await deleteAgentCliSession(session.id, pin ?? null);
+        if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
         return;
       }
       await (window.ade.sessions.delete({ sessionId: session.id }, requireChatPin(pin)));
+      if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
     },
     [resolveSessionRuntimePin],
   );
@@ -1263,9 +1278,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError("Nothing to delete: stop the selected running sessions first, or use Stop & delete.");
       return;
     }
+    const lostIds = new Set(deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).map((session) => session.id));
+    const lost = lostIds.size;
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good.",
+      message: lost
+        ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
+        : "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1279,7 +1298,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // Every row is routed to the machine that owns it, and each is settled
       // independently: one row that cannot be deleted must not take the rest of
       // the batch down with it.
-      (session) => deleteSelectedSession(session),
+      (session) => deleteSelectedSession(session, lostIds.has(session.id)),
     )
       .then(async (results) => {
         const failed = results.filter((result) => result.status === "rejected").length;
@@ -1317,7 +1336,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       .finally(() => {
         setDeletingSessionId((current) => (current === "bulk" ? null : current));
       });
-  }, [deleteSelectedSession, selectedSessions, setSessionActionError, work]);
+  }, [deleteSelectedSession, resolveSessionRuntimePin, selectedSessions, setSessionActionError, work]);
 
   const handleRefreshOrphanSessions = useCallback(() => {
     setSessionActionError(null);
@@ -1342,7 +1361,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const runningCount = targets.filter(canBulkStopSession).length;
       const confirmed = await confirmDialog({
         title: "Stop and delete sessions",
-        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}.`,
+        message: `Stop ${runningCount} running runtime${runningCount === 1 ? "" : "s"} and permanently delete ${targets.length} selected session${targets.length === 1 ? "" : "s"}?\n\nThis terminates running CLI and shell processes, then removes every selected session from ${BRAND.NAME}. Any subagents are deleted too.`,
         confirmLabel: "Stop & delete",
         destructive: true,
       });
@@ -1354,7 +1373,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const results = await allSettledWithConcurrency(
           targets,
           BULK_SESSION_DELETE_CONCURRENCY,
-          (session) => deleteSelectedSession(session),
+          (session) => deleteSelectedSession(session, true),
         );
         const failed = results.filter((result) => result.status === "rejected").length;
         const succeededIds = targets
@@ -1474,19 +1493,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     () => (activeWorkSession ? resolveSessionRuntimePin(activeWorkSession) : null),
     [activeWorkSession, resolveSessionRuntimePin],
   );
-  const browserCheckoutRoot = useMemo(
-    () => effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding)?.rootPath ?? projectRoot,
-    [activeWorkSessionRuntimePin, projectBinding, projectRoot],
-  );
-  // `pinForSession` is null on the tab's own runtime. Preload's remote-open
-  // subscription is a no-op for a non-remote pin, so a Studio-bound tab would
-  // never hear `ade browser open` while Git is showing. Use the same fallback
-  // the Browser panel uses for tunnels.
-  const browserRemoteBinding = useMemo(() => {
-    const effective = effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding);
-    return effective?.kind === "remote" ? effective : null;
-  }, [activeWorkSessionRuntimePin, projectBinding]);
-
   useEffect(() => {
     if (!activeWorkSession) return;
     // Stick the effective machine on focus, including the bound path (null pin).
@@ -1573,203 +1579,40 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     contextDisabledReason = null;
   }
 
-  const workSidebarVisible = workContentActive && work.workSidebarOpen;
-  // The tools pane at page size, its tab strip included. Page-owned so the
-  // columns beside it can be hidden without remounting the pane. Closing the
-  // pane always restores the columns.
-  const [workToolsMaximized, setWorkToolsMaximized] = useState(false);
-  useEffect(() => {
-    if (!workSidebarVisible) setWorkToolsMaximized(false);
-  }, [workSidebarVisible]);
-
   // The tools pane publishes its tool to the lane's machine, also for a draft
   // with no session yet: the session's machine, else the lane's.
   const workToolsLanePin = useMemo(
     () => activeWorkSessionRuntimePin ?? (activeLaneId ? resolveSessionRuntimePin({ laneId: activeLaneId }) : null),
     [activeLaneId, activeWorkSessionRuntimePin, resolveSessionRuntimePin],
   );
-  // Which tool the tools pane shows is per LANE, so it hangs off the lane this
-  // page has resolved rather than off the project-wide work view state.
-  const {
-    tool: workSidebarTool,
-    openTools: workSidebarOpenTools,
-    setTool: setWorkSidebarTool,
-    showTool: showWorkSidebarTool,
-    addTool: addWorkSidebarTool,
-    closedTools: closedWorkTools,
-    closeTool: closeWorkSidebarTool,
-    noteToolEnded: noteWorkToolEnded,
-  } = useWorkSidebarTool(
-    activeLaneId,
-    workToolsLanePin,
-    // The chat the pane's tools are attached to.
-    contextTarget?.kind === "chat" ? contextTarget.sessionId : null,
-  );
-
-  // The pane's chat starts driving a simulator or emulator on another
-  // machine: its tab joins the open strip, behind the one on screen.
-  useRemoteDeviceTabs({
-    session: contextTarget?.kind === "chat" ? activeWorkSession : null,
-    // The person's open pane, also while another page is in front: a tab
-    // added then is waiting for them when they come back.
-    paneOpen: work.workSidebarOpen,
-    openTools: workSidebarOpenTools,
-    addTool: addWorkSidebarTool,
+  /** Leave the grid and open this chat in the normal view, where Tools live. */
+  const openFocusChatInWork = useLatestCallback((sessionId: string) => {
+    setSelectedSessionIds(keepEmptySet);
+    setSelectionAnchorId(sessionId);
+    pendingSessionFocusRef.current = null;
+    work.setSelectedSessionId(sessionId);
+    work.openSessionTab(sessionId);
+    work.setWorkFocusGrid(false);
   });
-
-  /**
-   * The floating device asks to come back into the pane. The pane IS the Apple
-   * tool, so "open in pane" is exactly "open the Apple tool" — there is no
-   * column to restore and no width to remember.
-   */
-  const openAppleTool = useCallback(() => {
-    setWorkSidebarTool("ios");
-  }, [setWorkSidebarTool]);
-  const openAndroidTool = useCallback(() => {
-    setWorkSidebarTool("android");
-  }, [setWorkSidebarTool]);
-
-  const appleMiniPlayerSurface = useWorkShowRequests({
+  const workTools = useWorkToolsPane({
     active: workContentActive,
-    activeWorkSession,
+    activeSession: activeWorkSession,
+    laneId: activeLaneId,
     runtimePin: activeWorkSessionRuntimePin,
-    projectBinding,
-    activeLaneId,
+    lanePin: workToolsLanePin,
+    contextTarget,
+    view: work,
+    scopeKey: surfaceScopeKey,
+    paneShown: work.workViewMode !== "board",
+    focusGrid: focusGridMode ? { activeId: focus.activeId, openChat: openFocusChatInWork } : null,
+  });
+  const {
     workSidebarVisible,
-    workSidebarTool,
-    closedWorkTools,
-    setWorkSidebarTool,
-    showWorkSidebarTool,
-  });
-
-  useEffect(() => {
-    if (!workContentActive) return;
-    const openBrowserSidebar = () => {
-      setWorkSidebarTool("browser");
-    };
-    window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openBrowserSidebar);
-    // Local IPC stream for this desktop's browser. The pin is accepted for
-    // API symmetry; preload still fans out the local event bus. Match the
-    // session checkout so a Studio pin is not filtered against the MacBook tab.
-    const unsubscribeBrowserEvents = window.ade?.builtInBrowser?.onEvent?.((event) => {
-      if (event.type === "open-request" && browserEventMatchesProject(event, browserCheckoutRoot)) {
-        openBrowserSidebar();
-      }
-    }, activeWorkSessionRuntimePin) ?? null;
-    // `ade browser open` on a headless/remote machine has no WebContentsView;
-    // the daemon forwards it here. Subscribe with the session's effective
-    // remote machine — a null pin on a remote tab is still that tab's runtime.
-    const unsubscribeRemoteRequests = window.ade?.builtInBrowser?.onRemoteRequest?.((request) => {
-      if (!request.openPanel) return;
-      // Addressed to the desktop the user is talking from; another one leaves it.
-      if (!isAddressedToThisDesktop(request.targetClientId)) return;
-      // The pane that navigates and acks is unmounted while Git (or another
-      // tool) is showing, and the runtime event is not replayed. Hold the
-      // request so the Browser panel can drain it on mount.
-      holdRemoteBrowserOpen(browserRemoteBinding, request);
-      if (!remoteBrowserOpenMatchesOwner(request, {
-        sessionId: activeWorkSession?.id ?? null,
-        laneId: activeLaneId,
-      })) return;
-      openBrowserSidebar();
-    }, browserRemoteBinding) ?? null;
-    return () => {
-      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openBrowserSidebar);
-      unsubscribeBrowserEvents?.();
-      unsubscribeRemoteRequests?.();
-    };
-  }, [
-    workContentActive,
-    activeLaneId,
-    activeWorkSession?.id,
-    activeWorkSessionRuntimePin,
-    browserCheckoutRoot,
-    browserRemoteBinding,
-    setWorkSidebarTool,
-  ]);
-
-  // A chat on another machine, shown here: this desktop runs its agent's
-  // browser commands from now on, in the browser the user can see. Registered
-  // once the chat is in front and kept after the user moves to another chat,
-  // because the agent keeps working (`remoteBrowserCallHost`).
-  useServeRemoteBrowserCalls({
-    active: workContentActive,
-    binding: browserRemoteBinding,
-    chatSessionId: activeWorkSession?.id ?? null,
-    laneId: activeWorkSession?.laneId || null,
-    projectRoot: browserCheckoutRoot ?? null,
-  });
-
-  // "Open this tool" asked for from outside the Work page — the app shell's
-  // browser open-request handler, the command palette. Only this page knows the
-  // lane the pane is following, so those surfaces request and this drains,
-  // including whatever was held while the page was still mounting.
-  useEffect(() => {
-    if (!workContentActive) return undefined;
-    const pending = takePendingWorkToolRequest();
-    if (pending) setWorkSidebarTool(pending.tool);
-    return subscribeWorkToolRequests((request) => {
-      clearPendingWorkToolRequest();
-      setWorkSidebarTool(request.tool);
-    });
-  }, [workContentActive, setWorkSidebarTool]);
-
-  // A filename clicked in a chat opens in the tools-pane Files panel, which
-  // means the panel has to exist first. The request itself is held in the
-  // module channel until the workbench mounts and drains it, so this only has
-  // to reveal the panel — it never has to know the path.
-  useEffect(() => {
-    if (!workContentActive) return undefined;
-    return subscribeFilesOpenInTools(() => {
-      setWorkSidebarTool("files");
-    });
-  }, [workContentActive, setWorkSidebarTool]);
-
-  // An issue link clicked anywhere while this page is the active one opens in
-  // the tools pane's Issues tab, beside the chat. Registering only while active
-  // matters: this page stays mounted behind Lanes and PRs, and a click there
-  // must open the issue sheet instead of a tab nobody can see. As with files,
-  // this only reveals the tool; the Issues panel drains the request itself.
-  // Another lane's PR clicked in the chat this pane serves opens as a tab in
-  // its PR tool, beside the chat (`chatVisitingPrs`). Only while this page is
-  // active, as with issues: a chat on another page keeps the old route.
-  const toolsPaneChatId = contextTarget?.kind === "chat" ? contextTarget.sessionId : null;
-  useEffect(() => {
-    if (!workContentActive || !toolsPaneChatId) return undefined;
-    return registerVisitingPrHost(toolsPaneChatId);
-  }, [workContentActive, toolsPaneChatId]);
-
-  useEffect(() => {
-    if (!workContentActive) return undefined;
-    const release = registerIssueInPlaceHost();
-    const unsubscribe = subscribeIssueToolRequests(() => {
-      setWorkSidebarTool("issues");
-    });
-    return () => {
-      unsubscribe();
-      release();
-    };
-  }, [workContentActive, setWorkSidebarTool]);
-
-  const toggleWorkSidebar = useLatestCallback(() => {
-    work.setWorkSidebarOpen(!work.workSidebarOpen);
-  });
-  const terminalPaneOpen = work.workSidebarOpen && workSidebarTool === "terminal";
-  const toggleTerminalPane = useLatestCallback(() => {
-    if (work.workSidebarOpen && workSidebarTool === "terminal") {
-      work.setWorkSidebarOpen(false);
-    } else {
-      setWorkSidebarTool("terminal");
-    }
-  });
-  const openTerminalPane = useLatestCallback(() => {
-    if (!work.workSidebarOpen || workSidebarTool !== "terminal") {
-      setWorkSidebarTool("terminal");
-    }
-  });
-  const closeWorkSidebar = useCallback(() => {
-    work.setWorkSidebarOpen(false);
-  }, [work]);
+    toggleWorkSidebar,
+    terminalPaneOpen,
+    toggleTerminalPane,
+    openTerminalPane,
+  } = workTools;
 
   // --- Cursor-style work grid: membership mutations ---
   // A session card dropped onto an existing grid tile. PaneTilingLayout already
@@ -1849,15 +1692,12 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const contextMenuParentTitle = contextMenuParent ? primarySessionLabel(contextMenuParent) : null;
   const localSessionIds = useMemo(() => new Set(work.sessions.map((session) => session.id)), [work.sessions]);
 
-  // A selected row on another machine, as the Lanes tab will see it. The row's
-  // own machine (its runtime pin) answers first; a row without a pin takes the
-  // first machine that reports the session.
-  const liveCrossMachineLanes = useRootAppStore((s) => s.crossMachineLanesByMachineId);
-  const foreignSessionLanes = useMemo(
-    () => buildForeignSessionLanes(liveCrossMachineLanes ?? {}, machineIdForBinding(projectBinding)),
-    [liveCrossMachineLanes, projectBinding],
-  );
+  // A selected row on another machine, as the Lanes tab will see it. Resolved
+  // lazily on user action rather than subscribing TerminalsPage to every
+  // cross-machine session tick.
   const foreignLaneForSession = useCallback((session: TerminalSessionSummary) => {
+    const liveMachines = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
+    const foreignSessionLanes = buildForeignSessionLanes(liveMachines, machineIdForBinding(projectBinding));
     const pin = resolveSessionRuntimePin(session);
     const own = pin ? foreignSessionLanes.get(unionSlotIdOf(pin))?.get(session.id) : undefined;
     if (own) return own;
@@ -1866,7 +1706,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       if (lane) return lane;
     }
     return null;
-  }, [foreignSessionLanes, resolveSessionRuntimePin, unionSlotIdOf]);
+  }, [projectBinding, resolveSessionRuntimePin, unionSlotIdOf]);
 
   // Bulk menu → Lanes tab, through the same `action=batch` deep link the Work
   // lane menu's "Manage N Open Lanes" already uses. `open` only selects them.
@@ -1915,124 +1755,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       });
     });
   });
-  /**
-   * Teardown for a splitter drag that is currently in flight.
-   *
-   * The drag installs document listeners AND `pointer-events: none` on
-   * `<body>`; if the mouseup that normally ends it never arrives — the page
-   * unmounts mid-drag, the window loses focus to an OS drag or a screen
-   * capture, the pointer is cancelled — the whole renderer is left unclickable
-   * with no in-app way out. Held in a ref so every one of those paths can end
-   * it, and idempotent so they can all fire.
-   */
-  const workSidebarDragEndRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => {
-    workSidebarDragEndRef.current?.();
-    workSidebarDragEndRef.current = null;
-  }, []);
-  const handleWorkSidebarResizeMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const container = event.currentTarget.parentElement;
-    if (!container) return;
-    // A second mousedown while a drag is somehow still live: end the old one
-    // first, so its isolation cannot outlive it.
-    workSidebarDragEndRef.current?.();
-    const totalWidth = container.getBoundingClientRect().width;
-    if (totalWidth <= 0) return;
-    const startX = event.clientX;
-    const startWidthPct = work.workSidebarWidthPct;
-    let pendingWidthPct = clampWorkSidebarWidthPct(startWidthPct, totalWidth);
-    let animationFrame: number | null = null;
-    const sidebarPane = container.querySelector<HTMLElement>(`[${WORK_SIDEBAR_PANE_ATTR}]`);
-    const applyWidth = (widthPct: number) => {
-      // Clamped against the REAL container width, not just the 26-55% range:
-      // 26% of a narrow window is a pane too small for its own header.
-      const nextWidthPct = clampWorkSidebarWidthPct(widthPct, totalWidth);
-      pendingWidthPct = nextWidthPct;
-      const contentPane = workContentPaneRef.current;
-      if (contentPane) contentPane.style.flexGrow = `${100 - nextWidthPct}`;
-      if (sidebarPane) sidebarPane.style.flexGrow = `${nextWidthPct}`;
-    };
-    const scheduleWidth = (widthPct: number) => {
-      pendingWidthPct = clampWorkSidebarWidthPct(widthPct, totalWidth);
-      if (animationFrame != null) return;
-      animationFrame = window.requestAnimationFrame(() => {
-        animationFrame = null;
-        applyWidth(pendingWidthPct);
-      });
-    };
-    const onMove = (moveEvent: MouseEvent) => {
-      const deltaPct = ((startX - moveEvent.clientX) / totalWidth) * 100;
-      scheduleWidth(startWidthPct + deltaPct);
-    };
-    const endDragIsolation = beginWorkSidebarSplitterDrag(event.currentTarget);
-    let finished = false;
-    /**
-     * The one exit. `commit` persists where the drag ended; `cancel` puts the
-     * pane back where it started, which is what Escape means everywhere else.
-     */
-    const finishDrag = (mode: "commit" | "cancel") => {
-      if (finished) return;
-      finished = true;
-      if (animationFrame != null) {
-        window.cancelAnimationFrame(animationFrame);
-        animationFrame = null;
-      }
-      applyWidth(mode === "cancel" ? startWidthPct : pendingWidthPct);
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      document.removeEventListener("pointercancel", onPointerCancel);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("blur", onBlur);
-      endDragIsolation();
-      if (workSidebarDragEndRef.current === cancelDrag) workSidebarDragEndRef.current = null;
-      if (workSidebarTool === "browser") dispatchWorkSidebarBrowserResizeEvent("end");
-      // Commit only. The drag never wrote intermediate values to the store —
-      // `applyWidth` only touches inline `flexGrow` — so on cancel the store
-      // already holds the width the user is going back to. Writing it again
-      // would re-run persistence and cross-window sync for a gesture that was
-      // explicitly abandoned, and would stamp the mousedown snapshot over any
-      // width that changed from another source mid-drag.
-      if (mode === "commit") work.setWorkSidebarWidthPct(pendingWidthPct);
-    };
-    const onUp = () => finishDrag("commit");
-    // Losing the pointer or the window is not a width the user chose, so those
-    // paths keep whatever the pane already shows rather than reverting it.
-    const onPointerCancel = () => finishDrag("commit");
-    const onBlur = () => finishDrag("commit");
-    const cancelDrag = () => finishDrag("cancel");
-    const onKeyDown = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key !== "Escape") return;
-      keyEvent.preventDefault();
-      keyEvent.stopPropagation();
-      cancelDrag();
-    };
-    workSidebarDragEndRef.current = cancelDrag;
-    if (workSidebarTool === "browser") dispatchWorkSidebarBrowserResizeEvent("start");
-    applyWidth(startWidthPct);
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-    document.addEventListener("pointercancel", onPointerCancel);
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("blur", onBlur);
-  }, [work, workSidebarTool]);
-
-  /**
-   * The same drag, from the keyboard.
-   *
-   * A `role="separator"` with a value is a real ARIA widget: it has to be
-   * focusable and it has to move. Without this the pane's width was reachable
-   * only by mouse, which is the one input a resize handle must not require.
-   */
-  const handleWorkSidebarResizeKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    const containerWidth = event.currentTarget.parentElement?.getBoundingClientRect().width ?? null;
-    const next = nextWorkSidebarWidthPctForKey(event.key, work.workSidebarWidthPct, containerWidth);
-    if (next == null) return;
-    event.preventDefault();
-    if (next === work.workSidebarWidthPct) return;
-    work.setWorkSidebarWidthPct(next);
-  }, [work]);
-
   // The handlers passed here are `useLatestCallback`s. Most of them read
   // `work`, which changes identity whenever any session state moves; as
   // `useCallback`s they broke this memo and re-rendered the whole Work view,
@@ -2119,157 +1841,35 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 
   const workViewWithSidebar = useMemo(
     () => (
-      /*
-        One feed provider per Work page. The tools pane and the corner card both
-        read the browser / App Control / simulator feeds, and mounting the hook
-        in each of them opened two of everything — six `getStatus` round-trips,
-        six subscriptions, and two `offline` values that disagreed. The provider
-        is the single owner; both children read `useNativeToolFeeds()`.
-      */
-      <NativeToolFeedsProvider active={workContentActive} runtimePin={activeWorkSessionRuntimePin} laneId={activeLaneId}>
-        <div
-          className="relative flex h-full min-h-0 min-w-0 overflow-hidden"
-          data-work-tools-maximized={workToolsMaximized ? "true" : undefined}
-        >
+      <WorkToolsFrame
+        tools={workTools}
+        lanes={sortedLanes}
+        contextDisabledReason={contextDisabledReason}
+        showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
+        overlay={activeLaneDeleteProgress ? (
           <div
-            ref={workContentPaneRef}
-            className={cn(
-              "relative min-h-0 min-w-0 flex-1 basis-0 overflow-hidden",
-              // Hidden, not unmounted: the chat and its terminals stay alive
-              // under a maximised tools pane and come straight back.
-              workToolsMaximized && "hidden",
-            )}
-            style={{ flexGrow: 100 - work.workSidebarWidthPct }}
+            className="absolute inset-0 z-30 flex items-center justify-center bg-bg/75 backdrop-blur-[2px]"
+            aria-live="polite"
+            aria-busy="true"
           >
-            {workViewArea}
-            {/*
-              One card per Work page, floating over the chat column. It shows the
-              screen tool you are NOT looking at, so its notion of "active" is the
-              tools pane's tool — and a closed pane means no tool is active, so
-              anything may show.
-            */}
-            <WorkLiveCornerCard
-              active={workContentActive}
-              laneId={activeLaneId}
-              activeTool={workSidebarVisible ? workSidebarTool : null}
-              closedTools={closedWorkTools}
-              onToolEnded={noteWorkToolEnded}
-              // The chat you are reading. The card only shows sessions owned by
-              // it; a CLI session is not a chat, so its tools are held back too.
-              chatSessionId={activeWorkSession && isChatToolType(activeWorkSession.toolType)
-                ? activeWorkSession.id
-                : null}
-              sessionLaneId={activeWorkSession?.laneId || null}
-              runtimePin={activeWorkSessionRuntimePin}
-              onPick={setWorkSidebarTool}
-            />
-            {/*
-              §7's floating device. It lives over the chat column rather than
-              in a pane of its own, because "float over chat" is the whole
-              point of it — and it is opened by the rail, never by ADE.
-            */}
-            <AppleDeviceMiniPlayer onOpenInPane={openAppleTool} surface={appleMiniPlayerSurface} />
-            {/* The Android slot: one emulator floats beside the Apple device. */}
-            <AndroidDeviceMiniPlayer onOpenInPane={openAndroidTool} surface={appleMiniPlayerSurface} />
-          </div>
-          {/* Resize handle stays a row-level sibling so its width math is correct. */}
-          {workSidebarVisible && !workToolsMaximized ? (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize tools pane"
-              aria-valuenow={Math.round(work.workSidebarWidthPct)}
-              aria-valuemin={MIN_WORK_SIDEBAR_WIDTH_PCT}
-              aria-valuemax={MAX_WORK_SIDEBAR_WIDTH_PCT}
-              aria-valuetext={`Tools pane ${Math.round(work.workSidebarWidthPct)}% of the window`}
-              tabIndex={0}
-              onMouseDown={handleWorkSidebarResizeMouseDown}
-              onKeyDown={handleWorkSidebarResizeKeyDown}
-              // The app's one splitter: an 8px invisible hit area with a 1px
-              // hairline that appears on hover, focus and drag. Same class the
-              // browser and Work panes use, so the tools pane is not the one
-              // divider drawn as a permanent grey band.
-              className="ade-pane-gutter ade-tool-gutter vertical shrink-0"
-            />
-          ) : null}
-          <AnimatePresence initial={false}>
-            {workSidebarVisible ? (
-              // The panel slides via animated flex-grow so the content pane grows/
-              // shrinks smoothly with it — no instant reflow / black flash on close.
-              <motion.div
-                key="work-tools-sidebar"
-                data-work-sidebar-pane=""
-                className="min-h-0 min-w-0 basis-0 overflow-hidden"
-                // 55% is the taste ceiling; the `max()` keeps the pane's own
-                // 280px floor reachable in a window too narrow for both, which is
-                // the case where the ceiling would otherwise clip its close button.
-                style={{ maxWidth: workToolsMaximized ? "100%" : "max(55%, 280px)" }}
-                initial={{ flexGrow: 0 }}
-                animate={{ flexGrow: workToolsMaximized ? 100 : work.workSidebarWidthPct }}
-                exit={{ flexGrow: 0 }}
-                transition={paneTransition}
-              >
-                <WorkSidebar
-                  active={workContentActive}
-                  laneId={activeLaneId}
-                  lanes={sortedLanes}
-                  activeSession={activeWorkSession}
-                  tool={workSidebarTool}
-                  openTools={workSidebarOpenTools}
-                  onToolChange={setWorkSidebarTool}
-                  onToolClose={closeWorkSidebarTool}
-                  onClose={closeWorkSidebar}
-                  contextTarget={contextTarget}
-                  contextDisabledReason={contextDisabledReason}
-                  runtimePin={activeWorkSessionRuntimePin}
-                  maximized={workToolsMaximized}
-                  onMaximizedChange={setWorkToolsMaximized}
-                  showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
-                />
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
-          {activeLaneDeleteProgress ? (
-            <div
-              className="absolute inset-0 z-30 flex items-center justify-center bg-bg/75 backdrop-blur-[2px]"
-              aria-live="polite"
-              aria-busy="true"
-            >
-              <div className="flex items-center gap-2 rounded-lg border border-fg/10 bg-card/95 px-3 py-2 text-[12px] font-medium text-muted-fg shadow-xl">
-                <span className="h-3.5 w-3.5 animate-spin rounded-full border border-muted-fg/35 border-t-accent" />
-                {getLaneDeleteStatusLabel(activeLaneDeleteProgress)} lane
-              </div>
+            <div className="flex items-center gap-2 rounded-lg border border-fg/10 bg-card/95 px-3 py-2 text-[12px] font-medium text-muted-fg shadow-xl">
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border border-muted-fg/35 border-t-accent" />
+              {getLaneDeleteStatusLabel(activeLaneDeleteProgress)} lane
             </div>
-          ) : null}
-        </div>
-      </NativeToolFeedsProvider>
+          </div>
+        ) : null}
+      >
+        {workViewArea}
+      </WorkToolsFrame>
     ),
     [
       work.gridSets,
-      activeLaneId,
+      workTools,
       activeWorkSession,
-      activeWorkSessionRuntimePin,
-      workContentActive,
-      contextTarget,
       contextDisabledReason,
-      handleWorkSidebarResizeMouseDown,
-      handleWorkSidebarResizeKeyDown,
-      closeWorkSidebar,
       sortedLanes,
-      setWorkSidebarTool,
-      closeWorkSidebarTool,
-      closedWorkTools,
-      noteWorkToolEnded,
-      workSidebarTool,
-      workSidebarOpenTools,
-      work.workSidebarWidthPct,
-      workSidebarVisible,
-      workToolsMaximized,
       workViewArea,
       activeLaneDeleteProgress,
-      openAppleTool,
-      openAndroidTool,
-      appleMiniPlayerSurface,
     ],
   );
 
@@ -2283,47 +1883,47 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const boardMode = !scoutOpen && work.workViewMode === "board";
   const boardBesideList = boardMode && hasProjectSidebar && !projectSidebarHidden;
 
-  /** Leave the grid and open this chat in the normal view, where Tools live. */
-  const openFocusChatInWork = useLatestCallback((sessionId: string) => {
-    setSelectedSessionIds(keepEmptySet);
-    setSelectionAnchorId(sessionId);
-    work.setSelectedSessionId(sessionId);
-    work.openSessionTab(sessionId);
-    work.setWorkFocusGrid(false);
-  });
   const renderFocusSurface = useLatestCallback((session: TerminalSessionSummary) => (
-    <SessionSurface
-      session={session}
-      lanes={sortedLanes}
-      isActive={session.id === focus.activeId}
-      shouldAutofocus={session.id === focus.focusedId}
-      runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
-      pageActive={active}
-      terminalVisible
-      onContextMenu={handleContextMenu}
-      onInfoClick={handleInfoClick}
-      onOpenChatSession={handleOpenChatSession}
-      onContinueCliSession={handleContinueCliSession}
-      onResumeCliSession={handleResumeCliSession}
-      onToggleTerminalPane={toggleTerminalPane}
-      onOpenTerminalPane={openTerminalPane}
-      terminalPaneOpen={terminalPaneOpen}
-      onOpenFullView={() => openFocusChatInWork(session.id)}
-    />
+    <div
+      key={session.id}
+      className="contents"
+      onFocusCapture={() => focus.setFocusedId(session.id)}
+      onPointerDownCapture={() => focus.setFocusedId(session.id)}
+    >
+      <SessionSurface
+        session={session}
+        lanes={sortedLanes}
+        isActive={session.id === focus.activeId}
+        shouldAutofocus={session.id === focus.focusedId}
+        runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
+        pageActive={active}
+        terminalVisible
+        onContextMenu={handleContextMenu}
+        onInfoClick={handleInfoClick}
+        onOpenChatSession={handleOpenChatSession}
+        onContinueCliSession={handleContinueCliSession}
+        onResumeCliSession={handleResumeCliSession}
+        onToggleTerminalPane={toggleTerminalPane}
+        onOpenTerminalPane={openTerminalPane}
+        terminalPaneOpen={terminalPaneOpen}
+        onOpenFullView={() => openFocusChatInWork(session.id)}
+      />
+    </div>
   ));
   const focusGrid = focusGridMode ? (
     <div className="flex h-full min-h-0 w-full flex-col" data-testid="work-focus-grid">
-      <div key={focus.pageKey} {...focus.pageProps}>
+      <div {...focus.pageProps}>
         {focus.members.length === 0 ? (
           <WorkFocusGridEmpty
-            workingCount={work.runningFiltered.length}
+            workingCount={focus.workingCount}
             playing={active}
           />
-        ) : focus.members.length === 1 ? (
+        ) : focus.gridSet.sessionIds.length === 1 ? (
           renderFocusSurface(focus.members[0]!)
         ) : (
           <WorkGridView
             gridSet={focus.gridSet}
+            focusSlots={focus.slots}
             sessions={focus.members}
             lanes={sortedLanes}
             activeItemId={focus.activeId}
@@ -2413,12 +2013,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
    * mode, and the pane's cross-machine subscription must not run twice.
    */
   const allContextMenuWorkGroups = useMemo<SessionWorkGroup[]>(() => {
+    if (!contextMenu) return [];
     const combined: TerminalSessionSummary[] = [...work.sessions];
-    for (const slice of Object.values(liveCrossMachineLanes ?? {})) {
+    const slices = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+    for (const slice of Object.values(slices ?? {})) {
       if (slice.sessions?.length) combined.push(...slice.sessions);
     }
     return collectWorkGroups(combined);
-  }, [liveCrossMachineLanes, work.sessions]);
+  }, [contextMenu, work.sessions]);
 
   // A lane shared with this account, opened from the "Shared with me" group.
   // It takes the view area until a session of this project is picked.
@@ -2440,9 +2042,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             awaitingInputFiltered={work.awaitingInputFiltered}
             endedFiltered={work.endedFiltered}
             settledFiltered={work.settledFiltered}
+            hasMoreSettled={work.hasMoreSettled}
+            loadingMoreSettled={work.loadingMoreSettled}
+            onLoadMoreSettled={work.loadMoreSettled}
             snoozedFiltered={work.snoozedFiltered}
             effectiveFilingBuckets={work.effectiveFilingBuckets}
-            allSessionsUnfiltered={work.sessions}
+            allSessionsUnfiltered={work.listSessions}
+            withSendStarts={work.withSendStarts}
             loading={work.loading}
             filterLaneId={work.filterLaneId}
             setFilterLaneId={work.setFilterLaneId}
@@ -2503,6 +2109,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             // Held in the sidebar under History too, so other machines' rows stay live there.
             crossMachineSyncActive={work.listShown}
             firstLoadRetrying={work.firstLoadRetrying}
+            firstLoadFailure={work.firstLoadFailure}
+            onRetryFirstLoad={work.retryFirstLoad}
           />
       </div>
     ),
@@ -2681,7 +2289,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             const foreignWithoutPin = pin == null && (menuMachineId != null || session.cloudSavedCopy === true);
             const ownership = foreignWithoutPin ? null : await linkOwnershipFor(pin);
             const lane = work.lanes.find((candidate) => candidate.id === session.laneId) ?? null;
-            const canQueryRemote = Boolean(session.laneId) && !menuReadOnly && !foreignWithoutPin;
+            const canQueryRemote = Boolean(session.laneId) && !menuReadOnly && !foreignWithoutPin && !cloudMachineKeyAtRest(pin);
             const remote = canQueryRemote
               ? await withChatPin(pin ?? null, (chatPin) => window.ade.git.getOriginRemote({ laneId: session.laneId }, chatPin)).catch(() => null)
               : null;

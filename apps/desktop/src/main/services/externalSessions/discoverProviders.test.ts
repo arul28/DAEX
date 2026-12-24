@@ -2,13 +2,18 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearOpenCodeBinaryCache } from "../opencode/openCodeBinaryManager";
+import { repairImportedMessages } from "../chat/repairImportedMessages";
+import { discoverAntigravitySessions } from "./discoverAntigravity";
 import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
+import { loadWholeExternalSessionHistory } from "./events";
 import { discoverDroidSessions, droidProjectSlugForCwd } from "./discoverDroid";
-import { claudeProjectSlugForCwd } from "./discoveryUtils";
+import { discoverOpenCodeSessions } from "./discoverOpenCode";
+import { claudeProjectSlugForCwd, closeExternalSessionDb, openExternalSessionDb } from "./discoveryUtils";
 
 type DatabaseSyncConstructor = new (dbPath: string) => DatabaseSyncType;
 const require = createRequire(import.meta.url);
@@ -121,6 +126,34 @@ function writeCodexStateDb(
   } finally {
     db.close();
   }
+}
+
+const utf8 = (value: string) => new TextEncoder().encode(value);
+
+/** One length-delimited protobuf field, as agy writes its step payloads. */
+function agyField(number: number, ...parts: Uint8Array[]): Uint8Array {
+  const varint = (value: number): number[] => (value < 128 ? [value] : [(value & 127) | 128, ...varint(value >>> 7)]);
+  const body = Buffer.concat(parts);
+  return Uint8Array.from([...varint((number << 3) | 2), ...varint(body.length), ...body]);
+}
+
+const agyUserStep = (text: string): [number, Uint8Array] => [14, agyField(19, agyField(2, utf8(text)))];
+
+function writeAgyConversation(homeDir: string, cwd: string, id: string, meta: Uint8Array[], steps: Array<[number, Uint8Array]>): string {
+  const file = path.join(homeDir, ".gemini", "antigravity-cli", "conversations", `${id}.db`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB); CREATE TABLE trajectory_metadata_blob(data BLOB); BEGIN");
+    const insert = db.prepare("INSERT INTO steps VALUES (?, ?, 3, ?)");
+    steps.forEach(([type, payload], idx) => insert.run(idx, type, payload));
+    db.prepare("INSERT INTO trajectory_metadata_blob VALUES (?)")
+      .run(Buffer.concat([agyField(1, agyField(1, utf8(pathToFileURL(cwd).href))), ...meta]));
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  return file;
 }
 
 beforeEach(() => {
@@ -295,6 +328,174 @@ describe("external session provider discovery", () => {
     expect(openedPaths).not.toContain(outsidePath);
   });
 
+  it("recovers only the Codex threads DAEX ran, archived ones included, with a parent both records agree on", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "repo");
+    const at = 1_780_000_000_000;
+    const [lead, terminal, child, disputed] = ["1", "2", "3", "4"].map((digit) => `${digit.repeat(8)}-1111-4111-8111-111111111111`) as [string, string, string, string];
+    const spawnedBy = (parent: string) => ({ subagent: { thread_spawn: { parent_thread_id: parent, depth: 1 } } });
+    const thread = (id: string) => ({ id, rolloutPath: codexRolloutPath(homeDir, id), cwd, createdAtMs: at, updatedAtMs: at });
+    // Closing the chat archived the thread; the store still names the old place.
+    writeCodexRollout(path.join(homeDir, ".codex", "archived_sessions", path.basename(codexRolloutPath(homeDir, lead))), { id: lead, cwd, originator: "ade_desktop" }, [codexUserRow("lead")]);
+    writeCodexRollout(codexRolloutPath(homeDir, terminal), { id: terminal, cwd }, [codexUserRow("a person's own terminal")]);
+    writeCodexRollout(codexRolloutPath(homeDir, child), { id: child, cwd, originator: "ade_desktop", source: spawnedBy(lead) }, [codexUserRow("child")]);
+    writeCodexRollout(codexRolloutPath(homeDir, disputed), { id: disputed, cwd, originator: "ade_desktop", source: spawnedBy(terminal) }, [codexUserRow("disputed")]);
+    writeCodexStateDb(
+      homeDir,
+      [{ ...thread(lead), archived: 1 }, thread(terminal), { ...thread(child), agentRole: "worker" }, { ...thread(disputed), agentRole: "worker" }],
+      [{ parent: lead, child }, { parent: lead, child: disputed }],
+    );
+    const recover = (parentSessionId: string | null) => discoverCodexSessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId } });
+
+    await expect(recover(null)).resolves.toEqual([
+      expect.objectContaining({ id: lead, recoveryOrigin: { startedBy: "daex", parentSessionId: null } }),
+    ]);
+    await expect(recover(lead)).resolves.toEqual([
+      expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
+    ]);
+  });
+
+  it("recovers an Antigravity subagent only when its recorded parent is a DAEX conversation", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "repo");
+    const [lead, child, terminal, terminalChild] = ["1", "2", "3", "4"].map((digit) => `${digit.repeat(8)}-1111-4111-8111-111111111111`) as [string, string, string, string];
+    // A message from another conversation (step 101): 114.2.10.1 content, 114.4.3 sender.
+    const messageFrom = (sender: string): [number, Uint8Array] => [101, agyField(
+      114,
+      agyField(2, agyField(10, agyField(1, utf8("check the parser")))),
+      agyField(4, agyField(3, utf8(sender))),
+    )];
+    const guidance = agyField(20, agyField(1, utf8("acp_system_prompt")), agyField(2, utf8("## DAEX\nguidance")));
+    writeAgyConversation(homeDir, cwd, lead, [guidance], [agyUserStep("lead the work")]);
+    writeAgyConversation(homeDir, cwd, child, [], [messageFrom(lead)]);
+    writeAgyConversation(homeDir, cwd, terminal, [], [agyUserStep("a person's own terminal")]);
+    writeAgyConversation(homeDir, cwd, terminalChild, [], [messageFrom(terminal)]);
+    const recover = (parentSessionId: string | null) => discoverAntigravitySessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId } });
+
+    expect((await recover(null)).map((session) => session.id)).toEqual([lead]);
+    await expect(recover(lead)).resolves.toEqual([
+      expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
+    ]);
+    await expect(recover(terminal)).resolves.toEqual([]);
+  });
+
+  it("repairs only a verified clipped message and retains later turns and sequence numbers", async () => {
+    const sourceSessionId = "99999999-1111-4111-8111-111111111111";
+    const original = "a".repeat(32_000) + " final paragraph";
+    const answer = "b".repeat(32_000) + " after tool planning";
+    const tool = agyField(7, agyField(1, utf8("call")), agyField(2, utf8("read")), agyField(3, utf8("{}")));
+    const long = "c".repeat(270_000);
+    const sourcePath = writeAgyConversation(root, root, sourceSessionId, [], [
+      agyUserStep("    " + original + "<system-reminder>private guidance</system-reminder>"),
+      [15, agyField(20, agyField(1, utf8(answer)), tool)],
+      [101, agyField(114, agyField(2, agyField(10, agyField(1, utf8(long)))))],
+      [15, agyField(20, agyField(3, utf8(long)))],
+      [15, agyField(20, agyField(1, utf8(long)))],
+    ]);
+    const request = { chatSessionId: "chat", laneId: "lane", sourceSessionId, sourcePath };
+    const history = await loadWholeExternalSessionHistory({
+      provider: "antigravity", sessionId: sourceSessionId, chatSessionId: "chat", laneId: "lane",
+      record: { provider: "antigravity", id: sourceSessionId, cwd: root, title: null, preview: null,
+        messages: null, createdAt: 1_780_000_000_000, updatedAt: null, messageCount: null, sourcePath },
+    });
+    const file = path.join(root, "chat.jsonl");
+    writeJsonl(file, history.events.map((row, sequence) => ({ ...row, sequence })));
+    const before = fs.readFileSync(file, "utf8");
+    const idle = () => {};
+    const preview = await repairImportedMessages(file, request, idle);
+    expect(preview).toMatchObject({ count: 3, applied: false });
+    await expect(repairImportedMessages(file, { ...request, digest: "stale" }, idle)).rejects.toThrow(/Preview/);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+
+    const later = JSON.stringify({ sessionId: "chat", sequence: 99, event: { type: "text", text: "later" } });
+    fs.appendFileSync(file, later + "\n");
+    const apply = { ...request, digest: preview.digest };
+    expect((await repairImportedMessages(file, apply, idle)).applied).toBe(true);
+    const result = fs.readFileSync(file, "utf8");
+    expect(result).toContain(original);
+    expect(result).not.toContain("private guidance");
+    expect(result).toContain(answer);
+    expect(result).toContain(long);
+    for (const id of ["agy-tool:call", "agy:2:message", "agy:2:clipped", "agy:3:clipped"]) {
+      const line = before.split("\n").find((entry) => entry.includes(`"${id}"`));
+      expect(line).toBeDefined();
+      expect(result).toContain(line);
+    }
+    expect(result.endsWith(later + "\n")).toBe(true);
+    expect(result.split("\n").map((line) => line && JSON.parse(line).sequence))
+      .toEqual((before + later + "\n").split("\n").map((line) => line && JSON.parse(line).sequence));
+    const backup = fs.readdirSync(root).find((name) => name.endsWith(".repair.bak"))!;
+    expect(fs.readFileSync(path.join(root, backup), "utf8")).toBe(before + later + "\n");
+    expect((await repairImportedMessages(file, apply, idle)).applied).toBe(false);
+
+    // A partial protobuf can still produce the same preview text. Never promote it to a full message.
+    const db = new DatabaseSync(sourcePath);
+    try {
+      db.prepare("UPDATE steps SET step_payload = ? WHERE idx = 0")
+        .run(agyField(19, agyField(2, utf8("    " + original)).subarray(0, -1)));
+    } finally {
+      db.close();
+    }
+    const saved = path.join(root, backup);
+    await expect(repairImportedMessages(saved, request, idle)).rejects.toThrow(/could not be verified/);
+    expect(fs.readFileSync(saved, "utf8")).toBe(before + later + "\n");
+  });
+
+  it("reads a long history across every page, and says what it could not keep whole", async () => {
+    const homeDir = path.join(root, "home");
+    const sessionId = "55555555-1111-4111-8111-111111111111";
+    const load = async (steps: Array<[number, Uint8Array]>, id: string) => {
+      const sourcePath = writeAgyConversation(homeDir, root, id, [], steps);
+      const history = await loadWholeExternalSessionHistory({
+        provider: "antigravity",
+        sessionId: id,
+        chatSessionId: "chat-1",
+        record: { provider: "antigravity", id, cwd: root, title: null, preview: null, messages: null, createdAt: 1_780_000_000_000, updatedAt: null, messageCount: null, sourcePath },
+      });
+      return { ...history, texts: history.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])) };
+    };
+
+    // One page scans 2,000 steps and one import used to stop at 2,000 events.
+    const prompts = Array.from({ length: 4_100 }, (_, index) => `prompt ${index}`);
+    const whole = await load(prompts.map(agyUserStep), sessionId);
+    expect(whole.texts).toEqual(prompts);
+    expect(whole.partial).toBeNull();
+
+    await expect(load([agyUserStep("x".repeat(40_000))], sessionId.replace("55555555", "66666666")))
+      .resolves.toMatchObject({ partial: "shortened" });
+
+    // A Claude record longer than the largest read window sits between two prompts.
+    const claudeLog = path.join(root, "long.jsonl");
+    const row = (text: string) => JSON.stringify({ type: "user", uuid: text.slice(0, 8), sessionId, timestamp: "2026-06-01T00:00:00.000Z", message: { role: "user", content: text } });
+    fs.writeFileSync(claudeLog, `${[row("before"), row("y".repeat(17 * 1024 * 1024)), row("after")].join("\n")}\n`);
+    const gap = await loadWholeExternalSessionHistory({
+      provider: "claude",
+      sessionId,
+      chatSessionId: "chat-1",
+      record: { provider: "claude", id: sessionId, cwd: root, title: null, preview: null, messages: null, createdAt: null, updatedAt: null, messageCount: null, sourcePath: claudeLog },
+    });
+    expect(gap.partial).toBe("missing");
+    expect(gap.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : event.type === "system_notice" ? ["notice"] : [])))
+      .toEqual(["notice", "before", "notice", "after"]);
+
+    // A rewind left a branch longer than one read window, so no window holds both its start and its end.
+    const link = (uuid: string, parentUuid: string | null, padding = "") => JSON.stringify({
+      type: "user", uuid, parentUuid, sessionId, timestamp: "2026-06-01T00:00:00.000Z", message: { role: "user", content: `turn ${uuid}` }, padding,
+    });
+    const branch = (name: string) => Array.from({ length: 5 }, (_, index) => (
+      link(`${name}-${index}`, index ? `${name}-${index - 1}` : "first", "z".repeat(4 * 1024 * 1024))
+    ));
+    fs.writeFileSync(claudeLog, `${[link("first", null), ...branch("left"), ...branch("live")].join("\n")}\n`);
+    const rewound = await loadWholeExternalSessionHistory({
+      provider: "claude",
+      sessionId,
+      chatSessionId: "chat-1",
+      record: { provider: "claude", id: sessionId, cwd: root, title: null, preview: null, messages: null, createdAt: null, updatedAt: null, messageCount: null, sourcePath: claudeLog },
+    });
+    expect(rewound.events.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : [])))
+      .toEqual(["turn first", "turn live-0", "turn live-1", "turn live-2", "turn live-3", "turn live-4"]);
+  });
+
   it("scopes Droid session directories before the recent-session cut", async () => {
     const homeDir = path.join(root, "home");
     const cwd = path.join(root, "droid-scoped-repo");
@@ -323,6 +524,113 @@ describe("external session provider discovery", () => {
     const sessions = await discoverDroidSessions({ homeDir, scopeRoots: [cwd], limit: 1 });
 
     expect(sessions.map((session) => session.id)).toEqual([inProjectId]);
+  });
+
+  it("hides Claude SDK chats whose first record holds a large image and fills CLI launch effort and permissionMode", async () => {
+    const homeDir = path.join(root, "home");
+    const cwd = path.join(root, "claude-sdk-image-repo");
+    fs.mkdirSync(cwd, { recursive: true });
+    const projectDir = path.join(homeDir, ".claude", "projects", claudeProjectSlugForCwd(cwd));
+    const sdkId = "aaaa1111-1111-4111-8111-111111111111";
+    const cliId = "bbbb2222-2222-4222-8222-222222222222";
+    // Record 1 > 600 KiB pushes `"entrypoint":"sdk-ts"` past the initial window.
+    writeJsonl(path.join(projectDir, `${sdkId}.jsonl`), [
+      {
+        type: "user",
+        sessionId: sdkId,
+        cwd,
+        timestamp: "2026-07-06T10:00:00.000Z",
+        message: { role: "user", content: [{ type: "image", data: "A".repeat(650 * 1024) }, { type: "text", text: "sdk image prompt" }] },
+        entrypoint: "sdk-ts",
+      },
+      { type: "assistant", sessionId: sdkId, cwd, entrypoint: "sdk-ts", message: { role: "assistant", model: "claude-sonnet-4-6", content: "ok" } },
+    ]);
+    writeJsonl(path.join(projectDir, `${cliId}.jsonl`), [
+      { type: "permission-mode", sessionId: cliId, permissionMode: "acceptEdits" },
+      { type: "user", sessionId: cliId, cwd, entrypoint: "cli", timestamp: "2026-07-06T10:05:00.000Z", message: { role: "user", content: "real cli prompt" } },
+      { type: "assistant", sessionId: cliId, cwd, entrypoint: "cli", effort: "high", message: { role: "assistant", model: "claude-opus-4-6", content: "done" } },
+      { type: "assistant", sessionId: cliId, cwd, entrypoint: "cli", isSidechain: true, effort: "low", message: { role: "assistant", model: "claude-haiku-4-5", content: "sidechain" } },
+      { type: "permission-mode", sessionId: cliId, permissionMode: "auto" },
+      { type: "permission-mode", sessionId: cliId, isMeta: true, permissionMode: "plan" },
+    ]);
+
+    const sessions = await discoverClaudeSessions({ homeDir, scopeRoots: [cwd], limit: 10 });
+
+    expect(sessions.map((session) => session.id)).toEqual([cliId]);
+    expect(sessions[0]?.launch).toEqual({
+      model: "claude-opus-4-6",
+      reasoningEffort: "high",
+      permissionMode: "auto",
+    });
+  });
+
+  it("opens WAL SQLite DBs without creating sidecars and merges OpenCode v1+v2 while hiding DAEX chats", async () => {
+    // 1) WAL DB with no sidecars stays sidecar-free; live non-empty WAL still shows newest rows.
+    const cleanDbPath = path.join(root, "clean-wal.db");
+    {
+      const writer = new DatabaseSync(cleanDbPath);
+      writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE items(v INT); INSERT INTO items VALUES (1);");
+      writer.close();
+    }
+    for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${cleanDbPath}${suffix}`, { force: true });
+    const cleanRead = openExternalSessionDb(cleanDbPath);
+    try {
+      expect(cleanRead?.prepare("SELECT v FROM items").all()).toEqual([{ v: 1 }]);
+    } finally {
+      closeExternalSessionDb(cleanRead);
+    }
+    expect(fs.existsSync(`${cleanDbPath}-wal`)).toBe(false);
+    expect(fs.existsSync(`${cleanDbPath}-shm`)).toBe(false);
+
+    const liveDbPath = path.join(root, "live-wal.db");
+    const liveWriter = new DatabaseSync(liveDbPath);
+    try {
+      liveWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items(v INT); INSERT INTO items VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);");
+      const liveRead = openExternalSessionDb(liveDbPath);
+      try {
+        // The log was empty when the reader opened; the program still has the store open and writes on.
+        liveWriter.exec("INSERT INTO items VALUES (2)");
+        expect(liveRead?.prepare("SELECT v FROM items ORDER BY v").all()).toEqual([{ v: 1 }, { v: 2 }]);
+      } finally {
+        closeExternalSessionDb(liveRead);
+      }
+    } finally {
+      liveWriter.close();
+    }
+
+    // 2) OpenCode dual-schema store merges v1 + v2 (newer copy wins), hides adeSurface="chat" from browse, and fills preview.
+    const homeDir = path.join(root, "oc-home");
+    const cwd = path.join(root, "oc-repo");
+    fs.mkdirSync(cwd, { recursive: true });
+    const ocDbPath = path.join(homeDir, ".local", "share", "opencode", "opencode.db");
+    fs.mkdirSync(path.dirname(ocDbPath), { recursive: true });
+    const ocDb = new DatabaseSync(ocDbPath);
+    try {
+      ocDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INT, time_updated INT, time_archived INT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, metadata TEXT, time_created INT, time_updated INT, time_archived INT);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT);
+        INSERT INTO session_v2 VALUES ('ses_chat', NULL, '${cwd.replace(/'/g, "''")}', 'DAEX chat', '{"adeSurface":"chat"}', 1000, 9000, NULL);
+        INSERT INTO session_message VALUES ('m_c1', 'ses_chat', 'user', 1, 1000, '{"text":"daex chat prompt"}');
+        INSERT INTO session_v2 VALUES ('ses_v2', NULL, '${cwd.replace(/'/g, "''")}', 'V2 title', NULL, 1000, 3000, NULL);
+        INSERT INTO session_message VALUES ('m_2', 'ses_v2', 'user', 1, 1000, '{"text":"hello from v2"}');
+        INSERT INTO session VALUES ('ses_v1_only', NULL, '${cwd.replace(/'/g, "''")}', 'V1 only title', NULL, 2000, 5000, NULL);
+        INSERT INTO message VALUES ('m_1', 'ses_v1_only', 2000, '{"role":"user"}');
+        INSERT INTO part VALUES ('p_1', 'm_1', 'ses_v1_only', '{"type":"text","text":"hello from v1"}');
+      `);
+    } finally {
+      ocDb.close();
+    }
+
+    const browse = await discoverOpenCodeSessions({ homeDir, env: { HOME: homeDir }, scopeRoots: [cwd], limit: 10 });
+    expect(browse.map((row) => ({ id: row.id, preview: row.preview, count: row.messageCount }))).toEqual([
+      { id: "ses_v1_only", preview: "hello from v1", count: 1 },
+      { id: "ses_v2", preview: "hello from v2", count: 1 },
+    ]);
+    const exact = await discoverOpenCodeSessions({ homeDir, env: { HOME: homeDir }, sessionId: "ses_chat", includeAdeOwned: true, limit: 1 });
+    expect(exact.map((row) => row.id)).toEqual(["ses_chat"]);
   });
 
 });

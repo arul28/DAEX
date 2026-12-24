@@ -33,7 +33,7 @@ import {
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 
 /**
- * Local-only 1-click Apple ID onboarding over DAEX's pinned `asc` v7.17.0.
+ * Local-only 1-click Apple ID onboarding over DAEX's pinned `asc`.
  *
  * Security invariants:
  * - Runs strictly on the user's local computer (never exposed via remote sync).

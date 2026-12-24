@@ -7,6 +7,7 @@ import {
 export type UseVoiceModelInstall = VoiceModelInstallState & {
   /** Begin (or join) the background model download. */
   start: () => void;
+  remove: () => Promise<void>;
   /** Re-probe install state from the main process. */
   refresh: () => void;
 };
@@ -36,6 +37,7 @@ export function useVoiceModelInstall(enabled = true): UseVoiceModelInstall {
   return {
     ...state,
     start: () => void globalVoiceModelInstaller.start(),
+    remove: () => globalVoiceModelInstaller.remove(),
     refresh: () => void globalVoiceModelInstaller.refresh(),
   };
 }

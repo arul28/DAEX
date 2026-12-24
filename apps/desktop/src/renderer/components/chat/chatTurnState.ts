@@ -11,6 +11,12 @@ function chatEventEndsTurn(event: AgentChatEventEnvelope["event"]): boolean {
   return event.type === "done" || (event.type === "status" && event.turnStatus !== "started");
 }
 
+function eventTurnIdOf(event: AgentChatEventEnvelope["event"]): string | null {
+  if (!("turnId" in event) || typeof event.turnId !== "string") return null;
+  const trimmed = event.turnId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 /** The user message at `index` when it opened a turn of its own (`userMessageOpensOwnTurn`), else null. */
 export function parentUserMessageAt(
   events: readonly AgentChatEventEnvelope[],
@@ -64,7 +70,7 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
     const event = events[index]!.event;
     if (!chatEventEndsTurn(event)) continue;
     terminalIndex = index;
-    terminalTurnId = "turnId" in event && typeof event.turnId === "string" ? event.turnId : null;
+    terminalTurnId = eventTurnIdOf(event);
     break;
   }
   if (terminalIndex < 0) return false;
@@ -73,7 +79,7 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
     const event = events[index]!.event;
     if (event.type === "status" && event.turnStatus === "started") return false;
     if (event.type === "user_message") return false;
-    const eventTurnId = "turnId" in event && typeof event.turnId === "string" ? event.turnId : null;
+    const eventTurnId = eventTurnIdOf(event);
     if (eventTurnId && eventTurnId !== terminalTurnId) return false;
   }
   return true;
@@ -83,15 +89,28 @@ export function transcriptLatestTurnIsTerminal(events: readonly AgentChatEventEn
  * Whether the transcript ends inside a turn that never wrote a terminal event
  * (`done` or terminal `status`) — e.g. its cloud computer slept or its brain
  * restarted mid-reply. Ignores silent turns, inline steers appended to an
- * earlier turn, and failed/unprocessed/queued steer rows.
+ * earlier turn, failed/unprocessed/queued steer rows, late trailing events for
+ * the already-ended turn, and turnless out-of-turn ACP background wakeups
+ * (e.g. Antigravity swarm/subagent/timer updates streamed outside `session/prompt`).
  */
 export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvelope[]): boolean {
-  let sawWork = false;
+  let sawTurnOpeningUserMessage = false;
+  const workTurnIds = new Set<string>();
+  const hasForeignWorkTurn = (boundaryTurnId: string | null): boolean => {
+    for (const workTurnId of workTurnIds) {
+      if (workTurnId !== boundaryTurnId) return true;
+    }
+    return false;
+  };
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!.event;
-    if (chatEventEndsTurn(event)) return sawWork;
+    if (chatEventEndsTurn(event)) {
+      return sawTurnOpeningUserMessage || hasForeignWorkTurn(eventTurnIdOf(event));
+    }
     if (event.type === "status" && event.turnStatus === "started") {
-      return event.silentTurn !== true;
+      if (event.silentTurn !== true) return true;
+      // An unfinished silent turn must not mask a real turn cut short after it.
+      return sawTurnOpeningUserMessage || hasForeignWorkTurn(eventTurnIdOf(event));
     }
     if (event.type === "user_message") {
       if (
@@ -101,20 +120,93 @@ export function transcriptHasUnfinishedTurn(events: readonly AgentChatEventEnvel
       ) {
         continue;
       }
-      if (userMessageOpensOwnTurn(events, index)) sawWork = true;
+      if (userMessageOpensOwnTurn(events, index)) sawTurnOpeningUserMessage = true;
       continue;
     }
     if (
       event.type === "text"
       || event.type === "reasoning"
       || event.type === "command"
+      || event.type === "tool_call"
       || event.type === "tool_result"
       || event.type === "file_change"
     ) {
-      sawWork = true;
+      const turnId = eventTurnIdOf(event);
+      if (turnId) workTurnIds.add(turnId);
     }
   }
-  return sawWork;
+  return sawTurnOpeningUserMessage || workTurnIds.size > 0;
+}
+
+/**
+ * Whether to show the calm cut-short composer strip for a cloud chat whose
+ * last turn ended without a terminal event. Suppresses when the chat is active,
+ * resuming on a usage limit, has live working background tasks while awake, or
+ * is mid-send/wake/awaiting input.
+ */
+export function resolveCloudTurnCutShort(args: {
+  hasSession: boolean;
+  renderedMatchesSelected: boolean;
+  subagentView: boolean;
+  turnActive: boolean;
+  usageLimitLive: boolean;
+  cloudBackgroundWorking: boolean;
+  sendStarting: boolean;
+  launchStartingFirstTurn: boolean;
+  cloudWaking: boolean;
+  cloudQueueWait: boolean;
+  awaitingInput: boolean;
+  closingInput: boolean;
+  computerGone: boolean;
+  chatCold: boolean;
+  detachedFromTail: boolean;
+  cloudConversationPending: boolean;
+  sending: boolean;
+  optimisticOutgoing: boolean;
+  isCloudChat: boolean;
+  computerResting: boolean;
+  /** The account says the computer is on: a window that lost its link must not call it asleep. */
+  computerOn?: boolean;
+  /** It goes through a planned change, or just came back from one: its own strip speaks, and DAEX there continues the turn. */
+  changing?: boolean;
+  /**
+   * True while an awake cloud chat has not yet settled a live history read for
+   * its current open/connection (e.g. showing a stale disk/RAM/saved-copy tail
+   * while `openBundle` / live reconnect is still in flight). Suppresses false
+   * `"stopped"` flashes without hiding `"slept"` for resting computers.
+   */
+  awaitingLiveHistory?: boolean;
+  events: readonly AgentChatEventEnvelope[];
+}): "slept" | "stopped" | null {
+  if (
+    !args.hasSession
+    || !args.renderedMatchesSelected
+    || args.subagentView
+    || args.turnActive
+    || args.usageLimitLive
+    || args.cloudBackgroundWorking
+    || args.sendStarting
+    || args.launchStartingFirstTurn
+    || args.cloudWaking
+    || args.cloudQueueWait
+    || args.awaitingInput
+    || args.closingInput
+    || args.computerGone
+    || args.changing
+    || args.chatCold
+    || args.detachedFromTail
+    || args.cloudConversationPending
+    || args.sending
+    || args.optimisticOutgoing
+    || args.events.length === 0
+    || !args.isCloudChat
+  ) {
+    return null;
+  }
+  if (!transcriptHasUnfinishedTurn(args.events)) return null;
+  if (args.computerResting) return args.computerOn ? null : "slept";
+  if (args.awaitingLiveHistory) return null;
+  return "stopped";
 }
 
 /**
@@ -183,7 +275,7 @@ export function resolveTurnActive(
 function turnMarkKey(envelope: AgentChatEventEnvelope): string | null {
   const event = envelope.event;
   if (event.type !== "status" && event.type !== "done" && event.type !== "error") return null;
-  const turnId = "turnId" in event && typeof event.turnId === "string" ? event.turnId : "";
+  const turnId = eventTurnIdOf(event) ?? "";
   const status = event.type === "status" ? event.turnStatus : event.type === "done" ? event.status : "";
   return `${envelope.timestamp}|${event.type}|${turnId}|${status}`;
 }

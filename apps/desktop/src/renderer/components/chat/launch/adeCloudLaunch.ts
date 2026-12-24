@@ -2,6 +2,7 @@ import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, CloudSta
 import type { CloudAccountState } from "../../../../shared/adeCloud";
 import { createChatLaunchSnapshot } from "../../../../shared/chatLaunch";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock } from "../../../../shared/cloudLaneLaunch";
+import { newCloudLaunchState } from "../../../../shared/cloudLaunchCard";
 import { normalizeGitRemoteIdentity } from "../../../../shared/crossMachineHandoff";
 import {
   getChatLaunchOriginClientId,
@@ -45,15 +46,7 @@ export function adeCloudOptimisticSnapshot(
       includeCloud: true,
       nowIso: new Date().toISOString(),
     }),
-    cloud: {
-      sizeId,
-      ...(args.cloud?.os === "mac" ? { os: "mac" as const } : {}),
-      projectOrigin,
-      instanceId: null,
-      machineKey: null,
-      binding: null,
-      handedOff: false,
-    },
+    cloud: newCloudLaunchState({ sizeId, os: args.cloud?.os }, projectOrigin),
   };
 }
 
@@ -146,15 +139,20 @@ export function startAdeCloudLaunch(input: {
   sizeChoice?: "default" | "picked";
   /** `mac` only when the person picked a Mac for this start (`cloudLaunchOs`). */
   os?: "linux" | "mac";
+  /** Checkout mode ("primary" for Main checkout or "new-lane"). */
+  checkoutMode?: "primary" | "new-lane";
   originUrl: string | null;
   binding: OpenProjectBinding;
+  /** Machine that owns any attachments staged before DAEX Cloud was picked. */
+  attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot?: ChatLaunchLocalRecord["draftSnapshot"];
   cli?: ChatLaunchLocalRecord["cli"];
   newDraftMarkAtSend?: ChatLaunchLocalRecord["newDraftMarkAtSend"];
   onUnsupported?: (() => void) | null;
 }): Promise<StartChatLaunchOutcome> {
-  const args: ChatLaunchArgs & { laneId: string; laneName: string } = {
+  const args: ChatLaunchArgs & { laneId: string; laneName: string; checkoutMode?: "primary" | "new-lane" } = {
     ...input.args,
+    ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
     originClientId: getChatLaunchOriginClientId(),
     // The origin the caller checked before Send goes with the launch: main
     // clones that repository, so the two never disagree about it.
@@ -168,6 +166,7 @@ export function startAdeCloudLaunch(input: {
   registerChatLaunchLocalRecord(args.launchId, {
     args,
     pin: input.binding,
+    ...(input.attachmentOwner !== undefined ? { attachmentOwner: input.attachmentOwner } : {}),
     draftSnapshot: input.draftSnapshot ?? null,
     cli: input.cli ?? null,
     ...(input.newDraftMarkAtSend ? { newDraftMarkAtSend: input.newDraftMarkAtSend } : {}),

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowsClockwise, CircleNotch, GitMerge, Sparkle, Stack } from "@phosphor-icons/react";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
+import { captureError } from "../../../../shared/sentry/capture";
 import type { LaneSummary, OpenProjectBinding } from "../../../../shared/types";
 import { buildLaneCatchUpPrompt, type LaneCatchUpPromptInput } from "../../../lib/laneCatchUpPrompt";
 import { useAppStore } from "../../../state/appStore";
@@ -113,10 +115,15 @@ export function LaneSidebarBulkCatchUpDialog({
     }
     const groups = [...byMachine.values()];
     void Promise.all(groups.flatMap(({ pin, lanes }) => lanes.map(async ({ laneId, key }) => (
-      [key, await readLaneCatchUpConflict(laneId, pin)] as const
-    )))).then((entries) => {
-      if (!cancelled) setConflicts(new Map(entries));
-    });
+      [key, await readLaneCatchUpConflict(laneId, pin).catch(() => ({ state: "failed" as const }))] as const
+    ))))
+      .then((entries) => {
+        if (!cancelled) setConflicts(new Map(entries));
+      })
+      .catch((error) => {
+        captureError(error, { fingerprint: ["lanes", "bulk-catch-up-conflicts"] });
+        if (!cancelled) setConflicts(new Map());
+      });
     void Promise.all(groups.map(async ({ pin, lanes }) => {
       const statuses = await window.ade.git
         .getSyncStatuses({ laneIds: lanes.map((lane) => lane.laneId), skipRecommendation: true }, pin)
@@ -126,12 +133,17 @@ export function LaneSidebarBulkCatchUpDialog({
           return {} as Record<string, { hasUpstream: boolean } | null>;
         });
       return lanes.flatMap(({ laneId, key }) => {
-        const status = statuses[laneId];
+        const status = statuses?.[laneId];
         return status ? [[key, status.hasUpstream] as const] : [];
       });
-    })).then((entries) => {
-      if (!cancelled) setSyncPushed(new Map(entries.flat()));
-    });
+    }))
+      .then((entries) => {
+        if (!cancelled) setSyncPushed(new Map(entries.flat()));
+      })
+      .catch((error) => {
+        captureError(error, { fingerprint: ["lanes", "bulk-catch-up-sync-statuses"] });
+        if (!cancelled) setSyncPushed(new Map());
+      });
     return () => { cancelled = true; };
   }, [open, targetsKey]);
 
@@ -239,7 +251,7 @@ export function LaneSidebarBulkCatchUpDialog({
             data-plan={plan.kind}
           >
             <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: getLaneAccent(item.lane, item.colorIndex) }} />
-            <span className="min-w-0 shrink truncate font-medium" style={{ color: COLORS.textPrimary }}>{item.lane.name}</span>
+            <span className="min-w-0 shrink truncate font-medium" style={{ color: COLORS.textPrimary }}>{laneDisplayName(item.lane)}</span>
             <span className="min-w-0 flex-1 truncate tabular-nums" style={{ color: COLORS.textMuted }}>{item.line.text}</span>
             {plan.kind === "agent" ? (
               <>

@@ -10,8 +10,10 @@ import type {
   FilesListTreeChildrenResult,
   FilesListWorkspacesArgs,
   FilesQuickOpenItem,
+  FilesReadFileArgs,
   FilesReadFileRangeResult,
   FilesWorkspace,
+  FilesWriteTextArgs,
   WriteTextAtomicArgs,
 } from "../../../../shared/types";
 
@@ -50,14 +52,15 @@ export type PinnedFilesApi = {
   listTree: (args: FilesListTreeArgs) => Promise<FileTreeNode[]>;
   listTreeChildren: (args: FilesListTreeChildrenArgs) => Promise<FilesListTreeChildrenResult>;
   refreshGitDecorations: (args: { workspaceId: string; forceFresh?: boolean }) => Promise<FilesGitStatusEvent | null>;
-  readFile: (args: { workspaceId: string; path: string }) => Promise<FileContent>;
+  readFile: (args: FilesReadFileArgs) => Promise<FileContent>;
   readFileRange: (args: {
     workspaceId: string;
     path: string;
     offset: number;
     length: number;
+    raw?: boolean;
   }) => Promise<FilesReadFileRangeResult>;
-  writeText: (args: { workspaceId: string; path: string; text: string }) => Promise<void>;
+  writeText: (args: FilesWriteTextArgs) => Promise<void>;
   writeTextAtomic: (args: WriteTextAtomicArgs) => Promise<void>;
   quickOpen: (args: {
     workspaceId: string;

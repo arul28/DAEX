@@ -71,7 +71,7 @@ function machineRuntimeSocketPath(adeHome: string): string {
  * reachable in a few seconds on every platform — so widening it on Windows only
  * removes a false failure under load.
  */
-const RUNTIME_SOCKET_READY_TIMEOUT_MS = process.platform === "win32" ? 30_000 : 10_000;
+const RUNTIME_SOCKET_READY_TIMEOUT_MS = process.platform === "win32" ? 30_000 : 20_000;
 
 /**
  * A request that cold-starts the daemon (the first `ade/initialize`) waits for
@@ -90,6 +90,25 @@ const SPAWNED_RUNTIME_CONNECT_WINDOW_MS = 20_000;
 const COLD_START_ALLOWANCE_MS = Math.max(RUNTIME_SOCKET_READY_TIMEOUT_MS, SPAWNED_RUNTIME_CONNECT_WINDOW_MS);
 const REQUEST_TIMEOUT_MS = 15_000 + COLD_START_ALLOWANCE_MS;
 const DAEMON_TEST_TIMEOUT_MS = 45_000 + COLD_START_ALLOWANCE_MS;
+
+// Cap concurrent full Node+tsx daemon spawns so 2–4 vCPU CI runners are not
+// CPU-starved while still running 2–3x faster than strictly sequential tests.
+const MAX_CONCURRENT_DAEMON_TESTS = Math.min(3, Math.max(2, Math.floor(os.cpus().length / 2)));
+let activeDaemonTests = 0;
+const daemonSlotWaiters: Array<() => void> = [];
+
+async function withDaemonSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeDaemonTests >= MAX_CONCURRENT_DAEMON_TESTS) {
+    await new Promise<void>((resolve) => daemonSlotWaiters.push(resolve));
+  }
+  activeDaemonTests += 1;
+  try {
+    return await fn();
+  } finally {
+    activeDaemonTests -= 1;
+    daemonSlotWaiters.shift()?.();
+  }
+}
 
 async function getFreeTcpPort(): Promise<number> {
   const server = net.createServer();
@@ -297,7 +316,7 @@ describe("ade rpc --stdio daemon bridge", () => {
   // named pipe (ENOENT) or timed out on initialize, failing on unrelated
   // branches and on main. The Linux job runs this contract, and the daemon
   // tests below still spawn real daemons over Windows named pipes.
-  it.skipIf(process.platform === "win32")("keeps the machine runtime alive after the stdio client exits", async () => {
+  it.skipIf(process.platform === "win32").concurrent("keeps the machine runtime alive after the stdio client exits", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-"));
@@ -357,9 +376,9 @@ describe("ade rpc --stdio daemon bridge", () => {
       first?.kill();
       second?.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
-  it("restarts a same-version daemon when its build hash is stale", async () => {
+  it.concurrent("restarts a same-version daemon when its build hash is stale", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-build-"));
@@ -416,9 +435,9 @@ describe("ade rpc --stdio daemon bridge", () => {
       proxy?.kill();
       if (!oldDaemon.killed) oldDaemon.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
-  it("accepts a compatible TCP daemon and computes a build hash when none is advertised", async () => {
+  it.concurrent("accepts a compatible TCP daemon and computes a build hash when none is advertised", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-tcp-build-"));
@@ -478,9 +497,9 @@ describe("ade rpc --stdio daemon bridge", () => {
       proxy?.kill();
       if (!tcpDaemon.killed) tcpDaemon.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
-  it("keeps a compatible cto daemon when the proxy requests an agent role", async () => {
+  it.concurrent("keeps a compatible cto daemon when the proxy requests an agent role", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-role-"));
@@ -537,9 +556,9 @@ describe("ade rpc --stdio daemon bridge", () => {
       proxy?.kill();
       if (!oldDaemon.killed) oldDaemon.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
-  it("does not replace a real daemon when the bridging CLI has only the placeholder version", async () => {
+  it.concurrent("does not replace a real daemon when the bridging CLI has only the placeholder version", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-placeholder-version-"));
@@ -591,9 +610,9 @@ describe("ade rpc --stdio daemon bridge", () => {
       proxy?.kill();
       if (!realDaemon.killed) realDaemon.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
-  it("restarts an incompatible-role daemon even when the proxy has only the placeholder version", async () => {
+  it.concurrent("restarts an incompatible-role daemon even when the proxy has only the placeholder version", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const cliPath = path.join(packageRoot, "src", "cli.ts");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-stdio-rpc-placeholder-role-"));
@@ -650,14 +669,14 @@ describe("ade rpc --stdio daemon bridge", () => {
       proxy?.kill();
       if (!realDaemon.killed) realDaemon.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
 /**
    * The brain looks for scouts homed on this machine while it starts. A throw
    * there once kept every machine with a newly homed project scout offline
    * (1.2.138-beta.40), so this is a real start with that account data cached.
    */
-  it("starts with its scouts when a project's scout was just homed on this machine", async () => {
+  it.concurrent("starts with its scouts when a project's scout was just homed on this machine", () => withDaemonSlot(async () => {
     const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-scout-start-"));
     const origin = "https://github.com/example-org/repro.git";
@@ -714,7 +733,7 @@ describe("ade rpc --stdio daemon bridge", () => {
     } finally {
       child.kill();
     }
-  }, DAEMON_TEST_TIMEOUT_MS);
+  }), DAEMON_TEST_TIMEOUT_MS);
 
     /**
    * A remote desktop reaches a machine's brain only through this proxy

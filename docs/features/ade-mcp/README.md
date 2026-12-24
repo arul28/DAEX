@@ -269,9 +269,12 @@ and the command tool runs only `scouts list|show|status|ask`
   `{"event":"chat.webhook_ended","reason":"expired","sessionId","at"}` once.
   Cancelling posts nothing. The token travels on stdin. Only the brain running
   the chat posts. `follow` (below) is the newer way and needs no per-chat URL.
-- **Files.** `files_write` sends text or base64 on stdin, 256 KB per call;
-  `offset` must equal the file size (appends cannot repeat; a chunked file
-  stops at 64 MB). Answers `{path, bytes, sha256}`. `files_read` answers a
+- **Files.** Pass the exact relative path returned by `files_tree` to
+  `files_read`, `files_write` and `diff_patch`. Leading and trailing spaces
+  can be part of the filename. `files_write` sends text or base64 on stdin
+  in chunks of up to 256 KB. For appends, `offset` must equal the file size
+  so a retry can’t duplicate a chunk. The limit is 64 MB per chunked file.
+  It returns `{path, bytes, sha256}`. `files_read` answers a
   picture as an MCP `image` block ([Pictures and files](#pictures-and-files)).
 - **Proof.** `proof_review` runs `daex proof review --json` and returns frames
   plus a contact sheet or picture as an MCP `image` block (PNG/JPEG/WebP/GIF by
@@ -493,8 +496,8 @@ argument). **Personal skills in the home folder never reach a connected app**
 (compared by real path).
 
 DAEX Cloud guidance arrives through the `daex-cloud` prompt (only for accounts
-with DAEX Cloud). An app counts as an unattended agent: held to agent limits, and
-on the Free plan the server refuses its create, start, resize, copy, move and
+with DAEX Cloud). An app counts as an unattended agent: each new
+computer needs the person's yes on a native card, and on the Free plan the server refuses its create, start, resize, copy, move and
 message with 403 `outside_agent_free_plan`. See
 [Guidance for agents](../ade-cloud/README.md#guidance-for-agents).
 

@@ -40,10 +40,36 @@ jobs:
       # names would pass green with no tests. scripts/validate-platform-gates.mjs
       # (the docs job) fails when a step condition names an unlisted group or
       # a listed group has no step.
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
+
+      - name: Check Windows Temp under a DAEX user profile and a checkout
+        if: matrix.group == 'ade-cli'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          const profile = mkdtempSync(join(tmpdir(), "daex-profile-"));
+          const temp = join(profile, "AppData", "Local", "Temp");
+          mkdirSync(temp, { recursive: true });
+          mkdirSync(join(profile, ".ade"));
+          writeFileSync(join(profile, ".ade", "ade.db"), "");
+          const check = () => spawnSync(process.execPath, ["scripts/check-test-temp.mjs"], {
+            encoding: "utf8", env: { ...process.env, USERPROFILE: profile, TEMP: temp, TMP: temp },
+          });
+          const allowed = check();
+          assert.equal(allowed.status, 0, allowed.stderr);
+          mkdirSync(join(profile, ".git"));
+          const blocked = check();
+          assert.equal(blocked.status, 1);
+          assert.match(blocked.stderr, /Tests refused:/);
+          NODE
 
       # Caches the installed node_modules, not npm's download cache: on
       # Windows the slow part of `npm ci` is writing ~100k files, which took
@@ -54,13 +80,22 @@ jobs:
         id: nm_win
         uses: ./.github/actions/restore-core-node-modules
 
-      - name: Install ADE CLI dependencies
+      - name: Install ADE CLI and desktop dependencies (parallel)
         if: steps.nm_win.outputs.cache-hit != 'true'
-        run: npm --prefix apps/ade-cli ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          (npm --prefix apps/ade-cli ci --no-audit --no-fund --maxsockets=50) & p1=$!
+          (npm --prefix apps/desktop ci --no-audit --no-fund --maxsockets=50) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
 
-      - name: Install desktop dependencies
+      - name: Strip giant agent CLI binaries before caching
         if: steps.nm_win.outputs.cache-hit != 'true'
-        run: npm --prefix apps/desktop ci
+        shell: bash
+        run: scripts/ci/slim-core-node-modules.sh
 
       # One group saves; the three would race to write the same key.
       - name: Delete main's Windows node_modules entry this save replaces
@@ -70,77 +105,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.nm_win.outputs.key }}
-        run: scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "nm-core-v3-${RUNNER_OS}-none" || true
+          scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save Windows node_modules cache
         if: matrix.group == 'ade-cli' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nm_win.outputs.cache-hit != 'true' && steps.prune_win.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.nm_win.outputs.paths }}
           key: ${{ steps.nm_win.outputs.key }}
 
-      - name: Test Windows service, layout, and IPC contracts
+      # All ade-cli Windows contracts in one Vitest invocation so Windows pays
+      # one cold boot and saturates its 4 workers across stdioRpcDaemon, cli,
+      # bootstrap, service/layout/IPC, named-pipe, and security guards together.
+      - name: Test Windows ADE CLI, service, IPC, daemon, and security contracts
         if: matrix.group == 'ade-cli'
         run: >-
           cd apps/ade-cli && npx vitest run
           src/bootstrap.test.ts
+          src/cli.test.ts
+          src/stdioRpcDaemon.test.ts
+          src/commands/deeplinks.test.ts
+          src/lib/cliDelegation.test.ts
+          src/lib/trustedWindowsTools.test.ts
           src/serviceManager/common.test.ts
           src/serviceManager/installWindows.test.ts
           src/serviceManager/windowsFastRestart.test.ts
           src/serviceManager/processAncestry.test.ts
-          src/services/runtime/brainCleanIdleExit.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
+          src/services/credentials/credentialStore.test.ts
           src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
+          src/services/projects/projectHome.test.ts
           src/services/projects/projectIconResolver.test.ts
           src/services/projects/projectRegistry.test.ts
+          src/services/runtime/adeCliShim.test.ts
+          src/services/runtime/brainCleanIdleExit.test.ts
+          src/services/runtime/brainQuietAutoUpdater.test.ts
+          src/services/runtime/localIpcListenOptions.test.ts
+          src/services/sync/sharedSyncListener.test.ts
           src/services/sync/syncHostSingleton.test.ts
           src/services/sync/syncLoopbackCollision.test.ts
           src/services/sync/syncService.test.ts
-
-      - name: Test intended-user named-pipe listener contracts
-        if: matrix.group == 'ade-cli'
-        run: cd apps/ade-cli && npx vitest run src/services/runtime/localIpcListenOptions.test.ts
-
-      # Sync-port holder identification is win32-gated: on Windows the holder
-      # lookup goes through PowerShell rather than lsof/ps, and a broken lookup
-      # silently disables stale-port reclaim instead of failing. Only a Windows
-      # runner executes that gate.
-      - name: Test Windows sync-port holder identification
-        if: matrix.group == 'ade-cli'
-        run: cd apps/ade-cli && npx vitest run src/services/sync/sharedSyncListener.test.ts
-
-      # cli.test.ts carries the win32-gated headless-RPC named-pipe case. It is
-      # green only once this layer's CLI fixes compose, so the step lives here
-      # rather than in the foundation layer.
-      - name: Test Windows CLI contracts
-        if: matrix.group == 'ade-cli'
-        run: >-
-          cd apps/ade-cli && npx vitest run
-          src/cli.test.ts
-          src/lib/cliDelegation.test.ts
-          src/services/runtime/adeCliShim.test.ts
-          src/services/runtime/brainQuietAutoUpdater.test.ts
-
-      # Daemon supervision, restart, and version/role-compatibility. Spawns real
-      # `ade serve` daemons over the platform transport, so this is the only gate
-      # that exercises the always-on-brain contract on a named pipe.
-      - name: Test Windows stdio RPC daemon bridge contracts
-        if: matrix.group == 'ade-cli'
-        run: cd apps/ade-cli && npx vitest run src/stdioRpcDaemon.test.ts
-
-      # `trustedWindowsTools` is a security control whose only substantive case
-      # is win32-gated, so before this step it ran on no runner at all. The
-      # credential store and the `ade://` deeplink command-injection guard are
-      # both filesystem- and argument-quoting sensitive, which is exactly what
-      # a Linux-hosted job cannot exercise.
-      - name: Test Windows trusted-tool, credential, and deeplink guards
-        if: matrix.group == 'ade-cli'
-        run: >-
-          cd apps/ade-cli && npx vitest run
-          src/commands/deeplinks.test.ts
-          src/lib/trustedWindowsTools.test.ts
-          src/services/credentials/credentialStore.test.ts
 
       # The standalone PowerShell installer (apps/ade-cli/scripts/install-runtime.ps1)
       # has no runnable harness off a Windows host: its POSIX twin is covered by
@@ -154,28 +162,17 @@ jobs:
         if: matrix.group == 'desktop-platform'
         run: cd apps/desktop && node --test ./scripts/windows-uninstall-cleanup.test.mjs
 
-      - name: Test Windows desktop, SQLite, and capability contracts
-        if: matrix.group == 'desktop-platform'
-        run: cd apps/desktop && npx vitest run src/main/packagedRuntimeSmoke.test.ts
-
-      - name: Test Windows PowerShell session-reference prompt
-        if: matrix.group == 'desktop-platform'
-        run: cd apps/desktop && npx vitest run src/main/services/chat/agentChatServiceInteractionMode.test.ts -t "activity guidance"
-
-      # These path-equivalence assertions skip on Linux because case-only path
-      # changes are meaningful there. Run them on Windows so the worker pools'
-      # case-insensitive path reuse is exercised by a native filesystem target.
-      - name: Test Windows SDK worker activity path contracts
-        if: matrix.group == 'desktop-platform'
-        run: cd apps/desktop && npx vitest run src/main/services/chat/cursorSdkPool.test.ts src/main/services/chat/piSdkPool.test.ts
-
-      # The suites docs/development/windows-port-lane.md names as the Windows
-      # validation set. Before this step the intersection with this job was
-      # empty, so the documented gate was never actually run on Windows.
-      - name: Test Windows path, spawn, window, and update contracts
+      # Consolidated desktop-platform Vitest run so localRuntimeConnectionPool
+      # overlaps with the 29 path/spawn/window/update/SDK/smoke suites on all 4
+      # Windows workers instead of paying four separate cold Vitest boots.
+      - name: Test Windows desktop runtime, path, spawn, window, SDK, and update contracts
         if: matrix.group == 'desktop-platform'
         run: >-
           cd apps/desktop && npx vitest run
+          src/main/packagedRuntimeSmoke.test.ts
+          src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
+          src/main/services/chat/cursorSdkPool.test.ts
+          src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts
           src/main/services/shared/offThreadSpawn.test.ts
@@ -194,6 +191,8 @@ jobs:
           src/main/services/chat/codexApprovalContainment.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
+          src/main/services/lanes/laneEnvironmentService.test.ts
+          src/main/services/chat/scheduledWorkCheck.test.ts
           src/main/services/lanes/laneStorageLifecycle.test.ts
           src/main/services/lanes/deletedLaneSnapshots.test.ts
           src/main/services/chat/piSession.test.ts
@@ -202,6 +201,20 @@ jobs:
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
+
+      - name: Test Windows PowerShell session-reference prompt
+        if: matrix.group == 'desktop-platform'
+        run: cd apps/desktop && npx vitest run src/main/services/chat/agentChatServiceInteractionMode.test.ts -t "activity guidance"
+
+      # The import opens another app's SQLite file, compares real Windows paths
+      # and replaces a half-written copy in place.
+      - name: Test Windows T3 Code import reader and writer
+        if: matrix.group == 'desktop-platform'
+        run: >-
+          cd apps/desktop && npx vitest run
+          src/main/services/chat/externalChatHistoryImport.test.ts
+          src/main/services/chat/agentChatServiceCreate.test.ts
+          -t "T3"
 
       # The co-pilot's brake, gate and drawings are C++ that no other runner can
       # build. `--live` installs the real hooks, posts real input and captures
@@ -219,31 +232,16 @@ jobs:
         if: matrix.group == 'desktop-platform'
         run: cd apps/desktop && npx vitest run src/main/services/pty/ptyService.test.ts -t "another machine runs here once"
 
-      # Covers the Windows runtime startup timing and `connectSpawnedRuntime`
-      # retry path. This suite spawns real `ade serve` daemons and connects to
-      # them over the platform transport, so on this runner it is the only gate
-      # that exercises the named-pipe endpoint end to end.
-      - name: Test Windows local runtime connection pool contracts
-        if: matrix.group == 'desktop-platform'
-        run: cd apps/desktop && npx vitest run src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
+      - name: Test Windows attention lifecycle settle race matrix
+        if: matrix.group == 'desktop-sync'
+        run: cd apps/desktop && npx vitest run src/main/services/sessions/sessionSettle.test.ts -t "settle race matrix"
 
-      - name: Test PR-origin and attention lifecycle contracts
+      # The CRDT/sync layer + PR-origin async contracts in one Vitest run.
+      - name: Test Windows CRDT, sync, PR-origin, and device registry contracts
         if: matrix.group == 'desktop-sync'
         run: >-
           cd apps/desktop && npx vitest run
           src/main/services/prs/prAsync.test.ts
-          && npx vitest run src/main/services/sessions/sessionSettle.test.ts
-          -t "settle race matrix"
-
-      # The CRDT/sync layer. These suites are gated on `isCrsqliteAvailable()`,
-      # which resolves `vendor/crsqlite/<platform>-<arch>/`. darwin-arm64,
-      # darwin-x64, linux-x64, linux-arm64, and win32-x64 are vendored. ubuntu
-      # `test-desktop` loads linux-x64 and runs the CRR suites there; this
-      # Windows job is the win32-x64 gate.
-      - name: Test Windows CRDT, sync, and device registry contracts
-        if: matrix.group == 'desktop-sync'
-        run: >-
-          cd apps/desktop && npx vitest run
           src/main/services/state/kvDb.test.ts
           src/main/services/state/kvDb.migrations.test.ts
           src/main/services/state/kvDb.rebuildRecovery.test.ts

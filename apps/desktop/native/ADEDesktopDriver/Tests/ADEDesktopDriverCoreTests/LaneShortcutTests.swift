@@ -12,6 +12,10 @@ final class LaneShortcutTests: XCTestCase {
 
     func testCommandWClosesTheLaneWindowItself() {
         XCTAssertEqual(LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false), .closeLaneWindow)
+        // Out-of-process Open/Save panel windows are not lane-launched, so ⌘W
+        // must route to the panel rather than being refused as a claimed user window.
+        XCTAssertEqual(LaneShortcut.plan(key: "w", modifiers: ["cmd"], appBelongsToLane: false, isOpenSavePanel: true), .keys)
+        XCTAssertEqual(LaneShortcut.plan(key: "q", modifiers: ["cmd"], appBelongsToLane: false, isOpenSavePanel: true), .refuseQuit)
     }
 
     func testCommandWOnMultiTabWindowNeverClosesWholeWindow() {
@@ -66,6 +70,17 @@ final class LaneShortcutTests: XCTestCase {
             appIsActive: false,
             windowIsFocusedInLane: false,
             hasKeyResponder: false
+        ))
+        // Out-of-process macOS Open/Save panels (openAndSavePanelService XPC)
+        // never report `NSRunningApplication.isActive == true`, so Command
+        // shortcuts like ⇧⌘G (Go to Folder) must be allowed to route to them.
+        XCTAssertNil(LaneShortcut.commandShortcutRefusal(
+            key: "g",
+            modifiers: ["cmd", "shift"],
+            appIsActive: false,
+            windowIsFocusedInLane: false,
+            hasKeyResponder: false,
+            isOpenSavePanel: true
         ))
     }
 

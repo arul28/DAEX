@@ -9,70 +9,94 @@ import OSLog
 // The bottom "type to vibecode" box is the inline new-chat composer — focusing
 // it expands the full controls above the keyboard (see HubInlineComposer).
 //
-// Replaces the connected-state layout of the old `project hub`; the
-// no-machine / connecting states are preserved here.
+// The cards, their order, the filters and the scroll place live in
+// `HubCardsModel`, which outlives this view: the root takes the Hub away while
+// a project is open, and a fold builds its other form.
+
 /// Why a launch did or did not connect the phone by itself.
 private let hubAutoConnectLog = Logger(subsystem: "com.ade.sync", category: "connect")
 
+/// Watches the app's stores for the Hub. They publish many times a second, so
+/// this draws nothing itself: `HubRootView` runs only when `HubInputs` changed.
 struct HubScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  var syncService: SyncService { syncPublishes.service }
-  @EnvironmentObject var machineFleet: MachineFleet
-  @ObservedObject var bots = BotsStore.shared
+  @EnvironmentObject private var machineFleet: MachineFleet
+  @ObservedObject private var bots = BotsStore.shared
   @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
-  // Every other machine's projects, lanes and chats folded into this one list
-  // (one list of projects, chats from all machines inside).
-  @State var fleetMerge = HubFleetMerge()
+  // The account's project list: which projects exist, with or without a
+  // computer.
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
+  @ObservedObject private var account = AccountService.shared
+  @State private var presence = HubPresence()
+  @State private var steady = SteadyViewHolder<HubRootView>()
+
+  /// Set after the one automatic connect a launch makes.
+  static var autoConnectAttempted = false
+
+  init() {
+    // Before the first frame, so it draws the last cards.
+    HubCardsModel.shared.openBeforeFirstFrame(sync: SyncMenuSafePublisher.shared.service)
+  }
+
+  var body: some View {
+    let sync = syncPublishes.service
+    steady(HubRootView(
+      inputs: HubInputs(sync: sync, fleet: machineFleet, openChat: presence.openChat),
+      syncService: sync,
+      machineFleet: machineFleet,
+      presence: presence
+    ))
+  }
+}
+
+struct HubRootView: View, Equatable {
+  let inputs: HubInputs
+  /// Deliberately NOT observed, as the stores below: what the body draws of
+  /// them is in `inputs`, and an action reads them when it runs.
+  let syncService: SyncService
+  let machineFleet: MachineFleet
+  let presence: HubPresence
+  @Bindable var model = HubCardsModel.shared
+  let accountProjects = AccountProjectStore.shared
+  let account = AccountService.shared
+  private let bots = BotsStore.shared
+  private let accountGitHub = GitHubAccountConnection.shared
+  /// Projects and folders the user hid on this phone (phone only).
+  @ObservedObject var hiddenList = HubPhoneHiddenList.shared
+
   @State private var addProjectSheetPresented = false
   @State private var machinesSheet = false
   // Keep the presenter that opened Machines until dismissal. Swapping a sheet
   // and cover mid-fold also dismisses its nested viewer and tears down video.
   @State private var machinesAsCover = false
-  /// The machine whose saved project order `projectOrder` holds.
-  @State private var layoutConnectionKey: String?
-  // User's manual project order (drag-to-reorder). Persisted per machine so the
-  // hub looks identical after opening a project and coming back — mobile-only,
-  // never touches desktop ordering.
-  @State private var projectOrder: [String] = []
   // Whether the bottom composer is expanded (keyboard/session controls up).
-  // Owned here so taps on the list behind it collapse it.
+  // Owned here so taps on the list behind it collapse it, and so a fold keeps it.
   @State var composerExpanded = false
   @State private var composerSwitchingMachine = false
   @State var projectOpenFailureToast: ADEToastMessage?
   @State private var locationTarget: HubAccountHomeTarget?
+  /// The project the "Publish to GitHub" sheet is open for.
+  @State private var publishTarget: AccountProject?
   /// The Hub notice waiting for a covering pane to close.
   @State private var heldHubNoticeId: UUID?
   /// The What's new pages that opened by themselves.
   @State private var whatsNew: WhatsNewShowing?
-  // Set when a hub chat row is tapped — drives the chat cover (wired in
-  // HubScreen+ChatNavigation).
-  @State var openChatTarget: HubChatTarget?
-  /// A chat open that waits on a connection. A newer open, or any change of
-  /// the open chat, clears it, so a late connect never replaces that choice.
+  /// A chat or folder open that waits on a connection. A newer open, or any
+  /// change of the open chat, clears it, so a late connect never replaces that
+  /// choice.
   @State private var pendingHubChatOpen: UUID?
   // "Created in <project> · <lane>" toast shown after a drawer send (the chat is
   // created in place and does NOT auto-open; the toast offers an Open shortcut).
   @State private var createdToast: HubCreatedChat?
   @State private var toastDismissTask: Task<Void, Never>?
-  // The active project's chats come straight from the phone's already-synced
-  // local DB (authoritative + instant), independent of the cross-project roster
-  // feed — so the active card is never stuck on "Loading chats…".
-  @State private var activeRoster: RemoteRosterProject?
-  // The project id `activeRoster` was built for. `hubPresentationKey` can rebuild
-  // before `rebuildKey` refreshes `activeRoster` after a project switch, so we
-  // only overlay the local roster when it still matches the project being rendered.
-  @State private var activeRosterProjectId: String?
-  @State var hubProjectPresentations: [HubProjectPresentation] = []
-  /// Holds chat-row reorders for a moment after the app comes back while
-  /// several computers reconnect (`HubResumeSettle`).
-  @State private var resumeSettle = HubResumeSettle()
-  @State private var resumeSettleTask: Task<Void, Never>?
-  /// Folds the rebuilds roster traffic asks for (`HubRosterRebuildThrottle`).
-  @State private var rosterRebuildThrottle = HubRosterRebuildThrottle()
-  /// The app went to the background since it was last in front.
-  @State private var wasInBackground = false
-  @State private var personalChatsPresented = false
+  @State private var personalChatsPresented = HubCardsModel.shared.reopensScouts
+  /// The scout or chat open on the Scouts page. Kept here, so a fold shows it
+  /// in the other layout.
+  @StateObject private var scoutsPlace = ScoutsPlace(.hub)
+  /// A launch reopens the chat that was open: until its cover is up, the page
+  /// under it stays plain.
+  @State private var reopensChat = HubCardsModel.shared.chatToReopen != nil
   // Brief success checkmark shown after a quick-connect from the no-machine
   // home (haptic fires at the same moment).
   @State private var showConnectBeat = false
@@ -81,61 +105,42 @@ struct HubScreen: View {
   // link waits for its project/session to appear. Roster revisions still retry
   // local resolution without creating a request loop.
   @State private var requestedRosterLookupRequestId: String?
-  @State private var rosterFilter: HubRosterFilter = .all
-  // The account's project list: which projects exist, with or without a
-  // computer. `accountJoin` matches the machines' cards to it.
-  @ObservedObject var accountProjects = AccountProjectStore.shared
-  @ObservedObject var account = AccountService.shared
-  @State var accountJoin = HubAccountJoin()
-  /// Account projects no reachable machine shows, by card id (the project id).
-  @State var accountOnlyProjects: [String: AccountProject] = [:]
-  /// The live account projects by id, for each card's computer chip.
-  @State var accountProjectById: [String: AccountProject] = [:]
-  /// The saved order came from the per-machine layout and still names that
-  /// machine's ids; the next rebuild maps them to account project ids.
-  @State private var legacyOrderPending = false
-  /// Projects and folders the user hid on this phone (phone only).
-  @ObservedObject var hiddenList = HubPhoneHiddenList.shared
-  /// Folders on reachable computers that are not account projects, one
-  /// section per computer ("Only on <computer>").
-  @State var localSections: [HubLocalSectionModel] = []
-  /// The search over the project list: names and `owner/name`, never paths.
-  @State var projectSearch = ""
-  /// Card id -> the line under a local folder's name.
-  @State var gitHubIdentityByCard: [String: String] = [:]
-  /// Second folders of a project another card shows. Not listed; their
-  /// agents still show on the agent page.
-  @State var duplicatePresentations: [HubProjectPresentation] = []
-  /// What this phone hides that the Hub would otherwise show, by name, for
-  /// the header's "N hidden" menu.
-  @State var hiddenEntries: [HubHiddenEntry] = []
   /// Select mode: the ticked card ids.
   @State var selecting = false
   @State var selectedIds: Set<String> = []
   @State var removalTarget: HubRemovalSheetTarget?
-  @Environment(\.scenePhase) private var scenePhase
+  @State private var steadyTiles = SteadyRowsHolder<String, HubProjectTile>()
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The inner display is wide enough for the two-page Home.
   @Environment(\.duoLayout) private var duo
+
+  static func == (lhs: HubRootView, rhs: HubRootView) -> Bool {
+    lhs.inputs == rhs.inputs && lhs.syncService === rhs.syncService && lhs.machineFleet === rhs.machineFleet
+      && lhs.presence === rhs.presence
+  }
+
+  // MARK: What the model holds
+
+  var hubProjectPresentations: [HubProjectPresentation] { model.presentations }
+  var duplicatePresentations: [HubProjectPresentation] { model.duplicates }
+  var hiddenEntries: [HubHiddenEntry] { model.hiddenEntries }
+  var fleetMerge: HubFleetMerge { model.merge }
+  var accountJoin: HubAccountJoin { model.join }
+  var accountOnlyProjects: [String: AccountProject] { model.accountOnly }
+  var accountProjectById: [String: AccountProject] { model.accountProjectById }
+  var gitHubIdentityByCard: [String: String] { model.identities }
 
   private var isNoMachineBlankState: Bool {
     // A send switching machines keeps the hub (and its composer) up through
     // the reconnect, so its draft and any error stay on screen.
     // Saved projects never hide behind it: the account's list, or a machine's
-    // cached projects, keep the grid up with a status line above it.
+    // cached projects, keep the grid up.
     !composerSwitchingMachine
-      && (syncService.connectionState == .disconnected || syncService.connectionState == .error)
-      && fleetMerge.extraProjects.isEmpty
-      && !accountProjects.governsHub
-      && syncService.projects.isEmpty
+      && inputs.isUnreachable
+      && hubProjectPresentations.isEmpty
+      && !inputs.status.governedByAccount
+      && !inputs.hasProjects
   }
-
-  private var canShowProjects: Bool {
-    syncService.connectionState == .connected
-  }
-
-  /// Set after the one automatic connect a launch makes.
-  static var autoConnectAttempted = false
 
   /// The computer a signed-in phone with none connects to by itself: an
   /// online computer of the person's own (never ADE Cloud), most recently
@@ -168,26 +173,13 @@ struct HubScreen: View {
     }
   }
 
-  /// Re-checks the candidate when the account's computers or the
-  /// connection change.
-  private var hubAutoConnectKey: String {
-    let online = account.machines.filter(\.online).map(\.machineKey).sorted().joined(separator: ",")
-    return "\(account.identity?.userId ?? "")|\(online)|\(syncService.connectionState)|\(machineFleet.machines.count)|\(syncService.cloudServerReadFinished)"
-  }
-
-  /// A computer is on its way: the focused one or any in the fleet.
-  private var hubComputerConnecting: Bool {
-    let inputs = accountStatusInputs
-    return inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting
-  }
-
   /// The Hub is in front and the person is not in the middle of something.
+  /// Asked while the app is active (`activeSceneTask`).
   private var whatsNewCanOpen: Bool {
-    hubIsActive && scenePhase == .active && account.identity != nil
-      && !syncService.hubIsCoveredBySheet && !syncService.settingsPresented
-      && !syncService.attentionDrawerPresented
+    inputs.isInFront && inputs.hasIdentity && !reopensChat
+      && !inputs.isCoveredBySheet && !inputs.isCoveredByDrawerOrSettings
       && !composerExpanded && !selecting && !addProjectSheetPresented && !machinesSheet && !personalChatsPresented
-      && locationTarget == nil && removalTarget == nil
+      && locationTarget == nil && publishTarget == nil && removalTarget == nil
   }
 
   /// Opens What's new after the Hub has been still for a moment. Anything the
@@ -206,109 +198,249 @@ struct HubScreen: View {
     whatsNew = WhatsNewShowing(pages: due)
   }
 
-  private var hubIsActive: Bool {
-    syncService.shouldShowProjectHub && openChatTarget == nil
-  }
+  // MARK: - Body
 
   var body: some View {
-    ZStack { hubRoot }
-    .overlay {
-      if showConnectBeat { ConnectSuccessBeat() }
-    }
-    .sheet(isPresented: $addProjectSheetPresented) {
-      RemoteProjectAddSheet().environmentObject(syncService)
-    }
-    .sheet(isPresented: machinesPresentation(when: !machinesAsCover)) {
-      HubMachinesSheet(syncService: syncService)
-    }
-    .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
-      HubMachinesSheet(syncService: syncService)
-    }
-    .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
-    .task(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
-    .hubAccountProjectSheets(location: $locationTarget)
-    .sheet(item: $removalTarget) { target in
-      HubRemoveProjectsSheet(items: target.items, fleet: machineFleet, onFinished: handleRemovalFinish)
-        .hubAccountPageDetents()
-    }
-    .task(id: hiddenListScope) { hiddenList.use(scope: hiddenListScope) }
-    .onChange(of: hiddenList.keys) { _, _ in rebuildHubProjectPresentationsNow() }
-    .onChange(of: scenePhase) { _, phase in handleScenePhaseForResumeSettle(phase) }
-    .hubChatCover(target: $openChatTarget)
-    // Here, not on the project list: the list leaves the tree while a chat is
-    // open, and every change of the open chat must cancel a waiting open.
-    .onChange(of: openChatTarget?.id) { _, next in
-      pendingHubChatOpen = nil
-      // A chat opened from outside the app shows over the Hub, not under this.
-      if next != nil { machinesSheet = false }
-    }
-    .overlay(alignment: .bottom) {
-      if let toast = createdToast {
-        HubCreatedToast(toast: toast, onOpen: { openCreated(toast) }, onDismiss: { dismissToast() })
-          .padding(.horizontal, 16)
-          .padding(.bottom, 78)
-          .transition(.move(edge: .bottom).combined(with: .opacity))
+    let hub = hubForms
+      .overlay {
+        if reopensChat { ADEColor.pageBackground.ignoresSafeArea() }
       }
+      .overlay {
+        if showConnectBeat { ConnectSuccessBeat() }
+      }
+      // Outside both forms, so a fold leaves an open sheet alone.
+      .background {
+        if personalChatsPresented { ScoutsPageHost(place: scoutsPlace, isWide: usesWideHome) }
+      }
+    return answeringRequests(keepingCards(presentingPages(hub)))
+      .onAppear {
+        model.use(sync: syncService, fleet: machineFleet)
+        model.setMounted(true)
+        // From the Hub a project opens on its list. On a wide display Work is
+        // gone before it can forget the chat that was open in it.
+        if syncService.projectHubPresented {
+          AppRestorationStore.shared.forget(.work)
+          AppRestorationStore.shared.forget(.workList)
+        }
+        reopenIfNeeded()
+        // Back on the Hub is a fresh look at every computer: a link that gave
+        // up, or a failed switch that left reconnect off, dials again here
+        // instead of only when Settings happens to read the account's list.
+        syncService.recoverConnectionsIfStale(reason: "hub_appear")
+        if accountGitHub.consumePendingHubCloudLaunch() {
+          launchFreeCloudFromHub()
+        }
+      }
+      .onDisappear {
+        model.setMounted(false)
+        // A project opened: nothing is open over the Hub any more. A page that
+        // covers the Hub can end up here too, and stays what a launch reopens.
+        if !syncService.shouldShowProjectHub { model.noteOpen(chat: nil, scouts: false) }
+        HubComposerLiveSelection.shared.isFocused = false
+      }
+  }
+
+  private var openChatTarget: Binding<HubChatTarget?> {
+    Binding(get: { presence.openChat }, set: { presence.openChat = $0 })
+  }
+
+  /// The chat that was open when iOS ended the app comes up at once, over a
+  /// plain page: no Hub first, and no slide.
+  private func reopenIfNeeded() {
+    guard let target = model.takeReopening(), presence.openChat == nil,
+          syncService.requestedWorkSessionNavigation == nil, !personalChatsPresented
+    else {
+      reopensChat = false
+      return
     }
-    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: createdToast)
-    // A project the machine refused to open says why, instead of the tap
-    // looking like it hung on the hub.
-    // Above the composer, as the created-chat toast is.
-    .adeToast($projectOpenFailureToast, bottomInset: 66)
-    // A tap from outside the app that could not land where it pointed lands
-    // here and says why ("Arul's Mac Studio is offline.").
-    .onChange(of: syncService.hubNotice, initial: true) { _, _ in
-      showHubNoticeIfVisible()
+    adeWithoutAnimation { presence.openChat = target }
+  }
+
+  /// The sheets, the chat and the toasts over the Hub.
+  private func presentingPages(_ hub: some View) -> some View {
+    hub
+      .sheet(isPresented: $addProjectSheetPresented) {
+        RemoteProjectAddSheet().environmentObject(syncService)
+      }
+      .sheet(isPresented: machinesPresentation(when: !machinesAsCover)) {
+        HubMachinesSheet(syncService: syncService)
+      }
+      .fullScreenCover(isPresented: machinesPresentation(when: machinesAsCover)) {
+        HubMachinesSheet(syncService: syncService)
+      }
+      .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
+      .activeSceneTask(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
+      .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
+      .sheet(item: $removalTarget) { target in
+        HubRemoveProjectsSheet(items: target.items, fleet: machineFleet, onFinished: handleRemovalFinish)
+          .hubAccountPageDetents()
+      }
+      .hubChatCover(target: openChatTarget, onShown: { reopensChat = false })
+      // Every change of the open chat must cancel a waiting open.
+      .onChange(of: presence.openChat?.id) { _, next in
+        pendingHubChatOpen = nil
+        if next == nil { model.chatClosed() }
+        model.noteOpen(chat: presence.openChat, scouts: personalChatsPresented)
+        // A chat opened from outside the app shows over the Hub, not under this.
+        if next != nil { machinesSheet = false } else { reopensChat = false }
+      }
+      .onChange(of: personalChatsPresented) { _, presented in
+        model.noteOpen(chat: presence.openChat, scouts: presented)
+        if !presented { scoutsPlace.close() }
+      }
+      .hubCreatedToast(createdToast, onOpen: openCreated, onDismiss: dismissToast)
+      // A project the machine refused to open says why, instead of the tap
+      // looking like it hung on the hub.
+      // Above the composer, as the created-chat toast is.
+      .adeToast($projectOpenFailureToast, bottomInset: 66)
+  }
+
+  /// What the app asks of the Hub from outside it: a link, a notice, a failed
+  /// open.
+  private func answeringRequests(_ hub: some View) -> some View {
+    hub
+      // A tap from outside the app that could not land where it pointed lands
+      // here and says why ("Arul's Mac Studio is offline.").
+      .onChange(of: inputs.notice, initial: true) { _, _ in
+        showHubNoticeIfVisible()
+      }
+      // A notice that arrived while a pane covered the Hub waits for it to close.
+      .onChange(of: inputs.isCoveredBySheet) { _, _ in
+        showHubNoticeIfVisible()
+      }
+      // Read at first too: a failed open from New Chat brings the Hub back.
+      .onChange(of: inputs.projectOpenFailure, initial: true) { _, failure in
+        if let failure { showProjectOpenFailure(failure) }
+      }
+      // A connect past the live limit dropped the oldest computer: say which.
+      .onChange(of: inputs.autoDisconnectNotice) { _, notice in
+        guard let notice else { return }
+        projectOpenFailureToast = ADEToastMessage(text: notice.message, kind: .info)
+        machineFleet.autoDisconnectNotice = nil
+      }
+      .task(id: inputs.deepLinkKey) {
+        handleRequestedWorkSessionNavigation()
+      }
+      .onChange(of: inputs.cloudLaunchRequested) { _, pending in
+        if pending, accountGitHub.consumePendingHubCloudLaunch() {
+          launchFreeCloudFromHub()
+        }
+      }
+      // A link to the Scouts, or to one of them with no project open: the
+      // Scouts page (`ScoutsPageHost` opens the scout), in both forms of the Hub.
+      .onChange(of: inputs.scoutsLinkId, initial: true) { _, _ in openScoutsForLink() }
+  }
+
+  /// Builds the cards again when what they are made of changed, and reads what
+  /// they need, only while the Hub is in front: the keys are nil otherwise.
+  private func keepingCards(_ hub: some View) -> some View {
+    hub
+      .onChange(of: inputs.isInFront, initial: true) { _, inFront in model.setInFront(inFront) }
+      .onChange(of: inputs.scope, initial: true) { _, scope in model.open(scope: scope, sync: syncService) }
+      .onChange(of: inputs.layoutKey, initial: true) { _, key in
+        model.useLayout(key, machineKey: inputs.machineLayoutKey)
+      }
+      .onChange(of: inputs.cards, initial: true) { _, cards in
+        guard cards != nil else { return }
+        model.use(sync: syncService, fleet: machineFleet)
+        model.rebuild()
+      }
+      .onChange(of: inputs.rosters) { old, new in
+        if old != nil, new != nil { model.requestRebuild() }
+      }
+      .onChange(of: inputs.launchRevision) { old, new in
+        if old != nil, new != nil { model.rebuild() }
+      }
+      // A project the person opens says so at once.
+      .onChange(of: inputs.isSwitchingProject) { old, new in
+        guard old != nil, let new else { return }
+        if new { model.rebuildNow() } else { model.rebuild() }
+      }
+      .onChange(of: hiddenList.keys) { _, _ in model.hiddenListChanged() }
+      .onChange(of: model.purgeCount) { _, _ in
+        model.open(scope: inputs.scope, sync: syncService)
+        model.rebuildNow()
+      }
+      .task(id: inputs.activeProject) {
+        guard inputs.activeProject != nil else { return }
+        await model.readActiveProject()
+      }
+      .task(id: inputs.rosterRequest) {
+        guard inputs.rosterRequest?.connectionState == .connected else { return }
+        // Use delta-preserving subscribe instead of `requestRosterSnapshot()`,
+        // which wiped `sinceSeq` and re-downloaded the entire machine-wide roster
+        // on every Hub appearance and connection state transition.
+        syncService.subscribeRosterIfNeeded()
+      }
+      // The badge on Chats. The Chats page reads its own.
+      .task(id: personalChatsPresented ? nil : inputs.personalChats) {
+        guard !personalChatsPresented, inputs.personalChats != nil else { return }
+        _ = try? await syncService.refreshPersonalChats(includeArchived: true)
+      }
+      // Launches set up in other projects get no pushes. While the Hub is on
+      // screen and one is still moving, pull those projects every few seconds;
+      // the loop ends as soon as nothing is pending.
+      .activeSceneTask(id: inputs.hasForeignLaunches) {
+        guard inputs.hasForeignLaunches else { return }
+        while !Task.isCancelled {
+          await syncService.refreshForeignProjectChatLaunches()
+          guard !syncService.foreignChatLaunchRefreshScopes().isEmpty else { return }
+          try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+      }
+      // A signed-in phone with no computer of its own yet (a new install, a
+      // fresh sign-in) connects to the person's most recently active online
+      // computer by itself, once per launch, instead of waiting on a tap.
+      .task(id: isNoMachineBlankState ? nil : inputs.autoConnect) { await connectOwnComputerOnce() }
+      // The Hub coming into view reads the account list (at most once a minute).
+      .task(id: inputs.isInFront) {
+        if inputs.isInFront { accountProjects.refreshIfStale() }
+      }
+  }
+
+  private func connectOwnComputerOnce() async {
+    guard inputs.autoConnect != nil, !isNoMachineBlankState, hubAutoConnectAllowed else { return }
+    // Nothing else reads the account's computers on a plain launch.
+    if account.machines.isEmpty { await account.loadMachines() }
+    // Tells the account's own computers from its ADE Cloud ones; the key
+    // re-runs this task when that read lands.
+    syncService.refreshCloudServerIfStale()
+    guard !Task.isCancelled, let machine = hubAutoConnectCandidate else { return }
+    // The sign-in can still be settling: wait briefly for its pairing
+    // authorization rather than spend the one attempt without it.
+    var authorization = AccountService.shared.currentPairingAuthorization
+    for _ in 0..<20 where authorization == nil {
+      try? await Task.sleep(nanoseconds: 500_000_000)
+      guard !Task.isCancelled else { return }
+      authorization = AccountService.shared.currentPairingAuthorization
     }
-    // A notice that arrived while a pane covered the Hub waits for it to close.
-    .onChange(of: syncService.hubIsCoveredBySheet) { _, _ in
-      showHubNoticeIfVisible()
+    guard let authorization else { return }
+    hubAutoConnectLog.notice("hub_auto_connect start machine=\(machine.displayName, privacy: .private)")
+    HubScreen.autoConnectAttempted = true
+    // Its own task: this one is keyed on the connection state, which the
+    // connect itself changes, and that would cancel the connect.
+    Task { @MainActor [syncService] in
+      _ = await syncService.pairWithAccountMachine(machine, authorization: authorization)
     }
-    .onChange(of: syncService.projectOpenFailure) { _, failure in
-      guard let failure else { return }
-      let project = failure.project
-      projectOpenFailureToast = ADEToastMessage(
-        text: "Couldn’t open \(failure.projectName)",
-        kind: .failure,
-        action: ADEToastAction(title: "Retry") { [syncService] in
-          if let machineKey = failure.machineKey {
-            Task { @MainActor in
-              await syncService.openProject(project, onMachine: machineKey, accountProjectId: failure.accountProjectId)
-            }
-          } else {
-            syncService.selectProject(project, accountProjectId: failure.accountProjectId)
+  }
+
+  private func showProjectOpenFailure(_ failure: SyncProjectOpenFailure) {
+    let project = failure.project
+    projectOpenFailureToast = ADEToastMessage(
+      text: "Couldn’t open \(failure.projectName)",
+      kind: .failure,
+      action: ADEToastAction(title: "Retry") { [syncService] in
+        if let machineKey = failure.machineKey {
+          Task { @MainActor in
+            await syncService.openProject(project, onMachine: machineKey, accountProjectId: failure.accountProjectId)
           }
-        },
-        detail: failure.message
-      )
-      syncService.projectOpenFailure = nil
-    }
-    .task(id: hubLayoutKey) {
-      loadHubLayoutForConnection(hubLayoutKey)
-    }
-    // A connect past the live limit dropped the oldest computer: say which.
-    .onChange(of: machineFleet.autoDisconnectNotice) { _, notice in
-      guard let notice else { return }
-      projectOpenFailureToast = ADEToastMessage(text: notice.message, kind: .info)
-      machineFleet.autoDisconnectNotice = nil
-    }
-    .task(id: workSessionDeepLinkKey) {
-      handleRequestedWorkSessionNavigation()
-    }
-    .onAppear {
-      // Back on the Hub is a fresh look at every computer: a link that gave
-      // up, or a failed switch that left reconnect off, dials again here
-      // instead of only when Settings happens to read the account's list.
-      syncService.recoverConnectionsIfStale(reason: "hub_appear")
-      if accountGitHub.consumePendingHubCloudLaunch() {
-        launchFreeCloudFromHub()
-      }
-    }
-    .onChange(of: accountGitHub.pendingHubCloudLaunch) { _, pending in
-      if pending, accountGitHub.consumePendingHubCloudLaunch() {
-        launchFreeCloudFromHub()
-      }
-    }
+        } else {
+          syncService.selectProject(project, accountProjectId: failure.accountProjectId)
+        }
+      },
+      detail: failure.message
+    )
+    syncService.projectOpenFailure = nil
   }
 
   private func openMachines() {
@@ -336,44 +468,75 @@ struct HubScreen: View {
     }
   }
 
+  // MARK: - The forms
+
   /// The inner display's Home is two pages, each its own navigation stack (the
   /// trailing one's toolbar is the edge bar), so it cannot sit inside the
   /// phone's single stack: a stack nested in another merges into its bar.
   private var usesWideHome: Bool {
-    duo.isWide && openChatTarget == nil && !isNoMachineBlankState
+    duo.isWide && !isNoMachineBlankState
   }
 
   @ViewBuilder
-  private var hubRoot: some View {
+  private var hubForms: some View {
     if usesWideHome {
-      connectedHub
+      wideHome
     } else {
-      NavigationStack {
+      StackOpensWithPages(path: phonePages) {
         ZStack(alignment: .top) {
-          if openChatTarget != nil {
-            HubCoverParkingSurface()
-          } else if isNoMachineBlankState {
+          if isNoMachineBlankState {
             HubNoMachineState(onConnectSuccess: triggerConnectBeat)
           } else {
-            connectedHub
+            phoneHub
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .adeAtmosphericBackground(.ambient)
-        .navigationDestination(isPresented: $personalChatsPresented) {
-          PersonalChatsScreen()
+        .navigationDestination(for: PhonePage.self) { page in
+          switch page {
+          case .scouts: PersonalChatsScreen(place: scoutsPlace)
+          case .step(let step): ScoutsStepPage(step: step, place: scoutsPlace)
+          }
         }
       }
-      // `daex://bot/<id>` with no project open: the Scouts list (it opens the scout).
-      .onChange(of: bots.openRequest?.id) { _, _ in openScoutsForLink() }
-      .onAppear { openScoutsForLink() }
       .hubHeaderStaysOnTop()
     }
+  }
+
+  private enum PhonePage: Hashable {
+    case scouts
+    case step(ScoutsStep)
+  }
+
+  /// What the phone's Hub has over it. A path, not a flag, so a stack that
+  /// first appears with pages open (a fold, a launch) shows them.
+  private var phonePages: Binding<[PhonePage]> {
+    Binding(
+      get: {
+        guard personalChatsPresented else { return [] }
+        return [.scouts] + scoutsPlace.steps(isWide: false).map(PhonePage.step)
+      },
+      set: { next in
+        let steps = next.compactMap { page -> ScoutsStep? in
+          if case .step(let step) = page { step } else { nil }
+        }
+        scoutsPlace.setSteps(steps, isWide: false)
+        if next.isEmpty, personalChatsPresented { personalChatsPresented = false }
+      }
+    )
   }
 
   private func openScoutsForLink() {
     guard bots.openRequest?.target == .hub else { return }
     bots.openRequest = nil
+    // The link can be in the chat over the Hub: the Scouts are under it.
+    if presence.openChat != nil { presence.openChat = nil }
+    openScouts()
+  }
+
+  private func openScouts() {
+    guard !personalChatsPresented else { return }
+    scoutsPlace.startOver()
     personalChatsPresented = true
   }
 
@@ -393,12 +556,14 @@ struct HubScreen: View {
     // A notice raised while the Hub could not show at all (signed out, still
     // launching) is about a tap the user has long moved past.
     guard wasHeld || notice.isFresh() else { return }
-    openChatTarget = nil
+    presence.openChat = nil
     projectOpenFailureToast = ADEToastMessage(text: notice.message, kind: .info)
   }
 
   private func handleCreated(_ created: HubCreatedChat) {
     createdToast = created
+    // The person's own start shows on its card at once.
+    model.rebuildNow()
     // The brain marks the roster dirty on chat.create; ensure we are subscribed
     // with `sinceSeq` instead of forcing a full machine-wide snapshot download.
     syncService.subscribeRosterIfNeeded()
@@ -434,11 +599,11 @@ struct HubScreen: View {
     // A chat on another machine (a cloud lane's computer) opens through that machine.
     if let machineKey = created.machineKey {
       guard let project = machineFleet.machine(for: machineKey)?.projects.first(where: { $0.projectId == created.projectId }) else { return }
-      openChatTarget = HubChatTarget(project: project.asRemoteMachineProjectSummary, lane: nil, chat: chat, machineKey: machineKey)
+      presence.openChat = HubChatTarget(project: project.asRemoteMachineProjectSummary, lane: nil, chat: chat, machineKey: machineKey)
       return
     }
     guard let project = syncService.projects.first(where: { $0.id == created.projectId }) else { return }
-    openChatTarget = HubChatTarget(project: project, lane: nil, chat: chat)
+    presence.openChat = HubChatTarget(project: project, lane: nil, chat: chat)
   }
 
   @MainActor
@@ -447,7 +612,7 @@ struct HubScreen: View {
     // A chat already open here yields to a tap from outside the app (a push, a
     // widget, the Live Activity): that tap names the chat the user wants now.
     // An in-app request never replaces the open chat.
-    guard openChatTarget == nil || request.origin == .external else { return }
+    guard presence.openChat == nil || request.origin == .external else { return }
     if request.origin == .external, let fleetTarget = syncService.fleetChatTarget(for: request) {
       // A tap from outside the app has no screen behind it to slide off: the
       // cover's own presentation animation is what showed the Hub for a beat
@@ -455,7 +620,7 @@ struct HubScreen: View {
       // presentation too (`Transaction.disablesAnimations`), so the chat is
       // simply what the app comes up on.
       adeWithoutAnimation {
-        openChatTarget = HubChatTarget(
+        presence.openChat = HubChatTarget(
           project: fleetTarget.project.asRemoteMachineProjectSummary,
           lane: fleetTarget.lane,
           chat: fleetTarget.chat,
@@ -472,6 +637,8 @@ struct HubScreen: View {
     // transition. Hub only consumes requests assigned to Hub by the shared
     // decision table; active-project rows remain for Work to open.
     guard syncService.navigationDestination(request) == .hub else {
+      // The app root is asking the computer where this chat is.
+      if request.origin == .external, !syncService.listsChat(of: request) { return }
       // Hub is also the cold-launch root. An active/legacy request may already
       // exist before ContentView installs its onChange observer, so hand it to
       // the newly mounted Work root instead of leaving both surfaces waiting.
@@ -479,23 +646,19 @@ struct HubScreen: View {
       return
     }
     guard let target = syncService.rosterNavigationTarget(for: request) else {
-      if !canShowProjects {
+      if syncService.connectionState != .connected {
         requestedRosterLookupRequestId = nil
       } else if requestedRosterLookupRequestId != request.id {
         requestedRosterLookupRequestId = request.id
-        syncService.requestRosterSnapshot()
-        // A paged roster may hold the chat only on the host: ask for it by id.
         // Its arrival moves the roster revision, which runs this again.
-        let sessionId = request.sessionId
-        Task { await syncService.loadOlderRosterChatForNavigation(sessionId: sessionId) }
+        Task { await syncService.findUnlistedChat(for: request) }
       }
       return
     }
-    requestedRosterLookupRequestId = nil
     // An outside tap lands on the chat, not on the Hub with the chat arriving
     // after it (see the fleet branch above). An in-app request keeps the
     // cover's slide: there the Hub IS the screen the user is leaving.
-    let opensChat = { openChatTarget = HubChatTarget(
+    let opensChat = { presence.openChat = HubChatTarget(
       project: target.project,
       lane: target.lane,
       chat: target.chat
@@ -505,6 +668,7 @@ struct HubScreen: View {
     } else {
       opensChat()
     }
+    requestedRosterLookupRequestId = nil
     if request.attentionItemId != nil {
       Task {
         await AccountService.shared.acknowledgeAttentionNavigation(
@@ -515,152 +679,57 @@ struct HubScreen: View {
     syncService.requestedWorkSessionNavigation = nil
   }
 
-  private var chatsAttentionCount: Int {
-    syncService.personalChatSessions.filter {
-      $0.archivedAt == nil && ($0.awaitingInput == true || $0.status == "awaiting-input")
-    }.count
-  }
-
-  private var connectedHub: some View {
-    hubContent
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    // Rebuild the active project's local roster whenever its sessions/lanes
-    // change or the active project switches.
-    .task(id: rebuildKey) {
-      guard rebuildKey != nil else { return }
-      // Read off the main actor: a full sessions + lanes read on every change.
-      let projectId = syncService.activeProjectId
-      let roster = await syncService.buildActiveProjectLocalRosterOffMain()
-      guard !Task.isCancelled, syncService.activeProjectId == projectId else { return }
-      activeRoster = roster
-      activeRosterProjectId = projectId
-      rebuildHubProjectPresentations()
-    }
-    .task(id: hubPresentationKey) {
-      guard hubPresentationKey != nil else { return }
-      rebuildHubProjectPresentations()
-    }
-    .task(id: hubRosterRevisionKey) {
-      guard hubRosterRevisionKey != nil else { return }
-      requestRosterRebuild()
-    }
-    .task(id: rosterRequestKey) {
-      guard rosterRequestKey != nil, canShowProjects else { return }
-      // Use delta-preserving subscribe instead of `requestRosterSnapshot()`,
-      // which wiped `sinceSeq` and re-downloaded the entire machine-wide roster
-      // on every Hub appearance and connection state transition.
-      syncService.subscribeRosterIfNeeded()
-    }
-    .task(id: personalChatsRefreshKey) {
-      guard personalChatsRefreshKey != nil else { return }
-      _ = try? await syncService.refreshPersonalChats(includeArchived: true)
-    }
-    // Launches set up in other projects get no pushes. While the Hub is on
-    // screen and one is still moving, pull those projects every few seconds;
-    // the loop ends as soon as nothing is pending.
-    .task(id: foreignLaunchRefreshActive) {
-      guard foreignLaunchRefreshActive else { return }
-      while !Task.isCancelled {
-        await syncService.refreshForeignProjectChatLaunches()
-        guard !syncService.foreignChatLaunchRefreshScopes().isEmpty else { return }
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-      }
-    }
-    .task(id: machineFleet.machines) { requestRosterRebuild() }
-    .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
-    .onDisappear { rosterRebuildThrottle.cancel() }
-    .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
-    .task(id: accountRebuildKey) {
-      guard accountRebuildKey != nil else { return }
-      rebuildHubProjectPresentations()
-    }
-    // A signed-in phone with no computer of its own yet (a new install, a
-    // fresh sign-in) connects to the person's most recently active online
-    // computer by itself, once per launch, instead of waiting on a tap.
-    .task(id: hubAutoConnectKey) {
-      guard hubAutoConnectAllowed else { return }
-      // Nothing else reads the account's computers on a plain launch.
-      if account.machines.isEmpty { await account.loadMachines() }
-      // Tells the account's own computers from its ADE Cloud ones; the key
-      // re-runs this task when that read lands.
-      syncService.refreshCloudServerIfStale()
-      guard !Task.isCancelled, let machine = hubAutoConnectCandidate else { return }
-      // The sign-in can still be settling: wait briefly for its pairing
-      // authorization rather than spend the one attempt without it.
-      var authorization = AccountService.shared.currentPairingAuthorization
-      for _ in 0..<20 where authorization == nil {
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        guard !Task.isCancelled else { return }
-        authorization = AccountService.shared.currentPairingAuthorization
-      }
-      guard let authorization else { return }
-      hubAutoConnectLog.notice("hub_auto_connect start machine=\(machine.displayName, privacy: .private)")
-      HubScreen.autoConnectAttempted = true
-      // Its own task: this one is keyed on the connection state, which the
-      // connect itself changes, and that would cancel the connect.
-      Task { @MainActor [syncService] in
-        _ = await syncService.pairWithAccountMachine(machine, authorization: authorization)
-      }
-    }
-    // The Hub coming into view reads the account list (at most once a minute).
-    .task(id: hubIsActive) {
-      if hubIsActive { accountProjects.refreshIfStale() }
-    }
-  }
-
-  /// The inner display gets the two-page Home; every other iPhone (and the
-  /// Duo's outer display) keeps today's single roster, unchanged.
-  @ViewBuilder
-  private var hubContent: some View {
-    if duo.isWide {
-      wideHome
-    } else {
-      phoneHub
-    }
-  }
-
   /// The toolbar's actions, shared by every form of the Hub.
   private var hubToolbarActions: HubToolbarActions {
     HubToolbarActions(
-      // Scouts live on the account, so the entry shows with or without a
-      // machine that has personal chats.
-      chatsAvailable: syncService.supportsPersonalChats || AccountService.shared.isSignedIn,
-      chatsAttentionCount: chatsAttentionCount + bots.attentionCount,
+      chatsAvailable: inputs.chatsAvailable,
+      chatsAttentionCount: inputs.chatsAttentionCount,
       onAdd: { addProjectSheetPresented = true },
-      onOpenChats: { personalChatsPresented = true },
+      onOpenChats: { openScouts() },
       onOpenActivity: { syncService.attentionDrawerPresented = true },
       onOpenSettings: { syncService.settingsPresented = true }
     )
   }
 
   /// Two pages: every project, and the agents across them by status (see
-  /// `DuoHomeWide`); Chats pushes on the projects page.
+  /// `DuoHomeWide`).
   private var wideHome: some View {
-    DuoHomeWide(
-      presentations: hubOverviewPresentations,
+    let overview = model.overviewPresentations
+    return DuoHomeWide(
+      presentations: overview,
+      counts: model.agentCounts,
       actions: hubToolbarActions,
       // Local folders of other reachable computers have agents too. Only a
       // computer that is really connecting says so; with none (an account
       // that runs on ADE Cloud, or a machine that dropped) the list shows
       // its empty state instead of "Connecting" forever.
-      showsOverview: canShowProjects || !hubOverviewPresentations.isEmpty
-        || !hubComputerConnecting,
+      showsOverview: inputs.showsLive || !overview.isEmpty || !computerIsConnecting,
+      isLoaded: model.isLoaded,
+      activityPresented: inputs.activityPresented,
+      agentFilter: Binding(get: { model.agentFilter ?? .needsYou }, set: { model.agentFilter = $0 }),
+      chatsPresented: $personalChatsPresented,
+      scoutsPlace: scoutsPlace,
       onOpenAgent: { item in
         openHubChat(item.row.chat, lane: item.lane, project: item.project)
       },
-      chatsPresented: $personalChatsPresented,
+      onWarmAgents: warmThreads,
       title: { HubLiveConnectionMenu(onOpenMachines: openMachines) },
       // The wide layout has its own opaque navigation stack per page.
       projects: { rosterList.adeAtmosphericBackground(.ambient) },
-      composer: { composerBar },
-      chatsDestination: { PersonalChatsScreen() }
+      composer: { composerBar }
     )
+    .environment(\.hubAwayMachines, inputs.awayMachines)
+  }
+
+  private var computerIsConnecting: Bool {
+    inputs.status.focusedState == .connecting || inputs.status.anyFleetMachineConnecting
   }
 
   private var phoneHub: some View {
     HubPhoneLayout(
       composerExpanded: $composerExpanded,
       actions: hubToolbarActions,
+      fadesBottom: !selecting,
       title: { HubLiveConnectionMenu(onOpenMachines: openMachines) },
       filterBar: { rosterFilterBar },
       roster: { rosterList },
@@ -670,10 +739,8 @@ struct HubScreen: View {
 
   @ViewBuilder
   private var rosterFilterBar: some View {
-    // The local folders follow the filter too, so it stays while only they
-    // are left.
-    if !hubProjectPresentations.isEmpty || !localSections.isEmpty {
-      HubRosterFilterBar(counts: hubRosterFilterCounts, selection: $rosterFilter)
+    if !hubProjectPresentations.isEmpty {
+      HubRosterFilterBar(counts: model.filterCounts, selection: $model.rosterFilter)
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }
@@ -686,7 +753,7 @@ struct HubScreen: View {
     // Select mode puts its own bar under the list instead.
     // Signed in, it stays while the primary is unreachable: ADE Cloud and the
     // other machines still take a chat.
-    if (canShowProjects || composerSwitchingMachine || account.isSignedIn) && !selecting {
+    if (inputs.showsLive || composerSwitchingMachine || inputs.isSignedIn) && !selecting {
       // The list ends above it: the composer is the screen's footer, never a
       // layer over the last rows.
       HubInlineComposer(
@@ -697,29 +764,26 @@ struct HubScreen: View {
     }
   }
 
+  // MARK: - The project list
+
+  /// The last build found no project at all, not even a hidden one.
+  private var isEmpty: Bool {
+    model.isLoaded && hubProjectPresentations.isEmpty && hiddenEntries.isEmpty
+  }
+
   private var rosterList: some View {
-    ScrollView {
-      // The grid sizes its own columns to the width, so it fills the page
-      // edge to edge (with the usual margins) at any width.
-      LazyVStack(spacing: 8) {
-        rosterRows
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.horizontal, 16)
-      .padding(.top, 8)
-      .padding(.bottom, 16)
+    let cards = filteredHubProjectPresentations
+    return HubRosterScroll(
+      place: model.scroll,
+      // Center only a short, empty catalog. Long content still opens at the
+      // top and remains scrollable with large type or the keyboard up.
+      centers: isEmpty && !selecting
+    ) {
+      rosterRows(cards)
     }
-    // Center only a short, empty catalog. Long content still opens at the
-    // top and remains scrollable with large type or the keyboard up.
-    .defaultScrollAnchor(
-      hubProjectPresentations.isEmpty && localSections.isEmpty && hiddenEntries.isEmpty && !selecting
-        ? .center : .top,
-      for: .alignment
-    )
-    .scrollIndicators(.hidden)
-    .scrollDismissesKeyboard(.interactively)
-    // While selecting, Select all, the count and Remove… sit under the list
-    // they act on, on every form of the Hub.
+    // Under the list, over its last rows: what comes and goes here never moves
+    // the projects. While selecting, Select all, the count and Remove… sit
+    // there instead, on every form of the Hub.
     .safeAreaInset(edge: .bottom, spacing: 0) {
       if selecting {
         HubSelectionBar(
@@ -730,13 +794,48 @@ struct HubScreen: View {
           onRemove: removeSelected
         )
         .transition(.move(edge: .bottom).combined(with: .opacity))
+      } else if !composerExpanded {
+        hubNotices
       }
     }
     // Pull to refresh: the account list, the computers, and the live rosters.
     .refreshable {
       await reloadAccount()
-      if canShowProjects { syncService.requestRosterSnapshot() }
+      if syncService.connectionState == .connected { syncService.requestRosterSnapshot() }
+      // They asked for what there is now, from the computers that are up.
+      model.rebuildNow()
     }
+  }
+
+  private var hubNotices: some View {
+    VStack(spacing: 8) {
+      if inputs.cloudLaunchIsReady {
+        ADESettingsNotice(
+          message: "GitHub connected — your free cloud computer is ready.",
+          tone: .ok,
+          actionTitle: "Start free cloud computer",
+          action: { launchFreeCloudFromHub() },
+          dismiss: { accountGitHub.dismissCloudLaunchReady() }
+        )
+        .adeKitCard(padding: nil)
+      }
+      if let name = inputs.wakingCloudName {
+        CloudComputerWakeBanner(machineName: name, insetsFromEdges: false)
+      } else if let failure = inputs.cloudWakeFailure {
+        CloudComputerWakeFailedBanner(
+          message: failure.message,
+          action: .dismiss { syncService.clearCloudWakeFailure(fleetKey: failure.fleetKey) },
+          insetsFromEdges: false
+        )
+      }
+      // Lane sharing that needs this person (an invite, someone asking): hidden when quiet.
+      HubSharingActionPill {
+        syncService.presentSettings(.sharing, anchor: SettingsSharingPage.requestsAnchor)
+      }
+    }
+    .padding(.horizontal, 16)
+    // Clear of the list's bottom fade.
+    .padding(.bottom, inputs.hasNotice || LaneShareGuestStore.shared.actionNeededCount > 0 ? 16 : 0)
   }
 
   private var projectSearchField: some View {
@@ -745,15 +844,15 @@ struct HubScreen: View {
         .foregroundStyle(.secondary)
         .accessibilityHidden(true)
       TextField(
-        "Search projects", text: $projectSearch,
+        "Search projects", text: $model.search,
         prompt: Text("Search projects").foregroundStyle(ADEColor.textSecondary)
       )
       .textInputAutocapitalization(.never)
       .autocorrectionDisabled()
       .submitLabel(.search)
       .accessibilityIdentifier("hub-project-search")
-      if !projectSearch.isEmpty {
-        Button { projectSearch = "" } label: {
+      if !model.search.isEmpty {
+        Button { model.search = "" } label: {
           Image(systemName: "xmark.circle.fill")
             .foregroundStyle(.tertiary)
         }
@@ -768,181 +867,271 @@ struct HubScreen: View {
   }
 
   @ViewBuilder
-  private var rosterRows: some View {
-    // Keep the project catalog mounted while a switch is in flight: only fall
-    // back to the connecting card when there's nothing to show yet. The
-    // switching row carries its own spinner and the others disable, so the list
-    // never blanks to a full-screen connecting swap (M12).
-    let statusInputs = accountStatusInputs
-    // Inline at the top of the list so waking/failed cloud notices push the
-    // Projects header and Select button down cleanly on both phone and wide
-    // layouts without ever overlapping controls.
-    if accountGitHub.cloudLaunchReadyAfterConnect,
-       accountGitHub.state.isConnected,
-       let account = accountCloud.account,
-       cloudFreeGithubHoldLine(account) == nil {
-      ADESettingsNotice(
-        message: "GitHub connected — your free cloud computer is ready.",
-        tone: .ok,
-        actionTitle: "Start free cloud computer",
-        action: { launchFreeCloudFromHub() },
-        dismiss: { accountGitHub.dismissCloudLaunchReady() }
-      )
-    }
-    if let name = syncService.anyWakingCloudMachineName {
-      CloudComputerWakeBanner(machineName: name, insetsFromEdges: false)
-    } else if let failure = syncService.anyCloudWakeFailure {
-      CloudComputerWakeFailedBanner(
-        message: failure.message,
-        action: .dismiss { syncService.clearCloudWakeFailure(fleetKey: failure.fleetKey) },
-        insetsFromEdges: false
-      )
-    }
-    if let notice = hubAccountNotice(statusInputs) {
-      HubAccountStatusCard(
-        notice: notice,
-        onRetryList: { Task { await reloadAccount() } },
-        onReconnect: { Task { await syncService.reconnectIfPossible(userInitiated: true) } },
-        onConnectComputer: { syncService.presentSettings(.machines) },
-        onOpenSettings: { syncService.settingsPresented = true }
-      )
-    }
+  private func rosterRows(_ cards: [HubProjectPresentation]) -> some View {
     // While selecting, the header stays so Done can end select mode, also
     // when the last row went away.
-    if selecting || !hubProjectPresentations.isEmpty || !localSections.isEmpty || !hiddenEntries.isEmpty {
-      HubProjectsHeader(
-        title: "Projects",
-        count: hubListCount,
-        hidden: hiddenEntries,
-        selecting: selecting,
-        canSelect: !hubProjectPresentations.isEmpty || !localSections.isEmpty,
-        onToggleSelect: toggleSelecting,
-        onShowHidden: { hiddenList.show($0) }
-      )
+    if selecting || !hubProjectPresentations.isEmpty || !hiddenEntries.isEmpty {
+      projectsHeader
     }
-    if !selecting, !hubProjectPresentations.isEmpty || !localSections.isEmpty {
+    if !selecting, !hubProjectPresentations.isEmpty {
       projectSearchField
     }
-    if hubProjectPresentations.isEmpty, hiddenEntries.contains(where: { $0.computerKey == nil }) {
-      // Every project is hidden on this phone: say so, not "no projects".
-      Text("Every project is hidden on this iPhone. Use \u{201C}hidden\u{201D} above to show them again.")
-        .font(.system(size: 13))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 2)
-        .padding(.vertical, 8)
-    } else if hubProjectPresentations.isEmpty {
-      HubAccountEmptyCard(
-        kind: hubAccountEmptyKind(statusInputs),
-        onRetryList: { Task { await reloadAccount() } },
-        onConnectComputer: { syncService.presentSettings(.machines) },
-        onAddProject: { addProjectSheetPresented = true }
-      )
-      .frame(maxWidth: 460)
-      .frame(maxWidth: .infinity)
-    } else if filteredHubProjectPresentations.isEmpty, hubSearching {
-      if filteredLocalSections.isEmpty {
-        Text("Nothing matches \u{201C}\(projectSearch.trimmingCharacters(in: .whitespaces))\u{201D}. The search looks at project names and repositories.")
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textMuted)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 2)
-          .padding(.vertical, 8)
-      }
-    } else if filteredHubProjectPresentations.isEmpty {
-      HubRosterFilterEmptyState(filter: effectiveRosterFilter)
-    } else {
+    if !hubProjectPresentations.isEmpty, !cards.isEmpty {
       LazyVGrid(columns: HubProjectGridMetrics.columns(for: dynamicTypeSize), spacing: HubProjectGridMetrics.spacing) {
-        ForEach(filteredHubProjectPresentations) { presentation in
+        ForEach(cards) { presentation in
           projectTile(presentation)
         }
       }
-    }
-    ForEach(filteredLocalSections) { section in
-      HubLocalFolderSection(
-        computerName: section.computerName,
-        searching: hubSearching,
-        presentations: section.presentations,
-        gitHubIdentities: gitHubIdentityByCard,
-        selectedIds: selecting ? selectedIds : nil,
-        onOpen: { openLocalFolder($0.project) },
-        onToggle: { toggleSelection($0.project.id) },
-        onHide: { hideOnPhone([$0]) },
-        onRemove: { presentRemoval([$0]) }
-      )
-      .padding(.top, 14)
+    } else {
+      emptyRows
     }
   }
 
+  private var projectsHeader: some View {
+    HubProjectsHeader(
+      title: "Projects",
+      count: hubListCount,
+      hidden: hiddenEntries,
+      selecting: selecting,
+      canSelect: !hubProjectPresentations.isEmpty,
+      onToggleSelect: toggleSelecting,
+      onShowHidden: { hiddenList.show($0) }
+    ) {
+      if let notice = hubAccountNotice(statusInputs) {
+        HubAccountNoticeMenu(
+          notice: notice,
+          onRetryList: { Task { await reloadAccount() } },
+          onReconnect: { Task { await syncService.reconnectIfPossible(userInitiated: true) } },
+          onOpenSettings: { syncService.settingsPresented = true }
+        )
+      }
+    }
+  }
+
+  private var statusInputs: HubAccountStatusInputs {
+    var status = inputs.status
+    status.hasCards = !hubProjectPresentations.isEmpty
+    return status
+  }
+
+  /// The list with no card to show, and why. Nothing until a build looked.
+  @ViewBuilder
+  private var emptyRows: some View {
+    if hubProjectPresentations.isEmpty, !hiddenEntries.isEmpty {
+      // Every project is hidden on this phone: say so, not "no projects".
+      emptyLine("Every project is hidden on this iPhone. Use \u{201C}hidden\u{201D} above to show them again.")
+    } else if hubProjectPresentations.isEmpty {
+      if model.isLoaded {
+        HubAccountEmptyCard(
+          kind: hubAccountEmptyKind(statusInputs),
+          onRetryList: { Task { await reloadAccount() } },
+          onConnectComputer: { syncService.presentSettings(.machines) },
+          onAddProject: { addProjectSheetPresented = true },
+          onRepoAdded: {
+            withAnimation(hubComposerSpring) { composerExpanded = true }
+          }
+        )
+        .frame(maxWidth: 460)
+        .frame(maxWidth: .infinity)
+      }
+    } else if hubSearching {
+      emptyLine("Nothing matches \u{201C}\(model.search.trimmingCharacters(in: .whitespaces))\u{201D}. The search looks at project names and repositories.")
+    } else {
+      HubRosterFilterEmptyState(filter: effectiveRosterFilter)
+    }
+  }
+
+  private func emptyLine(_ text: String) -> some View {
+    Text(text)
+      .font(.system(size: 13))
+      .foregroundStyle(ADEColor.textMuted)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 2)
+      .padding(.vertical, 8)
+  }
+
+  /// The closures look up what they act on when they run: a tile is drawn again
+  /// only when it looks different (`HubProjectTile.==`).
   private func projectTile(_ presentation: HubProjectPresentation) -> some View {
     let project = presentation.project
-    let orderKey = hubOrderKey(project.id)
+    let orderKey = model.orderKey(project.id)
     let accountOnly = accountOnlyProjects[project.id]
-    let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnly?.id
-    let chip = hubComputerChip(for: project, accountOnly: accountOnly)
-    return HubProjectTile(
+    let accountId = accountProjectId(ofCard: project.id)
+    let accountProject = accountId.flatMap { accountProjectById[$0] } ?? accountOnly
+    return steadyTiles(project.id, HubProjectTile(
       presentation: presentation,
-      machineLabel: chip.label,
-      machineCount: chip.total,
-      machineLive: chip.live,
       subtitle: hubTileSubtitle(project, accountId: accountId),
       selection: selecting ? selectedIds.contains(project.id) : nil,
-      canChangeIcon: accountOnly == nil && hubCanChangeIcon(for: project),
-      canMoveToTop: projectOrder.first != orderKey,
-      canShowLocation: accountProjects.governsHub && accountId != nil,
+      offlineAction: offlineAction(ofCard: project.id),
+      canChangeIcon: accountId != nil || hubCanChangeIcon(for: project),
+      canMoveToTop: model.order.first != orderKey,
+      canPublish: accountProject?.storageKind == "daex",
+      canShowLocation: inputs.status.governedByAccount && accountId != nil,
       accountProjectId: accountId,
       otherFolders: otherFolders(ofCard: project.id, accountProject: accountId),
-      onOpenProject: {
-        if selecting {
-          toggleSelection(project.id)
-        } else if let accountOnly {
-          // No computer shows this project: its tabs open with ADE Cloud
-          // and GitHub, the same tabs as with a computer.
-          syncService.openAccountProjectScope(accountOnly.id)
-        } else {
-          openHubProject(project)
-        }
+      onOpenProject: { openCard(project.id) },
+      onOpenFolder: { openFolder($0, ofCard: project.id) },
+      onChangeIcon: { png in changeHubProjectIcon(card(project.id)?.project ?? project, png: png) },
+      onMoveToTop: {
+        ADEHaptics.light()
+        model.moveToTop(model.orderKey(project.id))
       },
-      onOpenFolder: { folder in
-        if let machineKey = folder.machineKey {
-          let owner = HubRemoteOwner(machineKey: machineKey, project: folder.project, lane: nil)
-          if cloudCopyIsAsleep(owner) {
-            openSleepingCloudProject(project, fallbackOwner: owner)
-          } else {
-            openFleetCopy(folder.project, onMachine: machineKey)
-          }
-        } else {
-          openHubProject(folder.project)
-        }
-      },
-      onChangeIcon: { png in changeHubProjectIcon(project, png: png) },
-      onMoveToTop: { moveProjectToTop(orderKey) },
-      onHide: { hideOnPhone([presentation]) },
-      onRemove: { presentRemoval([presentation]) },
+      onHide: { hideOnPhone([card(project.id) ?? presentation]) },
+      onRemove: { presentRemoval([card(project.id) ?? presentation]) },
       onLocation: {
-        guard let accountId else { return }
+        guard let accountId = accountProjectId(ofCard: project.id) else { return }
         locationTarget = HubAccountHomeTarget(id: accountId)
-      }
-    )
-    .equatable()
+      },
+      onPublish: { publishTarget = accountProjectId(ofCard: project.id).flatMap { accountProjectById[$0] } }
+    ))
     .draggable(orderKey)
     .dropDestination(for: String.self) { items, _ in
       guard let draggedId = items.first else { return false }
-      moveProject(draggedId, onto: orderKey)
+      ADEHaptics.light()
+      model.move(draggedId, onto: model.orderKey(project.id))
       return true
     }
   }
 
-  /// The line under a tile's name: the account project's GitHub address, or
-  /// the folder's own `owner/name`. Never a folder path.
+  private func card(_ id: String) -> HubProjectPresentation? {
+    hubProjectPresentations.first { $0.project.id == id }
+  }
+
+  /// Not nil while no computer that has this folder answers.
+  private func offlineAction(ofCard id: String) -> HubFolderOfflineAction? {
+    switch model.folderWaits[id] {
+    case nil: return nil
+    case .other: return .reconnecting
+    case .focused:
+      // Also while a project switch dials it again.
+      if inputs.status.focusedState == .connected { return nil }
+      if inputs.status.focusedDisconnectedByUser { return .resume }
+      // Its row state is steady between two dials.
+      let isDialed = switch inputs.focusedRowState {
+      case .holding, .redialing, .updating: inputs.status.focusedState != .error
+      case .connected, .off: inputs.status.focusedState == .connecting
+      }
+      return isDialed ? .reconnecting : .reconnect
+    }
+  }
+
+  private func accountProjectId(ofCard id: String) -> String? {
+    accountJoin.accountIdByCardId[id] ?? accountOnlyProjects[id]?.id
+  }
+
+  /// A search is typed: the lists show only what matches it.
+  var hubSearching: Bool { !model.search.trimmingCharacters(in: .whitespaces).isEmpty }
+
+  /// A card matches the search by its name or its `owner/name`.
+  private func hubCardMatchesSearch(_ project: MobileProjectSummary) -> Bool {
+    let address = [hubTileSubtitle(project, accountId: accountProjectId(ofCard: project.id)), gitHubIdentityByCard[project.id]]
+      .compactMap { $0 }
+    return hubProjectMatchesSearch(model.search, name: project.displayName, address: address.joined(separator: "\n"))
+  }
+
+  var filteredHubProjectPresentations: [HubProjectPresentation] {
+    let filter = effectiveRosterFilter
+    let searched = hubSearching ? hubProjectPresentations.filter { hubCardMatchesSearch($0.project) } : hubProjectPresentations
+    guard filter != .all else { return searched }
+    return searched.compactMap { tile in
+      if let shown = hubProjectPresentation(tile, matching: filter) { return shown }
+      // A second folder of the project, folded into this tile, matches: the
+      // tile stays. Its chats open from the agent page, on their own folder.
+      let folders = accountJoin.accountIdByCardId[tile.project.id].map { accountId in
+        duplicatePresentations.filter { accountJoin.duplicateCardIds[$0.project.id] == accountId }
+      } ?? []
+      return folders.contains { hubProjectPresentation($0, matching: filter) != nil } ? tile : nil
+    }
+  }
+
+  /// The filter the project list honours. On the inner display the status
+  /// filters choose the agent list beside it, and the projects page always
+  /// shows every project.
+  private var effectiveRosterFilter: HubRosterFilter {
+    duo.isWide ? .all : model.rosterFilter
+  }
+
+  /// The line under a tile's name: where a project that lives in a folder
+  /// only is, else the account project's address or the folder's own
+  /// `owner/name`. Never a folder path.
   private func hubTileSubtitle(_ project: MobileProjectSummary, accountId: String?) -> String? {
+    if let place = model.placeLines[project.id] { return place }
     if let accountId, let accountProject = accountProjectById[accountId] ?? accountOnlyProjects[accountId] {
       return accountProject.addressLabel
     }
     return gitHubIdentityByCard[project.id]
   }
 
-  // MARK: Other machines, folded in
+  // MARK: - Opening
+
+  private func openCard(_ id: String) {
+    if selecting {
+      toggleSelection(id)
+      return
+    }
+    // Whatever opens now, a folder still waiting for its computer does not.
+    pendingHubChatOpen = nil
+    if let accountOnly = accountOnlyProjects[id] {
+      // No computer shows this project: its tabs open with ADE Cloud
+      // and GitHub, the same tabs as with a computer.
+      syncService.openAccountProjectScope(accountOnly.id)
+    } else if let project = card(id)?.project {
+      if offlineAction(ofCard: id) != nil {
+        connectThenOpenFolder(project)
+      } else {
+        openFolderOrProject(project)
+      }
+    }
+  }
+
+  private func openFolderOrProject(_ project: MobileProjectSummary) {
+    if accountProjectId(ofCard: project.id) == nil, accountProjects.governsHub {
+      openLocalFolder(project)
+    } else {
+      openHubProject(project)
+    }
+  }
+
+  /// A folder on no computer that answers opens once one does, as on the
+  /// desktop's Home. The card says "Reconnecting…" meanwhile.
+  private func connectThenOpenFolder(_ project: MobileProjectSummary) {
+    let request = UUID()
+    pendingHubChatOpen = request
+    Task { @MainActor in
+      let connected = await connectComputer(ofFolder: project.id)
+      // Another open took over, or the person is somewhere else by now.
+      guard pendingHubChatOpen == request, syncService.shouldShowProjectHub, !personalChatsPresented else { return }
+      pendingHubChatOpen = nil
+      if connected {
+        openFolderOrProject(card(project.id)?.project ?? project)
+      } else {
+        projectOpenFailureToast = ADEToastMessage(text: "No computer with this project is online.", kind: .failure)
+      }
+    }
+  }
+
+  private func connectComputer(ofFolder id: String) async -> Bool {
+    if model.folderWaits[id] == .focused, await syncService.reconnectForTap() { return true }
+    for copy in fleetMerge.projectLocations[id] ?? [] where copy.machineKey != syncService.focusedMachineKey {
+      // One that is off is not dialed, and one the person disconnected stays so.
+      guard let machine = machineFleet.machine(for: copy.machineKey), machine.rowState != .off else { continue }
+      if await machineFleet.connect(machineKey: copy.machineKey, timeout: .seconds(8)) { return true }
+    }
+    return false
+  }
+
+  private func openFolder(_ folder: HubTileFolder, ofCard id: String) {
+    guard let machineKey = folder.machineKey else {
+      openHubProject(folder.project)
+      return
+    }
+    let owner = HubRemoteOwner(machineKey: machineKey, project: folder.project, lane: nil)
+    if cloudCopyIsAsleep(owner) {
+      openSleepingCloudProject(card(id)?.project ?? folder.project, fallbackOwner: owner)
+    } else {
+      openFleetCopy(folder.project, onMachine: machineKey)
+    }
+  }
 
   private func openHubProject(_ project: MobileProjectSummary) {
     // The user chose a project: a chat open still waiting on its machine
@@ -972,7 +1161,7 @@ struct HubScreen: View {
         }
       }
       if let live = hubFocusedCardLiveFailoverCopy(
-        focusedConnected: syncService.connectionState == .connected,
+        focusedConnected: syncService.presentedLink.showsLive,
         focusedMachineKey: syncService.focusedMachineKey,
         locations: fleetMerge.projectLocations[project.id] ?? [],
         isLive: { machineFleet.machine(for: $0)?.state == .live },
@@ -1081,7 +1270,7 @@ struct HubScreen: View {
   private func focusedMachineLeftAccount(cardId: String) -> Bool {
     let account = AccountService.shared
     guard fleetMerge.projectOwners[cardId] == nil,
-          syncService.connectionState != .connected,
+          !syncService.presentedLink.showsLive,
           let focusedKey = syncService.focusedMachineKey
     else { return false }
     // An ADE Cloud computer: the server's word decides (a sleeping one is
@@ -1146,90 +1335,72 @@ struct HubScreen: View {
   private func openHubChat(_ chat: RemoteRosterChat, lane: RemoteRosterLane?, project: MobileProjectSummary) {
     pendingHubChatOpen = nil
     guard let owner = fleetMerge.chatOwners[chat.id] else {
-      openChatTarget = HubChatTarget(project: project, lane: lane, chat: chat)
+      presence.openChat = HubChatTarget(project: project, lane: lane, chat: chat)
       return
     }
     // The chat's own lane id on its machine, not the Hub's namespaced one.
     var ownChat = chat
     if let ownLane = owner.lane { ownChat.laneId = ownLane.id }
-    let state = machineFleet.machine(for: owner.machineKey)?.state
+    let machine = machineFleet.machine(for: owner.machineKey)
+    let state = machine?.state
     // An ADE Cloud chat opens at once, also while its computer is asleep or
     // deleted: it reads its saved copy, and reading never wakes the computer.
-    if state == .live || state == .connecting
-        || syncService.isCloudFleetKey(owner.machineKey)
-        || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil {
-      openChatTarget = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
+    let isCloud = syncService.isCloudFleetKey(owner.machineKey)
+      || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil
+    // Its row says that the computer is being dialed or updates, as in Work.
+    if !isCloud, machine?.rowState == .redialing || machine?.rowState == .updating { return }
+    if isCloud || state == .live || state == .connecting || machine?.rowState == .holding {
+      presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
       return
     }
-    // No live roster connection to that machine (paused or offline): connect
-    // it next to the others and open the chat there. Only when that fails (an
-    // older ADE there, or it stays unreachable) does the phone make it the
-    // home machine, keeping the previous one connected.
+    // No live roster connection to that machine (paused, or past the limit of
+    // live ones): connect it next to the others and open the chat there. Only
+    // when that fails (an older ADE there, or it stays unreachable) does the
+    // phone make it the home machine, keeping the previous one connected.
     let request = UUID()
     pendingHubChatOpen = request
     Task { @MainActor in
       if state != .needsUpdate, await machineFleet.connect(machineKey: owner.machineKey, timeout: .seconds(8)) {
         guard pendingHubChatOpen == request else { return }
-        openChatTarget = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
+        presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
         return
       }
       guard pendingHubChatOpen == request,
             await syncService.switchFocusKeepingPrevious(toMachineKey: owner.machineKey),
             pendingHubChatOpen == request
       else { return }
-      openChatTarget = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat)
+      presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat)
     }
   }
 
-  // MARK: Project card actions
+  /// Reads these chats from the phone's own copy before a tap opens one, so
+  /// the chat comes up on its messages. Only what is on screen: the registry
+  /// keeps few chats warm.
+  private func warmThreads(_ items: [DuoNeedsYouItem], priority: TaskPriority) {
+    let keys = items.compactMap { item -> ChatThreadKey? in
+      let id = item.row.chat.id
+      guard item.row.chat.isChatTool else { return nil }
+      if let owner = fleetMerge.chatOwners[id] {
+        return ChatThreadKey(
+          machineKey: owner.machineKey, sessionId: id,
+          scope: .crossProject(projectId: owner.project.id, rootPath: owner.project.rootPath ?? "")
+        )
+      }
+      if syncService.isActiveProject(item.project) { return syncService.chatThreadKey(for: id) }
+      guard let machineKey = syncService.focusedMachineKey else { return nil }
+      return ChatThreadKey(
+        machineKey: machineKey, sessionId: id,
+        scope: .crossProject(projectId: item.project.id, rootPath: item.project.rootPath ?? "")
+      )
+    }
+    if !keys.isEmpty { syncService.chatThreadRegistry.warm(keys, priority: priority) }
+  }
+
+  // MARK: - Project card actions
 
   /// Every other machine that has this project, with its own id and root.
   private func hubProjectLocations(_ project: MobileProjectSummary) -> [HubRemoteOwner] {
     fleetMerge.projectLocations[project.id] ?? []
-  }
-
-  /// The card's machine chip: one machine's name, or "N machines". Nil while
-  /// the phone knows a single machine, where it would only repeat itself.
-  private func hubMachineLabel(for project: MobileProjectSummary) -> String? {
-    guard machineFleet.machines.contains(where: \.isWanted) else { return nil }
-    let others = hubProjectLocations(project)
-    let onFocused = fleetMerge.projectOwners[project.id] == nil
-    let count = others.count + (onFocused ? 1 : 0)
-    if count > 1 { return "\(count) computers" }
-    if onFocused { return syncService.focusedMachineDisplayName }
-    guard let key = others.first?.machineKey else { return nil }
-    return machineFleet.machine(for: key)?.name ?? "Another computer"
-  }
-
-  private func hubMachineCount(for project: MobileProjectSummary) -> Int {
-    hubProjectLocations(project).count + (fleetMerge.projectOwners[project.id] == nil ? 1 : 0)
-  }
-
-  /// A card's computer chip: an account project's counts every computer
-  /// with a copy and how many are connected (`hubAccountProjectChip`); any
-  /// other card keeps the machine count.
-  private func hubComputerChip(for project: MobileProjectSummary, accountOnly: AccountProject?) -> HubComputerChip {
-    if let accountOnly { return hubAccountOnlyChip(accountOnly, machines: account.machines) }
-    guard let accountId = accountJoin.accountIdByCardId[project.id],
-          let accountProject = accountProjectById[accountId] else {
-      return HubComputerChip(label: hubMachineLabel(for: project), total: hubMachineCount(for: project), live: nil)
-    }
-    func accountKey(_ fleetKey: String) -> String {
-      account.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
-    }
-    var holders: [HubChipHolder] = []
-    if fleetMerge.projectOwners[project.id] == nil, let focusedKey = syncService.focusedMachineKey {
-      holders.append(HubChipHolder(
-        accountKey: accountKey(focusedKey),
-        name: syncService.focusedMachineDisplayName,
-        isLive: syncService.connectionState == .connected
-      ))
-    }
-    for location in hubProjectLocations(project) {
-      let machine = machineFleet.machine(for: location.machineKey)
-      holders.append(HubChipHolder(accountKey: accountKey(location.machineKey), name: machine?.name, isLive: machine?.state == .live))
-    }
-    return hubAccountProjectChip(accountProject, holders: holders, machines: account.machines)
   }
 
   /// Reads the account's projects and computers again (pull to refresh and
@@ -1240,18 +1411,10 @@ struct HubScreen: View {
     _ = await (list, machines)
   }
 
-  /// The key the saved order uses: the account project id when the card shows
-  /// one (the same on every machine), else the card's own id.
-  private func hubOrderKey(_ cardId: String) -> String {
-    accountJoin.accountIdByCardId[cardId] ?? cardId
-  }
-
   /// Change icon… shows when a machine the project is on can store one.
   private func hubCanChangeIcon(for project: MobileProjectSummary) -> Bool {
-    if fleetMerge.projectOwners[project.id] == nil, syncService.supportsProjectIcon { return true }
-    return hubProjectLocations(project).contains { location in
-      machineFleet.connection(for: location.machineKey)?.supportsProjectIcon == true
-    }
+    if fleetMerge.projectOwners[project.id] == nil, inputs.focusedCanStoreIcon { return true }
+    return hubProjectLocations(project).contains { inputs.iconMachineKeys.contains($0.machineKey) }
   }
 
   /// Sends a picked icon to every machine the project is on, each with its
@@ -1261,7 +1424,18 @@ struct HubScreen: View {
   private func changeHubProjectIcon(_ project: MobileProjectSummary, png: Data) {
     let onFocused = fleetMerge.projectOwners[project.id] == nil
     let locations = hubProjectLocations(project)
+    let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnlyProjects[project.id]?.id
     Task { @MainActor in
+      if let accountId {
+        do {
+          try await accountProjects.setIcon(projectId: accountId, png: png)
+          projectOpenFailureToast = ADEToastMessage(text: "Changed the icon for \(project.displayName).", kind: .info)
+        } catch {
+          projectOpenFailureToast = ADEToastMessage(text: "Could not save the project icon. Try again.", kind: .failure)
+          CrashReporting.captureProjectFailure(error, area: "hub.project_icon")
+        }
+        return
+      }
       let failures = await hubSendProjectIcon(
         project, png: png, onFocused: onFocused, locations: locations, sync: syncService, fleet: machineFleet
       )
@@ -1270,571 +1444,86 @@ struct HubScreen: View {
         : ADEToastMessage(text: "Couldn’t change the icon on \(failures.joined(separator: "; "))", kind: .failure)
     }
   }
+}
 
-  /// The order a move starts from: the saved one, else the cards as shown.
-  private var currentHubOrder: [String] {
-    projectOrder.isEmpty ? hubProjectPresentations.map { hubOrderKey($0.project.id) } : projectOrder
+// MARK: - The list's scroll
+
+/// The project list's scroll view. Its first frame is where the list was left,
+/// and it notes where it is without drawing anything again.
+private struct HubRosterScroll<Rows: View>: View {
+  let place: HubScrollPlace
+  let centers: Bool
+  @ViewBuilder let rows: () -> Rows
+
+  /// What moves the cards without a finger.
+  private struct Frame: Equatable {
+    var width: CGFloat = 0
+    var viewport: CGFloat = 0
+    var length: CGFloat = 0
   }
 
-  /// Move to top: the phone's own project order (desktop's "Pin to top"
-  /// lives in its recents; the Hub's order is this phone's).
-  private func moveProjectToTop(_ projectId: String) {
-    applyHubOrder(hubOrderMovingToTop(currentHubOrder, id: projectId))
+  /// Not observed: a scroll must not run `body`.
+  @MainActor
+  private final class Page {
+    let link = ScrollViewFinder.Link()
+    var frame = Frame()
+    /// The list was built or turned, and no finger has moved it since: it goes
+    /// back to its place as the cards lay out. Turned back (iOS also turns it
+    /// in the background, for the app switcher's pictures), it is where it
+    /// was, to the point.
+    var isPlacing = true
+    /// When the list last got another width.
+    var turnedAt = ContinuousClock.now
   }
+  @State private var page = Page()
 
-  /// Drag-reorder: drop `draggedId` onto `targetId`, moving it into that slot.
-  /// Purely local — desktop ordering is untouched.
-  private func moveProject(_ draggedId: String, onto targetId: String) {
-    guard let order = hubOrderMoving(currentHubOrder, draggedId, onto: targetId) else { return }
-    applyHubOrder(order)
-  }
-
-  private func applyHubOrder(_ order: [String]) {
-    ADEHaptics.light()
-    withAnimation(.easeInOut(duration: 0.22)) {
-      projectOrder = order
-      rebuildHubProjectPresentationsNow()
-    }
-    persistHubLayout()
-  }
-
-  private var foreignLaunchRefreshActive: Bool {
-    hubIsActive
-      && canShowProjects
-      && scenePhase == .active
-      && !syncService.foreignChatLaunchRefreshScopes().isEmpty
-  }
-
-  /// Composite key that changes whenever the active project's local chat/lane
-  /// data does, driving an `activeRoster` rebuild.
-  private var rebuildKey: String? {
-    guard hubIsActive else { return nil }
-    return "\(syncService.activeProjectId ?? "-")|\(syncService.workProjectionRevision)|\(syncService.lanesProjectionRevision)"
-  }
-
-  private var workSessionDeepLinkKey: String? {
-    // An outside tap (push, widget, Live Activity) is handled even while a chat
-    // is open here, because it replaces that chat; an in-app request waits.
-    guard syncService.shouldShowProjectHub,
-          let request = syncService.requestedWorkSessionNavigation,
-          openChatTarget == nil || request.origin == .external else { return nil }
-    return [
-      request.id,
-      String(syncService.rosterRevision),
-      rosterNavigationCatalogRevisionKey(syncService.projects),
-      String(describing: syncService.connectionState),
-    ].joined(separator: "|")
-  }
-
-  /// Display order: the user's persisted manual order first, with any project
-  /// not yet placed falling back to alphabetical. Stable so viewing a project
-  /// never reorders the hub.
-  private var hubProjects: [MobileProjectSummary] {
-    let projects = syncService.projects
-    guard !projectOrder.isEmpty else {
-      return projects.sorted {
-        $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+  var body: some View {
+    ScrollView {
+      // The grid sizes its own columns to the width, so it fills the page
+      // edge to edge (with the usual margins) at any width.
+      VStack(spacing: 8) {
+        rows()
       }
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 16)
+      .padding(.top, 8)
+      .padding(.bottom, 16)
+      .background(ScrollViewFinder(link: page.link))
     }
-    let rankById = Dictionary(projectOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-    return projects.sorted { lhs, rhs in
-      switch (rankById[hubOrderKey(lhs.id)], rankById[hubOrderKey(rhs.id)]) {
-      case let (l?, r?): return l < r
-      case (.some, .none): return true
-      case (.none, .some): return false
-      case (.none, .none):
-        return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+    .defaultScrollAnchor(centers ? .center : .top, for: .alignment)
+    .scrollIndicators(.hidden)
+    .scrollDismissesKeyboard(.interactively)
+    .onScrollPhaseChange { _, phase in
+      guard phase == .idle else {
+        page.isPlacing = false
+        return
       }
+      guard let y = page.link.contentY else { return }
+      place.note(y: y, width: page.frame.width, length: page.frame.length)
     }
-  }
-
-  private var hubRosterFilterCounts: [HubRosterFilter: Int] {
-    Dictionary(uniqueKeysWithValues: HubRosterFilter.allCases.map { filter in
-      // The local folders are filtered too, so their chats count.
-      // A project's second folders are folded into its tile; their chats count.
-      (filter, hubRosterFilterCount(hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations), filter: filter))
-    })
-  }
-
-  /// The second folders whose project has a tile on the list; a hidden
-  /// project's folders count nowhere.
-  var shownDuplicateFolders: [HubProjectPresentation] {
-    let shown = Set(hubProjectPresentations.compactMap { accountJoin.accountIdByCardId[$0.project.id] })
-    return duplicatePresentations.filter { accountJoin.duplicateCardIds[$0.project.id].map(shown.contains) ?? false }
-  }
-
-  /// A search is typed: the lists show only what matches it.
-  var hubSearching: Bool { !projectSearch.trimmingCharacters(in: .whitespaces).isEmpty }
-
-  /// A card matches the search by its name or its `owner/name`.
-  func hubCardMatchesSearch(_ project: MobileProjectSummary) -> Bool {
-    let accountId = accountJoin.accountIdByCardId[project.id] ?? accountOnlyProjects[project.id]?.id
-    return hubProjectMatchesSearch(projectSearch, name: project.displayName, address: hubTileSubtitle(project, accountId: accountId))
-  }
-
-  var filteredHubProjectPresentations: [HubProjectPresentation] {
-    let filter = effectiveRosterFilter
-    let searched = hubSearching ? hubProjectPresentations.filter { hubCardMatchesSearch($0.project) } : hubProjectPresentations
-    return searched.compactMap { tile in
-      if let shown = hubProjectPresentation(tile, matching: filter) { return shown }
-      // A second folder of the project, folded into this tile, matches: the
-      // tile stays. Its chats open from the agent page, on their own folder.
-      let folders = accountJoin.accountIdByCardId[tile.project.id].map { accountId in
-        duplicatePresentations.filter { accountJoin.duplicateCardIds[$0.project.id] == accountId }
-      } ?? []
-      return folders.contains { hubProjectPresentation($0, matching: filter) != nil } ? tile : nil
-    }
-  }
-
-  /// The "Only on" sections under the status filter; a section with no
-  /// matching folder is left out.
-  var filteredLocalSections: [HubLocalSectionModel] {
-    localSections.compactMap { section in
-      let shown = section.presentations
-        .filter { !hubSearching || hubProjectMatchesSearch(projectSearch, name: $0.project.displayName, address: gitHubIdentityByCard[$0.project.id]) }
-        .compactMap { hubProjectPresentation($0, matching: effectiveRosterFilter) }
-      guard !shown.isEmpty else { return nil }
-      return HubLocalSectionModel(computerKey: section.computerKey, computerName: section.computerName, presentations: shown)
-    }
-  }
-
-  /// The filter the project list honours. On the inner display the status
-  /// filters choose the agent list beside it, and the projects page always
-  /// shows every project.
-  private var effectiveRosterFilter: HubRosterFilter {
-    duo.isWide ? .all : rosterFilter
-  }
-
-  private var hubPresentationKey: String? {
-    guard hubIsActive else { return nil }
-    let projectKey = syncService.projects.map { project in
-      [
-        project.id,
-        project.displayName,
-        project.rootPath ?? "",
-        project.lastOpenedAt ?? "",
-        String(project.laneCount),
-        String(project.isOpen ?? false),
-      ].joined(separator: ":")
-    }.joined(separator: "|")
-    return [
-      projectKey,
-      // A launch the person started shows its rail at once.
-      String(syncService.chatLaunchRevision),
-      syncService.activeProjectId ?? "",
-      String(syncService.isProjectSwitching),
-      // "Only on <computer>" shows only while that computer is reachable.
-      String(describing: syncService.connectionState),
-    ].joined(separator: "#")
-  }
-
-  /// Roster traffic: rebuilt through `requestRosterRebuild`, not at once.
-  private var hubRosterRevisionKey: Int? {
-    guard hubIsActive else { return nil }
-    return syncService.rosterRevision
-  }
-
-  private var rosterRequestKey: String? {
-    guard hubIsActive else { return nil }
-    return [
-      String(describing: syncService.connectionState),
-      String(syncService.projects.count),
-      syncService.projects.map(\.id).joined(separator: ",")
-    ].joined(separator: "|")
-  }
-
-  /// Refresh badges when the Hub becomes visible on a compatible live host.
-  /// The key intentionally excludes `personalChatsRevision`: the refresh
-  /// mutates that revision, so including it would create a request loop.
-  private var personalChatsRefreshKey: String? {
-    guard hubIsActive,
-          !personalChatsPresented,
-          syncService.supportsPersonalChats,
-          syncService.canInvokeRemoteAction("personalChats.list")
-    else { return nil }
-    // Keyed on the host, not on connection or hydration progress: a stable host
-    // key avoids redundant refreshes while normal sync batches flow.
-    return hubCollapseDefaultsConnectionKey ?? "machine"
-  }
-
-  /// Machine identity used to scope the persisted hub layout. Keyed on the host
-  /// name (not the address) so a reconnect that drifts the port doesn't drop the
-  /// user's saved order and expand/collapse state.
-  private var hubCollapseDefaultsConnectionKey: String? {
-    guard canShowProjects else { return nil }
-    let host = (syncService.hostName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let key = host.isEmpty ? (syncService.currentAddress ?? "") : host
-    return key.isEmpty ? nil : key
-  }
-
-  /// The saved order's scope: the account when the account list decides the
-  /// projects (one order for every machine), else the machine as before.
-  private var hubLayoutKey: String? {
-    if accountProjects.governsHub, let userId = account.identity?.userId {
-      return HubLayoutStore.accountKey(userId: userId)
-    }
-    return hubCollapseDefaultsConnectionKey
-  }
-
-  /// What the status line and the empty grid are decided from.
-  private var accountStatusInputs: HubAccountStatusInputs {
-    hubAccountStatusInputs(
-      sync: syncService,
-      account: account,
-      list: accountProjects,
-      fleetMachines: machineFleet.machines,
-      hasCards: !hubProjectPresentations.isEmpty,
-      // The account list adds a GitHub project with no computer connected.
-      canAddProject: canShowProjects || accountProjects.governsHub
-    )
-  }
-
-  /// Rebuilds the cards when the account list or the account's computers change.
-  private var accountRebuildKey: String? {
-    guard hubIsActive else { return nil }
-    let machines = account.machines.map { "\($0.machineKey):\($0.online)" }.joined(separator: ",")
-    return "\(accountProjects.revision)|\(machines)|\(account.identity?.userId ?? "")"
-  }
-
-  /// Prefer the machine-wide roster for shape (all lanes/chats). For the active
-  /// project, merge in the phone's local cache as a live overlay instead of
-  /// replacing the roster; otherwise opening Versic collapses it to whichever
-  /// small subset has hydrated locally and makes ADE's rows appear to vanish.
-  private func rosterEntry(for project: MobileProjectSummary) -> RemoteRosterProject? {
-    // Chats still being launched into a new lane show under that lane before
-    // the roster (or the lane) knows about them.
-    hubRosterOverlayingChatLaunches(
-      baseRosterEntry(for: project),
-      project: project,
-      launches: syncService.chatLaunches(for: project)
-    )
-  }
-
-  private func baseRosterEntry(for project: MobileProjectSummary) -> RemoteRosterProject? {
-    let remoteRoster = syncService.rosterProject(for: project)
-    guard syncService.isActiveProject(project),
-          activeRosterProjectId == project.id,
-          let activeRoster
-    else {
-      return remoteRoster
-    }
-    guard let remoteRoster else {
-      return activeRoster
-    }
-    return hubMergedRoster(remote: remoteRoster, local: activeRoster)
-  }
-
-  /// The computers whose work the Hub lists: the connected set and the open
-  /// project's, and every DAEX Cloud computer.
-  private var hubListedMachines: [MachineFleet.Machine] {
-    machineFleet.machines.filter { $0.isWanted || $0.isCloud }
-  }
-
-  /// Coming back with two or more computers opens the settle window; its end
-  /// publishes whatever the reconnects changed in one update.
-  private func handleScenePhaseForResumeSettle(_ phase: ScenePhase) {
-    switch phase {
-    case .background:
-      wasInBackground = true
-    case .active:
-      guard wasInBackground else { return }
-      wasInBackground = false
-      guard HubResumeSettle.applies(computerCount: hubListedMachines.count) else { return }
-      resumeSettle.begin()
-      resumeSettleTask?.cancel()
-      resumeSettleTask = Task { @MainActor in
-        try? await Task.sleep(nanoseconds: UInt64(HubResumeSettle.window * 1_000_000_000))
-        guard !Task.isCancelled else { return }
-        resumeSettle.end()
-        withAnimation(.easeInOut(duration: 0.25)) { rebuildHubProjectPresentations() }
-      }
-    default:
-      break
-    }
-  }
-
-  /// A rebuild the person caused (a reorder, hiding a project, switching
-  /// one): it shows at once, and ends any settle window.
-  private func rebuildHubProjectPresentationsNow() {
-    if resumeSettle.deadline != nil {
-      resumeSettle.end()
-      resumeSettleTask?.cancel()
-      resumeSettleTask = nil
-    }
-    rebuildHubProjectPresentations()
-  }
-
-  /// A rebuild that roster traffic asked for: a delta from any computer, or
-  /// the fleet republishing its machines. The first runs at once; the rest
-  /// within `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
-  private func requestRosterRebuild() {
-    rosterRebuildThrottle.request { rebuildHubProjectPresentations() }
-  }
-
-  private func rebuildHubProjectPresentations() {
-    // Any rebuild covers what a pending trailing one would have done.
-    rosterRebuildThrottle.didRebuild()
-    let focusedProjects = hubProjects
-    // A machine whose work is not listed (offline past its reconnect window,
-    // parked, disconnected) keeps its project cards but adds no chats or
-    // lanes: the counts follow what the lists show.
-    let focusedListed = syncService.focusedMachineListsWork
-    let focusedRosters = focusedProjects.map { project in
-      let roster = rosterEntry(for: project)
-      guard !focusedListed else { return (project: project, roster: roster) }
-      // No roster: the card falls back to the project's saved lane count,
-      // which must not show while its work is not listed.
-      var unlisted = project
-      unlisted.laneCount = 0
-      return (project: unlisted, roster: roster.map(hubRosterWithoutWork))
-    }
-    // Only machines that are connected (the user's set or the open project's):
-    // a disconnected machine's last roster would keep its projects on the hub
-    // (and hide the no-machine state).
-    // Signed in, the account decides which folders are one project.
-    let resolver: HubAccountResolver? = accountProjects.governsHub
-      ? hubAccountResolver(
-          live: accountProjects.liveProjects,
-          removed: accountProjects.removedProjects,
-          merged: accountProjects.mergedTargets,
-          accountMachineKey: { [account] fleetKey in account.machine(forFleetKey: fleetKey)?.machineKey }
-        )
-      : nil
-    let merge = hubMergeFleetRosters(
-      focused: focusedRosters,
-      // An asleep ADE Cloud computer lists its saved work too, also when this
-      // phone never connected to it, when no other computer is connected, and
-      // when it was paired for a project that is no longer open.
-      machines: (hubListedMachines + machineFleet.restingCloudMachines)
-        .map(hubMachineWithListedWork),
-      resolver: resolver,
-      focusedMachineKey: syncService.focusedMachineKey
-    )
-    if merge != fleetMerge { fleetMerge = merge }
-    var nextPresentations = focusedRosters.map { entry in
-      buildHubProjectPresentation(
-        project: entry.project,
-        roster: merge.mergedRosters[entry.project.id] ?? entry.roster,
-        isActive: syncService.isActiveProject(entry.project),
-        isSwitching: syncService.isSwitchingProject(entry.project)
+    .onScrollGeometryChange(for: Frame.self) { geometry in
+      Frame(
+        width: geometry.containerSize.width,
+        viewport: geometry.containerSize.height,
+        length: geometry.contentSize.height
       )
-    }
-    nextPresentations += merge.extraProjects.map { extra in
-      buildHubProjectPresentation(
-        project: extra.summary,
-        roster: extra.roster,
-        isActive: false,
-        isSwitching: false
-      )
-    }
-
-    // The account list: match each card to its account project, hide cards of
-    // removed projects, and add a card for every project no machine shows.
-    var join = HubAccountJoin()
-    var accountOnly: [String: AccountProject] = [:]
-    var local: [HubProjectPresentation] = []
-    var duplicates: [HubProjectPresentation] = []
-    var hiddenMatched: [HubHiddenEntry] = []
-    let hidden = hiddenList.keys
-    // The stored keys that hide a folder row: any folder behind it (a merged
-    // row has one per computer), under either key form.
-    func folderHiddenKeys(_ cardId: String) -> Set<String> {
-      hubFolderHideKeySet(cardId, merge: merge).intersection(hidden)
-    }
-    let cards = hubAccountJoinCards(
-      focused: focusedRosters,
-      merge: merge,
-      focusedAccountKey: account.machine(forFleetKey: syncService.focusedMachineKey)?.machineKey,
-      accountMachineKey: { [account] fleetKey in account.machine(forFleetKey: fleetKey)?.machineKey }
-    )
-    // Each card's GitHub `owner/name`: the folder's own, else its roster's
-    // origin (a card from another computer's roster has only that).
-    var identities: [String: String] = [:]
-    for card in cards { if let identity = card.gitHubIdentity { identities[card.cardId] = identity } }
-    for presentation in nextPresentations {
-      if let slug = presentation.project.hubRepositorySlug { identities[presentation.project.id] = slug }
-    }
-    if identities != gitHubIdentityByCard { gitHubIdentityByCard = identities }
-    if accountProjects.governsHub {
-      // The account list is the one source of the main list: one card per
-      // project, whatever the machines show. Folders that are no account
-      // project go to "Only on <computer>".
-      let pass = hubAccountCardPass(
-        presentations: nextPresentations,
-        cards: cards,
-        live: accountProjects.liveProjects,
-        removed: accountProjects.removedProjects,
-        merged: accountProjects.mergedTargets,
-        display: accountProjects.display,
-        machines: account.machines,
-        hiddenOnPhone: hidden,
-        hasOwnComputer: syncService.accountHasOwnComputer(account.machines)
-      )
-      nextPresentations = pass.presentations
-      duplicates = pass.duplicatePresentations
-      join = pass.join
-      accountOnly = pass.accountOnly
-      for project in accountProjects.liveProjects where hidden.contains(hubHiddenAccountKey(project.id)) {
-        hiddenMatched.append(HubHiddenEntry(key: hubHiddenAccountKey(project.id), name: project.name, computerKey: nil))
+    } action: { _, frame in
+      if abs(frame.width - page.frame.width) > 0.5 {
+        page.isPlacing = true
+        page.turnedAt = .now
       }
-      for presentation in pass.localPresentations {
-        // A throwaway folder in a temp location is no project anyone returns to.
-        if hubIsSystemTempPath(presentation.project.rootPath) { continue }
-        let keys = folderHiddenKeys(presentation.project.id)
-        if let key = keys.sorted().first {
-          // Listed while any computer that holds it is reachable, as the
-          // "Only on" row is.
-          if let computer = reachableHolders(presentation.project.id, merge: merge).first {
-            hiddenMatched.append(HubHiddenEntry(key: key, name: "\(presentation.project.displayName) on \(computer.name)", computerKey: computer.key, keys: keys))
-          }
-        } else {
-          local.append(presentation)
-        }
-      }
-      if !pass.icons.isEmpty { accountProjects.recordDisplay(pass.icons) }
-      accountProjects.noteUnknownRepositories(join.unknownIdentities)
-    } else {
-      // The machine-only Hub (signed out, or an older server): every folder
-      // is a card, less the ones removed from this list.
-      nextPresentations = nextPresentations.filter { presentation in
-        let keys = folderHiddenKeys(presentation.project.id)
-        guard let key = keys.sorted().first else { return true }
-        hiddenMatched.append(HubHiddenEntry(key: key, name: presentation.project.displayName, computerKey: nil, keys: keys))
-        return false
-      }
+      page.frame = frame
+      scrollToPlace()
     }
-    let sections = hubLocalSections(local, merge: merge)
-    // Right after the app comes back, computers reconnecting one by one would
-    // each re-sort the rows; the cards, and what taps and selection resolve
-    // them through, wait until the window ends, unless a chat newly needs the
-    // person (`HubResumeSettle`).
-    let holdsRows = resumeSettle.holds(
-      shown: hubProjectPresentations + duplicatePresentations + localSections.flatMap(\.presentations),
-      next: nextPresentations + duplicates + sections.flatMap(\.presentations)
-    )
-    if !holdsRows {
-      if join != accountJoin { accountJoin = join }
-      if accountOnly != accountOnlyProjects { accountOnlyProjects = accountOnly }
-      if duplicates != duplicatePresentations { duplicatePresentations = duplicates }
-      if sections != localSections { localSections = sections }
-      // A ticked card that left the list is no longer selected.
-      let selectable = Set(nextPresentations.map(\.project.id) + sections.flatMap { $0.presentations.map(\.project.id) })
-      if !selectedIds.isSubset(of: selectable) { selectedIds.formIntersection(selectable) }
-    }
-    hiddenMatched.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    if hiddenMatched != hiddenEntries { hiddenEntries = hiddenMatched }
-    let byId = accountProjects.governsHub
-      ? Dictionary(accountProjects.liveProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      : [:]
-    if byId != accountProjectById { accountProjectById = byId }
-    // A project merged into another on the account keeps its place as the
-    // project it became.
-    if let redirected = hubRedirectedOrder(projectOrder, through: accountProjects.mergedTargets) {
-      projectOrder = redirected
-      persistHubLayout()
-    }
-    if legacyOrderPending, !join.accountIdByCardId.isEmpty {
-      // The order saved per machine names that machine's ids: move it to the
-      // account project ids once, keeping every other id where it was.
-      legacyOrderPending = false
-      projectOrder = hubRedirectedOrder(projectOrder, through: join.accountIdByCardId) ?? projectOrder
-      persistHubLayout()
-    }
-    nextPresentations = hubOrderedPresentations(nextPresentations, order: projectOrder) { cardId in
-      join.accountIdByCardId[cardId] ?? cardId
-    }
-    if !holdsRows, nextPresentations != hubProjectPresentations {
-      hubProjectPresentations = nextPresentations
-    }
-    placeNewProjects(nextPresentations)
-    // Activity reads which chats the shown cards list; while the cards are
-    // held it waits with them, and the window's last rebuild publishes it.
-    guard !holdsRows else { return }
-    publishActivityHiddenChats(
-      cards: focusedRosters.map { ($0.project.id, merge.mergedRosters[$0.project.id] ?? $0.roster, true) }
-        + merge.extraProjects.map { ($0.summary.id, Optional($0.roster), false) },
-      merge: merge
-    )
+    .onAppear { scrollToPlace() }
   }
 
-  /// Activity counts what the Hub counts: a chat in a roster that no shown card
-  /// lists (its project is hidden on this phone or removed from the account)
-  /// leaves Activity, the widgets and the Live Activity too.
-  /// A card none of whose chats is listed, or with no chats and not shown, is
-  /// hidden: its projects on every computer go too
-  /// (`SyncService.activityProjectKey`), so a chat that starts there while the
-  /// Hub is not on screen stays out of Activity.
-  private func publishActivityHiddenChats(
-    cards: [(id: String, roster: RemoteRosterProject?, isFocused: Bool)],
-    merge: HubFleetMerge
-  ) {
-    var listed = Set<String>()
-    func collect(_ rows: [HubChatRowPresentation]) {
-      for row in rows {
-        listed.insert(row.chat.id)
-        collect(row.childRows)
-      }
-    }
-    for presentation in hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations) {
-      for lane in presentation.lanes { collect(lane.rows) }
-    }
-    let shownCardIds = Set(
-      (hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations)).map(\.project.id)
-    )
-    var hiddenChats = Set<String>()
-    var hiddenProjects = Set<String>()
-    for card in cards {
-      let chats = card.roster?.chats ?? []
-      for chat in chats where !listed.contains(chat.id) { hiddenChats.insert(chat.id) }
-      // A shown card is never hidden, also when each of its chats is
-      // archived: a new chat in it belongs in Activity.
-      let cardHidden = !shownCardIds.contains(card.id) && !chats.contains { listed.contains($0.id) }
-      guard cardHidden else { continue }
-      if card.isFocused {
-        hiddenProjects.insert(SyncService.activityProjectKey(machineKey: syncService.focusedMachineKey, projectId: card.id))
-      }
-      for location in merge.projectLocations[card.id] ?? [] {
-        hiddenProjects.insert(SyncService.activityProjectKey(machineKey: location.machineKey, projectId: location.project.id))
-      }
-    }
-    syncService.setActivityHidden(chatIds: hiddenChats, projectKeys: hiddenProjects)
-  }
-
-  private func loadHubLayoutForConnection(_ connectionKey: String?) {
-    guard let connectionKey else {
-      layoutConnectionKey = nil
-      return
-    }
-    guard layoutConnectionKey != connectionKey else { return }
-    layoutConnectionKey = connectionKey
-    // Restore the last-known order, then place any project we've never seen.
-    projectOrder = HubLayoutStore.load(connectionKey).order
-    legacyOrderPending = false
-    if projectOrder.isEmpty, HubLayoutStore.isAccountKey(connectionKey),
-       let machineKey = hubCollapseDefaultsConnectionKey {
-      // The first account-wide order starts from this machine's saved one.
-      projectOrder = HubLayoutStore.load(machineKey).order
-      legacyOrderPending = !projectOrder.isEmpty
-    }
-    placeNewProjects(hubProjectPresentations)
-  }
-
-  private func placeNewProjects(_ presentations: [HubProjectPresentation]) {
-    guard layoutConnectionKey != nil else { return }
-    // Append newly seen projects (`hubNewOrderIds`). While the order still
-    // names one machine's ids, wait for the mapping.
-    guard !legacyOrderPending else { return }
-    let newProjectIds = hubNewOrderIds(
-      order: projectOrder,
-      cards: presentations.map { (key: hubOrderKey($0.project.id), name: $0.project.displayName) }
-    )
-    guard !newProjectIds.isEmpty else { return }
-    projectOrder.append(contentsOf: newProjectIds)
-    persistHubLayout()
-  }
-
-  private func persistHubLayout() {
-    guard let connectionKey = layoutConnectionKey else { return }
-    HubLayoutStore.save(HubLayoutState(order: projectOrder), for: connectionKey)
+  private func scrollToPlace() {
+    guard page.isPlacing, place.y > 0, page.frame.length > 0 else { return }
+    // At another width the place is a share of the length. Once the cards have
+    // laid out it stays put, or every card that grows would move the list.
+    guard abs(place.width - page.frame.width) <= 0.5
+      || page.turnedAt.duration(to: .now) < .seconds(1) else { return }
+    page.link.scroll(toContentY: place.y(width: page.frame.width, length: page.frame.length))
   }
 }

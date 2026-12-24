@@ -488,10 +488,11 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     /** Codex accounts besides the base login, as Settings › Providers › Accounts keeps them. */
     let codexHomes: Array<{ id: string; configHome: string }> = [];
     const addCodexHome = () => {
-      const id = `extra-${codexHomes.length + 1}`;
+      const id = `extra-${crypto.randomUUID()}`;
       codexHomes.push({ id, configHome: path.join(home, id) });
       return codexHomes.at(-1)!;
     };
+    const removeCodexHome = (id: string) => { codexHomes = codexHomes.filter((account) => account.id !== id); };
     const sync = createProviderLoginSync({
       adeDir,
       staticOff: null,
@@ -519,7 +520,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       codexAccounts: {
         list: () => codexHomes,
         create: addCodexHome,
-        remove: (id) => { codexHomes = codexHomes.filter((account) => account.id !== id); },
+        remove: removeCodexHome,
       },
       ...(opts.now ? { now: opts.now } : {}),
       ...(opts.signOutOfOwnLogin ? { signOutOfOwnLogin: opts.signOutOfOwnLogin } : {}),
@@ -541,7 +542,17 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       fs.utimesSync(file, seconds, seconds);
     };
     const codexExtras = () => codexHomes.map(({ configHome }) => path.join(configHome, "auth.json"));
-    return { name, home, adeDir, vault, sync, renewCalls, codexPath, writeCodex, addCodexHome, codexExtras };
+    return { name, home, adeDir, vault, sync, renewCalls, codexPath, writeCodex, addCodexHome, removeCodexHome, codexExtras };
+  }
+
+  async function syncPasses(computers: Array<Awaited<ReturnType<typeof makeComputer>>>, passes: number) {
+    for (let pass = 0; pass < passes; pass += 1) {
+      for (const computer of computers) {
+        await computer.vault.sync();
+        await computer.sync.pass();
+        await computer.vault.sync();
+      }
+    }
   }
 
   const keyOf = (rows: Map<string, Row>) => [...rows.values()].find((row) => row.key.startsWith("codex/"))!;
@@ -554,15 +565,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
-    const both = async (passes: number) => {
-      for (let pass = 0; pass < passes; pass += 1) {
-        for (const computer of [a, b]) {
-          await computer.vault.sync();
-          await computer.sync.pass();
-          await computer.vault.sync();
-        }
-      }
-    };
+    const both = (passes: number) => syncPasses([a, b], passes);
     await both(1);
     a.writeCodex(codexLogin("first", Date.now() + 30 * HOUR, "refresh-1"));
     await both(2);
@@ -630,22 +633,13 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect([...relay.rows.values()].some((entry) => entry.key.startsWith("codex/") && !entry.deleted)).toBe(false);
   });
 
-  // The same for a second Codex account, which has a home of its own. And a
-  // copy that came with a DAEX account leaves with it: the next DAEX account
-  // signed in on that computer must never get it as its own.
-  it("never writes another account over a second Codex login that other computers use, and takes its copies away at sign-out", async () => {
+  // Chats run on the account in their home, so no account may replace another's. A copy that came
+  // with a DAEX account leaves with it: the next one signed in there must never get it as its own.
+  it("keeps each Codex account in its own place on every computer, and takes its copies away at sign-out", async () => {
     const relay = makeRelay();
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
-    const both = async (passes: number) => {
-      for (let pass = 0; pass < passes; pass += 1) {
-        for (const computer of [a, b]) {
-          await computer.vault.sync();
-          await computer.sync.pass();
-          await computer.vault.sync();
-        }
-      }
-    };
+    const both = (passes: number) => syncPasses([a, b], passes);
     a.writeCodex(codexLogin("base", Date.now() + 90 * HOUR, "refresh-base", "base@example.test"));
     await both(2);
     const extra = path.join(a.addCodexHome().configHome, "auth.json");
@@ -654,6 +648,22 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const copy = () => [...relay.rows.values()].find((row) => row.value?.includes("refresh-second"));
     const onB = () => b.codexExtras().filter((file) => fs.existsSync(file));
     expect(copy()).toBeTruthy();
+    expect(onB()).toHaveLength(1);
+
+    // On b, each account turned on goes to a place that is free, and one removed there stays out.
+    const c = await makeComputer("c", { relay, device: "device-c", machineKey: "machine-c", cloud: false });
+    c.writeCodex(codexLogin("fourth", Date.now() + 90 * HOUR, "refresh-fourth", "fourth@example.test"));
+    await syncPasses([c], 1);
+    const [base, fourth] = ["base", "fourth"].map((name) => [...relay.rows.values()].find((row) => row.value?.includes(`refresh-${name}`))!.key);
+    const baseOnB = fs.readFileSync(b.codexPath, "utf8");
+    for (const [key, on] of [[fourth, true], [fourth, false], [fourth, true], [base, false], [base, true]] as Array<[string, boolean]>) {
+      for (const file of onB()) fs.utimesSync(file, 1, 1);
+      const { change } = await b.sync.setOnComputer({ provider: "codex", key, on });
+      expect(change?.result).toBe("done");
+    }
+    expect(fs.readFileSync(b.codexPath, "utf8")).toBe(baseOnB);
+    b.removeCodexHome(path.basename(path.dirname(onB().at(-1)!)));
+    await b.sync.pass();
     expect(onB()).toHaveLength(1);
 
     await a.sync.setOnComputer({ provider: "codex", key: copy()!.key, on: false });
@@ -1365,6 +1375,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const prompt = await target.sync.setOnComputer({ provider: "grok", key: liveKey!, machineKey: "machine-target", on: true, replace: false });
     expect(prompt.change?.result).toBe("other_account");
     expect(prompt.change?.otherAccount).toBeNull();
+    expect(prompt.change?.otherAccountUntracked).toBe(true);
     expect(signOutCalls).toEqual([]);
     expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("local-only-key");
 
@@ -1379,5 +1390,111 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(replaced.change?.result).toBe("done");
     expect(signOutCalls).toEqual(["grok"]);
     expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("live-key");
+  });
+
+  it.each([
+    { provider: "cursor" as const, rel: path.join(".cursor", "sdk", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ apiKey: `key-${t}`, apiKeyExpiresAtMs: Date.now() + 240 * HOUR, email: e }) },
+    { provider: "grok" as const, rel: path.join(".grok", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ "https://auth.x.ai": { key: `key-${t}`, expires_at: "2099-01-01T00:00:00.000Z", email: e } }) },
+    { provider: "pi" as const, rel: path.join(".pi", "agent", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ openai: { type: "api_key", key: `key-${t}`, email: e }, google: { type: "api_key", key: "keep-google-slot" } }) },
+  ])("prunes stale synced state for $provider after local replacement, restarts chats, and switches back", async ({ provider, rel, encode }) => {
+    const relay = makeRelay();
+    const writeLogin = (homeDir: string, tag: string, email: string) => {
+      const file = path.join(homeDir, rel);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, encode(tag, email));
+      const s = (Date.now() - 10_000) / 1000;
+      fs.utimesSync(file, s, s);
+      return file;
+    };
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false });
+    writeLogin(owner.home, "acct-a", "a@example.test");
+    await owner.sync.pass();
+    await owner.vault.sync();
+    const keyA = [...relay.rows.values()].find((row) => row.key.startsWith(`${provider}/`) && !row.key.endsWith("/google"))!.key;
+
+    const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false });
+    await target.sync.pass();
+    const targetFile = path.join(target.home, rel);
+    expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-a");
+
+    const restarts: string[] = [];
+    const releaseRuntime = registerProviderLoginRuntime({
+      restartProviderRuntimesWhenIdle: (p) => { restarts.push(p); },
+      notifyChanged: () => {},
+      countInUse: () => 0,
+    });
+    try {
+      writeLogin(target.home, "acct-b", "b@example.test");
+      await target.sync.pass();
+      await target.vault.sync();
+      expect(restarts).toContain(provider);
+
+      const prompt = await target.sync.setOnComputer({ provider, key: keyA, on: true, replace: false });
+      expect(prompt.change?.result).toBe("other_account");
+      expect(prompt.change?.otherAccountUntracked).toBe(false);
+
+      const switched = await target.sync.setOnComputer({ provider, key: keyA, on: true, replace: true });
+      expect(switched.change?.result).toBe("done");
+      expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-a");
+      if (provider === "pi") expect(fs.readFileSync(targetFile, "utf8")).toContain("keep-google-slot");
+    } finally {
+      releaseRuntime();
+    }
+  });
+
+  it("completes finishing switches, un-withholds targets before untracked replacement, and restores after stale rewrites", async () => {
+    const relay = makeRelay();
+    const settings = new Map<string, unknown>();
+    const writeCursor = (homeDir: string, tag: string, email: string, raw?: string) => {
+      const file = path.join(homeDir, ".cursor", "sdk", "auth.json");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, raw ?? JSON.stringify({ apiKey: `key-${tag}`, apiKeyExpiresAtMs: Date.now() + 240 * HOUR, email }));
+      const s = (Date.now() - 10_000) / 1000;
+      fs.utimesSync(file, s, s);
+      return file;
+    };
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
+    writeCursor(owner.home, "acct-b", "b@example.test");
+    await owner.sync.pass();
+    await owner.vault.sync();
+    const keyB = [...relay.rows.values()].find((row) => row.value?.includes("b@example.test"))!.key;
+
+    const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false, settings });
+    const targetFile = writeCursor(target.home, "acct-a", "a@example.test");
+    const ghostA = fs.readFileSync(targetFile, "utf8");
+    await target.sync.pass();
+    await target.vault.sync();
+    const keyA = [...relay.rows.values()].find((row) => row.value?.includes("a@example.test"))!.key;
+
+    // 1. Finishing switch: A still has a pending upload during turnOff, then completes on the next pass.
+    let pendingUpload: string[] = [keyA];
+    const pendingSpy = vi.spyOn(target.vault, "pendingKeys").mockImplementation(() => pendingUpload);
+    const mid = await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: true, replace: true });
+    expect(mid.change?.result).toBe("finishing");
+    pendingUpload = [];
+    pendingSpy.mockRestore();
+    await target.vault.sync();
+    await target.sync.pass();
+    expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
+
+    // 2. Ghost rewrite: dying process from A rewrites A's file; next pass removes it and restores B.
+    writeCursor(target.home, "acct-a", "a@example.test", ghostA);
+    await target.sync.pass();
+    expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
+
+    // 3. Previously withheld target replacing an untracked local login un-withholds & syncs before pre-validation.
+    await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: false });
+    await target.vault.sync();
+    await target.sync.pass();
+    writeCursor(target.home, "local-c", "local@example.test");
+    await target.sync.pass();
+    await target.vault.sync();
+    const keyC = [...relay.rows.values()].find((row) => row.value?.includes("local@example.test"))!.key;
+    await target.sync.remove({ key: keyC });
+    await target.vault.sync();
+    await target.sync.pass();
+    const restoredB = await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: true, replace: true });
+    expect(restoredB.change?.result).toBe("done");
+    expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
   });
 });

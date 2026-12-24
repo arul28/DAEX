@@ -64,6 +64,15 @@ describe("the automation action lookup", () => {
  * up next to do not, and live in `actionPolicy.test.ts`.
  */
 describe("runtime domain services behind the allowlist", () => {
+  it("documents every public device action and checks install arguments before dispatch", () => {
+    for (const domain of ["ios_simulator", "android_emulator"] as const) {
+      for (const action of ADE_ACTION_ALLOWLIST[domain] ?? []) {
+        expect(getAdeActionInputContract(domain, action)?.input, `${domain}.${action}`).toBeTruthy();
+      }
+      expect(getAdeActionInputContract(domain, "installApp")?.publicKeys).toBeDefined();
+    }
+  });
+
 
   it("never lets an action read or write ADE MCP's own account rows", () => {
     // Its vault rows hold the connections' token hashes and the account
@@ -704,12 +713,8 @@ function makeLane(overrides: Partial<LaneSummary> & Pick<LaneSummary, "id" | "na
 describe("runtime lane snapshot actions", () => {
   it("runs lane delete with env teardown and port release in the runtime action domain", async () => {
     const lane = makeLane({ id: "lane-delete", name: "Delete me" });
-    // `buildLaneEnvTeardown` builds a closure whenever the lane resolves an
-    // env-init config at all; this one has a compose stack to bring down.
-    const envInitConfig = {
-      dependencies: ["npm install"],
-      docker: { composePath: "docker-compose.yml" },
-    };
+    // Set up from a lane template alone: no env-init config names its steps, and
+    // the delete must still stop a setup that runs.
     const cleanupLaneEnvironment = vi.fn(async () => undefined);
     const release = vi.fn();
     const deleteLane = vi.fn(async (_args, opts?: { teardownEnv?: () => Promise<void> }) => {
@@ -727,7 +732,7 @@ describe("runtime lane snapshot actions", () => {
         })),
       },
       laneEnvironmentService: {
-        resolveEnvInitConfig: vi.fn(() => envInitConfig),
+        resolveEnvInitConfig: vi.fn(() => undefined),
         cleanupLaneEnvironment,
       },
       portAllocationService: {
@@ -755,7 +760,7 @@ describe("runtime lane snapshot actions", () => {
       { laneId: lane.id, force: true, deleteBranch: false },
       { teardownEnv: expect.any(Function) },
     );
-    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
+    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, undefined);
     expect(release).toHaveBeenCalledWith(lane.id);
   });
 

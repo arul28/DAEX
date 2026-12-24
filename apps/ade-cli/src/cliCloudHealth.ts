@@ -10,7 +10,7 @@
      before the computer woke) or booted cold (it started after).
 
    `--wait` asks for the wake first, then reads again every few seconds until
-   the brain answers or the timeout ends. Nothing here changes the computer
+   the computer accepts work or the timeout ends. Nothing here changes the computer
    except that one wake.
    ────────────────────────────────────────────────────────────────────────── */
 
@@ -32,11 +32,12 @@ export type BootIdentity = {
   pid: number | null;
   brainStartedAt: number | null;
   platform: string | null;
+  workRefusal: string | null;
 };
 
 export type BootKind = "resumed" | "cold" | "unknown";
 
-export type MachineHealthPhase = "ready" | "asleep" | "starting" | "running" | "unreachable" | "refused" | "timed_out";
+export type MachineHealthPhase = "ready" | "asleep" | "starting" | "running" | "signed_out" | "unreachable" | "refused" | "timed_out";
 
 export type MachineHealthReport = {
   machine: { name: string | null; instanceId: string | null; machineKey: string | null; selector: string };
@@ -98,6 +99,7 @@ function readBootIdentity(value: unknown): BootIdentity | null {
     pid: finite(value.pid),
     brainStartedAt: finite(value.brainStartedAt),
     platform: text(value.platform),
+    workRefusal: text(value.workRefusal),
   };
   return identity.pid == null && identity.brainStartedAt == null && identity.version == null ? null : identity;
 }
@@ -136,11 +138,12 @@ function readState(value: unknown): CloudMachineState | null {
 
 /**
  * Where a computer that has not answered yet stands: a cloud computer by its
- * state (one this command woke reads as starting until it answers), a paired
- * machine as unreachable.
+ * state (one this command woke reads as starting until it answers), one that
+ * lost its DAEX sign-in as signed out, a paired machine as unreachable.
  */
 function phaseOf(cloud: Record<string, unknown> | null, state: CloudMachineState | null, source: MachineHealthSource): MachineHealthPhase {
   if (!cloud) return "unreachable";
+  if (cloud.signedOut === true) return "signed_out";
   if (state === "running") return "running";
   if (state === "starting" || source === "cloud-wake") return "starting";
   return "asleep";
@@ -209,6 +212,7 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   const computerOf = (value: Record<string, unknown> | null): Record<string, unknown> | null =>
     isRecord(value?.computer) ? value.computer : null;
   const awakeSinceOf = (value: Record<string, unknown> | null): number | null => finite(computerOf(value)?.awakeSince);
+  const isSignedOut = (value: Record<string, unknown> | null): boolean => value?.signedOut === true;
 
   const stateBefore = stateOf(cloud);
   // Read before the wake when it already runs: the same brain after it means its memory was kept.
@@ -234,6 +238,10 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   });
 
   if (plan.source === "cloud-wake") {
+    // A wake uses credits and doesn't bring its sign-in back.
+    if (stateBefore !== "running" && isSignedOut(cloud)) {
+      return report({ phase: "signed_out", route: { ready: false, error: null }, current: null });
+    }
     if (stateBefore === "running") previous = (await probe(PROBE_TIMEOUT_MS)).identity;
     say(`${label}: ${stateBefore === "running" ? "already awake, checking" : "asking for the wake"}…`);
     if (stateBefore !== "running") wakeAskedAt = now();
@@ -242,12 +250,11 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
       const asked = deps.unwrap(await deps.request("cloud.call", { action: "wake", args: { machine: cloudSelector } }, { timeoutMs: WAKE_CALL_TIMEOUT_MS }));
       answer = isRecord(asked) ? asked : {};
     } catch (error) {
-      // Declined, out of credits, plan mode: the wake's own sentence, in the same report.
-      wake = { message: errorText(error) };
-      return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
+      answer = { ok: false, message: errorText(error) };
     }
     wake = { message: text(answer.message) };
-    if (answer.ok === false) return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
+    // Declined, out of credits, plan mode: the wake's own sentence, in the same report. A lost sign-in is what to fix first.
+    if (answer.ok === false) return report({ phase: isSignedOut(cloud) ? "signed_out" : "refused", route: { ready: false, error: wake.message }, current: null });
     if (wake.message) say(`${label}: ${wake.message}`);
     takeCloud(await readCloud().catch(() => null));
   }
@@ -257,20 +264,28 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   let lastLine: string | null = null;
   for (;;) {
     const state = stateOf(cloud);
-    // A cloud computer that is not running yet has no brain to ask; a paired machine is always asked.
-    const asked = !cloudSource || cloud === null || state === "running" || plan.source === "cloud-wake";
+    // During an update the old brain can still answer. Don't count it as
+    // the new one. Paired machines and older servers may have no Cloud state.
+    const asked = state === null || state === "running";
     // A one-time read gives the brain the whole probe budget; a wait, what is left of it.
     const probed = asked ? await probe(plan.waitMs > 0 ? deadline - now() : PROBE_TIMEOUT_MS) : { ready: false, identity: null, error: null };
-    if (probed.ready) {
+    const refusal = probed.identity?.workRefusal;
+    if (probed.ready && !refusal) {
       const done = report({ phase: "ready", route: { ready: true, error: null }, current: probed.identity });
       if (plan.source === "cloud-wake") say(`${label}: ready (${bootKindWords(done.boot.kind)}) in ${Math.round(done.waitedMs / 1000)}s`);
       return done;
     }
     const phase = phaseOf(cloud, state, plan.source);
+    // It can't answer until it signs in again, so a wait would only run out.
+    if (phase === "signed_out") return report({ phase, route: { ready: false, error: probed.error }, current: null });
     if (now() >= deadline) {
-      return report({ phase: plan.waitMs > 0 ? "timed_out" : phase, route: { ready: false, error: probed.error }, current: null });
+      return report({ phase: plan.waitMs > 0 ? "timed_out" : phase, route: { ready: probed.ready, error: probed.error }, current: probed.identity });
     }
-    const line = phase === "running" ? `${label}: running, waiting for its brain to answer over sync…` : `${label}: ${state ?? phase}…`;
+    const line = refusal
+      ? `${label}: waiting for the computer to accept work…`
+      : phase === "running"
+        ? `${label}: running, waiting for its brain to answer over sync…`
+        : `${label}: ${state ?? phase}…`;
     if (line !== lastLine) say(line);
     lastLine = line;
     await sleep(Math.min(MACHINE_HEALTH_POLL_MS, Math.max(0, deadline - now())));
@@ -318,11 +333,13 @@ export function formatMachineHealth(report: MachineHealthReport, nowMs = Date.no
     const started = current.brainStartedAt != null ? `started ${agoWords(nowMs - current.brainStartedAt)} ago` : null;
     rows.push(`  brain     ${[build || null, started].filter(Boolean).join(" · ")}`);
   }
+  if (current?.workRefusal) rows.push(`  work      ${current.workRefusal}`);
   const previous = report.boot.previous;
   if (previous && current && (previous.pid !== current.pid || previous.version !== current.version)) {
     rows.push(`  before    ${[previous.version ? `v${previous.version}` : null, previous.pid != null ? `pid ${previous.pid}` : null].filter(Boolean).join(" · ")}`);
   }
   rows.push(`  sync      ${report.route.ready ? "answers" : report.route.error ? `no answer: ${report.route.error}` : "not asked (not running)"}`);
+  if (report.phase === "signed_out") rows.push(`  sign-in   lost. Run \`daex cloud sign-in ${report.machine.instanceId ?? report.machine.selector}\`.`);
   if (report.wake?.message && !report.ready) rows.push(`  wake      ${report.wake.message}`);
   return rows.join("\n");
 }

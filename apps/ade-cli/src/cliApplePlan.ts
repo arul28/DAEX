@@ -1,8 +1,14 @@
+import fs from "node:fs";
 import path from "node:path";
+import { CliToolError, isActionRecord } from "./lib/cliActionResult";
+import { isLocalProjectId } from "./services/projects/accountProjectSelector";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
+  APPLE_PLAN_SEVERAL_APPS,
   APPLE_PLAN_WAITING_LINE,
+  ASC_WEB_SESSION_NOTE,
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
   type MobilePlan,
@@ -20,6 +26,7 @@ import { quoteShellArg } from "../../desktop/src/shared/shell";
 export type ApplePlanParsedArgs = {
   intent: MobilePlanIntent;
   ask: boolean;
+  targetPreference?: string;
   path: string | null;
   projectRoot?: string;
   laneId: string | null;
@@ -27,6 +34,8 @@ export type ApplePlanParsedArgs = {
   timeoutMs: number | null;
   /** The person asked to change a remembered choice: show the card again. */
   change: boolean;
+  /** What the agent wants the device for, shown on the card. */
+  why: string | null;
   help: boolean;
 };
 
@@ -39,13 +48,15 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--project-root",
   "--root",
   "--machine",
+  "--target",
   "-m",
   "--machine-project",
   "--timeout-ms",
+  "--why",
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--change", "--here", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--change", "--why", "--here", "--target", "--machine", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -59,16 +70,19 @@ export function applePlanHelpText(): string {
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick.",
     "                    A remembered choice (\"Use this next time\") runs without a card; the chat shows a receipt",
     "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
+    '  --why "<text>"    What you need it for, in a few plain words. The person reads it on the card',
+    "  --target <machine|here>  Preview or test on a named Mac or here (alias --machine).",
+    "                    The person's pick wins over it. Without one, another computer or credits ask first.",
     "  --here            Accepted: a plan always runs on this computer",
-    "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --path <dir>      The app folder. With several apps in the repository, choose the one your task is about",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
     "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
     "                    Run from an app folder outside the lane, the plan uses that folder.",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 90000 = 90 seconds). The card stays",
-    "                    open either way. With no answer by then: pick nothing and end your turn with",
-    "                    one short line; the person's pick arrives in the chat as a message",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 25 seconds for preview and test, 90 for",
+    "                    the others). The card stays open either way. With no answer by then: pick nothing,",
+    "                    carry on with other work, and the person's pick arrives in the chat by itself",
     "  --json | --text   Machine-readable MobilePlan JSON or compact human summary (one, not both)",
     "",
     "Exit codes:",
@@ -101,36 +115,17 @@ export function isApplePlanCommand(command: readonly string[]): boolean {
     // A share preview is a read-only plan as well. Refuse explicit machine
     // selection before device routing can strip it or wake a remote host.
     if (verb !== "plan" && !(verb === "share" && rest.includes("--dry-run"))) return false;
-    const override = rest.find((arg) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(arg));
+    const override = rest.find((arg) => /^(?:--machine-project|-m|--all-machines)(?:=|$)/.test(arg)
+      || (verb !== "plan" && /^--machine(?:=|$)/.test(arg)));
     if (override) throw new Error(`Apple ${verb === "plan" ? "plan" : "share preview"} runs here. Omit ${override.split("=")[0]}.`);
     return true;
   }
   return false;
 }
 
-/**
- * Strips any trailing `--machine <val>` / `--machine=<val>` / `--all-machines`
- * flags from a `daex apple plan` / `daex expo plan` command so a second
- * targeting pass can never forward `plan` to or wake a sleeping cloud computer.
- */
+/** Keep the plan local. The global machine router must never see a planner preference. */
 export function stripApplePlanMachineFlags(command: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < command.length; i += 1) {
-    const token = command[i]!;
-    if (token === "--") {
-      out.push(...command.slice(i));
-      break;
-    }
-    if (token === "--machine" || token === "-m") {
-      i += 1;
-      continue;
-    }
-    if (token.startsWith("--machine=") || token === "--all-machines") {
-      continue;
-    }
-    out.push(token);
-  }
-  return out;
+  return command.map((arg) => arg.replace(/^--machine(?==|$)/, "--target"));
 }
 
 /**
@@ -160,6 +155,7 @@ export function parseApplePlanArgs(
 ): ApplePlanParsedArgs {
   let intent: MobilePlanIntent | null = null;
   let ask = false;
+  let targetPreference: string | undefined;
   let appPath: string | null = null;
   let projectRoot: string | undefined;
   let explicitLane = false;
@@ -167,6 +163,7 @@ export function parseApplePlanArgs(
   let planId: string | null = null;
   let timeoutMs: number | null = null;
   let change = false;
+  let why: string | null = null;
   let help = false;
 
   const takeValue = (args: readonly string[], idx: number, flag: string): { value: string; nextIdx: number } => {
@@ -197,16 +194,36 @@ export function parseApplePlanArgs(
       change = true;
       continue;
     }
+    if (token === "--why" || token.startsWith("--why=")) {
+      const taken = takeValue(rawArgs, i, token);
+      why = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
+    }
     // Output flags belong to the CLI, which reads them itself: never "unknown" here.
     if (token === "--text" || token === "--json") continue;
     // A plan always runs on this computer, so `--here` (an action's "use this
     // computer once") is accepted and changes nothing.
     if (token === "--here") continue;
+    if (/^--(?:target|machine)(?:=|$)/.test(token)) {
+      if (targetPreference) throw new Error("Pass one --target or --machine.");
+      const taken = takeValue(rawArgs, i, token);
+      targetPreference = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
+    }
     // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
     if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
       const taken = takeValue(rawArgs, i, token);
       projectRoot = taken.value.trim();
+      // A --machine alias can bypass the outer CLI's local ID lookup. Plans
+      // always use this machine's registry, including moves and folder precedence.
+      if (isLocalProjectId(projectRoot) && !fs.existsSync(resolveCliPathArg(projectRoot))) {
+        const record = new ProjectRegistry().getFollowingMoves(projectRoot);
+        if (!record) throw new Error(`No local project or folder named ${projectRoot}. Run ${BRAND.CLI} projects list to see project IDs.`);
+        projectRoot = record.rootPath;
+      }
       i = taken.nextIdx;
       continue;
     }
@@ -241,6 +258,9 @@ export function parseApplePlanArgs(
       i = taken.nextIdx;
       continue;
     }
+    if (/^--configuration(?:=|$)/.test(token)) {
+      throw new Error("Apple plans do not select a build configuration. Use daex apple launch --configuration <Debug|Release>.");
+    }
     if (token.startsWith("-")) {
       const name = token.split("=")[0]!;
       const near = nearestFlag(name, PLAN_FLAGS);
@@ -248,6 +268,11 @@ export function parseApplePlanArgs(
     }
     const lower = token.toLowerCase();
     if (!intent) {
+      if (lower === "run" || lower === "launch") {
+        process.stderr.write(`daex apple plan ${lower} is an alias. Use preview: daex apple plan preview\n`);
+        intent = "preview";
+        continue;
+      }
       if (!isMobilePlanIntent(lower)) {
         const near = nearestFlag(lower, MOBILE_PLAN_INTENTS);
         throw new Error(`Unknown plan intent '${token}'.${near ? ` Did you mean ${near}?` : ""} Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
@@ -263,15 +288,20 @@ export function parseApplePlanArgs(
     }
   }
 
+  if (targetPreference && intent && intent !== "preview" && intent !== "test") {
+    throw new Error("--target and --machine select a simulator for preview or test only.");
+  }
   return {
     intent: intent ?? "preview",
-    ask,
+    ask: ask || Boolean(targetPreference),
+    ...(targetPreference ? { targetPreference } : {}),
     path: appPath,
     ...(projectRoot ? { projectRoot } : {}),
     laneId,
     planId,
     timeoutMs,
     change,
+    why,
     help,
   };
 }
@@ -284,14 +314,26 @@ function formatArgv(argv: readonly string[]): string {
 
 const CHOSEN_SOURCE_NOTES: Partial<Record<string, string>> = {
   "user-card": " (the person picked this on the card)",
-  "saved-pref": " (the person's remembered choice; the chat shows it)",
+  "saved-pref": " (the person's saved pick; the chat shows it)",
   auto: " (the free, ready choice; the chat shows it with Change)",
 };
+
+/** Preview and test ask where iPhone work runs (`services/devicePicks`), not which route to take. */
+const isDeviceIntent = (intent: MobilePlanIntent | undefined): boolean => intent === "preview" || intent === "test";
 
 export function formatApplePlanText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return String(raw ?? "");
   const plan = raw as Partial<MobilePlan>;
   const lines: string[] = [];
+
+  // Several apps, none named: a choice for the agent, not a failure and not a question for the person.
+  if (plan.block?.code === APPLE_PLAN_SEVERAL_APPS) {
+    lines.push(`[CHOOSE APP] ${plan.intent ?? "preview"}`, plan.why ?? plan.block.message, ...plan.block.nextSteps, "");
+    for (const option of plan.options ?? []) {
+      lines.push(`  ${option.subtitle}`, ...option.steps.map((step) => `  $ ${formatArgv(step.argv)}`));
+    }
+    return lines.join("\n");
+  }
 
   if (plan.stale?.code === "plan_stale") {
     lines.push(`Plan stale (${plan.stale.requestedPlanId}): ${plan.stale.message}`);
@@ -304,6 +346,8 @@ export function formatApplePlanText(raw: unknown): string {
     lines.push(`Planning on ${host.machineName || host.machineKey || "this machine"} · ${app.root ?? "No project"}`);
   }
   if (plan.why) lines.push(plan.why);
+
+  if (plan.intent === "ship") lines.push(ASC_WEB_SESSION_NOTE);
 
   if (plan.block) {
     lines.push("");
@@ -320,7 +364,10 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (plan.answerWait) {
     lines.push("");
-    if (plan.answerWait.state === "waiting") {
+    if (isDeviceIntent(plan.intent) && plan.answerWait.message) {
+      // The card holds device work only: its own words say what to do meanwhile.
+      lines.push(plan.answerWait.message);
+    } else if (plan.answerWait.state === "waiting") {
       // The choice is the person's: nothing is taken for them, free or paid.
       lines.push("Waiting for the person's answer. The card stays open in the chat; nothing ran.");
       lines.push("Pick nothing and open no other card. End your turn now with one short line:");
@@ -334,7 +381,7 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (plan.chosen?.declined) {
     lines.push("");
-    lines.push("The person chose Not now. Nothing ran.");
+    lines.push(isDeviceIntent(plan.intent) && plan.why ? plan.why : "The person chose Not now. Nothing ran.");
     return lines.join("\n");
   }
 
@@ -391,11 +438,20 @@ export function formatApplePlanText(raw: unknown): string {
 }
 
 /** 3 while the card has no answer (still open, or closed unanswered): never the same as a refusal. */
-export function applePlanExitCode(raw: unknown): number {
+export function applePlanExitCode(this: { steps: readonly { params?: unknown }[] } | void, raw: unknown): number {
   const value = raw && typeof raw === "object" && "result" in raw && !("planId" in raw)
     ? (raw as { result: unknown }).result : raw;
   const inner = value && typeof value === "object" && "result" in value && !("planId" in value)
     ? (value as { result: unknown }).result : value;
+  // The full CLI calls this on the execution plan before returning either
+  // JSON or text. A compatible older brain can ignore a new request field
+  // and return a previously authorized paid choice. Never print those steps.
+  const params = this?.steps[0]?.params;
+  const call = isActionRecord(params) ? params.arguments : null;
+  const requested = isActionRecord(call) && isActionRecord(call.args) ? call.args.targetPreference : null;
+  if (requested && (!isActionRecord(inner) || inner.targetPreference !== requested)) {
+    throw new CliToolError("The Apple planner did not confirm this target. Update the planning machine before using --target or --machine.", {});
+  }
   return inner && typeof inner === "object" && (inner as Partial<MobilePlan>).answerWait ? 3 : 0;
 }
 
@@ -417,6 +473,7 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
   return {
     intent: parsedPlan.intent,
     ask: parsedPlan.ask,
+    ...(parsedPlan.targetPreference ? { targetPreference: parsedPlan.targetPreference } : {}),
     ...(appPath ? { path: appPath } : {}),
     ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
     ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
@@ -424,5 +481,6 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
     ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
     ...(parsedPlan.change ? { change: true } : {}),
+    ...(parsedPlan.why ? { why: parsedPlan.why } : {}),
   };
 }

@@ -1,4 +1,4 @@
-import { isSubagentPlaceholderSummary } from "./chatSubagents";
+import { isSubagentPlaceholderSummary, isSubagentStandbySummary } from "./chatSubagents";
 import type { AgentChatStopSource } from "./types";
 
 /**
@@ -68,6 +68,8 @@ export function deriveOrphanChildChatState(
 export type OrphanSubagentRow = {
   name: string;
   summary?: string | null;
+  /** True when the row was a persistent swarm/team worker already parked idle. */
+  standby?: boolean;
 };
 
 export type OrphanStopAttribution = {
@@ -86,6 +88,7 @@ export type OrphanSubagentTerminal = {
 
 /** The copy a finished-but-never-closed delegate row gets. */
 export const ORPHAN_SUBAGENT_REPORT_LANDED_SUMMARY = "Finished (report landed)";
+export const ORPHAN_SUBAGENT_STANDBY_SUMMARY = "Finished (standing by)";
 export const ORPHAN_SUBAGENT_NO_REPORT_SUMMARY = "Stopped: the subagent chat went idle without a report";
 export const ORPHAN_SUBAGENT_CHAT_ENDED_SUMMARY = "Stopped: the subagent chat ended";
 export const ORPHAN_SUBAGENT_CHAT_MISSING_SUMMARY = "Stopped: the subagent chat is gone";
@@ -135,6 +138,13 @@ export function decideOrphanSubagentTerminal(args: {
   });
 
   if (childState == null) {
+    if (row.standby === true) {
+      const report = reportedSummary(row);
+      const summary = report && !isSubagentStandbySummary(report)
+        ? report
+        : ORPHAN_SUBAGENT_STANDBY_SUMMARY;
+      return { status: "completed", summary, finalSummary: summary };
+    }
     return stopped(reportedSummary(row) ?? `Stopped: ${attribution.stopReason}`);
   }
   if (childState === "failed") {

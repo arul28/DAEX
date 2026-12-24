@@ -42,6 +42,8 @@ export type GithubDirectStateContext = {
   changesUseOtherSignIn?: "gh" | "token" | null;
   /** What the list shows, for the body text. Defaults to "pull requests". */
   items?: GithubDirectItems;
+  /** Account opted into GitHub CLI only: omit GitHub App OAuth / install CTAs. */
+  cliOnly?: boolean;
 };
 
 const repoLabel = (ctx: GithubDirectStateContext): string =>
@@ -78,6 +80,27 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
     epochMs != null && context.formatTime ? context.formatTime(epochMs) : null;
   const kind: GithubDirectErrorKind = error.kind;
   const items = context.items ?? "pull requests";
+  if (
+    context.cliOnly
+    && (kind === "sign_in_expired"
+      || kind === "app_not_installed"
+      || kind === "rights_not_accepted"
+      || kind === "repo_not_reachable"
+      || (kind === "not_connected" && error.reason !== "signed_out"))
+  ) {
+    const repoSuffix = kind === "app_not_installed"
+      || kind === "rights_not_accepted"
+      || kind === "repo_not_reachable"
+      ? ` for ${repoLabel(context)}`
+      : ", or change this in Settings › GitHub";
+    const verb = kind === "rights_not_accepted" ? "work with" : "view";
+    return {
+      title: "GitHub CLI only is enabled",
+      body: `Open ${BRAND.NAME} on a computer signed in with GitHub CLI to ${verb} ${items}${repoSuffix}.`,
+      primary: null,
+      secondary: null,
+    };
+  }
   switch (kind) {
     case "not_connected":
       if (error.reason === "signed_out") {
@@ -92,7 +115,7 @@ export function githubDirectStateCopy(error: GithubDirectError, ctx: GithubDirec
         title: "Connect GitHub",
         body: `Connect GitHub to see ${items} and push from any device.`,
         primary: { label: "Connect GitHub", kind: "connect" },
-        secondary: { label: "Or paste a token", kind: "link", url: GITHUB_FINE_GRAINED_TOKEN_NEW_URL },
+        secondary: null,
       };
     case "sign_in_expired":
       return {

@@ -1,12 +1,12 @@
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { SponsoredTerminalViewer } from "../chat/sponsored/SponsoredTerminalViewer";
-import { lazy, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { STANDARD_EASE } from "../../lib/motion";
-import { previewRowsFromTranscript, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
+import { previewRowsFromTranscript, transcriptMovesCursor, transcriptUsesAlternateScreen } from "./terminalPreviewRows";
 import {
   ArrowClockwise,
   ArrowUp,
@@ -30,7 +30,6 @@ import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type Work
 import { findGridSetForSession } from "../../lib/workGrid";
 import type { DropEdge } from "../ui/paneTreeOps";
 import { WorkGridView, SingleSessionGridDropZone } from "./WorkGridView";
-import { fgTint } from "../lanes/laneDesignTokens";
 
 const EMPTY_GRID_SETS: WorkGridSet[] = [];
 /** The new-chat page's own right-click entry, above the background's. */
@@ -41,7 +40,6 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { useStableBinding } from "../../state/laneMachineRouting";
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
-import { ToolLogo } from "./ToolLogos";
 import { AgentChatPane, type AgentChatPaneComposerHandle, type AgentChatSessionCreatedOptions } from "../chat/AgentChatPane";
 const SavedTerminalCopyView = lazy(() =>
   import("./SavedTerminalCopy").then((m) => ({ default: m.SavedTerminalCopyView })),
@@ -67,7 +65,6 @@ import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chat
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
-import { SessionCloudLaneButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CliActionsScope, CliActionsSidePane, CliActionsToggle, CliPromptSlot } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
 import { CliInputModeToggle, WorkCliInputBox } from "./WorkCliInputBox";
@@ -78,8 +75,8 @@ import {
   useCliInputMode,
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
-import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
-import { sameMapContents, useStableIdentity } from "../../lib/stableIdentity";
+import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls } from "../../lib/sessions";
+import { memoWithLatestHandlers, sameMapContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import {
   launchProfileForTerminalSession,
@@ -91,9 +88,10 @@ import {
 } from "./cliLaunch";
 import type {
   ExternalSessionImportResult,
-  ExternalSessionSource,
   ExternalSessionSummary,
+  ImportedSessionOwner,
 } from "./importSessions/contract";
+import { ShellAgentSessions, type ShellAgentSessionsProps } from "./importSessions/ShellAgentSessions";
 import { useWorkLaneContextMenu } from "./useWorkLaneContextMenu";
 import { copyLaunchPromptToClipboard } from "../../lib/launchPromptClipboard";
 import { useSentPromptHistory } from "../chat/chatPromptHistory";
@@ -301,14 +299,16 @@ function snapshotLooksLikeTui(rows: TerminalSnapshotRow[]): boolean {
 const ENDED_PREVIEW_MAX_ROWS = 400;
 
 /**
- * A full-screen CLI that exited left only the normal screen behind, and its
- * raw transcript is cursor moves with the spaces left out: play it into an
- * off-screen terminal to show the rows it drew.
+ * A CLI that exited can leave no useful screen behind, and its raw transcript
+ * is cursor moves with the spaces left out: play it into an off-screen
+ * terminal to show the rows it drew. Moves inside a plain shell need the
+ * shell's own size; at another width they write over each other.
  */
 function previewNeedsReplay(preview: ChatTerminalPreviewResult | null): boolean {
-  return preview != null
-    && !previewShowsSnapshot(preview)
-    && transcriptUsesAlternateScreen(preview.transcript ?? "");
+  if (preview == null || previewShowsSnapshot(preview)) return false;
+  const transcript = preview.transcript ?? "";
+  return transcriptUsesAlternateScreen(transcript)
+    || (Boolean(preview.snapshot?.cols) && transcriptMovesCursor(transcript));
 }
 
 /** Whether the ended pane shows the machine's stored screen rows. */
@@ -318,6 +318,19 @@ function previewShowsSnapshot(preview: ChatTerminalPreviewResult | null): boolea
     preview?.session?.status === "running"
     || !preview?.transcript
     || snapshotLooksLikeTui(rows)
+  );
+}
+
+/**
+ * The saved output of an ended terminal. It opens at its end, where the work
+ * stopped, and stays there when something below it appears: a reversed column
+ * keeps its scroll position from the bottom.
+ */
+function EndedOutput({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col-reverse overflow-auto rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
+      <div className="mb-auto">{children}</div>
+    </div>
   );
 }
 
@@ -344,7 +357,7 @@ function TerminalSnapshotTranscript({ rows }: { rows: TerminalSnapshotRow[] }) {
   })), [rows]);
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
+    <EndedOutput>
       {renderedRows.map((row) => (
         <div key={row.key} className="min-h-[1.25em] whitespace-pre">
           {row.runs.map(({ item: run, key }) => (
@@ -354,7 +367,7 @@ function TerminalSnapshotTranscript({ rows }: { rows: TerminalSnapshotRow[] }) {
           ))}
         </div>
       ))}
-    </div>
+    </EndedOutput>
   );
 }
 
@@ -682,6 +695,8 @@ function ClosedCliSessionSurface({
   onContextMenu,
   onContinue,
   onResume,
+  onImportedSession,
+  onOpenExistingImportedSession,
   onToggleToolsPane,
   toolsPaneOpen,
   onOpenFullView,
@@ -690,6 +705,8 @@ function ClosedCliSessionSurface({
   lanes: LaneSummary[];
   runtimePin?: OpenProjectBinding | null;
   layoutVariant: "standard" | "grid-tile";
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onOpenFullView?: () => void;
   onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
   onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
@@ -811,9 +828,9 @@ function ClosedCliSessionSurface({
           // The rows are on their way: no flash of the raw transcript first.
           <div className="flex-1" />
         ) : (
-          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words rounded-md border border-fg/[0.06] bg-black/20 p-3 font-mono text-[11px] leading-relaxed text-fg/75">
-            {transcriptText}
-          </pre>
+          <EndedOutput>
+            <pre className="whitespace-pre-wrap break-words font-mono">{transcriptText}</pre>
+          </EndedOutput>
         )}
         {showComposer ? (
           <WorkCliContinuationComposer
@@ -821,6 +838,15 @@ function ClosedCliSessionSurface({
             session={session}
             runtimePin={runtimePin}
             onContinue={onContinue}
+          />
+        ) : null}
+        {!isAgentCliSession(session) && stableBinding && onImportedSession ? (
+          <ShellAgentSessions
+            key={session.id}
+            shell={session}
+            stablePin={stableBinding}
+            onImported={onImportedSession}
+            onOpenExisting={onOpenExistingImportedSession}
           />
         ) : null}
         {agentCli && layoutVariant !== "grid-tile" ? <CliActionsSidePane /> : null}
@@ -945,7 +971,7 @@ function CliSessionSurface({
  * below the owner's minimum; then that machine's update panel instead. A
  * session on the tab's machine has no pin, so the tab's binding decides.
  */
-export function SessionSurface(props: ComponentProps<typeof SessionSurfaceBody>) {
+function SessionSurfaceUnmemoized(props: ComponentProps<typeof SessionSurfaceBody>) {
   const boundBinding = useAppStore((state) => state.projectBinding);
   return (
     <RemoteMachineUpdateGate binding={props.runtimePin ?? boundBinding}>
@@ -954,7 +980,9 @@ export function SessionSurface(props: ComponentProps<typeof SessionSurfaceBody>)
   );
 }
 
-function SessionSurfaceBody({
+export const SessionSurface = memoWithLatestHandlers(SessionSurfaceUnmemoized);
+
+const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   session,
   sessionTitleById,
   lanes,
@@ -969,6 +997,8 @@ function SessionSurfaceBody({
   onStopRunningSession,
   stopping = false,
   onOpenChatSession,
+  onImportedSession,
+  onOpenExistingImportedSession,
   onContinueCliSession,
   onResumeCliSession,
   onToggleToolsPane,
@@ -998,6 +1028,8 @@ function SessionSurfaceBody({
   onStopRunningSession?: (session: TerminalSessionSummary) => void;
   stopping?: boolean;
   onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
   onContinueCliSession?: (
     session: TerminalSessionSummary,
     text: string,
@@ -1114,81 +1146,25 @@ function SessionSurfaceBody({
     );
   }
 
-  if (isAgentCliSession(session)) {
-    return (
-      <ClosedCliSessionSurface
-        session={session}
-        lanes={lanes}
-        runtimePin={runtimePin}
-        layoutVariant={layoutVariant}
-        onInfoClick={onInfoClick}
-        onContextMenu={onContextMenu}
-        onContinue={onContinueCliSession}
-        onResume={onResumeCliSession}
-        onToggleToolsPane={onToggleToolsPane}
-        toolsPaneOpen={toolsPaneOpen}
-        onOpenFullView={onOpenFullView}
-      />
-    );
-  }
-
-  const label = primarySessionLabel(session);
-  const toolLabel = session.toolType ? formatToolTypeLabel(session.toolType) : null;
-  const rawSummary = session.summary?.trim() || session.goal?.trim() || null;
-  // Don't show summary if it just repeats the title
-  const summary = rawSummary && rawSummary !== label && !rawSummary.startsWith(label) ? rawSummary : null;
-  const endedTime = session.endedAt
-    ? new Date(session.endedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-    : null;
-  const exitLabel = terminalExitLabel(session.exitCode);
-
+  // An ended shell too: its saved output, and the agent sessions that ran in it.
   return (
-    <div
-      className="flex h-full w-full items-center justify-center px-6"
-      style={{
-        background: `radial-gradient(circle at top, ${fgTint(5)} 0%, transparent 42%), var(--color-card)`,
-      }}
-    >
-      <div className="ade-liquid-glass-menu flex w-full max-w-md flex-col gap-4 rounded-lg px-5 py-5">
-        {/* Header: tool logo + session name */}
-        <div className="flex items-start gap-3">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md" style={{ background: fgTint(5) }}>
-            <ToolLogo toolType={session.toolType} size={16} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium text-fg">{label}</div>
-            <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted-fg/70">
-              {toolLabel && <span>{toolLabel}</span>}
-              {toolLabel && endedTime && <span>·</span>}
-              {endedTime && <span>Ended {endedTime}</span>}
-              {exitLabel && (
-                <>
-                  <span>·</span>
-                  <span className={stoppedBySignal(session.exitCode) ? "text-amber-300" : "text-red-400"}>{exitLabel}</span>
-                </>
-              )}
-            </div>
-          </div>
-          {/* The lane's cloud button, as a live session's header has it. */}
-          <SessionCloudLaneButton session={session} runtimePin={runtimePin ?? null} />
-        </div>
-
-        {/* Summary */}
-        {summary && (
-          <div className="text-[12px] leading-relaxed text-muted-fg">
-            {summary.length > 300 ? `${summary.slice(0, 300).trimEnd()}…` : summary}
-          </div>
-        )}
-
-        {/* Session ID */}
-        <div className="flex items-center gap-2 text-[10px] text-muted-fg/50">
-          <span className="font-mono">{session.id}</span>
-        </div>
-
-      </div>
-    </div>
+    <ClosedCliSessionSurface
+      session={session}
+      lanes={lanes}
+      runtimePin={runtimePin}
+      layoutVariant={layoutVariant}
+      onInfoClick={onInfoClick}
+      onContextMenu={onContextMenu}
+      onContinue={onContinueCliSession}
+      onResume={onResumeCliSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
+      onToggleToolsPane={onToggleToolsPane}
+      toolsPaneOpen={toolsPaneOpen}
+      onOpenFullView={onOpenFullView}
+    />
   );
-}
+});
 
 const WORK_AREA_MODE_TRANSITION = { duration: 0.16, ease: STANDARD_EASE } as const;
 const WORK_AREA_DOCK_TRANSITION = { duration: 0 } as const;
@@ -1297,7 +1273,232 @@ function WorkAreaModeLayer({ dock, children }: { dock: boolean; children: React.
   );
 }
 
-export function WorkViewArea({
+const GridSessionTile = memoWithLatestHandlers(function GridSessionTile({
+  session,
+  sessionTitleById,
+  lanes,
+  isActive,
+  pageActive,
+  runtimePin,
+  stopping,
+  workSidebarOpen,
+  hasWorkSidebarToggle,
+  onToggleToolsForSession,
+  onInfoClick,
+  onContextMenu,
+  onStopRunningSession,
+  onOpenChatSession,
+  onImportedSession,
+  onOpenExistingImportedSession,
+  onContinueCliSession,
+  onResumeCliSession,
+  onToggleTerminalPane,
+  onOpenTerminalPane,
+  terminalPaneOpen,
+}: {
+  session: TerminalSessionSummary;
+  sessionTitleById: ReadonlyMap<string, string>;
+  lanes: LaneSummary[];
+  isActive: boolean;
+  pageActive: boolean;
+  runtimePin: OpenProjectBinding | null | undefined;
+  stopping: boolean;
+  workSidebarOpen: boolean;
+  hasWorkSidebarToggle: boolean;
+  onToggleToolsForSession: (sessionId: string) => void;
+  onInfoClick?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
+  onContextMenu?: (session: TerminalSessionSummary, event: React.MouseEvent<HTMLElement>) => void;
+  onStopRunningSession?: (session: TerminalSessionSummary) => void;
+  onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
+  onImportedSession?: ShellAgentSessionsProps["onImported"];
+  onOpenExistingImportedSession?: ShellAgentSessionsProps["onOpenExisting"];
+  onContinueCliSession?: (
+    session: TerminalSessionSummary,
+    text: string,
+    launch: TerminalResumeLaunchConfig | null,
+  ) => Promise<void> | void;
+  onResumeCliSession?: (session: TerminalSessionSummary) => Promise<void> | void;
+  onToggleTerminalPane?: () => void;
+  onOpenTerminalPane?: () => void;
+  terminalPaneOpen?: boolean;
+}) {
+  const handleToggleTools = useCallback(() => {
+    onToggleToolsForSession(session.id);
+  }, [onToggleToolsForSession, session.id]);
+
+  return (
+    <SessionSurface
+      session={session}
+      sessionTitleById={sessionTitleById}
+      lanes={lanes}
+      isActive={isActive}
+      pageActive={pageActive}
+      runtimePin={runtimePin}
+      shouldAutofocus={isActive}
+      terminalVisible
+      onInfoClick={onInfoClick}
+      onContextMenu={onContextMenu}
+      onStopRunningSession={onStopRunningSession}
+      stopping={stopping}
+      onOpenChatSession={onOpenChatSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
+      onContinueCliSession={onContinueCliSession}
+      onResumeCliSession={onResumeCliSession}
+      onToggleToolsPane={hasWorkSidebarToggle ? handleToggleTools : undefined}
+      toolsPaneOpen={workSidebarOpen && isActive}
+      onToggleTerminalPane={onToggleTerminalPane}
+      onOpenTerminalPane={onOpenTerminalPane}
+      terminalPaneOpen={terminalPaneOpen}
+    />
+  );
+});
+
+type ParkedDraftLayerProps = {
+  parked: boolean;
+  draftLayerActive: boolean;
+  draftRootRef: RefObject<HTMLDivElement>;
+  draftBoxRef: RefObject<AgentChatPaneComposerHandle>;
+  draftBackgroundMenuOnContextMenu: MouseEventHandler<HTMLDivElement>;
+  draftBackgroundMenuNode: ReactNode;
+  claimDraftWhileChatLoads: (() => void) | undefined;
+  lanes: LaneSummary[];
+  theme: ReturnType<typeof useAppStore.getState>["theme"];
+  draftKind: WorkDraftKind;
+  draftLaneId: string | null;
+  draftMachineId: string | null;
+  draftContextTargetId: string | null;
+  projectKey: string | null;
+  navigate: ReturnType<typeof useNavigate>;
+  onShowDraftKind: (kind: WorkDraftKind) => void;
+  onSelectItem: (id: string) => void;
+  onGoToLane?: (laneId: string) => void;
+  onOpenChatSession: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
+  onLaunchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
+  showChatDraft: () => void;
+  onImportedSession?: (
+    summary: ExternalSessionSummary,
+    result: ExternalSessionImportResult,
+    source?: ImportedSessionOwner,
+  ) => void;
+  onOpenExistingImportedSession?: (
+    ref: { kind: "chat" | "cli"; sessionId: string },
+    source?: ImportedSessionOwner,
+  ) => void;
+  onDraftLaneChange?: (laneId: string) => void;
+  onDraftMachineChange?: (machineId: string | null) => void;
+  initialLinearIssueContext?: LaneLinearIssue | null;
+  initialLinearIssueContextSource?: "manual" | "lane_link";
+  initialModelId?: string | null;
+  onInitialLinearIssueContextConsumed?: () => void;
+  suppressDraftLaunchNavigation?: boolean;
+};
+
+const ParkedDraftLayer = memo(
+  function ParkedDraftLayerBody(props: ParkedDraftLayerProps) {
+    const {
+      draftLayerActive,
+      draftRootRef,
+      draftBoxRef,
+      draftBackgroundMenuOnContextMenu,
+      draftBackgroundMenuNode,
+      claimDraftWhileChatLoads,
+      lanes,
+      theme,
+      draftKind,
+      draftLaneId,
+      draftMachineId,
+      draftContextTargetId,
+      projectKey,
+      navigate,
+      onShowDraftKind,
+      onSelectItem,
+      onGoToLane,
+      onOpenChatSession,
+      onLaunchPtySession,
+      showChatDraft,
+      onImportedSession,
+      onOpenExistingImportedSession,
+      onDraftLaneChange,
+      onDraftMachineChange,
+      initialLinearIssueContext,
+      initialLinearIssueContextSource,
+      initialModelId,
+      onInitialLinearIssueContextConsumed,
+      suppressDraftLaunchNavigation,
+    } = props;
+
+    return (
+      <div
+        className="relative flex h-full min-h-0 flex-col overflow-hidden"
+        ref={draftRootRef}
+        data-work-draft-surface=""
+        onContextMenu={draftBackgroundMenuOnContextMenu}
+        onInputCapture={claimDraftWhileChatLoads}
+        onCompositionStartCapture={claimDraftWhileChatLoads}
+      >
+        {draftBackgroundMenuNode}
+        <ProjectDashboardSurface
+          pageActive={draftLayerActive}
+          lanes={lanes}
+          draftBoxRef={draftBoxRef}
+          backdrop={
+            /* The new chat pane is part of the window gradient, so the top bar above
+               flows into it with no seam. */
+            <WorkToolPickerBackdrop theme={theme} playing={draftLayerActive} field="window" />
+          }
+          startSwitch={
+            <StartModeSwitch
+              mode={draftKind}
+              visible={draftLayerActive}
+              onPickDraft={onShowDraftKind}
+              onPickScout={(route, hasScout) => {
+                // Only glide the composer when opening an existing project CTO chat;
+                // a separate scout on `/bots` or the uncreated setup view navigates directly.
+                if (route !== "/cto" || !hasScout) navigate(route);
+                else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
+              }}
+            />
+          }
+          onSelectSessionId={onSelectItem}
+          onSelectLaneId={onGoToLane}
+          renderStartSurface={({ aboveComposer, inline }) => (
+            <WorkStartSurface
+              draftKind={draftKind}
+              draftLaneId={draftLaneId}
+              draftMachineId={draftMachineId}
+              draftContextTargetId={draftContextTargetId}
+              lanes={lanes}
+              onOpenChatSession={onOpenChatSession}
+              onLaunchPtySession={onLaunchPtySession}
+              onShowChatDraft={showChatDraft}
+              onImportedSession={onImportedSession}
+              onOpenExistingImportedSession={onOpenExistingImportedSession}
+              onDraftLaneChange={onDraftLaneChange}
+              onDraftMachineChange={onDraftMachineChange}
+              initialLinearIssueContext={initialLinearIssueContext}
+              initialLinearIssueContextSource={initialLinearIssueContextSource}
+              initialModelId={initialModelId}
+              onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
+              suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
+              composerHandleRef={draftBoxRef}
+              aboveComposer={aboveComposer}
+              inline={inline}
+              isTileActive={draftLayerActive}
+              isTileVisible={draftLayerActive}
+            />
+          )}
+        />
+      </div>
+    );
+  },
+  // While the draft layer stays parked behind an open chat or grid, freeze all
+  // prop churn so sidebar session ticks never re-render the hidden draft pane.
+  (prev, next) =>
+    prev.parked && next.parked && !prev.draftLayerActive && !next.draftLayerActive,
+);
+
+function WorkViewAreaUnmemoized({
   pageActive = true,
   lanes,
   sessions,
@@ -1359,11 +1560,11 @@ export function WorkViewArea({
   onImportedSession?: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onOpenExistingImportedSession?: (
     ref: { kind: "chat" | "cli"; sessionId: string },
-    source?: ExternalSessionSource,
+    source?: ImportedSessionOwner,
   ) => void;
   onDraftLaneChange?: (laneId: string) => void;
   onDraftMachineChange?: (machineId: string | null) => void;
@@ -1460,8 +1661,13 @@ export function WorkViewArea({
   // machine reconnects its rows leave the list; the open chat stays open
   // instead of the view jumping to another chat or to the new chat draft.
   const heldActiveSessionRef = useRef<{ session: TerminalSessionSummary; pin: OpenProjectBinding | null } | null>(null);
-  if (listedActiveSession && heldActiveSessionRef.current?.session !== listedActiveSession) {
-    heldActiveSessionRef.current = { session: listedActiveSession, pin: resolveSessionRuntimePin?.(listedActiveSession) ?? null };
+  const listedActivePin = listedActiveSession ? resolveSessionRuntimePin?.(listedActiveSession) ?? null : null;
+  if (
+    listedActiveSession
+    && (heldActiveSessionRef.current?.session !== listedActiveSession
+      || heldActiveSessionRef.current?.pin?.key !== listedActivePin?.key)
+  ) {
+    heldActiveSessionRef.current = { session: listedActiveSession, pin: listedActivePin };
   }
   const held = !showingDraft && !listedActiveSession && heldActiveSessionRef.current?.session.id === activeItemId
     ? heldActiveSessionRef.current
@@ -1476,46 +1682,41 @@ export function WorkViewArea({
   // the whole set (Cursor-style resizable tiles); otherwise the single session.
   const activeGridSet = activeSession ? findGridSetForSession(gridSets, activeSession.id) : null;
 
-  const renderGridSession = (session: TerminalSessionSummary) => (
-    <SessionSurface
+  const handleToggleGridToolsForSession = useLatestCallback((sessionId: string) => {
+    if (!onToggleWorkSidebar) return;
+    if (sessionId === activeItemId || !workSidebarOpen) {
+      if (sessionId !== activeItemId) onSelectItem(sessionId);
+      onToggleWorkSidebar();
+      return;
+    }
+    onSelectItem(sessionId);
+  });
+
+  const renderGridSession = useLatestCallback((session: TerminalSessionSummary) => (
+    <GridSessionTile
       session={session}
       sessionTitleById={sessionTitleById}
       lanes={lanes}
-      // Exactly the focused grid member is active; every displayed tile stays
-      // visible (terminalVisible) and keeps receiving live output. Only the
-      // active tile accepts keyboard input / autofocus; pointer-down on a tile
-      // transfers activeItemId (WorkGridView's onPaneMouseDown) before typing.
       isActive={session.id === activeItemId}
       pageActive={pageActive}
       runtimePin={resolveSessionRuntimePin?.(session)}
-      shouldAutofocus={session.id === activeItemId}
-      terminalVisible
+      stopping={Boolean(session.ptyId && closingPtyIds.has(session.ptyId))}
+      workSidebarOpen={workSidebarOpen}
+      hasWorkSidebarToggle={Boolean(onToggleWorkSidebar)}
+      onToggleToolsForSession={handleToggleGridToolsForSession}
       onInfoClick={onInfoClick}
       onContextMenu={onContextMenu}
       onStopRunningSession={onStopRunningSession}
-      stopping={Boolean(session.ptyId && closingPtyIds.has(session.ptyId))}
       onOpenChatSession={onOpenChatSession}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
       onContinueCliSession={onContinueCliSession}
       onResumeCliSession={onResumeCliSession}
-      // One Tools pane serves the focused tile. Only that tile's toggle reads
-      // open; another tile's toggle moves the pane to that chat rather than
-      // closing it.
-      onToggleToolsPane={onToggleWorkSidebar
-        ? () => {
-          if (session.id === activeItemId || !workSidebarOpen) {
-            if (session.id !== activeItemId) onSelectItem(session.id);
-            onToggleWorkSidebar();
-            return;
-          }
-          onSelectItem(session.id);
-        }
-        : undefined}
-      toolsPaneOpen={workSidebarOpen && session.id === activeItemId}
       onToggleTerminalPane={onToggleTerminalPane}
       onOpenTerminalPane={onOpenTerminalPane}
       terminalPaneOpen={terminalPaneOpen}
     />
-  );
+  ));
 
   // Coarse work-area mode — switching sessions stays "single" (no remount), while
   // grid↔single transitions cross-fade smoothly and single↔empty swaps quickly.
@@ -1580,10 +1781,16 @@ export function WorkViewArea({
   useParkedSurfaceFocus(singleLayerRef, singleLayerParked, singleLayerSession != null);
   useParkedSurfaceFocus(draftLayerRef, draftLayerParked, shouldRenderDraftLayer);
 
+  const singleLayerSessionId = singleLayerSession?.id ?? null;
+  const handleSingleDropSession = useLatestCallback((dragged: string, edge: DropEdge) => {
+    if (!singleLayerSessionId) return;
+    onCreateGridFromSingle?.(dragged, singleLayerSessionId, edge);
+  });
+
   const singleLayerContent = singleLayerSession ? (
     <SingleSessionGridDropZone
       targetSessionId={singleLayerSession.id}
-      onDropSession={(dragged, edge) => onCreateGridFromSingle?.(dragged, singleLayerSession.id, edge)}
+      onDropSession={handleSingleDropSession}
     >
       <SessionSurface
         session={singleLayerSession}
@@ -1598,6 +1805,8 @@ export function WorkViewArea({
         onStopRunningSession={onStopRunningSession}
         stopping={Boolean(singleLayerSession.ptyId && closingPtyIds.has(singleLayerSession.ptyId))}
         onOpenChatSession={onOpenChatSession}
+        onImportedSession={onImportedSession}
+        onOpenExistingImportedSession={onOpenExistingImportedSession}
         onContinueCliSession={onContinueCliSession}
         onResumeCliSession={onResumeCliSession}
         onToggleToolsPane={onToggleWorkSidebar}
@@ -1610,67 +1819,38 @@ export function WorkViewArea({
   ) : null;
 
   const draftLayerContent = shouldRenderDraftLayer ? (
-    <div
-      className="relative flex h-full min-h-0 flex-col overflow-hidden"
-      ref={draftRootRef}
-      data-work-draft-surface=""
-      onContextMenu={draftBackgroundMenu.onContextMenu}
-      onInputCapture={claimDraftWhileChatLoads}
-      onCompositionStartCapture={claimDraftWhileChatLoads}
-    >
-      {draftBackgroundMenu.menu}
-      <ProjectDashboardSurface
-        pageActive={draftLayerActive}
-        lanes={lanes}
-        draftBoxRef={draftBoxRef}
-        backdrop={
-          /* The new chat pane is part of the window gradient, so the top bar above
-             flows into it with no seam. */
-          <WorkToolPickerBackdrop theme={theme} playing={draftLayerActive} field="window" />
-        }
-        startSwitch={
-          <StartModeSwitch
-            mode={draftKind}
-            visible={draftLayerActive}
-            onPickDraft={onShowDraftKind}
-            onPickScout={(route, hasScout) => {
-              // Only glide the composer when opening an existing project CTO chat;
-              // a separate scout on `/bots` or the uncreated setup view navigates directly.
-              if (route !== "/cto" || !hasScout) navigate(route);
-              else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
-            }}
-          />
-        }
-        onSelectSessionId={onSelectItem}
-        onSelectLaneId={onGoToLane}
-        renderStartSurface={({ aboveComposer, inline }) => (
-          <WorkStartSurface
-            draftKind={draftKind}
-            draftLaneId={draftLaneId}
-            draftMachineId={draftMachineId}
-            draftContextTargetId={draftContextTargetId}
-            lanes={lanes}
-            onOpenChatSession={onOpenChatSession}
-            onLaunchPtySession={onLaunchPtySession}
-            onShowChatDraft={showChatDraft}
-            onImportedSession={onImportedSession}
-            onOpenExistingImportedSession={onOpenExistingImportedSession}
-            onDraftLaneChange={onDraftLaneChange}
-            onDraftMachineChange={onDraftMachineChange}
-            initialLinearIssueContext={initialLinearIssueContext}
-            initialLinearIssueContextSource={initialLinearIssueContextSource}
-            initialModelId={initialModelId}
-            onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
-            suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
-            composerHandleRef={draftBoxRef}
-            aboveComposer={aboveComposer}
-            inline={inline}
-            isTileActive={draftLayerActive}
-            isTileVisible={draftLayerActive}
-          />
-        )}
-      />
-    </div>
+    <ParkedDraftLayer
+      parked={draftLayerParked}
+      draftLayerActive={draftLayerActive}
+      draftRootRef={draftRootRef}
+      draftBoxRef={draftBoxRef}
+      draftBackgroundMenuOnContextMenu={draftBackgroundMenu.onContextMenu}
+      draftBackgroundMenuNode={draftBackgroundMenu.menu}
+      claimDraftWhileChatLoads={claimDraftWhileChatLoads}
+      lanes={lanes}
+      theme={theme}
+      draftKind={draftKind}
+      draftLaneId={draftLaneId}
+      draftMachineId={draftMachineId}
+      draftContextTargetId={draftContextTargetId}
+      projectKey={projectKey}
+      navigate={navigate}
+      onShowDraftKind={onShowDraftKind}
+      onSelectItem={onSelectItem}
+      onGoToLane={onGoToLane}
+      onOpenChatSession={onOpenChatSession}
+      onLaunchPtySession={onLaunchPtySession}
+      showChatDraft={showChatDraft}
+      onImportedSession={onImportedSession}
+      onOpenExistingImportedSession={onOpenExistingImportedSession}
+      onDraftLaneChange={onDraftLaneChange}
+      onDraftMachineChange={onDraftMachineChange}
+      initialLinearIssueContext={initialLinearIssueContext}
+      initialLinearIssueContextSource={initialLinearIssueContextSource}
+      initialModelId={initialModelId}
+      onInitialLinearIssueContextConsumed={onInitialLinearIssueContextConsumed}
+      suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
+    />
   ) : null;
 
   // A foreground new-lane launch opens its chat while the draft composer is
@@ -1737,3 +1917,7 @@ export function WorkViewArea({
     </div>
   );
 }
+
+export const WorkViewArea = memoWithLatestHandlers(WorkViewAreaUnmemoized, {
+  keepIdentityFor: ["resolveSessionRuntimePin"],
+});

@@ -461,7 +461,9 @@ export function ProjectRecoveryScreen() {
     reopenStartedRef.current = true;
     clearRestartStamp();
     const timer = window.setTimeout(() => {
-      void switchProjectToPath(rootPath);
+      void switchProjectToPath(rootPath).catch(() => {
+        reopenStartedRef.current = false;
+      });
     }, REOPEN_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, [phase, rootPath, switchProjectToPath]);

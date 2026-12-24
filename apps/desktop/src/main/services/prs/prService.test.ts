@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPrChatWatchStore } from "./prChatWatchStore";
 import { createPrWatchService } from "./prWatchService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 
@@ -32,6 +33,13 @@ vi.mock("../git/git", async (importOriginal) => ({
 
 // The worktree check runs git in a real folder; these lanes have none.
 vi.mock("../git/gitWorktreeRoot", () => ({ isGitWorktreeRoot: vi.fn(async () => true) }));
+
+// Exercise the mocked child process on Windows as well as Unix. The worker
+// would spawn a real gh outside Vitest's module mocks.
+vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../shared/offThreadSpawn")>()),
+  offThreadSpawnEnabled: () => false,
+}));
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
@@ -2388,6 +2396,8 @@ describe("prService.getStatus", () => {
     const { service } = buildService({ db, githubService });
 
     const status = await service.getStatus("pr-fetchfail");
+    // Said in the status: this verdict can be about an earlier commit.
+    expect(status.checksUnread).toBe(true);
 
     expect(checkRunCalls, "check-runs must actually have been attempted").toBe(1);
     expect(status.checksStatus).toBe("passing");
@@ -3051,6 +3061,8 @@ describe("prService.refresh", () => {
       id: "pr-ok",
       githubPrNumber: 90,
       title: "Fresh #90",
+      // PR Watch sees a push by it.
+      headSha: "sha-90",
     }));
     expect(logger.warn).toHaveBeenCalledWith("prs.refresh_failed", {
       prId: "pr-bad",
@@ -3236,6 +3248,44 @@ describe("prService.getChecks", () => {
     // the account's entire hourly quota. A total failure must be visible.
     const { service } = buildChecksService({ status: true, checkRuns: true });
     await expect(service.getChecks("pr-checks")).rejects.toThrow(/HTTP 50\d/);
+  });
+
+  it("reads the head's checks over GraphQL when REST is out of its own quota, and not when a limit covers both", async () => {
+    let refusal = "API rate limit exceeded for user ID 1.";
+    const graphqlCalls: unknown[] = [];
+    const githubService = makeGithubService({
+      apiRequest: vi.fn(async (args: { path: string }) => {
+        if (args.path !== "/graphql") throw new GitHubRateLimitError(refusal, null);
+        graphqlCalls.push(args);
+        const run = (databaseId: number, runNumber: number, conclusion: string) => ({
+          __typename: "CheckRun", databaseId, name: "unit", status: "COMPLETED", conclusion, detailsUrl: `https://ci.test/${databaseId}`,
+          startedAt: "2026-12-20T00:00:00Z", completedAt: "2026-12-20T00:01:00Z",
+          checkSuite: { databaseId, app: { slug: "github-actions" }, workflowRun: { runNumber, event: "pull_request", workflow: { databaseId: 7 } } },
+        });
+        return { data: { data: { repository: { pullRequest: { baseRefName: "main", commits: { nodes: [{ commit: { oid: "head-sha", statusCheckRollup: { contexts: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [
+            run(1, 10, "CANCELLED"), run(2, 11, "SUCCESS"),
+            { __typename: "StatusContext", context: "deploy", state: "PENDING", targetUrl: "https://deploy.test", createdAt: "2026-12-20T00:00:00Z" },
+            { __typename: "StatusContext", context: "never-reported", state: "EXPECTED", targetUrl: null, createdAt: null },
+          ],
+        } } } }] } } } } } };
+      }),
+    });
+    const row = makePrRow({ id: "pr-checks", github_pr_number: 90 });
+    const db = makeMockDb();
+    db.get.mockImplementation((sql: string, params: unknown[]) => (String(sql).includes("from pull_requests") && params[0] === row.id ? row : null));
+    db.all.mockImplementation(() => []);
+    const { service } = buildService({ db, githubService });
+    // The cancelled run a newer run of the same workflow replaced is not a failure.
+    expect((await service.getChecks("pr-checks")).map(({ name, status, conclusion, detailsUrl, appSlug }) => ({ name, status, conclusion, detailsUrl, appSlug }))).toEqual([
+      { name: "unit", status: "completed", conclusion: "success", detailsUrl: "https://ci.test/2", appSlug: "github-actions" },
+      { name: "deploy", status: "in_progress", conclusion: null, detailsUrl: "https://deploy.test", appSlug: "commit_status" },
+    ]);
+    refusal = "You have exceeded a secondary rate limit.";
+    const asked = graphqlCalls.length;
+    await expect(service.getChecks("pr-checks")).rejects.toThrow(/secondary rate limit/);
+    expect(graphqlCalls).toHaveLength(asked);
   });
 
 });
@@ -3476,6 +3526,7 @@ describe("prService coordinate-based detail (unmapped PRs)", () => {
           return {
             data: makeGitHubPull({
               number: 77,
+              title: "Outside the loaded history",
               body: "Unmapped body",
               head: { ref: "fork-feature", sha: "head-sha" },
             }),
@@ -3502,6 +3553,7 @@ describe("prService coordinate-based detail (unmapped PRs)", () => {
     const coords = { repoOwner: "up-owner", repoName: "up-repo", githubPrNumber: 77 };
 
     const detail = await service.getDetailByGithub(coords);
+    expect(detail.title).toBe("Outside the loaded history");
     expect(detail.body).toBe("Unmapped body");
     // Synthetic stable id derived from coordinates.
     expect(detail.prId).toBe("gh:up-owner/up-repo#77");
@@ -4722,7 +4774,7 @@ describe("prService.land", () => {
 
     const result = await service.land({ prId: "pr-admin", method: "squash", bypassRules: true });
 
-    expect(result.success).toBe(true);
+    expect(result.success, result.error ?? undefined).toBe(true);
     expect(mockChildProcess.spawn).toHaveBeenCalledWith(
       "gh",
       expect.arrayContaining(["pr", "merge", "--admin"]),
@@ -5807,31 +5859,55 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
 
       // Repeated ticks after the move must not spend a turn on an empty
       // review from our reply or a timestamp-only edit to a bot summary.
-      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "passing" as const };
+      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "pending" as const };
       const posted = "2026-12-06T00:03:00Z";
       const comment = {
         id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null,
         source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted,
         path: null, line: null, url: null,
       };
+      const inline = { ...comment, id: "review:bot", source: "review" as const, body: "Inline finding" };
+      const delayed = Promise.withResolvers<typeof pr[]>();
+      const refreshing = Promise.withResolvers<void>();
+      let first = true;
       service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
       const messageSession = vi.fn(async () => {});
       const watchLogger = makeLogger();
+      const onPresence = vi.fn();
       const watcher = createPrWatchService({
+        onPresence,
         logger: watchLogger,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
         prService: {
-          chatWatchStore: service.chatWatchStore, listAll: () => [pr], refresh: async () => [pr],
-          getChecks: async () => [], getComments: async () => [comment],
+          chatWatchStore: service.chatWatchStore, listAll: () => [pr],
+          refresh: async () => {
+            if (!first) return [pr];
+            first = false;
+            refreshing.resolve();
+            return delayed.promise;
+          },
+          getHeadChecks: async () => ({ headSha: null, checks: [], complete: true, source: "rest", mergeConflicts: null }), readComments: async () => ({ comments: [comment, inline], complete: true }),
+          getReviewThreadStates: async () => [],
           getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
         },
         messageSession, emitPrEvent: () => {},
       });
       try {
+        // Both batches captured the upgraded watch. The slower refresh must
+        // see the faster batch's committed cursor when it enters the worker.
+        const stale = service.chatWatchStore.getForPair("pr-77", "chat-1")!;
+        const slow = watcher.evaluate();
+        await refreshing.promise;
+        expect(onPresence).toHaveBeenCalledWith(true);
         await watcher.evaluate({ force: true });
+        delayed.resolve([{ ...pr, headSha: "stale-head", mergeConflicts: true }]);
+        await slow;
+        expect(service.chatWatchStore.commitPass({
+          watchId: stale.id, expectedStartedAt: stale.startedAt, expectedPassSeq: 0, state: stale.state,
+        })).toBe(false);
         expect(watchLogger.warn).not.toHaveBeenCalled();
         expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
-          stoppedAt: null, state: { remarkIds: ["issue:bot"] },
+          stoppedAt: null, state: { headSha: "head-77", remarkIds: ["issue:bot", "review:bot"] },
         });
         expect(messageSession).toHaveBeenCalledTimes(1);
         comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
@@ -5841,14 +5917,154 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
         await watcher.evaluate({ force: true });
         expect(messageSession).toHaveBeenCalledTimes(2);
+        pr.headSha = "next-head";
+        inline.updatedAt = new Date(Date.parse(posted) + 3000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(2);
+        inline.body = "Updated finding";
+        inline.updatedAt = new Date(Date.parse(posted) + 4000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(3);
       } finally {
         watcher.dispose();
+        expect(onPresence).toHaveBeenLastCalledWith(false);
       }
 
       // The gh: id the first answer returned still stops it.
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });
       expect(stopped).toMatchObject({ prId: "pr-77", status: "stopped" });
       expect(await service.getChatWatches({ sessionId: "chat-1" })).toEqual([]);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR Watch news that waited for a busy chat", () => {
+  it.each(["watch", "ship"] as const)("%s: tells only what is still true when the turn ends", async (mode) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-held-news-"));
+    const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger() as never);
+    try {
+      db.run(
+        "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj-1', ?, 'widgets', 'main', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
+        [tmpDir],
+      );
+      const store = createPrChatWatchStore({ db, projectId: "proj-1", logger: makeLogger() as never });
+      let now = Date.parse(store.arm({ prId: "pr-9", sessionId: "chat-1", mode, armedBy: "agent", headSha: "head-1" }).startedAt);
+
+      const pr: Record<string, unknown> = {
+        id: "pr-9", githubPrNumber: 9, githubUrl: "https://github.com/acme/widgets/pull/9", title: "Widgets", laneId: "lane-1",
+        repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "failing", mergeConflicts: true,
+      };
+      const check = (name: string, conclusion: string) => ({ name, status: "completed", conclusion, detailsUrl: null, startedAt: null, completedAt: null, appSlug: "github-actions" });
+      let checks = [check("unit", "failure"), check("lint", "failure")];
+      const inline = (id: string, author: string, authorIsBot: boolean) => ({
+        id: `review:${id}`, author, authorIsBot, authorAvatarUrl: null, source: "review", body: `Finding ${id}`,
+        createdAt: new Date(now + 1000).toISOString(), updatedAt: new Date(now + 1000).toISOString(), path: "a.ts", line: 1, url: null,
+      });
+      let comments = [
+        inline("open", "coderabbitai", true), inline("resolved", "coderabbitai", true), inline("moved", "coderabbitai", true),
+        inline("handled", "coderabbitai", true), inline("deleted", "coderabbitai", true), inline("person-moved", "teammate", false),
+      ];
+      let threads: Array<{ isResolved: boolean; isOutdated: boolean; commentNodeIds: string[] }> = [];
+      let checksHead = "head-1";
+      let githubDown = false;
+      let commentsDown = false;
+      let busy = true;
+      // Each wake's rows, as the chat's card shows them.
+      const told: string[][] = [];
+      const watcher = createPrWatchService({
+        logger: makeLogger() as never,
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        getChatLiveness: async () => ({ status: busy ? "active" : "idle" }),
+        prService: {
+          chatWatchStore: store,
+          listAll: () => [{ ...pr }] as never,
+          refresh: async () => [{ ...pr }] as never,
+          getHeadChecks: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { headSha: checksHead, checks: checks as never, complete: true, source: "rest", mergeConflicts: null };
+          },
+          readComments: async () => {
+            if (githubDown || commentsDown) throw new Error("GitHub is down");
+            return { comments: comments as never, complete: true };
+          },
+          getReviews: async () => [],
+          getReviewThreadStates: async () => threads,
+          getMergeQueueRemoval: async () => {
+            if (githubDown) throw new Error("GitHub is down");
+            return { id: "q1", createdAt: new Date(now).toISOString(), reason: "manual" };
+          },
+        },
+        messageSession: async (args) => {
+          const { card } = args.metadata!.prWatchWake as { card: { rows: Array<{ text: string; detail?: string | null }> } };
+          told.push(card.rows.map((row) => row.detail ?? row.text).sort());
+        },
+        emitPrEvent: () => {},
+        now: () => now,
+      });
+      const pass = async () => { now += 60_000; await watcher.evaluate({ force: true }); };
+      try {
+        await pass();
+        expect(told).toEqual([]);
+
+        // The agent's own turn fixes most of it before it ends.
+        Object.assign(pr, { mergeConflicts: false });
+        checks = [check("unit", "success"), check("lint", "failure")];
+        comments = comments.filter((comment) => comment.id !== "review:deleted").map((comment) => comment.id === "review:handled"
+          ? { ...comment, body: `${comment.body}\n\n✅ Addressed in commit abc1234`, updatedAt: new Date(now + 1000).toISOString() }
+          : comment);
+        threads = [
+          { isResolved: true, isOutdated: false, commentNodeIds: ["resolved"] },
+          { isResolved: false, isOutdated: true, commentNodeIds: ["moved"] },
+          { isResolved: false, isOutdated: true, commentNodeIds: ["person-moved"] },
+        ];
+        busy = false;
+        githubDown = true;
+        await pass();
+        // What GitHub can't confirm waits, and a resting Cloud computer stays awake for it.
+        expect(told).toEqual([]);
+        expect(watcher.nextDeadlineAt()).toBe(now + 60_000);
+        githubDown = false;
+        await pass();
+        expect(told).toEqual([["Finding open", "Finding person-moved", "lint", "someone removed it by hand"]]);
+        expect(watcher.nextDeadlineAt()).toBeNull();
+        await pass();
+        expect(told).toHaveLength(1);
+
+        // Fixed is not forgotten: the same check failing again is news.
+        checks = [check("unit", "failure"), check("lint", "failure")];
+        await pass();
+        expect(told.slice(1)).toEqual([["unit"]]);
+
+        // A push the PR row shows only after its checks do, with an outage between:
+        // its failures are told once, and the old commit's "passing" never.
+        Object.assign(pr, { checksStatus: "passing" });
+        checksHead = "head-2";
+        await pass();
+        githubDown = true;
+        await pass();
+        githubDown = false;
+        now += 15 * 60_000;
+        await pass();
+        Object.assign(pr, { headSha: "head-2", checksStatus: "failing" });
+        await pass();
+        expect(told.slice(2)).toEqual([["lint", "unit"]]);
+
+        // Green, with a comment GitHub won't hand over yet: Ship must not say only "passed".
+        checks = [check("unit", "success"), check("lint", "success")];
+        pr.checksStatus = "passing";
+        comments = [...comments, inline("late", "coderabbitai", true)];
+        commentsDown = true;
+        await pass();
+        expect(told.slice(3)).toEqual(mode === "watch" ? [["All required checks passed"]] : []);
+        commentsDown = false;
+        await pass();
+        expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
+      } finally {
+        watcher.dispose();
+      }
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -5874,6 +6090,66 @@ describe("prService destructive paths on a PR with no local row", () => {
       ...extra,
     });
   }
+
+  it("reads unlinked project PRs without writing snapshots and removes only named labels", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db);
+    const apiRequest = vi.fn(async ({ method, path }: { method: string; path: string }) => {
+      if (method === "DELETE" && path.endsWith("/gone")) throw Object.assign(new Error("gone"), { status: 404 });
+      if (method === "GET" && path.endsWith("/pulls/404")) return { data: makeGitHubPull({ number: 404, body: "Unlinked" }) };
+      return { data: [] };
+    });
+    const { service } = buildService({ db, githubService: makeGithubService({ apiRequest }) });
+    const url = `https://github.com/${REPO.owner}/${REPO.name}/pull/404`;
+    const foreign = "https://github.com/elsewhere/other/pull/404";
+    await expect(service.getDetail(foreign)).rejects.toThrow(/repository/i);
+    await expect(service.getComments("gh:elsewhere/other#404")).rejects.toThrow(/repository/i);
+    await expect(service.removeLabels({ prId: url, labels: ["bug", "."] })).rejects.toThrow(/dot path/);
+    await expect(service.removeLabels({ prId: foreign, labels: ["bug"] })).rejects.toThrow(/repository/i);
+    expect(apiRequest).not.toHaveBeenCalled();
+    for (const id of ["404", "#404", SYNTHETIC, url]) {
+      await expect(service.getDetail(id)).resolves.toMatchObject({ prId: SYNTHETIC, body: "Unlinked" });
+    }
+    expect(db.run.mock.calls.some(([sql]: [string]) => sql.includes("pull_request_snapshots"))).toBe(false);
+    await service.removeLabels({ prId: url, labels: [" gone ", "a/b", "a/b"] });
+    expect(apiRequest.mock.calls.filter(([call]) => call.method !== "GET" && call.path !== "/graphql")
+      .map(([call]) => [call.method, call.path])).toEqual([
+      ["DELETE", "/repos/test-owner/test-repo/issues/404/labels/gone"],
+      ["DELETE", "/repos/test-owner/test-repo/issues/404/labels/a%2Fb"],
+    ]);
+  });
+
+  it("keeps managed text exactly once when both body read and write need GraphQL", async () => {
+    const link = "<!-- ade:link v=1 -->\r\n[DAEX](ade://example)\r\n<!-- /ade:link -->";
+    const bot = "<!-- greptile_comment -->review<!-- /greptile_comment -->";
+    const replacement = `New\n\n${bot}`;
+    const updates: string[] = [];
+    const apiRequest = vi.fn(async (args: any) => {
+      if (args.path !== "/graphql") throw new GitHubRateLimitError("API rate limit exceeded for user ID 1.", null);
+      if (args.body.query.includes("updatePullRequest")) updates.push(args.body.variables.body);
+      return { data: { data: { repository: { pullRequest: { id: "PR_node", body: `Old\n${link}\n${bot}` } } } } };
+    });
+    const { service } = buildService({ githubService: makeGithubService({ apiRequest }) });
+    await service.updateBody({ prId: SYNTHETIC, body: replacement, preserveManagedBlocks: true });
+    await service.updateBody({ prId: SYNTHETIC, body: replacement });
+    expect(updates).toEqual([`${replacement}\n\n${link}`, replacement]);
+  });
+
+  it("binds unlinked number writes to the project and rejects foreign coordinates before mutation", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db);
+    const githubService = githubWithPull(makeGitHubPull({ number: 404 }));
+    const { service } = buildService({ db, githubService });
+
+    await expect(service.closePr({ prId: "gh:elsewhere/other#404" })).rejects.toThrow(/repository/i);
+    expect(githubService.apiRequest).not.toHaveBeenCalled();
+    await service.closePr({ prId: "404" });
+    expect(githubService.apiRequest).toHaveBeenCalledWith(expect.objectContaining({
+      method: "PATCH",
+      path: `/repos/${REPO.owner}/${REPO.name}/pulls/404`,
+      body: { state: "closed" },
+    }));
+  });
 
   it("refuses to clean up a fork PR's branch out of this repository", async () => {
     const db = makeMockDb();
@@ -5915,6 +6191,21 @@ describe("prService destructive paths on a PR with no local row", () => {
     );
   });
 
+  it("refreshes a pushed fork by exact head coordinates and never caches a propagating old head", async () => {
+    const fork = { owner: "contributor", name: "fork" };
+    const head = { ref: "topic", repo: { owner: { login: fork.owner }, name: fork.name }, sha: "old" };
+    const githubService = githubWithPull(makeGitHubPull({ number: 404, head }));
+    const { service } = buildService({ githubService });
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "old", state: "open" });
+    await expect(service.refreshAfterPush(REPO, "topic", "new")).resolves.toBeNull();
+    await expect(service.refreshAfterPush(fork, "Topic", "new")).resolves.toBeNull();
+    await expect(service.refreshAfterPush(fork, "topic", "new")).resolves.toContain("propagation pending");
+    expect(githubService.apiRequest).toHaveBeenCalledTimes(2);
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "old" });
+    githubService.apiRequest.mockResolvedValueOnce({ data: makeGitHubPull({ number: 404, head: { ...head, sha: "new" } }) });
+    await expect(service.getDetail(SYNTHETIC)).resolves.toMatchObject({ headSha: "new" });
+  });
+
   it("keeps the branch, and says so, when the merge did not ask for a delete", async () => {
     const db = makeMockDb();
     installPullRequestRowStore(db);
@@ -5926,6 +6217,7 @@ describe("prService destructive paths on a PR with no local row", () => {
     }));
     const { service } = buildService({ db, githubService });
 
+    githubService.apiRequest.mockRejectedValueOnce(Object.assign(new Error("Bad gateway"), { status: 502 }));
     const result = await service.land({ prId: SYNTHETIC, method: "squash" });
 
     expect(result.success).toBe(true);

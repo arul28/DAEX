@@ -5,12 +5,12 @@ import {
   buildDelegatedCliEnv,
   cliArgvAsksVersion,
   cliArgvOwnsRuntime,
-  cliCommandWord,
   parseAdeCmdShim,
   resolveCliDelegationTarget,
   runDelegatedCli,
   type CliDelegationFs,
 } from "./cliDelegation";
+import { cliCommandWord } from "./cliGlobalArgs";
 import { renderAdeCliShim } from "../services/runtime/adeCliShim";
 
 const STABLE_ENTRY = "/Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs";

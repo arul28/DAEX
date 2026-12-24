@@ -21,10 +21,11 @@ enum ADEAnalyticsAppEntryPoint: String, CaseIterable {
   case foreground = "foreground"
 }
 
-/// How this build reached the phone, read from the App Store receipt name.
-/// `unknown` is a phone with no receipt file at all: Apple's review farm
-/// installs look like that, so a missing receipt is not counted as the App
-/// Store. (StoreKit 2's `AppTransaction` is async and calls its review
+/// How this build reached the phone, read from the App Store receipt name. A
+/// TestFlight install is named `sandboxReceipt` even when the file itself is
+/// missing, as it is on testers' phones. `unknown` is the store's name with no
+/// file: Apple's review farm installs look like that, so they are not counted
+/// as the App Store. (StoreKit 2's `AppTransaction` is async and calls its review
 /// installs `sandbox` like TestFlight, so it is not read here.)
 enum ADEAnalyticsDistribution: String, CaseIterable {
   case testFlight = "testflight"
@@ -36,12 +37,17 @@ enum ADEAnalyticsDistribution: String, CaseIterable {
     #if DEBUG
     return .development
     #else
-    guard let receiptURL = Bundle.main.appStoreReceiptURL,
-          FileManager.default.fileExists(atPath: receiptURL.path) else {
-      return .unknown
-    }
-    return receiptURL.lastPathComponent == "sandboxReceipt" ? .testFlight : .appStore
+    guard let receiptURL = Bundle.main.appStoreReceiptURL else { return .unknown }
+    return from(
+      receiptName: receiptURL.lastPathComponent,
+      fileExists: FileManager.default.fileExists(atPath: receiptURL.path)
+    )
     #endif
+  }
+
+  static func from(receiptName: String, fileExists: Bool) -> ADEAnalyticsDistribution {
+    if receiptName == "sandboxReceipt" { return .testFlight }
+    return fileExists ? .appStore : .unknown
   }
 
   /// The build's `release_channel`, in the desktop's words: the ADE Beta app
@@ -86,6 +92,8 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   case pushNotification = "push_notification"
   case pushAction = "push_action"
   case voiceDictation = "voice_dictation"
+  /// A voice call made on the phone: `started`, then `completed` or `failure`.
+  case voiceCall = "voice_call"
   case appClipHandoff = "app_clip_handoff"
   /// A person took Control of a Mac's simulator from the phone.
   case simulatorControl = "simulator_control"
@@ -110,6 +118,21 @@ enum ADEAnalyticsFeature: String, CaseIterable {
   /// ended: action `canary_fleet_update`, outcome from
   /// `ADEAnalyticsCanaryFleetOutcome` (the desktop's words).
   case updates
+  /// First-run onboarding and iOS ATT recovery funnel actions on the phone.
+  case onboarding
+}
+
+/// Closed actions & outcomes for `feature: onboarding` on iOS (`ade_mobile_feature_used`).
+enum ADEAnalyticsOnboardingAction: String, CaseIterable {
+  case startCardRepoTapped = "start_card_repo_tapped"
+  case freeModelsTrackingRecovery = "free_models_tracking_recovery"
+}
+
+enum ADEAnalyticsTrackingRecoveryOutcome: String, CaseIterable {
+  case shown
+  case opencodeZen = "opencode_zen"
+  case ownPlan = "own_plan"
+  case settings
 }
 
 /// How a canary-first "Update all" ended. Never a machine, a version or the reason.
@@ -134,8 +157,10 @@ enum ADEAnalyticsInviteAction: String, CaseIterable {
 
 /// The invite funnel's outcomes. Never a code, a link, an email or the friend.
 enum ADEAnalyticsInviteOutcome {
-  static let refusalReasons = ["invalid_code", "unknown_code", "own_code", "already_referred", "too_late", "mutual", "rate_limited", "unavailable"]
-  static let allowed: Set<String> = Set(["from_dashboard", "shared_from_dashboard", "accepted"] + refusalReasons.map { "refused_\($0)" })
+  static let refusalReasons = ["invalid_code", "unknown_code", "own_code", "already_referred", "too_late", "mutual", "rate_limited", "unavailable", "code_used", "code_ended", "code_used_up", "computer_used"]
+  /// `_at_sign_in`: the code held at sign-in, entered right after it.
+  static let allowed: Set<String> = Set(["from_dashboard", "shared_from_dashboard", "accepted", "accepted_at_sign_in"]
+    + refusalReasons.flatMap { ["refused_\($0)", "refused_at_sign_in_\($0)"] })
 }
 
 enum ADEAnalyticsOutcome: String, CaseIterable {
@@ -178,28 +203,47 @@ enum ADEAnalyticsSignInFailureReason: String, CaseIterable {
 /// Apple's review and TestFlight processing farm. `hw.machine` is `iPhone99,10`
 /// (and the iPad and iPod 99 series), which is not a model Apple sells. A
 /// missing classic receipt on current iOS made these look like App Store
-/// installs (`distribution: app_store`). Real TestFlight testers keep a
-/// sandbox receipt and a real model, so they stay countable.
+/// installs (`distribution: app_store`).
 ///
 /// Some farm devices report a real model. The ADE Beta app is never on the
-/// App Store (TestFlight only), so an ADE Beta install with no sandbox
-/// receipt (`app_store` or `unknown`) is one of them too.
+/// App Store (TestFlight only), so an ADE Beta install without TestFlight's
+/// receipt name (`app_store` or `unknown`) is one of them too, unless someone
+/// signed in or connected a computer on it. That exception keeps a tester
+/// countable if Apple changes receipts.
 enum ADEAnalyticsReviewContext: String {
   case appReview = "app_review"
 
+  /// Read for every event, because a sign-in changes the answer.
   static var current: ADEAnalyticsReviewContext? {
-    from(hardwareMachine: hardwareMachine(), isBetaApp: isBetaApp, distribution: .current)
+    from(
+      hardwareMachine: hardwareMachine(),
+      isBetaApp: isBetaApp,
+      distribution: .current,
+      hasKnownPerson: UserDefaults.standard.bool(forKey: knownPersonDefaultsKey)
+    )
   }
 
   static func from(
     hardwareMachine: String,
     isBetaApp: Bool,
-    distribution: ADEAnalyticsDistribution
+    distribution: ADEAnalyticsDistribution,
+    hasKnownPerson: Bool
   ) -> ADEAnalyticsReviewContext? {
     if hardwareMachine.range(of: #"^(iPhone|iPad|iPod)99,"#, options: .regularExpression) != nil {
       return .appReview
     }
-    return isBetaApp && (distribution == .appStore || distribution == .unknown) ? .appReview : nil
+    guard isBetaApp, !hasKnownPerson else { return nil }
+    return distribution == .appStore || distribution == .unknown ? .appReview : nil
+  }
+
+  private static let knownPersonDefaultsKey = "ade.analytics.known-person.v1"
+
+  /// Someone signed in or connected a computer on this phone, so a person uses
+  /// it. Kept after a sign-out; it stays on the phone and is never sent.
+  static func noteKnownPerson() {
+    guard !UserDefaults.standard.bool(forKey: knownPersonDefaultsKey) else { return }
+    UserDefaults.standard.set(true, forKey: knownPersonDefaultsKey)
+    CrashReporting.setReviewTags()
   }
 
   private static var isBetaApp: Bool {
@@ -1212,6 +1256,15 @@ final class ProductAnalytics {
     )
   }
 
+  /// First-run Start Card and iOS ATT recovery funnel (`feature: onboarding`).
+  func captureOnboardingAction(_ action: ADEAnalyticsOnboardingAction, outcome: String) {
+    capture(
+      .featureUsed,
+      properties: ["feature": ADEAnalyticsFeature.onboarding.rawValue, "action": action.rawValue, "outcome": outcome],
+      foregroundDeduplicationKey: "onboarding:\(action.rawValue):\(outcome)"
+    )
+  }
+
   /// A machine action in Settings › Machines (`feature: machines`), once per
   /// action and outcome a session. `outcome` is `.completed` or `.failed`.
   func captureMachineAction(_ action: ADEAnalyticsMachineAction, outcome: ADEAnalyticsOutcome) {
@@ -1586,9 +1639,32 @@ private extension NSLock {
 }
 
 extension View {
+  /// Only while its tab is the open one: a tab built ahead (`TabsAhead`) was
+  /// seen by nobody.
   func adeAnalyticsScreen(_ screen: ADEAnalyticsScreen) -> some View {
-    onAppear {
-      ProductAnalytics.shared.captureScreen(screen)
-    }
+    modifier(AnalyticsScreen(screen: screen))
+  }
+}
+
+private struct AnalyticsScreen: ViewModifier {
+  private final class Appearance {
+    var isOnTop = false
+  }
+
+  let screen: ADEAnalyticsScreen
+  @Environment(\.tabIsActive) private var tabIsActive
+  @State private var appearance = Appearance()
+
+  func body(content: Content) -> some View {
+    content
+      .onAppear {
+        appearance.isOnTop = true
+        if tabIsActive { ProductAnalytics.shared.captureScreen(screen) }
+      }
+      .onDisappear { appearance.isOnTop = false }
+      .onChange(of: tabIsActive) { _, isActive in
+        // A page under another one in the stack hears of its tab too.
+        if isActive, appearance.isOnTop { ProductAnalytics.shared.captureScreen(screen) }
+      }
   }
 }

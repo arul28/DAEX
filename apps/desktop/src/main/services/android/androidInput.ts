@@ -332,14 +332,23 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const laneId = requireLaneId(args.laneId);
       const x = finiteNumber(args.x, "x");
       const y = finiteNumber(args.y, "y");
+      const count = typeof args.count === "number" && Number.isFinite(args.count)
+        ? Math.min(3, Math.max(1, Math.round(args.count)))
+        : 1;
       const serial = await deps.inputSerial(laneId);
       // Without device geometry a reduced video would clamp device pixels.
       if (serial && streams.hasDisplaySize(serial)) {
-        await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
+        for (let i = 0; i < count; i += 1) {
+          if (i > 0) await sleep(50);
+          await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
+        }
         return;
       }
       const booted = await requireBooted(laneId);
-      await adbInput(booted.adbPath, booted.serial, ["tap", String(Math.round(x)), String(Math.round(y))]);
+      for (let i = 0; i < count; i += 1) {
+        if (i > 0) await sleep(50);
+        await adbInput(booted.adbPath, booted.serial, ["tap", String(Math.round(x)), String(Math.round(y))]);
+      }
     },
 
     async swipe(args) {

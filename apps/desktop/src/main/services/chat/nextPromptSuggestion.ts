@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
+import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { clipHead, clipTail } from "../shared/utils";
 import { buildCodexSamplePrompt, type CodexSampleOutcome } from "./codexThreadSample";
 
@@ -37,7 +40,7 @@ const MAX_REPLY_CHARS = 6_000;
 /** One short line in the composer, not a paragraph. */
 export const MAX_PROMPT_SUGGESTION_CHARS = 120;
 
-export const PROMPT_SUGGESTION_SYSTEM_PROMPT = `Predict the next message the user will send to their coding agent.
+export const PROMPT_SUGGESTION_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.nextPrompt}
 
 Return a JSON object with one key: suggestion.
 
@@ -202,7 +205,7 @@ export function createNextPromptSuggestion(deps: NextPromptSuggestionDeps): Next
     try {
       // A fresh scratch directory: the helper must load no repo, no
       // CLAUDE.md or AGENTS.md, no hooks. It only answers the prompt.
-      cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ade-next-prompt-"));
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.nextPrompt));
       const result = await deps.runPrompt({
         sessionId,
         cwd,
@@ -284,7 +287,7 @@ export function createNextPromptSuggestion(deps: NextPromptSuggestionDeps): Next
       if (!reply) return;
       const recentUserMessages = facts.entries
         .filter((entry) => entry.role === "user")
-        .map((entry) => (entry.displayText ?? entry.text).trim())
+        .map((entry) => userMessageTextWithReview(entry, MAX_USER_MESSAGE_CHARS).trim())
         .filter(Boolean)
         .slice(-RECENT_USER_MESSAGES);
       pendingTurnBySession.set(sessionId, turnId);

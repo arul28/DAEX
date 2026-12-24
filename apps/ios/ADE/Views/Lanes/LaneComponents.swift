@@ -217,12 +217,16 @@ struct LaneMachineChip: Equatable {
   let name: String
   /// False for a machine the phone has no live link to right now.
   let isLive: Bool
+  var isCloud = false
+  var rowState = MachineRowState.connected
 }
 
 /// The machine of every lane in a list that spans machines, by lane id.
 struct LaneMachineChips: Equatable {
   var focused: LaneMachineChip?
   var byMachineKey: [String: LaneMachineChip] = [:]
+  /// By lane id: the first shown row of each computer that is dialed again.
+  var reconnectNotes: [String: LaneReconnectNote] = [:]
 
   static let none = LaneMachineChips(focused: nil)
 
@@ -234,18 +238,57 @@ struct LaneMachineChips: Equatable {
   }
 }
 
+/// "Reconnecting… · updated 3 min ago": when a computer that dropped last sent
+/// something. It stands once per computer.
+struct LaneReconnectNote: Equatable {
+  let updatedAt: Date?
+
+  func text(now: Date) -> String {
+    guard let updatedAt else { return "Reconnecting… · not updated yet" }
+    return "Reconnecting… · updated \(cloudAgo(updatedAt.timeIntervalSince1970 * 1000, now: now))"
+  }
+}
+
+/// What a lane's row shows and allows because of its computer.
+struct LaneRowComputer: Equatable {
+  var name = ""
+  var isCloud = false
+  var rowState = MachineRowState.connected
+  var reconnectNote: LaneReconnectNote?
+  /// Why DAEX Cloud deletes the lane's computer soon. It takes the note's place.
+  var deletingSoon: String?
+
+  /// Nothing opens or runs there, so the whole row is dimmed.
+  private var isAway: Bool { !rowState.countsOnline }
+  var rowOpacity: Double { isAway ? 0.45 : 1 }
+  /// A drop of a moment ago dims only what is no longer current.
+  var factsOpacity: Double { rowState == .holding ? 0.5 : 1 }
+  /// A DAEX Cloud lane can be managed without its computer.
+  var showsMenu: Bool { isCloud || !isAway }
+
+  /// The desktop's hover text.
+  var hint: String {
+    if reconnectNote != nil {
+      return "Reconnecting to \(name). These are the lanes it last sent. Actions work again when it is back."
+    }
+    return isAway ? "Reconnecting to \(name)…" : ""
+  }
+}
+
 struct LaneStackCard: View, Equatable {
   let snapshot: LaneListSnapshot
   let isPinned: Bool
   let isOpen: Bool
   var pullRequest: LanePrTag? = nil
   var transitionNamespace: Namespace.ID? = nil
-  var isSelectedTransitionSource = false
   /// The lane's ADE Cloud computer was deleted: "Computer deleted" leads the facts line.
   var computerDeleted = false
+  var computer = LaneRowComputer()
 
   static func == (lhs: LaneStackCard, rhs: LaneStackCard) -> Bool {
-    lhs.renderSignature == rhs.renderSignature && lhs.computerDeleted == rhs.computerDeleted
+    lhs.renderSignature == rhs.renderSignature
+      && lhs.computerDeleted == rhs.computerDeleted
+      && lhs.computer == rhs.computer
   }
 
   /// Cheap render-relevant equality key (mirrors the Hub row-signature pattern in
@@ -258,8 +301,7 @@ struct LaneStackCard: View, Equatable {
       snapshot: snapshot,
       isPinned: isPinned,
       isOpen: isOpen,
-      pullRequest: pullRequest,
-      isSelectedTransitionSource: isSelectedTransitionSource
+      pullRequest: pullRequest
     )
   }
 
@@ -282,7 +324,6 @@ struct LaneStackCard: View, Equatable {
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
-            .adeMatchedGeometry(id: isSelectedTransitionSource ? "lane-title-\(snapshot.lane.id)" : nil, in: transitionNamespace)
           if isPinned {
             Image(systemName: "pin.fill")
               .font(.system(size: 10, weight: .semibold))
@@ -293,6 +334,7 @@ struct LaneStackCard: View, Equatable {
           runtimeMark
         }
         metaLine
+          .opacity(computer.factsOpacity)
       }
     }
     .padding(.leading, ADEKit.inset)
@@ -310,15 +352,23 @@ struct LaneStackCard: View, Equatable {
       }
     }
     .contentShape(Rectangle())
-    .adeMatchedTransitionSource(id: isSelectedTransitionSource ? "lane-container-\(snapshot.lane.id)" : nil, in: transitionNamespace)
+    // On every row, not just the tapped one: adding it with the tap built the
+    // row again as its page began to move.
+    .adeMatchedTransitionSource(id: "lane-container-\(snapshot.lane.id)", in: transitionNamespace)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(computerDeleted ? "\(stackCardAccessibilityLabel), computer deleted" : stackCardAccessibilityLabel)
+    .accessibilityLabel(spokenLabel)
+    .accessibilityHint(computer.hint)
+  }
+
+  private var spokenLabel: String {
+    if computerDeleted { return "\(stackCardAccessibilityLabel), computer deleted" }
+    if let why = computer.deletingSoon { return "\(stackCardAccessibilityLabel). \(why)" }
+    return stackCardAccessibilityLabel
   }
 
   private var laneGlyphTile: some View {
     WorkLaneLogoMark(color: laneLabelColor, laneIcon: snapshot.lane.icon, emoji: snapshot.lane.emoji, size: 15)
       .frame(width: 20, height: 20)
-      .adeMatchedGeometry(id: isSelectedTransitionSource ? "lane-icon-\(snapshot.lane.id)" : nil, in: transitionNamespace)
   }
 
   /// The lane's chats as one mark: amber when one waits for you, the working
@@ -345,13 +395,29 @@ struct LaneStackCard: View, Equatable {
   /// One line of muted facts, joined with dots: Archived/Primary,
   /// the PR ("Merged #1601", in its state's colour), ahead/behind, "edited"
   /// for uncommitted changes, and the branch when there is no PR. Truncates as
-  /// one line, at the branch.
+  /// one line, at the branch. First what there is to say about the computer.
+  @ViewBuilder
   private var metaLine: some View {
-    let status = snapshot.lane.status
-    var parts: [Text] = []
     if computerDeleted {
       // Quiet, no pill: the lane and its chats are all still there.
-      parts.append(Text("Computer deleted").foregroundStyle(ADEColor.textSecondary))
+      factsLine(after: "Computer deleted")
+    } else if computer.deletingSoon != nil {
+      factsLine(after: "Deleting soon")
+    } else if let note = computer.reconnectNote, let updatedAt = note.updatedAt {
+      // Only this line counts the minutes.
+      TimelineView(.periodic(from: updatedAt, by: 60)) { context in
+        factsLine(after: note.text(now: context.date))
+      }
+    } else {
+      factsLine(after: computer.reconnectNote?.text(now: .now))
+    }
+  }
+
+  private func factsLine(after computerWords: String?) -> some View {
+    let status = snapshot.lane.status
+    var parts: [Text] = []
+    if let computerWords {
+      parts.append(Text(verbatim: computerWords).foregroundStyle(ADEColor.textSecondary))
     }
     if snapshot.lane.archivedAt != nil {
       parts.append(Text("Archived"))
@@ -416,8 +482,7 @@ func laneStackCardRenderSignature(
   snapshot: LaneListSnapshot,
   isPinned: Bool,
   isOpen: Bool,
-  pullRequest: LanePrTag?,
-  isSelectedTransitionSource: Bool
+  pullRequest: LanePrTag?
 ) -> Int {
   var hasher = Hasher()
   let lane = snapshot.lane
@@ -443,7 +508,6 @@ func laneStackCardRenderSignature(
   hasher.combine(laneLinearIssueLinkCount(for: lane))
   hasher.combine(isPinned)
   hasher.combine(isOpen)
-  hasher.combine(isSelectedTransitionSource)
   if let pullRequest {
     hasher.combine(pullRequest.githubPrNumber)
     hasher.combine(pullRequest.state)
@@ -578,12 +642,6 @@ struct LaneChoiceList<Item: Identifiable, Row: View>: View {
 /// The column's controls are toolbar items, so held landscape they ride the
 /// edge bar.
 struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
-  enum Section: String, CaseIterable, Identifiable {
-    case overview = "Overview"
-    case git = "Git"
-    var id: String { rawValue }
-  }
-
   let snapshot: LaneListSnapshot
   let machineName: String?
   /// The lane's open (else latest) pull request.
@@ -602,21 +660,21 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   var onShare: (() -> Void)? = nil
   /// The lane is shared now: the item reads "Manage sharing…".
   var isShared = false
-  /// True when an explicit Git navigation (or embedded Work Tools) opens
-  /// directly on the Git section instead of Overview.
-  var startsOnGit = false
   /// True when embedded inside Work Tools' Git destination: opens directly into
   /// Git and hides the Overview/Git segmented switcher and lane-tab toolbar.
   var gitOnly = false
   /// Set when something in the lane asks for Git (a diff opening).
   var forcesGit = false
+  /// Which page shows, when the caller remembers it.
+  var page: Binding<LaneDetailPage>? = nil
   @ViewBuilder let dashboard: () -> Dashboard
   @ViewBuilder let git: () -> Git
 
   @Environment(\.duoSplit) private var split
   @Environment(\.verticalSizeClass) private var verticalSizeClass
-  @State private var section: Section = .overview
-  @State private var appliedInitialSection = false
+  @State private var ownPage: LaneDetailPage = .overview
+  /// A page is built on its first visit and then stays, with its scroll.
+  @State private var visitedPages: Set<LaneDetailPage> = []
 
   @Environment(\.dismiss) private var dismiss
 
@@ -627,6 +685,22 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   /// lane's actions are one ⋯ in the header, and the rail keeps the tabs.
   private var isShort: Bool { verticalSizeClass == .compact && split == nil }
 
+  private var selectedPage: Binding<LaneDetailPage> { page ?? $ownPage }
+  private var shownPage: LaneDetailPage { gitOnly ? .git : selectedPage.wrappedValue }
+
+  @ViewBuilder
+  private func keptPage<Page: View>(_ page: LaneDetailPage, @ViewBuilder content: () -> Page) -> some View {
+    let isShown = shownPage == page
+    if isShown || visitedPages.contains(page) {
+      content()
+        .opacity(isShown ? 1 : 0)
+        // Also closes the keyboard of a field on the page that goes away.
+        .disabled(!isShown)
+        .allowsHitTesting(isShown)
+        .accessibilityHidden(!isShown)
+    }
+  }
+
   var body: some View {
     let inner = VStack(spacing: 0) {
       // 16pt sides, the git pane's and the dashboard's, so the header, the
@@ -636,8 +710,8 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
         .padding(.top, 6)
         .padding(.bottom, gitOnly ? 8 : 0)
       if !gitOnly {
-        Picker("Section", selection: $section) {
-          ForEach(Section.allCases) { option in
+        Picker("Section", selection: selectedPage) {
+          ForEach(LaneDetailPage.allCases) { option in
             Text(option.rawValue).tag(option)
           }
         }
@@ -646,11 +720,9 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
         .padding(.top, 12)
         .padding(.bottom, 8)
       }
-      Group {
-        switch (gitOnly ? .git : section) {
-        case .overview: dashboard()
-        case .git: git()
-        }
+      ZStack(alignment: .top) {
+        keptPage(.overview, content: dashboard)
+        keptPage(.git, content: git)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
@@ -664,16 +736,11 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
       }
     }
     .adeScreenBackground()
-    .onAppear {
-      if !appliedInitialSection {
-        appliedInitialSection = true
-        if startsOnGit || gitOnly {
-          section = .git
-        }
-      }
+    .onChange(of: shownPage, initial: true) { _, shown in
+      visitedPages.insert(shown)
     }
     .onChange(of: forcesGit, initial: true) { _, forces in
-      if forces { section = .git }
+      if forces, selectedPage.wrappedValue != .git { selectedPage.wrappedValue = .git }
     }
   }
 
@@ -783,6 +850,7 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
     if isShort {
       content
         .navigationBarBackButtonHidden(true)
+        .adeInteractiveSwipeBack()
         .toolbar {
           ToolbarItem(placement: .topBarLeading) {
             Button("Back", systemImage: "chevron.left") { dismiss() }
@@ -827,7 +895,7 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   @ViewBuilder
   private var pullRequestButton: some View {
     if let pullRequest {
-      Button("PR #\(pullRequest.githubPrNumber)", systemImage: "arrow.triangle.pull") {
+      Button(String("PR #\(pullRequest.githubPrNumber)"), systemImage: "arrow.triangle.pull") {
         onOpenPullRequest(pullRequest)
       }
     } else {
@@ -875,6 +943,9 @@ struct LaneDuoDashboard: View {
   let onOpenPullRequest: (PullRequestListItem) -> Void
   let onCreatePullRequest: () -> Void
   let onOpenChat: (AgentChatSessionSummary) -> Void
+  /// The first read runs: what is not known yet is drawn as a shape, never as
+  /// "none".
+  var isLoading = false
 
   private var lane: LaneSummary { snapshot.lane }
 
@@ -1043,8 +1114,14 @@ struct LaneDuoDashboard: View {
       // "Changes" header below the other sections' headers.
       Group {
         if all.isEmpty {
-          Text("No uncommitted changes")
-            .foregroundStyle(ADEColor.textSecondary)
+          if isLoading {
+            Text("No uncommitted changes")
+              .redacted(reason: .placeholder)
+              .accessibilityLabel("Loading the changes")
+          } else {
+            Text(noFilesText)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
         } else {
           LabeledContent("Staged", value: fileCount(staged.count))
           LabeledContent("Unstaged", value: fileCount(unstaged.count))
@@ -1057,6 +1134,11 @@ struct LaneDuoDashboard: View {
     } header: {
       Text("Changes")
     }
+  }
+
+  private var noFilesText: String {
+    if detail?.diffChanges != nil { return "No uncommitted changes" }
+    return detail == nil ? "Reconnect to see the changes" : "The changes could not be read"
   }
 
   private func fileCount(_ count: Int) -> String {
@@ -1080,10 +1162,10 @@ struct LaneDuoDashboard: View {
               Text(verbatim: commit.shortSha)
                 .font(.adeMono(11))
                 .foregroundStyle(ADEColor.accent)
-              Text("\(commit.authorName) · \(prCompactRelativeTime(commit.authoredAt))")
+              Text(commit.isPending ? "Committing…" : "\(commit.authorName) · \(prCompactRelativeTime(commit.authoredAt))")
                 .font(.caption)
                 .foregroundStyle(ADEColor.textMuted)
-              if !commit.pushed {
+              if !commit.pushed, !commit.isPending {
                 Text("not pushed")
                   .font(.caption)
                   .foregroundStyle(ADEColor.warning)
@@ -1091,6 +1173,17 @@ struct LaneDuoDashboard: View {
             }
           }
         }
+      }
+    } else if isLoading {
+      Section("History") {
+        ForEach(0..<4, id: \.self) { _ in
+          VStack(alignment: .leading, spacing: 3) {
+            Text("A commit in this lane's history").font(.subheadline)
+            Text("0000000 a person yesterday").font(.caption)
+          }
+        }
+        .redacted(reason: .placeholder)
+        .accessibilityHidden(true)
       }
     }
   }

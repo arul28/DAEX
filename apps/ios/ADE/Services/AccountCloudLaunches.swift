@@ -2,6 +2,9 @@ import Foundation
 import OSLog
 import SwiftUI
 
+/// The desktop's name for a project's own checkout (`PRIMARY_LANE_DISPLAY_NAME`).
+private let cloudLaunchPrimaryLaneName = "Main checkout"
+
 private let cloudLaunchLog = Logger(subsystem: "com.ade.ios", category: "cloud-launches")
 
 // A chat on ADE Cloud started from the phone with no computer of the
@@ -9,7 +12,7 @@ private let cloudLaunchLog = Logger(subsystem: "com.ade.ios", category: "cloud-l
 // account project's id. The server makes the computer, clones the repo, waits
 // for the provider sign-in and sends the first message, which it keeps, so
 // the app may close. The web app sends the same request
-// (`apps/desktop/src/renderer/state/accountCloudLaunches.ts`); the contract
+// (`apps/desktop/src/renderer/webclient/adapter/cloudChatLaunches.ts`); the contract
 // is `apps/account-directory/src/cloud/contract.ts` (read in
 // `CloudLaunchContract.swift`; start args in `CloudLaunchArgs.swift`, setup
 // steps in `CloudSetupSteps.swift`).
@@ -94,6 +97,14 @@ final class AccountCloudLaunchStore: ObservableObject {
     /// The start failed, the launch failed, or it was cancelled.
     var failed: Bool { startError != nil || (answerLost == nil && record?.failed == true) }
     var cancelled: Bool { record?.cancelled == true }
+    /// Only the lane's own setup failed: its computer is up and can start the
+    /// chat without it. The host's rule for its own launches
+    /// (`chatLaunchCanStartAnyway`), read from the server's record.
+    var canStartAnyway: Bool {
+      guard !isLane, startError == nil, answerLost == nil, let record, record.state == "failed",
+            record.instanceId != nil, record.sessionId == nil else { return false }
+      return record.stages.first { $0.status == "failed" }?.id == ChatLaunchStageId.environment.rawValue
+    }
     /// The launch's page can queue a message now.
     var canQueueMessages: Bool { !isLane && startError == nil && record?.takesMessages == true }
     /// Still worth reading again: in progress, a lane launch whose computer
@@ -114,6 +125,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let name: String
     let contentType: String
     let data: Data
+    let intent: String?
   }
 
   @Published private(set) var entries: [Entry] = []
@@ -126,8 +138,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// refusal never makes it discardable.
   private var startsMaybeMade: Set<String> = []
   /// Finished or failed launches the person hid on this phone, kept per
-  /// account for two weeks (the server lists a failure for a day), as the
-  /// desktop keeps them (`accountCloudLaunches.ts`). Never shared between accounts.
+  /// account for two weeks (the server lists a failure for a day). Never shared
+  /// between accounts.
   @Published private var hiddenIds: Set<String> = []
   /// The account whose hidden ids `hiddenIds` holds; nil before the first read.
   private var hiddenIdsUserId: String?
@@ -177,16 +189,19 @@ final class AccountCloudLaunchStore: ObservableObject {
   private static let lastModelKey = "ade.cloudChat.lastModel.v1"
 
   func entries(forOrigin origin: String, instances: [CloudServerInstance] = []) -> [Entry] {
-    let key = origin.lowercased()
+    let key = AccountProject.normalizeCloudOrigin(origin)
+    guard !key.isEmpty else { return [] }
     return entries.filter {
-      $0.origin == key && $0.record?.state != "cancelled" && !hiddenIds.contains($0.launchId)
+      AccountProject.normalizeCloudOrigin($0.origin ?? "") == key
+        && $0.record?.state != "cancelled"
+        && !hiddenIds.contains($0.launchId)
         && !isReplaced($0.launchId, instances: instances)
     }
   }
 
   /// A failed launch whose lane runs on another computer now: a later launch
   /// replaced it, so it is nothing to retry (a Retry would give the lane a
-  /// second computer). The web's rule (`WebCloudSetupCards`).
+  /// second computer).
   func isReplaced(_ launchId: String, instances: [CloudServerInstance]) -> Bool {
     guard let record = entries.first(where: { $0.launchId == launchId })?.record,
           record.state == "failed",
@@ -373,6 +388,8 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// Starts a chat on ADE Cloud for one of the account's projects: on a new
   /// cloud lane named from the prompt, or on an existing cloud lane
   /// (`existingLane`, its lane id and name), with or without a computer.
+  /// `checkoutMode` "primary" (a new project's first message) works in the
+  /// main checkout: the start names no lane of its own.
   /// Answers the launch id.
   @discardableResult
   func start(
@@ -388,10 +405,11 @@ final class AccountCloudLaunchStore: ObservableObject {
     copilotAutoTier: String? = nil,
     displayText: String? = nil,
     contextAttachments: [RemoteJSONValue] = [],
-    files: [(name: String, contentType: String, data: Data)] = [],
+    files: [CloudLaunchUploadFile] = [],
     existingLane: (id: String, name: String)? = nil,
     existingBranch: String? = nil,
     newLaneName: String? = nil,
+    checkoutMode: String? = nil,
     os: String? = nil,
     sizeId: String? = nil,
     sizeChoice: String? = nil,
@@ -418,16 +436,24 @@ final class AccountCloudLaunchStore: ObservableObject {
     if fast { chat["fast"] = .bool(true) }
     // The server takes the files first, then a start that names each by id and size.
     let launchFiles = files.enumerated().map { index, file in
-      LaunchFile(fileId: "f\(index)-\(launchId.prefix(8))", name: file.name, contentType: file.contentType, data: file.data)
+      LaunchFile(
+        fileId: "f\(index)-\(launchId.prefix(8))",
+        name: file.name,
+        contentType: file.contentType,
+        data: file.data,
+        intent: file.intent
+      )
     }
     if !launchFiles.isEmpty {
-      chat["attachments"] = .array(launchFiles.map { file in
-        .object([
+      chat["attachments"] = .array(launchFiles.map { file -> RemoteJSONValue in
+        var entry: [String: RemoteJSONValue] = [
           "fileId": .string(file.fileId),
           "name": .string(file.name),
           "contentType": .string(file.contentType),
           "sizeBytes": .number(Double(file.data.count)),
-        ])
+        ]
+        if file.intent == "user_prompt" { entry["intent"] = .string("user_prompt") }
+        return .object(entry)
       })
       pendingFiles[launchId] = launchFiles
     }
@@ -455,7 +481,14 @@ final class AccountCloudLaunchStore: ObservableObject {
     // refuses the whole start; Retry sends this same body. Without them the
     // chat would lose its issue or run looser than the pick, so a start
     // whose own settings are over the cap is refused here, never sent bare.
-    guard let appArgs = cloudLaunchAppArgs(create: permission.create, message: message) else {
+    let cloudFileIntents: [String?]? = launchFiles.contains(where: { $0.intent == "user_prompt" })
+      ? launchFiles.map { file -> String? in file.intent == "user_prompt" ? "user_prompt" : nil }
+      : nil
+    guard let appArgs = cloudLaunchAppArgs(
+      create: permission.create,
+      message: message,
+      cloudFileIntents: cloudFileIntents
+    ) else {
       pendingFiles[launchId] = nil
       entries.insert(Entry(
         launchId: launchId,
@@ -481,7 +514,12 @@ final class AccountCloudLaunchStore: ObservableObject {
       fields["sizeId"] = .string(sizeId)
       if let sizeChoice { fields["sizeChoice"] = .string(sizeChoice) }
     }
-    if let existingLane {
+    if checkoutMode == "primary", existingLane == nil {
+      // A name without `autoName`: the server gives a start with no name one
+      // from the message, and the computer would then rename the checkout.
+      fields["checkoutMode"] = .string("primary")
+      fields["lane"] = .object(["name": .string(cloudLaunchPrimaryLaneName)])
+    } else if let existingLane {
       // Only a lane whose computer was deleted starts here (a lane with a
       // computer starts its chat on that computer): its new computer checks
       // out the lane's branch, not a fresh one from the default branch.
@@ -624,7 +662,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let maybeMade = startsMaybeMade.contains(launchId)
     guard let client = await sync.cloudServerClient() else {
       patch(launchId) {
-        $0.startError = "Sign in to \(Brand.name) to start a chat on \(Brand.cloudName)."
+        $0.startError = sync.cloudSignInProblem("start a chat on \(Brand.cloudName)")
         $0.startNeverReached = !maybeMade
       }
       return
@@ -719,7 +757,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// `deleteComputer`: the person confirmed a warning that the work done on its computer goes too.
   func cancel(_ launchId: String, deleteComputer: Bool = false, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to cancel this chat." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("cancel this chat") }
     do {
       let record = try await client.cancelLaunch(launchId, deleteComputer: deleteComputer)
       if generation == accountGeneration {
@@ -864,7 +902,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// sentence to show when the server refused it.
   func addMessage(_ launchId: String, text: String, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to send this message." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("send this message") }
     let messageId = unconfirmedMessages[launchId].flatMap { $0.text == text ? $0.messageId : nil } ?? Self.newMessageId()
     unconfirmedMessages[launchId] = (text, messageId)
     // Shown at once as "Sending", as the desktop does; the server's row replaces it.
@@ -949,6 +987,37 @@ final class AccountCloudLaunchStore: ObservableObject {
       connectPhases[launchId] = nil
     }
     return outcome
+  }
+
+  /// "Start anyway" on a chat whose lane setup failed: connects the launch's
+  /// computer (the tap may wake it) and has it start the agent without the
+  /// setup. Returns why not, or nil once the launch runs again.
+  func startAnyway(_ launchId: String, using sync: SyncService) async -> String? {
+    guard let entry = entries.first(where: { $0.launchId == launchId }), entry.canStartAnyway,
+          let instanceId = entry.record?.instanceId else { return nil }
+    let generation = accountGeneration
+    switch await connectComputer(launchId, wake: true, using: sync) {
+    case .ready: break
+    case .cancelled: return nil
+    case .computerGone: return "This chat's computer was deleted. Retry starts the chat again."
+    case .pairingFailed(let reason): return "Couldn't connect this phone to the chat's computer. \(reason)"
+    case .accountUnread, .answersAsAnother, .notAnswering, .notListed, .otherProject:
+      return "The chat's computer isn't answering. Try again in a moment."
+    }
+    do {
+      try await sync.startCloudLaunchNow(launchId: launchId, instanceId: instanceId, origin: entry.origin ?? entry.record?.projectOrigin)
+    } catch {
+      return SyncUserFacingError.message(for: error)
+    }
+    // Its computer tells the server within seconds; from then on the usual poll follows it.
+    for _ in 0..<10 {
+      guard generation == accountGeneration, !Task.isCancelled else { return nil }
+      await refresh(launchId, using: sync)
+      // Running, or stopped at a later step: the card says which.
+      guard entries.first(where: { $0.launchId == launchId })?.canStartAnyway == true else { return nil }
+      try? await Task.sleep(for: .seconds(2))
+    }
+    return "The computer took the start, but \(Brand.cloudName) doesn't show it yet."
   }
 
   /// Once a launch this phone started runs (its chat exists, or a lane

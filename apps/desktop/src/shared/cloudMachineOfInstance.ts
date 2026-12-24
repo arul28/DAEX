@@ -56,6 +56,7 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     ...(instance.statusReason?.code === "computer_unavailable"
       ? { unavailable: instance.statusReason.message?.trim() || CLOUD_COMPUTER_UNAVAILABLE_SENTENCE }
       : {}),
+    ...(instance.signedOut === true ? { signedOut: true as const } : {}),
     machineKey: instance.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null,
     createdAtMs: instance.created != null ? instance.created * 1000 : null,
     sleep: cloudSleepPolicyOf(instance),
@@ -72,6 +73,7 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     // The DAEX Cloud Mac: an older server leaves these out (Linux, nothing refused).
     ...(instance.os === "mac" ? { os: "mac" as const, mac: instance.mac ?? null } : {}),
     ...(instance.unsupported?.length ? { unsupported: [...instance.unsupported] } : {}),
+    ...(instance.runnerChatId ? { runnerChatId: instance.runnerChatId, runnerProjectOrigin: instance.runnerProjectOrigin ?? null } : {}),
     ...(lane ? { lane } : {}),
     replacesInstanceId: instance.metadata.ade_moved_from ?? instance.metadata.ade_copied_from ?? null,
   };

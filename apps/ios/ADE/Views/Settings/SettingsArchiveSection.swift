@@ -333,7 +333,10 @@ struct ArchiveEverywhereSections: View {
   private func group(_ title: String, _ rows: [ArchiveEntry]) -> some View {
     let bytes = rows.reduce(0) { $0 + ($1.item.sizeBytes ?? 0) }
     return Section {
-      ForEach(rows) { entry in row(entry) }
+      ForEach(rows) { entry in
+        ListCell { row(entry) }
+          .adeSettingsListRow()
+      }
     } header: {
       ADESettingsHeader(title: title, inList: true) {
         Text(bytes > 0 ? "\(rows.count) · \(archiveBytesLabel(bytes))" : "\(rows.count)")
@@ -352,11 +355,9 @@ struct ArchiveEverywhereSections: View {
       disabled: disabled,
       onRestore: { Task { await store.restore(entry, sync: syncService, onChanged: onChanged) } }
     )
-    // On the row, so the popover on a wide screen points at it.
-    .confirmationDialog(
+    .alert(
       "Delete “\(entry.item.title)”?",
-      isPresented: pendingBinding(store, \.pendingDelete, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingDelete, id: entry.id)
     ) {
       Button("Delete", role: .destructive) {
         Task { await store.delete(entry, force: false, sync: syncService, onChanged: onChanged) }
@@ -367,10 +368,9 @@ struct ArchiveEverywhereSections: View {
         ? "Gone for good, transcripts and its folder too. Its branch stays."
         : "Gone for good, its transcript too.")
     }
-    .confirmationDialog(
+    .alert(
       "\(entry.item.title) has unsaved work",
-      isPresented: pendingBinding(store, \.pendingForce, id: entry.id),
-      titleVisibility: .visible
+      isPresented: pendingBinding(store, \.pendingForce, id: entry.id)
     ) {
       Button("Delete anyway", role: .destructive) {
         Task { await store.delete(entry, force: true, sync: syncService, onChanged: onChanged) }
@@ -379,7 +379,6 @@ struct ArchiveEverywhereSections: View {
     } message: {
       Text(store.pendingForce?.message ?? "")
     }
-    .adeSettingsListRow()
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
       Button(role: .destructive) {
         store.pendingDelete = entry

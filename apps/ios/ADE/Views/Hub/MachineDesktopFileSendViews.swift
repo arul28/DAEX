@@ -126,6 +126,7 @@ private struct MachineDesktopFileSendFlow: ViewModifier {
 
 /// How the send goes, in the viewer's message place.
 struct MachineDesktopFileStatus: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let status: MachineDesktopFileSend.Status
   let onCancel: () -> Void
   let onDismiss: () -> Void
@@ -152,7 +153,7 @@ struct MachineDesktopFileStatus: View {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 3) {
               line("Saved \(name)")
-              Text(path).font(.footnote).foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
+              Text(streamerMode ? StreamerMode.homePath(path) : path).font(.footnote).foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
             }
             closeMark
           }

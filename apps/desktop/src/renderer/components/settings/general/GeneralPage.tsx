@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowClockwise, ArrowRight, CircleNotch, Desktop, UserCircle, Wrench } from "@phosphor-icons/react";
 import type { AppInfo } from "../../../../shared/types";
@@ -85,8 +86,10 @@ function CardHead({ icon, title, action, onAction }: { icon: React.ReactNode; ti
 
 function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) {
   const { status } = useAccountStatus();
-  const name = status.signedIn ? status.name?.trim() || null : null;
-  const email = status.signedIn ? status.email?.trim() || null : null;
+  const streamerMode = useStreamerMode();
+  const showIdentity = status.signedIn && !streamerMode;
+  const name = showIdentity ? status.name?.trim() || null : null;
+  const email = showIdentity ? status.email?.trim() || null : null;
   const primary = status.signedIn ? name || email || `Your ${BRAND.NAME} account` : accountSessionShortLabel(accountSessionState(status));
   const daily = sources.usage?.dailyUsage7d ?? null;
   const week = useMemo(() => {

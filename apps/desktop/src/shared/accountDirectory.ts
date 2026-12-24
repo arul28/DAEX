@@ -171,9 +171,7 @@ export function resolveTrustedAccountDirectoryBaseUrl(
 
 /**
  * Development tokens are accepted only by ADE's isolated development Worker;
- * every other issuer uses the production directory. The project may select an
- * issuer, but it can never select an arbitrary bearer destination through this
- * mapping.
+ * every other issuer uses the production directory.
  */
 export function officialAccountDirectoryUrlForIssuer(
   rawIssuer: string | null | undefined,
@@ -243,6 +241,12 @@ export function parseAccountMachine(value: unknown): AdeAccountMachine | null {
     ...parseMachineInventory(value),
     ...parseMachinePower(value),
     ...parseMachineUpdate(value),
+    ...(isRecord(value.cloud)
+      && typeof value.cloud.state === "string"
+      && typeof value.cloud.stateAt === "number"
+      && Number.isFinite(value.cloud.stateAt)
+      ? { cloud: { state: value.cloud.state.slice(0, 32), stateAt: value.cloud.stateAt } }
+      : {}),
   };
 }
 
@@ -400,6 +404,15 @@ export function accountMachineRowName(machine: AdeAccountMachine): string | null
   return (reported && suffix && reported.endsWith(suffix) ? reported.slice(0, -suffix.length) : reported) || null;
 }
 
+/**
+ * The name a question says: the computer alone for the plain install,
+ * "MacBook Pro · DAEX Beta" for any other, so two installs stay apart
+ * (iOS `SettingsMachine.spokenName`).
+ */
+export function accountMachineSpokenName(machine: AdeAccountMachine): string | null {
+  return machine.channel === "stable" ? accountMachineDisplayName(machine) : accountMachineRowLabel(machine);
+}
+
 /** A Remove warns when the machine reported in within this window. */
 export const ACCOUNT_MACHINE_RECENT_ACTIVITY_MS = 5 * 60_000;
 
@@ -462,13 +475,8 @@ export function accountMachineRemoveConfirmTitle(name: string | null | undefined
  * The body of every Remove confirmation for another machine (desktop sheet
  * and web confirm): one short line saying what happens.
  */
-export function accountMachineRemovalConfirmBody(
-  machine: AdeAccountMachine,
-  _nowMs: number = Date.now(),
-): string {
-  const name = nameOrThisComputer(accountMachineDisplayName(machine));
-  return `Removes ${name} from your ${BRAND.NAME} account on every device, signs it out, and clears your account data there — your repos and local logins stay.`;
-}
+export const ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY =
+  "Signs it out, clears your account data there, and takes it off every device. Your repos and local logins stay.";
 
 export const ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL = "Remove and sign out";
 
@@ -497,10 +505,8 @@ export function accountMachineForgetConfirmTitle(name: string | null | undefined
   return `Forget ${nameOrThisComputer(name)}?`;
 }
 
-export function accountMachineForgetConfirmBody(name: string | null | undefined): string {
-  const subject = capitalized(nameOrThisComputer(name));
-  return `${subject} leaves your machine list on every device. It stays signed in to ${BRAND.NAME}. To see it again, choose Show again under Forgotten computers, or reconnect it from that computer.`;
-}
+export const ACCOUNT_MACHINE_FORGET_CONFIRM_BODY =
+  "It leaves your list on every device but stays signed in. Show it again under Forgotten computers.";
 
 /** Not danger red: Forget hides, it does not sign anything out. */
 export const ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL = "Forget";
@@ -677,9 +683,9 @@ export function trustedAccountRelayBaseUrls(
   }))];
 }
 
-export async function readBoundedAccountDirectoryJson(response: Response): Promise<unknown> {
+export async function readBoundedAccountDirectoryJson(response: Response, maxBytes = MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES): Promise<unknown> {
   const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     throw new Error("Machine directory response exceeded the size limit.");
   }
   if (!response.body) throw new Error("Machine directory response was empty.");
@@ -693,7 +699,7 @@ export async function readBoundedAccountDirectoryJson(response: Response): Promi
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES) {
+      if (bytes > maxBytes) {
         await reader.cancel();
         throw new Error("Machine directory response exceeded the size limit.");
       }
@@ -885,7 +891,19 @@ export async function fetchAccountMachines(args: {
       let refreshedToken: string | null = null;
       try {
         refreshedToken = (await args.refreshAccessToken())?.trim() || null;
-      } catch {
+      } catch (refreshError) {
+        // A bounded token-refresh timeout is transient, not proof the session
+        // was rejected; surface it as `unavailable` instead of `auth_expired`.
+        if (
+          refreshError instanceof Error
+          && (refreshError as { retryableRefreshTimeout?: unknown }).retryableRefreshTimeout === true
+        ) {
+          return {
+            state: "unavailable",
+            machines: [],
+            message: refreshError.message,
+          };
+        }
         // Preserve the original 401 classification. The auth service owns any
         // definitive session invalidation performed by the forced refresh.
       }

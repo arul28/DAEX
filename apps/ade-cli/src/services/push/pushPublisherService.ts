@@ -4,6 +4,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import { createRepeatedFailureGate } from "../../../../desktop/src/main/services/logging/repeatedFailure";
 import { GOAL_BLOCKED_NOTICE_STATUS, GOAL_REACHED_NOTICE_STATUS } from "../../../../desktop/src/shared/chatGoals";
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../../../desktop/src/shared/types/chat";
+import { isSubagentStandbyProgress } from "../../../../desktop/src/shared/chatSubagents";
 import { approvalRequestKind, isQuestionKind } from "../../../../desktop/src/shared/pendingInputAnswers";
 import { readPendingInputSubagent } from "../../../../desktop/src/shared/pendingInputRequest";
 import {
@@ -44,6 +45,7 @@ import {
 import {
   ATTENTION_RECENT_TTL_MS,
   RUNNING_TTL_MS,
+  agentAttentionPhase,
   attentionMachineRef,
   buildAttentionItems as projectAttentionItems,
   laneTitleLine,
@@ -189,6 +191,9 @@ const CHAT_REPORT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "system_notice",
   "error",
   "subagent_result",
+  // Mirrors of a helper's events. The original beside each one is what counts.
+  "subagent.started",
+  "subagent.progress",
   "subagent.completed",
   "completion_report",
   "user_message_resolution",
@@ -214,6 +219,8 @@ const CHAT_REPORT_EVENT_TYPES: ReadonlySet<string> = new Set([
   "linear_issue",
   "github_issue",
   "jira_issue",
+  // A card of DAEX, not of the agent: a pull request got merged, checked or reviewed.
+  "ade_card",
 ]);
 /**
  * How often a live run re-reads its own session summary — its title and its
@@ -355,6 +362,12 @@ type PendingAlert = {
 type PushAgentChatService = {
   subscribeToEvents: (cb: (event: AgentChatEventEnvelope) => void) => () => void;
   getSessionSummary: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
+  /** Optional lightweight in-memory metadata lookup for periodic run-meta refreshes. */
+  getRunMetaLight?: (
+    sessionId: string,
+  ) => Pick<AgentChatSessionSummary, "title" | "laneId" | "provider" | "model" | "interactionMode"> | null;
+  /** Whether its turn runs, and whether helpers work beside it: the Work row's own answer. */
+  getLiveWork?: (sessionId: string) => { turnActive: boolean; helpersWorking: boolean };
   /** The chat's "Notified you" line; see `sendChatMessage`. */
   recordUserNotification?: (args: { sessionId: string; title: string; body?: string | null }) => void;
 };
@@ -558,7 +571,13 @@ function readOutcomeCount(result: Record<string, unknown> | null | undefined, ke
   return Number.isFinite(value) ? value : 0;
 }
 
-type RelayAlertOutcome = { deviceId: string; delivered: boolean; suppressed: boolean };
+type RelayAlertOutcome = {
+  deviceId: string;
+  delivered: boolean;
+  suppressed: boolean;
+  /** The relay holds no reachable route from this machine to the phone. */
+  notRegistered: boolean;
+};
 
 type AlertDeliveryAttempt = {
   alert: PendingAlert | null;
@@ -581,6 +600,7 @@ function readAlertOutcomes(result: Record<string, unknown> | null | undefined): 
       deviceId: entry.deviceId as string,
       delivered: entry.delivered === true,
       suppressed: entry.suppressed === true,
+      notRegistered: entry.skipped === "not_registered",
     }));
 }
 
@@ -893,13 +913,13 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   };
 
   /**
-   * Detached copy for `recentRuns`. The background-task set must be copied, not
-   * aliased: the live run keeps mutating it, and a shared reference would let a
-   * later drain silently rewrite the archived snapshot's phase.
+   * Detached copy for `recentRuns`: a run at rest. Nothing reports the end of
+   * background work to a copy, so one that kept it would show as working on.
    */
   const snapshotRun = (run: AgentRunState): AgentRunState => ({
     ...run,
-    backgroundTaskIds: new Set(run.backgroundTaskIds),
+    backgroundTaskIds: new Set(),
+    helpersWorking: false,
   });
 
   const markRunUpdated = (run: AgentRunState): void => {
@@ -983,6 +1003,88 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     }
     for (const taskId of live) applyBackgroundTaskUpdate(run, taskId, "running");
     return run.phase !== before;
+  };
+
+  const liveWorkOf = (scopeKey: string, sessionId: string) => {
+    try {
+      return scopes.get(scopeKey)?.agentChatService?.getLiveWork?.(sessionId) ?? null;
+    } catch (error) {
+      logWarn("push.live_work_failed", error);
+      return null;
+    }
+  };
+
+  /**
+   * Asks every chat what it does now: a run is working while the chat's turn
+   * runs or a helper works beside it. Asked each time the runs are shown, so
+   * this can neither miss an end nor disagree with the Work row, whatever
+   * order the events came in. True when a run shows something else than before.
+   *
+   * How a turn ended is for its own last event to say, and a chat can be at
+   * rest some seconds before that event (Claude, at a refused usage limit). So
+   * a turn is only called completed here once that event had time to come.
+   */
+  const applyLiveWork = (): boolean => {
+    let changed = false;
+    const nowMs = now();
+    for (const run of runs.values()) {
+      if (run.kind !== "chat") continue;
+      const work = liveWorkOf(run.scopeKey, run.sessionId);
+      if (!work) continue;
+      const before = agentAttentionPhase(run);
+      // During a turn a helper's end must not make the run look done.
+      if (work.helpersWorking || !work.turnActive) run.helpersWorking = work.helpersWorking;
+      const inTurn = run.phase === "starting" || (run.phase === "running" && !run.deferredTerminalPhase);
+      if (work.turnActive || !inTurn) {
+        run.atRestSince = null;
+      } else {
+        run.atRestSince ??= nowMs;
+        const waitMs = Math.max(run.atRestSince, run.lastActiveAt) + TERMINAL_RESUME_GRACE_MS - nowMs;
+        if (waitMs > 0) scheduleFlush(false, false, waitMs);
+        else settleRun(run, "completed");
+      }
+      if (agentAttentionPhase(run) === before) {
+        // The chat says that the work goes on, and one long tool can be silent
+        // for hours. Its row must not run out meanwhile.
+        if (
+          before === "running"
+          && (work.turnActive || work.helpersWorking)
+          && nowMs - run.lastActiveAt > RUNNING_TTL_MS / 2
+        ) {
+          markRunUpdated(run);
+          changed = true;
+        }
+        continue;
+      }
+      markRunUpdated(run);
+      run.statusSinceAt = run.lastActiveAt;
+      if (isTerminalPhase(run.phase)) recentRuns.set(run.sessionId, snapshotRun(run));
+      changed = true;
+    }
+    return changed;
+  };
+
+  /** A helper's own events say when to ask (`applyLiveWork`), not what to show. */
+  const onHelperEvent = (
+    scopeKey: string,
+    sessionId: string,
+    event: Extract<AgentChatEventEnvelope["event"], { type: "subagent_started" | "subagent_progress" }>,
+  ): void => {
+    const run = runs.get(sessionId);
+    if (!run) {
+      const work = liveWorkOf(scopeKey, sessionId);
+      // A helper that parked is no news of a chat nobody follows.
+      if (work && !work.turnActive && !work.helpersWorking && event.type !== "subagent_started") return;
+      setRunPhase(ensureRun(sessionId, scopeKey), work && !work.turnActive ? "completed" : "running");
+      scheduleFlush(false);
+      return;
+    }
+    if (run.phase === "starting") setRunPhase(run, "running");
+    const atRest = isTerminalPhase(run.phase) && !run.helpersWorking;
+    if (!atRest) markRunUpdated(run);
+    // Steady progress of a run already shown as working is no news.
+    const steady = event.type === "subagent_progress" && !isSubagentStandbyProgress(event) && !atRest && run.metaResolved;
+    if (!steady || now() - run.chatMetaCheckedAt >= CHAT_META_REFRESH_MS) scheduleFlush(false);
   };
 
   /**
@@ -1084,6 +1186,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     includeRoster: boolean,
     messages: readonly StoredUserMessage[] = messagesForPublish(nowMs),
   ): Promise<AttentionItem[]> => {
+    // A reader can ask between two flushes; the next one then publishes the change.
+    if (applyLiveWork()) scheduleFlush(false);
     const accountOwnerId = deps.getAccountOwnerId?.()?.trim() || null;
     return await projectAttentionItems({
       nowMs,
@@ -1323,10 +1427,13 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     runs.get(sessionId)?.openCards?.clear();
   };
 
-  const scheduleFlush = (immediate: boolean, activityChanged = true): void => {
+  const scheduleFlush = (
+    immediate: boolean,
+    activityChanged = true,
+    delay = immediate ? promptFlushMs : flushDebounceMs,
+  ): void => {
     if (disposed || isMachineRevoked()) return;
     if (activityChanged) scheduledFlushIncludesActivity = true;
-    const delay = immediate ? promptFlushMs : flushDebounceMs;
     const fireAt = now() + delay;
     // Keep the earliest scheduled flush — a prompt (immediate) is never pushed
     // out by a later debounced event, and a burst still fires within `delay`.
@@ -1454,15 +1561,25 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    */
   const applyChatSummary = (
     run: AgentRunState,
-    summary: AgentChatSessionSummary,
+    summary: Pick<AgentChatSessionSummary, "title" | "model" | "provider" | "laneId" | "interactionMode">,
     scope: AttachedScope | undefined,
-  ): void => {
+  ): boolean => {
+    const prevTitle = run.title;
+    const prevModel = run.model;
+    const prevAgent = run.agent;
+    const prevLane = run.lane;
+    const prevMode = run.chatActivityMode;
     run.title = summary.title?.trim() || run.title || null;
     run.model = summary.model ?? run.model ?? null;
     run.agent = providerDisplayName(summary.provider) ?? run.agent;
     const laneName = scope?.resolveLaneName?.(summary.laneId);
     run.lane = laneName ?? run.lane ?? (summary.laneId || null);
     applyChatActivityMode(run, summary.interactionMode);
+    return run.title !== prevTitle
+      || run.model !== prevModel
+      || run.agent !== prevAgent
+      || run.lane !== prevLane
+      || run.chatActivityMode !== prevMode;
   };
 
   const applyChatActivityMode = (
@@ -1483,12 +1600,14 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
    * would be wrong for the life of the session. One bounded re-read on one
    * cadence serves both, rather than inferring either from the phase.
    */
-  const refreshChatRunMeta = async (nowMs: number): Promise<void> => {
+  const refreshChatRunMeta = async (nowMs: number): Promise<boolean> => {
+    let metaChanged = false;
+    const asyncRefreshes: Array<Promise<void>> = [];
     for (const run of runs.values()) {
       if (run.kind !== "chat" || !run.metaResolved) continue;
       // A finished run cannot be renamed into something else the user is
       // waiting on, and a terminal row does not render the planning glyph.
-      if (isTerminalPhase(run.phase)) continue;
+      if (isTerminalPhase(run.phase) && !run.helpersWorking) continue;
       if (nowMs - run.chatMetaCheckedAt < CHAT_META_REFRESH_MS) continue;
       const scope = scopes.get(run.scopeKey);
       const chat = scope?.agentChatService;
@@ -1496,14 +1615,38 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       // Stamp the attempt before awaiting so a slow/failing read cannot make
       // every flush retry the same session.
       run.chatMetaCheckedAt = nowMs;
-      try {
-        const summary = await chat.getSessionSummary(run.sessionId);
-        if (summary) applyChatSummary(run, summary, scope);
-      } catch {
-        // Keep the last known metadata: a failed read must not blank the title
-        // or flip the glyph.
+      if (typeof chat.getRunMetaLight === "function") {
+        try {
+          const light = chat.getRunMetaLight(run.sessionId);
+          if (light && applyChatSummary(run, light, scope)) metaChanged = true;
+        } catch (error) {
+          // Keep the last known metadata: a failed read must not blank the title
+          // or flip the glyph.
+          deps.logger.warn("push_publisher.chat_run_meta_light_failed", {
+            sessionId: run.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        continue;
       }
+      asyncRefreshes.push((async () => {
+        try {
+          const summary = await chat.getSessionSummary(run.sessionId);
+          if (summary && applyChatSummary(run, summary, scope)) metaChanged = true;
+        } catch (error) {
+          // Keep the last known metadata: a failed read must not blank the title
+          // or flip the glyph.
+          deps.logger.warn("push_publisher.chat_run_meta_refresh_failed", {
+            sessionId: run.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      })());
     }
+    if (asyncRefreshes.length > 0) {
+      await Promise.all(asyncRefreshes);
+    }
+    return metaChanged;
   };
 
   type ActivityPublishResponse = {
@@ -1942,12 +2085,13 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   };
 
   const flush = async (presenceOnly = false): Promise<void> => {
+    const workChanged = applyLiveWork();
     const nowMs = now();
     pruneRuns(nowMs);
     prunePrActivities(nowMs);
     await resolveMissingMeta();
-    await refreshChatRunMeta(nowMs);
-    const attentionPublishResult = await publishActivity(nowMs, presenceOnly);
+    const metaChanged = await refreshChatRunMeta(nowMs) || workChanged;
+    const attentionPublishResult = await publishActivity(nowMs, presenceOnly && !metaChanged);
     const accountAttentionPublished = attentionPublishResult === "published";
     // Before the phone gate: the desktop is told even when no phone is paired.
     // Best effort, and never allowed to stop the phone delivery below.
@@ -2147,6 +2291,16 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
           lastSentBadgeByDevice.set(attempt.deviceId, badgeCount);
         }
       }
+      // A phone that unpaired while this computer was off told the relay, not
+      // this computer. Stop naming it. One that registered again since this
+      // publish began keeps its new registration.
+      for (const outcome of alertOutcomes ?? []) {
+        if (!outcome.notRegistered) continue;
+        const published = devices.find((device) => device.deviceId === outcome.deviceId);
+        if (!published || deps.store.getDevice(outcome.deviceId)?.updatedAt !== published.updatedAt) continue;
+        deps.store.removeDevice(outcome.deviceId);
+        lastSentBadgeByDevice.delete(outcome.deviceId);
+      }
       const failureMessages = [
         ...(failedAlertCount > 0
           ? [`relay failed ${failedAlertCount} alert target${failedAlertCount === 1 ? "" : "s"}`]
@@ -2250,13 +2404,26 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       if (runs.has(sessionId)) scheduleFlush(false);
       return;
     }
-    if (goalNotice && !runs.has(sessionId)) {
+    if (event.type === "subagent_started" || event.type === "subagent_progress") {
+      onHelperEvent(scopeKey, sessionId, event);
+      return;
+    }
+    const wasNew = !runs.has(sessionId);
+    if (goalNotice && wasNew) {
       // A goal verdict lands after the turn that reached it. With no run left
       // to attach it to, the chat is at rest: alert from a settled run.
       setRunPhase(ensureRun(sessionId, scopeKey), "completed");
     }
 
     const run = ensureRun(sessionId, scopeKey);
+    const prevPhase = run.phase;
+    const prevDetail = run.detail;
+    const prevItemId = run.itemId;
+    const prevDeferred = run.deferredTerminalPhase;
+    const prevBgSize = run.backgroundTaskIds.size;
+    const prevOpenCardsSize = run.openCards?.size ?? 0;
+    const prevModel = run.model;
+    const prevAlertsLen = pendingAlerts.length;
     markRunUpdated(run);
 
     switch (event.type) {
@@ -2413,7 +2580,29 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       recentRuns.set(sessionId, snapshotRun(run));
     }
 
-    scheduleFlush(immediate);
+    // Only arm a flush when this event actually changed publishable run state,
+    // created a new run, still needs initial metadata resolution, or enqueued
+    // an alert. Steady-state streaming tokens (`text`, `tool_call`, `tokens`,
+    // etc.) still refresh `run.lastActiveAt` above for `pruneRuns` liveness
+    // without triggering 2-second full-roster rebuilds that produce zero delta.
+    const stateChanged = run.phase !== prevPhase
+      || run.detail !== prevDetail
+      || run.itemId !== prevItemId
+      || run.deferredTerminalPhase !== prevDeferred
+      || run.backgroundTaskIds.size !== prevBgSize
+      || (run.openCards?.size ?? 0) !== prevOpenCardsSize
+      || run.model !== prevModel;
+    const metaRefreshDue = !isTerminalPhase(run.phase) && now() - run.chatMetaCheckedAt >= CHAT_META_REFRESH_MS;
+    if (
+      immediate
+      || wasNew
+      || !run.metaResolved
+      || stateChanged
+      || metaRefreshDue
+      || pendingAlerts.length !== prevAlertsLen
+    ) {
+      scheduleFlush(immediate);
+    }
   };
 
   const enqueueFailedAlert = (run: AgentRunState): void => {
@@ -2724,12 +2913,28 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     }
   };
 
+  /**
+   * One phone's relay writes in the order they were asked for: an unregister
+   * must not land after the registration that followed it.
+   */
+  const deviceWrites = new Map<string, Promise<unknown>>();
+  const inDeviceOrder = async <T>(deviceId: string, write: () => Promise<T>): Promise<T> => {
+    const next = (deviceWrites.get(deviceId) ?? Promise.resolve()).then(write, write);
+    deviceWrites.set(deviceId, next);
+    try {
+      return await next;
+    } finally {
+      if (deviceWrites.get(deviceId) === next) deviceWrites.delete(deviceId);
+    }
+  };
+
   const buildDeliveryStatus = async (deviceId: string | null): Promise<PushDeliveryStatus> => {
     const snapshot = deps.store.getStatusSnapshot();
     const device = deviceId ? deps.store.getDevice(deviceId) : null;
     return {
       publisherEnabled: snapshot.enabled,
       relayUrl: deps.relayClient.baseUrl,
+      relayMachineKey: deps.store.getOrCreateIdentity().machineKey,
       relayApnsConfigured: await relayApnsConfigured(),
       deviceRegistered: Boolean(device && (device.apnsToken || device.pushToStartToken)),
       registeredDeviceCount: snapshot.registeredDeviceCount,
@@ -3030,9 +3235,11 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     },
 
     async handleDeviceRegistered(registration: PushDeviceRegistration): Promise<PushDeliveryStatus> {
-      await latchRevocation(() => deps.relayClient.claim());
-      await latchRevocation(() => deps.relayClient.registerDevice(registration));
-      deps.store.upsertDevice(registration);
+      await inDeviceOrder(registration.deviceId, async () => {
+        await latchRevocation(() => deps.relayClient.claim());
+        await latchRevocation(() => deps.relayClient.registerDevice(registration));
+        deps.store.upsertDevice(registration);
+      });
       deps.store.recordRelayContact(new Date().toISOString());
       // A freshly registered device should pick up any live run immediately.
       this.poke();
@@ -3053,13 +3260,21 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
     },
 
     async handleUnregister(deviceId: string): Promise<void> {
-      try {
-        await deps.relayClient.unregisterDevice(deviceId);
-      } catch (error) {
-        logWarn("push.unregister_failed", error);
-      }
-      deps.store.removeDevice(deviceId);
-      lastSentBadgeByDevice.delete(deviceId);
+      await inDeviceOrder(deviceId, async () => {
+        // First here: this computer sends only to phones it still lists, so the
+        // alerts stop now even when the relay cannot be reached. And the relay
+        // even when this computer cannot save it: either one stops the alerts.
+        try {
+          deps.store.removeDevice(deviceId);
+        } finally {
+          lastSentBadgeByDevice.delete(deviceId);
+          try {
+            await deps.relayClient.unregisterDevice(deviceId);
+          } catch (error) {
+            logWarn("push.unregister_failed", error);
+          }
+        }
+      });
     },
 
     setPrefs(deviceId: string, prefs: PushNotificationPrefs): boolean {
@@ -3424,6 +3639,14 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       flushTimer = null;
       flushFireAt = 0;
       dispose();
+    },
+
+    hasRegisteredDevices(): boolean {
+      return deps.store.hasRegisteredDevices();
+    },
+    canDeliverActionableAlerts(): boolean {
+      if (isGated()) return false;
+      return deps.store.listDevices().some((device) => Boolean(device.apnsToken));
     },
 
     // Exposed for tests / diagnostics.

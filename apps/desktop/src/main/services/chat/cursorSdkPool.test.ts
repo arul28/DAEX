@@ -36,6 +36,7 @@ const TEST_POLICY = {
   autoReview: true,
 } as const;
 const tempDirs: string[] = [];
+const systemTempDir = os.tmpdir();
 
 // Partial: modules this one loads bind other exports at import time (git.ts
 // wraps `execFile`), which Windows' import graph reaches. The worker fork and
@@ -365,19 +366,28 @@ function poolArgs(tag: string, extra: { activityRuntimeSocketPath?: string } = {
 }
 
 beforeEach(() => {
-  vi.stubEnv("ADE_HOME", makeTempDir("ade-cursor-test-home-"));
+  const home = makeTempDir("ade-cursor-test-home-");
+  vi.stubEnv("ADE_HOME", home);
+  // Keep worker sockets and project caches inside a private fixture. If a
+  // long temp path would put sockets in the shared fallback, isolate that too.
+  const { socketPath } = buildCursorSdkPaths({ projectRoot: home, poolKey: "probe", instanceId: "probe", tempDir: home });
+  const root = process.platform !== "win32" && !socketPath.startsWith(home + path.sep)
+    ? makeTempDir("ade-sdk-", "/tmp")
+    : home;
+  const tempDir = vi.spyOn(os, "tmpdir").mockReturnValue(root);
+  return () => tempDir.mockRestore();
 });
 
 afterEach(() => {
   forkMock.mockReset();
   vi.unstubAllEnvs();
-  for (const dir of tempDirs.splice(0)) {
+  for (const dir of tempDirs.splice(0).reverse()) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+function makeTempDir(prefix: string, parent = os.tmpdir()): string {
+  const dir = fs.mkdtempSync(path.join(parent, prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -459,6 +469,7 @@ describe("Cursor SDK pool paths", () => {
     // tmpdir (`/var/folders/<2>/<30>/T`) already spends 48 of them. Real keys:
     // the pool key carries a lane path and the instance id is a UUID.
     const paths = buildCursorSdkPaths({
+      tempDir: systemTempDir,
       projectRoot: path.join(os.homedir(), "Projects", "ADE", ".ade", "worktrees", "some-long-lane-name-41540d5a"),
       poolKey: "session-1e3fdc51-a1f9-4eda-9045-62646f3f4fb9:composer-grok-4.6:full-auto",
       instanceId: "a4f1c0de-7b52-4a1e-9c33-8d2b6e5f0a17",
@@ -508,7 +519,6 @@ describe("Cursor SDK pool paths", () => {
       expect(fs.statSync(path.dirname(paths.socketPath)).mode & 0o077).toBe(0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(path.dirname(paths.socketPath), { recursive: true, force: true });
     }
   });
 
@@ -540,8 +550,7 @@ describe("Cursor SDK pool paths", () => {
     forkMock.mockReturnValueOnce(failingChild);
     const args = { ...poolArgs("test-init-failure-cleanup"), projectRoot: makeTempDir("ade-cursor-init-fail-") };
     const { poolKey } = args;
-    // The per-user root is shared with every other worker on this machine, so
-    // compare against a snapshot rather than asserting it is empty.
+    // Check that the failed worker left no instance directory behind.
     const instanceRoot = path.dirname(path.dirname(
       buildCursorSdkPaths({ projectRoot: args.projectRoot, poolKey, instanceId: "probe" }).socketPath,
     ));

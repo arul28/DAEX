@@ -28,10 +28,40 @@
  * or a `?daex_src=` that is a campaign rather than a source, else
  * `utm_campaign`) and the first touch's `utm_source` / `utm_medium` /
  * `utm_campaign` are kept the same way, first one wins, as slugs only.
+ * Likewise the Gravity ad click that brought the person (`?daex_gr=` from the
+ * site, or Gravity's own click parameters when an ad lands here directly;
+ * `gravityAttribution.ts`), under the same consent plus Global Privacy
+ * Control, for the account server to report that sign-up to Gravity. A
+ * sign-up with no click is marked for Gravity too (`daex_gm`). Both happen
+ * only in the US and Canada (`/_r`; a click waits in session storage until it
+ * answers, and is dropped anywhere else), and never after daex.dev passed this
+ * browser's analytics-off or GPC along (`?daex_gm=0`).
  */
+import {
+  decodeGravityAttribution,
+  encodeGravityAttribution,
+  GRAVITY_ATTRIBUTION_PARAM,
+  GRAVITY_CLICK_PARAMS,
+  GRAVITY_LINK_TIME_PARAM,
+  GRAVITY_MEASURE_PARAM,
+  gravityClickFromSearch,
+  sanitizeGravityAttribution,
+} from "../../shared/gravityAttribution";
 import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import {
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  normalizeReplaySessionId,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
+  type ProductAnalyticsCapture,
+  type ProductAnalyticsReplayConfig,
+} from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
 
 const OPT_OUT_KEY = "ade:web-product-analytics-enabled";
@@ -46,6 +76,13 @@ const SIGNUP_SOURCE_KEY = "ade:web-signup-source";
 const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
+const GRAVITY_ATTRIBUTION_KEY = "ade:web-gravity-attribution";
+/** `"1"`: daex.dev said this browser turned website analytics off or sends GPC (`?daex_gm=0`). Kept until daex.dev passes a fresh click. */
+const GRAVITY_MEASURE_OFF_KEY = "ade:web-gravity-measure-off";
+/** This session's `/_r` answer: `"1"` the US or Canada, `"0"` anywhere else or unknown. */
+const GRAVITY_REGION_SESSION_KEY = "ade:web-gravity-measure-region";
+/** A click that arrived this session, held until the region answer says it may be kept. */
+const GRAVITY_PENDING_SESSION_KEY = "ade:web-gravity-pending-click";
 const SIGNUP_ATTRIBUTION_KEY = "ade:web-signup-attribution";
 const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
 const SIGNUP_ANON_ID_PARAM = "daex_aid";
@@ -249,7 +286,7 @@ type PendingCapture = {
   event: "ade_app_opened" | "ade_feature_used";
   key: string;
   dedupeMs: number;
-  properties: Record<string, string | boolean>;
+  properties: Record<string, string | number | boolean>;
   userId: string | null;
   nowMs: number;
 };
@@ -527,7 +564,7 @@ async function enqueue(
   event: "ade_app_opened" | "ade_feature_used",
   key: string,
   dedupeMs: number,
-  properties: Record<string, string | boolean>,
+  properties: Record<string, string | number | boolean>,
   userId: string | null,
 ): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
@@ -763,6 +800,88 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
   return out;
 }
 
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
+const WEB_DIRECT_ACTIONS = new Set([
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  "onboarding_tour_started",
+  "onboarding_tour_completed",
+  "onboarding_tour_skipped",
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  "auto_save_approaching_limit",
+]);
+const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
+  outcome: new Set([
+    "opened", "started", "completed", "cancelled", "failed", "blocked",
+    "timed_out",
+    "dest_local", "dest_remote", "dest_cloud", "dest_personal",
+  ]),
+  project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set(HOME_LANDING_GATE_MODES),
+  destination: new Set(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set(HOME_CHECKOUT_MODES),
+  model_family: new Set([
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku",
+    "cursor", "gemini", "grok", "muse", "local", "other",
+  ]),
+  trigger: new Set([...TOUR_TRIGGERS, ...PUBLISH_TRIGGERS]),
+  storage_kind: new Set(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set(PUBLISH_CREDENTIAL_SOURCES),
+  failure_kind: new Set(PUBLISH_FAILURE_KINDS),
+  reason: new Set([
+    "cancelled", "timeout", "expired", "denied", "refused", "network", "auth",
+    "permission", "rate_limited", "unavailable", "unsupported", "signed_out",
+    "out_of_hours", "github_missing", "github_too_new", "github_used",
+    "github_checking", "computer_limit", "tier_limit", "owner_limit",
+    "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
+    "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
+    "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+    "push_too_large", "file_too_large", "storage_quota", "other",
+  ]),
+};
+
+/**
+ * Fallback direct-to-PostHog capture for zero-GitHub / zero-machine hosted web
+ * sessions when no computer is connected yet. Strictly validates against closed
+ * feature, action, and property allowlists so no free text can leave the browser.
+ */
+export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, "surface">): boolean {
+  if (input.event !== "ade_feature_used" || !input.properties) return false;
+  const feature = typeof input.properties.feature === "string" ? input.properties.feature : "";
+  const action = typeof input.properties.action === "string" ? input.properties.action : "";
+  if (!WEB_DIRECT_FEATURES.has(feature) || !WEB_DIRECT_ACTIONS.has(action)) return false;
+  const sanitized: Record<string, string | number | boolean> = {
+    feature,
+    action,
+    source: "web_pre_connect",
+  };
+  for (const [key, value] of Object.entries(input.properties)) {
+    if (key === "feature" || key === "action" || key === "source") continue;
+    if (typeof value === "string") {
+      const allowedSet = WEB_DIRECT_STRING_ALLOWLIST[key];
+      if (allowedSet?.has(value)) sanitized[key] = value;
+    } else if (typeof value === "boolean" && key === "has_projects") {
+      sanitized[key] = value;
+    } else if (typeof value === "number" && Number.isFinite(value) && (key === "duration_ms" || key === "wait_ms")) {
+      sanitized[key] = Math.max(0, Math.min(1_000_000_000, Math.round(value)));
+    }
+  }
+  const dedupeKey = input.dedupeKey ?? `web_direct:${feature}:${action}:${String(sanitized.outcome ?? "")}`;
+  const dedupeMs = typeof input.minimumIntervalMs === "number" && Number.isFinite(input.minimumIntervalMs)
+    ? Math.max(1_000, input.minimumIntervalMs)
+    : 60_000;
+  void enqueue("ade_feature_used", dedupeKey, dedupeMs, sanitized, currentUserId).catch(() => undefined);
+  return true;
+}
+
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;
 /** The site's first-touch slugs (`SIGNUP_SOURCES` in apps/account-directory/src/signupAnalytics.ts). */
 const KNOWN_SIGNUP_SOURCES = new Set([
@@ -788,15 +907,25 @@ export function rememberSignupSourceFromUrl(): void {
   const entry = url.searchParams.get(SIGNUP_ENTRY_PARAM);
   const anonId = url.searchParams.get(SIGNUP_ANON_ID_PARAM);
   const attribution = signupAttributionFromParams(url.searchParams, source);
+  // daex.dev's "no" first, so it also covers a click on this same address and any click kept before.
+  if (url.searchParams.get(GRAVITY_MEASURE_PARAM) === "0") turnGravityOffFromSite();
+  const gravity = rememberGravityAttributionFromUrl(url);
   if (
-    source === null
+    !url.searchParams.has(GRAVITY_MEASURE_PARAM)
+    && source === null
     && entry === null
     && anonId === null
+    && !gravity
     && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM)
     && !UTM_PARAMS.some((key) => url.searchParams.has(key))
   ) return;
-  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, SIGNUP_ANON_ID_PARAM, ...UTM_PARAMS]) {
+  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, SIGNUP_ANON_ID_PARAM, GRAVITY_MEASURE_PARAM, ...UTM_PARAMS]) {
     url.searchParams.delete(key);
+  }
+  if (gravity) {
+    url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
+    url.searchParams.delete(GRAVITY_LINK_TIME_PARAM);
+    for (const key of GRAVITY_CLICK_PARAMS) url.searchParams.delete(key);
   }
   try {
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
@@ -887,6 +1016,204 @@ export function webSignupEntry(): string | null {
     return parsed.entry;
   } catch {
     return null;
+  }
+}
+
+/** When daex.dev's "no" (`?daex_gm=0`) arrived, held in memory too: a failed write still counts for this page. */
+let gravityOffFromSiteAt: number | null = null;
+
+/** daex.dev passed this browser's "no" along: nothing more goes to Gravity from here, and any kept click is dropped. */
+function turnGravityOffFromSite(): void {
+  gravityOffFromSiteAt = Date.now();
+  try {
+    storage()?.setItem(GRAVITY_MEASURE_OFF_KEY, String(gravityOffFromSiteAt));
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
+  } catch {
+    // The in-memory "no" holds for this page.
+  }
+}
+
+/**
+ * Gravity measurement needs the same consent, no Global Privacy Control
+ * signal, and no "no" carried from daex.dev. Unreadable storage counts as a no.
+ */
+function gravityAllowed(): boolean {
+  if (!allowed() || gravityOffFromSiteAt !== null) return false;
+  if (typeof navigator !== "undefined" && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true) return false;
+  try {
+    return storage()?.getItem(GRAVITY_MEASURE_OFF_KEY) == null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A "no" from daex.dev is lifted only by a click on a link daex.dev made after
+ * it (`?daex_gt=`), which it does only once website analytics is back on there.
+ * An older saved link, or a "no" whose time can't be read, keeps it.
+ */
+function liftGravityOffFromSite(url: URL, nowMs: number): void {
+  const linkTime = Number(url.searchParams.get(GRAVITY_LINK_TIME_PARAM));
+  if (!Number.isSafeInteger(linkTime) || linkTime > nowMs + 10 * 60_000) return;
+  let offAt = gravityOffFromSiteAt;
+  try {
+    const stored = storage()?.getItem(GRAVITY_MEASURE_OFF_KEY);
+    if (stored != null) offAt = Math.max(offAt ?? 0, /^\d{1,16}$/.test(stored) ? Number(stored) : Number.POSITIVE_INFINITY);
+  } catch {
+    return;
+  }
+  if (offAt !== null && linkTime <= offAt) return;
+  gravityOffFromSiteAt = null;
+  try {
+    storage()?.removeItem(GRAVITY_MEASURE_OFF_KEY);
+  } catch {
+    // The earlier "no" stays.
+  }
+}
+
+/** The visitor's region answer (`/_r`, once per session): "1" for the US or Canada, "0" otherwise or unknown. */
+function gravityRegion(): "1" | "0" | null {
+  try {
+    const value = window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY);
+    return value === "1" || value === "0" ? value : null;
+  } catch {
+    return "0";
+  }
+}
+
+/**
+ * Moves a click that waited for the region answer into the kept one, or drops
+ * it: a click is kept only for a visitor in the US or Canada (the campaign's
+ * countries; never the EU, the EEA, the UK or Switzerland).
+ */
+function settlePendingGravityClick(): void {
+  try {
+    const pending = window.sessionStorage.getItem(GRAVITY_PENDING_SESSION_KEY);
+    if (pending === null) return;
+    const region = gravityRegion();
+    if (region === null) return;
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
+    if (region !== "1" || !gravityAllowed()) return;
+    const attribution = decodeGravityAttribution(pending, Date.now());
+    if (!attribution) return;
+    // A newer click kept before stays (`capturedAt`).
+    const keptValue = storage()?.getItem(GRAVITY_ATTRIBUTION_KEY) ?? null;
+    const kept = keptValue ? decodeGravityAttribution(keptValue, Date.now()) : null;
+    if (kept && kept.capturedAt > attribution.capturedAt) return;
+    storage()?.setItem(GRAVITY_ATTRIBUTION_KEY, pending);
+  } catch {
+    // Without storage the sign-up carries no click.
+  }
+}
+
+/**
+ * Keeps the Gravity ad click on this address: `?daex_gr=` from the marketing
+ * site, else Gravity's own click parameters when an ad landed here directly.
+ * A newer click replaces an older one. Answers whether the address carried
+ * any (so the caller takes them off the address bar), kept or not.
+ */
+function rememberGravityAttributionFromUrl(url: URL): boolean {
+  const carried = url.searchParams.get(GRAVITY_ATTRIBUTION_PARAM);
+  const direct = GRAVITY_CLICK_PARAMS.some((key) => url.searchParams.has(key));
+  if (carried === null && !direct) return false;
+  const now = Date.now();
+  // A valid click on a link daex.dev made after its earlier "no" lifts that "no" (one on this same address still wins).
+  if (carried !== null && url.searchParams.get(GRAVITY_MEASURE_PARAM) !== "0" && decodeGravityAttribution(carried, now)) liftGravityOffFromSite(url, now);
+  if (!gravityAllowed()) return true;
+  const attribution = carried !== null
+    ? decodeGravityAttribution(carried, now)
+    : sanitizeGravityAttribution({
+      click: gravityClickFromSearch(url.search),
+      capturedAt: now,
+      landingUrl: `${url.origin}${url.pathname}`,
+    }, now);
+  if (!attribution) return true;
+  // Held for this session until `/_r` says where the visitor is (`settlePendingGravityClick`).
+  try {
+    window.sessionStorage.setItem(GRAVITY_PENDING_SESSION_KEY, encodeGravityAttribution(attribution));
+  } catch {
+    // Without storage the sign-up carries no click.
+  }
+  settlePendingGravityClick();
+  return true;
+}
+
+/** The kept Gravity ad click (`?daex_gr=` form), for the sign-up's metadata; the account server checks it again. */
+export function webGravityAttribution(): string | null {
+  if (!gravityAllowed() || gravityRegion() !== "1") return null;
+  try {
+    const value = storage()?.getItem(GRAVITY_ATTRIBUTION_KEY) ?? null;
+    if (!value) return null;
+    if (decodeGravityAttribution(value, Date.now())) return value;
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * This page's address for the person's real browser ("Open in Chrome", "Copy
+ * link" in an in-app browser, which has its own storage): the kept ad click
+ * was taken off the address bar when it arrived, so it goes along again, under
+ * the same consent, Global Privacy Control and region checks. A browser that
+ * may not measure passes its "no" instead, as daex.dev's links do. The other
+ * browser checks its own consent and region before it keeps the click. Never
+ * `?daex_gt=`: only a link daex.dev made lifts an earlier "no".
+ */
+export function webBrowserHandoffHref(): string {
+  const url = new URL(window.location.href);
+  const gravity = webGravityAttribution();
+  if (gravity) url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, gravity);
+  else if (!gravityAllowed()) url.searchParams.set(GRAVITY_MEASURE_PARAM, "0");
+  return url.href;
+}
+
+/**
+ * Asks this origin's `/_r` (`public/_worker.js`) once per browser session
+ * whether the visitor is in the US or Canada, the only places DAEX reports a
+ * sign-up to Gravity without an ad click. Production on DAEX's own web origin
+ * only; any failure counts as no.
+ */
+export function resolveWebGravityRegion(): void {
+  if (!import.meta.env.PROD || typeof window === "undefined") return;
+  if (window.location.protocol !== "https:" || !FIRST_PARTY_HOSTS.has(window.location.hostname)) return;
+  if (!gravityAllowed()) return;
+  try {
+    if (window.sessionStorage.getItem(GRAVITY_REGION_SESSION_KEY) !== null) return;
+  } catch {
+    return;
+  }
+  void fetch("/_r", { credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(5_000) })
+    .then(async (response) => (response.ok ? ((await response.json()) as { gravityMeasure?: unknown }) : null))
+    .catch(() => null)
+    .then((body) => {
+      try {
+        window.sessionStorage.setItem(GRAVITY_REGION_SESSION_KEY, body?.gravityMeasure === true ? "1" : "0");
+      } catch {
+        // Asked again next load.
+      }
+      settlePendingGravityClick();
+    });
+}
+
+/**
+ * Whether a sign-up from this browser may be reported to Gravity without an ad
+ * click (`daex_gm` in the sign-up's metadata): the same consent as the click,
+ * no "no" carried from daex.dev, and a visitor in the US or Canada.
+ */
+export function webGravityMeasure(): boolean {
+  return gravityAllowed() && gravityRegion() === "1";
+}
+
+/** A finished sign-in or sign-up used the kept click (or the person already had an account): it is not used again. */
+export function forgetWebGravityAttribution(): void {
+  try {
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    window.sessionStorage.removeItem(GRAVITY_PENDING_SESSION_KEY);
+  } catch {
+    // Nothing kept.
   }
 }
 

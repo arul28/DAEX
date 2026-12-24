@@ -27,6 +27,8 @@ struct BotProfileSheet: View {
   let onOpenSettings: () -> Void
   @State private var tab: BotProfileTab = .activity
   @State private var previewProof: BotOutputProof?
+  @State private var openedTool: OpenedBotTool?
+  @State private var toolReads = 0
   @Environment(\.openURL) private var openURL
   @Environment(\.dismiss) private var dismiss
 
@@ -68,18 +70,34 @@ struct BotProfileSheet: View {
     .adeAtmosphericBackground(.sheet, accent: bot.look.tintColor)
     .scrollBounceBehavior(.basedOnSize)
     .onAppear { if let initialTab { tab = initialTab } }
-    .task(id: tab) { await load(tab) }
+    // Read again when its computer comes up: until then a read answers nothing.
+    .task(id: "\(tab)|\(home.live)") { await load(tab) }
+    // What it has open changes with its steps: read it again a moment after each.
+    .task(id: "\(tab == .computer)|\(liveStep ?? "")") {
+      guard tab == .computer, liveStep != nil else { return }
+      try? await Task.sleep(for: .milliseconds(1_500))
+      guard !Task.isCancelled else { return }
+      await model.loadComputer(bot, sync: syncService)
+    }
+    // "Open lane" in a pull request opened from here moves the app under this sheet.
+    .onReceive(workNavigationRequests(syncService)) { dismiss() }
     .sheet(item: $previewProof) { proof in
       BotProofPreviewSheet(bot: bot, home: home, proof: proof)
     }
+    .modifier(BotToolPresenter(opened: $openedTool) {
+      toolReads += 1
+      Task { await model.loadComputer(bot, sync: syncService) }
+    })
   }
 
   @MainActor
   private func load(_ tab: BotProfileTab) async {
     switch tab {
     case .activity:
-      await model.loadActivity(bot, sync: syncService)
-      await model.loadMemory(bot, sync: syncService)
+      async let texting: Void = readTexting()
+      async let activity: Void = model.loadActivity(bot, sync: syncService)
+      async let memory: Void = model.loadMemory(bot, sync: syncService)
+      _ = await (texting, activity, memory)
     case .memory:
       await model.loadMemory(bot, sync: syncService)
     case .computer:
@@ -89,9 +107,14 @@ struct BotProfileSheet: View {
     }
   }
 
+  /// For the note alone: once closed it asks nothing.
+  private func readTexting() async {
+    if !UserDefaults.standard.bool(forKey: BotTextingNote.dismissedKey) { await model.texting.read() }
+  }
+
   /// One sentence for a part the home has to answer while it can't.
   private var unreachableLine: String? {
-    if home.offline { return "Its work is on \(home.label). It shows here once that computer is back." }
+    if home.offline { return "Its work is on \(home.label). It shows here once that computer is \(home.awake ? "connected" : "back")." }
     if home.resting { return "Its chats and routines show here while its computer is awake." }
     return nil
   }
@@ -99,10 +122,14 @@ struct BotProfileSheet: View {
   @ViewBuilder
   private var activity: some View {
     if let unreachableLine, home.offline {
-      ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine offline", message: unreachableLine, tint: bot.look.tintColor)
+      ADEEmptyStateView(symbol: "desktopcomputer", title: home.offlineLine, message: unreachableLine, tint: bot.look.tintColor)
     } else {
+      BotTextingNote(bot: bot, texts: model.texting.texts)
       CtoSectionTitle(title: "Now")
-      let open = model.children.filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
+      // While its computer rests, what the last read said is over.
+      let needs = home.resting ? [] : model.needs
+      let open = (home.resting ? [] : model.children)
+        .filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
       if working {
         HStack(spacing: 10) {
           BotAvatarView(look: bot.look, size: 36)
@@ -132,10 +159,12 @@ struct BotProfileSheet: View {
             .frame(minHeight: 44)
           }
         }
-      } else if let readError = model.errors["children"], !working {
+      } else if let readError = model.errors["children"], !working, !home.resting {
         BotReadFailedLine(what: "what's running", error: readError) { await model.loadActivity(bot, sync: syncService) }
       } else if !working {
-        if model.loading.contains("children") {
+        // Also while its computer is still being dialed: not known yet is not
+        // "nothing".
+        if home.kind != .none && !home.resting && !model.knows("children") {
           ADESettingsLoadingRow(title: "Loading activity…").adeKitCard(padding: nil)
         } else {
           ADEEmptyStateView(
@@ -149,13 +178,13 @@ struct BotProfileSheet: View {
           }
         }
       }
-      if model.needs.isEmpty, model.errors["children"] == nil, let readError = model.errors["needs"] {
+      if needs.isEmpty, !home.resting, model.errors["children"] == nil, let readError = model.errors["needs"] {
         BotReadFailedLine(what: "what's waiting on you", error: readError) { await model.loadActivity(bot, sync: syncService) }
       }
-      if !model.needs.isEmpty {
-        CtoSectionTitle(title: "Waiting on you", count: model.needs.count)
+      if !needs.isEmpty {
+        CtoSectionTitle(title: "Waiting on you", count: needs.count)
         ADESettingsRows {
-          ForEach(model.needs) { need in
+          ForEach(needs) { need in
             VStack(alignment: .leading, spacing: 2) {
               Text(need.line)
                 .font(.subheadline)
@@ -177,7 +206,7 @@ struct BotProfileSheet: View {
         let items = (model.memory?.openWork ?? []).filter { $0.doneAt == nil }
         if model.memory == nil, let readError = model.errors["memory"] {
           BotReadFailedLine(what: "open work", error: readError) { await model.loadMemory(bot, sync: syncService) }
-        } else if model.memory == nil && model.loading.contains("memory") {
+        } else if model.memory == nil {
           ADESettingsLoadingRow(title: "Loading open work…").adeKitCard(padding: nil)
         } else if items.isEmpty {
           Label("Nothing open", systemImage: "checkmark.circle")
@@ -219,7 +248,7 @@ struct BotProfileSheet: View {
       ADESettingsRows {
         ForEach(openPrs) { pr in
           Button {
-            if let link = pr.githubUrl, let url = URL(string: link) { openURL(url) }
+            if let link = pr.githubUrl, let url = URL(string: link), !workOpenGitHubLink(url) { openURL(url) }
           } label: {
             outputRow(
               symbol: "arrow.triangle.pull",
@@ -282,7 +311,7 @@ struct BotProfileSheet: View {
   private var memory: some View {
     if let unreachableLine, !home.live {
       ADEEmptyStateView(
-        symbol: "bookmark", title: home.offline ? "Machine offline" : "Memory is resting",
+        symbol: "bookmark", title: home.offline ? home.offlineLine : "Memory is resting",
         message: unreachableLine, tint: bot.look.tintColor
       )
     } else {
@@ -293,7 +322,7 @@ struct BotProfileSheet: View {
         .map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : $0 }
       if model.memory == nil, let readError = model.errors["memory"] {
         BotReadFailedLine(what: "notes", error: readError) { await model.loadMemory(bot, sync: syncService) }
-      } else if lines.isEmpty && model.loading.contains("memory") {
+      } else if model.memory == nil {
         ADELoadingStateView(title: "Loading memory…")
       } else if lines.isEmpty {
         ADEEmptyStateView(
@@ -331,18 +360,28 @@ struct BotProfileSheet: View {
   private var computer: some View {
     if home.offline {
       ADEEmptyStateView(
-        symbol: "display", title: "\(home.label) is offline.",
+        symbol: "display", title: "\(home.offlineSentence).",
         message: "Its windows will appear here when it reconnects.", tint: bot.look.tintColor
       )
     } else if home.resting || model.computer?.resting == true {
+      BotToolRows(bot: bot, home: home, snapshot: nil, laneId: nil, reads: 0, onOpen: { _ in })
       savedComputer
     } else if !home.live {
       emptyComputer
-    } else if let error = model.errors["computer"] {
+    } else if model.computer == nil, let error = model.errors["computer"] {
       BotReadFailedLine(what: "what it has open", error: error) { await model.loadComputer(bot, sync: syncService) }
     } else if let snapshot = model.computer {
       let uses = snapshot.listedUses
-      if snapshot.screen == nil && uses.isEmpty {
+      let laneId = snapshot.owner.flatMap { syncService.botToolLaneId(bot, seat: $0) }
+      if laneId != nil || (model.isFixture && snapshot.owner != nil) {
+        BotToolRows(bot: bot, home: home, snapshot: snapshot, laneId: laneId, reads: toolReads) {
+          openedTool = OpenedBotTool($0, laneId: laneId, home: home, snapshot: snapshot)
+        }
+        if !snapshot.otherUses.isEmpty {
+          CtoSectionTitle(title: "Also open")
+          toolRows(snapshot.otherUses, saved: false)
+        }
+      } else if snapshot.screen == nil && uses.isEmpty {
         emptyComputer
       } else {
         if let screen = snapshot.screen {
@@ -351,6 +390,7 @@ struct BotProfileSheet: View {
             homeLabel: home.label,
             screen: screen,
             machineKey: syncService.botScreenMachineKey(bot),
+            isLinkUp: isScreenLinkUp,
             fixture: model.isFixture
           )
           // A rebuilt screen (another owner, a new size) is a new viewer.
@@ -364,6 +404,12 @@ struct BotProfileSheet: View {
     } else {
       ADELoadingStateView(title: "Loading computer…")
     }
+  }
+
+  /// The socket to its computer is up this instant (its page says "live" also
+  /// while that link is dialed again after a return to the app).
+  private var isScreenLinkUp: Bool {
+    home.fleetKey.map { MachineDesktopHost(key: $0).connected(syncService) } ?? false
   }
 
   private var emptyComputer: some View {
@@ -381,17 +427,10 @@ struct BotProfileSheet: View {
     if let uses = model.savedToolUse, !uses.isEmpty {
       CtoSectionTitle(title: "Last had open")
       toolRows(uses, saved: true)
-      Text("Its live view opens while its \(Brand.cloudName) computer works.")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.top, 8)
     } else if let readError = model.errors["saved"] {
       BotReadFailedLine(what: "what it last had open", error: readError) { await model.loadComputer(bot, sync: syncService) }
     } else if model.savedToolUse == nil {
       ADELoadingStateView(title: "Loading saved activity…")
-    } else {
-      emptyComputer
     }
   }
 
@@ -427,16 +466,190 @@ struct BotProfileSheet: View {
   }
 }
 
-/// The scout's screen on its home: its windows, and Watch for the live view.
+/// Marks the last picture while the stream is away.
+private struct BotScreenHeldPictureTag: View {
+  @ObservedObject var session: MacDesktopLiveSession
+
+  var body: some View {
+    if session.hasFrame, session.phase == .connecting || session.phase == .waitingForKeyframe {
+      LiveHeldPictureTag()
+    }
+  }
+}
+
+/// A scout's tool with a live view on the phone.
+enum BotTool: String {
+  case browser, screen
+}
+
+/// A tool on show, with where it is. It holds these itself: the page's own
+/// reads are empty while the link comes back, and a trip to a password app
+/// must not close the page the person signs in on.
+struct OpenedBotTool: Identifiable {
+  let tool: BotTool
+  /// `SyncService.botToolLaneId`.
+  let laneId: String
+  let chatSessionId: String?
+  let onScreen: Bool
+  var id: String { tool.rawValue }
+
+  init?(_ tool: BotTool, laneId: String?, home: BotHomeView, snapshot: BotComputerSnapshot?) {
+    guard let laneId else { return nil }
+    self.tool = tool
+    self.laneId = laneId
+    chatSessionId = snapshot?.sessionId
+    onScreen = tool == .screen || botBrowsesOnItsScreen(home: home, snapshot: snapshot)
+  }
+}
+
+/// A scout without a project on a cloud computer browses in a window on its own screen.
+func botBrowsesOnItsScreen(home: BotHomeView, snapshot: BotComputerSnapshot?) -> Bool {
+  home.kind == .cloud && snapshot?.owner?.isOwn != false
+}
+
+/// Shows a scout's tool live, full size: a tab of its browser, or its screen.
+/// It goes on a view that stays while the scout's home reconnects.
+struct BotToolPresenter: ViewModifier {
+  @Binding var opened: OpenedBotTool?
+  var onClosed: () -> Void = {}
+
+  func body(content: Content) -> some View {
+    content
+      .fullScreenCover(item: $opened, onDismiss: onClosed) { tool in
+        if tool.onScreen {
+          MacDesktopViewer(laneId: tool.laneId, initialState: nil, chatSessionId: tool.chatSessionId)
+        } else {
+          WorkToolsSheet(
+            laneId: tool.laneId,
+            tool: .browser,
+            stage: WorkToolsBrowserStageHost(chatSessionId: tool.chatSessionId)
+          )
+        }
+      }
+  }
+}
+
+/// Browser and Private screen: always there, open or not, as in a Work chat.
+/// Each opens the lane tools' own live view on the scout's home, with Start and
+/// Take over; opening one starts nothing.
+private struct BotToolRows: View {
+  let bot: BotSummary
+  let home: BotHomeView
+  /// Nil while its cloud computer rests: the rows stay, dimmed, with the reason.
+  let snapshot: BotComputerSnapshot?
+  /// `SyncService.botToolLaneId`.
+  let laneId: String?
+  /// Goes up when a tool's view closes: who holds it may have changed there.
+  let reads: Int
+  let onOpen: (BotTool) -> Void
+
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private var syncService: SyncService { syncPublishes.service }
+  @ObservedObject private var holds = WorkChatToolHoldsStore.shared
+  /// The scout handed a page of its browser over for a sign-in. The browser
+  /// itself says so: such a hold is in no list of the brain.
+  @State private var signInWaits = false
+
+  private var browsesOnItsScreen: Bool { botBrowsesOnItsScreen(home: home, snapshot: snapshot) }
+
+  private func holdWord(_ kind: String) -> String? {
+    guard let sessionId = snapshot?.sessionId, let hold = holds.hold(sessionId: sessionId, kind: kind) else { return nil }
+    return hold.isHeld ? "You have it" : "Needs you"
+  }
+
+  private var browserState: String {
+    holdWord("browser") ?? (signInWaits ? "Needs you" : snapshot?.browserUse != nil ? "In use now" : "Ready")
+  }
+
+  private var screenState: String {
+    if let word = holdWord("screen") { return word }
+    guard let screen = snapshot?.screen else { return "Off" }
+    let count = screen.windows.count
+    return count == 0 ? "On" : count == 1 ? "1 window" : "\(count) windows"
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ADESettingsRows {
+        row(
+          .browser, symbol: "globe", title: "Browser",
+          detail: browsesOnItsScreen ? "Has its own sign-ins" : home.kind == .cloud ? "Pages it opens" : "Sign-ins on \(home.label)",
+          state: browserState
+        )
+        row(
+          .screen, symbol: "display", title: snapshot?.screen?.seat == "windows-shared" ? "PC screen" : "Private screen",
+          detail: snapshot?.screen?.seat == "windows-shared" ? "The PC's main desktop" : "Apart from yours",
+          state: screenState
+        )
+      }
+      if snapshot == nil {
+        Text("These open while its \(Brand.cloudName) computer works. Send \(bot.name) a message to start it.")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .task(id: "\(snapshot?.sessionId ?? "")|\(laneId ?? "")|\(reads)") {
+      await readHolds()
+    }
+  }
+
+  private func readHolds() async {
+    guard let laneId, let sessionId = snapshot?.sessionId else { return }
+    await holds.refresh(sessionId: sessionId, laneId: laneId, using: syncService)
+    guard !browsesOnItsScreen, let state = try? await syncService.fetchWorkToolsLaneState(laneId: laneId) else { return }
+    signInWaits = state.browser?.tabs.contains { $0.handoffReason != nil } == true
+  }
+
+  private func row(_ tool: BotTool, symbol: String, title: String, detail: String, state: String) -> some View {
+    Button {
+      ADEHaptics.light()
+      onOpen(tool)
+    } label: {
+      HStack(spacing: 10) {
+        ADESettingsIconTile(symbol: symbol, size: 36)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          Text(detail)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 8)
+        if snapshot != nil {
+          Text(state)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+          ADESettingsChevron()
+        }
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 8)
+      .frame(minHeight: 52)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .disabled(laneId == nil)
+    .accessibilityHint("Opens \(bot.name)'s \(title.lowercased()) live")
+  }
+}
+
+/// The scout's screen on a home that predates `bots.toolCall`: its windows, and Watch for the live view.
 /// Watching never starts a screen (the home refuses one with none open); the
-/// viewer unsubscribes when this leaves the screen or the app goes to the
-/// background, and subscribes again when it comes back while still watching.
+/// viewer unsubscribes when this leaves the screen, the app goes to the
+/// background or the link drops. Still watching, it keeps the last picture,
+/// marked as not live, and subscribes again once it can.
 private struct BotScreenWatchSection: View {
   let bot: BotSummary
   let homeLabel: String
   let screen: BotComputerScreen
   /// The home's live link; nil while it can't be reached.
   let machineKey: String?
+  /// Its socket is up: a stream ends with it and starts again on the next one.
+  let isLinkUp: Bool
   /// The preview screens: Watch shows, nothing is called.
   var fixture = false
 
@@ -477,8 +690,9 @@ private struct BotScreenWatchSection: View {
         Group {
           if let session {
             MacDesktopLivePicture(session: session)
+              .overlay(alignment: .topTrailing) { BotScreenHeldPictureTag(session: session).padding(8) }
           } else {
-            // Paused while the app is away; it picks up again on return.
+            // No picture yet to keep while the app is away.
             RoundedRectangle(cornerRadius: 12, style: .continuous)
               .fill(Color.black.opacity(0.12))
               .aspectRatio(screen.height > 0 ? CGFloat(screen.width) / CGFloat(screen.height) : 16 / 9, contentMode: .fit)
@@ -540,8 +754,9 @@ private struct BotScreenWatchSection: View {
         .padding(.top, 10)
       }
     }
-    .confirmationDialog("Close \(bot.name)'s screen?", isPresented: $confirmClose, titleVisibility: .visible) {
+    .alert("Close \(bot.name)'s screen?", isPresented: $confirmClose) {
       Button("Close screen", role: .destructive) { Task { await closeScreen() } }
+      Button("Cancel", role: .cancel) {}
     } message: {
       Text("Its windows close on \(homeLabel).")
     }
@@ -553,13 +768,19 @@ private struct BotScreenWatchSection: View {
       if phase == .active {
         if watching { startSession() }
       } else if phase == .background {
-        stopSession()
+        pauseSession()
       }
     }
+    .onChange(of: isLinkUp) { _, up in
+      if !up { pauseSession() } else if watching { startSession() }
+    }
     .onChange(of: machineKey) { _, _ in
-      // The home's link changed (a new socket or none): watch again on the new one.
+      // Another computer has the screen now: watch it there.
       stopSession()
       if watching { startSession() }
+    }
+    .dropsHeldPicture(using: syncService) {
+      if session?.isPaused == true { stopSession() }
     }
   }
 
@@ -575,7 +796,11 @@ private struct BotScreenWatchSection: View {
   }
 
   private func startSession() {
-    guard !fixture, session == nil, scenePhase == .active, let machineKey else { return }
+    guard !fixture, scenePhase == .active, let machineKey else { return }
+    if let session {
+      if session.isPaused { Task { await session.start(using: syncService) } }
+      return
+    }
     let mounted = mountBotScreenLiveSession(
       screen: .init(botId: bot.id, machineKey: machineKey, width: screen.width, height: screen.height),
       ownerId: screen.ownerId,
@@ -585,6 +810,11 @@ private struct BotScreenWatchSection: View {
     )
     session = mounted
     Task { await mounted.start(using: syncService) }
+  }
+
+  private func pauseSession() {
+    guard let session, session.hasFrame else { return stopSession() }
+    session.pause(using: syncService)
   }
 
   private func stopSession() {

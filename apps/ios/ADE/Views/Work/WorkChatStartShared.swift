@@ -160,12 +160,12 @@ struct WorkChatStartCalls {
 
   /// Whether the start's machine lists `action` (`ctoHomeSupportsAction`'s
   /// rule): another machine's own commands, else the focused one's. Nil while
-  /// that machine is not live: unknown, not "no", so the read still runs.
+  /// that machine is offline: unknown, not "no", so the read still runs.
   func machineSupports(_ action: String, target: WorkChatStartTarget) -> Bool? {
     guard let machineKey = target.machineKey, machineKey != sync.focusedMachineKey else {
       return sync.supportsRemoteAction(action)
     }
-    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.phase == .live else { return nil }
+    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return nil }
     return connection.supportsAction(action)
   }
 
@@ -411,7 +411,7 @@ extension WorkChatStartCalls {
 // MARK: - DAEX Cloud
 
 /// One file a start through the DAEX Cloud account uploads.
-typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data)
+typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data, intent: String?)
 
 extension NewChatCloudPick {
   /// Why a start through the account can't begin, before anything runs: no
@@ -435,7 +435,8 @@ extension NewChatCloudPick {
       files.append((
         name: attachment.filename,
         contentType: attachment.uploadData == nil ? "image/jpeg" : attachment.mimeType,
-        data: data
+        data: data,
+        intent: workChatAttachmentIntent(attachment)
       ))
     }
     return .success(files)

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowSquareOut, CaretRight, Copy, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
+import { ArrowSquareOut, CaretRight, CircleNotch, Copy, CopySimple, DownloadSimple, FloppyDisk, PushPin, SplitHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../../shared/types";
 import { modifierKeyLabel, revealLabel } from "../../../lib/platform";
 import { getLaneAccent } from "../../lanes/laneColorPalette";
@@ -11,7 +11,7 @@ import type { TabWorkspaceContext } from "./EditorGroups";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import type { FilesTabScope } from "./filesTabScope";
 import { filterTabsForScope, isLaneGroupBoundary, orderTabsByLane } from "./tabDisplayOrder";
-import { updateCachedFileContentText } from "./useFileContent";
+import { useEditorSave } from "./EditorSaveProvider";
 import { viewerIsEditable } from "./viewerRegistry";
 import { ViewerHost } from "./ViewerHost";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
@@ -20,6 +20,12 @@ import type { EditorApi, EditorThemeMode } from "./viewers/types";
 import { joinDisplayPath } from "./pathDisplay";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
+import { openCopyToResourceDialog } from "./copyToResourceStore";
+import {
+  basenameOfPath,
+  formatTransferSourceLabel,
+  runWorkspaceDownload,
+} from "./fileTransfer";
 
 export type EditorGroupProps = {
   /** Files API bound to the machine that owns these tabs. */
@@ -68,12 +74,26 @@ function isTextInputTarget(target: EventTarget | null): boolean {
 }
 
 export function EditorGroup(props: EditorGroupProps) {
-  const { group, dirtyTabIds, onDirtyChange, onError, registry, resolveTabContext } = props;
+  const { group, dirtyTabIds, onError, registry, resolveTabContext } = props;
+  const saveEditor = useEditorSave();
   const groupRef = useRef<HTMLDivElement | null>(null);
   const editorApis = useRef<Map<string, EditorApi>>(new Map());
   const [dropZone, setDropZone] = useState<DropZone | null>(null);
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const [diffTabIds, setDiffTabIds] = useState<Set<string>>(new Set());
+  const [downloadingTabId, setDownloadingTabId] = useState<string | null>(null);
+  // Tabs whose loaded content cannot be saved as text (not UTF-8, partial,
+  // binary): no Save button, and Cmd+S does nothing.
+  const [readOnlyTabIds, setReadOnlyTabIds] = useState<ReadonlySet<string>>(() => new Set());
+  const setTabEditable = useCallback((tabId: string, editable: boolean) => {
+    setReadOnlyTabIds((prev) => {
+      if (prev.has(tabId) !== editable) return prev;
+      const next = new Set(prev);
+      if (editable) next.delete(tabId);
+      else next.add(tabId);
+      return next;
+    });
+  }, []);
 
   const displayTabs = useMemo(() => {
     const filtered = filterTabsForScope(group.tabs, props.tabScope, props.explorerLaneId, props.explorerWorkspaceId);
@@ -88,6 +108,7 @@ export function EditorGroup(props: EditorGroupProps) {
     return displayTabs[displayTabs.length - 1] ?? null;
   }, [displayTabs, group.activeTabId, group.tabs, props.tabScope]);
   const activeContext = activeTab ? resolveTabContext(activeTab) : null;
+  const activeCanSave = activeTab != null && viewerIsEditable(activeTab.viewerKind) && !readOnlyTabIds.has(activeTab.id);
   const diffAvailable = !!activeContext?.laneId && activeTab?.viewerKind === "code";
   const activeInDiff = !!activeTab && diffAvailable && diffTabIds.has(activeTab.id);
   const toggleDiff = (tabId: string) =>
@@ -97,6 +118,37 @@ export function EditorGroup(props: EditorGroupProps) {
       else next.add(tabId);
       return next;
     });
+
+  const downloadTab = useCallback(
+    async (tab: EditorTab, ctx: TabWorkspaceContext) => {
+      if (downloadingTabId) return;
+      setDownloadingTabId(tab.id);
+      try {
+        await runWorkspaceDownload({
+          files: props.files,
+          workspaceId: ctx.workspaceId,
+          path: tab.path,
+          fileName: basenameOfPath(tab.path, tab.title),
+        });
+      } finally {
+        setDownloadingTabId((current) => (current === tab.id ? null : current));
+      }
+    },
+    [downloadingTabId, props.files],
+  );
+
+  const openCopyForTab = useCallback(
+    (tab: EditorTab, ctx: TabWorkspaceContext) => {
+      openCopyToResourceDialog({
+        sourcePin: props.files.pin,
+        sourceWorkspaceId: ctx.workspaceId,
+        sourcePath: tab.path,
+        isDirectory: false,
+        sourceLabel: formatTransferSourceLabel(props.files.pin),
+      });
+    },
+    [props.files.pin],
+  );
 
   const tabMenuItems = (tabId: string): ContextMenuItem[] => {
     const tab = group.tabs.find((t) => t.id === tabId);
@@ -110,6 +162,9 @@ export function EditorGroup(props: EditorGroupProps) {
       { type: "separator" },
       { type: "item", label: pinned ? "Pinned" : "Pin", icon: <PushPin size={13} weight={pinned ? "fill" : "regular"} />, onClick: () => props.onPinTab(group.id, tabId), disabled: pinned },
       { type: "item", label: "Split right", icon: <SplitHorizontal size={13} />, onClick: () => props.onSplitTab(group.id, tabId), disabled: group.tabs.length <= 1 },
+      { type: "separator" },
+      { type: "item", label: "Download…", icon: <DownloadSimple size={13} />, onClick: () => void downloadTab(tab, ctx), disabled: downloadingTabId !== null },
+      { type: "item", label: "Copy to…", icon: <CopySimple size={13} />, onClick: () => openCopyForTab(tab, ctx) },
       { type: "separator" },
       { type: "item", label: "Copy path", icon: <Copy size={13} />, onClick: () => void window.ade.app.writeClipboardText?.(joinDisplayPath(ctx.rootPath, tab.path)) },
       { type: "item", label: "Copy relative path", icon: <Copy size={13} />, onClick: () => void window.ade.app.writeClipboardText?.(tab.path) },
@@ -130,7 +185,7 @@ export function EditorGroup(props: EditorGroupProps) {
   };
 
   const saveActive = useCallback(() => {
-    if (!activeTab || !activeContext) return;
+    if (!activeTab || !activeContext || !activeCanSave) return;
     const api = editorApis.current.get(activeTab.id);
     if (api) {
       void api.save().catch((err) => {
@@ -138,30 +193,17 @@ export function EditorGroup(props: EditorGroupProps) {
       });
       return;
     }
-    if (!viewerIsEditable(activeTab.viewerKind)) return;
     // Without a mounted editor API this fallback only has the retained Monaco
     // model to save. A clean model may be stale (external edits reload the tab
     // content, not the parked model), so only unsaved edits are written —
     // saving a clean tab must never revert an external change.
     if (!registry.isDirty(activeTab.id)) return;
-    const text = registry.getValue(activeTab.id);
-    if (text == null) return;
-    void props.files
-      .writeText({ workspaceId: activeContext.workspaceId, path: activeTab.path, text })
-      .then(() => {
-        registry.markSaved(activeTab.id);
-        // Keep the cached payload in step with the write so clean-model
-        // consumers (markdown preview, CSV table) render the saved text
-        // immediately instead of waiting for the watcher echo.
-        updateCachedFileContentText(props.files, activeContext.workspaceId, activeTab.path, text);
-        onDirtyChange(activeTab.id, false);
-      })
-      .catch((err) => {
-        onError(plainErrorText(err, `${BRAND.NAME} couldn't save the file.`));
-      });
-  }, [activeContext, activeTab, onDirtyChange, onError, props.files, registry]);
+    void saveEditor({ tabId: activeTab.id, workspaceId: activeContext.workspaceId, path: activeTab.path });
+  }, [activeCanSave, activeContext, activeTab, onError, registry, saveEditor]);
 
   useEffect(() => {
+    // Installed for every text kind, read-only or not: Cmd+S is the app's even
+    // when it saves nothing, never the browser's "Save Page As" (web client).
     if (!props.isActiveGroup || !activeTab || !viewerIsEditable(activeTab.viewerKind)) return;
     const onKey = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
@@ -218,7 +260,7 @@ export function EditorGroup(props: EditorGroupProps) {
       {activeTab && activeContext ? (
         <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs" style={{ borderColor: COLORS.border }}>
           <Breadcrumb path={activeTab.path} />
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             {diffAvailable ? (
               <div className="mr-1 inline-flex items-center overflow-hidden rounded" style={{ border: `1px solid ${COLORS.border}` }}>
                 {(["edit", "diff"] as const).map((m) => {
@@ -237,11 +279,38 @@ export function EditorGroup(props: EditorGroupProps) {
                 })}
               </div>
             ) : null}
-            {viewerIsEditable(activeTab.viewerKind) ? (
+            {activeCanSave ? (
               <button type="button" onClick={saveActive} title={`Save (${modifierKeyLabel}+S)`} className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
                 <FloppyDisk size={14} />
               </button>
             ) : null}
+            <button
+              type="button"
+              onClick={() => void downloadTab(activeTab, activeContext)}
+              disabled={downloadingTabId !== null}
+              title="Download…"
+              aria-label="Download file"
+              data-testid="files-editor-download"
+              className="rounded p-1 hover:bg-fg/5 disabled:opacity-45"
+              style={{ color: COLORS.textMuted }}
+            >
+              {downloadingTabId === activeTab.id ? (
+                <CircleNotch size={14} className="animate-spin" />
+              ) : (
+                <DownloadSimple size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => openCopyForTab(activeTab, activeContext)}
+              title="Copy to another computer or lane…"
+              aria-label="Copy to another computer or lane"
+              data-testid="files-editor-copy-to"
+              className="rounded p-1 hover:bg-fg/5"
+              style={{ color: COLORS.textMuted }}
+            >
+              <CopySimple size={14} />
+            </button>
             <button type="button" onClick={() => props.onSplit(group.id)} title="Split editor" className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
               <SplitHorizontal size={14} />
             </button>
@@ -265,6 +334,7 @@ export function EditorGroup(props: EditorGroupProps) {
             onDirtyChange={props.onDirtyChange}
             onEdit={(tabId) => props.onPromoteTab(group.id, tabId)}
             onRegisterEditorApi={registerApi}
+            onEditableChange={setTabEditable}
             onError={props.onError}
           />
         ) : (

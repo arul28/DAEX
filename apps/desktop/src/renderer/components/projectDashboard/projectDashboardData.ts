@@ -20,6 +20,7 @@ import { deleteAccountOwnedKeys, isReadStillOwned, registerAccountOwnedCache, us
 import { accountReadStamp } from "../../state/accountScopedStorage";
 import { useActivityStore } from "../../state/activityStore";
 import { useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { feedFromAttention, feedFromProjectPrs, mergeFeed, type HomeFeedEvent } from "../home/homeFeed";
 import { usePullRequests, type HomePr, type HomePullRequests } from "../projects/ProjectWelcomeHome";
 import type { DraftContextAttachment, ProjectWidgetItem } from "./projectDashboardLayout";
@@ -768,6 +769,7 @@ export function useProjectDashboardSnapshot(args: {
     return s.crossMachineLanesByMachineId ?? NO_MACHINES;
   });
   heldMachines.current = crossMachine;
+  const projectMachines = useMachinesWithoutUpstream(crossMachine);
   const heldItems = useRef<ActivityItems>(NO_ITEMS);
   const activityItems = useActivityStore((s) => (live ? s.itemsById : heldItems.current));
   heldItems.current = activityItems;
@@ -781,8 +783,8 @@ export function useProjectDashboardSnapshot(args: {
   const localName = projectBinding?.kind === "remote" ? projectBinding.runtimeName || "Remote" : thisMachineName;
 
   const others = useMemo(
-    () => Object.values(crossMachine ?? {}).filter((entry) => entry && entry.binding?.key !== projectBinding?.key && !entry.computerGone),
-    [crossMachine, projectBinding?.key],
+    () => Object.values(projectMachines).filter((entry) => entry && entry.binding?.key !== projectBinding?.key && !entry.computerGone),
+    [projectBinding?.key, projectMachines],
   );
 
   const laneRows = useMemo(() => {

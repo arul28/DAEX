@@ -28,6 +28,7 @@ import { runWithAbortSignal } from "../sync/abortSignal";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFetchTransportFailure } from "../../../../desktop/src/shared/fetchTransportFailure";
 import { createRotationJournal } from "./accountSessionRotationJournal";
+import type { UnsavedSessionSpare } from "./accountUnsavedSession";
 import { type DeviceLoginStartOptions, readDeviceStartRetryMs, requestDeviceCodeWithRetry } from "./deviceLoginStart";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { type AccountBrokeredTokenRequest, getBrokeredAccountToken } from "./brokeredAccountToken";
@@ -78,8 +79,9 @@ const LOGIN_SESSION_TTL_MS = 15 * 60_000;
  */
 const EXPIRED_CALLBACK_PAGE_MS = 30 * 60_000;
 const ACCESS_TOKEN_REFRESH_SKEW_MS = 2 * 60_000;
-/** Between saves of a sign-in the store refused. One try can hold the process for over a second on Windows. */
+/** Between saves of a sign-in the store refused. One try can hold the process for a few seconds. */
 const UNSAVED_ROTATION_RETRY_MS = 15_000;
+const DEVICE_SIGN_IN_SAVE_WAIT_MS = 5_000;
 const MAX_PENDING_LOGIN_SESSIONS = 5;
 const DEVICE_BRIDGE_REQUEST_TIMEOUT_MS = 15_000;
 /**
@@ -362,6 +364,12 @@ export type AccountAuthService = {
    * time are kept so every surface can say why, until the next sign-in.
    */
   signOut(options?: AccountSignOutOptions): AccountAuthStatus;
+  /**
+   * Waits, without stopping the thread, for another process that is busy with
+   * the credential file. An asynchronous caller awaits it before `signOut`,
+   * which must write that file. Never throws. Optional for test doubles.
+   */
+  waitUntilSessionWritable?(): Promise<unknown>;
   /**
    * Upload this computer's sign-in grant to the account server once, so a
    * later "Remove from account" can end it (`PUT /account/machines/:key/grant`).
@@ -687,7 +695,7 @@ function normalizeOAuthConfig(config: AccountOAuthConfig): AccountOAuthConfig {
   const clientId = config.clientId.trim();
   if (!issuer || !clientId) {
     throw new Error(
-      `${BRAND.NAME} account login is not configured. Set CLERK_ISSUER and CLERK_OAUTH_CLIENT_ID in ${BRAND.NAME} project secrets or the daemon environment.`,
+      `${BRAND.NAME} account login is not configured. Set CLERK_ISSUER and CLERK_OAUTH_CLIENT_ID in the environment of the ${BRAND.NAME} process.`,
     );
   }
   let parsed: URL;
@@ -743,7 +751,7 @@ function normalizeDeviceBridgeUrl(rawUrl: string): string {
   const normalized = rawUrl.trim().replace(/\/+$/, "");
   if (!normalized) {
     throw new Error(
-      `${BRAND.NAME} account device login is not configured. Set ADE_ACCOUNT_DIRECTORY_URL in ${BRAND.NAME} project secrets or the daemon environment.`,
+      `${BRAND.NAME} account device login is not configured. Set ADE_ACCOUNT_DIRECTORY_URL to an https address in the environment of the ${BRAND.NAME} process.`,
     );
   }
   let parsed: URL;
@@ -933,6 +941,36 @@ export function accountTokenGeneration(token: string | null | undefined): string
   return createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 12);
 }
 
+/** A session from a refresh, and the names (`accountTokenGeneration`) of the refresh tokens it used up. */
+type RefreshedSession = { record: AccountSessionRecord; replaces: readonly string[] };
+
+/**
+ * Whether `next` goes over `stored`: the stored refresh token was used up to get
+ * it, so what is stored no longer works, whatever else changed in that record.
+ * A stored session with the SAME token as `next` (the provider kept the token,
+ * or only the profile is new) stays only when it was rejected. Which of the two
+ * is newer does not count: the clock can go back, and an older access token
+ * only costs one more refresh.
+ */
+function replacesSession(next: RefreshedSession, stored: AccountSessionRecord): boolean {
+  const storedToken = accountTokenGeneration(stored.refreshToken);
+  if (!storedToken || !next.replaces.includes(storedToken)) return false;
+  return stored.refreshToken !== next.record.refreshToken || !stored.rejectedAt;
+}
+
+/** `record` with the profile of the session it replaces, which can be newer than the one its refresh began with. */
+function withProfileOf(stored: AccountSessionRecord, record: AccountSessionRecord): AccountSessionRecord {
+  if (stored.refreshToken === record.refreshToken) return record;
+  const claims = decodeAccountClaims(record.accessToken);
+  return {
+    ...record,
+    email: claims.email ?? stored.email ?? record.email,
+    name: claims.name ?? stored.name ?? record.name,
+    provider: claims.provider ?? stored.provider ?? record.provider,
+    imageUrl: claims.imageUrl ?? stored.imageUrl ?? record.imageUrl,
+  };
+}
+
 /**
  * Which process this is, for attributed audit logging.
  *
@@ -1120,6 +1158,7 @@ export async function callAccountAction(args: {
     domain.cancelLogin({ sessionId: readNonEmptyString(actionArgs.sessionId) ?? undefined });
     result = domain.status();
   } else if (action === "signOut") {
+    await args.service.waitUntilSessionWritable?.();
     result = domain.signOut();
   } else if (action === "getToken") {
     result = await domain.getToken({
@@ -1192,8 +1231,20 @@ export function isTransientAccountTokenError(error: unknown): boolean {
     || (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
 }
 
+/** A completed sign-in that this computer could not keep. Its message is what the person reads. */
+function sessionNotSavedError(cause: unknown): Error {
+  const diskFull = (cause as { code?: unknown } | null)?.code === "ENOSPC";
+  return new Error(
+    `${BRAND.NAME} could not save your sign-in on this computer, so you are not signed in. `
+    + (diskFull ? "The disk is full. Free some space, then sign in again." : "Sign in again in a moment."),
+    { cause },
+  );
+}
+
 export function createAccountAuthService(args: {
   credentialStore: SyncCredentialStore;
+  /** Where a refreshed sign-in stays until `credentialStore` has it. Without it, memory only. */
+  unsavedSessionSpare?: UnsavedSessionSpare;
   getOAuthConfig: () => AccountOAuthConfig | Promise<AccountOAuthConfig>;
   getDeviceBridgeUrl?: () => string | Promise<string>;
   /**
@@ -1338,15 +1389,12 @@ export function createAccountAuthService(args: {
   let lastObservedUserId: string | null = null;
   let locallyRejectedSessionRaw: string | null = null;
   /**
-   * A refreshed sign-in the store refused to save (on Windows, another program
-   * can hold the file), with the stored bytes it replaces. Those hold a spent
-   * refresh token, so this record stands in for them until a save works.
+   * A refreshed sign-in the store does not have yet (on Windows, another program
+   * can hold the file). What is stored holds a spent refresh token, so this
+   * record stands in for it until a save works. It is also in
+   * `unsavedSessionSpare`, in case this process ends first.
    */
-  let unsavedRotation: {
-    record: AccountSessionRecord;
-    replacesRaw: string;
-    nextSaveAtMs: number;
-  } | null = null;
+  let unsavedRotation: (RefreshedSession & { nextSaveAtMs: number }) | null = null;
   /**
    * Why the locally-rejected raw record is rejected. A grant the provider
    * condemned reads as `expired` (offer sign-in, say why); development material
@@ -1569,16 +1617,53 @@ export function createAccountAuthService(args: {
     }
   };
 
+  /**
+   * Waits for another process that is busy with the credential file, without
+   * stopping this one. False when it stayed busy. Everything the caller knew
+   * may have changed meanwhile, so check it again after this.
+   */
+  const waitUntilSessionWritable = async (timeoutMs?: number): Promise<boolean> =>
+    await args.credentialStore.waitUntilWritable?.(ACCOUNT_SESSION_CREDENTIAL_KEY, timeoutMs) ?? true;
+
+  /** With `record`, only that one: another process may keep a newer one. */
+  const dropUnsavedRotation = (record?: AccountSessionRecord): void => {
+    if (!record || unsavedRotation?.record.refreshToken === record.refreshToken) unsavedRotation = null;
+    args.unsavedSessionSpare?.drop(record?.refreshToken);
+  };
+
+  const keepUnsavedRotation = (record: AccountSessionRecord, replaces: readonly string[]): void => {
+    unsavedRotation = { record, replaces, nextSaveAtMs: now() + UNSAVED_ROTATION_RETRY_MS };
+    try {
+      args.unsavedSessionSpare?.keep(JSON.stringify(record), replaces);
+    } catch (error) {
+      warnSessionWriteFailed("unsaved_session_spare", error);
+    }
+  };
+
+  /** The refresh tokens that a refresh of `session` uses up: its own, and those an unsaved one still has to replace. */
+  const tokensUsedUpWith = (session: AccountSessionRecord): string[] => [
+    ...(unsavedRotation?.record.refreshToken === session.refreshToken ? unsavedRotation.replaces : []),
+    ...[accountTokenGeneration(session.refreshToken)].filter((token) => token !== null),
+  ];
+
+  /** Saves the session, or throws; a sign-in is only "done" after this returns. */
   const persistSession = (
     record: AccountSessionRecord | null,
     reason: string,
     action?: AccountSessionMutationAction,
   ): void => {
-    locallyRejectedSessionRaw = null;
-    locallyRejectedSessionState = "signed_out";
-    storedSessionRejected = false;
     if (record) {
-      args.credentialStore.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify(record));
+      try {
+        const raw = JSON.stringify(record);
+        args.credentialStore.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, raw);
+        // This one, not an earlier sign-in that is still in the file.
+        if (args.credentialStore.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY) !== raw) {
+          throw new Error("The saved account session could not be read back.");
+        }
+      } catch (error) {
+        warnSessionWriteFailed(reason, error);
+        throw sessionNotSavedError(error);
+      }
       try {
         args.credentialStore.deleteSync(ACCOUNT_SIGNED_OUT_BY_USER_KEY);
         // Signed in again: why the account signed this computer out no longer applies.
@@ -1596,6 +1681,10 @@ export function createAccountAuthService(args: {
       args.credentialStore.deleteSync(ACCOUNT_SESSION_CREDENTIAL_KEY);
       rotationJournal.clear("session_removed");
     }
+    dropUnsavedRotation();
+    locallyRejectedSessionRaw = null;
+    locallyRejectedSessionState = "signed_out";
+    storedSessionRejected = false;
     lastObservedSignedIn = record != null;
     lastObservedUserId = record?.userId?.trim() || null;
     logSessionMutation({
@@ -1606,7 +1695,8 @@ export function createAccountAuthService(args: {
     });
   };
 
-  const invalidateStoredSessionIfCurrent = (raw: string): void => {
+  const invalidateStoredSessionIfCurrent = (raw: string, session: AccountSessionRecord): void => {
+    dropUnsavedRotation(session);
     let erased = false;
     // Atomic compare-and-delete: remove only the development session we
     // observed, so a production credential a peer wrote after our read is
@@ -1661,8 +1751,12 @@ export function createAccountAuthService(args: {
       const readStoredSession = (): AccountSessionSnapshot => {
         const stored = args.credentialStore.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY);
         const locallyRejected = locallyRejectedSessionRaw != null && stored === locallyRejectedSessionRaw;
-        const unsaved = stored != null && unsavedRotation?.replacesRaw === stored ? unsavedRotation.record : null;
-        const parsed = locallyRejected ? null : unsaved ?? parseStoredSession(stored);
+        const storedRecord = locallyRejected ? null : parseStoredSession(stored);
+        // The process that used this token up could not save its new sign-in, and another one had the token refused.
+        const unsavedInstead = () =>
+          storedRecord && unsavedRotation && replacesSession(unsavedRotation, storedRecord) ? unsavedRotation.record : null;
+        if (storedRecord?.rejectedAt && !unsavedInstead()) recoverUnsavedRotation({ raw: stored, session: storedRecord });
+        const parsed = unsavedInstead() ?? storedRecord;
         // A record the provider condemned stays on disk so no process silently
         // forgets the account, but it is never a usable session: everything
         // downstream sees "no session", with `expired` as the reason why.
@@ -1696,7 +1790,7 @@ export function createAccountAuthService(args: {
         return observed;
       }
 
-      invalidateStoredSessionIfCurrent(observed.raw);
+      invalidateStoredSessionIfCurrent(observed.raw, observed.session);
       const retry = readStoredSession();
       if (!retry.session || !retry.raw) return { raw: retry.raw, session: null };
       if (shouldRejectDevelopmentAccountMaterial({
@@ -1752,7 +1846,7 @@ export function createAccountAuthService(args: {
     session: AccountSessionRecord,
     oauthErrorCode: string | null,
   ): boolean => {
-    unsavedRotation = null;
+    dropUnsavedRotation(session);
     locallyRejectedSessionRaw = raw;
     locallyRejectedSessionState = "expired";
     storedSessionRejected = true;
@@ -1789,7 +1883,7 @@ export function createAccountAuthService(args: {
     lastObservedSignedIn = false;
     lastObservedUserId = null;
     setSessionReadState("missing");
-    rotationJournal.clear("grant_rejected", storedTokenGeneration(raw));
+    rotationJournal.clear("grant_rejected", [storedTokenGeneration(raw) ?? ""]);
     logSessionMutation({
       action: "mark_dead",
       reason: "refresh_grant_rejected",
@@ -1892,39 +1986,12 @@ export function createAccountAuthService(args: {
    */
   type PersistRefreshedOutcome = "persisted" | "superseded_by_peer" | "write_failed";
 
-  const persistRefreshedSessionIfCurrent = (
-    refreshed: AccountSessionRecord,
-    expectedRaw: string,
+  /** Saves `refreshed` over the session it replaces ({@link replacesSession}). `record` is what the store has after "persisted". */
+  const persistRefreshedSession = (
+    refreshed: RefreshedSession,
     reason: string,
-    /** Generation this exchange journaled, so only our own entry is cleared. */
-    journaledTokenGeneration?: string | null,
-  ): PersistRefreshedOutcome => {
-    if (!supportsAtomicCredentialUpdate(args.credentialStore)) {
-      if (args.credentialStore.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY) !== expectedRaw) {
-        // A peer persisted first, but our exchange is still over — the
-        // generation we journaled is spent either way. Scoped, so a peer's
-        // newer entry survives. Without this the entry outlives the rotation
-        // and makes the next refresh wait on a rotation nobody is running.
-        // Truthiness, not `!== undefined`: an explicit null would clear the
-        // journal UNSCOPED and could delete a peer's newer entry.
-        if (journaledTokenGeneration) {
-          rotationJournal.clear("rotation_superseded", journaledTokenGeneration);
-        }
-        return "superseded_by_peer";
-      }
-      try {
-        // persistSession clears the journal on the way through.
-        persistSession(refreshed, reason);
-      } catch (error) {
-        // Same reasoning as the atomic branch below: the exchange already spent
-        // the grant, so a failed write must NOT raise and must NOT clear the
-        // journal.
-        warnSessionWriteFailed(reason, error);
-        return "write_failed";
-      }
-      return "persisted";
-    }
-
+  ): { outcome: PersistRefreshedOutcome; record: AccountSessionRecord } => {
+    let record = refreshed.record;
     let persisted = false;
     let writeFailed = false;
     try {
@@ -1932,9 +1999,11 @@ export function createAccountAuthService(args: {
         args.credentialStore,
         ACCOUNT_SESSION_CREDENTIAL_KEY,
         (current) => {
-          if (current !== expectedRaw) return undefined;
+          const stored = parseStoredSession(current);
+          if (!stored || !replacesSession(refreshed, stored)) return undefined;
           persisted = true;
-          return JSON.stringify(refreshed);
+          record = withProfileOf(stored, refreshed.record);
+          return JSON.stringify(record);
         },
       );
     } catch (error) {
@@ -1946,7 +2015,7 @@ export function createAccountAuthService(args: {
     }
     if (persisted) {
       lastObservedSignedIn = true;
-      lastObservedUserId = refreshed.userId?.trim() || null;
+      lastObservedUserId = record.userId?.trim() || null;
       locallyRejectedSessionRaw = null;
       locallyRejectedSessionState = "signed_out";
       storedSessionRejected = false;
@@ -1965,19 +2034,16 @@ export function createAccountAuthService(args: {
     // Clerk has already consumed. The surviving entry is the ONLY thing that
     // makes the `invalid_grant` that follows non-definitive; clearing it here
     // signed the machine out of a session that was never revoked.
-    if (journaledTokenGeneration && outcome !== "write_failed") {
-      rotationJournal.clear(
-        persisted ? "rotation_persisted" : "rotation_superseded",
-        journaledTokenGeneration,
-      );
+    if (outcome !== "write_failed") {
+      rotationJournal.clear(persisted ? "rotation_persisted" : "rotation_superseded", refreshed.replaces);
     }
     logSessionMutation({
       action: "rotate",
       reason,
-      tokenGeneration: accountTokenGeneration(refreshed.refreshToken),
+      tokenGeneration: accountTokenGeneration(record.refreshToken),
       outcome,
     });
-    return outcome;
+    return { outcome, record };
   };
 
   const finishPendingSession = (
@@ -2242,6 +2308,7 @@ export function createAccountAuthService(args: {
     session.exchange = new Promise<void>((resolve) => { endExchange = resolve; });
     try {
       const record = await exchangeAuthorizationCode(session, code);
+      await waitUntilSessionWritable();
       if (
         authEpoch !== epochAtExchange
         || pendingSessions.get(session.sessionId) !== session
@@ -2673,8 +2740,25 @@ export function createAccountAuthService(args: {
         authStatus: currentStatus(readSession()),
       };
     }
+    // Short: the desktop gives one poll 30 s, and the requests above take most of it.
+    await waitUntilSessionWritable(DEVICE_SIGN_IN_SAVE_WAIT_MS);
     const cancelledBeforeSave = cancelled();
     if (cancelledBeforeSave) return cancelledBeforeSave;
+    const record: AccountSessionRecord = session.suppressEnvCredential
+      ? { ...baseRecord, suppressEnvCredential: true }
+      : baseRecord;
+    try {
+      persistSession(record, "device_login_completed");
+    } catch (error) {
+      // The code is spent, so this sign-in cannot finish: the person starts a new one.
+      pendingDeviceSessions.delete(normalizedSessionId);
+      return {
+        status: "error",
+        message: error instanceof Error ? error.message : String(error),
+        intervalSec: null,
+        authStatus: currentStatus(readSession()),
+      };
+    }
     // The directory's proof that a human just signed in on THIS machine, for
     // the case where the access token carries no authentication-time claim the
     // directory could check instead. Kept in memory only: it is a bearer secret
@@ -2683,10 +2767,6 @@ export function createAccountAuthService(args: {
     // radius without extending its usefulness.
     const grant = readNonEmptyString(payload.pairing_grant);
     pairingGrant = grant ? { value: grant, expiresAtMs: now() + PAIRING_GRANT_TTL_MS } : null;
-    const record: AccountSessionRecord = session.suppressEnvCredential
-      ? { ...baseRecord, suppressEnvCredential: true }
-      : baseRecord;
-    persistSession(record, "device_login_completed");
     // The account server kept this sign-in's grant itself at /device/token
     // only when it says so; otherwise (a failed store, an older server) the
     // marker goes and the publisher uploads this grant.
@@ -2767,18 +2847,44 @@ export function createAccountAuthService(args: {
   const storedTokenGeneration = (raw: string): string | null =>
     accountTokenGeneration(parseStoredSession(raw)?.refreshToken);
 
-  /** Tries the save again, never during a refresh: that one writes a newer pair over the same bytes. */
-  const saveUnsavedRotation = (): void => {
+  /** Tries the save again, never during a refresh: that one saves a newer pair. */
+  const saveUnsavedRotation = async (): Promise<void> => {
     const unsaved = unsavedRotation;
     if (!unsaved || refreshInFlight || now() < unsaved.nextSaveAtMs) return;
-    const outcome = persistRefreshedSessionIfCurrent(
-      unsaved.record,
-      unsaved.replacesRaw,
-      "refresh_token_rotated",
-      storedTokenGeneration(unsaved.replacesRaw),
-    );
-    if (outcome === "write_failed") unsaved.nextSaveAtMs = now() + UNSAVED_ROTATION_RETRY_MS;
-    else unsavedRotation = null;
+    unsaved.nextSaveAtMs = now() + UNSAVED_ROTATION_RETRY_MS;
+    if (!(await waitUntilSessionWritable()) || refreshInFlight || unsavedRotation !== unsaved) return;
+    const { outcome } = persistRefreshedSession(unsaved, "refresh_token_rotated");
+    if (outcome !== "write_failed") dropUnsavedRotation(unsaved.record);
+  };
+
+  /**
+   * A refreshed sign-in that another process got from the one in hand and could
+   * not save, or has not saved yet. The refresh token in hand is spent, so this
+   * one must be used instead.
+   */
+  const recoverUnsavedRotation = ({ raw, session: inHand }: AccountSessionSnapshot): AccountSessionRecord | null => {
+    if (!inHand) return null;
+    const token = accountTokenGeneration(inHand.refreshToken);
+    // The one in hand can be newer than the stored text (`raw`), which then does not name it.
+    const spare = args.unsavedSessionSpare?.read(token, raw && storedTokenGeneration(raw) === token ? raw : null);
+    const record = parseStoredSession(spare?.sessionRaw);
+    if (!spare || !record || record.rejectedAt) return null;
+    if (record.accessToken === inHand.accessToken && record.refreshToken === inHand.refreshToken) return null;
+    const recovered = { record, replaces: [...new Set([...tokensUsedUpWith(inHand), ...spare.replaces])] };
+    if (!replacesSession(recovered, inHand)) return null;
+    unsavedRotation = { ...recovered, nextSaveAtMs: 0 };
+    logSessionMutation({
+      action: "rotate",
+      reason: "unsaved_session_recovered",
+      tokenGeneration: accountTokenGeneration(record.refreshToken),
+    });
+    return record;
+  };
+
+  /** For a caller that gives the sign-in to someone else: never the spent one. */
+  const readSessionToHandOn = (): AccountSessionRecord | null => {
+    const snapshot = readSessionSnapshot();
+    return recoverUnsavedRotation(snapshot) ?? snapshot.session;
   };
 
   const getAccessTokenWithSignal = async (
@@ -2786,7 +2892,8 @@ export function createAccountAuthService(args: {
     signal?: AbortSignal,
   ): Promise<string> => {
     signal?.throwIfAborted();
-    saveUnsavedRotation();
+    // Not awaited: the sign-in it saves is in use from memory meanwhile.
+    void saveUnsavedRotation();
     const sessionSnapshot = readSessionSnapshot();
     const record = sessionSnapshot.session;
     const acceptedEnvCredential = readAcceptedEnvCredential();
@@ -3015,17 +3122,39 @@ export function createAccountAuthService(args: {
         };
         let token: TokenResponse | null = null;
         let config: AccountOAuthConfig | null = null;
+        /** The token that still works for a moment, or why there is none. */
+        const serveWhileStoreBusy = (session: AccountSessionRecord): AccountSessionRecord => {
+          logger.warn("account.refresh_waits_for_store", { pid: mutationPid, source: mutationSource });
+          const expiresAtMs = Date.parse(accessTokenExpiresAt(session.accessToken) ?? session.expiresAt);
+          if (!options.forceRefresh && expiresAtMs > now()) return session;
+          throw markExpected(
+            new AccountRefreshUnavailableError(
+              `${BRAND.NAME} could not refresh your account sign-in, because another process holds the file it is saved in. Try again in a moment.`,
+            ),
+            "environment",
+          );
+        };
         const accessTokenStillFresh = (session: AccountSessionRecord): boolean => {
           const expiresAtMs = Date.parse(
             accessTokenExpiresAt(session.accessToken) ?? session.expiresAt,
           );
           return Number.isFinite(expiresAtMs) && expiresAtMs > now() + ACCESS_TOKEN_REFRESH_SKEW_MS;
         };
+        const recovered = recoverUnsavedRotation(refreshSnapshot);
+        if (recovered) {
+          if (!options.forceRefresh && accessTokenStillFresh(recovered)) return recovered;
+          refreshSnapshot = { raw: refreshSnapshot.raw, session: recovered };
+        }
+        let replaces: string[] = [];
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const refreshRecord = refreshSnapshot.session;
           config = refreshRecord.oauthConfig
             ? normalizeOAuthConfig(refreshRecord.oauthConfig)
             : await resolveOAuthConfig();
+          // The exchange spends the only stored token, so it does not start
+          // while another process holds the file its replacement goes into.
+          if (!(await waitUntilSessionWritable())) return serveWhileStoreBusy(refreshRecord);
+          if (authEpoch !== epochAtJoin || readSessionSnapshot().raw !== refreshSnapshot.raw) return null;
           const tokenGeneration = storedTokenGeneration(refreshSnapshot.raw) ?? "";
           // Compare-and-swap the journal before talking to Clerk. A live peer
           // already exchanging this grant must be waited out: Clerk refresh
@@ -3045,6 +3174,16 @@ export function createAccountAuthService(args: {
               `${BRAND.NAME} is refreshing your account sign-in in another process. Retry in a moment.`,
             );
           }
+          if (begin.kind === "store_busy") return serveWhileStoreBusy(refreshRecord);
+          // Until this entry was ours, another process could use this token up
+          // and save its new sign-in, or keep it in the spare file. In the
+          // second case the store still has the used-up token, so the entry stays.
+          if (readSessionSnapshot().raw !== refreshSnapshot.raw) {
+            rotationJournal.clear("rotation_superseded", [tokenGeneration]);
+            return null;
+          }
+          if (recoverUnsavedRotation(refreshSnapshot)) return null;
+          replaces = tokensUsedUpWith(refreshRecord);
           const interruptedRotation = begin.takeover;
           try {
             token = await postTokenForm({
@@ -3110,7 +3249,7 @@ export function createAccountAuthService(args: {
                 continue;
               }
               if (rotation.kind !== "unchanged") return null;
-              rotationJournal.clear("interrupted_rotation_inconclusive", tokenGeneration);
+              rotationJournal.clear("interrupted_rotation_inconclusive", [tokenGeneration]);
               logSessionMutation({
                 action: "rotation_journal_interrupted",
                 reason: "invalid_grant_not_definitive",
@@ -3121,6 +3260,8 @@ export function createAccountAuthService(args: {
               });
               throw error;
             }
+            // A peer won, and could only keep its new pair in the spare file.
+            if (recoverUnsavedRotation(refreshSnapshot)) return null;
             const marked = markStoredSessionRejectedIfExact(
               refreshSnapshot.raw,
               refreshSnapshot.session,
@@ -3145,13 +3286,14 @@ export function createAccountAuthService(args: {
           { fetchUserinfo: false, obtainedAtMs, signal: sharedSignal },
         );
         if (authEpoch !== epochAtJoin) return null;
-        const rotationOutcome = persistRefreshedSessionIfCurrent(
-          refreshed,
-          refreshSnapshot.raw,
-          "refresh_token_rotated",
-          storedTokenGeneration(refreshSnapshot.raw),
-        );
-        // `persistRefreshedSessionIfCurrent` owns the journal from here: it
+        // Kept in the spare file before the wait: this process can be stopped in it.
+        // Not after a new sign-in: the spare can hold a refresh of that one.
+        const inUse = readSession();
+        if (!inUse || replacesSession({ record: refreshed, replaces }, inUse)) keepUnsavedRotation(refreshed, replaces);
+        await waitUntilSessionWritable();
+        if (authEpoch !== epochAtJoin) return null;
+        const rotation = persistRefreshedSession({ record: refreshed, replaces }, "refresh_token_rotated");
+        // `persistRefreshedSession` owns the journal from here: it
         // clears the entry on `persisted` and on `superseded_by_peer`, and
         // deliberately KEEPS it on `write_failed` — the replacement never became
         // durable, so the entry must survive to say the stored grant may already
@@ -3161,18 +3303,14 @@ export function createAccountAuthService(args: {
         // as `already_ours`, so the `invalid_grant` that follows is not
         // definitive and the two-rotation wait reaches needs_reauth one attempt
         // later. A request that never left costs one extra non-definitive retry.
-        if (rotationOutcome === "write_failed") {
+        if (rotation.outcome === "write_failed") {
           // The store still holds the OLD record, so starting over would
-          // refresh again against a grant this exchange already spent. Serve
-          // the new pair from memory until a save works.
-          unsavedRotation = {
-            record: refreshed,
-            replacesRaw: refreshSnapshot.raw,
-            nextSaveAtMs: now() + UNSAVED_ROTATION_RETRY_MS,
-          };
+          // refresh again against a grant this exchange already spent. The new
+          // pair is served from memory until a save works.
           return refreshed;
         }
-        if (rotationOutcome !== "persisted") return null;
+        dropUnsavedRotation(refreshed);
+        if (rotation.outcome !== "persisted") return null;
 
         // The rotated access/refresh pair is durable before optional profile
         // enrichment. Identity is carried from the previously verified subject,
@@ -3182,7 +3320,7 @@ export function createAccountAuthService(args: {
         try {
           enriched = await buildSessionRecord(
             token,
-            refreshSnapshot.session,
+            rotation.record,
             undefined,
             config,
             { obtainedAtMs, signal: sharedSignal },
@@ -3195,15 +3333,13 @@ export function createAccountAuthService(args: {
           return readSession() ?? refreshed;
         }
         if (authEpoch !== epochAtJoin) return null;
-        const refreshedRaw = JSON.stringify(refreshed);
         // Only a peer's newer record is worth re-reading for. The rotated
         // pair is already durable, so a failed enrichment write costs nothing
         // but the profile fields, which this record carries anyway.
-        return persistRefreshedSessionIfCurrent(
-          enriched,
-          refreshedRaw,
+        return persistRefreshedSession(
+          { record: enriched, replaces: tokensUsedUpWith(rotation.record) },
           "refresh_profile_enriched",
-        ) === "superseded_by_peer"
+        ).outcome === "superseded_by_peer"
           ? readSession()
           : enriched;
       })().finally(() => {
@@ -3282,7 +3418,7 @@ export function createAccountAuthService(args: {
   };
 
   const createToken = async (): Promise<AccountTokenCreateResult> => {
-    const record = readSession();
+    const record = readSessionToHandOn();
     if (readAcceptedEnvCredential() && !record?.suppressEnvCredential) {
       throw new Error(
         `${BRAND.NAME} is using ADE_ACCOUNT_TOKEN. Unset it and sign in interactively before creating a new durable account token.`,
@@ -3395,7 +3531,7 @@ export function createAccountAuthService(args: {
     if (grantEscrowFailedAtMs != null && now() - grantEscrowFailedAtMs < GRANT_ESCROW_RETRY_MS) {
       return Promise.resolve();
     }
-    const record = readSession();
+    const record = readSessionToHandOn();
     const refreshToken = record?.refreshToken?.trim();
     const machineKey = input.machineKey.trim();
     if (!record || !refreshToken || record.rejectedAt || !machineKey) return Promise.resolve();
@@ -3455,8 +3591,8 @@ export function createAccountAuthService(args: {
 
   const signOut = (options: AccountSignOutOptions = {}): AccountAuthStatus => {
     const reason = options.reason ?? null;
-    // Read before anything is cleared: the server call needs this bearer.
-    if (!reason) notifyServerOfSignOut(readSession());
+    // Read before it is cleared: the server call below needs this bearer.
+    const endedSession = readSessionToHandOn();
     authEpoch += 1;
     try {
       args.credentialStore.setSync(ACCOUNT_SIGNED_OUT_BY_USER_KEY, "1");
@@ -3483,6 +3619,8 @@ export function createAccountAuthService(args: {
     pairingGrant = null;
     clearAccountConditionalEtagCaches();
     persistSession(null, "user_signed_out", "sign_out");
+    // Only now: a delete that threw leaves this computer signed in, and the server must not end that sign-in.
+    if (!reason) notifyServerOfSignOut(endedSession);
     for (const session of pendingSessions.values()) {
       finishPendingSession(session, "error", `${BRAND.NAME} account sign-in was cancelled.`);
     }
@@ -3584,6 +3722,7 @@ export function createAccountAuthService(args: {
     createToken,
     cancelLogin,
     signOut,
+    waitUntilSessionWritable: () => waitUntilSessionWritable(),
     ensureGrantEscrowed,
     getSignedInAt: readSignedInAt,
     getExpiredSessionUserId,

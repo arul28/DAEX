@@ -149,7 +149,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStagePictureTurned) private var turned
-  @AppStorage(MacDesktopPointerSpeed.storageKey) private var speedRaw = MacDesktopPointerSpeed.normal.rawValue
+  @SavedSetting(MacDesktopPointerSpeed.storageKey) private var speedRaw = MacDesktopPointerSpeed.normal.rawValue
 
   @StateObject private var input = MacDesktopTakeoverInput()
   @State private var keyboardFrame: CGRect = .zero
@@ -193,6 +193,10 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     #endif
     return lease.controlling && (lease.machineDesktop == nil || session.phase == .live)
   }
+
+  /// A keyboard's keys go to the computer, but not while the phone's own
+  /// keyboard or the Send text field takes them.
+  private var takesHardwareKeys: Bool { controlling && !isKeyboardOn && !composingText }
 
   private var isPreview: Bool {
     #if DEBUG
@@ -420,7 +424,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         wantsKeyboard: controlling && isKeyboardOn,
         onText: { input.type($0) },
         onKey: { name, modifiers in input.key(name, extra: modifiers) },
-        onEscape: { releaseNow() },
+        onEscape: { returnNow() },
         onFocusChange: { focused in
           // A paused picture deliberately resigns first responder. Keep the
           // selected keyboard mode until the picture returns or control ends.
@@ -431,7 +435,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
       .opacity(0.01)
       .accessibilityHidden(true)
     }
-    .focusable(controlling && !isKeyboardOn)
+    .focusable(takesHardwareKeys)
     .focusEffectDisabled()
     .focused($hardwareFocus)
     .onKeyPress(phases: [.down, .repeat]) { press in hardwareKey(press) }
@@ -460,7 +464,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
       // The lease can end while the picture is already paused.
       if !held, !isPreview { keyboardBinding.wrappedValue = false }
     }
-    .onChange(of: isKeyboardOn) { _, visible in hardwareFocus = controlling && !visible }
+    .onChange(of: takesHardwareKeys) { _, takes in hardwareFocus = takes }
     .onChange(of: controlling) { _, next in controlChanged(next) }
     .task(id: controlling ? session.cursorSubscription : nil) {
       guard !isPreview, controlling, let id = session.cursorSubscription, let target = lease.machineDesktop,
@@ -648,7 +652,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     if next {
       input.display = geometry
       input.begin()
-      hardwareFocus = !isKeyboardOn
+      hardwareFocus = takesHardwareKeys
       withAnimation(.easeIn(duration: 0.12)) { controlEntryFlash = true }
       flashTask = Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(600))
@@ -671,6 +675,11 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     }
   }
 
+  private func returnNow() {
+    releaseNow()
+    lease.onReturn?()
+  }
+
   private func releaseNow() {
     input.reset()
     guard !isPreview else { return }
@@ -686,9 +695,9 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   // MARK: Hardware keyboard
 
   private func hardwareKey(_ press: KeyPress) -> KeyPress.Result {
-    guard controlling else { return .ignored }
+    guard takesHardwareKeys else { return .ignored }
     if press.key == .escape {
-      releaseNow()
+      returnNow()
       return .handled
     }
     // A held key's repeat waits for nothing: while earlier input is still

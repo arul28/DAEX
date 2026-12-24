@@ -10,9 +10,10 @@ import { createContext, useContext } from "react";
  * size. Esc or the header button puts it back.
  *
  * Owned by the Work page (it hides the columns beside the pane) and provided
- * through `WorkSidebar`. Absent (null) where there is no sidebar to maximise,
- * such as a floating card or the web client, and a tool then falls back to
- * whatever it did before.
+ * through `WorkSidebar`; a scout's side panel provides its own. Absent (null)
+ * where there is no pane to maximise, such as a floating card or a panel that
+ * fills its window already, and a tool then falls back to whatever it did
+ * before.
  */
 export type WorkToolsMaximize = {
   maximized: boolean;
@@ -23,4 +24,15 @@ export const WorkToolsMaximizeContext = createContext<WorkToolsMaximize | null>(
 
 export function useWorkToolsMaximize(): WorkToolsMaximize | null {
   return useContext(WorkToolsMaximizeContext);
+}
+
+/**
+ * True where the panel around a tool has the tool's own rows (a scout's side
+ * panel): Take over and Done — hand back are up there, and there is no live
+ * preview card, so the tool's row repeats neither.
+ */
+export const ToolRowsAboveContext = createContext(false);
+
+export function useToolRowsAbove(): boolean {
+  return useContext(ToolRowsAboveContext);
 }

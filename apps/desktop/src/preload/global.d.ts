@@ -1,6 +1,8 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
+import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
   AgentChatFallbackChainView,
   AgentChatGetFallbackChainArgs,
@@ -10,9 +12,10 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
-import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
+import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type {
@@ -21,13 +24,15 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
@@ -254,6 +259,7 @@ import type {
   AdeAccountThisComputerRemovalResult,
   MachineConnectionRoutes,
 } from "../shared/types/account";
+import type { PromoOffer } from "../shared/promoReward";
 import type {
   AdeCleanupResult,
   AdeProjectEvent,
@@ -373,6 +379,13 @@ import type {
   FilesListWorkspacesArgs,
   FilesOpenExternalPathArgs,
   FilesOpenExternalPathResult,
+  FilesAbortLocalSaveArgs,
+  FilesBeginLocalSaveArgs,
+  FilesBeginLocalSaveResult,
+  FilesFinishLocalSaveArgs,
+  FilesFinishLocalSaveResult,
+  FilesRevealLocalPathArgs,
+  FilesWriteLocalSaveChunkArgs,
   FilesQuickOpenArgs,
   FilesQuickOpenItem,
   FilesReadFileArgs,
@@ -663,6 +676,7 @@ import type {
   AdeCliInstallResult,
   AdeCliStatus,
   OpenCodeRuntimeSnapshot,
+  SyncAppleControlGrantArgs,
   SyncCloudRelayStatus,
   SyncDesktopConnectionDraft,
   SyncDeviceRecord,
@@ -945,6 +959,8 @@ import type {
   ListMyGitHubReposResult,
   PublishProjectInput,
   PublishProjectResult,
+  WebCreateGithubRepoInput,
+  WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
   PtyCreateArgs,
@@ -1075,6 +1091,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -1105,6 +1122,7 @@ import type {
   IosSimulatorShutdownResult,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   IosSimulatorStreamStatus,
   IosSimulatorAppLifecycleArgs,
   IosSimulatorRelaunchArgs,
@@ -1348,6 +1366,12 @@ import type {
   WorkToolsLaneState,
   WorkToolsObservationPreview,
 } from "../shared/types/workTools";
+import type {
+  SurfaceControlGrant,
+  SurfaceControlGrantArgs,
+  SurfaceStreamTicket,
+  SurfaceStreamTarget,
+} from "../shared/types/surfaceStream";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -1485,6 +1509,7 @@ declare global {
         getProject: () => Promise<ProjectInfo | null>;
         /** Drops every per-copy read kept in the preload, on a sign-out or another account. */
         dropAccountOwnedReads?: () => void;
+        onStartupStep?: (cb: (step: import("../shared/ipc").DesktopStartupStep | null) => void) => () => void;
         getBootWindowSession?: () => Promise<{
           binding: OpenProjectBinding | null;
           repositoryTabs?: SavedWindowRepositoryTabs | null;
@@ -1505,6 +1530,9 @@ declare global {
         markWelcomeVideoSeen: (
           reason: "completed" | "dismissed",
         ) => Promise<AppWelcomeVideoState>;
+        t3Import?: (request: import("../shared/t3Import").T3Request) => Promise<import("../shared/t3Import").T3Result>;
+        /** Continues an imported chat in a new one, in the local project at `root`. */
+        t3Fork?: (root: string, fork: import("../shared/t3Import").T3Fork) => Promise<import("../shared/t3Import").T3ForkResult>;
         /** First-run setup: git projects Claude Code and Codex used on this computer. Desktop only. */
         discoverOnboardingProjects?: () => Promise<OnboardingProjectDiscovery>;
         /** First-run setup: add these checkouts as project tabs without opening them. Desktop only. */
@@ -1533,6 +1561,17 @@ declare global {
           bindings: OpenProjectBinding[],
         ) => Promise<{ openProjectBindings: OpenProjectBinding[] }>;
         newWindow: () => Promise<{ windowId: number | null }>;
+        listOtherWindowTabs?: (options?: { includeIcons?: boolean }) => Promise<ProjectWindowTabs[]>;
+        focusWindowTab?: (target: { windowId: number; tabId: string }) => Promise<boolean>;
+        onActivateProjectTab?: (cb: (
+          request: { tabId: string; waitForBinding: boolean }, onRetire: (cancel: () => void) => void,
+        ) => Promise<boolean>) => () => void;
+        openTabInNewWindow?: (target: { windowId: number | null; tabId: string }) => Promise<boolean>;
+        listSearchPins?: () => Promise<OpenProjectBinding[]>;
+        openSearchResult?: (args: OpenSearchResultArgs) => Promise<boolean>;
+        onOpenSearchResult?: (cb: (
+          request: OpenSearchResultRequest, onRetire: (cancel: () => void) => void,
+        ) => Promise<boolean>) => () => void;
         openProjectInNewWindow: (
           binding: OpenProjectBinding,
         ) => Promise<{ windowId: number | null; project: ProjectInfo | null }>;
@@ -1618,6 +1657,8 @@ declare global {
         reportDirtyBufferCount?: (count: number) => void;
         /** Whether live voice dictation capture/transcription is active in this window. */
         reportVoiceDictationActive?: (active: boolean) => void;
+        /** Whether a voice call runs in this window. */
+        reportVoiceCallActive?: (active: boolean, call?: import("../shared/types/chat").VoiceWindowCall) => void;
       };
       /**
        * One copy's storage (Settings › Disk space): `pin` names the
@@ -1660,6 +1701,9 @@ declare global {
         restore: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
         delete: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
       };
+      /** Hosted creation accepts an optional requestId for retries on this account. */
+      projects: import("../shared/projectCopyPlan").ProjectOperations;
+      accountProjects: { list(): Promise<import("../shared/accountProject").AccountProjectListResult> };
       project: {
         openRepo: (args?: { rootPath?: string; trustGitOwnership?: boolean }) => Promise<ProjectInfo | null>;
         chooseDirectory: (args?: {
@@ -1695,6 +1739,7 @@ declare global {
         /** A brain this window hears read a changed account project list: read `accountList` again. */
         onAccountListChanged?: (cb: () => void) => () => void;
         /** Adds a GitHub repository (URL or origin) to the account's project list, with no copy anywhere (S13). Desktop only. */
+        accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
         accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
@@ -1726,6 +1771,7 @@ declare global {
           key: string,
           pinned: boolean,
         ) => Promise<RecentProjectSummary[]>;
+        /** A daexRemoteUrl requires a verified initial push before this resolves. */
         createLocal: (
           input: CreateProjectInput,
         ) => Promise<CreateProjectResult>;
@@ -2033,9 +2079,9 @@ declare global {
          * One scout's chat events pushed from its home (`target`), each a
          * `BotChatPushPayload`. `onState` is `live`, `ended` (the connection
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
-         * read). Absent on the hosted web client.
+         * read).
          */
-        onChatEvent?: (
+        onChatEvent: (
           botId: BotId,
           target: BotMachineTarget,
           cb: (payload: BotChatPushPayload) => void,
@@ -2303,6 +2349,7 @@ declare global {
           installed: boolean;
           binaryInstalled: boolean;
           modelInstalled: boolean;
+          removableModelBytes?: number;
           downloading: boolean;
           binaryPath: string | null;
           modelPath: string | null;
@@ -2311,10 +2358,13 @@ declare global {
           installed: boolean;
           binaryInstalled: boolean;
           modelInstalled: boolean;
+          removableModelBytes?: number;
           downloading: boolean;
           binaryPath: string | null;
           modelPath: string | null;
         }>;
+        removeModel?: () => Promise<void>;
+        onModelChanged?: (listener: () => void) => () => void;
         onModelDownloadProgress: (
           handler: (progress: { receivedBytes: number; totalBytes: number | null; stage?: "warmup" }) => void,
         ) => () => void;
@@ -2779,6 +2829,8 @@ declare global {
         onUpdate: (cb: (snapshot: UsageSnapshot) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       lanes: {
+        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneFinishResult>;
+        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneUndoFinishResult>;
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
@@ -3110,13 +3162,21 @@ declare global {
         ) => () => void;
       };
       chatLaunch: {
-        start: (args: ChatLaunchArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
+        start: (
+          args: ChatLaunchArgs,
+          pin: OpenProjectBinding,
+          attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+        ) => Promise<ChatLaunchSnapshot>;
         get: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         list: (pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot[]>;
         cancel: (args: ChatLaunchCancelArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         retry: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         startNow: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
-        queueMessage: (args: ChatLaunchQueueMessageArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
+        queueMessage: (
+          args: ChatLaunchQueueMessageArgs,
+          pin: OpenProjectBinding,
+          attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null,
+        ) => Promise<ChatLaunchSnapshot>;
         completeClient: (args: ChatLaunchCompleteClientArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         /** `onResync`: the event stream may have dropped events (gap, runtime restart, reconnect); re-read `list`. */
         onEvent: (
@@ -3202,6 +3262,16 @@ declare global {
           args: ChatSetDeviceSourceArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ChatDeviceSourcesResult>;
+        /** Where one kind of device work runs for a chat, and where it could. Absent on an older brain. */
+        getDevicePick?: (
+          args: { sessionId: string; kind: DevicePickKind },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<DevicePickPanel>;
+        /** The person moves it, for this chat, lane, project or everywhere. */
+        setDevicePick?: (
+          args: DevicePickSetArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<DevicePickPanel>;
         /** Whether Claude may run with Full access as root on the chat's machine. */
         getRootFullAccess?: (pin: OpenProjectBinding | null) => Promise<AgentChatRootFullAccessState>;
         /** The person allows (or stops allowing) Full access as root on the chat's machine. */
@@ -3397,6 +3467,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
+        createEventWait: (args: CreateEventWaitArgs, pin: OpenProjectBinding) => Promise<CreatedEventWait>;
+        listEventWaits: (args: ListEventWaitsArgs | undefined, pin: OpenProjectBinding) => Promise<ChatEventWait[]>;
+        cancelEventWait: (args: CancelEventWaitArgs, pin: OpenProjectBinding) => Promise<ChatEventWait>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,
@@ -3459,7 +3532,13 @@ declare global {
         onEvent: (
           cb: (ev: AgentChatEventEnvelope) => void,
           pin: OpenProjectBinding,
-          options?: { forcePinned?: boolean },
+          options?: {
+            forcePinned?: boolean;
+            mode?: "full" | "lifecycle";
+            sessionIds?: readonly string[];
+            /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+            onResync?: () => void;
+          },
         ) => () => void;
         slashCommands: (
           args: AgentChatSlashCommandsArgs,
@@ -3605,6 +3684,11 @@ declare global {
           },
           pin: OpenProjectBinding,
         ) => Promise<{ path: string }>;
+        /** Browser only. Never send File or cancellation callbacks over IPC. */
+        stageBrowserAttachment?: (
+          args: { file: File; filename: string; cancelled?: () => boolean; canRetry?: () => boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<{ path: string; mimeType: string; byteLength: number }>;
         getAttachmentStagingMode: (
           pin: OpenProjectBinding,
         ) => Promise<ChatAttachmentStagingMode>;
@@ -3644,8 +3728,11 @@ declare global {
         getEventHistory: (
           args: {
             sessionId: string;
+            includeLeadingMessage?: boolean;
             maxEvents?: number;
             maxBytes?: number;
+            afterOffset?: number;
+            historyGeneration?: number;
           },
           pin: OpenProjectBinding,
         ) => Promise<AgentChatEventHistorySnapshot>;
@@ -3694,6 +3781,22 @@ declare global {
             args: AgentChatCodexRealtimeStateArgs,
             pin: OpenProjectBinding,
           ) => Promise<AgentChatCodexRealtimeState>;
+          geminiStart?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStartArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceStartResult>;
+          geminiTool?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceToolArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceToolResult>;
+          geminiSync?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceSyncArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<import("../shared/types/chat").AgentChatGeminiVoiceSyncResult>;
+          geminiStop?: (
+            args: import("../shared/types/chat").AgentChatGeminiVoiceStopArgs,
+            pin: OpenProjectBinding,
+          ) => Promise<void>;
           resetMemory: (
             args: AgentChatCodexResetMemoryArgs,
             pin: OpenProjectBinding,
@@ -3708,6 +3811,22 @@ declare global {
           limit?: number;
           since?: string;
         }) => Promise<unknown>;
+      };
+      /** Desktop-main DAEX Voice (`gemini-live-1`) bridge. Unavailable in web client. */
+      voice?: {
+        getStatus: (args?: { forceRefresh?: boolean }) => Promise<import("../shared/types/chat").DaexVoiceStatusResult>;
+        saveByoKey: (key: string) => Promise<{ hasByoKey: boolean; byoKeyHint: string | null; liveModelConfirmed: boolean }>;
+        removeByoKey: () => Promise<{ hasByoKey: boolean; byoKeyHint: string | null }>;
+        verifyByoKey: () => Promise<{ ok: true; model: string; liveModelConfirmed: boolean } | { ok: false; message: string }>;
+        mintSession: (args: import("../shared/types/chat").DaexVoiceMintSessionArgs) => Promise<import("../shared/types/chat").DaexVoiceMintSessionResult>;
+        exchangeWebRtcSdp: (args: { interactionId: string; authToken: string; offerSdp: string }) => Promise<{ status: number; body: string }>;
+        revokeToken: (args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => Promise<void>;
+        reportUsage: (args: import("../shared/types/chat").DaexVoiceUsageReportArgs) => Promise<void>;
+        sample: (voice: string) => Promise<import("../shared/types/chat").DaexVoiceSampleResult>;
+        /** A live call in another window of this app. The web has one window per page and none of these two. */
+        callInOtherWindow?: () => Promise<import("../shared/types/chat").VoiceWindowCall | null>;
+        endCallsInOtherWindows?: () => void;
+        onSystemSuspend: (listener: (payload: { reason: import("../shared/types/chat").VoiceHangUpReason }) => void) => () => void;
       };
       /**
        * Agent-authored scenes. Local-only; see `shared/chatScene.ts`.
@@ -3797,6 +3916,7 @@ declare global {
       iosSimulator: {
         getStatus: (
           pin?: OpenProjectBinding | null,
+          args?: Pick<IosSimulatorStatusArgs, "known">,
         ) => Promise<IosSimulatorStatus>;
         listDevices: (
           pin?: OpenProjectBinding | null,
@@ -4008,7 +4128,7 @@ declare global {
         // No projectRoot: tapping drives the booted device, and the service
         // never resolves a build root for it.
         tap: (
-          args: { deviceUdid?: string | null; x: number; y: number },
+          args: { deviceUdid?: string | null; x: number; y: number; count?: number | null },
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
         /** A press held at one point (a context menu). */
@@ -4037,14 +4157,26 @@ declare global {
           args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
           pin: OpenProjectBinding,
         ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
-        setPlanPreference?: (
+        setPlanPreference: (
           args: {
-            slot: string;
+            slot: ApplePlanPrefSlot;
             value: string;
             laneId?: string | null;
             label?: string | null;
-            writer?: "device-picker" | "question-card" | "plan-ask-card";
+            writer: ApplePlanWriterKind;
           },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
+        /**
+         * The project's saved Apple preferences (Settings reads `sim_model`). Null when the host has none.
+         * `slots`: the slots the brain stores; absent from an older brain.
+         */
+        getPlanPreferences: (
+          args: { laneId?: string | null } | undefined,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ projectDefaults: ApplePlanPrefDefaults; slots?: ApplePlanPrefSlot[] } | null>;
+        clearPlanPreference: (
+          args: { slot: ApplePlanPrefSlot; laneId?: string | null; writer: ApplePlanWriterKind },
           pin?: OpenProjectBinding | null,
         ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;
@@ -4077,6 +4209,16 @@ declare global {
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
+        /** One phase of a finger that is down now. The host lifts one it stops hearing about. */
+        touch: (
+          args: IosSimulatorTouchArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true }>;
+        /** The web client only: lets this viewer's stream socket carry live input for `expiresInMs`. */
+        controlGrant?: (
+          args: SyncAppleControlGrantArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true; expiresInMs: number }>;
         swipe: (
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
@@ -5160,6 +5302,22 @@ declare global {
         openExternalPath: (
           args: FilesOpenExternalPathArgs,
         ) => Promise<FilesOpenExternalPathResult>;
+        /** Local-only: stream downloaded bytes to a user-chosen path on this computer. */
+        beginLocalSave?: (
+          args: FilesBeginLocalSaveArgs,
+        ) => Promise<FilesBeginLocalSaveResult>;
+        writeLocalSaveChunk?: (
+          args: FilesWriteLocalSaveChunkArgs,
+        ) => Promise<void>;
+        finishLocalSave?: (
+          args: FilesFinishLocalSaveArgs,
+        ) => Promise<FilesFinishLocalSaveResult>;
+        abortLocalSave?: (
+          args: FilesAbortLocalSaveArgs,
+        ) => Promise<void>;
+        revealLocalPath?: (
+          args: FilesRevealLocalPathArgs,
+        ) => Promise<void>;
         readFile: (
           args: FilesReadFileArgs,
           pin: OpenProjectBinding,
@@ -5435,6 +5593,8 @@ declare global {
           options?: GithubDirectRequestOptions,
         ) => Promise<GithubDirectResult<GithubDirectData[O]>>;
         getState: () => Promise<GithubDirectClientState>;
+        /** The web client only: the browser makes the repository with the account's GitHub App. */
+        createProjectRepository?: (input: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
       };
       github: {
         getStatus: (opts?: { forceRefresh?: boolean }, pin?: OpenProjectBinding | null) => Promise<GitHubStatus>;
@@ -5584,6 +5744,8 @@ declare global {
         startDeviceLogin: () => Promise<AdeAccountDeviceLoginStart>;
         pollDeviceLogin: (args: { sessionId: string; connectScreens?: boolean }) => Promise<AdeAccountDeviceLoginPoll>;
         cancelDeviceLogin: (args: { sessionId: string }) => Promise<AdeAccountStatus>;
+        /** What a promo code gives a new account, for the sign-in card: a public lookup, no sign-in. Never rejects for a bad answer. */
+        promoOffer?: (code: string) => Promise<PromoOffer>;
         signOut: () => Promise<AdeAccountStatus>;
         /**
          * Deletes the signed-in ADE account (computers, saved chats, vault,
@@ -5671,6 +5833,8 @@ declare global {
           delete: (args: CloudSavedChatDeleteArgs) => Promise<void>;
           deleteLane: (args: CloudSavedLaneDeleteArgs) => Promise<void>;
           settle?: (args: CloudSavedChatsSettleArgs) => Promise<CloudSavedChatsSettleResult>;
+          /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake. */
+          edit?: (args: CloudSavedSessionsEditArgs) => Promise<CloudSessionEditResponse>;
           /**
            * One proof picture a saved chat cited (a still for a video), from
            * the account with no wake. By the chat's own saved copy, never the
@@ -5679,10 +5843,6 @@ declare global {
           readProof: (args: CloudSavedChatProofArgs) => Promise<CloudSavedChatProofResult | null>;
         };
         getStatus: () => Promise<CloudStatus | null>;
-        /** A copy or move reports through `onCreateProgress`, ending in `done` or `failed`. */
-        onCreateProgress: (cb: (progress: CloudCreateProgress) => void) => () => void;
-        /** Stops a create and deletes the box it made, unless it already signed in. */
-        cancelCreate: (requestId: string) => Promise<{ cancelled: boolean }>;
         /**
          * The account's boxes with state, size, price and spend. Account-level
          * (cloud access is the account's), so no pin: it answers the same on
@@ -5692,6 +5852,9 @@ declare global {
         /** Sleep, wake, resize, back up or delete one box, on the provider. No pin, as above. */
         machineAction?: (args: CloudMachineActionArgs) => Promise<CloudMachineActionResult | null>;
         onStatusChanged?: (cb: () => void) => () => void;
+        listExternalApprovals?: () => Promise<CloudExternalApprovalRequest[]>;
+        respondExternalApproval?: (id: string, answer: CloudExternalApprovalInput) => Promise<{ resolved: boolean }>;
+        onExternalApprovalsChanged?: (cb: (approvals: CloudExternalApprovalRequest[]) => void) => () => void;
         /**
          * C4: can a new cloud computer clone this repository? The account's
          * GitHub sign-in, else the repository is public. Account-level, so
@@ -5733,9 +5896,9 @@ declare global {
         cloudSignInSaveKey?: (id: CloudSignInId, key: string) => Promise<CloudSignInStatus | null>;
         cloudSignInRemove?: (id: CloudSignInId) => Promise<CloudSignInStatus | null>;
         onCloudSignInChanged?: (cb: () => void) => () => void;
-        /** What unattended agents may do on ADE Cloud (account vault; no pin). */
-        getAgentLimits?: () => Promise<CloudAgentLimits | null>;
-        setAgentLimits?: (limits: Partial<CloudAgentLimits>) => Promise<CloudAgentLimits | null>;
+        /** The account's always-allow rules (account vault; no pin). */
+        getAgentLimits?: () => Promise<CloudAlwaysAllow | null>;
+        setAgentLimits?: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">) => Promise<CloudAlwaysAllow | null>;
         /** The account's plan (no pin): extra hours for paid accounts, and Stripe's pages in the browser. */
         setExtraHours?: (enabled: boolean) => Promise<CloudAccountState | null>;
         /**
@@ -5761,6 +5924,8 @@ declare global {
         phoneAccountStop?: (phoneId?: string) => Promise<{ stopped: boolean }>;
         /** The person hid a reply's card: counted for the formats' A/B test. */
         sponsoredHide?: (input: CloudSponsoredHideRequest) => Promise<void>;
+        /** The person's thumbs up or down on a kept card (one per card; the server forwards it to Gravity). */
+        sponsoredFeedback?: (input: CloudSponsoredFeedbackRequest) => Promise<void>;
         sponsoredAd?: (input: CloudSponsoredAdRequest) => Promise<CloudSponsoredAdAnswer>;
         /** A card's view link, once half of the card was on screen. */
         /** True once Gravity has the view; false when it should be sent again. */
@@ -5817,15 +5982,6 @@ declare global {
         openBillingPortal?: () => Promise<{ opened: boolean }>;
         /** Save a card with no charge so a too-new GitHub account gets the free hours now (`unlocked`: a card on file did it). Account level: no pin. */
         openFreeUnlock?: () => Promise<{ opened: boolean; unlocked: boolean }>;
-        /**
-         * Copy (fork) or move (box ↔ VM) one box. Both answer at once and
-         * report through `onCreateProgress` with this request id. Account
-         * level (they act on the account's cloud machines), so no pin.
-         */
-        copyMachine?: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }) => Promise<{ started: boolean }>;
-        moveMachine?: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }) => Promise<{ started: boolean }>;
-        /** Signs a box that was removed from the account ("Not in ADE") back in, as the same machine. Reports like a copy. */
-        reconnectMachine?: (args: { requestId: string; instanceId: string }) => Promise<{ started: boolean }>;
         personIsHere?: () => Promise<boolean>;
         pushAllWork?: (instanceId: string) => Promise<CloudMachineActionResult>;
         /** The account's lane backups (`laneBackups.ts`); the web reads them too. */
@@ -5993,6 +6149,10 @@ declare global {
         setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** User-only, machine-local opt-in (default OFF) allowing `daex asc` to use this computer's local `asc` login/Keychain. */
+        setAllowLocalAscLogin?: (enabled: boolean) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Read-only local Apple web-session status/expiry probe (`asc web auth status`), returns null when opted out. */
+        getLocalWebSessionStatus?: (args?: { fresh?: boolean }) => Promise<import("../shared/appStoreConnect").AppStoreConnectLocalWebSessionStatus | null>;
         /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
         appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
@@ -6280,20 +6440,37 @@ declare global {
         /**
          * A browser tab's newest frame on the pinned machine; renews a short
          * watch there. `viewport`: lay the page out at the viewer's size while
-         * it watches (an older machine ignores it).
+         * it watches (an older machine ignores it). `laneId`: whose tab it is
+         * (a scout's id for a scout's), which a scout's home needs over sync.
          */
         readBrowserTabFrame: (
           args: {
             tabId: string;
+            laneId?: string | null;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
+            /** The live view shows the picture: answer everything else, with `frame: null`. */
+            live?: boolean;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
+        /**
+         * A single-use address for live video of a browser tab or the lane's
+         * app. Rejects where that machine has none; feature-detect before use.
+         */
+        surfaceStreamTicket?: (
+          args: SurfaceStreamTarget,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceStreamTicket>;
+        /** Takes, renews or gives back control of what a ticket's viewer watches. */
+        surfaceControlGrant?: (
+          args: SurfaceControlGrantArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceControlGrant>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
-          args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+          args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
           pin?: OpenProjectBinding | null,
         ) => Promise<{ ok: boolean }>;
         /** Dev servers on the lane's machine, for the Browser on any machine. */
@@ -6529,7 +6706,11 @@ declare global {
         pin?: OpenProjectBinding | null,
       ) => Promise<T>;
       keepAwakeGet: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
-      keepAwakeSetLevel: (level: KeepAwakeLevel, pin?: OpenProjectBinding | null) => Promise<KeepAwakeSnapshot>;
+      keepAwakeSetLevel: (
+        level: KeepAwakeLevel,
+        pin?: OpenProjectBinding | null,
+        options?: { allowOnBattery?: boolean },
+      ) => Promise<KeepAwakeSnapshot>;
       keepAwakeFixSystemSleep: (pin?: OpenProjectBinding | null) => Promise<KeepAwakeFixResult>;
       keepAwakeApplyLidClosed: (disabled: boolean, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error: string | null }>;
       updateCheckForUpdates: () => Promise<void>;

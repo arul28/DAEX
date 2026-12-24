@@ -58,10 +58,12 @@ import {
   useAppStore,
   useRootAppStore,
   type CrossMachineMachineLanes,
+  type CrossMachinePrsEntry,
 } from "./appStore";
 import { listedLanesOfMachine } from "./cloudRestingRows";
 import { useCrossMachineLaneSync } from "./crossMachineLanes";
 import { LANES_MACHINE_FILTER_ALL } from "./laneMachineFilterIds";
+import { useMachinesWithoutUpstream } from "./upstreamLanes";
 
 /** One version, or both when the machine's app and brain drift ("1.2.123 · brain 1.2.125"). */
 function connectionVersionLabel(
@@ -494,7 +496,10 @@ function connectionMachineScope(connection: RemoteRuntimeConnectionStatus | unde
 export function buildAllMachineLanes(input: {
   activeBinding: OpenProjectBinding | null;
   activeLanes: readonly LaneSummary[];
-  machines: Readonly<Record<string, CrossMachineMachineLanes>>;
+  machines: Readonly<Record<string, Pick<
+    CrossMachineMachineLanes,
+    "machineId" | "machineName" | "targetId" | "projectId" | "binding" | "online" | "computerGone"
+  > & Partial<CrossMachineMachineLanes>>>;
   connections?: readonly RemoteRuntimeConnectionStatus[];
   thisMachineDeviceId?: string | null;
   /**
@@ -622,12 +627,12 @@ export function buildAllMachineLanes(input: {
       ...(cloud ? { isAdeCloud: true } : {}),
     };
     machines.push(machine);
-    prsByMachineId.set(entry.machineId, entry.prs);
-    sessionsByMachineId.set(entry.machineId, entry.sessions);
+    prsByMachineId.set(entry.machineId, entry.prs ?? []);
+    sessionsByMachineId.set(entry.machineId, entry.sessions ?? []);
     const machineLanes: LaneSummary[] = [];
     const seen = new Set<string>();
     // An ADE Cloud lane computer adds no main checkout, awake or asleep.
-    for (const lane of listedLanesOfMachine(entry, laneComputers, input.adeCloud?.cloudComputers)) {
+    for (const lane of entry.lanes ? listedLanesOfMachine(entry as CrossMachineMachineLanes, laneComputers, input.adeCloud?.cloudComputers) : []) {
       if (seen.has(lane.id)) continue;
       seen.add(lane.id);
       machineLanes.push(lane);
@@ -750,6 +755,8 @@ function buildAdeCloudLaneGroup(
   };
 }
 
+const NO_MACHINES: Record<string, CrossMachinePrsEntry> = {};
+
 /**
  * Every lane of the active project's repo on every machine, each tagged with
  * its machine, online state, binding and pin.
@@ -763,13 +770,13 @@ export function useAllMachineLanes(active = true): AllMachineLanes {
   useCrossMachineLaneSync(active);
   const activeBinding = useAppStore((state) => state.projectBinding);
   const activeLanes = useAppStore((state) => state.lanes);
-  const machines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const machines = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachinePrsByMachineId) ?? NO_MACHINES);
   const cloudIndex = useAdeCloudLaneComputers();
   return useMemo(
     () => buildAllMachineLanes({
       activeBinding: activeBinding ?? null,
       activeLanes,
-      machines: machines ?? {},
+      machines,
       adeCloud: { computers: cloudIndex.computers, cloudComputers: cloudIndex.cloudComputers },
     }),
     [activeBinding, activeLanes, machines, cloudIndex],

@@ -68,7 +68,10 @@ Native helper: `apps/desktop/native/ADEDesktopDriver/` (SwiftPM). Below, `Core/`
   from the lane for good. A claimed user window goes back alone.
 - **Every lane app is a blank copy.** `BlankLaunch` passes AppKit defaults to
   skip restored windows and the iCloud Open panel. Chromium/Electron/Gecko apps
-  get none of those. A single-instance app ignores the new-instance request, so
+  get none of those. Chromium and Electron get `--force-renderer-accessibility`:
+  without it `observe` lists the window frame and no page. A claimed window's app
+  is asked while it runs, and only until the window goes back
+  (`PageContents.swift`). A single-instance app ignores the new-instance request, so
   a second lane is refused by name (`MAC_DESKTOP_APP_OWNED_BY_OTHER_LANE`).
 - **A stop during a wait cannot be undone.** `LaneStopGate` refuses `launch`,
   `park`, `stream.start` and `record.start` for a stopping lane; a park that
@@ -101,6 +104,16 @@ Native helper: `apps/desktop/native/ADEDesktopDriver/` (SwiftPM). Below, `Core/`
   `NSClassFromString`). If it disappears, `status` reports
   `mode: "offscreen-region"` with a reason and windows park past the main
   display's visible frame. Never hidden.
+- **High-performance Screen Sharing allows one virtual display.** While someone
+  views the Mac that way, macOS keeps the newest virtual display and cuts off
+  the one before it, without a termination callback (1x1 bounds). So `start`
+  refuses a second screen with `MAC_DESKTOP_DISPLAY_UNAVAILABLE` and says why,
+  across every DAEX helper of the user (file locks in
+  `<tmp>/daex-lane-displays`). A lane that still loses its display gets
+  `display-destroyed` with `driver_lost`. A refused start is never remembered:
+  the next one tries again. macOS also refuses the serial of a display that it
+  did not finish removing, so a refused start tries a new serial at once. See
+  `OneScreenMode.swift`.
 - **DAEX only destroys displays it created**, by exact id (BetterDisplay and
   friends make their own).
 - **Never post a `CGEvent` without the lease.** `RealInput.swift` checks the
@@ -229,7 +242,10 @@ panel service itself owns is never taken. A bare Escape/Return aimed at a lane
 dialog presses its cancel/default button through Accessibility (`pressedButton`),
 because posted keys never reach the out-of-process panel content. When the
 sweep cannot move a lane app's panel, `observe` returns a `warnings` line so the
-agent stops instead of typing into the user's display.
+agent stops instead of typing into the user's display. A window that gave no
+elements is named in `warnings` too, with the reason (`UnreadWindow`): the app
+refused, does not list it, or describes nothing. When a whole observation reads
+no element, the driver asks once more after 250 ms before it answers.
 
 **Opening a document** (`documentInstance` in `AppLauncher.swift`): if only the
 lane runs the app, the file goes to the lane's copy; if the lane and someone
@@ -319,10 +335,12 @@ a remote viewer takes control.
 ## Text targets
 
 `click --text`, `type --target` and `wait --label` pick one element of the newest
-observation by title, label, value or identifier, case-insensitive: exact name
+observation of its own lane by title, label, value or identifier, case-insensitive: exact name
 with a press action, then any match with an action, then exact name, then any
 match. (A window titled "Save Probe" must not beat its own "Save" button.) The
-Windows and Linux drivers use the same order.
+Windows and Linux drivers use the same order. One Mac driver serves every lane,
+so `HandleRegistry` keeps each lane's observations apart: another agent that
+reads its screen never changes what "Save" means here, or expires a handle.
 
 ## Background input
 
@@ -358,8 +376,8 @@ older brains. Off-display points are refused with the display's range
 background drag cannot move a window (`effect.next` suggests `claim`).
 
 Limits: hover is not delivered (needs `--real`); Chromium sees no held button
-during a background drag; Chromium's AX tree stays closed on macOS 27, so an
-Electron window lists only its frame (click by point or use App Control).
+during a background drag; the page of a claimed Chromium window appears about
+two seconds after the claim.
 
 **Mixed versions.** `getStatus` lists `capabilities`
 (`MAC_DESKTOP_BRAIN_CAPABILITIES`). The CLI refuses flags an older brain would
@@ -372,6 +390,19 @@ drop silently (`open --new-instance` needs `open.newInstance`, `proof record
 none (a canvas, a terminal, some Electron text areas) it posts keyboard events
 with `CGEventPostToPid` to the lane process, which never enters the global event
 stream. That is why it needs no lease.
+
+**A starting app never keeps the front.** Chrome activates itself although the
+launch says not to. `BackgroundInput.keepFront` watches the front for five seconds
+and gives it back to the user's app; a switch the user makes ends the watch.
+
+**A background app can have no key window**, and then drops every key. `press`
+makes the lane's window the key window first.
+
+**A field in a WebKit page (Safari, a web view) is typed into, never set.** Set by
+value, the page shows the text but gets no `input` event, so a sign-in form
+submits an empty password. `typeInPage` gives the field the keyboard, posts keys,
+and reads the field back. `cua:smoke --start-screen` signs in to a page on the
+screen and asks its server what arrived.
 
 ### A new window is not drivable at once
 
@@ -568,8 +599,9 @@ talking to an older helper is normal during updates).
 Measured private-API behavior on macOS 27: `maxPixelsWide`/`High` set the
 display's **point** size, so the cap equals the requested working size; and
 `hiDPI = 1` does not give a 2× scale, so the reply's `scale` is measured, never
-echoed. If any class is missing or `applySettings:` refuses, the driver answers
-`displayMode: "offscreen-region"`.
+echoed. If any class is missing, the driver answers
+`displayMode: "offscreen-region"` for its lifetime; if macOS refuses one
+display, only that lane gets the region.
 
 ## Not in scope
 

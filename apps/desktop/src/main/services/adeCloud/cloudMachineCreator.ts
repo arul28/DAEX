@@ -20,12 +20,13 @@
  */
 
 import {
-  CLOUD_MACHINE_DEFAULT_NAME,
   CLOUD_WAKE_PORT,
   CLOUD_WAKE_PORT_LABEL,
   cloudInstanceType,
   cloudShape,
   isCloudMachineKind,
+  normalizeCloudMachineName,
+  type CloudApprovalWindowResult,
   type CloudCreateMachineArgs,
   type CloudCreateMachineResult,
   type CloudCreateProgress,
@@ -43,7 +44,6 @@ import {
   type CloudPendingCreateStore,
   type CloudReconcileResult,
 } from "./cloudPendingCreates";
-import type { HeadlessApprovalResult } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { CLOUD_JOIN_APPROVAL_WAIT_MS, cloudJoinApprovalWaitText } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
@@ -53,7 +53,7 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
  * `cancelled`: ADE closed the window itself because the box signed in another
  * way. Otherwise the same values as a brain's headless approval.
  */
-export type CloudApprovalWindowResult = HeadlessApprovalResult;
+export type { CloudApprovalWindowResult };
 
 /**
  * `ticket`: a one-time sign-in link from `/device/approve`; nothing to type,
@@ -66,6 +66,8 @@ export type CloudApprovalMode = "ticket" | "browser";
 export type CloudMachineCreatorDeps = {
   client: () => Promise<CloudProvider>;
   getAccountToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
+  /** The currently signed-in account user id, used to prevent cross-account approval races. */
+  getAccountUserId?: () => string | null;
   directoryBaseUrl: () => string | null;
   listAccountMachines: () => Promise<AdeAccountMachinesResult>;
   renameMachine: (machineKey: string, name: string) => Promise<unknown>;
@@ -97,8 +99,8 @@ export type CloudMachineCreatorDeps = {
   approveHeadless?: (args: { url: string; signal: AbortSignal }) => Promise<CloudApprovalWindowResult>;
   /**
    * Whether this brain may approve the new machine itself: a machine it made
-   * for this request, once, soon after the create, within the hours and the
-   * agent limits. Logged by the brain each time it answers yes.
+   * for this request, once, soon after the create, within the hours. Logged
+   * by the brain each time it answers yes.
    */
   selfApproval?: (args: { instanceId: string; requestId: string }) => Promise<boolean>;
   /**
@@ -128,6 +130,19 @@ export class CloudCreateCancelled extends Error {
   constructor(message = "You cancelled making the machine.") {
     super(message);
     this.name = "CloudCreateCancelled";
+  }
+}
+
+/** Structured refusal or transport failure from `POST /device/approve`. */
+export class CloudApprovalTicketError extends Error {
+  readonly status: number | null;
+  readonly code: string | null;
+
+  constructor(message: string, status: number | null, code: string | null) {
+    super(message);
+    this.name = "CloudApprovalTicketError";
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -247,8 +262,10 @@ export async function requestCloudApprovalTicket(args: {
     }) as Record<string, unknown> | null;
   } catch (error) {
     if (args.signal?.aborted) throw new CloudCreateCancelled();
-    if (controller.signal.aborted) throw new Error(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`);
-    throw new Error(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`);
+    if (controller.signal.aborted) {
+      throw new CloudApprovalTicketError(`${BRAND.NAME}'s account service didn't answer in time to approve the machine's sign-in. Try again.`, null, "timeout");
+    }
+    throw new CloudApprovalTicketError(`${BRAND.NAME} couldn't reach its account service to approve the machine's sign-in: ${error instanceof Error ? error.message : String(error)}`, null, "network");
   } finally {
     clearTimeout(timer);
     args.signal?.removeEventListener("abort", onCancel);
@@ -263,7 +280,7 @@ export async function requestCloudApprovalTicket(args: {
   if (response.status === 503 && refusal === "unavailable") {
     return { url: `${directory}/device?user_code=${encodeURIComponent(args.userCode)}`, mode: "browser" };
   }
-  throw new Error(approvalErrorMessage(response.status, refusal));
+  throw new CloudApprovalTicketError(approvalErrorMessage(response.status, refusal), response.status, refusal);
 }
 
 /** `/device/approve`'s refusals, in words. */
@@ -274,11 +291,6 @@ function approvalErrorMessage(status: number, code: string | null): string {
   if (code === "rate_limited") return "Too many sign-in approvals in a row. Wait a minute and try again.";
   if (status === 503 || code === "unavailable") return `${BRAND.NAME}'s account service can't approve sign-ins right now. Try again in a moment.`;
   return `${BRAND.NAME}'s account service refused the sign-in (${status}).`;
-}
-
-export function normalizeCloudMachineName(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
-  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
 }
 
 /** A published release a machine can install (`ade brain update --version`), or null. */
@@ -656,7 +668,8 @@ export async function waitForCloudAccountRow(
  * wait for its brain, sign it in with this computer's account, wait for its
  * row, name it, and turn its sleep on. A new box and a copy (a fork, which
  * comes up signed out by design) both end here. A box that never signed in is
- * deleted on any failure; one that did is kept.
+ * deleted on any failure; one that did is kept, and so is one from before
+ * (`keep`).
  */
 export async function bringCloudBoxIntoAde(
   deps: CloudMachineCreatorDeps,
@@ -668,6 +681,8 @@ export async function bringCloudBoxIntoAde(
     signal?: AbortSignal;
     progress: (stage: CloudCreateProgress["stage"], message: string, instanceId?: string, approvalUrl?: string) => void;
     directory: string;
+    /** A computer from before this request: it can hold work, so no failure deletes it. */
+    keep?: boolean;
   },
 ): Promise<CloudCreateMachineResult> {
   const { client, instance, name, requestId, signal, progress, directory } = args;
@@ -681,6 +696,7 @@ export async function bringCloudBoxIntoAde(
   // box cannot be signed in to this account, so a failure may delete it
   // outright; after it, only the box's own answer decides.
   let approvalSent = false;
+  let otherAccount = false;
   try {
     checkCancelled();
     progress("waiting_for_brain", `Starting ${BRAND.NAME} on the new machine…`, instance.id);
@@ -692,6 +708,7 @@ export async function bringCloudBoxIntoAde(
       progress("signing_in", "Signing the new machine in to your account…", instance.id);
       const started = await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, sleep, logger });
       checkCancelled();
+      const account = deps.getAccountUserId?.() ?? null;
       const userCode = started.userCode;
       if (!userCode) {
         logger.warn?.("cloud.sign_in_no_code", { instanceId: instance.id, exitCode: started.exitCode, reason: started.reason });
@@ -706,7 +723,16 @@ export async function bringCloudBoxIntoAde(
         restartSignIn: async () => (await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, fresh: true, sleep, logger })).userCode,
         directory,
         signal,
-        readSignedIn: async () => (await readAuth())?.signedIn === true,
+        readSignedIn: async () => {
+          const now = await readAuth();
+          if (now?.signedIn !== true) return false;
+          // The approval page can be open in a browser that uses another account.
+          if (account && typeof now.userId === "string" && now.userId !== account) {
+            otherAccount = true;
+            throw new Error(`${name} was approved with another ${BRAND.NAME} account. You can try again with this one.`);
+          }
+          return true;
+        },
         onApprovalSent: () => { approvalSent = true; },
         progress,
       });
@@ -716,10 +742,12 @@ export async function bringCloudBoxIntoAde(
   } catch (error) {
     logger.warn?.("cloud.machine_setup_failed", { instanceId: instance.id, error: errorText(error) });
     const reasonFor = () => (signal?.aborted ? new CloudCreateCancelled().message : errorText(error));
+    if (args.keep) throw new Error(`${reasonFor()} ${BRAND.NAME} kept "${name}". If it's signed out, use "Sign in again" on its row under Your computers.`);
     // A cancel or failure after approval may come after the box signed in: then
     // it is a real machine on the account, not waste, and is kept. Asked
     // without the create's signal, which a cancel has already aborted.
-    if (approvalSent) {
+    // One that joined another account is not: a new computer joins the account that made it.
+    if (approvalSent && !otherAccount) {
       const signedIn = await readCloudBoxSignedIn(client, instance.id, logger);
       if (signedIn === true) {
         deps.pendingCreates?.finish(requestId);

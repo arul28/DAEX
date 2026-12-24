@@ -249,10 +249,31 @@ export function isSyncProtocolVersionSupported(
     && value <= currentVersion;
 }
 
+// Precomputed lookup table for strict base64 body characters (`A-Z`, `a-z`, `0-9`, `+`, `/`).
+// Avoids regex backtracking overhead on 256–340 KB `rpc_data` / `fwd_data` chunks.
+const BASE64_CHAR_TABLE = new Uint8Array(128);
+for (let c = 65; c <= 90; c += 1) BASE64_CHAR_TABLE[c] = 1; // A-Z
+for (let c = 97; c <= 122; c += 1) BASE64_CHAR_TABLE[c] = 1; // a-z
+for (let c = 48; c <= 57; c += 1) BASE64_CHAR_TABLE[c] = 1; // 0-9
+BASE64_CHAR_TABLE[43] = 1; // +
+BASE64_CHAR_TABLE[47] = 1; // /
+
 export function decodeStrictBase64(value: unknown): Buffer | null {
   if (typeof value !== "string") return null;
-  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
-    return null;
+  const len = value.length;
+  if (len % 4 !== 0) return null;
+  if (len === 0) return Buffer.alloc(0);
+  // Up to two trailing `=` padding characters are allowed (exact match to `/^[A-Za-z0-9+/]*={0,2}$/`).
+  let bodyEnd = len;
+  if (value.charCodeAt(bodyEnd - 1) === 61) {
+    bodyEnd -= 1;
+    if (bodyEnd > 0 && value.charCodeAt(bodyEnd - 1) === 61) {
+      bodyEnd -= 1;
+    }
+  }
+  for (let i = 0; i < bodyEnd; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 128 || BASE64_CHAR_TABLE[code] !== 1) return null;
   }
   return Buffer.from(value, "base64");
 }
@@ -416,12 +437,33 @@ type PreparedEnvelope = {
   };
   /** Non-null only when the payload cleared the compression threshold. */
   compressed: { codec: Exclude<SyncCompressionCodec, "none">; body: Buffer; uncompressedBytes: number } | null;
+  /** Already-serialized payload JSON when compression was considered and skipped (< threshold). */
+  payloadJson: string | null;
   payload: unknown;
 };
 
+function spliceUncompressedEnvelope(header: PreparedEnvelope["header"], payloadJson: string): string {
+  const prefix = JSON.stringify({
+    ...header,
+    compression: "none",
+    payloadEncoding: "json",
+  });
+  return `${prefix.slice(0, -1)},"payload":${payloadJson}}`;
+}
+
+function encodeUncompressedEnvelope(prepared: PreparedEnvelope): string {
+  if (prepared.payloadJson !== null) {
+    return spliceUncompressedEnvelope(prepared.header, prepared.payloadJson);
+  }
+  return JSON.stringify(asSyncEnvelope({
+    ...prepared.header,
+    compression: "none",
+    payloadEncoding: "json",
+    payload: prepared.payload,
+  }));
+}
+
 function prepareSyncEnvelope(args: EncodeEnvelopeArgs): PreparedEnvelope {
-  const payloadJson = JSON.stringify(args.payload ?? null);
-  const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
   const requestId = typeof args.requestId === "string" && args.requestId.trim().length > 0
     ? args.requestId.trim()
     : null;
@@ -436,8 +478,24 @@ function prepareSyncEnvelope(args: EncodeEnvelopeArgs): PreparedEnvelope {
     ...(projectId ? { projectId } : {}),
     requestId,
   };
+  const payload = args.payload ?? null;
 
-  if (compressionCodec !== "none" && payloadBytes >= threshold) {
+  // Skip preliminary `JSON.stringify` + `Buffer.byteLength` when compression is
+  // disabled (e.g. `permessage-deflate` links or infinite threshold).
+  if (compressionCodec === "none" || !Number.isFinite(threshold)) {
+    return { header, compressed: null, payloadJson: null, payload };
+  }
+
+  const payloadJson = JSON.stringify(payload);
+  if (payloadJson === undefined) {
+    return { header, compressed: null, payloadJson: null, payload };
+  }
+  // Upper-bound UTF-8 byte check avoids `Buffer.byteLength` for small payloads.
+  if (payloadJson.length * 3 < threshold) {
+    return { header, compressed: null, payloadJson, payload };
+  }
+  const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+  if (payloadBytes >= threshold) {
     const source = Buffer.from(payloadJson, "utf8");
     return {
       header,
@@ -446,11 +504,12 @@ function prepareSyncEnvelope(args: EncodeEnvelopeArgs): PreparedEnvelope {
         body: compressionCodec === "deflate" ? deflateSync(source) : gzipSync(source),
         uncompressedBytes: payloadBytes,
       },
-      payload: args.payload ?? null,
+      payloadJson: null,
+      payload,
     };
   }
 
-  return { header, compressed: null, payload: args.payload ?? null };
+  return { header, compressed: null, payloadJson, payload };
 }
 
 export function encodeSyncEnvelope(args: EncodeEnvelopeArgs): string {
@@ -464,12 +523,7 @@ export function encodeSyncEnvelope(args: EncodeEnvelopeArgs): string {
       uncompressedBytes: prepared.compressed.uncompressedBytes,
     }));
   }
-  return JSON.stringify(asSyncEnvelope({
-    ...prepared.header,
-    compression: "none",
-    payloadEncoding: "json",
-    payload: prepared.payload,
-  }));
+  return encodeUncompressedEnvelope(prepared);
 }
 
 /**
@@ -482,12 +536,7 @@ function encodeSyncEnvelopeFrame(args: EncodeEnvelopeArgs & { binaryFrames?: boo
   if (!args.binaryFrames) return encodeSyncEnvelope(args);
   const prepared = prepareSyncEnvelope(args);
   if (!prepared.compressed) {
-    return JSON.stringify(asSyncEnvelope({
-      ...prepared.header,
-      compression: "none",
-      payloadEncoding: "json",
-      payload: prepared.payload,
-    }));
+    return encodeUncompressedEnvelope(prepared);
   }
   return encodeSyncBinaryFrame({
     ...prepared.header,

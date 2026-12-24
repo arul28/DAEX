@@ -7,7 +7,14 @@
 
 import fs from "node:fs";
 import { nonAsarFs } from "./nonAsarFs";
+import { replaceKeepingOriginal, ReplacementRefused } from "./replaceKeepingOriginal";
+import os from "node:os";
+import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { BRAND } from "../../../shared/brand";
 import path from "node:path";
+import { pathKey, pathsEqual } from "./pathCompare";
+import { promisify } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnAsync } from "./childProcessTree";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
@@ -118,6 +125,30 @@ export function parseDiffNameOnly(stdout: string): string[] {
   return stdout.split("\0").filter((name) => name.length > 0);
 }
 
+/** git status --porcelain=v1 -z gives the destination first and the
+ * source in a separate field. Spaces, arrows and newlines are filename
+ * characters. A capped response must never turn a partial path into a file. */
+export function* gitStatusRecordsZ(stdout: string): Generator<{ code: string; path: string; oldPath?: string }> {
+  let start = 0;
+  while (start < stdout.length) {
+    const end = stdout.indexOf("\0", start);
+    if (end < 0) return;
+    const record = stdout.slice(start, end);
+    start = end + 1;
+    if (record.length < 4 || record[2] !== " ") continue;
+    const code = record.slice(0, 2);
+    const path = record.slice(3);
+    if (code.includes("R") || code.includes("C")) {
+      const sourceEnd = stdout.indexOf("\0", start);
+      if (sourceEnd < 0) return;
+      yield { code, path, oldPath: stdout.slice(start, sourceEnd) };
+      start = sourceEnd + 1;
+    } else {
+      yield { code, path };
+    }
+  }
+}
+
 /** Distinct paths from `git diff --name-only -z`, sorted for display. */
 export function parseDiffNameOnlySorted(stdout: string): string[] {
   return Array.from(new Set(parseDiffNameOnly(stdout))).sort((a, b) => a.localeCompare(b));
@@ -199,6 +230,16 @@ function realpathExisting(filePath: string): string {
   }
 }
 
+/** The same Windows reparse-point fallback for nonblocking callers. */
+export async function realpathExistingAsync(filePath: string): Promise<string> {
+  try {
+    return await nonAsarFs.promises.realpath(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "UNKNOWN") throw error;
+    return promisify(nonAsarFs.realpath)(filePath);
+  }
+}
+
 function candidateExpressionFromRoot(root: string, candidate: string): string {
   const normalizedRoot = path.resolve(root);
   if (path.isAbsolute(candidate)) return candidate;
@@ -213,11 +254,12 @@ function splitPathSegments(filePath: string): { root: string; segments: string[]
   const remainder = filePath.slice(parsed.root.length);
   return {
     root: parsed.root,
-    segments: remainder.split(/[\\/]+/).filter((segment) => segment.length > 0),
+    segments: remainder.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter((segment) => segment.length > 0),
   };
 }
 
-function pathEntryExists(filePath: string): boolean {
+/** False only when the entry is surely not there; throws when the disk can't say (no access, a read error). */
+export function pathEntryExists(filePath: string): boolean {
   try {
     nonAsarFs.lstatSync(filePath);
     return true;
@@ -596,11 +638,12 @@ function ensureDirectoryChainWithinRoot(
 function prepareMutationTargetWithinRoot(
   root: string,
   candidate: string,
+  createMissing = true,
 ): { rootReal: string; parentPath: string; targetPath: string } {
   const rootReal = realpathExisting(path.resolve(root));
   const expression = candidateExpressionFromRoot(root, candidate);
   const parentExpression = path.dirname(expression);
-  const parentPath = ensureDirectoryChainWithinRoot(rootReal, parentExpression, { createMissing: true });
+  const parentPath = ensureDirectoryChainWithinRoot(rootReal, parentExpression, { createMissing });
   const targetPath = path.join(parentPath, path.basename(expression));
   if (!isWithinDir(rootReal, targetPath)) {
     throw new Error(PATH_ESCAPES_ROOT_MESSAGE);
@@ -688,6 +731,14 @@ export class FileTooLargeError extends Error {
   }
 }
 
+/** Check that an open descriptor still names the file at the checked path. */
+export function sameFileIdentity(opened: fs.Stats, current: fs.Stats): boolean {
+  // On Windows Node can report dev as 0 from stat and a volume serial from
+  // fstat. A zero on either side proves nothing. The file index must match.
+  const sameDevice = opened.dev === current.dev || opened.dev === 0 || current.dev === 0;
+  return sameDevice && opened.ino === current.ino;
+}
+
 /**
  * Read a regular file inside `root`, refusing symlinks out of it and a path
  * swapped during the open. `maxBytes` refuses a larger file with
@@ -720,11 +771,7 @@ export function readFileWithinRootSecure(
     }
     const currentPath = resolvePathWithinRoot(root, expectedPath, { allowMissing: false });
     const currentStat = nonAsarFs.statSync(currentPath);
-    // Node 22.13 on Windows reports `dev` as 0 from statSync but the volume
-    // serial from fstatSync, so a zero `dev` on either side proves nothing;
-    // the file index (`ino`) still has to match.
-    const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
-    if (!sameDevice || openStat.ino !== currentStat.ino) {
+    if (!sameFileIdentity(openStat, currentStat)) {
       throw new Error("Path changed during open");
     }
     if (options?.headBytes != null) {
@@ -755,8 +802,120 @@ export function secureWriteFileWithinRoot(
   return targetPath;
 }
 
-export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer): string {
-  const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+function verifyRetryFile(root: string, target: string, expected: Buffer): void {
+  const stat = nonAsarFs.lstatSync(target);
+  if (!stat.isFile()) throw new Error("The file is no longer a regular file. Your edits are still open.");
+  if (stat.size === expected.length && readFileWithinRootSecure(root, target, { maxBytes: expected.length }).equals(expected)) return;
+  if (expected.includes("\uFFFD")) {
+    throw new Error("The original bytes could not be verified as UTF-8. Your edits are still open.");
+  }
+  throw new Error("The file changed on disk. Your edits are still open.");
+}
+
+type SaveCheck = { projectRoot?: string; expected?: Buffer };
+
+// A shared temporary directory cannot authorize or block an editor save.
+// Only trust the host user's private marker folder, even when an unrelated
+// file has the same name in system temp or the project's cache.
+function recoveryMarker(target: string, create = false): string {
+  const home = process.env.ADE_HOME?.trim() || resolveDefaultAdeHome();
+  const folder = path.resolve(home, "save-recovery");
+  if (create) nonAsarFs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const stat = nonAsarFs.lstatSync(folder, { throwIfNoEntry: false });
+  if (stat && (!stat.isDirectory() || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)))) {
+    throw new Error("The save recovery folder must be a private directory owned by this user. Your edits are still open.");
+  }
+  return path.join(folder, `daex-save-${createHash("sha256").update(pathKey(target)).digest("hex")}.txt`);
+}
+
+function interruptedSave(marker: string): Error {
+  return new Error(`A save was interrupted. Open save-recovery/${path.basename(marker)} in this computer’s ${BRAND.NAME} data folder to find the recovery files. Your edits are still open.`);
+}
+
+/** An exchange can put the sent text at the live path before we know whether
+ * it displaced a competing edit. Check the marker even after a host restart. */
+export function assertSaveReconciled(target: string): void {
+  const marker = recoveryMarker(target);
+  if (nonAsarFs.lstatSync(marker, { throwIfNoEntry: false })) throw interruptedSave(marker);
+}
+
+// An open file descriptor can receive edits even after the OS exchanges the
+// files. Keep the displaced inode in a private temporary directory. On a
+// separate project volume use the host's ignored cache, never a tracked path.
+function recoveryFolder(target: string, projectRoot?: string): string {
+  const device = nonAsarFs.lstatSync(target).dev;
+  if (nonAsarFs.statSync(os.tmpdir()).dev === device) return os.tmpdir();
+  if (projectRoot) {
+    const root = realpathExisting(projectRoot);
+    const temporary = resolveAdeLayout(root).tmpDir;
+    const folder = secureMkdirWithinRoot(root, temporary);
+    if (pathsEqual(folder, temporary) && nonAsarFs.statSync(folder).dev === device) return folder;
+  }
+  throw new Error("No safe temporary folder is available on this volume. Your edits are still open.");
+}
+
+function writeCheckedFile(root: string, candidate: string, initial: string, text: Buffer, expected: Buffer, projectRoot?: string): string {
+  verifyRetryFile(root, initial, expected);
+  if (expected.equals(text)) return initial;
+
+  const folder = recoveryFolder(initial, projectRoot);
+  const marker = recoveryMarker(initial, true);
+  const dir = nonAsarFs.mkdtempSync(path.join(folder, "daex-recovery-"));
+  const staged = path.join(dir, "contents");
+  // Only the marker moves. Windows forbids renaming the directory while
+  // another editor still has the displaced file open.
+  try {
+    nonAsarFs.writeFileSync(marker, dir, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    nonAsarFs.rmdirSync(dir);
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw interruptedSave(marker);
+    throw error;
+  }
+  let target: string;
+  let original: string;
+  let exchanging = false;
+  try {
+    writeFileByDescriptor(staged, text, undefined, existingFileMode(initial));
+    target = prepareMutationTargetWithinRoot(root, candidate, false).targetPath;
+    if (!pathsEqual(target, initial)) throw new Error("The file moved while saving.");
+    exchanging = true;
+    original = replaceKeepingOriginal(target, staged);
+  } catch (error) {
+    // Never discard a file that might have belonged to another writer.
+    if (exchanging && !(error instanceof ReplacementRefused)) throw interruptedSave(marker);
+    nonAsarFs.rmSync(staged, { force: true });
+    if (nonAsarFs.readdirSync(dir).length === 0) nonAsarFs.rmdirSync(dir);
+    nonAsarFs.unlinkSync(marker);
+    throw error;
+  }
+  try {
+    verifyRetryFile(dir, original, expected);
+  } catch (conflict) {
+    try {
+      // Roll back over our own unchanged write only. Retain both files and
+      // the marker if a second change races the rollback.
+      verifyRetryFile(root, target, text);
+      const displaced = replaceKeepingOriginal(target, original);
+      verifyRetryFile(dir, displaced, text);
+    } catch {
+      throw interruptedSave(marker);
+    }
+    nonAsarFs.unlinkSync(marker);
+    throw conflict;
+  }
+  nonAsarFs.unlinkSync(marker);
+  return target;
+}
+
+export function secureWriteAtomicWithinRoot(root: string, candidate: string, text: string | Buffer, editor?: SaveCheck): string {
+  const initialTarget = prepareMutationTargetWithinRoot(root, candidate, editor?.expected === undefined);
+  if (editor) {
+    assertSaveReconciled(initialTarget.targetPath);
+    if (editor.expected !== undefined) {
+      return writeCheckedFile(root, candidate, initialTarget.targetPath, typeof text === "string" ? Buffer.from(text) : text,
+        editor.expected, editor.projectRoot);
+    }
+  }
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
@@ -861,6 +1020,20 @@ export async function secureCopyPathIntoRoot(
     return prepareMutationTargetWithinRoot(root, candidate).targetPath;
   }
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
+  // Fast path for fresh lane copies: atomic exclusive clone directly into
+  // `targetPath` avoids creating + renaming a `.tmp` file for every single
+  // file in large `node_modules` trees, cutting macOS `fseventsd` event volume
+  // in half while staying safe against symlink races (O_EXCL).
+  try {
+    await nonAsarFs.promises.copyFile(
+      effectiveSourcePath,
+      initialTarget.targetPath,
+      nonAsarFs.constants.COPYFILE_FICLONE | nonAsarFs.constants.COPYFILE_EXCL,
+    );
+    return initialTarget.targetPath;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") throw error;
+  }
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
@@ -883,6 +1056,21 @@ export function secureRenameWithinRoot(root: string, sourceCandidate: string, ta
 } {
   const sourcePath = resolvePathWithinRoot(root, sourceCandidate, { allowMissing: false });
   const { targetPath } = prepareMutationTargetWithinRoot(root, targetCandidate);
+  // Staged file copies (`fileTransfer.ts`) write to a sibling `.daex-copy-*.tmp`
+  // file and rename over the destination on completion. Preserve an existing
+  // destination's POSIX permission bits (e.g. `0755` scripts, `0600` secrets)
+  // before replacing it so umask defaults never strip or widen permissions.
+  const sourceBase = path.basename(sourcePath);
+  if (sourceBase.startsWith(".daex-copy-") && sourceBase.endsWith(".tmp")) {
+    const mode = existingFileMode(targetPath);
+    if (mode !== undefined) {
+      try {
+        nonAsarFs.chmodSync(sourcePath, mode);
+      } catch {
+        // Best-effort on filesystems without POSIX permission bits.
+      }
+    }
+  }
   nonAsarFs.renameSync(sourcePath, targetPath);
   return { sourcePath, targetPath };
 }
@@ -957,9 +1145,18 @@ export function safeReadText(absPath: string, maxBytes: number): string {
 
 // ── Path normalization ─────────────────────────────────────────────
 
-/** Normalize a relative path to forward slashes, strip leading "./" or "/". */
+function stripRelativePrefix(relPath: string): string {
+  return relPath.replace(/^\.\/+/, "").replace(/^\/+/, "");
+}
+
+/** Normalize a portable path, including Windows separators received on another OS. */
 export function normalizeRelative(relPath: string): string {
-  return relPath.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+  return stripRelativePrefix(relPath.replace(/\\/g, "/"));
+}
+
+/** In an on-disk POSIX filename a backslash is data, even next to a real slash. */
+export function normalizeNativeRelative(relPath: string): string {
+  return path.sep === "\\" ? normalizeRelative(relPath) : stripRelativePrefix(relPath);
 }
 
 // ── Binary detection ───────────────────────────────────────────────
@@ -971,11 +1168,7 @@ export function normalizeBranchName(ref: string): string {
 
 /** Returns true if the buffer contains a null byte in the first 8192 bytes. */
 export function hasNullByte(buf: Buffer): boolean {
-  const max = Math.min(buf.length, 8192);
-  for (let i = 0; i < max; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
+  return (buf.length <= 8192 ? buf : buf.subarray(0, 8192)).includes(0);
 }
 
 // ── Date/time helpers ───────────────────────────────────────────────

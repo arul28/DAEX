@@ -32,7 +32,7 @@ struct FilesSearchScreen: View {
   /// Ignored trees (build output, `.env`, most of `.ade/`) stay out of results
   /// unless the user asks for them. Key and default match the desktop panel's,
   /// but the stores are separate — this preference does not sync between them.
-  @AppStorage("ade.files.search.includeIgnored") private var includeIgnored = false
+  @SavedSetting("ade.files.search.includeIgnored") private var includeIgnored = false
 
   @State private var query = ""
   /// The last value this view seeded, so a newer seed may replace it while

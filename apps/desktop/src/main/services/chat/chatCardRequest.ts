@@ -17,6 +17,8 @@ export type CardRequestChatInput = (args: {
   allowsFreeform?: boolean;
   providerMetadata?: Record<string, unknown>;
   eventDescription?: string;
+  /** False: the card holds only what it is about, and the chat and its agent go on. */
+  blocking?: boolean;
   questions?: Array<{
     id?: string;
     header?: string;

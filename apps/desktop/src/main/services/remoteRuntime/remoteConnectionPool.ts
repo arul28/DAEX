@@ -32,6 +32,7 @@ import { hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import { hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
 import {
+  BATCH_SOURCE_CHECK_TIMEOUT_MS,
   HEAVY_REMOTE_READ_TIMEOUT_MS,
   remoteActionReadTimeoutMs,
   remoteReadTimeoutMs,
@@ -49,6 +50,11 @@ import {
   detachRemotePtyDataFilter,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
+import {
+  attachRemoteChatEventFilter,
+  detachRemoteChatEventFilter,
+  type RemoteChatEventFilter,
+} from "../ipc/chatEventSubscriptions";
 import { bootstrapRemoteRuntime, ensureRemoteProject } from "./remoteBootstrap";
 import type { RemoteTargetRegistry } from "./remoteTargetRegistry";
 import { actionWaitsWhileRunning, adeActionAccess, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -111,13 +117,14 @@ import {
 } from "./pairedRuntimeRoutes";
 import { withDeadline } from "../shared/withTimeout";
 import { getSshHostKeyTrustForTarget } from "./sshTransport";
-import { callerReportsFailureParam } from "../../sentry/ipcCallScope";
+import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { registerRuntimeEventDemuxSubscription } from "./runtimeEventDemuxer";
 import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { isPeerVersionGapMessage } from "../../../shared/sentry/expectedFailure";
 import type { RemoteEventSetupPhase } from "./remoteEventSetup";
-import { isBrainStartableByUserError, type RemoteConnectInitiator, type RemoteConnectIntent } from "./remoteBrainStart";
+import type { RemoteConnectInitiator, RemoteConnectIntent } from "./remoteBrainStart";
 import { BRAND } from "../../../shared/brand";
 import { appControlFrameDemandParams } from "../../../shared/appControlFrameDemand";
 
@@ -300,6 +307,7 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["pr.reconcileOnFocus", 60_000],
   ["chat.preflightCrossMachineDestination", 60_000],
   ["chat.acceptCrossMachineHandoff", 180_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // The remote daemon answers Refresh by running the same isolated ledger
   // worker a local one does, so the transport must outlive the worker's own
   // ceiling — and stay under the renderer's IPC budget for this action.
@@ -430,6 +438,7 @@ const MACHINE_PROJECT_METHOD_CAPABILITY = new Map<string, RemoteRuntimeMachinePr
   ["projects.getWorkSummary", "getWorkSummary"],
   ["projects.getDefaultParentDir", "getDefaultParentDir"],
   ["projects.getHandoffStoragePreflight", "handoffStoragePreflight"],
+  ["projects.validateDestination", "create"],
   ["projects.create", "create"],
   ["projects.clone", "clone"],
   ["projects.listMyGitHubRepos", "listMyGitHubRepos"],
@@ -718,6 +727,55 @@ function unsupportedOptionalActionKey(
   return `${targetId}\0${projectId}\0${request.domain}.${request.action}`;
 }
 
+function stableRemoteActionValue(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const toJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJson === "function") {
+    const serialized = (toJson as () => unknown).call(value);
+    if (serialized !== value) return stableRemoteActionValue(serialized);
+  }
+  if (Array.isArray(value)) return value.map(stableRemoteActionValue);
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const next: Record<string, unknown> = {};
+  for (const key of keys) {
+    const item = record[key];
+    if (item !== undefined) next[key] = stableRemoteActionValue(item);
+  }
+  return next;
+}
+
+function coalescedRemoteActionKey(
+  projectId: string,
+  writeGeneration: number,
+  request: RemoteRuntimeActionRequest,
+  follow?: { jobId: string },
+): string | null {
+  if (follow) return null;
+  if (
+    adeActionAccess(request.domain, request.action) !== "read"
+    || !isReplaySafeAdeAction(request.domain, request.action)
+  ) {
+    return null;
+  }
+  try {
+    return JSON.stringify({
+      projectId,
+      writeGeneration,
+      domain: request.domain,
+      action: request.action,
+      hasArg: Object.prototype.hasOwnProperty.call(request, "arg"),
+      arg: stableRemoteActionValue(request.arg),
+      args: stableRemoteActionValue(request.args),
+      argsList: stableRemoteActionValue(request.argsList),
+      // A call the desktop reports must not share a promise with one it does not.
+      callerReportsFailure: isInCapturedIpcCall(),
+    });
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteConnectionPool {
   private readonly entries = new Map<string, Promise<PoolEntry>>();
   private readonly localPortForwards = new Map<
@@ -726,6 +784,14 @@ export class RemoteConnectionPool {
   >();
   private readonly unsupportedOptionalActionKeys = new Set<string>();
   private readonly conditionalResults = new ConditionalActionCache();
+  private readonly coalescedActionCalls = new WeakMap<
+    PoolEntry,
+    Map<string, Promise<RemoteRuntimeActionResult>>
+  >();
+  private readonly writeGenerationByEntry = new WeakMap<
+    PoolEntry,
+    Map<string, number>
+  >();
   private readonly pendingDisconnects = new Set<string>();
   private readonly resolvedEntryPromises = new Set<Promise<PoolEntry>>();
   /** Who started each dial, so a person who joins a background one can be served as theirs. */
@@ -784,6 +850,8 @@ export class RemoteConnectionPool {
         userId: string;
         token: string;
       } | null>;
+      /** Synchronous cached owner lookup to avoid a second `getAccessToken()` call after `bootstrapPairedRuntime`. */
+      getCurrentAccountOwnerId?: () => string | null;
     } = {},
   ) {}
 
@@ -917,13 +985,15 @@ export class RemoteConnectionPool {
       if (options.initiatedBy !== "user" || this.entryInitiators.get(existing) !== "background") {
         return await existing;
       }
-      // A person's connect that joined a background dial: that dial could not
-      // start the brain. If that is why it failed, dial once more as theirs.
+      // A person's connect that joined a background dial: that dial went out
+      // before the click, maybe on a network that is gone, and could not start
+      // the brain. When it fails, dial once more as theirs. A refused key or
+      // host key only gets refused again.
       const joinedAbandoned = this.dialAbandonedCheck(target.id);
       try {
         return await existing;
       } catch (error) {
-        if (joinedAbandoned() || !isBrainStartableByUserError(error)) throw error;
+        if (joinedAbandoned() || isUserActionConnectFailure(target, error)) throw error;
         // Another person's connect may already have started that dial: join it.
         return await this.connectEntry(this.registry.get(target.id) ?? target, {
           ...options,
@@ -1060,9 +1130,10 @@ export class RemoteConnectionPool {
           },
         });
         if (paired.relayAccountOwnerUserId) {
-          const refreshedProof = await this.options.getAccountRelayProof?.()
-            .catch(() => null) ?? null;
-          if (refreshedProof?.userId.trim() !== paired.relayAccountOwnerUserId) {
+          const currentOwnerUserId = this.options.getCurrentAccountOwnerId
+            ? this.options.getCurrentAccountOwnerId()?.trim() ?? null
+            : (await this.options.getAccountRelayProof?.().catch(() => null))?.userId.trim() ?? null;
+          if (currentOwnerUserId !== paired.relayAccountOwnerUserId) {
             paired.portForwardClient.dispose(false);
             paired.client.close();
             throw new PairedRuntimeRelayAuthRequiredError(
@@ -1176,6 +1247,26 @@ export class RemoteConnectionPool {
       },
       { retryOnConnectionError: options.retryOnConnectionError ?? true },
     );
+  }
+
+  /**
+   * Sends a machine-scoped RPC ONLY over an already-open connection. Returns
+   * `{ connected: false }` when no live connection is open — never dials,
+   * never reconnects, and never wakes a sleeping DAEX Cloud computer.
+   */
+  async callConnectedMachine(
+    targetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ connected: true; value: unknown } | { connected: false }> {
+    if (!this.entries.has(targetId)) return { connected: false };
+    const client = this.clientByTargetId.get(targetId);
+    if (!client) return { connected: false };
+    const value = options.timeoutMs
+      ? await client.call(method, params, { timeoutMs: options.timeoutMs })
+      : await client.call(method, params);
+    return { connected: true, value };
   }
 
   async addProject(
@@ -1636,7 +1727,56 @@ export class RemoteConnectionPool {
     return project;
   }
 
+  private projectWriteGeneration(entry: PoolEntry, projectId: string): number {
+    return this.writeGenerationByEntry.get(entry)?.get(projectId) ?? 0;
+  }
+
+  private bumpProjectWriteGeneration(entry: PoolEntry, projectId: string): void {
+    let byProject = this.writeGenerationByEntry.get(entry);
+    if (!byProject) {
+      byProject = new Map();
+      this.writeGenerationByEntry.set(entry, byProject);
+    }
+    byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
+  }
+
   private async callActionWithEntry(
+    entry: PoolEntry,
+    projectId: string,
+    request: RemoteRuntimeActionRequest,
+    follow?: { jobId: string },
+  ): Promise<RemoteRuntimeActionResult> {
+    const isRead = adeActionAccess(request.domain, request.action) === "read";
+    const writeGen = this.projectWriteGeneration(entry, projectId);
+    const coalescedKey = coalescedRemoteActionKey(projectId, writeGen, request, follow);
+    if (!coalescedKey) {
+      // Fence non-read actions at both start and completion so reads issued
+      // during or after a write can never join a pre-write in-flight read.
+      if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      try {
+        return await this.callActionWithEntryUncoalesced(entry, projectId, request, follow);
+      } finally {
+        if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      }
+    }
+    let entryCalls = this.coalescedActionCalls.get(entry);
+    if (!entryCalls) {
+      entryCalls = new Map();
+      this.coalescedActionCalls.set(entry, entryCalls);
+    }
+    const existing = entryCalls.get(coalescedKey);
+    if (existing) return await existing;
+    const inFlightMap = entryCalls;
+    const pending = this.callActionWithEntryUncoalesced(entry, projectId, request, follow).finally(() => {
+      if (inFlightMap.get(coalescedKey) === pending) {
+        inFlightMap.delete(coalescedKey);
+      }
+    });
+    inFlightMap.set(coalescedKey, pending);
+    return await pending;
+  }
+
+  private async callActionWithEntryUncoalesced(
     entry: PoolEntry,
     projectId: string,
     request: RemoteRuntimeActionRequest,
@@ -1884,6 +2024,7 @@ export class RemoteConnectionPool {
     options: {
       onPhase?: (phase: RemoteEventSetupPhase) => void;
       ptyDataFilter?: RemotePtyDataFilter;
+      chatEventFilter?: RemoteChatEventFilter;
     } = {},
   ): Promise<() => void> {
     return await this.withEntryForTarget(
@@ -1897,6 +2038,7 @@ export class RemoteConnectionPool {
           onEnded,
           onSubscribed,
           options.ptyDataFilter,
+          options.chatEventFilter,
         ),
       {
         retryOnConnectionError: true,
@@ -2142,9 +2284,14 @@ export class RemoteConnectionPool {
    * The 30 s maintenance's check of a machine's link joins one already out
    * (a call waiting on it, a call that timed out) instead of pinging again.
    * `started`: the maintenance's own check runs, and it acts on the verdict.
+   * `current`: the link it checks is still the machine's link, not a newer one.
    */
-  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean } {
-    return this.linkChecks.run(targetId, this.clientByTargetId.get(targetId) ?? null, start);
+  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean; current: () => boolean } {
+    const link = this.clientByTargetId.get(targetId) ?? null;
+    return {
+      ...this.linkChecks.run(targetId, link, start),
+      current: () => (this.clientByTargetId.get(targetId) ?? null) === link,
+    };
   }
 
   /**
@@ -2530,6 +2677,7 @@ async function subscribeToRuntimeEvents(
   onEnded?: () => void,
   onSubscribed?: (result: RemoteRuntimeStreamEventsResult) => void,
   ptyDataFilter?: RemotePtyDataFilter,
+  chatEventFilter?: RemoteChatEventFilter,
 ): Promise<() => void> {
   const client = entry.client;
   // Only a brain that takes a list gets one; an older one sends everything.
@@ -2538,29 +2686,32 @@ async function subscribeToRuntimeEvents(
   // no list to send, nothing has to wait.
   if (ptyDataFilter && !filter) ptyDataFilter.markReady();
   const initialPtyDataIds = filter?.current() ?? null;
+  const chatFilter = entry.result.capabilities?.chatEventFilter === true ? chatEventFilter : undefined;
+  if (chatEventFilter && !chatFilter) chatEventFilter.markReady();
+  const initialChatSessionIds = chatFilter?.current() ?? null;
   const pendingNotifications: RuntimeEventNotification[] = [];
   let closed = false;
   let subscriptionId: string | null = null;
 
-  const removeNotificationListener = client.onNotification(
-    "runtime/event",
-    (params) => {
+  const demuxSubscription = registerRuntimeEventDemuxSubscription(
+    client,
+    projectId,
+    normalizeRuntimeEventNotification,
+    (notification) => {
       if (closed) return;
-      const notification = normalizeRuntimeEventNotification(params);
-      if (!notification || notification.projectId !== projectId) return;
-      if (subscriptionId == null) {
-        pendingNotifications.push(notification);
-        return;
-      }
-      if (notification.subscriptionId === subscriptionId) {
-        onEvent(notification.event, notification.eventEpoch);
-      }
+      pendingNotifications.push(notification);
+    },
+    (notification) => {
+      if (closed || notification.projectId !== projectId) return;
+      onEvent(notification.event, notification.eventEpoch);
     },
   );
+  const removeNotificationListener = demuxSubscription.remove;
   const removeDisconnectListener = client.onDisconnect(() => {
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     onEnded?.();
   });
@@ -2583,10 +2734,14 @@ async function subscribeToRuntimeEvents(
         : {}),
       ...(typeof request.replay === "boolean" ? { replay: request.replay } : {}),
       ...(initialPtyDataIds ? { ptyDataIds: initialPtyDataIds } : {}),
+      ...(initialChatSessionIds ? { chatSessionIds: initialChatSessionIds } : {}),
     }, {
       timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS,
     });
     subscriptionId = readSubscriptionId(value);
+    if (!closed) {
+      demuxSubscription.activate(subscriptionId);
+    }
     if (filter && !closed) {
       const id = subscriptionId;
       attachRemotePtyDataFilter(filter, {
@@ -2596,6 +2751,19 @@ async function subscribeToRuntimeEvents(
           await client.call("runtimeEvents.setPtyDataFilter", {
             subscriptionId: id,
             ptyDataIds: ptyIds,
+          }, { timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS });
+        },
+      });
+    }
+    if (chatFilter && !closed) {
+      const id = subscriptionId;
+      attachRemoteChatEventFilter(chatFilter, {
+        initialChatSessionIds,
+        isClosed: () => closed,
+        apply: async (chatSessionIds) => {
+          await client.call("runtimeEvents.setChatEventFilter", {
+            subscriptionId: id,
+            chatSessionIds,
           }, { timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS });
         },
       });
@@ -2610,6 +2778,7 @@ async function subscribeToRuntimeEvents(
   } catch (error) {
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     throw error;
@@ -2619,6 +2788,7 @@ async function subscribeToRuntimeEvents(
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     const id = subscriptionId;

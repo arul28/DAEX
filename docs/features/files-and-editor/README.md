@@ -18,6 +18,7 @@ implementation; `main/services/files/` also serves the legacy IPC fallback.
 | File | Owns |
 |---|---|
 | `main/services/files/fileService.ts` | Listing and paged children, git decorations, reads and range reads, blame, atomic writes, quick open, content search, path safety. |
+| `main/services/files/editorTextDecoding.ts` | Decodes UTF-16, damaged UTF-8 and legacy (Windows-1252) text for display and marks it `textDecoding`, which keeps it read-only. |
 | `main/services/files/fileSearchIndexService.ts` | The file-**name** index, the opt-in directory map, two-tier content search. |
 | `main/services/files/fileWatcherService.ts`, `fileWatchLedger.ts`, `main/services/shared/treeWatcher.ts` | Ref-counted watchers per sender, the ledger of outstanding watches, `watchTree`. |
 | `main/services/files/externalFilesWorkspaceRegistry.ts` | Local-only registry of files and folders opened from the OS or dropped in. |
@@ -41,7 +42,11 @@ Renderer (`renderer/components/files/`):
 | `v2/filesOpenRequests.ts` | One-shot "open in the Work tools-pane Files panel". |
 | `v2/monacoLoader.ts`, `monacoModelRegistry.ts` | Monaco init and themes; model lifetime. |
 | `v2/viewerRegistry.ts`, `v2/viewers/` (incl. `office/`, `OoxmlPreviewShell.tsx`) | Viewer choice, `tabIsTextEditable`, the viewers (code, markdown, HTML, image, Mermaid, font, media, CSV, PDF, Office, large text, binary, diff). |
-| `v2/useFileContent.ts` | Cache-first open with revalidation. |
+| `v2/useFileContent.ts` | Cache-first open with revalidation. Its `revision` remounts viewers that read their own bytes only when a reload found a change or could not prove there was none (partial and decoded payloads compare `modifiedAtMs`). |
+| `v2/viewers/csvParse.ts`, `csvParse.worker.ts`, `csvRows.ts` | CSV parsing: inline for small text, else a module worker whose every failure settles and falls back to an inline parse. A reload keeps the table, filter and scroll while a large file's rest is read again. |
+| `v2/viewers/ViewerCrashBoundary.tsx`, `renderer/components/app/ContainedRenderBoundary.tsx` | A viewer that throws shows a card with **Try again** in its pane, not a blank Files tab. |
+| `renderer/lib/retryableLoad.ts` | Lazy loads (Monaco, pdf.js, fflate; `retryableLazy` for the markdown, Mermaid and 3D viewers) that forget a failed attempt, so **Try again** really reloads. |
+| `apps/desktop/vite.workerOptions.ts` | Worker bundles build strict; `check-repo-invariants.mjs` keeps it so. |
 | `renderer/components/shared/AdeDiffViewer.tsx`, `diffWhitespace.ts` | Read-only diff chrome (also in Lanes, chat and PRs). |
 | `renderer/components/ui/OpenInSubmenu.tsx` | The shared **Open in** submenu. |
 | `renderer/components/chat/chatWorkspacePaths.tsx`, `terminals/terminalPathLinks.ts` | Opening a path from chat, tool rows or terminals. |
@@ -123,7 +128,7 @@ workspace ids after each `listWorkspaces`.
 
 ## Editor modes
 
-- **Edit**: Monaco; Cmd+S saves atomically. Markdown opens Preview↔Source, CSV/TSV Table↔Source (Source only for a complete payload). A tab is read-only only for partial large text, binary, an account-answered lane, or a real write failure.
+- **Edit**: Monaco; Cmd+S saves atomically. Markdown opens Preview↔Source, CSV/TSV Table↔Source (Source only for a complete payload). A tab is read-only only for partial large text, binary, text that is not UTF-8 (`textDecoding`: saving would rewrite its bytes), an account-answered lane, or a real write failure.
 - **Diff**: `AdeDiffViewer` over `diffService`; editable working-tree diffs use `MonacoDiffView`. Scopes **Branch**, **Uncommitted**, **Staged**, or a commit.
 - **Conflict**: 3-way merge with Accept Ours / Theirs / Both through `conflictService`.
 
@@ -136,6 +141,31 @@ error, never an empty diff. Clients offer Branch only after the host answers
 **Atomic saves.** `writeTextAtomic` writes a temp file beside the target and
 renames it over, so a dev server never sees a partial file. Both writers go
 through `resolvePathWithinRoot`: nothing outside the root, nothing into `.git`.
+
+**Interrupted saves.** In Files on desktop and web, Save retries the latest
+draft after a connection loss while its tab stays open. It reads the original
+computer first. If the write already landed, it can acknowledge the save
+without writing again. If the file disappeared, changed elsewhere or can't be
+verified, the editor keeps the draft open for copying or another check.
+Stopping retries keeps that check in place for the next Save. This is an
+in-memory draft. Closing the tab and discarding edits ends recovery.
+
+On retry, the host stops older requests for that save, compares the original
+bytes and asks the operating system to keep the file it replaces. If that
+file contains a competing edit, the host restores it over its own unchanged
+write. If another writer has already replaced that write too, the warning
+names a `daex-save-….txt` file in the host user's private `save-recovery`
+directory under the machine's DAEX home. It contains the path to the
+recovery folder. A host restart with that marker still present also stops
+recovery. Compare the files in the folder with the live file and draft.
+Keep any wanted edits, then move the marker aside before retrying.
+
+Checked replacements leave the displaced file in a private temporary
+folder so an editor with an open handle can still finish writing. The
+host uses its temporary directory or, on a separate project volume, the
+project's ignored `cache/tmp`. Files remain until that storage is cleared.
+Recovery stops if neither location supports safe replacement. Ordinary
+first saves use one replacing rename.
 
 ## File watching
 
@@ -154,9 +184,17 @@ plain `modified` refreshes decorations only.
 
 ## Quick open and content search
 
-`fileSearchIndexService.ts` keeps file paths per `workspaceId::mode`, built
-lazily and updated from watcher events. It is a **name** index (path, size,
-mtime); never keep contents in it.
+`fileSearchIndexService.ts` builds a **name** index (path and lowercase path)
+per `workspaceId::mode` on demand. It excludes `.git` directories and
+worktree pointer files. Never keep file contents in it.
+
+Direct writes update the index even without a host watcher. A search
+waits for pending writes to that index. Watcher updates run in the
+background. Both apply after any initial scan so a stale listing cannot
+bring back a deleted name. Changes to `.gitignore` discard the old ignore
+cache and index, including for nested rules. Fallback text search checks
+the current path and open file before reading. It skips links, redirected
+directories and files over the size limit, even after the index is warm.
 
 - `quickOpen` scores the index. An empty query is a valid browse (shallowest first); the composer `@` menu, iOS and web rely on it, so do not add empty-query guards. Folders are a separate opt-in map (`includeDirectories: true`, used only by the composer).
 - `searchText` tier 1 is `git grep` inside a git work tree (`-F -i -I -n -z --untracked`, stops at `limit`, 10 s timeout). Tier 2 is a streaming JS scan over the name index (skips files over 1 MB or with a NUL byte), used for non-git folders or when git did not finish. `GitGrepOutcome` `unusable` retires tier 1 for the workspace until the index is invalidated.
@@ -195,8 +233,10 @@ link.
 
 ## Git status overlay
 
-Tree listings carry `changeStatus` from one `git status --porcelain=v2`,
-cached 5 s per root. The first paint does not wait: `refreshGitDecorations`
+Tree listings carry `changeStatus` from one `git status --porcelain=v1 -z`,
+cached 5 s per root. NUL-delimited names keep whitespace and line breaks.
+Renames give the destination first, followed by the source. The first paint
+does not wait for Git. `refreshGitDecorations`
 applies statuses and directory rollups after the tree loads. The response is
 bounded (20,000 entries, ~2 MiB; shallowest first), because one oversized RPC
 payload kills the desktop↔brain socket; a truncated set shows "Some git
@@ -229,10 +269,26 @@ parsing. External pictures are never fetched; links open in DAEX's browser
 (http, https, mailto). `.doc` / `.xls` / `.ppt` (OLE2) and encrypted packages
 show the open-externally card. What a preview cannot draw is counted.
 
+## Download and copy between computers
+
+Every file in Files (including PDFs, Office documents, media, binaries, and code), the chat attachment preview modal, changed-file rows, sent file chips, and inline chat file links can be downloaded to the current device or copied directly to another connected computer/lane:
+
+- **Desktop:** `main/services/files/localFileSaveIpc.ts` opens the native Save As dialog (defaulting to `Downloads`) and streams `files.readFileRange` chunks directly into an atomic staged temp file beside the target (`beginLocalSave` / `writeLocalSaveChunk` / `finishLocalSave` / `abortLocalSave`), then offers a sender-scoped `revealLocalPath` action in the completion toast. Folders stream into a `.zip` archive via `fflate.Zip`.
+- **Web:** Streams chunks into a `Blob` and triggers a browser download (both single files and `.zip` folders).
+- **Copy to another computer or lane:** `v2/CopyToResourceDialog.tsx` and `v2/fileTransfer.ts` stream binary chunks (`readFileRange` -> `writeText` with `encoding: "base64"` and byte `offset`) between any two connected workspaces, preserving the source relative path by default with conflict resolution (**Replace** / **Keep both** / **Cancel**).
+- **Sleeping DAEX Cloud lanes:** `shared/adeCloud/accountReader.ts` serves `file.readFileRange` from GitHub so files on resting cloud lanes can stream and download without waking the computer.
+- **iOS:** `FilesDetailScreen` streams any file (including PDFs and binaries) through `SyncService.readFileRange` to a temporary file and opens the native iOS Share / Save to Files sheet.
+
+Folder copies and ZIP downloads skip Git metadata. A backslash in a POSIX
+filename can become a directory separator at the destination. If a folder
+contains such an entry, the transfer stops before writing any entries.
+
 ## Trust boundary
 
 Nothing from `node:fs` or `node:path` reaches the renderer. Paths resolve in
 the runtime through `resolvePathWithinRoot` (refuses `..`, null bytes, `.git`).
-`files.openExternalPath` is local only and takes no pin. A pin from router
+`files.openExternalPath` and the `files.*LocalSave*` / `files.revealLocalPath`
+channels are local only and take no pin; `revealLocalPath` only reveals paths
+saved by that sender in the current session. A pin from router
 state is untrusted: `FilesTab` accepts only a well-formed `OpenProjectBinding`.
 See [file-watcher-and-trust.md](./file-watcher-and-trust.md).

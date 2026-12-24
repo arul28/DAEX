@@ -68,15 +68,19 @@ groups on 2026-12-11. Re-verify when the pin moves.
   natively over HTTP; legacy SSE servers still bridge through
   `daex mcp stdio-bridge registry <name>`. Because 1.5.26+ loads client MCP
   tools lazily through `call_mcp_tool` by default, DAEX passes
-  `_meta.antigravity.eagerMcpServers` for its own servers: the lease servers
-  (`daex-cto`) and `daex-apps` (connected apps) whenever the session has it.
-  User/registry servers keep lazy loading. Eager tools share one token budget
-  (about 60 KB of tool JSON in 1.5.27), filled smallest schema first, and a
-  dropped eager tool has no `call_mcp_tool` fallback. `daex-apps` is safe
-  there only because `composioMcpCompact.ts` shrinks Composio's 1.4–7.4 KB
-  meta tools to at most 670 UTF-8 bytes each (comfortably under the ~717 B
-  eager cutoff beside large servers like HIGGSFIELD, and well below scouts'
-  `daex-cto` at about 990 B per tool). Builds before 1.5.26 (DAEX pinned 1.5.20) load
+  `_meta.antigravity.eagerMcpServers` only for compact DAEX servers such as
+  `daex-apps` (connected apps, shrunk by `composioMcpCompact.ts` to at most
+  670 UTF-8 bytes per meta tool) whenever the session has it. `daex-cto`
+  (155 tools, ~91 KiB) stays out of `eagerMcpServers` and instead marks its
+  curated hot-core tools with per-tool `_meta["antigravity/alwaysLoad"]: true`
+  (`antigravityCtoTools.ts`) while leaving the rest on the same server as native
+  `Lazy:` entries (~10 est. tokens/tool) reachable via `call_mcp_tool`, keeping
+  total customization usage comfortably under agy's shared 20k-token non-rules
+  budget (overflowing eager tools are appended to `DisabledTools` with no
+  `call_mcp_tool` fallback). `antigravitySessionUpdates.ts` normalizes lazy
+  `call_mcp_tool` frames (`kind: "execute"` → `"other"`, canonical
+  `mcp__<server>__<tool>`) and single-underscore `mcp_daex-*` names. User/registry
+  servers keep lazy loading. Builds before 1.5.26 (DAEX pinned 1.5.20) load
   every client tool eagerly under that budget, so a large server such as
   HIGGSFIELD pushed the uncompacted `daex-apps` out entirely. Chats leave `.agents/mcp_config.json` untouched so they neither
   double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
@@ -84,7 +88,7 @@ groups on 2026-12-11. Re-verify when the pin moves.
   `trackedCliUserMcp.ts`.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
-  (opted into `_meta.antigravity.eagerMcpServers`).
+  with per-tool `_meta["antigravity/alwaysLoad"]: true` on the hot core (`antigravityCtoTools.ts`).
 - **Media goes inline from 1.5.27.** That build advertises
   `promptCapabilities.audio` and reads audio, video and PDF resource blobs
   (`embeddedMediaKinds`). Before it a PDF resource never reached the model, so
@@ -257,6 +261,10 @@ before each prompt and reads only the newest new step after it
   continue.", or a Gemini API spend cap or depleted prepaid credits) fails with
   a usage-limit card in agy's words and no auto-resume, since waiting does not
   fix it.
+- agy refuses a final answer with no text and no tool call. Right after a
+  completed tool call that is how a scout ends a turn on purpose (`noReply`,
+  `react`), so the turn ends clean (`endedEmptyAfterToolCall`). With no
+  completed tool call before it, the turn still fails.
 - Other API errors fail the turn with the agent's message. An unreadable log
   leaves the turn as answered.
 
@@ -387,6 +395,14 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   linkage via `parent_conversation_id` / `source_metadata`, as for `run_workflow`
   agents); the newest steps up to 4 MB are read, and a longer log says its start
   is cut.
+- **Silent model stream.** agy gives up on a model stream after 5 silent
+  minutes and tries again within seconds, up to three times. Nothing of it
+  comes over ACP; each failed try is an error step in the conversation's own
+  log ("API error (attempt 1): … stream idle timeout (5m0s)…", 1.5.32).
+  `quietEvidence` reads that step (`readAntigravityRetry`) and the newest step
+  of each helper when the quiet watch fires, so the quiet card says "Antigravity
+  is retrying" only when agy's log does: a failed try of this turn, with no
+  words after it. DAEX retries nothing itself.
 - **Dynamic workflows (`run_workflow`).** `antigravityWorkflowWork.ts` reads
   `run_workflow` `CortexStepGeneric` (`step_type` 132) steps from the parent
   conversation log (waking its 2 s poll during an open turn as soon as ACP
@@ -413,12 +429,26 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   `<cliDir>/brain/<sessionId>/.system_generated/swarm/members.json` (read-only)
   for native `/swarm` workers, surfacing each non-coordinator worker as a
   subagent card (`@<name>`, `agentType: "swarm"`) with full transcripts
-  authorized via `parentSessionId` in `antigravitySubagentTranscript.ts`. Live
-  roster state in `members.json` takes precedence over coordinator inbox (`101`)
-  board notices: `working` workers keep `hasOpenWork()` true so DAEX never
-  idle-kills an active swarm, `parked` (`wake_mode: mentions|anything`) workers
-  show as standing by without pinning idle processes open, and `killed`/`stopped`
-  workers settle as stopped. `readChild` also discovers nested `invoke_subagent`
+  authorized via `parentSessionId` in `antigravitySubagentTranscript.ts`.
+  - **Whether a worker works comes from its own log, not from the roster.** agy
+    keeps `phase: "RUNNING"` on a worker parked in `swarm_wait` (seen 1.5.32).
+    `antigravitySwarmWorkerState` is the one rule, for the cards, the counts,
+    keep-awake and the Team panel: a log that ends in `swarm_wait` or a closing
+    reply waits; one that ends mid-work works only when its newest step is from
+    this process and under 30 min old (3 hours inside a tool, which can be a long
+    command). While the chat's agent runs, the Team
+    panel asks it (`swarmWorkerState`), which also leaves out the time the
+    computer slept. The roster only says who is on the swarm
+    and who was taken off (and `wake_mode` while a worker has no log yet).
+  - Working workers keep `hasOpenWork()` true, so DAEX never idle-kills an
+    active swarm; parked ones show as standing by and hold nothing open.
+  - Steps written before this process opened are history: they are never fresh
+    activity (a step's own time counts, `5.6.1`), and a roster found at open is
+    watched without a word. A worker that goes back to work gets a
+    `subagent_started` with `resumed: true`.
+  - A worker's board notices in the coordinator's inbox (`101`) settle nothing.
+
+  `readChild` also discovers nested `invoke_subagent`
   grandchildren (bounded to depth 4 / 64 children) so `/boost` and `/teamwork`
   nested workers appear as live subagent cards.
 - `steps.status`: 3 done, 6 cancelled (also a command stopped by
@@ -446,9 +476,8 @@ sidecar) reads the same files (verified 1.5.22 and 1.5.27):
 (`antigravitySwarmBoard.ts`). The first read returns the newest 256 KB of the
 board; each later read passes the cursor back and gets only the bytes the board
 gained (`teamBoard/teamBoardTail.ts`). A member is retired when `killed` (or a
-remote board's `desired_state`/`phase` says KILLED). Otherwise its own log's
-newest steps say whether its run stopped (a closing reply, or a turn that ended
-in `swarm_wait`); with no log, `wake_mode` `mentions`/`anything` means it waits.
+remote board's `desired_state`/`phase` says KILLED). Otherwise the rule the
+cards use decides (`antigravitySwarmWorkerState`, above).
 Mentions follow agy's `board/mentions.go`. A plan task counts as done once its
 owner posted agy's `[done]` tag on the board; the reader keeps who posted it per
 board file, read on from where it stopped, so a `[done]` older than the posts a
@@ -506,9 +535,14 @@ clean` deletes old ones and `compact` shrinks idle ones.
 
 The importer lists conversations as "Antigravity" by recorded workspace (none →
 only in an unscoped import). It skips subagents and conversations a DAEX chat
-opened (DAEX system prompt, or a live chat's `acpSessionId`). CLI continue runs
+opened (DAEX system prompt, or a live chat's `acpSessionId`). agy writes its
+index late, so the importer orders by each conversation file's own time and does
+not trust the index's step count. CLI continue runs
 `agy --conversation <id>`; agy has no fork, so no CLI copy. Chat copy replays
-into a new DAEX chat; chat continue is off, as for other ACP providers.
+into a new DAEX chat. Chat continue opens the same conversation with ACP
+`session/resume` (checked with a conversation from agy 1.6.2 in the 1.5.32 pin).
+The model and thinking level come from the last `gen_metadata` row: field 3.28
+is the full id, such as `gemini-4-neon-high`.
 
 ## Terminals
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowSquareOut, Clock, Coins, CreditCard, Desktop, Info, Infinity, Lightning, Megaphone, MoonStars, Robot, Sparkle } from "@phosphor-icons/react";
+import { ArrowSquareOut, Coins, CreditCard, Info, Infinity, Lightning, Megaphone, MoonStars, Robot, Sparkle } from "@phosphor-icons/react";
 import { noteSponsoredNoticeShown, setCloudSponsoredConsent } from "../../../state/cloudAccountStore";
 import { useOnScreen } from "../../chat/sponsored/sponsoredOnScreen";
 import { turnOnSponsoredCards } from "../../chat/sponsored/SponsoredReplySlot";
@@ -7,7 +7,6 @@ import { useDocumentVisible } from "../../chat/sponsored/useSponsoredViewer";
 import {
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
   CLOUD_SMALL_FAIR_USE_SENTENCE,
-  CLOUD_SMALL_UNLIMITED_SENTENCE,
   CLOUD_PLAN_LABELS,
   CLOUD_PLAN_RANK,
   cloudCatalogHasMax,
@@ -15,6 +14,7 @@ import {
   cloudCatalogOf,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
+  cloudHasStripeSubscription,
   cloudPlanIdOf,
   cloudPlanLabelOf,
   cloudPlanComputerLimitOf,
@@ -33,15 +33,16 @@ import { openExternalUrl } from "../../../lib/openExternal";
 import { showToast } from "../../app/toast/toastStore";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { cloudHoursOnSizesLine, cloudTiers } from "../../../../shared/cloudTiers";
-import { cloudAdsViewOf, cloudPricingOf } from "../../../../shared/cloudAdPriceWords";
-import { cloudMacOfferOf, cloudMacPlanLine, cloudMacPlanShort } from "../../../../shared/cloudMac";
+import { cloudPricingOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { CloudPhoneProviderPick } from "./CloudPhoneProviderPick";
 import { SettingsToggle } from "../primitives/SettingsControls";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
 import { CloudFreeGithubNotice } from "./CloudFreeGithubNotice";
 import { useStillWhenHidden } from "./CloudSky";
+import { PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
+import { planCardModel } from "../../../../shared/planCards/planCardModel";
+import { cloudPlanCardPlan, cloudPlanCardTerms } from "./cloudPlanCardFacts";
 import { checkoutCloudPlanUp, confirmCloudPlanMoveUp } from "./cloudPlanMoveUp";
 import "./cloudPlans.css";
 import { BRAND } from "../../../../shared/brand";
@@ -78,22 +79,18 @@ type Column = { id: CloudPlanId; facts: CloudPlanFacts };
 /**
  * Plans side by side (what each includes, the current one marked) with one
  * action per plan, then the paid plan's extra credits, and the way to
- * Stripe's billing page (Pricing v2: cloud computers per plan, unlimited
- * Small computers, credits for everything past Small, shown as time on each
- * size, no disk). Every number is the server catalog's.
+ * Stripe's billing page. The cards are the website's own (`shared/planCards`):
+ * a price, the month's credits, one example and what is always free. What else
+ * the credits buy is the table under them, and how many computers a plan
+ * allows is said once, in the fine print. Every number is the server catalog's.
  *
  * Reads nothing of its own: the account comes from the page's computer list.
  * Account level, so no pin.
  */
-/**
- * A plan card's one tag: "Your plan", "From Dec 1" for the plan that takes
- * over at the period's end, or "+1 computer" on the plan right above yours
- * (`moreComputers`, counted from yours; 0 elsewhere). Null when none applies.
- */
-function planCardTag({ isCurrent, startsLater, until, moreComputers }: { isCurrent: boolean; startsLater: boolean; until: string; moreComputers: number }): ReactNode {
+/** A plan card's one tag: "Your plan", or "From Dec 1" for the plan that takes over at the period's end. Null when neither applies. */
+function planCardTag({ isCurrent, startsLater, until }: { isCurrent: boolean; startsLater: boolean; until: string }): ReactNode {
   if (isCurrent) return <span className="adecd-plancard-tag" data-tone="current">Your plan</span>;
   if (startsLater) return <span className="adecd-plancard-tag">From {until}</span>;
-  if (moreComputers > 0) return <span className="adecd-plancard-tag" data-tone="next">+{moreComputers} {moreComputers === 1 ? "computer" : "computers"}</span>;
   return null;
 }
 
@@ -114,17 +111,18 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   const catalog = cloudCatalogOf(account);
   const words = cloudUnitWords(account);
   const { noun } = words;
-  const tiers = cloudTiers(catalog);
+  const terms = cloudPlanCardTerms(account);
   const pro = cloudCatalogHasPro(catalog) ? catalog.plans.pro : null;
   const max = cloudCatalogHasMax(catalog) ? catalog.plans.max : null;
   const current = cloudPlanIdOf(account);
   const paid = account.plan === "paid";
   const pastDue = account.billing.notice === "past_due";
   const { billing, extraHours, sponsored } = account;
+  // Paid plans backed by Stripe change in place; paid plans with no Stripe subscription open normal Checkout so subscribing replaces them cleanly.
+  const hasStripeSubscription = cloudHasStripeSubscription(account);
   // Shown where cards can show, and to an account that said yes, so a paid
   // plan can still take that yes back before a move to Free.
   // Under Pricing v3 the hero's Ads switch is the one switch (`CloudAdsBand`): this row stays away.
-  const view = cloudAdsViewOf(account);
   const priced = cloudPricingOf(account) != null;
   const sponsoredToggle = !priced && sponsored && (sponsored.ads || sponsored.consent === "granted") ? sponsored : null;
   // Where cards start on, this row is the notice that they are on (with the switch to turn them off): seen, it is saved.
@@ -145,10 +143,6 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   }, [sponsoredStartsOn, sponsoredRowSeen]);
   // Where the ad switch reaches this account (`sponsored` is sent), Free's Small is unlimited only with sponsored cards on.
   const freeSmallNeedsCards = !priced && sponsored != null;
-  // Pricing v3: Free's Small is free with ads where ads are (its ad rate 0).
-  const freeSmallWithAds = priced && view?.available === true;
-  // Free's Small full rate for every viewer (`freeSmallMilli`, in every v3 catalog); an older server: the Free viewer's own catalog.
-  const freeSmallMilli = catalog.freeSmallMilli ?? (current === "free" ? tiers.find((tier) => tier.id === "small")?.multiplierMilli ?? 0 : 0);
   const nextPlanId = pro ? billing.nextPlanId ?? null : null;
   // A paid plan with a move down waiting: its own column undoes the move (uncharged).
   const canStay = paid && !pastDue && !billing.cancelAtPeriodEnd && current !== "free" && nextPlanId != null && nextPlanId !== current;
@@ -158,14 +152,13 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
     ...(pro ? [{ id: "pro" as const, facts: pro }] : []),
     ...(max ? [{ id: "max" as const, facts: max }] : []),
   ];
+  const outsideAgentPlans = columns.filter((column) => column.facts.outsideAgents === true).map((column) => CLOUD_PLAN_LABELS[column.id]);
   // What a move down to each cheaper plan would go over (only plans it goes over are sent).
   const previewFor = (plan: CloudPlanId): CloudPlanCleanup | null =>
     (account.downgradePreviews as Partial<Record<CloudPlanId, CloudPlanCleanup>> | undefined)?.[plan] ?? null;
   // The ADE Cloud iPhone shows only to an account that has it (`on`); everyone else sees nothing of it.
   // It draws from the credits, so no plan lists minutes of its own.
   const phoneOn = account.phone?.access === "on";
-  // The DAEX Cloud Mac shows only while the catalog offers it.
-  const macOffer = cloudMacOfferOf(account);
   const currentExtraCents = cloudExtraHourCentsOf(current, catalog);
   // An account from before the new plans keeps its old hours until its
   // period ends; the table lists the new ones, so the plan's column says so.
@@ -226,6 +219,18 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       return;
     }
     const label = CLOUD_PLAN_LABELS[target.id];
+    if (!hasStripeSubscription) {
+      if (CLOUD_PLAN_RANK[target.id] < CLOUD_PLAN_RANK[current]) {
+        const ok = await confirmDialog({
+          title: `Subscribe to ${label}?`,
+          message: `${label} is $${target.facts.priceUsd} a month with ${cloudPlanComputerLimitOf(target.facts)} cloud computers. Once you finish checkout, your account switches to ${label} right away.`,
+          confirmLabel: `Continue to ${label}`,
+        });
+        if (!ok) return;
+      }
+      await checkout(target);
+      return;
+    }
     if (CLOUD_PLAN_RANK[target.id] > CLOUD_PLAN_RANK[current]) {
       const ok = await confirmCloudPlanMoveUp({
         planId: target.id,
@@ -251,7 +256,11 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
     if (!ok) return;
     const plan = target.id;
     await run(async () => {
-      await bridge?.openCheckout?.(plan);
+      const result = await bridge?.openCheckout?.(plan);
+      if (result?.opened && !result.change) {
+        showToast({ title: `Finish ${label} in your browser` });
+        return;
+      }
       showToast({ title: `You move to ${label} on ${formatCloudDate(billing.periodEnd)}.` });
     });
   };
@@ -259,6 +268,11 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   // The dialog shows a refusal itself; only a move that went through reaches the toast.
   const moveDownWith = async (plan: CloudPaidPlanId, pick: CloudPlanCleanupPick) => {
     const result = await bridge?.openCheckout?.(plan, pick);
+    if (result?.opened && !result.change) {
+      showToast({ title: `Finish ${CLOUD_PLAN_LABELS[plan]} in your browser` });
+      onChanged();
+      return;
+    }
     if (result?.change !== "next_period") throw new Error(`${BRAND.CLOUD_NAME} didn't change your plan. Nothing changed. Try again in a moment.`);
     const freeing = result.freeing?.length ?? 0;
     if (pick.instanceIds.length > 0 && freeing === 0) {
@@ -306,7 +320,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
 
   // The account's own notes (a cancel's what-if, old terms, the free plan's rule): said once, in the "how it works" panel.
   const notes: string[] = [];
-  if (paid && !billing.cancelAtPeriodEnd && account.downgradePreviews?.free) {
+  if (hasStripeSubscription && !billing.cancelAtPeriodEnd && account.downgradePreviews?.free) {
     notes.push(`If you cancel: ${account.downgradePreviews.free.sentence} ${BRAND.NAME} deletes nothing on its own; once Free starts, new computers wait until you clean up or pick what ${BRAND.NAME} frees here.`);
   }
   if (keepsOldTerms && afterFacts && oldTerms?.hoursMilli != null) {
@@ -326,7 +340,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
         {statusLine && !(paid && !pastDue && !billing.cancelAtPeriodEnd && !nextPlanId) ? (
           <span className="adecd-head-note" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>{statusLine}</span>
         ) : null}
-        {paid || pastDue ? (
+        {hasStripeSubscription ? (
           <button type="button" className="kit-card-head-action" disabled={busy} onClick={() => void run(bridge?.openBillingPortal)}>
             Manage billing <ArrowSquareOut size={11} />
           </button>
@@ -334,98 +348,62 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       </header>
       <div className="kit-card-body">
         <CloudFreeGithubNotice account={account} onChanged={onChanged} />
-        <div className="adecd-plancards" style={{ ["--adecd-plan-cols" as string]: columns.length }}>
-          {columns.map((column, index) => {
+        <PlanCardGrid columns={columns.length}>
+          {columns.map((column) => {
             const action = actionFor(column);
             const isCurrent = column.id === current;
-            const label = CLOUD_PLAN_LABELS[column.id];
-            const cents = cloudExtraHourCentsOf(column.id, catalog);
-            // The plan right above the current one: the one to sell, with how much more it gives.
+            // The plan right above the current one: the one to sell.
             const isNext = !isCurrent && CLOUD_PLAN_RANK[column.id] === CLOUD_PLAN_RANK[current] + 1 && action != null;
-            const below = index > 0 ? columns[index - 1]! : null;
-            const computers = cloudPlanComputerLimitOf(column.facts);
-            const more = below ? Math.max(0, computers - cloudPlanComputerLimitOf(below.facts)) : 0;
             const tag = planCardTag({
               isCurrent,
               startsLater: nextPlanId === column.id || (billing.cancelAtPeriodEnd && column.id === "free"),
               until,
-              moreComputers: isNext ? more : 0,
             });
-            // One time line: a Medium both ways, then the Mac short (the full Mac line is the title).
-            const onMedium = cloudHoursOnSizesLine(column.facts.includedMilli, tiers, view);
-            const onMac = macOffer ? cloudMacPlanShort(macOffer, column.facts.includedMilli, view) : null;
-            const onSizes = [onMedium, onMac].filter(Boolean).join(" · ");
-            const onSizesTitle = [onMedium, macOffer ? cloudMacPlanLine(macOffer, column.facts.includedMilli, view) : null].filter(Boolean).join(" · ");
+            // An account on old terms keeps its old credits until its period ends.
+            const oldMilli = isCurrent ? oldTerms?.hoursMilli ?? null : null;
             return (
-              <article
+              <PlanCard
                 key={column.id}
+                plan={planCardModel(cloudPlanCardPlan(account, column.id, column.facts, oldMilli ?? undefined), terms)}
                 className="kit-panel adecd-plancard"
-                data-current={isCurrent || undefined}
-                data-next={isNext || undefined}
-                data-new={column.id === newPlanId || undefined}
-                aria-label={`${label}${isCurrent ? ", your plan" : ""}`}
-              >
-                {isCurrent ? <span className="adecd-plancard-sky" aria-hidden="true" /> : null}
-                <header className="adecd-plancard-head">
-                  <b>{label}</b>
-                  {column.id === newPlanId ? <span className="adecd-plancard-tag" data-tone="new"><Sparkle size={10} weight="fill" />New</span> : null}
-                  {tag}
-                </header>
-                <div className="adecd-plancard-price">
-                  <b className="kit-num" data-face="ui">{column.facts.priceUsd ? `$${column.facts.priceUsd}` : "$0"}</b>
-                  <span>{column.facts.priceUsd ? "a month" : "forever"}</span>
-                </div>
-                <ul className="adecd-plancard-facts">
-                  <li title="Cloud computers your account may have, asleep or not: one per lane"><Desktop size={13} /><span><b className="kit-num" data-face="ui">{computers}</b> cloud {computers === 1 ? "computer" : "computers"} <span className="adecd-nowrap">(asleep or not)</span></span></li>
-                  <li title={column.id === "free" && freeSmallNeedsCards ? `In the US, Small computers use no ${noun} while sponsored cards are on and you open a ${BRAND.CLOUD_NAME} chat there at least once a week. Elsewhere, with them off, or after a week without one, they use half a credit for each hour awake.` : CLOUD_SMALL_UNLIMITED_SENTENCE}><Sparkle size={13} /><span>{column.id === "free" && freeSmallWithAds ? <><b>Free</b> Small computers with ads</>
-                    : column.id === "free" && priced ? freeSmallMilli > 0 ? <>Small: <b className="kit-num" data-face="ui">{words.count(freeSmallMilli / 1000)}</b> an hour</> : catalog.freeSmallMilli === 0 ? <><b>Unlimited</b> Small computers</> : <>Small computers use credits</>
-                    : <><b>Unlimited</b> Small computers{column.id === "free" && freeSmallNeedsCards ? " with sponsored cards" : ""}</>}</span></li>
-                  {isCurrent && oldTerms?.hoursMilli != null ? (
-                    <li title={`${words.num(column.facts.includedMilli)} ${noun} from ${until}`}><Clock size={13} /><span><b className="kit-num" data-face="ui">{words.num(oldTerms.hoursMilli)}</b> credits until {until}</span></li>
-                  ) : (
-                    <li title={onSizesTitle || undefined}><Clock size={13} /><span><b className="kit-num" data-face="ui">{words.num(column.facts.includedMilli)}</b> credits a month{onSizes ? <small className="adecd-plancard-sizes">{onSizes}</small> : null}</span></li>
-                  )}
-                  {cents == null ? (
-                    <li data-quiet="true" title={column.id === "free" && priced ? `Bigger computers and the iPhone stop until your credits reset; ${freeSmallWithAds ? "Small computers keep working in chats with ads" : "so do Small computers"}` : "Bigger computers and the iPhone stop until your credits reset; Small computers keep working"}><Lightning size={13} /><span>No {words.extra.toLowerCase()}</span></li>
-                  ) : (
-                    <li title={`Only if you turn ${words.extra.toLowerCase()} on`}><Lightning size={13} /><span>{words.scale === 1 ? <><b className="kit-num" data-face="ui">{formatCloudCentsPerHour(cents)}</b> an extra {words.one}</> : <>Extra: <b className="kit-num" data-face="ui">{words.extraPrice(cents)}</b></>}</span></li>
-                  )}
-                  {column.facts.outsideAgents === false ? (
-                    <li data-quiet="true" title={`Outside agents (through ${BRAND.NAME} MCP) can't start ${BRAND.CLOUD_NAME} work on this plan`}><Robot size={13} /><span>No outside agents</span></li>
-                  ) : column.facts.outsideAgents === true ? (
-                    <li title={`Outside agents (through ${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work`}><Robot size={13} /><span>Outside agents may use {BRAND.CLOUD_NAME}</span></li>
-                  ) : null}
-                </ul>
-                <footer className="adecd-plancard-foot">
-                  {action ? (
-                    <button
-                      type="button"
-                      className={action.primary ? "adecd-cta" : "adecd-planbtn"}
-                      disabled={busy}
-                      onClick={() => void choose(column)}
-                    >
-                      <span>{action.label}</span>
-                    </button>
-                  ) : isCurrent ? (
-                    <span className="adecd-plancard-state" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>
-                      {pastDue ? "Payment failed" : billing.cancelAtPeriodEnd ? `Ends ${until}` : paid ? `Renews ${until}` : `Resets ${until}`}
-                    </span>
-                  ) : null}
-                </footer>
-              </article>
+                flags={{ current: isCurrent, next: isNext, fresh: column.id === newPlanId }}
+                tag={column.id === newPlanId ? <span className="adecd-plancard-tag" data-tone="new"><Sparkle size={10} weight="fill" />New</span> : tag}
+                until={oldMilli != null ? until : null}
+                action={action ? (
+                  <button
+                    type="button"
+                    className={action.primary ? "adecd-cta" : "adecd-planbtn"}
+                    disabled={busy}
+                    onClick={() => void choose(column)}
+                  >
+                    <span>{action.label}</span>
+                  </button>
+                ) : isCurrent ? (
+                  <span className="adecd-plancard-state" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>
+                    {pastDue ? "Payment failed" : billing.cancelAtPeriodEnd ? `Ends ${until}` : paid ? `Renews ${until}` : `Resets ${until}`}
+                  </span>
+                ) : null}
+              />
             );
           })}
-        </div>
+        </PlanCardGrid>
 
         {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
         <div className="adecd-plans-fine" aria-label="What every plan includes">
           <p>
             <MoonStars size={12} aria-hidden />
             <span>
-              {freeSmallNeedsCards ? `Unlimited Small computers on paid plans, and on Free in the US with sponsored cards on and a ${BRAND.CLOUD_NAME} chat opened there each week. ` : ""}
-              Each plan has a number of cloud computers, asleep or not: one per lane. Credits renew every month and pay for everything past Small. Computers sleep on their own a few minutes after work stops, so your {noun} only go to real work.
+              {freeSmallNeedsCards ? `Unlimited Small Linux hours on paid plans, and on Free in the US with sponsored cards on and a ${BRAND.CLOUD_NAME} chat opened there each week. ` : ""}
+              Credits renew every month. Computers sleep on their own a few minutes after work stops, so your {noun} only go to real work.
             </span>
           </p>
+          <p>
+            <Info size={12} aria-hidden />
+            <span>Cloud computers at a time, awake or asleep: {columns.map((column) => `${CLOUD_PLAN_LABELS[column.id]} ${cloudPlanComputerLimitOf(column.facts)}`).join(", ")}. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats.</span>
+          </p>
+          {outsideAgentPlans.length > 0 && outsideAgentPlans.length < columns.length ? (
+            <p><Robot size={12} aria-hidden /><span>Outside agents (through {BRAND.NAME} MCP) can start {BRAND.CLOUD_NAME} work on {outsideAgentPlans.join(", ")}.</span></p>
+          ) : null}
           {notes.map((note) => <p key={note}><Info size={12} aria-hidden /><span>{note}</span></p>)}
           <p data-quiet=""><span>{CLOUD_SMALL_FAIR_USE_SENTENCE}</span></p>
         </div>

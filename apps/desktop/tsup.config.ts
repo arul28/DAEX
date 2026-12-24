@@ -1,10 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { lazyCommonJs } from "../../scripts/build/lazyCommonJs";
 import { defineConfig } from "tsup";
 import { assertPublicPostHogToken } from "../../scripts/posthog/publicPostHogToken";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
+import { kvDbSchemaFingerprintPlugin } from "../../scripts/build/kvDbSchemaFingerprint";
 import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const posthogProjectToken = process.env.ADE_POSTHOG_PROJECT_TOKEN?.trim() ?? "";
 const devMainReadyMarker = process.env.ADE_DEV_MAIN_READY_MARKER?.trim() ?? "";
@@ -46,6 +50,7 @@ export default defineConfig({
     "main/packagedRuntimeSmoke": "src/main/packagedRuntimeSmoke.ts",
     "preload/preload": "src/preload/preload.ts",
     "preload/browserMedia": "src/preload/browserMedia.ts",
+    "preload/liveVideoEncoder": "src/preload/liveVideoEncoder.ts",
     "preload/startupRecovery": "src/preload/startupRecoveryPreload.ts",
     "preload/originMigrate": "src/preload/originMigratePreload.ts"
   },
@@ -88,6 +93,7 @@ export default defineConfig({
   plugins: [asciiBundleSource()],
   // One import wrapper per Node built-in instead of one per importing module; see the plugin.
   esbuildPlugins: [
+    kvDbSchemaFingerprintPlugin(repoRoot),
     sharedNodeBuiltins(),
     // Watch mode rewrites files in place. Keep it single-file so a running
     // window cannot request a previous build's now-deleted chunk.

@@ -26,6 +26,7 @@ import {
   withNewLinkScheme,
 } from "../../../desktop/src/shared/deeplinks";
 import { WEB_CLIENT_BASE_URL, buildWebClientUrl } from "../../../desktop/src/shared/webClientUrl";
+import { isBotId } from "../../../desktop/src/shared/types/bots";
 import { copyToClipboard } from "../lib/clipboard";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { guiAppLaunchEnv } from "../../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -64,6 +65,8 @@ export type DeeplinkCommandOptions = {
   resolveOwnership?: (
     target: OwnedDeeplinkTarget,
   ) => DeeplinkOwnership | DeeplinkOwnershipHint | null | Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null>;
+  /** The caller passed `--json`, which the global parser takes: answer `{ url, copied }`. */
+  json?: boolean;
   /** When true (e.g. explicit `--machine`), propagate resolution failures instead of falling back to an unowned link. */
   strictResolution?: boolean;
 };
@@ -91,6 +94,8 @@ const HELP_LINK = [
   "  daex link branch <owner/repo> <branch> [--pr <number>]",
   "  daex link pr <owner/repo> <number>",
   "  daex link linear-issue <ADE-123> [--branch <branch>]",
+  "  daex link call bot <scout-id>",
+  "  daex link call session <session-id> [--lane <lane-uuid>]",
   "  daex link <url>            # round-trip — parse + re-print canonical form",
   "",
   "Options:",
@@ -98,7 +103,10 @@ const HELP_LINK = [
   "  --no-envelope   Skip the best-effort lookup of repo/branch/PR and of the",
   "                  computer and project a lane, chat or PR link opens on",
   "  --web           Emit the hosted web client form (app.ade-app.dev)",
-  "  --no-clipboard  Print the URL but don't copy to clipboard",
+  "  --copy, --clipboard",
+  "                  Copy the URL to the system clipboard (default outside agent sessions)",
+  "  --no-clipboard  Print the URL without copying to the system clipboard",
+  "  --json          Print { url, copied } as JSON",
 ].join("\n");
 
 const HELP_LINEAR = [
@@ -286,6 +294,7 @@ export async function runLinkCommandAsync(
     if (envelope) {
       if (target.kind === "lane") target = { ...target, envelope };
       if (target.kind === "session") target = { ...target, envelope };
+      if (target.kind === "call" && target.targetKind === "session") target = { ...target, envelope };
       if (target.kind === "commit") target = { ...target, envelope };
     }
   }
@@ -302,7 +311,9 @@ export async function runLinkCommandAsync(
       // never beside a pair the link carried before.
       if (!plan.noEnvelope || options.strictResolution) {
         const { ownership: _stale, ...unowned } = target;
-        if (ownership.kind === "machine" && unowned.kind === "session") target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        if (ownership.kind === "machine" && (unowned.kind === "session" || (unowned.kind === "call" && unowned.targetKind === "session"))) {
+          target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        }
         if (ownership.kind === "account-project") target = { ...unowned, accountProjectId: ownership.accountProjectId };
       }
     } else if (ownership) {
@@ -319,7 +330,7 @@ export async function runLinkCommandAsync(
       throw new Error("Could not resolve ownership on the selected machine and project.");
     }
   }
-  return finishLink(renderLink(target, plan), plan.skipClipboard);
+  return finishLink(renderLink(target, plan), plan.skipClipboard, options.json);
 }
 
 type LinkPlan =
@@ -345,7 +356,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
     return { result: { output: `${HELP_LINK}\n`, exitCode: 0 } };
   }
   const flags = extractFlags(args, {
-    booleans: ["ade", "web", "no-envelope", "no-clipboard"],
+    booleans: ["ade", "web", "no-envelope", "copy", "clipboard", "no-clipboard"],
     valued: ["pr", "branch", "lane", "line"],
   });
   const positional = flags.positional;
@@ -354,8 +365,16 @@ function buildLinkPlan(args: string[]): LinkPlan {
   if (wantsAde && wantsWeb) {
     throw new CliDeeplinkUsageError("--web cannot be combined with --ade");
   }
+  const wantsCopy = flags.booleans.has("copy") || flags.booleans.has("clipboard");
+  const wantsNoClipboard = flags.booleans.has("no-clipboard");
+  if (wantsCopy && wantsNoClipboard) {
+    throw new CliDeeplinkUsageError("--copy/--clipboard cannot be combined with --no-clipboard");
+  }
   const form = wantsAde ? "ade" : "https";
-  const skipClipboard = flags.booleans.has("no-clipboard");
+  const inAgentSession = Boolean(
+    process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim(),
+  );
+  const skipClipboard = wantsNoClipboard || (inAgentSession && !wantsCopy);
   const noEnvelope = flags.booleans.has("no-envelope");
   const plan = (target: DeeplinkTarget, envelopeContext?: LinkEnvelopeContext): LinkPlan => ({
     target,
@@ -376,7 +395,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
   // A word past the verb's own arguments is a mistake (a misplaced flag value,
   // a second id): refused, never dropped while a link for the first is printed.
   const expectedPositionals: Readonly<Record<string, number>> = {
-    lane: 2, session: 2, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
+    lane: 2, session: 2, call: 3, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
   };
   const expected = verb ? expectedPositionals[verb] : undefined;
   if (expected !== undefined && positional.length > expected) {
@@ -399,6 +418,31 @@ function buildLinkPlan(args: string[]): LinkPlan {
       laneId ? { kind: "session", sessionId, laneId } : { kind: "session", sessionId },
       laneId ? { targetKind: "session", laneId, sessionId } : { targetKind: "session", sessionId },
     );
+  }
+  if (verb === "call") {
+    const subkind = positional[1]?.toLowerCase();
+    const targetId = positional[2];
+    if (subkind === "bot" && targetId) {
+      if (!isBotId(targetId)) {
+        throw new CliDeeplinkUsageError(`daex link call bot: invalid scout id "${targetId}"`);
+      }
+      if (flags.valued.has("lane")) {
+        throw new CliDeeplinkUsageError("daex link call bot takes no --lane: a scout has no lane.");
+      }
+      return plan({ kind: "call", targetKind: "bot", botId: targetId });
+    }
+    if (subkind === "session" && targetId) {
+      const laneId = flags.valued.get("lane");
+      return plan(
+        laneId
+          ? { kind: "call", targetKind: "session", sessionId: targetId, laneId }
+          : { kind: "call", targetKind: "session", sessionId: targetId },
+        laneId
+          ? { targetKind: "session", laneId, sessionId: targetId }
+          : { targetKind: "session", sessionId: targetId },
+      );
+    }
+    throw new CliDeeplinkUsageError("daex link call bot <scout-id>, or daex link call session <session-id> [--lane <lane-uuid>]");
   }
   if (verb === "file") {
     const filePath = positional[1];
@@ -498,7 +542,7 @@ function parsePositiveInteger(value: string, label: string): number {
   return parsed;
 }
 
-function finishLink(url: string, skipClipboard: boolean): DeeplinkCliResult {
+function finishLink(url: string, skipClipboard: boolean, json = false): DeeplinkCliResult {
   // Round-trip gate: never print/copy a link the shared parser would reject
   // (e.g. `ade link file ../secret` or a malformed commit sha).
   const roundTrip = parseMintedLink(url);
@@ -506,13 +550,11 @@ function finishLink(url: string, skipClipboard: boolean): DeeplinkCliResult {
     const reason = "reason" in roundTrip.error ? roundTrip.error.reason : roundTrip.error.kind;
     throw new CliDeeplinkUsageError(`refusing to mint an invalid link (${reason}): ${url}`);
   }
-  let clipboardNote = "";
-  if (!skipClipboard) {
-    if (copyToClipboard(url)) {
-      clipboardNote = "\n(copied to clipboard)";
-    }
-  }
-  return { output: `${url}${clipboardNote}\n`, exitCode: 0 };
+  const copied = !skipClipboard && copyToClipboard(url);
+  return {
+    output: json ? `${JSON.stringify({ url, copied })}\n` : `${url}${copied ? "\n(copied to clipboard)" : ""}\n`,
+    exitCode: 0,
+  };
 }
 
 function parseMintedLink(url: string): ReturnType<typeof parseDeeplink> {

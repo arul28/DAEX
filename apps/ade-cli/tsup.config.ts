@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
+import { kvDbSchemaFingerprintPlugin } from "../../scripts/build/kvDbSchemaFingerprint";
 import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
 
 const external = [
@@ -39,6 +40,7 @@ const droidSdkOwnZod: Plugin = {
   },
 };
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(packageRoot, "..", "..");
 // Keep the generated tool pins inside each standalone CJS/SEA entry, but
 // avoid parsing the entire multi-platform table before a tool is requested.
 const toolPins = gzipSync(readFileSync(path.join(packageRoot, "src/services/tools/toolsManifest.generated.json"))).toString("base64");
@@ -113,11 +115,32 @@ export default defineConfig([
     // this class.
     // @sentry/*: inlined so the brain loads one file instead of a few hundred
     // small ones, which costs most of a second on Windows (Defender scans each).
+    // Pure-JS runtime dependencies: `jose`, `@modelcontextprotocol/sdk`,
+    // `bonjour-service`, and `tldts` are actively inlined here so cold dynamic
+    // imports/requires never traverse `node_modules` on the Brain event loop
+    // (ADE-BRAIN-9J: 3.97s freeze inside Node's ESM resolver). `@linear/sdk`,
+    // `node-cron`, `@xterm/headless`, and `@xterm/addon-serialize` are also
+    // listed so any direct bundle-visible import is inlined (existing shared
+    // desktop `createRequire`/`loadPackage` loaders keep their lazy-load path).
+    // Native addons and external CLI binaries (koffi, node-pty, chokidar,
+    // @anthropic-ai/claude-agent-sdk, @cursor/sdk, @openai/codex, @opencode/cli)
+    // stay external.
     noExternal: [
       "@factory/droid-sdk",
       "@microsoft/copilot-sdk",
       /^@opencode\/client(?:\/.*)?$/,
       /^@muse-code\/sdk(?:\/.*)?$/,
+      /^jose(?:\/.*)?$/,
+      /^@linear\/sdk(?:\/.*)?$/,
+      /^@modelcontextprotocol\/sdk(?:\/.*)?$/,
+      "tldts",
+      "tldts-core",
+      "node-cron",
+      "bonjour-service",
+      "multicast-dns",
+      "fast-deep-equal",
+      "@xterm/headless",
+      "@xterm/addon-serialize",
       "yaml",
       "string-width",
       /^@sentry\//,
@@ -131,6 +154,7 @@ export default defineConfig([
     // (scripts/build/sharedNodeBuiltins.ts). The plugin strips `node:` itself,
     // because tsup's own plugin would run first and claim those imports.
     esbuildPlugins: [
+      kvDbSchemaFingerprintPlugin(repoRoot),
       droidSdkOwnZod,
       sharedNodeBuiltins(),
       // A SEA has no sibling JS files. The standalone executable embeds one

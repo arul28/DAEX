@@ -7,6 +7,7 @@ import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeClo
 import path from "node:path";
 import { randomInt } from "node:crypto";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { laneDisplayName } from "../../../../desktop/src/shared/laneDisplayName";
 import {
   createSyncAccountDirectoryHealth,
   type SyncCloudRelayStatus,
@@ -89,6 +90,7 @@ import type { MacDesktopService } from "../../../../desktop/src/main/services/ma
 import { createMacDesktopSyncStreamFor } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import { createAppControlSyncStream, type AppControlSyncSource } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
 import {
   buildAddressCandidates,
@@ -158,7 +160,8 @@ type SyncServiceArgs = {
   appVersion?: string;
   runtimeKind?: SyncRuntimeKind;
   localDeviceIdPath?: string;
-  phonePairingStateDir?: string;
+  /** This computer's own folder for pairing state, one for all its projects. */
+  phonePairingStateDir: string;
   fileService: ReturnType<typeof createFileService>;
   laneService: ReturnType<typeof createLaneService>;
   gitService?: ReturnType<typeof createGitOperationsService>;
@@ -224,6 +227,8 @@ type SyncServiceArgs = {
   androidDeviceService?: AndroidDeviceRemoteService | null;
   /** The brain's stream relay for Android (phone and web live view). */
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /** Live video of App Control apps and browser tabs. */
+  surfaceStreams?: SurfaceStreamService | null;
   /** Webhook automations for remote surfaces (read-only). */
   getWebhookAutomations?: () => WebhookRemoteSource | null;
   /** Auto-handoff rules for the phone's session menu; null when automations are off. */
@@ -413,72 +418,6 @@ function parseSshPairingRequest(value: unknown): SshPairingRequest {
   };
 }
 
-function readPairingRecords(filePath: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function migrateLegacySyncSecretFile(args: {
-  legacyPath: string;
-  appPath: string;
-  logger: Logger;
-  label: string;
-}): void {
-  if (args.legacyPath === args.appPath) return;
-  if (!fs.existsSync(args.legacyPath)) return;
-  if (args.label === PAIRED_DEVICES_FILE && fs.existsSync(args.appPath)) {
-    const merged = readPairingRecords(args.appPath);
-    const legacy = readPairingRecords(args.legacyPath);
-    let changed = false;
-    for (const [deviceId, record] of Object.entries(legacy)) {
-      if (!deviceId.trim() || Object.prototype.hasOwnProperty.call(merged, deviceId)) continue;
-      merged[deviceId] = record;
-      changed = true;
-    }
-    if (!changed) return;
-    try {
-      fs.mkdirSync(path.dirname(args.appPath), { recursive: true });
-      fs.writeFileSync(args.appPath, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
-      args.logger.info("sync.app_pairing_state_merged", {
-        label: args.label,
-        legacyPath: args.legacyPath,
-        appPath: args.appPath,
-      });
-    } catch (error) {
-      args.logger.warn("sync.app_pairing_state_migration_failed", {
-        label: args.label,
-        legacyPath: args.legacyPath,
-        appPath: args.appPath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    return;
-  }
-  if (fs.existsSync(args.appPath)) return;
-  try {
-    fs.mkdirSync(path.dirname(args.appPath), { recursive: true });
-    fs.copyFileSync(args.legacyPath, args.appPath, fs.constants.COPYFILE_EXCL);
-    args.logger.info("sync.app_pairing_state_migrated", {
-      label: args.label,
-      legacyPath: args.legacyPath,
-      appPath: args.appPath,
-    });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null | undefined)?.code === "EEXIST") return;
-    args.logger.warn("sync.app_pairing_state_migration_failed", {
-      label: args.label,
-      legacyPath: args.legacyPath,
-      appPath: args.appPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
 function isChatToolType(toolType: string | null | undefined): boolean {
   const normalized = toolType?.trim().toLowerCase();
   if (!normalized) return false;
@@ -672,34 +611,13 @@ export function createSyncService(args: SyncServiceArgs) {
     artifactsDir: layout.artifactsDir,
     findArtifactUri: (artifactId) => args.computerUseArtifactBrokerService.listArtifacts({ artifactId })[0]?.uri ?? null,
   });
-  const pairingStateDir = args.phonePairingStateDir ?? layout.secretsDir;
+  const pairingStateDir = args.phonePairingStateDir;
   const draftPath = path.join(pairingStateDir, DRAFT_FILE);
   const tokenPath = path.join(pairingStateDir, TOKEN_FILE);
   const pinPath = path.join(pairingStateDir, PIN_FILE);
   const runtimeNamePath = path.join(pairingStateDir, RUNTIME_NAME_FILE);
   const pairingSecretsPath = path.join(pairingStateDir, PAIRED_DEVICES_FILE);
-  // The project's own pre-tag draft. It is not copied up front: copying it into the
-  // shared file made one project's draft the machine's connection for every project.
-  // It is adopted on read, only by the project whose cluster record names its brain.
-  const legacyProjectDraftPath = path.join(layout.secretsDir, DRAFT_FILE);
-  migrateLegacySyncSecretFile({
-    legacyPath: path.join(layout.secretsDir, TOKEN_FILE),
-    appPath: tokenPath,
-    logger: args.logger,
-    label: TOKEN_FILE,
-  });
-  migrateLegacySyncSecretFile({
-    legacyPath: path.join(layout.secretsDir, PIN_FILE),
-    appPath: pinPath,
-    logger: args.logger,
-    label: PIN_FILE,
-  });
-  migrateLegacySyncSecretFile({
-    legacyPath: path.join(layout.secretsDir, PAIRED_DEVICES_FILE),
-    appPath: pairingSecretsPath,
-    logger: args.logger,
-    label: PAIRED_DEVICES_FILE,
-  });
+  // Pairing state belongs to this computer, not to a project: it has one place.
   fs.mkdirSync(path.dirname(draftPath), { recursive: true });
 
   const pinStore = createSyncPinStore({ filePath: pinPath });
@@ -718,16 +636,13 @@ export function createSyncService(args: SyncServiceArgs) {
     // computer turned into a phantom row its owner deleted.
     logger: args.logger,
   });
-  const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({
-    projectRoots: () => [args.projectRoot],
-    logger: args.logger,
-  });
+  const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({ logger: args.logger });
   // Lane sharing: this machine's grants, read with the owner's own token. One
   // instance per sync service, so a hosted-project switch keeps the last good
   // list. It sends nothing until a guest connects.
   const laneShareGrants = createLaneShareGrantService({
     getAccessToken: (tokenOptions) => requireSignedInAccountAccessToken(accountAuthService, tokenOptions),
-    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [args.projectRoot] }),
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
     logger: args.logger,
   });
@@ -757,7 +672,7 @@ export function createSyncService(args: SyncServiceArgs) {
   const laneShareService = createLaneShareHostService({
     access: {
       getAccessToken: (tokenOptions) => requireSignedInAccountAccessToken(accountAuthService, tokenOptions),
-      getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [args.projectRoot] }),
+      getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     },
     getMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
     isCloudComputer: () => isAdeCloudComputer(),
@@ -766,7 +681,14 @@ export function createSyncService(args: SyncServiceArgs) {
     getRepoKey: readLaneShareRepoKey,
     isOwnRepoKey: isLaneShareRepoKey,
     getProjectLabel: () => path.basename(args.projectRoot) || null,
-    getLaneLabel: (laneId) => args.laneService.findLaneIdentity(laneId)?.name ?? null,
+    getLaneLabel: (laneId) => {
+      const info = laneShareRights.laneInfo(laneId);
+      if (info) {
+        const display = laneDisplayName({ name: info.name, laneType: info.type });
+        return display || null;
+      }
+      return args.laneService.findLaneIdentity(laneId)?.name ?? null;
+    },
     refreshGrants: () => laneShareGrants.refresh(),
     subscribeGrants: (listener) => laneShareGrants.subscribe(listener),
     notifyRequest: args.notifyLaneShareRequest,
@@ -865,7 +787,7 @@ export function createSyncService(args: SyncServiceArgs) {
     db: args.db,
     logger: args.logger,
     projectRoot: args.projectRoot,
-    localDeviceIdPath: args.localDeviceIdPath,
+    localDeviceIdPath: args.localDeviceIdPath ?? path.join(pairingStateDir, "sync-device-id"),
   });
 
   let hostService: SyncHostService | null = null;
@@ -985,8 +907,8 @@ export function createSyncService(args: SyncServiceArgs) {
   // a draft another project left behind.
   const projectSiteId = deviceRegistryService.getLocalSiteId();
 
-  const legacyDraftNamesClusterBrain = (raw: unknown): boolean => {
-    const row = raw as Record<string, unknown>;
+  const draftNamesClusterBrain = (raw: unknown): boolean => {
+    const row = (raw ?? {}) as Record<string, unknown>;
     const host = typeof row.host === "string" ? normalizeHostKey(row.host) : null;
     const port = Number(row.port ?? 0);
     if (!host || !Number.isFinite(port) || port <= 0) return false;
@@ -1005,34 +927,12 @@ export function createSyncService(args: SyncServiceArgs) {
     if (typeof owner === "string" && owner.trim()) {
       return owner.trim() === projectSiteId;
     }
-    return legacyDraftNamesClusterBrain(raw);
+    return draftNamesClusterBrain(raw);
   };
 
   const readSavedDraftFile = (): unknown => {
     if (!fs.existsSync(draftPath)) return null;
     return safeJsonParse(fs.readFileSync(draftPath, "utf8"), null);
-  };
-
-  let legacyDraftSkipLogged = false;
-  // Adopts this project's own pre-tag draft into the shared file, tagged with
-  // this project's site id. It runs only while the shared file is absent:
-  // writing over a draft another project saved would disconnect that project.
-  const adoptLegacyProjectDraft = (): unknown => {
-    if (legacyProjectDraftPath === draftPath || fs.existsSync(draftPath)) return null;
-    if (!fs.existsSync(legacyProjectDraftPath)) return null;
-    const raw = safeJsonParse(fs.readFileSync(legacyProjectDraftPath, "utf8"), null) as Record<string, unknown> | null;
-    const tagged = typeof raw?.projectSiteId === "string" && raw.projectSiteId.trim().length > 0;
-    if (!raw || tagged || !legacyDraftNamesClusterBrain(raw)) {
-      if (!legacyDraftSkipLogged) {
-        legacyDraftSkipLogged = true;
-        args.logger.info("sync.legacy_draft_skipped", { path: legacyProjectDraftPath });
-      }
-      return null;
-    }
-    const adopted = { ...raw, projectSiteId };
-    writeTextAtomic(draftPath, `${JSON.stringify(adopted, null, 2)}\n`);
-    args.logger.info("sync.legacy_draft_adopted", { path: legacyProjectDraftPath, host: raw.host, port: raw.port });
-    return adopted;
   };
 
   // A draft saved before the loopback fix can still name 127.0.0.1 while the
@@ -1050,7 +950,7 @@ export function createSyncService(args: SyncServiceArgs) {
   let loopbackDraftSkipLogged = false;
   const readSavedDraft = (): SyncDesktopConnectionDraft | null => {
     if (forceHostRole) return null;
-    const raw = readSavedDraftFile() ?? adoptLegacyProjectDraft();
+    const raw = readSavedDraftFile();
     if (!raw || !savedDraftAppliesToProject(raw)) return null;
     const draft = sanitizeDraft(raw, readToken());
     if (!draft || !savedDraftDialsOwnListener(draft)) return draft;
@@ -1100,7 +1000,9 @@ export function createSyncService(args: SyncServiceArgs) {
       if (forceHostRole) return;
       if (status.savedDraft) {
         const token = readToken();
-        if (token) {
+        // A connection borrowed from another project stays that project's: its pairing and its tag are not this one's to write.
+        const raw = readSavedDraftFile();
+        if (token && (!raw || savedDraftAppliesToProject(raw))) {
           writeSavedDraft({
             host: status.savedDraft.host,
             port: status.savedDraft.port,
@@ -1184,6 +1086,7 @@ export function createSyncService(args: SyncServiceArgs) {
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
+    laneShareMoveService: laneShareMoves,
     otherLaneShareServices: args.otherLaneShareServices,
     cloudAgentsService: args.cloudAgentsService,
     personalChatScope: args.personalChatScope,
@@ -1212,6 +1115,7 @@ export function createSyncService(args: SyncServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     getWebhookAutomations: args.getWebhookAutomations,
     getAutomationRules: args.getAutomationRules,
     projectConfigService: args.projectConfigService,
@@ -1420,6 +1324,7 @@ export function createSyncService(args: SyncServiceArgs) {
     getAppleRemoteBitrateKbpsCap: args.getAppleRemoteBitrateKbpsCap,
     androidDeviceService: args.androidDeviceService,
     androidStreamRelay: args.androidStreamRelay,
+    surfaceStreams: args.surfaceStreams,
     projectConfigService: args.projectConfigService,
     portAllocationService: args.portAllocationService,
     laneEnvironmentService: args.laneEnvironmentService,
@@ -1445,7 +1350,7 @@ export function createSyncService(args: SyncServiceArgs) {
       args.onLaneShareEvent?.(event);
     },
     getAccountAttestationConfig: args.getAccountAttestationConfig ?? (() =>
-      getSharedAccountAttestationConfig({ projectRoots: () => [args.projectRoot] })),
+      getSharedAccountAttestationConfig()),
     runtimeNameStore,
     bootstrapTokenPath: tokenPath,
     pairingSecretsPath,
@@ -1658,14 +1563,25 @@ export function createSyncService(args: SyncServiceArgs) {
       isLocalDevice: brain.deviceId === deviceRegistryService.getLocalDeviceId(),
     })[0]?.host ?? null;
 
+  // A machine this computer saved a connection to: this project's own, or another
+  // project's that names the machine of this project's cluster record.
+  const savedConnectionCounts = (saved: unknown): boolean =>
+    savedDraftAppliesToProject(saved) || draftNamesClusterBrain(saved);
+
   const resolveViewerDraftFromRegistry =
     (): SyncDesktopConnectionDraft | null => {
       if (forceHostRole) return null;
+      const saved = readSavedDraftFile();
+      if (!savedConnectionCounts(saved)) return null;
+      // Another project's connection gives the address too.
+      const ownDraft = savedDraftAppliesToProject(saved);
       const cluster = deviceRegistryService.getClusterState();
       const token = readToken();
       if (!cluster || !token) return null;
       const brain = deviceRegistryService.getDevice(cluster.brainDeviceId);
-      const host = brain != null ? brainDialHost(brain) : null;
+      const host = ownDraft
+        ? brain != null ? brainDialHost(brain) : null
+        : (saved as SyncDesktopConnectionDraft).host;
       const port = brain?.lastPort ?? DEFAULT_SYNC_HOST_PORT;
       if (!host) {
         args.logger.warn("sync.role.viewer_no_reachable_address", {
@@ -1674,20 +1590,32 @@ export function createSyncService(args: SyncServiceArgs) {
         });
         return null;
       }
+      // The token file holds the secret of the saved connection, so it goes out the way that connection pairs.
+      const { authKind, pairedDeviceId } = saved as SyncDesktopConnectionDraft;
       return {
         host,
         port,
         token,
+        authKind: authKind === "paired" ? "paired" : "bootstrap",
+        pairedDeviceId: typeof pairedDeviceId === "string" ? pairedDeviceId : null,
         lastRemoteDbVersion:
           syncPeerService.getStatus().lastRemoteDbVersion ?? 0,
       };
     };
 
-  const isStaleNonLocalBrainCluster = (
+  /**
+   * Whether this computer takes the host role over from the machine that the
+   * cluster record names. The record is in the project's database and goes
+   * along with it, so without a saved connection it has no effect here. With
+   * one, it counts until that machine is gone for a while. The role refresh and
+   * the host blocker both ask this.
+   */
+  const takesOverCluster = (
     cluster: NonNullable<ReturnType<typeof deviceRegistryService.getClusterState>>,
     localDeviceId: string,
   ): boolean => {
     if (cluster.brainDeviceId === localDeviceId) return false;
+    if (!syncPeerService.isConnected() && !savedConnectionCounts(readSavedDraftFile())) return true;
     const brain = deviceRegistryService.getDevice(cluster.brainDeviceId);
     if (!brain) return true;
     const lastSeenRaw = brain.lastSeenAt ?? brain.updatedAt;
@@ -1748,9 +1676,9 @@ export function createSyncService(args: SyncServiceArgs) {
         port: savedDraft.port,
       };
     }
-    // No record: the refresh bootstraps this machine as the brain. A stale
-    // record naming another machine: the refresh reclaims it.
-    if (!cluster || isStaleNonLocalBrainCluster(cluster, localDevice.deviceId)) return null;
+    // No record: the refresh bootstraps this machine as the brain. A record
+    // that names another machine and does not count here: the refresh takes over.
+    if (!cluster || takesOverCluster(cluster, localDevice.deviceId)) return null;
     const brain = deviceRegistryService.getDevice(cluster.brainDeviceId);
     return {
       reason: "cluster_record",
@@ -1790,7 +1718,7 @@ export function createSyncService(args: SyncServiceArgs) {
             // that never serves sync.
             if (!cluster) {
               cluster = deviceRegistryService.bootstrapLocalBrainIfNeeded();
-            } else if (isStaleNonLocalBrainCluster(cluster, localDevice.deviceId)) {
+            } else if (takesOverCluster(cluster, localDevice.deviceId)) {
               deviceRegistryService.touchLocalDevice({
                 lastSeenAt: nowIso(),
                 lastHost: localDevice.lastHost,

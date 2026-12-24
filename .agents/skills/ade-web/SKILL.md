@@ -79,21 +79,26 @@ echo $! > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"
 
 Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
 is in `.ade/cache/ade-web-vite.port`). Mock
-switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`).
+switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`,
+and `browserMockProjectFlows.ts` for project copies, Publish to GitHub and
+account projects). `mockTheme` applies from the second load.
+
+To open straight on one chat, add its id: `/work?sessionId=<id>`. Take the id from
+the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallback
+data has `mock-session-claude-1` and `mock-session-codex-1`. An id the data does
+not have opens the plain Work tab.
 
 ### 5. Open in the DAEX browser (optional)
 
-```bash
-daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:<port>/work
-```
-
-Or navigate an existing tab:
+Load the page out of sight, wait until it is ready, then show the tab. A tab
+shown first is a blank page for as long as Vite compiles:
 
 ```bash
-daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:<port>/work
+daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --text   # prints the tab id
+daex browser wait --tab <tab-id> --load-state network-idle --text
+daex browser switch --tab <tab-id> --text
+daex browser panel --text
 ```
-
-`--socket` talks to the running DAEX instance. It does **not** start a runtime.
 
 ## Important constraints
 

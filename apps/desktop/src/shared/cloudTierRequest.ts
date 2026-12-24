@@ -209,12 +209,19 @@ export function cloudTierRequestChatMachineKey(input: {
   job: Pick<CloudLaneJobSnapshot, "kind" | "machineKey">;
   /** The machine the job started on: a move's old computer. */
   fromMachineKey: string | null;
+  /** True when the request was confirmed from a chat living on the lane's own computer. */
+  requestedFromLaneComputer?: boolean;
 }): string | null {
   const { pin, job, fromMachineKey } = input;
   if (pin.kind !== "remote") return null;
   const pinKey = isAdeCloudTargetId(pin.targetId) ? job.machineKey : input.pinMachineKey ?? savedChatsMachineKey(pin.targetId);
-  const movedWithLane = job.kind === "move" && job.machineKey != null && fromMachineKey != null
-    && !sameMachineKey(job.machineKey, fromMachineKey) && sameMachineKey(pinKey, fromMachineKey);
+  // A chat on the lane's own computer moved with it even if gone-target redirection
+  // already mapped `pin.targetId` to `job.machineKey` (or forgot the old target).
+  const movedWithLane = job.kind === "move"
+    && job.machineKey != null
+    && fromMachineKey != null
+    && !sameMachineKey(job.machineKey, fromMachineKey)
+    && (input.requestedFromLaneComputer === true || sameMachineKey(pinKey, fromMachineKey) || sameMachineKey(pinKey, job.machineKey));
   if (movedWithLane) return job.machineKey;
   if (!isAccountAnsweredPin(pin)) return null;
   if (!pinKey) throw new Error(`${BRAND.NAME} doesn't know which computer this chat is on, so it can't tell the agent.`);

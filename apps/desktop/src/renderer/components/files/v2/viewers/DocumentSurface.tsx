@@ -1,11 +1,15 @@
-import React from "react";
-import { ArrowSquareOut, Copy, FileText } from "@phosphor-icons/react";
+import React, { useState } from "react";
+import { ArrowSquareOut, CircleNotch, Copy, DownloadSimple, FileText } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { joinDisplayPath } from "../pathDisplay";
 import { formatBytes } from "../../../../../shared/formatting";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import type { OpenProjectBinding } from "../../../../../shared/types/core";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
+import type { PinnedFilesApi } from "../pinnedFilesApi";
+import {
+  basenameOfPath,
+  runWorkspaceDownload,
+} from "../fileTransfer";
 
 /**
  * The honest "no in-app preview" card, shared by every viewer that cannot (or
@@ -18,6 +22,8 @@ import { runPathActionHere } from "../../pathOnThisComputer";
  * one set of actions, one place the copy lives.
  */
 export function DocumentSurface({
+  files,
+  workspaceId,
   rootPath,
   pathPin,
   relativePath,
@@ -29,6 +35,8 @@ export function DocumentSurface({
   /** Extra buttons before the shared ones (e.g. a viewer's "try again"). */
   extraActions = null,
 }: {
+  files: PinnedFilesApi;
+  workspaceId: string;
   rootPath: string;
   /** The copy "Open externally" names; a file on another computer is refused with its name. */
   pathPin: OpenProjectBinding;
@@ -39,7 +47,9 @@ export function DocumentSurface({
   notice?: string | null;
   extraActions?: React.ReactNode;
 }) {
+  const [downloading, setDownloading] = useState(false);
   const absolutePath = joinDisplayPath(rootPath, relativePath);
+  const canOpenExternallyHere = canRunPathActionsHere(pathPin);
   const openExternally = () => {
     runPathActionHere(
       pathPin,
@@ -49,6 +59,20 @@ export function DocumentSurface({
   };
   const copyPath = () => {
     void window.ade.app.writeClipboardText?.(absolutePath);
+  };
+  const downloadFile = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      await runWorkspaceDownload({
+        files,
+        workspaceId,
+        path: relativePath,
+        fileName: basenameOfPath(relativePath, title),
+      });
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -68,8 +92,20 @@ export function DocumentSurface({
       <div className="max-w-xl truncate text-xs" title={absolutePath} style={{ color: COLORS.textDim }}>
         {absolutePath}
       </div>
-      <div className="mt-1 flex items-center gap-2">
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         {extraActions}
+        {files && workspaceId ? (
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={() => void downloadFile()}
+            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs disabled:opacity-50"
+            style={{ border: `1px solid ${COLORS.border}`, color: COLORS.textPrimary }}
+          >
+            {downloading ? <CircleNotch size={14} className="animate-spin" /> : <DownloadSimple size={14} />}
+            {downloading ? "Downloading…" : "Download…"}
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={copyPath}
@@ -78,8 +114,7 @@ export function DocumentSurface({
         >
           <Copy size={14} /> Copy full path
         </button>
-        {/* The web client has no OS to open the file in, so it hides this instead of no-oping. */}
-        {isWebClientMode() ? null : (
+        {canOpenExternallyHere ? (
           <button
             type="button"
             onClick={openExternally}
@@ -88,7 +123,7 @@ export function DocumentSurface({
           >
             <ArrowSquareOut size={14} /> Open externally
           </button>
-        )}
+        ) : null}
       </div>
     </div>
   );

@@ -6,6 +6,7 @@ import type { DetectedAuth } from "./authDetector";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 import { claudeFallForwardNotice, handleClaudeVersionRejection } from "./claudeFallForward";
 import { resolveClaudeCliModel } from "./claudeModelUtils";
+import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import { resolveCodexExecutable } from "./codexExecutable";
 import { codexFallForwardNotice, handleCodexVersionRejection } from "./codexFallForward";
 import {
@@ -20,6 +21,7 @@ import { resolveCopilotSdkRuntime } from "./acpExecutables";
 import { getApiKey } from "./apiKeyStore";
 import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
@@ -228,9 +230,13 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
   const prompt = appendStructuredOutputInstruction(args.prompt, args.jsonSchema);
   const sessionId = args.sessionId?.trim() || null;
   const backgroundUtility = args.backgroundUtility === true;
+  const cliModel = resolveClaudeCliModel(args.descriptor.providerModelId);
+  // As in chats: an account that can't run a 5.6 model gets the 5.5 it replaced.
+  const fallbackModel = claudeReplacedModelFallback(cliModel);
   const cliArgs = [
     "--model",
-    resolveClaudeCliModel(args.descriptor.providerModelId),
+    cliModel,
+    ...(fallbackModel ? ["--fallback-model", fallbackModel] : []),
     "--output-format",
     // Always JSON: the result's `usage` is the only place the CLI reports
     // what the call spent, and `extractClaudeText` reads its `result`.
@@ -310,7 +316,7 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
 let backgroundUtilityDirPath: string | null = null;
 function backgroundUtilityDir(): string {
   if (backgroundUtilityDirPath && fs.existsSync(backgroundUtilityDirPath)) return backgroundUtilityDirPath;
-  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-helper-"));
+  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.codexHelper));
   return backgroundUtilityDirPath;
 }
 

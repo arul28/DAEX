@@ -145,20 +145,53 @@ const APPS = {
 };
 for (const name of apps) if (!APPS[name]) throw new Error(`unknown app ${name}; use ade, pandacode or t3`);
 
-// The preview CLIs start child processes, so each server gets its own process group.
-const stopGroup = (child) => {
-  try {
-    if (process.platform === "win32") {
-      // A child that already exited no longer owns its PID, and Windows may have given it to another process.
-      if (child.exitCode === null && child.signalCode === null) execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-    } else {
-      process.kill(-child.pid);
+const activeChildProcesses = new Map();
+
+// Both preview CLIs and headless Chrome start child processes, so each gets its
+// own process group and shares one synchronous tree-kill + signal-cleanup table.
+function stopProcessTreeSync(child, signal = "SIGTERM") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        execFileSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      } catch {}
     }
-  } catch (error) {
-    // ESRCH: the group is already gone.
-    if (error?.code !== "ESRCH") console.warn(`could not stop preview server ${child.pid}: ${error?.message ?? error}`);
+    try { child.kill(signal); } catch {}
+    return;
   }
-};
+  if (typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid >= 2) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error) {
+      if (error?.code !== "ESRCH") {
+        // Fall through to direct child kill.
+      } else {
+        return;
+      }
+    }
+  }
+  try { child.kill(signal); } catch {}
+}
+
+function cleanupAllActiveChildrenSync() {
+  for (const [child, profile] of [...activeChildProcesses.entries()]) {
+    activeChildProcesses.delete(child);
+    stopProcessTreeSync(child, "SIGKILL");
+    if (profile) {
+      try { rmSync(profile, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
+  process.once(sig, () => {
+    cleanupAllActiveChildrenSync();
+    process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129);
+  });
+}
+process.once("exit", cleanupAllActiveChildrenSync);
 
 async function serve(app) {
   const child = spawn(app.serve[0], [...app.serve.slice(1), "--host", "127.0.0.1", "--port", String(app.port), "--strictPort"], {
@@ -166,15 +199,19 @@ async function serve(app) {
     stdio: "ignore",
     detached: process.platform !== "win32",
     shell: process.platform === "win32",
+    windowsHide: true,
     env: { ...process.env, NODE_ENV: "production" },
   });
+  activeChildProcesses.set(child, null);
+  child.once("exit", () => activeChildProcesses.delete(child));
   const base = `http://127.0.0.1:${app.port}`;
   for (let i = 0; i < 150; i++) {
     if (child.exitCode !== null) throw new Error(`${app.label} preview exited; is port ${app.port} free?`);
     if (await fetch(base + app.path).then((response) => response.ok, () => false)) return { child, base };
     await delay(200);
   }
-  stopGroup(child);
+  activeChildProcesses.delete(child);
+  stopProcessTreeSync(child, "SIGKILL");
   throw new Error(`${app.label} preview did not serve ${app.path} on ${base}`);
 }
 
@@ -225,46 +262,63 @@ async function launchChrome() {
     "--hide-scrollbars",
     "--mute-audio",
     "about:blank",
-  ], { stdio: "ignore" });
-  const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; !existsSync(portFile) || !readFileSync(portFile, "utf8").includes("\n"); i++) {
-    if (chrome.exitCode !== null) throw new Error(`Chrome exited (${chromeBinary})`);
-    if (i > 150) throw new Error("Chrome never opened a DevTools port");
-    await delay(100);
-  }
-  const port = readFileSync(portFile, "utf8").split("\n")[0].trim();
-  let page = null;
-  for (let i = 0; !page; i++) {
-    page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((target) => target.type === "page");
-    if (!page && i > 50) throw new Error("Chrome has no page target");
-    if (!page) await delay(100);
-  }
-  const versionInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-  const version = versionInfo.Browser;
-  const cdp = cdpClient(page.webSocketDebuggerUrl);
-  await cdp.ready;
-  // Browser-level CDP for process CPU: the renderer (main thread, compositor, raster) and the GPU process.
-  const browserCdp = cdpClient(versionInfo.webSocketDebuggerUrl);
-  await browserCdp.ready;
-  const processCpu = async () => {
-    const { processInfo } = await browserCdp.send("SystemInfo.getProcessInfo");
-    const sum = (type) => processInfo.filter((p) => p.type === type).reduce((total, p) => total + p.cpuTime, 0);
-    return { renderer: sum("renderer"), gpu: sum("GPU") + sum("gpu") };
+  ], { stdio: "ignore", detached: process.platform !== "win32", windowsHide: true });
+  activeChildProcesses.set(chrome, profile);
+  chrome.once("exit", () => activeChildProcesses.delete(chrome));
+  const stopAndClean = async (cdp, browserCdp) => {
+    activeChildProcesses.delete(chrome);
+    try { cdp?.close(); } catch {}
+    try { browserCdp?.close(); } catch {}
+    stopProcessTreeSync(chrome, "SIGTERM");
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(3_000)]);
+    }
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      stopProcessTreeSync(chrome, "SIGKILL");
+      await Promise.race([new Promise((resolve) => chrome.once("exit", resolve)), delay(1_000)]);
+    }
+    try { rmSync(profile, { recursive: true, force: true }); } catch {}
   };
-  await cdp.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, mobile: false });
-  // A headless page without input is not focused, and ADE rests its working animations in an unfocused
-  // window. Every app runs as the focused window, as it would in front of a user.
-  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
-  const close = async () => {
-    cdp.close();
-    browserCdp.close();
-    chrome.kill();
-    await new Promise((resolve) => (chrome.exitCode !== null ? resolve() : chrome.once("exit", resolve)));
-    rmSync(profile, { recursive: true, force: true });
-  };
-  return { cdp, version, processCpu, onEvent: cdp.onEvent, onBrowserEvent: browserCdp.onEvent, browserSend: browserCdp.send, close };
+  let cdp = null;
+  let browserCdp = null;
+  try {
+    const portFile = path.join(profile, "DevToolsActivePort");
+    for (let i = 0; !existsSync(portFile) || !readFileSync(portFile, "utf8").includes("\n"); i++) {
+      if (chrome.exitCode !== null) throw new Error(`Chrome exited (${chromeBinary})`);
+      if (i > 150) throw new Error("Chrome never opened a DevTools port");
+      await delay(100);
+    }
+    const port = readFileSync(portFile, "utf8").split("\n")[0].trim();
+    let page = null;
+    for (let i = 0; !page; i++) {
+      page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((target) => target.type === "page");
+      if (!page && i > 50) throw new Error("Chrome has no page target");
+      if (!page) await delay(100);
+    }
+    const versionInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    const version = versionInfo.Browser;
+    cdp = cdpClient(page.webSocketDebuggerUrl);
+    await cdp.ready;
+    // Browser-level CDP for process CPU: the renderer (main thread, compositor, raster) and the GPU process.
+    browserCdp = cdpClient(versionInfo.webSocketDebuggerUrl);
+    await browserCdp.ready;
+    const processCpu = async () => {
+      const { processInfo } = await browserCdp.send("SystemInfo.getProcessInfo");
+      const sum = (type) => processInfo.filter((p) => p.type === type).reduce((total, p) => total + p.cpuTime, 0);
+      return { renderer: sum("renderer"), gpu: sum("GPU") + sum("gpu") };
+    };
+    await cdp.send("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, mobile: false });
+    // A headless page without input is not focused, and ADE rests its working animations in an unfocused
+    // window. Every app runs as the focused window, as it would in front of a user.
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    const close = () => stopAndClean(cdp, browserCdp);
+    return { cdp, version, processCpu, onEvent: cdp.onEvent, onBrowserEvent: browserCdp.onEvent, browserSend: browserCdp.send, close };
+  } catch (error) {
+    await stopAndClean(cdp, browserCdp);
+    throw error;
+  }
 }
 
 const evaluate = async (cdp, expression) => {
@@ -587,7 +641,10 @@ try {
     }
   }
 } finally {
-  for (const { child } of Object.values(servers)) stopGroup(child);
+  for (const { child } of Object.values(servers)) {
+    activeChildProcesses.delete(child);
+    stopProcessTreeSync(child, "SIGTERM");
+  }
 }
 
 const meta = {

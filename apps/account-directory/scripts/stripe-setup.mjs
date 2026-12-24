@@ -18,7 +18,7 @@
  *
  * Each of these is its own product, because Checkout, the portal and invoices
  * name a line by its product: "ADE Cloud Plus", "ADE Cloud Pro", "ADE Cloud
- * Max" and "Extra hours", each with a short description Stripe
+ * Max" and "Extra credits", each with a short description Stripe
  * shows in full (a long one is cut off on Checkout). Managed Payments refuses
  * Checkout's `custom_text`, so the products carry every word Checkout shows.
  * Checkout sells only the plan; the extra-hours item joins a subscription when
@@ -48,9 +48,11 @@ const PLAN_NUMBERS = {
   pro: { hours: 600, computerLimit: 10, extraHourCents: 4, cents: 2000 },
   max: { hours: 2000, computerLimit: 20, extraHourCents: 4, cents: 5000 },
 };
-/** "100 hours a month · 3 cloud computers · unlimited Small computers": short enough that Checkout shows it whole. */
-const planDescription = ({ hours, computerLimit }) =>
-  `${hours.toLocaleString("en-US")} hours a month · ${computerLimit} cloud computers · unlimited Small computers`;
+/** A Medium-hour is this many credits, as the apps and the website count them. */
+const CREDITS_PER_HOUR = 10;
+/** "1,000 credits a month · Unlimited Small Linux hours", as the plan cards say it: short enough that Checkout shows it whole. */
+const planDescription = ({ hours }) =>
+  `${(hours * CREDITS_PER_HOUR).toLocaleString("en-US")} credits a month · Unlimited Small Linux hours`;
 
 /**
  * Fails when `PLAN_NUMBERS` and `CLOUD_PLANS` differ, so Stripe never sells
@@ -82,12 +84,17 @@ async function checkPlanNumbers() {
 const API = "https://api.stripe.com/v1";
 const API_VERSION = "2026-10-28.endive";
 const PRODUCT_TAX_CODE = "txcd_10103001";
-/** "Only if you turn them on · 4¢ an hour", or each plan's price when they differ. */
+/** An extra-hours price as the apps say it: 4 cents a Medium-hour is "$4" per 1,000 credits. */
+const perThousandCredits = (cents) => `$${((cents * 1000) / CREDITS_PER_HOUR / 100).toLocaleString("en-US")}`;
+/**
+ * "Only if you turn them on · $4 per 1,000 credits past your plan", or each
+ * plan's price when they differ. Words only: the price stays per Medium-hour on the meter.
+ */
 function extraHoursDescription() {
   const { plus, pro, max } = PLAN_NUMBERS;
   return plus.extraHourCents === pro.extraHourCents && pro.extraHourCents === max.extraHourCents
-    ? `Only if you turn them on · ${plus.extraHourCents}¢ an hour of a Medium computer past your plan`
-    : `Only if you turn them on · ${plus.extraHourCents}¢ an hour on Plus, ${pro.extraHourCents}¢ on Pro, ${max.extraHourCents}¢ on Max`;
+    ? `Only if you turn them on · ${perThousandCredits(plus.extraHourCents)} per 1,000 credits past your plan`
+    : `Only if you turn them on · per 1,000 credits: ${perThousandCredits(plus.extraHourCents)} on Plus, ${perThousandCredits(pro.extraHourCents)} on Pro, ${perThousandCredits(max.extraHourCents)} on Max`;
 }
 /** Each plan is its own product: the portal switches plans between products, one price each per interval. */
 const PRODUCTS = {
@@ -108,7 +115,7 @@ const PRODUCTS = {
   },
   extraHours: {
     id: "ade_cloud_extra_hours",
-    name: "Extra hours",
+    name: "Extra credits",
     description: extraHoursDescription(),
     unitLabel: "hour",
   },

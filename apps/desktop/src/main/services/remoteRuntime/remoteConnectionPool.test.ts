@@ -815,6 +815,35 @@ describe("RemoteConnectionPool", () => {
     expect(bootstrapRemoteRuntimeMock).toHaveBeenCalledTimes(2);
   });
 
+  it("dials once more for a person who joined a background dial that fails, but not after a refused key", async () => {
+    let failDial!: (error: Error) => void;
+    const hangingDial = () => new Promise<never>((_resolve, reject) => { failDial = reject; });
+    const pool = new RemoteConnectionPool({ get: () => target } as unknown as RemoteTargetRegistry, "1.0.0");
+
+    bootstrapRemoteRuntimeMock.mockImplementationOnce(hangingDial);
+    const redial = pool.connect(target, { initiatedBy: "background" });
+    const clicked = pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "user" });
+    bootstrapRemoteRuntimeMock.mockResolvedValueOnce({
+      client: createClient(),
+      ssh: createSsh(),
+      result: connectResult("1.0.1"),
+    });
+    failDial(new Error("Timed out while waiting for handshake"));
+    await expect(redial).rejects.toThrow(/handshake/);
+    await expect(clicked).resolves.toMatchObject({ version: "1.0.1" });
+
+    pool.disconnect(target.id);
+    bootstrapRemoteRuntimeMock.mockClear();
+    bootstrapRemoteRuntimeMock.mockImplementationOnce(hangingDial);
+    const refused = [
+      pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "background" }),
+      pool.connect(target, { bypassFailureBackoff: true, initiatedBy: "user" }),
+    ];
+    failDial(new RemoteRuntimeConnectError({ kind: "ssh_auth", message: "refused (ssh_auth)" }));
+    for (const connect of refused) await expect(connect).rejects.toThrow(/refused/);
+    expect(bootstrapRemoteRuntimeMock).toHaveBeenCalledTimes(1);
+  });
+
   // A cloud computer dialed while it slept: the wake must not wait out that dial's backoff.
   it("ends a timed dial backoff when the machine wakes, but keeps a stop only the person can fix", async () => {
     bootstrapRemoteRuntimeMock.mockRejectedValueOnce(
@@ -1606,6 +1635,52 @@ describe("RemoteConnectionPool", () => {
     }
     cleanup();
     expect(filter.onChange).toBeNull();
+  });
+
+  it.each([
+    { brainTakesFilter: true },
+    { brainTakesFilter: false },
+  ])("sends chatSessionIds filter only to a brain advertising chatEventFilter ($brainTakesFilter)", async ({ brainTakesFilter }) => {
+    const client = createClient();
+    client.call.mockImplementation(async (method: string) => {
+      if (method === "runtimeEvents.subscribe") return { subscriptionId: "runtime-events-12", nextCursor: 0, hasMore: false };
+      return { applied: true };
+    });
+    const result = connectResult("1.0.0");
+    if (brainTakesFilter && result.capabilities) result.capabilities = { ...result.capabilities, chatEventFilter: true };
+    bootstrapRemoteRuntimeMock.mockResolvedValueOnce({ client, ssh: createSsh(), result });
+    const pool = new RemoteConnectionPool({} as RemoteTargetRegistry, "1.0.0");
+    let activeSessions: string[] | null = ["sess-a"];
+    let ready = false;
+    const chatFilter = {
+      current: () => activeSessions,
+      onChange: null as ((ids: string[] | null) => Promise<void>) | null,
+      ready: Promise.resolve(),
+      markReady: () => { ready = true; },
+    };
+
+    const cleanup = await pool.subscribeEventsForTarget(
+      target, "project-1", { replay: false }, vi.fn(), undefined, undefined, { chatEventFilter: chatFilter },
+    );
+    activeSessions = ["sess-a", "sess-b"];
+    await chatFilter.onChange?.(activeSessions);
+
+    const subscribeParams = client.call.mock.calls.find(([method]) => method === "runtimeEvents.subscribe")?.[1];
+    const filterChanges = client.call.mock.calls.filter(([method]) => method === "runtimeEvents.setChatEventFilter");
+    if (brainTakesFilter) {
+      expect(subscribeParams).toMatchObject({ chatSessionIds: ["sess-a"] });
+      expect(filterChanges.map(([, params]) => params)).toEqual([
+        { subscriptionId: "runtime-events-12", chatSessionIds: ["sess-a", "sess-b"] },
+      ]);
+      expect(ready).toBe(true);
+    } else {
+      expect(subscribeParams).not.toHaveProperty("chatSessionIds");
+      expect(chatFilter.onChange).toBeNull();
+      expect(filterChanges).toHaveLength(0);
+      expect(ready).toBe(true);
+    }
+    cleanup();
+    expect(chatFilter.onChange).toBeNull();
   });
 
   it("captures sender id before window destroy and invalidates filter signature after timeout/failure", async () => {

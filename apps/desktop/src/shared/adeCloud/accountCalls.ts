@@ -26,9 +26,8 @@ import {
   type CloudAccountSecrets,
   type CloudAccountSignInsWithCarried,
   type CloudAccountState,
-  type CloudAgentLimitsState,
-  type CloudAgentLimitsUpdate,
-  type CloudAgentLimitsValue,
+  type CloudAlwaysAllowState,
+  type CloudAlwaysAllowUpdate,
   type CloudAutomationRun,
   type CloudAutomationSummary,
   type CloudBotCopySummary,
@@ -42,7 +41,18 @@ import {
   type CloudLinearOp,
   type CloudLinearQueryResult,
   type CloudMacViewLink,
+  type CloudScoutTexts,
   type CloudSessionCopy,
+  type CloudUpstreamHome,
+  type CloudUpstreamIssueDetail,
+  type CloudUpstreamGithub,
+  type CloudUpstreamGithubDisconnected,
+  type CloudUpstreamGithubSignIn,
+  type CloudUpstreamGithubStart,
+  type CloudUpstreamGithubStarted,
+  type CloudUpstreamJoinAnswer,
+  type CloudUpstreamTask,
+  CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
 import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
@@ -59,7 +69,7 @@ export type AdeCloudAccountCall =
   /** The skills every scout shares and the "about you" notes (`GET /cloud/bots/shelf`). Wakes nothing. */
   | { call: "botShelf"; origin?: string | null }
   | { call: "limits" }
-  | { call: "saveLimits"; update: CloudAgentLimitsUpdate }
+  | { call: "saveLimits"; update: CloudAlwaysAllowUpdate }
   | { call: "accountSecrets"; kind?: CloudAccountSecretKind | null; origin?: string | null }
   | { call: "accountLanes"; project?: string | null; pr?: number | null }
   | { call: "modelFavorites" }
@@ -80,13 +90,31 @@ export type AdeCloudAccountCall =
    */
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null }
+  /** `messageId`: the id of the first message it starts for, when the person wrote one. */
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
-  /** Lists active launches on the account (`GET /cloud/launches`), so a reopened page resumes showing progress. */
-  | { call: "activeLaunches" }
+  /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
+  | { call: "activeLaunches"; botId: string }
   /** Cancels an in-flight launch (`DELETE /cloud/launches/:id`). */
-  | { call: "cancelLaunch"; launchId: string };
+  | { call: "cancelLaunch"; launchId: string }
+  /** DAEX Upstream (`GET /cloud/upstream`): its projects, their open issues, and what this account started. */
+  | { call: "upstreamHome" }
+  | { call: "upstreamIssue"; repo: string; number: number }
+  /** Takes an Upstream issue for a launch about to begin. The same launch again is the same task. */
+  | { call: "upstreamStart"; repo: string; number: number; launchId: string }
+  /** Sends an open source project to DAEX Upstream. Its rules file is on GitHub first. */
+  | { call: "upstreamJoin"; repo: string }
+  /** Whose GitHub account opens the person's Upstream pull requests, and the sign-in that connects one. */
+  | { call: "upstreamGithub" }
+  | { call: "upstreamGithubConnect"; start: CloudUpstreamGithubStart }
+  | { call: "upstreamGithubSignIn"; id: string }
+  | { call: "upstreamGithubDisconnect" }
+  /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
+  | { call: "scoutTexts" }
+  /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
+  | { call: "setUpScoutTexts"; botId: string; name: string; phone?: string | null; photo?: string | null }
+  | { call: "turnOffScoutTexts" };
 
 /** What each call answers. Null: an older server without the route (keep today's behavior). */
 export type AdeCloudAccountResults = {
@@ -97,8 +125,8 @@ export type AdeCloudAccountResults = {
   cto: CloudCtoCopySummary | null;
   botCopy: CloudBotCopySummary | null;
   botShelf: CloudBotShelf | null;
-  limits: CloudAgentLimitsState | null;
-  saveLimits: CloudAgentLimitsState | null;
+  limits: CloudAlwaysAllowState | null;
+  saveLimits: CloudAlwaysAllowState | null;
   accountSecrets: CloudAccountSecrets | null;
   accountLanes: { lanes: AccountLaneIndexRow[] } | null;
   modelFavorites: AccountModelFavorites | null;
@@ -115,6 +143,17 @@ export type AdeCloudAccountResults = {
   botLaunchStatus: CloudLaunchRecord | null;
   activeLaunches: CloudLaunchList | null;
   cancelLaunch: CloudLaunchRecord | null;
+  upstreamHome: CloudUpstreamHome | null;
+  upstreamIssue: CloudUpstreamIssueDetail;
+  upstreamStart: CloudUpstreamTask;
+  upstreamJoin: CloudUpstreamJoinAnswer;
+  upstreamGithub: CloudUpstreamGithub;
+  upstreamGithubConnect: CloudUpstreamGithubStarted;
+  upstreamGithubSignIn: CloudUpstreamGithubSignIn;
+  upstreamGithubDisconnect: CloudUpstreamGithubDisconnected;
+  scoutTexts: CloudScoutTexts | null;
+  setUpScoutTexts: CloudScoutTexts;
+  turnOffScoutTexts: CloudScoutTexts | null;
 };
 
 export type AdeCloudAccountCallName = AdeCloudAccountCall["call"];
@@ -140,7 +179,6 @@ const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ORIGIN_MAX = 500;
 const JQL_MAX = 4_000;
 const VARS_MAX_BYTES = 16 * 1024;
-const LIMIT_SHAPES = new Set<CloudAgentLimitsValue["maxShape"]>(["2x4", "4x8", "4x16", "4x32"]);
 
 class InvalidCall extends Error {}
 
@@ -160,39 +198,22 @@ function id(value: unknown, what: string): string {
   return parsed;
 }
 
+function upstreamIssueOf(call: Record<string, unknown>): { repo: string; number: number } {
+  const repo = required(call.repo, 200, "project");
+  if (typeof call.number !== "number" || !Number.isSafeInteger(call.number) || call.number <= 0) throw new InvalidCall(`${BRAND.NAME} couldn't read the issue for this request.`);
+  return { repo, number: call.number };
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-/**
- * An older app's `extraDiskMonthCents` (paid extra disk, no longer sold): whole
- * cents from 0 to $1,000, or null. Kept as saved so a whole-value save doesn't drop it.
- */
-export function cloudAgentExtraDiskCentsOf(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 100_000 ? raw : null;
-}
-
-function limitsUpdate(value: unknown): CloudAgentLimitsUpdate {
+function alwaysAllowUpdate(value: unknown): CloudAlwaysAllowUpdate {
   const given = record(value);
-  const limits = record(given.limits);
-  const out: Partial<CloudAgentLimitsValue> = {};
-  if (typeof limits.unattendedSpend === "boolean") out.unattendedSpend = limits.unattendedSpend;
-  if (typeof limits.machinesPerDay === "number" && Number.isInteger(limits.machinesPerDay) && limits.machinesPerDay >= 0 && limits.machinesPerDay <= 1_000) {
-    out.machinesPerDay = limits.machinesPerDay;
-  }
-  if (typeof limits.maxShape === "string" && LIMIT_SHAPES.has(limits.maxShape as CloudAgentLimitsValue["maxShape"])) {
-    out.maxShape = limits.maxShape as CloudAgentLimitsValue["maxShape"];
-  }
-  const extraDiskMonthCents = cloudAgentExtraDiskCentsOf(limits.extraDiskMonthCents);
-  if (limits.extraDiskMonthCents === null || extraDiskMonthCents != null) out.extraDiskMonthCents = extraDiskMonthCents;
-  if (typeof limits.allowMacStart === "boolean") out.allowMacStart = limits.allowMacStart;
-  if ("alwaysAllow" in limits) {
-    const parsed = parseCloudAlwaysAllowRulesStrict(limits.alwaysAllow);
-    if (parsed != null) out.alwaysAllow = parsed;
-  }
-  if (Object.keys(out).length === 0) throw new InvalidCall(`${BRAND.NAME} couldn't read the limits to save.`);
+  const alwaysAllow = parseCloudAlwaysAllowRulesStrict(record(given.limits).alwaysAllow);
+  if (!alwaysAllow) throw new InvalidCall(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
   const ifRevision = given.ifRevision === null ? null : text(given.ifRevision, 200);
-  return { limits: out, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
+  return { limits: { alwaysAllow }, ...(given.ifRevision !== undefined ? { ifRevision } : {}) };
 }
 
 /** A list of model ids for a favorites change; an empty list when none was sent. */
@@ -243,6 +264,27 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
   switch (call.call) {
     case "account":
       return await api.account();
+    case "upstreamHome":
+      return await api.upstreamHome();
+    case "upstreamIssue": {
+      const issue = upstreamIssueOf(call);
+      return await api.upstreamIssue(issue.repo, issue.number);
+    }
+    case "upstreamJoin":
+      return await api.upstreamJoin({ repo: required(call.repo, 200, "project") });
+    case "upstreamGithub":
+      return await api.upstreamGithub();
+    case "upstreamGithubConnect": {
+      const { client, returnTo, pickAccount } = record(call.start);
+      if (client !== "desktop" && client !== "web") throw new InvalidCall(`${BRAND.NAME} couldn't read this request.`);
+      return await api.upstreamGithubConnect({ client, ...(client === "web" ? { returnTo: required(returnTo, 2_000, "page") } : {}), pickAccount: pickAccount === true });
+    }
+    case "upstreamGithubSignIn":
+      return await api.upstreamGithubSignIn(id(call.id, "sign-in"));
+    case "upstreamGithubDisconnect":
+      return await api.upstreamGithubDisconnect();
+    case "upstreamStart":
+      return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "signIns":
       return await api.accountSignIns();
     case "automations":
@@ -258,9 +300,9 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     case "botShelf":
       return await api.botShelf(text(call.origin, ORIGIN_MAX));
     case "limits":
-      return await api.agentLimits();
+      return await api.alwaysAllow();
     case "saveLimits":
-      return await api.saveAgentLimits(limitsUpdate(call.update));
+      return await api.saveAlwaysAllow(alwaysAllowUpdate(call.update));
     case "accountSecrets": {
       const kind = typeof call.kind === "string" && (CLOUD_ACCOUNT_SECRET_KINDS as readonly string[]).includes(call.kind)
         ? call.kind as CloudAccountSecretKind
@@ -333,18 +375,35 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const launchId = id(call.launchId, "launch");
       const name = required(call.name, 60, "name");
       const projectOrigin = text(call.projectOrigin, ORIGIN_MAX);
+      const messageId = text(call.messageId, 64);
       return await api.startLaunch({
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
+        ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }
     case "botLaunchStatus":
       return await api.launchStatus(id(call.launchId, "launch"));
     case "activeLaunches":
-      return await api.activeLaunches();
+      if (!isBotId(call.botId)) throw new InvalidCall(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+      return await api.activeBotLaunches(call.botId);
     case "cancelLaunch":
       return await api.cancelLaunch(id(call.launchId, "launch"));
+    case "scoutTexts":
+      return await api.scoutTexts();
+    case "setUpScoutTexts": {
+      if (!isBotId(call.botId)) throw new InvalidCall(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+      return await api.setUpScoutTexts({
+        botId: call.botId,
+        name: required(call.name, 60, "name"),
+        phone: text(call.phone, 40),
+        // A photo that can't be used is left out: the contact still has the name and number.
+        photo: text(call.photo, Math.ceil(CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES / 3) * 4),
+      });
+    }
+    case "turnOffScoutTexts":
+      return await api.turnOffScoutTexts();
     default:
       throw new InvalidCall(`${BRAND.NAME} doesn't know this account request.`);
   }

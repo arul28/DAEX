@@ -15,6 +15,8 @@ import {
 } from "./chatSubagentIdentity";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { useSpawnedChildPaneStatus, useSpawnedChildPaneStatuses } from "./chatSubagentRoster";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { resolveSubagentDisplayStatus, type SubagentDisplayStatus } from "./chatPaneSelfHeal";
 import { ORPHAN_SUBAGENT_NO_REPORT_SUMMARY } from "../../../shared/chatOrphanRunReconcile";
 import {
   CHAT_CARD_WIDTH_CLASS,
@@ -68,9 +70,16 @@ export { navigateToSpawnedChat };
 // change. Background shell commands get no cards at all — just a compact row
 // (`BackgroundJobRunRow`).
 
-type SubagentCardStatus =
-  | SubagentSpawnAnchorRenderEvent["status"]
-  | SubagentResultCardRenderEvent["status"];
+type SubagentCardStatus = SubagentDisplayStatus;
+
+const SUBAGENT_CARD_STATUS_WORD: Record<SubagentCardStatus, string> = {
+  running: "running",
+  standby: "standing by",
+  paused: "paused",
+  completed: "done",
+  failed: "failed",
+  stopped: "stopped",
+};
 
 /**
  * The agent's primary mark with its state drawn directly on it: provider logo
@@ -159,9 +168,11 @@ function openOnCardClick(event: React.MouseEvent<HTMLElement>, open: (() => void
   open();
 }
 
-/** The status word's tone: colour is for meaning, so only these four states differ. */
+/** The status word's tone: colour is for meaning, so only active/problem states carry tint. */
 const SUBAGENT_STATUS_WORD_TONE: Record<SubagentCardStatus, string> = {
   running: "text-[color:var(--color-accent-bright,#C4B5FD)]",
+  standby: "text-fg/45",
+  paused: "text-fg/45",
   completed: "text-fg/40",
   failed: "text-rose-300/80",
   stopped: "text-amber-300/60",
@@ -404,12 +415,34 @@ export function SubagentSpawnCard({
 }) {
   // A spawned chat has its own status on its machine; the spawn event alone
   // never closes for a chat that does not report back, so read the chat's.
+  // Runtime-native subagents read parent runtime liveness & cloud sleep from
+  // `ChatRuntimeScope` so parked workers, sleeping computers, and exited
+  // runtimes never stay stuck at "running" with a live ticking clock.
+  const scope = useChatRuntimeScope();
   const childStatus = useSpawnedChildPaneStatus(event.childSessionId);
-  const status = spawnedChildCardStatus(event, childStatus);
+  const status = resolveSubagentDisplayStatus({
+    status: spawnedChildCardStatus(event, childStatus) as "running" | "completed" | "failed" | "stopped",
+    standby: event.standby,
+    childSessionId: event.childSessionId,
+    childMachineName: event.childMachineName,
+    childStatus,
+    runtimeAlive: scope.runtimeAlive,
+    machineRests: scope.machineRests,
+    computerGone: scope.computerGone,
+  });
   const isRunning = status === "running";
-  const statusWord = isRunning ? "running" : status === "completed" ? "done" : status;
+  const statusWord = SUBAGENT_CARD_STATUS_WORD[status];
   const liveMs = useLiveDurationMs(event.startedAt, isRunning);
-  const elapsed = formatSubagentDurationMs(liveMs);
+  const frozenMs = !isRunning && event.updatedAt
+    ? Math.max(0, Date.parse(event.updatedAt) - Date.parse(event.startedAt))
+    : null;
+  const elapsed = isRunning
+    ? formatSubagentDurationMs(liveMs)
+    : status === "standby"
+      ? null
+      : frozenMs != null && Number.isFinite(frozenMs) && frozenMs > 0
+        ? formatSubagentDurationMs(frozenMs)
+        : null;
 
   const workflowName = event.workflowName?.trim() || null;
   // A workflow card is named by the run's `meta.name`; a spawned chat prefers
@@ -652,14 +685,18 @@ function subagentCardGridCellClass(index: number, count: number): string {
 export function subagentStatusTally(members: readonly { event: { status: SubagentCardStatus } }[]): {
   total: number;
   running: number;
+  standby: number;
+  paused: number;
   completed: number;
   failed: number;
   stopped: number;
 } {
-  const counts = { total: members.length, running: 0, completed: 0, failed: 0, stopped: 0 };
+  const counts = { total: members.length, running: 0, standby: 0, paused: 0, completed: 0, failed: 0, stopped: 0 };
   for (const member of members) {
     const status = member.event.status;
     if (status === "running") counts.running += 1;
+    else if (status === "standby") counts.standby += 1;
+    else if (status === "paused") counts.paused += 1;
     else if (status === "failed") counts.failed += 1;
     else if (status === "stopped") counts.stopped += 1;
     else counts.completed += 1;
@@ -672,6 +709,12 @@ export function subagentStatusParts(counts: ReturnType<typeof subagentStatusTall
   return [
     counts.running > 0
       ? { key: "running", text: `${counts.running} running`, className: SUBAGENT_STATUS_WORD_TONE.running }
+      : null,
+    counts.standby > 0
+      ? { key: "standby", text: `${counts.standby} standing by`, className: SUBAGENT_STATUS_WORD_TONE.standby }
+      : null,
+    counts.paused > 0
+      ? { key: "paused", text: `${counts.paused} paused`, className: SUBAGENT_STATUS_WORD_TONE.paused }
       : null,
     counts.completed > 0 ? { key: "done", text: `${counts.completed} done`, className: "text-fg/45" } : null,
     counts.failed > 0 ? { key: "failed", text: `${counts.failed} failed`, className: "text-rose-300/80" } : null,
@@ -707,15 +750,30 @@ export function SubagentRunHeader({
     }),
     [members],
   );
+  const scope = useChatRuntimeScope();
   const childStatuses = useSpawnedChildPaneStatuses(spawnedChildIds);
   const counts = subagentStatusTally(members.map((member) => {
-    const id = member.event.childSessionId?.trim();
-    if (!id) return member;
-    return { event: { status: spawnedChildCardStatus(member.event, childStatuses.get(id)) } };
+    const id = member.event.childSessionId?.trim() || null;
+    const childStatus = id ? childStatuses.get(id) : undefined;
+    const base = id ? spawnedChildCardStatus(member.event, childStatus) : member.event.status;
+    const resolved = member.event.type === "subagent_spawn_anchor"
+      ? resolveSubagentDisplayStatus({
+          status: base as "running" | "completed" | "failed" | "stopped",
+          standby: member.event.standby,
+          childSessionId: id,
+          childMachineName: member.event.childMachineName,
+          childStatus,
+          runtimeAlive: scope.runtimeAlive,
+          machineRests: scope.machineRests,
+          computerGone: scope.computerGone,
+        })
+      : base;
+    return { event: { status: resolved } };
   }));
   const parts = subagentStatusParts(counts);
   const hasRunning = counts.running > 0;
   const hasFailed = counts.failed > 0;
+  const hasPassiveOnly = !hasRunning && !hasFailed && counts.completed === 0 && counts.stopped === 0 && (counts.standby > 0 || counts.paused > 0);
 
   const content = (
     <>
@@ -727,9 +785,11 @@ export function SubagentRunHeader({
             ? "bg-[color:var(--color-accent-bright,#C4B5FD)] motion-safe:animate-pulse"
             : hasFailed
               ? "bg-rose-400/80"
-              : counts.stopped > 0 && counts.completed === 0
-                ? "bg-amber-400/70"
-                : "bg-emerald-400/70",
+              : hasPassiveOnly
+                ? "bg-fg/35"
+                : counts.stopped > 0 && counts.completed === 0
+                  ? "bg-amber-400/70"
+                  : "bg-emerald-400/70",
         )}
       />
       <span className={cn("min-w-0 truncate", SUBAGENT_RUN_HEADER_TEXT)}>

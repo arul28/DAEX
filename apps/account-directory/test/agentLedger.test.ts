@@ -7,7 +7,7 @@ import {
   isAccountLedgerRequest,
   type AccountLedgerEnv,
 } from "../src/agentLedger/routes";
-import { AGENT_LEDGER_MAX_ENTRIES_PER_SESSION, AGENT_LEDGER_RETENTION_DAYS } from "../../desktop/src/shared/agentLedger";
+import { AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY, AGENT_LEDGER_RETENTION_DAYS, AGENT_LEDGER_SESSION_WINDOW_MS } from "../../desktop/src/shared/agentLedger";
 import type { CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 import { sqliteD1 } from "./sqliteD1";
@@ -43,6 +43,49 @@ async function authedRequest(
 }
 
 describe("agent feedback ledger Worker routes", () => {
+  it("scopes owner resolution to existing reports across retries, recurrence and reopen", async () => {
+    const { env } = makeLedgerEnv();
+    const userId = "user_alpha";
+    const owner = (action: string, fields = {}) => handleOwnerLedger(env, { action, ...fields }, NOW);
+    const pull = async (fields = {}) => (await (await owner("pull", fields)).json() as { entries: unknown[] }).entries;
+    const upload = async (sessionId: string, updatedAt: number, status = "open") => {
+      const request = await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: { entries: [{
+          sessionId, updatedAt, key: "lost-row", status, source: "agent_friction",
+          category: "sync", severity: "annoying", surface: "Work", summary: "Missing chat",
+        }] },
+      });
+      expect((await handleAccountLedgerRequest(request, env, NOW)).status).toBe(200);
+    };
+    await owner("set_account", { userId, enabled: true });
+    await upload("old", NOW - 3, "resolved");
+    await upload("old", NOW - 2);
+    expect(await pull()).toMatchObject([{ status: "open" }]);
+    for (const fields of [{}, { keys: [], entries: [] }, { keys: ["!!!"], before: NOW }, { before: "invalid" }]) {
+      expect((await owner("resolve", fields)).status).toBe(400);
+    }
+    expect(await (await owner("resolve", { keys: ["Lost Row"], note: "fixed" })).json())
+      .toEqual({ ok: true, updated: 1, status: "resolved" });
+    expect(await pull({ status: "resolved" })).toMatchObject([{ updatedAt: NOW - 2 }]);
+    await upload("old", NOW - 1);
+    await upload("new", NOW);
+    expect(await pull()).toMatchObject([{ sessionId: "new", status: "open" }]);
+    const resolved = { sessionId: "old", updatedAt: NOW - 1, resolvedAt: NOW, resolvedNote: "fixed" };
+    expect(await pull({ includeResolved: true })).toMatchObject([{ sessionId: "new" }, resolved]);
+    expect(await pull({ status: "resolved" })).toMatchObject([resolved]);
+
+    const entries = [{ userId, sessionId: "old", key: "lost-row" }];
+    expect(await (await owner("resolve", { entries, reopen: true })).json())
+      .toEqual({ ok: true, updated: 1, status: "open" });
+    await upload("old", NOW - 1, "resolved");
+    expect(await pull()).toMatchObject([{ sessionId: "new" }, { status: "open", resolvedAt: null, resolvedNote: null }]);
+    await owner("resolve", { entries });
+    expect(await pull()).toMatchObject([{ sessionId: "new" }]);
+    await owner("resolve", { before: new Date(NOW).toISOString(), reopen: true });
+    expect(await pull()).toHaveLength(2);
+  });
+
   it("matches only the account ledger paths and rejects browser origins", async () => {
     expect(isAccountLedgerRequest(new URL(`${ORIGIN}/account/ledger/status`))).toBe(true);
     expect(isAccountLedgerRequest(new URL(`${ORIGIN}/account/ledger/entries`))).toBe(true);
@@ -250,7 +293,7 @@ describe("agent feedback ledger Worker routes", () => {
     const userId = "user_cap789";
     await handleOwnerLedger(env, { action: "set_account", userId, enabled: true }, NOW);
 
-    const overflowBatch = Array.from({ length: AGENT_LEDGER_MAX_ENTRIES_PER_SESSION + 3 }, (_, i) => ({
+    const overflowBatch = Array.from({ length: AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY + 3 }, (_, i) => ({
       sessionId: "sess-cap",
       key: `item-${i}`,
       category: "cli" as const,
@@ -269,8 +312,30 @@ describe("agent feedback ledger Worker routes", () => {
       NOW,
     );
     const body = await res.json() as { accepted: number; ignored: number };
-    expect(body.accepted).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
+    expect(body.accepted).toBe(AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY);
     expect(body.ignored).toBe(3);
+
+    // A scout keeps one chat for good: the next day it can add new entries again.
+    const nextDay = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", userId, {
+        method: "POST",
+        body: { entries: [{ ...overflowBatch[0]!, key: "next-day" }] },
+      }),
+      env,
+      NOW + AGENT_LEDGER_SESSION_WINDOW_MS,
+    );
+    expect(await nextDay.json()).toMatchObject({ accepted: 1, ignored: 0 });
+
+    // Newest first counts the same, and a late note from a quieter day still goes in.
+    await handleOwnerLedger(env, { action: "set_account", userId: "user_backwards", enabled: true }, NOW);
+    const backwards = overflowBatch.map((entry, i) => ({ ...entry, firstSeenAt: NOW - i * 1000 }));
+    const late = { ...overflowBatch[0]!, key: "late", firstSeenAt: NOW - 2 * AGENT_LEDGER_SESSION_WINDOW_MS };
+    const outOfOrder = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", "user_backwards", { method: "POST", body: { entries: [...backwards, late] } }),
+      env,
+      NOW,
+    );
+    expect(await outOfOrder.json()).toMatchObject({ accepted: AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY + 1, ignored: 3 });
 
     // Account mismatch guard on POST and DELETE prevents cross-account writes/deletes
     const mismatchPost = await handleAccountLedgerRequest(
@@ -297,9 +362,9 @@ describe("agent feedback ledger Worker routes", () => {
       env,
       NOW,
     );
-    expect(await delRes.json()).toEqual({ ok: true, deleted: AGENT_LEDGER_MAX_ENTRIES_PER_SESSION, clearGeneration: 1 });
+    expect(await delRes.json()).toEqual({ ok: true, deleted: AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY + 1, clearGeneration: 1 });
     expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(1);
-    expect(sqlite.rows("select count from agent_feedback_ledger_days where user_id = ?", userId)[0]?.count).toBe(AGENT_LEDGER_MAX_ENTRIES_PER_SESSION);
+    expect(sqlite.rows("select count from agent_feedback_ledger_days where user_id = ?", userId)[0]?.count).toBe(AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY);
 
     const staleGenRes = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userId, {

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Load the real project handler during collection. Its first Vite transform
 // otherwise runs inside the first scoped RPC's five-second test deadline.
 import "./adeRpcServer";
+import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
+import { createSearchService } from "../../desktop/src/main/services/search/searchService";
 import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
 import {
   createMultiProjectRpcRequestHandler,
@@ -12,6 +14,7 @@ import {
   rearmMachineTimersAfterWake,
 } from "./multiProjectRpcServer";
 import * as gitModule from "../../desktop/src/main/services/git/git";
+import * as projectRoots from "./services/projects/projectRoots";
 import { ProjectRegistry } from "./services/projects/projectRegistry";
 import { ProjectScopeRegistry } from "./services/projects/projectScope";
 import { JsonRpcErrorCode } from "./jsonrpc";
@@ -158,6 +161,108 @@ function makeRuntime(label: string) {
 }
 
 describe("multi-project RPC server", () => {
+  it("searches closed project indexes from Home without booting either project or mixing equal PR ids", async () => {
+    const { root, registry, projectRoot } = createRegistry();
+    // TMPDIR can itself be inside a managed worktree. Never follow it up to
+    // the real owner's search index when seeding the two test projects.
+    vi.spyOn(projectRoots, "normalizeProjectRootPath").mockImplementation(projectRoots.realpathIfExists);
+    const other = path.join(root, "other");
+    fs.mkdirSync(other);
+    const a = registry.add(projectRoot);
+    const b = registry.add(other);
+    expect([a.rootPath, b.rootPath]).toEqual([projectRoot, fs.realpathSync.native(other)]);
+    const scopeRegistry = new ProjectScopeRegistry(registry);
+    const boot = vi.spyOn(scopeRegistry, "get").mockRejectedValue(new Error("search attempted to start a project"));
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry });
+    try {
+      for (const record of [a, b]) {
+        const layout = resolveAdeLayout(record.rootPath);
+        expect(layout.cacheDir.startsWith(record.rootPath + path.sep)).toBe(true);
+        const search = createSearchService({
+          cacheDir: layout.cacheDir, transcriptsDir: layout.transcriptsDir, chatTranscriptsDir: layout.chatTranscriptsDir,
+          sessions: { list: async () => [] },
+          files: { quickOpen: async () => [{ path: "src/checkout.ts" }], searchText: async () => [] },
+          artifacts: { list: () => [{ id: "proof1", title: "Checkout flow", description: null, createdAt: null }] },
+          automations: { listRules: () => [{ id: "rule1", name: "Verify checkout" }], listRuns: () => [] },
+          prs: { listAll: () => [{
+            id: "same", githubPrNumber: 421, title: "Restore checkout", repoOwner: "example", repoName: record.displayName,
+            githubUrl: `https://github.com/example/${record.displayName}/pull/421`, updatedAt: "2026-05-01T00:00:00Z",
+          } as never] },
+        });
+        try {
+          search.notifyPrChanged("same");
+          search.notifyLaneActivity("primary");
+          await search.processPendingNow();
+        } finally {
+          search.dispose();
+        }
+      }
+      const identify = (identity: Record<string, string>) => handler({
+        jsonrpc: "2.0", id: 1, method: "ade/initialize",
+        params: { clientInfo: { name: DESKTOP_CLIENT_NAMES.local }, identity },
+      });
+      const page = async (args: Record<string, unknown>) => (await handler({
+        jsonrpc: "2.0", id: 2, method: "ade/actions/call",
+        params: { projectId: a.projectId, name: "run_ade_action", arguments: { domain: "search", action: "query", args: { ...args, allProjects: true } } },
+      }) as { result: { results: Array<{ projectId: string; kind: string }>; nextCursor: string | null } }).result;
+      const query = async (args: Record<string, unknown>) => (await page(args)).results;
+      // A client name and a requested role cannot lift the runtime ceiling
+      // or the restrictions on a session-bound caller, even for cold reads.
+      vi.stubEnv("ADE_DEFAULT_ROLE", "agent");
+      await identify({ role: "cto" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
+      await identify({ role: "cto", chatSessionId: "agent-chat" });
+      await expect(query({ query: "#421" })).rejects.toThrow(/authorized desktop/);
+      await identify({ role: "cto" });
+      const both = await query({ query: "#421", paletteSource: "index" });
+      expect(await query({ query: "#421", paletteSource: "live" })).toEqual([]);
+      expect(both.map((hit) => hit.projectId)).toEqual([a.projectId, b.projectId]);
+      const filtered = await query({ query: "kind:pr checkout", projectFilter: "other" });
+      expect(filtered).toMatchObject([{ projectId: b.projectId, kind: "pr" }]);
+      expect(await query({ query: "kind:project other" })).toMatchObject([{ projectId: b.projectId, kind: "project" }]);
+      const snapshots = await query({ query: "checkout", projectFilter: "other", paletteSource: "index" });
+      expect(snapshots.map((hit) => hit.kind).sort()).toEqual(["artifact", "automation", "file", "pr"]);
+      expect(snapshots.every((hit) => hit.projectId === b.projectId)).toBe(true);
+      const first = await page({ query: "checkout", projectFilter: "other", limit: 2 });
+      expect(first.nextCursor).toBeTruthy();
+      const second = await page({ query: "checkout", projectFilter: "other", limit: 2, cursor: first.nextCursor });
+      expect([...first.results, ...second.results]).toEqual(snapshots);
+      expect(second.nextCursor).toBeNull();
+      expect(boot).not.toHaveBeenCalled();
+
+      // With one runtime ready, the second pass must call only live services
+      // in that project. A file result must keep the matched line and owner.
+      const layout = resolveAdeLayout(b.rootPath);
+      const service = createSearchService({
+        cacheDir: layout.cacheDir, transcriptsDir: layout.transcriptsDir, chatTranscriptsDir: layout.chatTranscriptsDir,
+        sessions: { list: async () => [] },
+        files: {
+          quickOpen: async () => [],
+          searchText: async () => [{ path: "src/checkout.ts", line: 18, column: 3, preview: "restoreCheckout()" }],
+        },
+      });
+      try {
+        const ready = { registryProjectId: b.projectId, record: b, runtime: { ...makeRuntime("other"), searchService: service } } as never;
+        vi.spyOn(scopeRegistry, "getIfReady").mockImplementation((id) => id === b.projectId ? ready : null);
+        boot.mockImplementation(async (id) => {
+          if (id !== b.projectId) throw new Error("woke the cold project");
+          return ready;
+        });
+        expect(await query({ query: "kind:file checkout", paletteSource: "live" })).toMatchObject([
+          { projectId: b.projectId, kind: "file", id: "file:src/checkout.ts:18" },
+        ]);
+        expect(boot).toHaveBeenCalledTimes(1);
+      } finally {
+        service.dispose();
+      }
+    } finally {
+      handler.dispose();
+      await scopeRegistry.disposeAll();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses an unscoped disconnect, even with a failing project, and disconnects nothing", async () => {
     const { root, registry, projectRoot } = createRegistry();
     const projectA = registry.add(projectRoot);
@@ -498,68 +603,23 @@ describe("multi-project RPC server", () => {
     }
   });
 
-  it("rejects cto-only account actions for a session-bound caller under a cto runtime", async () => {
+  it.each([
+    ["for a session-bound caller under a cto runtime", "cto", { identity: { callerId: "chat-1", role: "cto", chatSessionId: "chat-1" } }],
+    ["when the caller sends no identity", undefined, {}],
+  ] as const)("rejects cto-only account actions %s", async (_name, defaultRole, params) => {
     const { registry } = createRegistry();
     const accountAuthService = makeAccountAuthServiceMock();
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    process.env.ADE_DEFAULT_ROLE = "cto";
+    restoreEnvVar("ADE_DEFAULT_ROLE", defaultRole);
     try {
       const handler = createMultiProjectRpcRequestHandler({
         serverVersion: "test",
         projectRegistry: registry,
         accountAuthService,
       });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {
-          identity: {
-            callerId: "chat-1",
-            role: "cto",
-            chatSessionId: "chat-1",
-          },
-        },
-      });
+      await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params });
       await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
-      ).rejects.toThrow(/requires the cto role/);
-      expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
-      handler.dispose();
-    } finally {
-      restoreEnvVar("ADE_DEFAULT_ROLE", previousDefaultRole);
-    }
-  });
-
-  it("rejects cto-only account actions when the caller sends no identity", async () => {
-    const { registry } = createRegistry();
-    const accountAuthService = makeAccountAuthServiceMock();
-    const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
-    delete process.env.ADE_DEFAULT_ROLE;
-    try {
-      const handler = createMultiProjectRpcRequestHandler({
-        serverVersion: "test",
-        projectRegistry: registry,
-        accountAuthService,
-      });
-      await handler({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "ade/initialize",
-        params: {},
-      });
-      await expect(
-        handler({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "account.call",
-          params: { action: "getToken" },
-        }),
+        handler({ jsonrpc: "2.0", id: 2, method: "account.call", params: { action: "getToken" } }),
       ).rejects.toThrow(/requires the cto role/);
       expect(accountAuthService.getAccessToken).not.toHaveBeenCalled();
       handler.dispose();
@@ -712,22 +772,21 @@ describe("multi-project RPC server", () => {
   });
 
   it("routes a scout's own commands to the bots scope that is up, and no one else's", async () => {
-    // A scout's chat carries the bots scope's folder as its project root. That
-    // folder must never become a project, and its id must not open the scope
-    // to any caller that is not a chat living there.
+    // A scout's chat carries the bots scope's folder as its project root: it must never become
+    // a project, and its id must not open the scope to a caller that is not a chat living there.
     vi.stubEnv("ADE_DEFAULT_ROLE", "agent");
     vi.stubEnv("ADE_CHAT_SESSION_ID", "");
     const { root, registry } = createRegistry();
     const botsRoot = path.join(root, "home", "bots", "state");
     fs.mkdirSync(botsRoot, { recursive: true });
     const alias = path.join(root, "bots-alias");
-    fs.symlinkSync(botsRoot, alias);
+    fs.symlinkSync(botsRoot, alias, process.platform === "win32" ? "junction" : "dir");
     const botsRuntime = makeRuntime("bots");
     botsRuntime.sessionService.get.mockImplementation(((id: string) => (id === "scout-chat" ? { id, laneId: "bots-lane" } : null)) as never);
     const getStatus = vi.fn(async () => ({ supported: true }));
     const startStream = vi.fn(async (args: { laneId: string }) => ({ laneId: args.laneId, running: true }));
-    const start = vi.fn(async () => ({ supported: true }));
-    (botsRuntime as Record<string, unknown>).macDesktopService = { getStatus, startStream, start };
+    const [start, startSession] = [vi.fn(async () => ({ supported: true })), vi.fn(async () => ({ sessionId: "oauth-1" }))];
+    Object.assign(botsRuntime, { macDesktopService: { getStatus, startStream, start }, linearOAuthService: { startSession, getSession: vi.fn() } });
     let booted: unknown = botsRuntime;
     const hostedScout = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const botsScopeRuntime = {
@@ -768,30 +827,35 @@ describe("multi-project RPC server", () => {
     expect(botsRuntime.laneService.list).not.toHaveBeenCalled();
 
     // A chat that does not live there, a chatless agent shell and another machine's agents are refused.
+    const denied = (handler: typeof scout, request: Parameters<typeof scout>[0]) =>
+      expect(handler(request)).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
     const outsider = await connect({ callerId: "project-chat", role: "agent", chatSessionId: "project-chat" });
-    await expect(outsider(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(outsider, action("mac_desktop", "getStatus"));
     const shell = await connect({ callerId: "ade-cli:1", role: "agent" });
-    await expect(shell(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(shell, action("mac_desktop", "getStatus"));
     const remote = await connect({ callerId: "scout-chat", role: "agent", chatSessionId: "scout-chat" }, AGENT_REMOTE_CLIENT_NAME);
     await expect(remote(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
     expect(getStatus).toHaveBeenCalledTimes(1);
 
-    // The person's own client may watch a scout's screen and stop it, and nothing else there.
+    // The person's own app uses a scout's screen and take-overs as a project chat's, and nothing else there.
     vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
-    const person = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop");
+    const person = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.local);
     await expect(person(action("mac_desktop", "getStatus"))).resolves.toBeTruthy();
     expect(getStatus).toHaveBeenCalledTimes(2);
-    await expect(person(action("chat", "listSessions"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(person, action("chat", "listSessions"));
     await expect(person(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
-    // Not a screen of a scout living here, not the scout's own acts, and never a remote brain.
-    await expect(person(action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" })))
-      .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    // The person's DAEX on another of their computers, over its paired link, watches the same way.
-    const laptop = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop", "laptop-device");
+    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).resolves.toBeTruthy();
+    // A connect card in a scout's chat signs in there, as in a project chat.
+    await expect(person(action("linear_oauth", "startSession"))).resolves.toMatchObject({ result: { sessionId: "oauth-1" } });
+    // Not a screen of a scout living elsewhere, nor a take-over or a card of a chat that is not a scout's here.
+    for (const call of [action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" }), action("mac_desktop", "start"), action("work_tools", "takeOver", { chatSessionId: "project-chat", kind: "screen" }), action("passwords", "answerLoginWithSaved", { sessionId: "project-chat" })]) await denied(person, call);
+    // The person's DAEX on another of their computers, over its paired link, does the same.
+    const laptop = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.remote, "laptop-device");
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
-    expect(startStream).toHaveBeenCalledTimes(2);
-    expect(start).not.toHaveBeenCalled();
+    // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
+    const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
+    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession")]) await denied(chatless, call);
+    expect([startStream, start, startSession].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
 
@@ -803,14 +867,13 @@ describe("multi-project RPC server", () => {
     botsRuntime.eventBuffer.push({ timestamp: "t", category: "runtime", payload: { type: "chat_event", sessionId: "scout-chat" } } as never);
     botsRuntime.eventBuffer.push({ timestamp: "t", category: "runtime", payload: { type: "mac_desktop_event", event: { laneId: hostedScout } } } as never);
     expect(notifications.map((entry) => ((entry.params as { event: { payload: { type: string } } }).event.payload.type))).toEqual(["mac_desktop_event"]);
-    await expect(scout({ jsonrpc: "2.0", id: 5, method: "runtimeEvents.subscribe", params: { projectId: BOTS_SCOPE_PROJECT_ID } }))
-      .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(scout, { jsonrpc: "2.0", id: 5, method: "runtimeEvents.subscribe", params: { projectId: BOTS_SCOPE_PROJECT_ID } });
 
     // With no scout here the scope is not booted for the call.
     booted = null;
     await expect(scout(action("mac_desktop", "getStatus"))).rejects.toThrow(/lives on this computer/);
     expect(scopeRegistry.get).not.toHaveBeenCalled();
-    for (const handler of [scout, outsider, shell, remote, person, brain, laptop]) handler.dispose();
+    for (const handler of [scout, outsider, shell, remote, person, chatless, brain, laptop]) handler.dispose();
   });
 
   it("does not register a subscription for a connection that closed mid-setup", async () => {
@@ -1365,6 +1428,32 @@ describe("machine.updateAndRestart", () => {
     }
   });
 
+  it("machine.diagnostics gates on cto role, blocks agents/remote brains, and returns a bounded report", async () => {
+    const prev = process.env.ADE_DEFAULT_ROLE;
+    process.env.ADE_DEFAULT_ROLE = "cto";
+    const mk = () => createMultiProjectRpcRequestHandler({ serverVersion: "1.2.151-beta.3", projectRegistry: createRegistry().registry });
+    const req = (id: number, params: Record<string, unknown> = {}) => ({ jsonrpc: "2.0" as const, id, method: "machine.diagnostics", params });
+    try {
+      for (const initParams of [
+        { identity: { role: "agent" } },
+        { identity: { role: "cto", runId: "run-1" } },
+        { clientInfo: { name: "ade-cto-remote", version: "test" }, identity: { role: "cto" } },
+      ]) {
+        const denied = mk();
+        await denied({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: initParams });
+        await expect(denied(req(10))).rejects.toThrow(/requires the cto role/);
+        denied.dispose();
+      }
+      const cto = mk();
+      await initialize(cto, "cto");
+      const res = await cto(req(12, { surface: "remote_test", maxBytes: 16 * 1024 })) as { report: string; appVersion: string };
+      expect(res.appVersion).toBe("1.2.151-beta.3");
+      expect(res.report).toContain("# DAEX diagnostic report");
+      expect(Buffer.byteLength(res.report, "utf8")).toBeLessThanOrEqual(16 * 1024);
+      cto.dispose();
+    } finally { restoreEnvVar("ADE_DEFAULT_ROLE", prev); }
+  });
+
   it("runs once when two callers overlap, and hands both the same result", async () => {
     const previousDefaultRole = process.env.ADE_DEFAULT_ROLE;
     process.env.ADE_DEFAULT_ROLE = "cto";
@@ -1524,6 +1613,7 @@ describe("calls from another machine's agents", () => {
     peerDeviceId: string | null;
     initialize?: Record<string, unknown>;
     crossScopeChats?: Parameters<typeof createMultiProjectRpcRequestHandler>[0]["crossScopeChats"];
+    bridgeCall?: ReturnType<typeof vi.fn>;
   }) {
     const { projectRoot, registry } = createRegistry();
     const project = registry.add(projectRoot);
@@ -1539,8 +1629,10 @@ describe("calls from another machine's agents", () => {
         truncated: false,
       })),
     };
+    const scope = async () => ({ registryProjectId: project.projectId, record: project, runtime, dispose: vi.fn() });
     const scopeRegistry = {
-      get: vi.fn(async () => ({ registryProjectId: project.projectId, record: project, runtime, dispose: vi.fn() })),
+      get: vi.fn(scope),
+      getIfBooted: vi.fn(scope),
       dispose: vi.fn(),
       disposeAll: vi.fn(),
     } as unknown as ProjectScopeRegistry;
@@ -1549,7 +1641,7 @@ describe("calls from another machine's agents", () => {
       projectRegistry: registry,
       scopeRegistry,
       peerDeviceId: options.peerDeviceId,
-      agentMachineBridge: { call: vi.fn(), listMachines: vi.fn() },
+      agentMachineBridge: { call: (options.bridgeCall ?? vi.fn()) as never, listMachines: vi.fn() },
       crossScopeChats: options.crossScopeChats ?? null,
       getAccountUserId: () => "user-1",
     });
@@ -1572,6 +1664,32 @@ describe("calls from another machine's agents", () => {
     });
     return { handler, init, runtime, readTranscript, project };
   }
+
+  it("checks clone parents on the paired target and registers a matching checkout without replacing it", async () => {
+    const { root, registry, projectRoot } = createRegistry();
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, peerDeviceId: "device-a" });
+    try {
+      await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: AGENT_REMOTE_INIT });
+      const clone = (cloneDir: unknown) => handler({
+        jsonrpc: "2.0", id: 1, method: "machines.cloneForAgent", params: { originUrl: "https://github.com/example/project", cloneDir },
+      });
+      await expect(clone("relative")).rejects.toThrow(/full folder path/);
+      await expect(clone(42)).rejects.toThrow(/cloneDir/);
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      const git = (...args: string[]) => gitModule.runGitOrThrow(args, { cwd: projectRoot, timeoutMs: 10_000 });
+      await git("init", "-b", "main");
+      await git("remote", "add", "origin", "git@github.com:example/project.git");
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      fs.writeFileSync(path.join(projectRoot, "README.md"), "project");
+      await git("add", "README.md");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "initial");
+      await expect(clone(root)).resolves.toMatchObject({ rootPath: projectRoot });
+      expect(registry.list()).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("attributes each call to its own chat on the paired machine, and ignores the claim from anyone else", async () => {
     const remote = makeTarget({ peerDeviceId: "device-a" });
@@ -1596,6 +1714,44 @@ describe("calls from another machine's agents", () => {
     const desktopCallers = desktop.runtime.agentChatService.getSessionSummary.mock.calls.map((call) => call[0]);
     expect(desktopCallers.some((caller) => String(caller).startsWith("remote:"))).toBe(false);
     desktop.handler.dispose();
+  });
+
+  it("routes history writes only from this desktop, even if a paired client claims its name", async () => {
+    for (const [peerDeviceId, chatSessionId] of [[null, null], ["device-a", null], [null, "agent-1"]] as const) {
+      const target = makeTarget({
+        peerDeviceId, initialize: { clientName: DESKTOP_CLIENT_NAMES.local, identity: { role: "cto", chatSessionId } },
+      });
+      await target.init;
+      for (const name of ["importT3History", "forkT3History"] as const) {
+        const run = target.runtime.agentChatService[name] = vi.fn(async () => name);
+        const call = target.handler({
+          jsonrpc: "2.0", id: 1, method: `desktop.${name}`, params: { projectId: target.project.projectId, histories: [], fork: {} },
+        });
+        if (peerDeviceId || chatSessionId) await expect(call).rejects.toThrow(/local desktop/);
+        else await expect(call).resolves.toBe(name);
+        expect(run).toHaveBeenCalledTimes(peerDeviceId || chatSessionId ? 0 : 1);
+      }
+      target.handler.dispose();
+    }
+  });
+
+  it("maps only the paired caller's own wait to its remote chat identity", async () => {
+    const remote = makeTarget({ peerDeviceId: "device-a" });
+    const armWait = vi.fn(async (args: Record<string, unknown>) => ({ id: "wait", ...args }));
+    remote.runtime.agentChatService.armWait = armWait;
+    await remote.init;
+    const arm = (callerSessionId: string) => remote.handler({
+      jsonrpc: "2.0", id: 1, method: "ade/actions/call",
+      params: {
+        projectId: remote.project.projectId,
+        remoteCaller: { chatSessionId: "chat-1" },
+        name: "run_ade_action",
+        arguments: { domain: "chat", action: "armWait", args: { targetSessionIds: ["child"], callerSessionId } },
+      },
+    });
+    await arm("chat-1");
+    await expect(arm("other")).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidParams });
+    expect(armWait.mock.calls.map(([args]) => args.callerSessionId)).toEqual(["remote:device-a:chat-1"]);
   });
 
   it("makes a remote caller the parent of the child it starts here, keeps its token, and refuses any other parent", async () => {
@@ -1652,6 +1808,61 @@ describe("calls from another machine's agents", () => {
     await expect(local.readTranscript("chat-1", 1)).rejects.toThrow(/must arrive over a paired connection/);
     expect(local.runtime.agentChatService.getChatTranscript).not.toHaveBeenCalled();
     local.handler.dispose();
+  });
+
+  it("deletes a chat's code on another machine by its id as that chat, and only for it, a chat above it, or the person", async () => {
+    const laneId = "remote-work-0a1b2c3d4e5f";
+    const parents: Record<string, string> = { below: "child", child: "middle", middle: "coordinator" };
+    const bridgeCall = vi.fn(async (_input: Record<string, unknown>) => ({ machine: { machineKey: "m-2", name: "Mac mini" }, project: null, result: null }));
+    const ask = async (identity: Record<string, unknown>, args: Record<string, unknown>) => {
+      const home = makeTarget({ peerDeviceId: null, initialize: { clientName: "ade-cli:1", identity }, bridgeCall });
+      home.runtime.agentChatService.findRemoteWorkCopyOwner = vi.fn(async (id: string) =>
+        id === laneId ? { sessionId: "child", machineKey: "m-2", machineName: "Mac mini" } : null);
+      home.runtime.agentChatService.getChatParentSessionId = vi.fn((id: string) => parents[id] ?? null);
+      home.runtime.agentChatService.permissionLevelOf = vi.fn(() => null);
+      home.runtime.agentChatService.remoteTurnIdOf = vi.fn(() => null);
+      await home.init;
+      try {
+        await home.handler({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "machines.call",
+          params: {
+            machine: "Mac mini",
+            scope: { kind: "anyProject" },
+            request: { method: "ade/actions/call", params: { name: "delete_remote_work_copy", arguments: args } },
+          },
+        });
+      } finally {
+        home.handler.dispose();
+      }
+    };
+
+    for (const identity of [
+      { role: "agent", chatSessionId: "child" },
+      { role: "agent", chatSessionId: "coordinator" },
+      { role: "cto" },
+    ]) {
+      bridgeCall.mockClear();
+      await ask(identity, { laneId });
+      // Sent as the owner's own release, so an older machine there deletes that chat's copy and no other.
+      expect(bridgeCall.mock.calls[0]?.[0]).toMatchObject({
+        caller: { chatSessionId: "child" },
+        params: { name: "release_remote_work_copy", arguments: { laneId, keepUnsynced: true } },
+      });
+    }
+
+    bridgeCall.mockClear();
+    for (const identity of [
+      { role: "agent", chatSessionId: "stranger" },
+      { role: "agent", chatSessionId: "below" },
+      { role: "agent", runId: "run-1" },
+    ]) {
+      await expect(ask(identity, { laneId, force: true })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    }
+    // An id no chat here owns is never passed on: the machine there would delete the asker's own copy.
+    await expect(ask({ role: "agent", chatSessionId: "coordinator" }, { laneId: "remote-work-ffffffffffff" })).rejects.toThrow(/No chat open on this computer/);
+    expect(bridgeCall).not.toHaveBeenCalled();
   });
 
   it("does not relay a request that came from another machine on to a third", async () => {

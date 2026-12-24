@@ -51,11 +51,15 @@ export function HelpHint({
   }, []);
   useEffect(() => {
     if (!open) return undefined;
+    // Escape closes the text only, never the dialog around it, so this runs
+    // before a dialog's own capture listener on the document.
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open]);
 
   return (

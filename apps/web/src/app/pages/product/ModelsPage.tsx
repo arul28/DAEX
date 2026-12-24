@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
-import { ArrowRight, Bot, Gift, KeyRound, Layers, UserRound } from "lucide-react";
+import { ArrowRight, Bot, Gauge, Gift, KeyRound, Layers, RefreshCw, UserRound } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useDocumentTitle } from "../../../lib/useDocumentTitle";
 import { Container, Sheet } from "../../../components/dx/Section";
 import { Reveal } from "../../../components/dx/Reveal";
 import { cn } from "../../../lib/cn";
+import { FREE_MODEL_LOGOS, FREE_MODELS } from "../../../lib/freeModels";
 import { AGENTS, MODEL_SOURCES, OPENCODE_PROVIDERS, ProviderMark, providerById, type Provider } from "../../../components/home/providers";
 import { BRAND } from "../../../../../desktop/src/shared/brand";
 import { DownloadCtas, DownloadFinal, PHONE, PRODUCT } from "./common";
@@ -46,7 +47,7 @@ function Stats() {
   const stats: Array<{ to: number; suffix: string; label: ReactNode; Icon: typeof Bot }> = [
     { to: 13, suffix: "", label: "coding agents", Icon: Bot },
     { to: 200, suffix: "+", label: "model providers", Icon: Layers },
-    { to: FREE.length, suffix: "", label: <><span className="dx-free">Free</span> Models</>, Icon: Gift },
+    { to: FREE_MODELS.length, suffix: "", label: <><span className="dx-free">Free</span> Models</>, Icon: Gift },
   ];
   return (
     <Container>
@@ -67,32 +68,42 @@ function Stats() {
   );
 }
 
-const FREE = [
-  { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", context: "128K context", note: "The newest DeepSeek Flash, and where new free chats start." },
-  { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "128K context", note: "Built-in coding model ready the second you open DAEX." },
+/** The free section's three facts, beside the real picker capture. */
+const FREE_FACTS: Array<{ title: string; line: string; Icon: typeof Bot }> = [
+  { title: "A fresh allowance every day", line: "One bar for every free model.", Icon: RefreshCw },
+  { title: "Cheaper models last longer", line: "GLM and DeepSeek use the least.", Icon: Gauge },
+  { title: "Free to use", line: "Available in the US, Canada, the UK and Australia.", Icon: Gift },
 ];
 
-/** Clean editorial cards for the built-in Free Models (no fake app picker chrome). */
-function FreeModelsGrid() {
+function FreeModelList() {
   const mounted = useMounted();
   return (
-    <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-      {FREE.map((model) => (
-        <li
-          key={model.name}
-          className="flex flex-col justify-between rounded-[22px] bg-[#141122] p-6 text-white shadow-[0_30px_60px_-30px_rgba(20,17,31,0.65)] ring-1 ring-white/[0.1]"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <span className="grid h-12 w-12 shrink-0 place-items-center rounded-[14px] bg-white/[0.08] ring-1 ring-white/[0.14]">
-              {mounted && <ProviderMark provider={providerById(model.id)} className="h-6 w-6" />}
-            </span>
-            <span className="rounded-full bg-[color:var(--dx-violet)] px-3 py-1 text-[12.5px] font-bold text-white">Free · No key</span>
-          </div>
-          <div className="mt-6">
-            <h3 className="text-[20px] font-semibold tracking-[-0.02em] text-white">{model.name}</h3>
-            <p className="mt-1 font-mono text-[12.5px] text-[color:var(--dx-lilac)]">{model.context} · Supported by ads</p>
-            <p className="mt-2.5 text-[14.5px] leading-relaxed text-white/75">{model.note}</p>
-          </div>
+    <ul aria-label="The free models" className="divide-y divide-[color:var(--dx-hair)] overflow-hidden rounded-[18px] bg-white shadow-[var(--dx-shadow)] ring-1 ring-[color:var(--dx-hair-2)]">
+      {FREE_MODELS.map((model) => (
+        <li key={model.id} className="flex h-12 items-center gap-3 px-3.5">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[#16151d]">
+            {mounted && <ProviderMark provider={providerById(model.logo)} className="h-[18px] w-[18px]" />}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[15px] font-semibold tracking-[-0.01em]">{model.name}</span>
+          <span className="shrink-0 whitespace-nowrap text-[13.5px] text-[color:var(--dx-ink-2)]">{model.maker}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function FreeFacts() {
+  return (
+    <ul className="grid gap-4">
+      {FREE_FACTS.map(({ title, line, Icon }) => (
+        <li key={title} className="flex items-start gap-3">
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] bg-white text-[color:var(--dx-violet-ink)] shadow-[var(--dx-shadow)]">
+            <Icon className="h-[18px] w-[18px]" />
+          </span>
+          <span>
+            <span className="block text-[17px] font-semibold tracking-[-0.02em]">{title}</span>
+            <span className="block text-[15px] text-[color:var(--dx-ink-2)]">{line}</span>
+          </span>
         </li>
       ))}
     </ul>
@@ -104,7 +115,7 @@ function Ways() {
   const ways: Array<{ title: string; line: string; Icon: typeof Bot; tint: string; marks: string[] }> = [
     { title: "Sign in with your plan", line: "Claude, ChatGPT, Cursor, Copilot and more.", Icon: UserRound, tint: "dxp-tint-violet", marks: ["claude", "codex", "cursor", "copilot", "grok", "opencode"] },
     { title: "Add any API key", line: "OpenRouter, Groq, Together and 200+ more.", Icon: KeyRound, tint: "dxp-tint-blue", marks: ["openrouter", "x-groq", "x-together-color", "x-mistral-color", "x-gemini-color", "ollama"] },
-    { title: "Or use the Free Models", line: "No AI account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: ["deepseek", "x-zhipu-color"] },
+    { title: "Or use the Free Models", line: "No AI account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: FREE_MODEL_LOGOS.slice(0, 2) },
   ];
   return (
     <section className="dx-sheet dxp-tint-lilac relative text-[color:var(--dx-ink)]">
@@ -130,14 +141,14 @@ function Ways() {
                     </ul>
                   ) : (
                     <ul className="flex w-full flex-col gap-2.5">
-                      {FREE.slice(0, 2).map((model) => (
+                      {FREE_MODELS.slice(0, 2).map((model) => (
                         <li key={model.name} className="flex items-center gap-2.5 rounded-[16px] bg-[#16151d]/90 px-3 py-2.5 shadow-[0_18px_36px_-22px_rgba(4,2,14,0.85)] ring-1 ring-white/[0.12]">
                           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[#242138] ring-1 ring-white/[0.14]">
-                            {mounted && <ProviderMark provider={providerById(model.id)} className="h-5 w-5" />}
+                            {mounted && <ProviderMark provider={providerById(model.logo)} className="h-5 w-5" />}
                           </span>
                           <span className="min-w-0 flex-1">
                             <span className="block whitespace-nowrap text-[14.5px] font-semibold md:text-[13px] lg:text-[15px]">{model.name}</span>
-                            <span className="block text-[12.5px] text-white/60">{model.context} · No key</span>
+                            <span className="block whitespace-nowrap text-[12.5px] text-white/60">{model.maker} · No key</span>
                           </span>
                           <span className="hidden shrink-0 rounded-full bg-[color:var(--dx-violet)] px-2.5 py-0.5 text-[12px] font-bold text-white xl:inline">Free</span>
                         </li>
@@ -179,19 +190,33 @@ export function ModelsPage() {
       />
 
       <section id="free" className="dx-sheet dxp-tint-lilac relative scroll-mt-24 overflow-clip text-[color:var(--dx-ink)]">
-        <Container className="grid grid-cols-1 items-center gap-10 py-[clamp(48px,6vw,84px)] lg:grid-cols-[minmax(0,0.82fr)_minmax(0,1.18fr)] lg:gap-14">
-          <div>
+        <Container className="grid grid-cols-1 items-center gap-10 py-[clamp(48px,6vw,84px)] lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] lg:gap-14">
+          <div className="flex flex-col gap-7">
             <Title
               lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>DeepSeek V4.1 Flash and GLM 5.3 Flash.</span>
-                  <span>Start coding immediately, supported by ads.</span>
+                  <span>GPT-6, DeepSeek, GLM and Muse.</span>
+                  <span>Start coding right away.</span>
                 </>
               }
             />
+            <FreeModelList />
+            <FreeFacts />
           </div>
-          <FreeModelsGrid />
+          {/* Real DAEX model picker: the free models under today's bar. */}
+          <ScrollTilt>
+            <div className="overflow-hidden rounded-[22px] bg-[#13111c] p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_0_0_1px_rgba(184,158,255,0.22),0_50px_100px_-40px_rgba(20,17,31,0.75)] sm:p-4">
+              <Shot
+                src={`${PRODUCT}/free-models.webp`}
+                w={1160}
+                h={850}
+                alt={`${BRAND.NAME}'s model picker on the free models: 62% left today, resets at 7:00 PM, with GLM 5.3 Flash, DeepSeek V4.1 Flash, GPT-6.1 Terra and GPT-6.2 Sol`}
+                sizes="(min-width: 1024px) 640px, 94vw"
+                className="rounded-[12px]"
+              />
+            </div>
+          </ScrollTilt>
         </Container>
       </section>
 

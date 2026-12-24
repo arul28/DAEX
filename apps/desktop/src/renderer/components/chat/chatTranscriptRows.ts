@@ -1,3 +1,4 @@
+import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
 import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
@@ -22,6 +23,9 @@ import {
   subagentAgentKey,
   SUBAGENT_PLACEHOLDER_SUMMARY,
   isSubagentPlaceholderSummary,
+  isSubagentStandbyProgress,
+  isSweepStop,
+  isUntrueSubagentEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
 import { backgroundCommandLabel } from "../../../shared/chatScheduledWork";
@@ -52,7 +56,7 @@ import {
   type HostSleepNoticeShape,
 } from "../../../shared/hostSleepNotice";
 import { isLegacyProviderRetryNotice } from "../../../shared/providerRetryPresentation";
-import { isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
+import { recoveryHealthKey, turnHealthKey, isParentVisibleTranscriptEnvelope, isDroppedSteerDeliveryState, isSettledSteerDeliveryState, isSteerDeliveringNotice } from "../../../shared/chatTranscript";
 import {
   dropRedundantSpawnWakeDividers,
   foldSpawnWakeDividers,
@@ -242,11 +246,15 @@ export type SubagentSpawnAnchorRenderEvent = {
   label?: string | null;
   background: boolean;
   status: "running";
+  /** True when a persistent swarm/team worker is parked idle waiting for messages. */
+  standby?: boolean;
   /** Last meaningful progress summary (placeholder summaries never displace a real one). */
   statusLine: string | null;
   lastToolName: string | null;
   toolCount: number | null;
   startedAt: string;
+  /** Timestamp of the latest lifecycle event on this anchor (used to freeze elapsed clocks when paused/standby). */
+  updatedAt?: string;
   /** A reopened card has no settled end or prior result. */
   endedAt?: null;
   resultSummary?: null;
@@ -647,7 +655,7 @@ export type TurnHealthRecoveryEvent = Extract<AgentChatEvent, { type: "turn_reco
  * then becomes its own receipt. `supportedActions` on `health` are the only
  * source of its buttons.
  *
- * Row keys: `turn-health:<turnId>:<detectedAt>` (a later silence in the same
+ * Row keys: `turn-health:<owner,provider,turn>:<detectedAt>` (a later silence in the same
  * turn, after the card was answered, gets a row of its own) and
  * `turn-resumable:<turnId>`. A chat has at most one Resume offer: a newer one
  * replaces it, and a withdrawn one goes unless an action already left a
@@ -916,6 +924,8 @@ type SubagentAnchorState = {
   status: SubagentCardStatus;
   childMachineName: string | null;
   resultSummary: string | null;
+  /** `resultSummary` is a sweep's sentence (`isSweepStop`), not the helper's. */
+  sweepStopped?: boolean;
   error: string | null;
   /** Child session id for a spawned ADE chat (`chat:<id>` taskId); null otherwise. */
   childSessionId: string | null;
@@ -947,6 +957,8 @@ type SubagentAnchorState = {
    */
   workflowProgress: AgentChatWorkflowProgress | null;
   workflowName: string | null;
+  standby: boolean;
+  updatedAt: string;
 };
 
 type CollapseTranscriptContext = {
@@ -1043,8 +1055,8 @@ type CollapseTranscriptContext = {
   workLogRowIndexByCollapseKey: Map<string, number>;
   /**
    * Text rows that a later fragment of the same message joined across a tool
-   * (or other) row because the row stopped inside open code (see
-   * `unclosedCodeTextRowIndex`), keyed by row key, with the row count at that
+   * (or other) row because the row stopped inside open code or a provider item (see
+   * `continuedTextRowIndex`), keyed by row key, with the row count at that
    * join. Once the code closed, the rest of the message keeps joining the row
    * only while no row was added after it; a new tool row ends that.
    */
@@ -2138,7 +2150,7 @@ function shouldMergeTextRows(
 
   if (previousIdentity || nextIdentity) {
     if (previousIdentity && nextIdentity) {
-      return previousIdentity === nextIdentity;
+      return previousIdentity === nextIdentity || samePhasedTextItem(previous, next);
     }
     return turnAndItemMatch(previous, next);
   }
@@ -2188,14 +2200,15 @@ function endedTurnTextRowIndex(
 /**
  * The text row a fragment continues across the non-text rows after it (a
  * tool row that opened mid-reply, a reasoning row): the nearest earlier text
- * row of the same turn, when it is the same message and it stopped inside an
+ * row of the same turn, when it continues the same phased provider item,
+ * or the same message stopped inside an
  * open code span or fence, or a fragment continued it and no row was added
  * since. Splitting there leaves `` `0 `` in one bubble and `` 640` `` in the
  * next, and every code span after it inverted. A reply that ended cleanly
  * before the tool, or that goes on after a later tool row, starts a new row
  * after it. -1 otherwise.
  */
-function unclosedCodeTextRowIndex(
+function continuedTextRowIndex(
   rows: readonly ChatTranscriptRenderEnvelope[],
   event: Extract<AgentChatEvent, { type: "text" }>,
   context: CollapseTranscriptContext | undefined,
@@ -2207,7 +2220,7 @@ function unclosedCodeTextRowIndex(
     if (candidate.type === "user_message" || candidate.type === "done") return -1;
     if (candidate.type !== "text") continue;
     if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
-    if (markdownEndsInsideCode(candidate.text)) return index;
+    if (samePhasedTextItem(candidate, event) || markdownEndsInsideCode(candidate.text)) return index;
     return context?.continuedTextRowWatermarks.get(row.key) === (rows.at(-1)?.key ?? "") ? index : -1;
   }
   return -1;
@@ -2909,7 +2922,8 @@ function dropUnansweredQuietCard(
   turnId: string,
 ): void {
   const index = findTurnHealthCardIndex(rows, context, `health:${turnId}`, (card) =>
-    card.turnId === turnId && card.health.type === "turn_health" && (!card.recovery || card.recovery.state === "failed"));
+    card.turnId === turnId && card.health.type === "turn_health"
+    && (card.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && (!card.recovery || card.recovery.state === "failed"));
   if (index == null) return;
   const removed = rows[index]?.event;
   removeTurnHealthCardRow(rows, context, index);
@@ -3109,10 +3123,12 @@ function spawnAnchorEvent(
     label: state.label,
     background: state.background,
     status: "running",
+    ...(state.standby ? { standby: true } : {}),
     statusLine: state.statusLine,
     lastToolName: state.lastToolName,
     toolCount: state.toolCount,
     startedAt: state.startedAt,
+    updatedAt: state.updatedAt,
     endedAt: null,
     resultSummary: null,
     childSessionId: state.childSessionId,
@@ -3291,12 +3307,17 @@ function handleSubagentLifecycleEvent(
       parentToolUseId: null,
       workflowProgress: null,
       workflowName: null,
+      standby: false,
+      updatedAt: timestamp,
     };
     anchors.set(agentKey, state);
     if (taskId) anchors.set(taskId, state);
     if (agentId) anchors.set(agentId, state);
     if (bareChatKey) anchors.set(bareChatKey, state);
   }
+
+  const settled = state.endedAt != null && state.status !== "running";
+  if (isUntrueSubagentEvent(event, { settled, agentType: state.agentType, childMachineName: state.childMachineName })) return true;
 
   enrichSubagentStateFromEvent(state, event);
   const backgroundShell = state.backgroundLineOpened
@@ -3349,12 +3370,14 @@ function handleSubagentLifecycleEvent(
       }
       return true;
     }
-    if (event.type === "subagent_started" && event.resumed === true) {
-      // A tracked CLI child can be resumed after its earlier result settled
-      // the card. Reuse the same anchor and row key, but clear run-specific
-      // state so the new invocation reads as running on every client.
+    if (event.type === "subagent_started" && (event.resumed === true || settled)) {
+      // A helper can be given more work after its earlier result settled the
+      // card. Reuse the same anchor and row key, but clear run-specific state
+      // so the new run reads as running on every client.
       state.status = "running";
+      state.standby = false;
       state.startedAt = timestamp;
+      state.updatedAt = timestamp;
       state.endedAt = null;
       state.progressSummary = null;
       state.statusLine = null;
@@ -3366,11 +3389,6 @@ function handleSubagentLifecycleEvent(
       state.toolUseCount = null;
       state.worktreeBranch = null;
       state.worktreePath = null;
-    }
-    // A settled agent keeps its result card only. A late progress tick must not
-    // turn the settled card back into a running one, nor mint a second card.
-    if (state.status !== "running" || state.endedAt != null) {
-      return true;
     }
     if (state.cardKey == null) {
       // First lifecycle → push the spawn anchor and record its index.
@@ -3391,7 +3409,12 @@ function handleSubagentLifecycleEvent(
       const lastToolName = subagentText(event.lastToolName);
       if (lastToolName) state.lastToolName = lastToolName;
       if (typeof event.usage?.toolUses === "number") state.toolCount = event.usage.toolUses;
+      state.standby = isSubagentStandbyProgress(event);
+      state.updatedAt = timestamp;
       if (state.status === "running") state.status = "running";
+    } else {
+      state.standby = false;
+      state.updatedAt = timestamp;
     }
     state.statusLine = computeStatusLine(state);
 
@@ -3427,16 +3450,6 @@ function handleSubagentLifecycleEvent(
     return true;
   }
 
-  // A restart or takeover sweep ("system" / "foreign-brain") only ever closes
-  // rows it believes are still open. When the agent already settled — its
-  // completed, failed, or stopped card is in the stream — that stop is a stale
-  // verdict: it must not turn a finished card into "stopped · the ADE brain
-  // restarted", nor stretch the card's duration to the sweep's clock.
-  const sweepStop = terminalStatus === "stopped"
-    && event.type === "subagent_result"
-    && (event.stopSource === "system" || event.stopSource === "foreign-brain");
-  if (sweepStop && state.endedAt != null && state.status !== "running") return true;
-
   // Real subagent terminal: the agent's card settles in place.
   const previousStatus = state.status;
   state.status = terminalStatus;
@@ -3457,6 +3470,12 @@ function handleSubagentLifecycleEvent(
     && previousStatus !== "stopped"
     && state.resultSummary !== state.error
     && !isSubagentPlaceholderSummary(state.resultSummary);
+  // The helper's own result replaces a sweep's sentence, however short it is.
+  if (state.sweepStopped) {
+    state.resultSummary = null;
+    state.error = null;
+  }
+  state.sweepStopped = event.type === "subagent_result" && isSweepStop(event);
   state.resultSummary = preferSubagentSummary(state.resultSummary, incomingSummary);
   if (terminalStatus === "failed") {
     state.error = state.resultSummary ?? state.error;
@@ -3620,6 +3639,7 @@ export function appendCollapsedChatTranscriptEvent(
 ): void {
   const { event } = envelope;
 
+  if (!isParentVisibleTranscriptEnvelope(envelope)) return;
   // `api_retry` is a live provider-health signal, not durable transcript
   // content. Its compact replacement is emitted on the activity stream.
   if (event.type === "api_retry") return;
@@ -3878,23 +3898,35 @@ export function appendCollapsedChatTranscriptEvent(
     const turnKey = event.turnId.trim();
     // The card the action was taken on shows its progress and becomes its
     // receipt; the Codex alias of a neutral receipt adds nothing to it.
-    const cardIndex = event.type === "turn_recovery"
-      ? findTurnHealthCardIndex(rows, context, event.action === "resume_turn" ? "resumable" : `health:${turnKey}`, (card) =>
-          card.turnId === turnKey && (event.action === "resume_turn") === (card.health.type === "turn_resumable"))
-      : findTurnHealthCardIndex(rows, context, `health:${turnKey}`, (card) => card.turnId === turnKey && card.health.type === "turn_health");
+    const resume = event.action === "resume_turn";
+    const identity = event.sourceSessionId?.trim()
+      ? turnHealthKey(event, envelope.sessionId)
+      : recoveryHealthKey(event, envelope.sessionId, rows.flatMap(({ event: row }) =>
+          row.type === "turn_health_card" && (row.health.type === "turn_resumable") === resume ? [row.health] : []));
+    const cardIndex = identity == null ? null : findTurnHealthCardIndex(
+      rows, context, resume ? "resumable" : `health:${identity}`,
+      (card) => (card.health.type === "turn_resumable") === resume && turnHealthKey(card.health, envelope.sessionId) === identity,
+    );
     if (cardIndex != null) {
       const card = rows[cardIndex]!;
-      if (event.type === "turn_recovery" && card.event.type === "turn_health_card") {
-        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery: event } };
+      if (card.event.type === "turn_health_card") {
+        if (event.type === "codex_turn_recovery" && card.event.recovery) return;
+        const recovery: TurnHealthRecoveryEvent = event.type === "turn_recovery" ? event : {
+          ...event, type: "turn_recovery", provider: "codex", action: "restart_resume", recoveryCount: 1,
+        };
+        rows[cardIndex] = { ...card, timestamp: envelope.timestamp, event: { ...card.event, recovery } };
         // A restart that failed while a question waits in its turn: the card
         // would offer Restart on a turn that only waits on the person. It
         // goes; the failure stays in the turn's details.
-        if (event.state === "failed" && card.event.health.type === "turn_health" && context?.openInputItemsByTurn.get(turnKey)?.size) {
+        if (event.state === "failed" && card.event.health.type === "turn_health"
+          && (card.event.health.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId && context?.openInputItemsByTurn.get(turnKey)?.size) {
           dropUnansweredQuietCard(rows, envelope, rowKey, context, turnKey);
         }
       }
       return;
     }
+    // A mirrored receipt outside its card window is not part of the parent turn.
+    if (event.sourceSessionId?.trim() && event.sourceSessionId.trim() !== envelope.sessionId) return;
     upsertTurnDetailsRow(rows, envelope, rowKey, context, turnKey || null, (details) => (
       // Provider-neutral receipts are canonical when a legacy alias arrives too.
       event.type === "codex_turn_recovery" && details.recovery?.type === "turn_recovery"
@@ -3913,16 +3945,19 @@ export function appendCollapsedChatTranscriptEvent(
     // recover): the open card already says it waits and the chat row says
     // Needs you, so it is not drawn again.
     if (event.reason === "waiting_on_input" && event.supportedActions.length === 0) {
-      dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      if ((event.sourceSessionId?.trim() || envelope.sessionId) === envelope.sessionId) {
+        dropUnansweredQuietCard(rows, envelope, rowKey, context, event.turnId.trim());
+      }
       return;
     }
     const turnKey = event.turnId.trim();
-    const lookup = `health:${turnKey}`;
+    const identity = turnHealthKey(event, envelope.sessionId);
+    const lookup = `health:${identity}`;
     // A card not yet acted on (or whose action failed) takes the newer
     // reading in place; one already settled stays as its receipt, and the
     // new silence gets a card of its own.
     const openIndex = findTurnHealthCardIndex(rows, context, lookup, (card) =>
-      card.turnId === turnKey && card.health.type === "turn_health" && card.recovery?.state !== "recovered");
+      card.health.type === "turn_health" && turnHealthKey(card.health, envelope.sessionId) === identity && card.recovery?.state !== "recovered");
     if (openIndex != null) {
       const card = rows[openIndex]!;
       if (card.event.type === "turn_health_card") {
@@ -3936,7 +3971,7 @@ export function appendCollapsedChatTranscriptEvent(
     }
     context?.stalledRowIndexByTurn.set(lookup, rows.length);
     rows.push({
-      key: `turn-health:${turnKey}:${event.detectedAt}`,
+      key: `turn-health:${identity}:${event.detectedAt}`,
       timestamp: envelope.timestamp,
       event: { type: "turn_health_card", turnId: turnKey, health: event, recovery: null },
     });
@@ -4113,7 +4148,7 @@ export function appendCollapsedChatTranscriptEvent(
   }
 
   if (event.type === "text") {
-    if (!event.text.trim().length) return;
+    if (!event.text.length) return;
     const previous = rows[rows.length - 1];
     if (previous?.event.type === "text" && shouldMergeTextRows(previous.event, event)) {
       const nextTurn = event.turnId ?? null;
@@ -4142,9 +4177,9 @@ export function appendCollapsedChatTranscriptEvent(
       };
       return;
     }
-    // Text that goes on inside open code after a tool row opened mid-reply
+    // A provider item or open code span interrupted by a tool row
     // joins its row in place, so no index moves.
-    const continuedIndex = previous ? unclosedCodeTextRowIndex(rows, event, context) : -1;
+    const continuedIndex = previous ? continuedTextRowIndex(rows, event, context) : -1;
     if (continuedIndex >= 0) {
       const target = rows[continuedIndex]!;
       if (target.event.type === "text") {
@@ -4171,6 +4206,9 @@ export function appendCollapsedChatTranscriptEvent(
         return;
       }
     }
+    // A fragment can be the only space between words, or the newline
+    // between Markdown rows. Drop it only if it would start an empty row.
+    if (!event.text.trim().length) return;
   }
 
   if (event.type === "system_notice") {

@@ -26,13 +26,16 @@ Main process (`apps/desktop/src/main/services/externalSessions/`):
 | `discoverers.ts` | The one provider → discoverer table. |
 | `discoverClaude.ts`, `discoverCodex.ts`, `discoverCursor.ts`, `discoverDroid.ts`, `discoverOpenCode.ts` + `openCodeStore.ts`, `discoverPi.ts`, `discoverMuse.ts` | Per-provider discovery. |
 | `discoverQwen.ts`, `discoverKimi.ts`, `discoverGrok.ts`, `discoverCopilot.ts`, `discoverAntigravity.ts`, `discoverAcpShared.ts` | CLI-store discovery for the ACP-family providers. |
+| `discoverRecovery.ts` | Recovery discovery: Claude subagent transcripts, and the one provider → recovery lookup ([Recovery](#recovery)). |
 | `sessionIds.ts` | Id validation (strict UUID for Claude/Codex, a bounded token for others; ids are joined into paths). |
 | `sessionHome.ts` | Maps a session cwd to its lane (`ExternalSessionHome`); deepest lane root wins. |
 | `adeConfigHomes.ts` | DAEX-owned config homes under `<ADE_HOME>/provider-homes/` that hold CLI sessions. |
 | `events/` | Provider store → DAEX chat events, with byte-window paging, for preview and import. |
 | `externalSessionDetail.ts` | Preview detail and the local file watch. |
 | `importedSessionStore.ts` | Durable import log, `<ADE_HOME>/external-sessions/imported.json`, written under `state/syncFileLock.ts` (the cross-process lock the brain's grant and external-chat stores share). |
+| `shellAgentSessions.ts` | Which sessions ran inside one ended shell ([Ended shells](#ended-shells)). |
 | `liveChatProviderRefs.ts` | Every provider pointer a DAEX chat holds, so a session DAEX runs never lists as importable. |
+| `promptCounts.ts` | Prompt counts for sessions larger than the scan windows. |
 | `providerSessionHandles.ts`, `claudeLiveSessions.ts` | Which live process holds a session file; Claude's live-session registry. |
 | `claudeSessionTransplant.ts` | Non-destructive Claude transcript copy into another cwd. |
 
@@ -44,17 +47,39 @@ Shared and other:
 | `apps/desktop/src/shared/types/externalSessions.ts`, `externalSessionDetail.ts` | DTOs, provider list and labels, base capabilities. |
 | `apps/desktop/src/shared/importedTurnBoundaries.ts` | Adds a `done` after each imported turn that did tool work. |
 | `apps/desktop/src/shared/cliLaunch.ts` | Resume/fork builders and pre-assigned id helpers. |
-| `apps/desktop/src/main/services/chat/externalChatHistoryImport.ts`, `agentChatService.ts` (`importExternalChatSession`) | Chat import. |
-| `apps/desktop/src/renderer/components/terminals/importSessions/` | The desktop dialog (`ImportSessionBrowser.tsx`, top bar, list, preview, `ImportActionBar.tsx`, `importBrowserModel.ts`, `useExternalSessionDetail.ts`). |
+| `apps/desktop/src/main/services/chat/externalChatHistoryImport.ts`, `claudeImportRecords.ts`, `agentChatService.ts` (`importExternalChatSession`) | Chat import. |
+| `apps/desktop/src/renderer/components/terminals/importSessions/` | The desktop dialog (`ImportSessionBrowser.tsx`, top bar, list, preview, `ImportActionBar.tsx`, `importBrowserModel.ts`, `useExternalSessionDetail.ts`) and the rows on an ended shell (`ShellAgentSessions.tsx`). |
 | `apps/ade-cli/src/services/sync/syncRemoteCommandService.ts` | `work.listExternalSessions`, `work.getExternalSessionDetail`, `work.importExternalSession`. |
+| `apps/desktop/src/renderer/webclient/adapter/externalSessions.ts` | `window.ade.externalSessions` in DAEX Web, over those commands. |
 | `apps/ios/ADE/Views/Work/WorkImportSession*.swift`, `WorkImportActionBar.swift`, `apps/ios/ADE/Models/RemoteModels.swift` | iOS flow and models. |
 
 ## Discovery
 
 `list` runs one discoverer per provider (each failure caught), filters to the
-project unless `scope: "all"`, and returns rows newest first. Reads are
-bounded (byte and line limits; counts only under a size cap). A session a live
-tracked DAEX PTY owns is not listed.
+project unless `scope: "all"`, and returns rows newest first. A session a live
+tracked DAEX PTY owns is not listed. When the list of one provider is empty after
+the filters and one of its files could not be read, the scan fails: the wanted
+session can be in that file. The clients ask for one provider at a time, so they
+get an error and not an empty list. The desktop dialog tries one more time, then
+names the provider.
+
+A scan runs on the brain's thread, so it stays short:
+
+- A file is read once, 64 KB from each end, and more only when a needed field is missing. The result is cached by path, size and modified time (and those of the small files beside it). A file that cannot be read is not cached; the next scan tries it again.
+- Filters run before the row limit, so rejected rows never push out real ones. A row with no preview and no known prompt count can still prove empty, so it takes no place in the limit.
+- Loops give the thread back every ~8 ms. Each provider logs `external_sessions.scan` with its time and longest block.
+- `promptCounts.ts` counts prompts in files larger than those windows, for up to 500 ms a scan; the next scan continues from the cache. A file that takes longer than 500 ms by itself keeps no count until it changes.
+- Another tool's SQLite store opens through `readOnlyDatabaseTarget` (`projects/readOnlySqlite.ts`), so a read leaves no `-wal` or `-shm` files beside it. A store that already has a `-shm` file opens normally: the tool can have it open, and an `immutable` read misses what the tool writes next.
+- One process listing gives every process tree. Do not start a command per process.
+
+Not offered: Codex threads whose rollout file is gone, OpenCode sessions a DAEX
+chat owns (`metadata.adeSurface = "chat"`), sessions with no prompt, and the
+one-shot runs DAEX makes for itself (chat titles, status lines, probes). Those
+runs are known by their folder (`shared/helperRunFolders.ts`) or by the opening
+words of their prompt (`shared/helperPrompts.ts`); a new helper takes its folder
+name and opening from those lists. An
+OpenCode store can hold 1.x and 2.x sessions together; both are read, and the
+newer copy of a session wins.
 
 - `title` is a provider-persisted title or `null`, never the first message. `preview` is the opening prompt after DAEX guidance and transport wrappers are removed. `messages` is an optional sample (≤ 8, ≤ 320 chars each).
 - **Keep `messages` optional and nullable.** iOS drops a whole summary on a failed decode. Add optional keys; never re-type one.
@@ -124,6 +149,23 @@ A copy leaves the original importable. Collapsing discoverers set
 `lineageIds`, and marking matches `id ∪ lineageIds`. Rows whose ids are all
 recorded fork targets are dropped.
 
+### Ended shells
+
+A person can run `claude` or `codex` by hand in a DAEX shell. DAEX tracks the
+shell, not the session. When the shell has ended, its page shows the saved
+output and one row for each session that ran in it, with "Continue as chat".
+The request is `external-sessions.list` with `ranInTerminal: true` and the
+shell's id as `sessionId`. An older host looks for a provider session with that
+id and returns nothing. An agent can ask only about a shell of its own lane.
+
+`shellSessionEvidence` decides, and each row says how in `ranInTerminal`:
+
+- `output`: the shell printed the start of the session's first prompt, or the session id that a CLI prints when it exits. The saved output is compared as letters and digits only, because a full-screen CLI draws its spaces with cursor moves.
+- `time`: no text matched, but the session started in the shell's folder while the shell was open. The row says "Started while this shell was open".
+
+The normal Import list still shows these sessions. It hides only a session that
+a live DAEX CLI terminal or a DAEX chat owns.
+
 ## Import policy
 
 `apps/desktop/src/shared/externalSessionPolicy.ts` is the one source of truth;
@@ -147,15 +189,15 @@ the renderer, the host guard and the iOS port all use it.
 | OpenCode | `root` | `any` | `home` | `home` |
 | Pi | `root` | `any` | `home` | `home` |
 | Muse | `root` | `any` | `home` | `none` |
-| Qwen | `none` | `any` | `home` | `home` |
-| Kimi | `none` | `any` | `home` | `none` |
-| Grok | `none` | `any` | `home` | `home` |
+| Qwen | `root` | `any` | `home` | `home` |
+| Kimi | `root` | `any` | `home` | `none` |
+| Grok | `root` | `any` | `home` | `home` |
 | Copilot | `root` | `any` | `home` | `none` |
-| Antigravity | `none` | `any` | `home` | `none` |
+| Antigravity | `root` | `any` | `home` | `none` |
 
-- **Chat continue**: Claude binds the session, Codex the thread; Droid, OpenCode, Pi, Muse and Copilot seed the provider pointer. It is `none` for Cursor and the ACP CLIs because no live run has proven that the chat path can open a CLI-created session. To enable one, add it to `NATIVE_CHAT_CONTINUE_PROVIDERS` (`agentChatService.ts`), seed its pointer, and change both policy tables.
+- **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. It is `none` for Cursor: the Cursor SDK keeps its agents in its own store, which holds no `cursor-agent` session. To enable a provider, prove with a live run that its chat path opens a CLI-created session, seed its pointer in `importNativeContinueExternalChatSession` (`agentChatService.ts`), and change both policy tables; the importer reads the shared table.
 - **Chat copy**: a native fork for Claude and Codex with a same-family model, else a full replay into the chosen model.
-- **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`.
+- **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`. A Droid or Pi copy starts with the same settings as a resume. With no picked mode, Pi uses the person's own Pi settings.
 
 ### Capabilities only narrow the table
 
@@ -177,6 +219,67 @@ and one `note`. Clients never re-derive `confirmBeforeRun`.
 `importRejectionReason`; an import the plan would not offer fails with the
 dialog's words.
 
+## Recovery
+
+`recover: true` on `external-sessions.list` and `external-sessions.import`
+brings back a session DAEX itself ran when no chat row survives. The normal
+list hides those sessions. It covers Claude, Codex and Antigravity, this
+project only, and chats only. The dialog, the phone and `getDetail` do not
+offer it.
+
+```bash
+# What can come back (reads only)
+daex actions run external-sessions.list --input-json '{"recover":true,"limit":50}' --text
+# The direct subagents of one session
+daex actions run external-sessions.list --input-json '{"recover":true,"providers":["claude"],"parentSessionId":"<session-id>"}' --text
+# Bring one back. The parent first, then each subagent.
+daex actions run external-sessions.import --input-json '{"recover":true,"provider":"claude","sessionId":"<id>","laneId":"<lane-id>","target":"chat","mode":"fork"}' --text
+```
+
+What counts as proof, from the provider's own record:
+
+| Provider | DAEX ran it | Parent |
+|---|---|---|
+| Claude | An SDK-origin transcript. Claude does not record which app ran it (`startedBy: "sdk"`). | The file is in `<slug>/<parent>/subagents` (or a workflow run's folder there), and each record carries the parent's `sessionId`. |
+| Codex | The rollout's `originator`. A missing or compressed rollout is left out and logged. | `thread_spawn_edges` or the rollout's `source.subagent.thread_spawn`; two that disagree prove nothing. |
+| Antigravity | DAEX's system prompt on the conversation or on an ancestor. | agy's parent fields, else the sender of the opening message. |
+
+A Claude subagent has no session id of its own. Its id here is
+`<parent session id>:<agent id>`.
+
+Rules:
+
+- **`fork` never changes the original log.** Claude writes a new file (`session`). A Codex or Antigravity session, and every subagent, comes back as a new conversation with the readable history (`history`). Codex cannot fork an archived thread natively without moving its log first.
+- **`resume` goes on in the original.** It unarchives a Codex thread, can repair a Claude transcript, and later turns append to it. `recovery.resume` says whether it is possible.
+- **The whole history.** `loadWholeExternalSessionHistory` reads every page of the log into the chat, up to 64 MB of decoded history (newest kept). `recovery.partial` in the result is `missing` when records were left out (at the cap, or one record over 16 MB; a notice in the chat says so), `shortened` when every record is there but a very long message or tool result shows only its start (Antigravity), and null when the history is whole. It comes from the decoded pages: an agy database is mostly not messages, so its file size says nothing. A page that cannot be read stops the import before a chat exists, so a repeat starts clean. The model gets the newest part that fits its context; the chat says how much was dropped.
+- **Who may do it.** An agent in a chat is bound to its lane, as in the normal import: it sees only sessions that ran in its own live lane, gets no chat of another lane, links no parent of another lane, and gives the CTO or a scout no child. A removed lane belongs to no lane, so recover its sessions from the user's own terminal or as the CTO. The same holds for `daex chat set-parent` on other chats.
+- **One chat for each session.** A chat that holds the session, an archived one or a copy included, is returned with `created: false`. A repeat after a failure is safe. Imports of one provider run one after the other, each with its own checks, because two ids can be one conversation. A chat in Recently deleted is refused with its `daex chat deleted reopen` command.
+- **A removed lane.** The recorded folder still counts as this project's, and `home.kind` is `removed-lane`. The caller names the lane that replaced it. Nothing guesses it from the folder name.
+- **Subagents.** The parent chat must exist first. The child goes to the lane it ran in or to its parent's lane; when the lane it ran in is gone, any named lane is accepted. `recovery.spawnKind` says how it is linked:
+  - **`subagent`**, when the parent is a chat in the child's lane. Work files it under the parent, idle. It is a normal subagent from then on: its next turn, whoever starts it, reports to the parent, and a delete of the parent deletes it too (`keepSubagents: true` on `chat.deleteSession` keeps it). `daex chat demote <child>` stops the reports, and the chat gets a row of its own.
+  - **`peer`**, when the parent is an agent terminal or a chat in another lane (Work files neither), or the child runs on a free model. It keeps its own row, never reports, and a delete of the parent keeps it.
+- **No report about the past.** The old turns are written before any link exists, and every recovered history ends with a finished turn (`withRecoveredHistoryEnd`). So the import, a link made now or later with `daex chat set-parent`, a restart, and a delete of the child tell the parent nothing. A CTO or scout that gets such a child is marked as told, so its stall check does not wake it.
+- **A child on another provider** (`daex new chat`, `chat.setParent`) is a top-level session to its provider: only DAEX's own record had the link. Recover it, then link it with `daex chat set-parent <child> --parent <chat>`: a subagent, or a `peer` with `--no-report`.
+
+### Restore a clipped Antigravity message
+
+From a local project terminal connected to the machine brain over its socket or named pipe, use the original `external-sessions.import` recovery request
+(`provider: "antigravity"`, `target: "chat"`, `mode: "fork"`, `recover: true`) and add
+`"repairClippedMessages": {"chatSessionId": "<existing DAEX chat id>"}`.
+The preview returns `recovery.repair.count` and `recovery.repair.digest`. To apply,
+repeat the request with that `digest` inside `repairClippedMessages`.
+
+DAEX requires an idle, unarchived chat with a single plain transcript and a
+matching original log. It reproduces the imported text from the same source, lane, role and step, including prompt cleanup. It saves a private `.repair.bak` alongside the transcript, then replaces
+the file under its write lock. It preserves event numbers and later turns.
+DAEX only extends verified prompts and answers. It preserves visible replay history
+and skips subagent reports, reasoning-only notices and steps larger than 1 MiB.
+Skipped notices remain visible and do not count as repairs. A damaged original
+or an ambiguous match stops the repair before the transcript changes.
+It leaves tool output, model context, queued replay and provider logs alone.
+It never sends a turn or creates a chat. If the source or target changed, stop
+and review the current history before another preview.
+
 ## CLI target
 
 1. Validate the id; resolve the target lane cwd and caller lane scope; find the summary; run the guard.
@@ -196,8 +299,24 @@ navigating so the first render does not race sync.
 |---|---|---|
 | Claude native | Claude, Claude-family model | Continue binds the session; Copy transplants the JSONL under a new id. |
 | Codex native | Codex, Codex-family model | Continue binds the thread; Copy calls `thread/fork` (archived again if the import fails). |
-| Native continue | Droid, OpenCode, Pi, Muse, Copilot, `mode: "resume"` | Seeds the provider pointer; refused unless the folder is the lane root and the model is same-family. OpenCode continues only sessions in DAEX's managed store. |
+| Native continue | Droid, OpenCode, Pi, Muse, Copilot, Qwen, Kimi, Grok, Antigravity, `mode: "resume"` | Seeds the provider pointer; refused unless the folder is the lane root and the model is same-family. OpenCode continues only sessions in DAEX's managed store. |
 | Replay copy | Everything else | Writes the history and stages a replay for the chosen model's first turn. |
+
+A chat keeps the session's model, thinking level and permission mode
+(`importedLaunchSettings`). A continued ACP session can name a model that DAEX's
+list misses: `resolveContinuedSessionModel` reads the provider's list again, and
+with no list at all it uses the recorded name. An agent's import keeps no more access than the agent has:
+the runtime sends `permissionCeiling` (a value from the caller is replaced), and
+the chat or CLI is lowered to it. The chat also gets the `agentLaunched` mark, so
+a cloud computer does not raise its access later.
+
+Droid opens a saved session in the mode that the session saved, and the mode in
+`--settings` does not change that. `maxAutonomyLevel` in `--settings` does, so an
+agent's Droid launch carries it. Droid saves the lower level only after it opens
+the session, so the terminal keeps it as `launch.droidPermissionCeiling` and each
+later start sends it. A new mode picked in DAEX moves it (`droidCeilingAfterPick`).
+It has no plan level: an agent with plan-only
+access cannot open a Droid session in a terminal, and imports it as a chat.
 
 History: Claude and Codex through `externalChatHistoryImport.ts` (last 32 MB,
 newest 2,000 events, provenance notices); others through
@@ -215,19 +334,28 @@ preview shows exactly what an import writes. Preview pages are 200 events
 and 2,000 events. Paging cursors name absolute byte windows, so appends never
 shift older pages.
 
+What the CLI itself wrote in the "user" role is not a prompt:
+
+- A compaction is a divider with its summary, never a message.
+- A subagent's report and a background notification are notices.
+- An interrupt marker ends the turn as interrupted.
+- Injected context (`<system-reminder>` and the provider's own tags) is removed.
+- An attachment is named ("[Image attachment: screen.png]").
+- Turns that the person rewound or left by a branch are dropped (`dropLeftBranches`). A preview page starts at the byte cursor, so the cursor also carries the branch's record id, and an older page drops the same turns. A read that starts in the middle of the file also drops a left branch whose start is above it. A compaction mark has no parent record, so such a read keeps the turns that follow one.
+
 | Provider | Source |
 |---|---|
 | Claude, Droid | The session JSONL (shared converter). |
-| Codex | The rollout JSONL (current, legacy and bare layouts). |
+| Codex | The rollout JSONL (current, legacy and bare layouts; `.jsonl.zst` is inflated first, up to 512 MB). |
 | Cursor | `agent-transcripts/<id>/<id>.jsonl`, else `store.db` (`loadCursorStorePage`). |
 | OpenCode | The owning SQLite store, read-only (v1 and v2 schemas). |
 | Pi | The session JSONL. |
 | Muse | `sessions/YYYY/MM/DD/<id>/session.jsonl`. |
 | Qwen | `chats/<id>.jsonl` (tool shapes unverified). |
-| Grok | `chat_history.jsonl`. |
+| Grok | `chat_history.jsonl`; `updates.jsonl` when the session was compacted, because a compaction rewrites the first file. |
 | Copilot | `events.jsonl` (subagent and autopilot rows dropped). |
 | Antigravity | `conversations/<id>.db` (`loadAntigravityStorePage`). |
-| Kimi | `agents/main/wire.jsonl` (unverified). |
+| Kimi | `agents/main/wire.jsonl`. |
 
 Every caller reads detail through `externalSessionsService.getDetail`. An
 ill-formed id returns an empty detail. `watchDetail` is local IPC only, so live
@@ -236,10 +364,17 @@ preview updates work only for sessions on this computer.
 ## Desktop dialog and routing
 
 `ImportSessionBrowser.tsx` is a split view: list left, preview and action bar
-right. The target lane is the session's home lane when this computer has it,
+right. It opens on the computer and lane the prompt box is set to (all lanes
+when the prompt box makes a new lane, or when that lane has no sessions). The
+target lane is the session's home lane when that computer has it,
 else the dialog's lane, captured once at open; a Work lane change does not
 move it. The action bar renders the plan and nothing else; a `confirmBeforeRun`
 action needs a second click ("Continue anyway").
+
+The scan asks each provider separately. A provider that fails gets one more try
+after 2.5 s. If it fails again, the dialog names it above the list with "Scan
+again", because the list is then not complete. The dialog says that a computer
+has no sessions only when every provider answered. The phone does the same.
 
 `window.ade.externalSessions.list/import/getDetail` go to the bound runtime's
 `external-sessions` action domain; desktop IPC is only the unbound fallback.
@@ -248,7 +383,14 @@ Non-CTO `run_ade_action` callers are lane-scoped.
 
 Mobile uses the three `work.*` sync commands (`viewerAllowed`; import is
 `queueable`). The phone never reads provider files; it sends no model or
-permission override.
+permission override. Its list opens on the prompt box's computer and lane too,
+and an ended shell shows the same rows.
+
+DAEX Web shows the desktop dialog and ended-shell rows for each connected
+computer. `webclient/adapter/externalSessions.ts` sends the same three commands
+to the computer that the dialog reads, and a failed read rejects: it never
+answers with an empty list. A preview has no live updates there. With no
+connected computer, the Import button is off and says so.
 
 ## Provider gotchas
 
@@ -256,7 +398,8 @@ permission override.
 
 - Every Claude path must respect `CLAUDE_CONFIG_DIR`. Resume is cwd-scoped.
 - Only `<projectSlug>/<uuid>.jsonl` is a session; `subagents/**` and `agent-*.jsonl` are not.
-- SDK-origin transcripts (DAEX chats) are excluded by the entrypoint the session starts with, never by any single `sdk` row.
+- The permission mode is the newest one on a `user` or `permission-mode` record. An import searches back through the file for it; the list reads only its windows.
+- SDK-origin transcripts (DAEX chats) are excluded by the entrypoints the session starts with, never by any single `sdk` row. The head read grows from the start of the file until the first entrypoints settle it: 20 of them, or 3 or more that all agree. A pasted image can push the first one megabytes down.
 - Discovery collapses pure continuation chains (one file a prefix of another) to the leaf. The chain key is the first record uuid, never message text (DAEX injects the same preamble everywhere). Diverging files are real forks and both stay.
 
 ### Codex
@@ -335,4 +478,4 @@ segments.
 - Keep the DTOs, `externalSessionPolicy.ts`, its Swift port, iOS models and sync payloads in lockstep; a one-sided change hides buttons or offers actions the guard refuses.
 - Without `work.getExternalSessionDetail` on the host, the phone preview falls back to sampled messages.
 - The Kimi PTY watcher is unverified against a real session.
-- `external-sessions.list` can block the brain's event loop for 2–5 s on a large machine (mostly Claude and Pi discovery).
+- A session larger than 256 MB or slow to read, a compressed Codex session and a long Kimi or Qwen session can list without a prompt count.

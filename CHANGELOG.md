@@ -7,6 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.153] - 2026-12-24
+
+DAEX Cloud and chat reliability: wakes, backups, sign-ins, updates and starts that no longer get stuck, honest chat and helper states, sign-ins that survive a restart, Scouts with their own browser and screen, and live video of apps and browser tabs.
+
+### Desktop and web
+
+- DAEX Cloud: starts that survive a missing template file, a setup that leaves a process running, an old saved copy, an empty project and a late registration; no freeze after a wake, backups that save `.ade` work, rescue after a failed update, signed-out computers that sign in again, chats that save before sleep without a freeze, honest refusals, a free sign-in wait for new Macs, starts from other devices in the desktop app, Start anyway after a failed setup, a CTO computer that a failed start never deletes, and sleep that lasts, and Scouts that work like any cloud chat (#3656, #3659, #3662, #3679, #3682, #3684, #3685, #3686, #3689, #3691, #3692, #3693, #3694, #3695, #3696, #3708, #3713, #3715, #3717, #3722, #3723, #3724, #3725, #3726).
+- Chats and connections: sent messages show at once, no chat stays on Starting, correct sleep, wake and slow-network states, honest helper states, very long threads that stay on the newest messages, complete Activity from the first read, chats that open with one download in DAEX Web, project changes that reach every open app at once, typed answers and unsent first messages that stay with their chat, and open questions that stay on screen in a long chat (#3662, #3670, #3671, #3673, #3678, #3680, #3700, #3706, #3707, #3711, #3720, #3723, #3725, #3727, #3759, #3763, #3764, #3765).
+- Your computer: sign-ins that survive a stopped process, a full disk and a clock change, new projects that always finish, the right version after a fast update, no more killed dev servers, opens that survive a slow update, agents that work on through a slow drive, Windows deletes that keep the files of linked folders, runs that end with their command, project settings that follow the account and join the changes of two computers, pushes of the branch you see, and computer settings that no longer come from the project folder (#3667, #3675, #3677, #3681, #3687, #3688, #3690, #3697, #3698, #3706, #3709, #3710, #3712, #3713, #3719, #3724, #3725, #3726, #3727).
+- New: Scouts with Browser and Screen tabs and take over, live video for App Control and browser tabs, borrowed DAEX Cloud computers for heavy work, one-time waits in chats, and redesigned question and approval cards (#3648, #3658, #3664, #3665, #3666, #3669, #3676).
+
+### iOS
+
+- Live video and touch for desktop apps and browser tabs, redesigned cards with Back and Next, actions on sleeping cloud chats, Sign in again for cloud computers, Start anyway after a failed lane setup, one quiet line for a failed turn, open questions that stay on screen in a long chat, and links that survive a short app switch (#3656, #3658, #3666, #3676, #3682, #3714, #3717, #3718, #3759).
+
+## [1.2.152] - 2026-12-22
+
+Zero-GitHub onboarding with private DAEX project hosting and one-click Publish to GitHub, live Android touch and low-latency iPhone Duo streaming, unified DAEX Voice with 1 fps live watch, faster session imports, flat account-first project lists, and web and desktop surveys.
+
+### Desktop and web
+
+- Zero-GitHub onboarding, private hosting and publishing: instant first-prompt project creation without GitHub, private Cloudflare Artifacts Git storage with automatic recovery saves, merge-to-main Finish and Undo for non-GitHub projects, one-click Publish to GitHub (desktop, CLI, serverless web and iPhone), on-demand project copies across desktop, web, iPhone, CLI and DAEX MCP, flat account-first project lists with live icons and names, redesigned project and provider sign-in flows, account-synced desktop and web surveys, and corrected `daex-for-github` install URLs (#3653, #3661).
+- Devices and streaming: live touch for Android emulators, unified floating menu for Cloud iPhone, steady iPhone Duo folds on desktop and web, low-latency iPhone Duo streaming with live input and Floating Orb controls, and smarter default app selection in multi-app iOS repositories (#3645, #3646, #3655).
+- Voice, imports and reliability: unified DAEX Voice backends with 1 fps live watch and call deeplinks, faster session import with Continue as chat for more providers, cloud computers staying awake for running helpers with less repeated work, actionable unsent-message toasts and bounded Scout loading, stable chat thread positioning with in-app links, CTO and Scouts staying on their own page, and non-overlapping usage pills (#3644, #3647, #3649, #3651, #3652, #3654, #3657).
+
+### iOS
+
+- Zero-GitHub instant project start from the Hub composer, native Publish to GitHub, flat account-first Hub project list, redesigned New Chat composer with Light and Dark cloud sky and Duo fold draft carry, and keeping CTO and Scouts on their own page (#3643, #3651, #3653, #3661).
+
+## [1.2.151] - 2026-12-22
+
+T3 Code project and chat import, Claude Opus 5.6 and Sonnet 5.6 support, remote and DAEX Cloud diagnostics, major brain freeze and chat continuity fixes, and iPhone dialog and pagination improvements.
+
+### Desktop and web
+
+- Import, models and diagnostics: T3 Code project and chat history import, Claude Opus 5.6 and Sonnet 5.6 via Claude Agent SDK 0.3.354, remote and DAEX Cloud diagnostics with authenticated uploads, and external CLI session recovery (#3454, #3625, #3635, #3637).
+- Brain performance and Sentry hygiene: eliminated synchronous main-thread brain freezes across project root lookup, lane settings, atomic JSON heartbeats and executable probing; improved transport and expected-error handling and fast early checks on DAEX Cloud lane backups (#3613, #3642).
+- Chat continuity, privacy and Work UX: preserved inline review comments across handoffs and replays, kept newest user messages intact on long Antigravity replays, preserved workstream groups across forks and handoffs, cascade-deleted subagents with main chats, paged past full chat lists, kept failed and streamed messages intact, and redacted keys and private text from diagnostics, voice history and analytics (#3615, #3621, #3622, #3626, #3627, #3628, #3629, #3630, #3632, #3634, #3641).
+- Apple, App Control, Windows and cloud reliability: fixed Apple release export compliance, app-only `--bundle-id`, fresh Team ID lookup, safe `.pbxproj` parsing, `daex apple share --dry-run`, covered simulator taps at any screen height, App Control Electron launch flags, Windows shell/secrets/CRLF tools, provider background polling, Codex account switching, Scout memory resets and sleeping Cloud computer update deferral (#3615, #3616, #3620, #3623, #3624, #3633, #3640, #3641).
+
+### iOS
+
+- Keep chats following live activity, stop removed computers from sending alerts, improve confirmation dialogs with a dedicated Sign out and wipe sheet, and page past full chat lists (#3618, #3631, #3632).
+
+## [1.2.150] - 2026-12-21
+
+Global Cmd K search across projects and windows, Streamer mode for demos, a unified Providers page across computers, a native Windows daex.exe launcher, broad performance improvements, and iPhone crash fixes.
+
+### Desktop and web
+
+- Search, Streamer mode, settings and PRs: global Cmd K search across projects and windows, local Streamer mode for demos, one Settings > Providers page across all your computers, shared machine settings, Cloud Android setup from Web, pasting GitHub PR links into PR search, and per-project default simulator picks (#3575, #3581, #3584, #3585, #3593, #3601, #3608).
+- Web app, Free Models and headless media: 50 MiB web attachments, tools pane, managed voice and Cloud iPhone video recording on Web; UK and Australia availability for DAEX Free Models with sign-up-first ad CTAs; native ffmpeg recording and sandboxed scene previewer (#3557, #3577, #3587, #3591).
+- Windows and updates: native Windows daex.exe Terminal launcher and percentage rollouts for fast layers on the stable track (#3565, #3568).
+- Performance: reduced IPC, SQLite, streaming, sidebar, relay, web cold-boot and diff/search/usage scan overhead, plus bundled pure-JS brain deps (#3564, #3570, #3571, #3572, #3595).
+- Reliability and docs: fixed brain freezes, CSV viewer hangs, Scout tool delivery, cross-provider switching, expiring gh tokens, Mac paste caret placement, PR Watch duplicate wakes, Cloud disk growth and lockouts, file save retries, CUA drivers and CLI recovery; rewrote user docs into task-based pages (#3546, #3556, #3559, #3566, #3569, #3574, #3576, #3578, #3579, #3580, #3582, #3583, #3586, #3592, #3594, #3596, #3597, #3598, #3599, #3600, #3602, #3604, #3605, #3606, #3607, #3358).
+
+### iOS
+
+- Fixed a main-thread stack crash when opening chats and allowed phones restored from a backup to reconnect (#3610).
+- Stopped session replay in the background to prevent SwiftUI crashes, removed floating menu drag lag and per-frame stream re-renders, cut MainActor stalls and SQLite churn, and upgraded Stream it here and install-link cards (#3567, #3573, #3603, #3607).
+
+## [1.2.149] - 2026-12-18
+
+Main checkout sharing and shared lanes on iPhone, the Mac simulator streamed to your phone, a more reliable built-in browser, and refreshed What's New pages.
+
+### Desktop and web
+
+- Lane sharing: main checkout sharing at every access level, link requests with tracked outgoing requests, guest push alerts, Beta deeplinks and web /open, and a DAEX MCP lane_share tool (#3544).
+- Browser, CLI and Apple: reliable touch, form filling, local previews and sign-in handoffs in the built-in browser; deduplicated PR wakes, protected PR edits and restored native model and terminal commands; guarded TestFlight uploads and Duo simulator targeting; Stream to DAEX Mobile from the phone card (#3538, #3552, #3553, #3555).
+- Reliability: DB migration race, MCP-off clobber, fast-layer gates, web version skew, voice close and brain stalls; Grok Accept edits on 1.0.112; centered sign-in labels (#3539, #3547, #3554).
+- What's New, ads and cloud: new What's New pages with drawn scenes, sponsored card ratings, a quieter website ad pixel, owner-gifted plans and bonus credits (#3549, #3550, #3551, #3560).
+- Dependencies and CI: nine GitHub Actions majors and @sentry/cloudflare 11.25.0 (#3535, #3545).
+
+### iOS
+
+- Lane sharing on iPhone: share sheet, Settings › Sharing, deep links, and full guest mode inside shared lanes (#3544).
+
+## [1.2.148] - 2026-12-18
+
+DAEX Voice on Gemini Live 1, cross-computer file transfers and iPhone export, 1-step GitHub onboarding, and hardened database upgrades, draft isolation, and fast-layer updates.
+
+### Desktop and web
+
+- Voice and files: DAEX Voice on Gemini Live 1 with workspace lookups, CLI delegation, auto-look gating, and mid-call thread syncing; file downloads, cross-computer copy, iOS export, and cross-machine link routing (#3502, #3507, #3526).
+- Onboarding, pricing, and cloud: 1-step GitHub sign-in and first-run UX, updated free-first plan cards, promo codes for bonus DAEX Cloud credits, terminal CLI and MCP cloud launches with native approval cards, local cloud launch attachments, and Gravity advertiser conversions (#3152, #3486, #3487, #3501, #3512, #3531).
+- Reliability and updates: automatic kvDb, search index, and iOS cache schema fingerprinting; scoped unsent draft restores and warm project surfaces with truthful first-load error UI and Sentry tagging; clean boot retirement for shell-superseded and below-floor fast layers; Beta default fast-layer ring; process leak prevention; chat link routing; settled parent hydration; foreign chat pinning; WSL and update feed hardening; and CLI delete/PR/proof safeguards (#3488, #3508, #3510, #3515, #3516, #3518, #3522, #3523, #3524, #3528, #3529, #3530, #3536).
+- Packaging, dependencies, and CI: Intel Mac Mach-O header slack and atomic runtime staging, faster CI and opt-in iOS CI, and dependency updates for electron-updater, electron-builder, Sentry SDKs, and workers (#3503, #3511, #3517, #3519, #3525, #3527, #3532, #3533, #3534).
+
+### iOS
+
+- File export from iPhone, unbroken desktop streams when folding iPhone Duo with more chat tool space, reduced replay disk writes and stalls in Hub and chat, and 1-step GitHub sign-in with ATT recovery (#3504, #3507, #3509, #3520, #3531).
+
+## [1.2.147] - 2026-12-17
+
+Pop-out chat and Scout windows, computer screens from iPhone, streaming dictation, faster computer use on every OS, and two more free GPT models.
+
+### Desktop and web
+
+- Pop-out windows and voice: a chat or Scout in its own see-through window with Screen control, streaming dictation into drafts, and voice calls to Scouts that do not start a turn (#3461, #3463, #3479, #3484).
+- Computer use: cross-OS desktop driver parity, faster browser and App Control RPC, event-driven settle, Linux focus and drag fixes, faster iPhone simulator and Android emulator capture, better targeting, hidden tab following, spoken stops, and a live verification harness (#3459, #3460, #3470, #3483, #3489, #3490, #3491, #3492, #3493, #3494, #3495, #3496).
+- Free Models: two new GPT models, cheapest first, one daily bar (#3464).
+- Fixes: handoff and fork turns, lane and name, resumed provider history and context size, cross-computer files over 10 MB, remote parent routing and packaged SDK loads, startup typing, Apple plan card picks, a brain, file and CLI sweep, and the Windows parked browser drag stall (#3465, #3466, #3468, #3472, #3478, #3481, #3497, #3498).
+- Cloud and email: free sign-ups no longer stall, and customer emails in the DAEX sky look (#3473, #3475, #3480, #3485).
+- Build and CI: per-package npm ci fallback, antigravity 1.5.32, and web dependency updates (#3451, #3499, #3500).
+
+### iOS
+
+- Open and control a computer from the phone, app controls kept in chat, and streaming dictation into drafts (#3469, #3474, #3479, #3484).
+
 ## [1.2.146] - 2026-12-15
 
 Scouts that teach, assist or drive on your own screen, much faster computer use on every surface, a third free model with thinking levels, and a rebuilt Scouts list.
@@ -3127,7 +3236,14 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.146...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.153...HEAD
+[1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
+[1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
+[1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151
+[1.2.150]: https://github.com/arul28/DAEX/compare/v1.2.149...v1.2.150
+[1.2.149]: https://github.com/arul28/DAEX/compare/v1.2.148...v1.2.149
+[1.2.148]: https://github.com/arul28/DAEX/compare/v1.2.147...v1.2.148
+[1.2.147]: https://github.com/arul28/DAEX/compare/v1.2.146...v1.2.147
 [1.2.146]: https://github.com/arul28/DAEX/compare/v1.2.145...v1.2.146
 [1.2.145]: https://github.com/arul28/DAEX/compare/v1.2.144...v1.2.145
 [1.2.144]: https://github.com/arul28/DAEX/compare/v1.2.143...v1.2.144

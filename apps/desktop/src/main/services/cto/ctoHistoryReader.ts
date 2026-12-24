@@ -1,9 +1,11 @@
+import { isParentVisibleTranscriptEnvelope } from "../../../shared/chatTranscript";
 import { transcriptEntriesFromEnvelopes } from "../chat/chatTranscriptEntries";
 import {
   CHAT_EVENT_HISTORY_PAGE_DEFAULT_BYTES,
   readTranscriptHistoryPage,
 } from "../chat/chatTranscriptHistoryPager";
 import { readHistoryFileSize } from "../storage/historyCompression";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../../shared/types/chat";
 import type { CtoHistoryEntry, CtoHistoryPage, CtoReadHistoryArgs } from "../../../shared/types/cto";
 
@@ -73,7 +75,7 @@ const readCtoTranscriptBack = async (
     rows.unshift(...page.envelopes.map((envelope, index) => ({
       envelope,
       offset: page.envelopeStartOffsets[index] ?? page.startOffset,
-    })));
+    })).filter(({ envelope }) => isParentVisibleTranscriptEnvelope(envelope)));
     cursor = page.startOffset;
     if (stop(rows, cursor)) break;
   }
@@ -107,7 +109,7 @@ const ctoHistoryRowsFrom = (
   const fallbackOffset = rows[0]?.offset ?? 0;
   return entries
     .map((entry, index): CtoHistoryRow => {
-      const raw = (entry.role === "user" ? entry.displayText?.trim() || entry.text : entry.text).trim();
+      const raw = (entry.role === "user" ? userMessageTextWithReview(entry) : entry.text).trim();
       return {
         role: entry.role,
         at: entry.timestamp,

@@ -15,9 +15,9 @@ import { logCloud, type CloudEnv } from "./store";
  * time bucket, so a retry or a repeat inside the bucket stays one event.
  */
 
-export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused" | "survey_reward";
-/** Who an action came from. `stripe_backstop`: a plan change the Stripe backstop applied for an event that never came. */
-export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop";
+export type CloudAction = "create" | "move" | "copy" | "tier_change" | "grow" | "delete" | "plan_change" | "refused" | "survey_reward" | "owner_bonus";
+/** Who an action came from. `stripe_backstop`: a plan change the Stripe backstop applied for an event that never came; `owner`: the owner tool. */
+export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop" | "owner";
 /** The refusals worth counting, as the codes and reasons the routes answer with. */
 export type CloudRefusal =
   | "out_of_hours"
@@ -37,6 +37,10 @@ export type CloudActionEvent = {
   action: CloudAction;
   plan: CloudPlanId;
   origin: CloudActionOrigin;
+  /** True when the account is on an owner-gifted plan (non-paying), so PostHog can separate gifted use from paying customers. */
+  comp?: boolean;
+  /** Explicit person-property update (`cloud_comp`) on comp transitions (gift granted, revoked, expired, or replaced by Stripe). */
+  setCompPerson?: boolean;
   /** The computer's size in the main list; `other` for the other four. */
   tier?: CloudTierId | "other" | null;
   refusal?: CloudRefusal;
@@ -101,6 +105,8 @@ export function captureCloudAction(env: CloudEnv, waitUntil: CloudWaitUntil, use
         action: event.action,
         plan: event.plan,
         origin: event.origin,
+        ...(event.comp ? { comp: true } : {}),
+        ...(event.setCompPerson !== undefined ? { $set: { cloud_comp: event.setCompPerson } } : {}),
         ...(event.tier ? { tier: event.tier } : {}),
         ...(event.refusal ? { refusal: event.refusal } : {}),
         ...(event.refusedAction ? { refused_action: event.refusedAction } : {}),
@@ -124,17 +130,18 @@ export function cloudActionTracker(args: {
   waitUntil: CloudWaitUntil;
   userId: string;
   plan: CloudPlanId;
+  comp?: boolean;
   origin: CloudActionOrigin;
   /** What it was done to, hashed into the uuid. */
   key: string;
   refusedAction: CloudRefusedAction;
   now: number;
 }): CloudActionTracker {
-  const { env, waitUntil, userId, plan, origin, key, refusedAction, now } = args;
+  const { env, waitUntil, userId, plan, comp, origin, key, refusedAction, now } = args;
   return {
-    track: (event) => captureCloudAction(env, waitUntil, userId, { ...event, plan, origin }, key, now),
+    track: (event) => captureCloudAction(env, waitUntil, userId, { ...event, plan, ...(comp ? { comp: true } : {}), origin }, key, now),
     refuse: (refused) => {
-      captureCloudAction(env, waitUntil, userId, { action: "refused", refusal: refused.refusal, refusedAction, plan, origin }, key, now);
+      captureCloudAction(env, waitUntil, userId, { action: "refused", refusal: refused.refusal, refusedAction, plan, ...(comp ? { comp: true } : {}), origin }, key, now);
       return refused.response;
     },
   };
@@ -146,7 +153,7 @@ const DAY_COUNT_CAP = 1000;
 export type CloudDayCounts = { wakes: number; sleeps: number; stops: number; starts: number; computers: number };
 
 /** One `ade_cloud_day` per account and UTC day, from the daily run: how often its computers woke and slept. */
-export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts): void {
+export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, day: string, plan: CloudPlanId, counts: CloudDayCounts, comp = false): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const cap = (value: number) => Math.min(DAY_COUNT_CAP, Math.max(0, Math.floor(value)));
   hold(waitUntil, (async () => {
@@ -158,6 +165,7 @@ export function captureCloudDay(env: CloudEnv, waitUntil: CloudWaitUntil, userId
       properties: {
         client: "account",
         plan,
+        ...(comp ? { comp: true } : {}),
         wakes: cap(counts.wakes),
         sleeps: cap(counts.sleeps),
         stops: cap(counts.stops),
@@ -205,6 +213,41 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.role ? { role: event.role } : {}),
         ...(event.referrerRewarded !== undefined ? { referrer_rewarded: event.referrerRewarded } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+export type CloudPromoEvent = {
+  /** `redeemed`: accepted. `refused`: not accepted. `paid`: the credits landed. `payout_refused`: they can't. */
+  step: "redeemed" | "refused" | "paid" | "payout_refused";
+  /** A code DAEX made (`cloud_promo_codes`), never what a person typed. */
+  code?: string;
+  milli?: number;
+  /** Why it was refused (`CloudInviteRefusalReason`). */
+  reason?: string;
+  /** How the code arrived: a person's app, or the sign-up that carried it. */
+  via?: "app" | "sign_up";
+};
+
+/** One `ade_cloud_promo_code` per account, step, code and reason, and hour for a refusal, so a retry stays one event. */
+export function captureCloudPromo(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: CloudPromoEvent, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucket = event.step === "refused" ? Math.floor(now / HOUR_MS) * HOUR_MS : 0;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_cloud_promo_code",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-cloud-promo-v1:${userId}:${event.step}:${event.code ?? ""}:${event.reason ?? ""}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        step: event.step,
+        ...(event.code ? { promo_code: event.code } : {}),
+        ...(event.milli !== undefined ? { credits_milli: event.milli } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.via ? { via: event.via } : {}),
         $geoip_disable: true,
       },
     });
@@ -373,6 +416,7 @@ export type CloudIdleCleanupStep = "warned" | "emailed" | "saved" | "push_refuse
 export type CloudIdleCleanupEvent = {
   step: CloudIdleCleanupStep;
   plan: CloudPlanId;
+  comp?: boolean;
   /** `push_refused` and `failed`: the closed code (`push_left_work`, `prepare_stop_failed`, `wake_timeout`, `delete_failed` ...). */
   reason?: string;
   /** `kept`: how. */
@@ -393,6 +437,7 @@ export function captureCloudIdleCleanup(env: CloudEnv, waitUntil: CloudWaitUntil
         client: "account",
         step: event.step,
         plan: event.plan,
+        ...(event.comp ? { comp: true } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.how ? { how: event.how } : {}),
         $geoip_disable: true,
@@ -421,13 +466,29 @@ export type CloudSafetyStep =
   | "first_chat"
   | "free_cap_50" | "free_cap_80" | "free_cap_100" | "free_cap_refused"
   | "blocked" | "unblocked" | "card_reused" | "blocked_returned"
-  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network";
+  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network"
+  | "unverified_backstop_warn" | "unverified_backstop_tripped"
+  | "free_github_gate_admitted" | "unverified_ip_rate_limited";
+
+export type CloudSafetyExtra = {
+  spendMicros?: number;
+  activeAccountCount?: number;
+  operation?: "hosted_create" | "cloud_create" | "free_model_turn";
+};
 
 /** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
 const SERVER_DISTINCT_ID = "ade-cloud-server";
 
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
-export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string | null, step: CloudSafetyStep, key: string, now: number): void {
+export function captureCloudSafety(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string | null,
+  step: CloudSafetyStep,
+  key: string,
+  now: number,
+  extra?: CloudSafetyExtra,
+): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
@@ -436,7 +497,15 @@ export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil,
       distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
-      properties: { client: "account", step, ...(userId ? {} : { $process_person_profile: false }), $geoip_disable: true },
+      properties: {
+        client: "account",
+        step,
+        ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
+        ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
+        ...(extra?.operation ? { operation: extra.operation } : {}),
+        ...(userId ? {} : { $process_person_profile: false }),
+        $geoip_disable: true,
+      },
     });
   })());
 }
@@ -455,6 +524,7 @@ export type CloudPhoneEvent = {
   /** `built`: a build on a provider's runners ended (`reason`: how; `billedMinutes`: runner minutes; `route`: with a phone up or before one). */
   step: "started" | "ended" | "refused" | "built";
   plan: CloudPlanId;
+  comp?: boolean;
   device?: string;
   reason?: string;
   minutesLeft?: number;
@@ -478,6 +548,7 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         client: "account",
         step: event.step,
         plan: event.plan,
+        ...(event.comp ? { comp: true } : {}),
         ...(event.device ? { device: event.device } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.minutesLeft != null ? { minutes_left: event.minutesLeft } : {}),
@@ -487,6 +558,53 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         ...(event.route ? { route: event.route } : {}),
         $geoip_disable: true,
       },
+    });
+  })());
+}
+
+/* ---- Texting a scout (`scoutTexts.ts`) ---- */
+
+export type ScoutTextsEvent = {
+  /**
+   * `active_day`: a day with at least one text. `offline`: a text nobody's computer picked up.
+   * `missed`: a day an account wasn't offered it because every seat was taken. `seats` (low, full): the seats run out.
+   */
+  step: "set_up" | "on" | "active_day" | "offline" | "warned" | "off" | "missed" | "seats";
+  reason?: string;
+};
+
+/** One `ade_scout_texts` per account, step and key. Never a number, a name or a word of a text. */
+export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: ScoutTextsEvent, key: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_scout_texts",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-scout-texts-v1:${userId}:${event.step}:${event.reason ?? ""}:${key}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step: event.step, ...(event.reason ? { reason: event.reason } : {}), $geoip_disable: true },
+    });
+  })());
+}
+
+/* ---- DAEX Upstream (`upstream.ts`) ---- */
+
+/** `github_connected`: the person connected GitHub for the pull requests, before or in a task. */
+export type UpstreamTaskStep = "github_connected" | "started" | "pull_open" | "merged" | "closed";
+
+/**
+ * One `ade_upstream_task` per task and step, however often it is read. `launchId` (for `github_connected`, the
+ * sign-in's id) is hashed into the uuid and never sent, like the project and the issue.
+ */
+export function captureUpstreamTask(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, step: UpstreamTaskStep, launchId: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_upstream_task",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-upstream-task-v1:${userId}:${launchId}:${step}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step, $geoip_disable: true },
     });
   })());
 }
@@ -515,6 +633,7 @@ export type FreeModelsRefusalEvent = {
   upstream?: "gravity" | "fallback";
   /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
   plan?: CloudPlanId;
+  comp?: boolean;
 };
 
 /** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
@@ -562,6 +681,7 @@ export function captureFreeModelsRefusal(
         scope: event.scope,
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
         $geoip_disable: true,
       },
     });
@@ -569,7 +689,7 @@ export function captureFreeModelsRefusal(
 }
 
 /** An account's daily bar crossed a step (`freeModelsBar.ts`). `topModel` is a DAEX Free Model's alias. */
-export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; topModel?: string };
+export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; comp?: boolean; topModel?: string };
 
 /**
  * One `ade_free_models_bar` per account, UTC day and step: how many people
@@ -588,6 +708,7 @@ export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUnti
         client: "account",
         percent_used: event.percent,
         ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
         ...(event.topModel ? { top_model: event.topModel } : {}),
         $geoip_disable: true,
       },
@@ -610,6 +731,7 @@ export type UpdateControlAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "layer_rollout_percent_set"
   | "auto_brake_triggered"
   | "auto_promoted"
   | "cloud_returned_to_stable"
@@ -678,6 +800,7 @@ export type JevBonusCall = {
   /** Why the call got no answer; absent on an answer. */
   reason?: string;
   plan?: CloudPlanId;
+  comp?: boolean;
   mode?: "text" | "vision";
   inputTokens?: number;
   durationMs: number;
@@ -712,10 +835,146 @@ export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, us
         status: call.status,
         ...(call.reason ? { reason: call.reason } : {}),
         ...(call.plan ? { plan: call.plan } : {}),
+        ...(call.comp ? { comp: true } : {}),
         ...(call.mode ? { mode: call.mode } : {}),
         ...(call.inputTokens !== undefined ? { input_tokens: call.inputTokens } : {}),
         latency_ms: call.durationMs,
         sample_weight: refusalKey ? 1 : JEV_SAMPLE_WEIGHT,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- DAEX Voice (`daexVoice.ts`) ---- */
+
+const VOICE_REFUSAL_KEYS_MAX = 1_000;
+/** Refusals this isolate already sent this hour so client retry loops cost one PostHog event. */
+const voiceRefusalsSent = new Set<string>();
+
+export type DaexVoiceAnalyticsEvent = {
+  route: string;
+  status: number;
+  reason?: string;
+  plan?: CloudPlanId;
+  comp?: boolean;
+  durationSeconds?: number;
+  estimatedCostMicros?: number;
+  latencyMs: number;
+  /** Optional private dedupe seed (hashed into `uuid`, never sent as a property). */
+  seedKey?: string;
+};
+
+/**
+ * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
+ * account, route, reason, and hour), settled usage report, or failed web
+ * connect (`webrtc`, refusals only). Closed fields only: never transcripts,
+ * prompts, keys, or interaction IDs.
+ */
+export function captureDaexVoice(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: DaexVoiceAnalyticsEvent,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const refusalKey = event.reason
+    ? `${userId}:${event.route}:${event.reason}:${Math.floor(now / HOUR_MS)}`
+    : null;
+  if (refusalKey) {
+    if (voiceRefusalsSent.has(refusalKey)) return;
+    if (voiceRefusalsSent.size >= VOICE_REFUSAL_KEYS_MAX) voiceRefusalsSent.clear();
+    voiceRefusalsSent.add(refusalKey);
+  }
+  const dedupeSeed = refusalKey
+    ? `ade-daex-voice-refusal-v1:${refusalKey}`
+    : event.seedKey
+      ? `ade-daex-voice-v1:${userId}:${event.seedKey}`
+      : null;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_daex_voice",
+      distinct_id: await accountDistinctId(userId),
+      uuid: dedupeSeed ? await uuidFromSeed(dedupeSeed) : crypto.randomUUID(),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        route: event.route,
+        result: event.reason ? "refused" : "ok",
+        status: event.status,
+        ...(event.reason ? { reason: event.reason } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.comp ? { comp: true } : {}),
+        ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
+        ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
+        latency_ms: event.latencyMs,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- Hosted Artifacts & Publish Move (`artifacts/*.ts`) ---- */
+
+export type ArtifactsAnalyticsAction =
+  | "repo_created"
+  | "repo_quota_exceeded"
+  | "repo_daily_limit"
+  | "proxy_push_limit"
+  | "proxy_upstream_error"
+  | "storage_approaching_limit"
+  | "storage_cap_hit"
+  | "publish_started"
+  | "publish_frozen"
+  | "publish_switched"
+  | "publish_aborted"
+  | "publish_conflict";
+
+export type ArtifactsAnalyticsEvent = {
+  action: ArtifactsAnalyticsAction;
+  httpStatus?: number;
+  percentUsed?: 80 | 100;
+  storageKind?: "daex" | "local";
+  reason?: string;
+};
+
+/**
+ * One `ade_artifacts` server event per account, action, hashed private key, and
+ * dedupe window (daily for storage thresholds, hourly for rejections/errors,
+ * per minute for repo create & publish transitions). Closed enums and numeric
+ * status/threshold only: never tokens, repo names, owners, slugs, or paths.
+ */
+export function captureArtifactsEvent(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: ArtifactsAnalyticsEvent,
+  key: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const isDaily = event.action === "storage_approaching_limit" || event.action === "storage_cap_hit";
+  const isMinute = event.action === "repo_created"
+    || event.action === "publish_started"
+    || event.action === "publish_frozen"
+    || event.action === "publish_switched"
+    || event.action === "publish_aborted";
+  const bucketMs = isDaily ? 24 * HOUR_MS : isMinute ? MINUTE_MS : HOUR_MS;
+  const bucket = Math.floor(now / bucketMs) * bucketMs;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_artifacts",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-artifacts-v1:${userId}:${event.action}:${event.reason ?? ""}:${key}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        action: event.action,
+        ...(event.httpStatus != null ? { http_status: event.httpStatus } : {}),
+        ...(event.percentUsed != null ? { percent_used: event.percentUsed } : {}),
+        ...(event.storageKind ? { storage_kind: event.storageKind } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
         $geoip_disable: true,
       },
     });

@@ -1,5 +1,6 @@
 import AuthenticationServices
 import ClerkKit
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -114,6 +115,22 @@ struct AccountSignOutProgress {
   func finish() {
     defaults.removeObject(forKey: Self.key)
   }
+}
+
+/// The account a launch opens as before Clerk answers: the phone's stored
+/// owner, when the data on disk is that account's. Nil while a sign-out is
+/// unfinished, after a sign-out here, and when the data is not known to be the
+/// owner's: those launches wait for the account.
+func accountLaunchOwner(
+  ownerId: String?,
+  dataOwnerId: String?,
+  signOutPending: Bool,
+  signOutSuppressed: Bool
+) -> String? {
+  guard !signOutPending, !signOutSuppressed else { return nil }
+  let owner = ownerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard !owner.isEmpty, owner == dataOwnerId else { return nil }
+  return owner
 }
 
 struct AccountDeviceOwnershipState: Codable, Equatable {
@@ -842,7 +859,7 @@ func retryAccountAttentionAcknowledgmentsOnce<Output>(
 /// directly. Owns configuration, session restore, the sign-in/out operations,
 /// and loading of account machines from the directory Worker.
 @MainActor
-final class AccountService: ObservableObject {
+final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// Set once a snapshot cursor was earned by a request that asked for agent messages.
   static let attentionCursorIncludesMessagesKey = "ade.attention.cursorIncludesMessages.v1"
   static let shared = AccountService()
@@ -878,6 +895,9 @@ final class AccountService: ObservableObject {
   /// Computers removed from the account (`sign_out = 1`), newest first. Used to
   /// drop stale saved pairings on this phone when another client removes them.
   @Published private(set) var removedMachines: [AccountRemovedMachine] = []
+  /// The list of each good read, also one equal to the list before it: the
+  /// fleet acts on every read, the screens only on a change.
+  let machinesRead = PassthroughSubject<[AccountMachine], Never>()
 
 #if DEBUG
   /// `loaded`: the list reads as loaded, as after a good read (the cloud
@@ -917,6 +937,22 @@ final class AccountService: ObservableObject {
     return rememberedFleetKeys(ownerId: ownerId)[fleetKey]
   }
 
+  /// The fleet key of an account machine key, which is how a notification or
+  /// a link names a computer: from the loaded list, else from the last list
+  /// this account loaded. A tap that starts the app knows the computer at
+  /// once, before the account answers.
+  func fleetKey(forAccountMachineKey machineKey: String?) -> String? {
+    guard let machineKey = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines), !machineKey.isEmpty else { return nil }
+    if let machine = machines.first(where: { $0.machineKey == machineKey }) {
+      guard let deviceId = machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else { return nil }
+      return HiddenMachineStore.fleetKey(deviceId: deviceId)
+    }
+    guard machinesState != .loaded,
+          let ownerId = identity?.userId ?? (phase == .loading ? Self.storedLaunchOwner() : nil)
+    else { return nil }
+    return rememberedFleetKeys(ownerId: ownerId).first { $0.value == machineKey }?.key
+  }
+
   private static func fleetKeyMapDefaultsKey(ownerId: String) -> String {
     "ade.account.fleetKeyMap.v1.\(ownerId)"
   }
@@ -947,6 +983,10 @@ final class AccountService: ObservableObject {
   @Published private(set) var attentionRefreshFailure: String?
   /// Transient, user-facing error from the last sign-in attempt.
   @Published var lastError: String?
+  private var attentionWidgetsReloadedAt = Date.distantPast
+  /// A widget counts the age of its answer from its last reload and says so
+  /// after ten minutes, so answers with nothing new reload it this seldom.
+  private static let attentionWidgetFreshnessReloadInterval: TimeInterval = 120
 
   private var didConfigure = false
   private var isClerkConfigured = false
@@ -985,6 +1025,11 @@ final class AccountService: ObservableObject {
 
   var isConfigured: Bool { phase != .unconfigured }
   var isSignedIn: Bool { phase == .signedIn }
+  /// This launch opened as the phone's stored owner, before Clerk answered.
+  private(set) var openedAsStoredOwner = false
+  /// What a screen draws: signed in, also while the session of the account the
+  /// launch opened as is still being restored. Never says a request can be sent.
+  var showsSignedIn: Bool { isSignedIn || (phase == .loading && openedAsStoredOwner) }
   var hasPendingAttentionDeviceRevocation: Bool {
     deviceRevocationStore.pending != nil
   }
@@ -992,10 +1037,10 @@ final class AccountService: ObservableObject {
     deviceOwnershipStore.state
   }
 
-  /// Stable identity used for every account Attention device endpoint. It
-  /// intentionally matches the machine-registration device identity whenever
-  /// SyncService is available so registration, prefs, activities, and sign-out
-  /// all target the same relay row.
+  /// Stable identity used for every account Attention device endpoint, so
+  /// registration, prefs, activities, and sign-out all target the same relay row.
+  /// A paired computer may know this phone by an older id
+  /// (`SyncService.activeHostDeviceId`); the relay matches those by push token.
   var attentionDeviceId: String {
     SyncService.shared?.deviceId
       ?? UIDevice.current.identifierForVendor?.uuidString.lowercased()
@@ -1043,13 +1088,57 @@ final class AccountService: ObservableObject {
     }
   }
 
+  /// The account a launch opens as (`accountLaunchOwner`), from preferences only.
+  private static func storedLaunchOwner() -> String? {
+    // Unit tests make many services in one process; none of them is a launch.
+    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+          AccountConfig.clerkPublishableKey != nil
+    else { return nil }
+    return accountLaunchOwner(
+      ownerId: ADESharedContainer.readAccountDeviceOwnershipState()?.ownerId,
+      dataOwnerId: UserDefaults.standard.string(forKey: localDataOwnerKey),
+      signOutPending: AccountSignOutProgress().pendingOwnerId != nil,
+      signOutSuppressed: AccountLocalSignOutState().isSuppressed
+    )
+  }
+
+  /// One of the first steps of a launch: the lists that `openStoredOwnerAtLaunch`
+  /// and the first screen need are read off the main thread, while SyncService's
+  /// init opens the database. Writes nothing. A sign-out, finished or not, has
+  /// no launch owner, so it starts no read.
+  static func preloadStoredOwnerAtLaunch() {
+#if DEBUG
+    if HubAccountPreviewData.liveFixtureState != nil { return }
+#endif
+    guard let ownerId = storedLaunchOwner() else { return }
+    AccountProjectStore.shared.preloadCache(userId: ownerId)
+    BotsStore.preloadCache(owner: ownerId)
+  }
+
+  /// Decides, before the first screen, whether this launch opens as the
+  /// account the phone already holds, and loads that account's saved project
+  /// list. Called by SyncService's init after an interrupted sign-out finished.
+  /// Reads preferences only: the keychain is too slow for the launch.
+  func openStoredOwnerAtLaunch() {
+#if DEBUG
+    if let state = HubAccountPreviewData.liveFixtureState {
+      openedAsStoredOwner = true
+      // As early as a stored account's list, so a launch looks like a real one.
+      HubAccountPreviewData.seed(state: state)
+      return
+    }
+#endif
+    guard phase == .loading, let ownerId = Self.storedLaunchOwner() else { return }
+    openedAsStoredOwner = true
+    AccountProjectStore.shared.activate(userId: ownerId, beforeSession: true)
+  }
+
   private func performBootstrap() async {
 #if DEBUG
     // `-adeLiveAccountFixture <state>`: the full app (live pairing and sync)
     // over a fixture account, so a paired dev test machine can be checked
     // against an account list with no Clerk and no account directory.
-    if let state = HubAccountPreviewData.liveFixtureState {
-      HubAccountPreviewData.seed(state: state)
+    if HubAccountPreviewData.liveFixtureState != nil {
       // The access gate never shows over a seeded account, so a launch
       // `-adePairingLink` goes to Settings, which opens it like a scanned code.
       if let raw = UserDefaults.standard.string(forKey: "adePairingLink"), !raw.isEmpty {
@@ -1193,6 +1282,7 @@ final class AccountService: ObservableObject {
       // A live signed-in owner has committed the account boundary, including
       // non-interactive Clerk session restoration.
       isEndingAccountOwnership = false
+      ADEAnalyticsReviewContext.noteKnownPerson()
       if identity?.userId != nextIdentity.userId {
         invalidatePairingAuthorization()
         clearAttentionSnapshot()
@@ -1323,23 +1413,27 @@ final class AccountService: ObservableObject {
     AccountConditionalETagCache.shared.removeAll()
     attentionPendingAckStore.clear(for: ownerId)
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
+    // What the screens last showed was read with this account's session.
+    removeSavedScreens()
     SyncService.shared?.chatThreadRegistry.purgeAll()
     SyncService.shared?.machineFleet?.reset()
     // Reset account-owned caches directly even if `machineFleet` is not yet
     // attached (e.g., cold-launch race) or `SyncService.shared` is nil.
     SyncService.shared?.clearCloudServerCache()
+    AccountSessionEdits().save()
     AccountCloudLaunchStore.shared.reset()
     AccountCloudStore.shared.reset()
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()
     BotsStore.shared.reset()
+    VoiceCallCenter.shared.accountLeft()
     LaneMoveRuns.shared.reset()
     WorkMcpAppCache.reset()
     WorkFreeModelsStatusStore.shared.reset()
     HubPhoneHiddenList.shared.clear(scope: ownerId)
     UserDefaults.standard.removeObject(forKey: CloudLaneComputerLabels.defaultsKey)
     UserDefaults.standard.removeObject(forKey: StartOnMemory.defaultsKey)
-    ADESharedContainer.defaults.removeObject(forKey: HubInlineComposer.lastDestinationKey)
+    HubComposerLiveSelection.shared.keptPick = nil
     HubLayoutStore.removeAccountLayout(userId: ownerId)
   }
 
@@ -1496,10 +1590,18 @@ final class AccountService: ObservableObject {
 
   /// Called only after an explicit sign-in operation completes and Clerk has
   /// published a real user. Merely receiving a cached auth event never clears
-  /// the local sign-out boundary.
-  private func finishInteractiveSignIn() {
-    guard accountSessionStatusAllowsAccess(Clerk.shared.session?.status),
-          Clerk.shared.user != nil else { return }
+  /// the local sign-out boundary. Clerk can publish the session a moment after
+  /// the operation returns; one that never becomes active is a failed sign-in
+  /// with a message, not a screen that stays as it was.
+  private func finishInteractiveSignIn() async throws {
+    let giveUpAt = ContinuousClock.now.advanced(by: .seconds(3))
+    while !accountSessionStatusAllowsAccess(Clerk.shared.session?.status) || Clerk.shared.user == nil {
+      guard ContinuousClock.now < giveUpAt else {
+        throw AccountError.message("The sign-in didn't finish. Try again.")
+      }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    lastError = nil
     isEndingAccountOwnership = false
     localSignOutState.clearAfterInteractiveSignIn()
     syncFromClerk()
@@ -1540,7 +1642,8 @@ final class AccountService: ObservableObject {
         actions: emailAuthActions()
       )
       authenticationOutcome = emailVerificationKind == .signUp ? .newAccount : .returningUser
-      finishInteractiveSignIn()
+      try await finishInteractiveSignIn()
+      Self.saveLastSignInProvider(.email)
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: ADEAnalyticsSignInProvider.email.rawValue
@@ -1563,7 +1666,8 @@ final class AccountService: ObservableObject {
         ))
       }
       authenticationOutcome = Self.outcome(from: result)
-      finishInteractiveSignIn()
+      try await finishInteractiveSignIn()
+      Self.saveLastSignInProvider(analyticsProvider(provider))
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: analyticsProvider(provider).rawValue
@@ -1629,7 +1733,8 @@ final class AccountService: ObservableObject {
         return try await Self.finishSignUp(in: transferResult)
       }
       authenticationOutcome = Self.outcome(from: result)
-      finishInteractiveSignIn()
+      try await finishInteractiveSignIn()
+      Self.saveLastSignInProvider(.apple)
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: ADEAnalyticsSignInProvider.apple.rawValue
@@ -1637,6 +1742,241 @@ final class AccountService: ObservableObject {
     } catch {
       recordSignInFailure(provider: .apple, error: error)
       throw error
+    }
+  }
+
+  // MARK: - Last-used sign-in provider & 1-step GitHub sign-in
+
+  private static let lastSignInProviderKey = "ade.ios.lastSignInProvider"
+
+  static var lastSignInProvider: ADEAnalyticsSignInProvider? {
+    guard let raw = UserDefaults.standard.string(forKey: lastSignInProviderKey) else { return nil }
+    return ADEAnalyticsSignInProvider(rawValue: raw)
+  }
+
+  static func saveLastSignInProvider(_ provider: ADEAnalyticsSignInProvider) {
+    UserDefaults.standard.set(provider.rawValue, forKey: lastSignInProviderKey)
+  }
+
+  private struct GithubOneStepStartBody: Encodable {
+    let client = "ios"
+    let mode: String
+    let clientScheme: String
+    let signupOrigin = SignupOrigin()
+    struct SignupOrigin: Encodable { let surface = "ios" }
+  }
+
+  private struct GithubOneStepStartAnswer: Decodable {
+    let signInId: String
+    let authorizeUrl: String
+    let redeemSecret: String
+  }
+
+  private struct GithubOneStepRedeemBody: Encodable {
+    let signInId: String
+    let redeemSecret: String
+    let callbackCode: String
+  }
+
+  private struct GithubOneStepRedeemAnswer: Decodable {
+    let status: String
+    let resultCode: String?
+    let ticket: String?
+    let isNewAccount: Bool?
+  }
+
+  private struct PendingGithubOneStep {
+    let signInId: String
+    let redeemSecret: String
+    let baseURL: URL
+  }
+
+  private var githubOneStepWebSession: ASWebAuthenticationSession?
+  private var githubOneStepContinuation: CheckedContinuation<URL, Error>?
+  private var pendingGithubOneStep: PendingGithubOneStep?
+  private let githubOneStepAnchor = AccountWebAuthAnchor()
+
+  /// Completes a 1-step GitHub auth session when Safari or GitHub Mobile hands
+  /// the `ade://github/auth` callback back via `.onOpenURL` — either while
+  /// `ASWebAuthenticationSession` is still open or after it dismissed.
+  func handleGithubOneStepAuthCallback(_ url: URL) {
+    guard let pending = pendingGithubOneStep else { return }
+    let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    guard items.first(where: { $0.name == "signIn" })?.value == pending.signInId else { return }
+    if let continuation = githubOneStepContinuation {
+      githubOneStepContinuation = nil
+      let session = githubOneStepWebSession
+      githubOneStepWebSession = nil
+      session?.cancel()
+      continuation.resume(returning: url)
+      return
+    }
+    Task { @MainActor in
+      lastError = nil
+      do {
+        try await redeemGithubOneStep(callbackURL: url, pending: pending)
+      } catch {
+        recordSignInFailure(provider: .github, error: error)
+        if !AccountSignInCancellation.isUserCancellation(error) {
+          let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+          lastError = detail.isEmpty ? "GitHub sign-in didn't finish. Try again." : detail
+        }
+      }
+    }
+  }
+
+  /// One-step "Continue with GitHub": installs & authorizes the DAEX GitHub App,
+  /// creates/links the Clerk account (auto-linking on verified email), saves the
+  /// repo grant, and redeems a single-use Clerk sign-in ticket. Falls back to
+  /// Clerk's standard GitHub OAuth if the directory route isn't enabled yet or
+  /// if the matched Clerk account requires 2FA.
+  func signInWithGithubOneStep(mode explicitMode: String? = nil) async throws {
+    guard let baseURL = AccountConfig.directoryBaseURL else {
+      try await signInWithOAuth(.github)
+      return
+    }
+    lastError = nil
+    let scheme = GitHubAccountConnection.clientScheme
+    let mode = explicitMode ?? (Self.lastSignInProvider == .github ? "authorize" : "install")
+    do {
+      var startReq = URLRequest(url: baseURL.appendingPathComponent("github/app/auth/start"))
+      startReq.httpMethod = "POST"
+      startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      startReq.setValue("application/json", forHTTPHeaderField: "Accept")
+      startReq.timeoutInterval = 15
+      startReq.httpBody = try JSONEncoder().encode(GithubOneStepStartBody(mode: mode, clientScheme: scheme))
+
+      let (startData, startResp) = try await URLSession.adeAccount.data(for: startReq)
+      guard let startHttp = startResp as? HTTPURLResponse else {
+        throw AccountError.message("Couldn't reach \(Brand.name) to start GitHub sign-in.")
+      }
+      if startHttp.statusCode == 503 || startHttp.statusCode == 404 {
+        try await signInWithOAuth(.github)
+        return
+      }
+      guard (200..<300).contains(startHttp.statusCode),
+            let started = try? JSONDecoder().decode(GithubOneStepStartAnswer.self, from: startData),
+            let authorizeURL = URL(string: started.authorizeUrl) else {
+        throw AccountError.message("GitHub sign-in isn't available right now. Try again.")
+      }
+
+      let pending = PendingGithubOneStep(
+        signInId: started.signInId,
+        redeemSecret: started.redeemSecret,
+        baseURL: baseURL
+      )
+      pendingGithubOneStep = pending
+      let callbackURL = try await presentGithubOneStepWebAuth(url: authorizeURL, scheme: scheme)
+      try await redeemGithubOneStep(callbackURL: callbackURL, pending: pending)
+    } catch {
+      recordSignInFailure(provider: .github, error: error)
+      throw error
+    }
+  }
+
+  private func redeemGithubOneStep(callbackURL: URL, pending: PendingGithubOneStep) async throws {
+    let items = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let returnedSignInId = items.first { $0.name == "signIn" }?.value
+    let status = items.first { $0.name == "status" }?.value
+    let callbackCode = items.first { $0.name == "code" }?.value ?? ""
+    if status == "denied" {
+      if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+      throw CancellationError()
+    }
+    if status == "requested" {
+      if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+      throw AccountError.message("Your organization needs to approve the \(Brand.name) GitHub App first.")
+    }
+    guard returnedSignInId == pending.signInId, !callbackCode.isEmpty else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+
+    var redeemReq = URLRequest(url: pending.baseURL.appendingPathComponent("github/app/auth/redeem"))
+    redeemReq.httpMethod = "POST"
+    redeemReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    redeemReq.setValue("application/json", forHTTPHeaderField: "Accept")
+    redeemReq.timeoutInterval = 15
+    redeemReq.httpBody = try JSONEncoder().encode(
+      GithubOneStepRedeemBody(
+        signInId: pending.signInId,
+        redeemSecret: pending.redeemSecret,
+        callbackCode: callbackCode
+      )
+    )
+
+    let (redeemData, redeemResp) = try await URLSession.adeAccount.data(for: redeemReq)
+    guard let redeemHttp = redeemResp as? HTTPURLResponse,
+          (200..<300).contains(redeemHttp.statusCode),
+          let redeemed = try? JSONDecoder().decode(GithubOneStepRedeemAnswer.self, from: redeemData) else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+    if pendingGithubOneStep?.signInId == pending.signInId { pendingGithubOneStep = nil }
+    if redeemed.resultCode == "denied" { throw CancellationError() }
+    if redeemed.resultCode == "two_factor_required" {
+      // Matched account requires second-factor verification; hand off to Clerk OAuth.
+      try await signInWithOAuth(.github)
+      return
+    }
+    if redeemed.resultCode == "account_locked" {
+      throw AccountError.message("This account is temporarily locked. Try again later or contact support.")
+    }
+    if redeemed.resultCode == "no_verified_email" {
+      throw AccountError.message("GitHub didn't share a verified email address. Verify your email on GitHub or try another option.")
+    }
+    guard redeemed.status == "done", let ticket = redeemed.ticket, !ticket.isEmpty else {
+      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
+    }
+
+    let signIn = try await signInStep {
+      try await Clerk.shared.auth.signInWithTicket(ticket)
+    }
+    guard signIn.status == .complete,
+          let sessionId = signIn.createdSessionId,
+          !sessionId.isEmpty else {
+      throw AccountError.message("Your account needs another sign-in step. Try signing in directly.")
+    }
+    if Clerk.shared.session?.id != sessionId {
+      try await Clerk.shared.auth.setActive(sessionId: sessionId)
+    }
+    authenticationOutcome = redeemed.isNewAccount == true ? .newAccount : .returningUser
+    try await finishInteractiveSignIn()
+    Self.saveLastSignInProvider(.github)
+    ProductAnalytics.shared.captureSignInOutcome(
+      authenticationOutcome == .newAccount ? .newAccount : .returningUser,
+      provider: ADEAnalyticsSignInProvider.github.rawValue
+    )
+  }
+
+  private func presentGithubOneStepWebAuth(url: URL, scheme: String) async throws -> URL {
+    if let stale = self.githubOneStepContinuation {
+      self.githubOneStepContinuation = nil
+      self.githubOneStepWebSession?.cancel()
+      self.githubOneStepWebSession = nil
+      stale.resume(throwing: CancellationError())
+    }
+    return try await withCheckedThrowingContinuation { continuation in
+      self.githubOneStepContinuation = continuation
+      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { [weak self] callbackURL, error in
+        Task { @MainActor in
+          guard let self, let pending = self.githubOneStepContinuation else { return }
+          self.githubOneStepContinuation = nil
+          self.githubOneStepWebSession = nil
+          if let callbackURL {
+            pending.resume(returning: callbackURL)
+          } else {
+            pending.resume(throwing: error ?? CancellationError())
+          }
+        }
+      }
+      session.presentationContextProvider = githubOneStepAnchor
+      session.prefersEphemeralWebBrowserSession = false
+      self.githubOneStepWebSession = session
+      if !session.start() {
+        let pending = self.githubOneStepContinuation
+        self.githubOneStepContinuation = nil
+        self.githubOneStepWebSession = nil
+        pending?.resume(throwing: AccountError.message("Couldn't open GitHub sign-in."))
+      }
     }
   }
 
@@ -1728,6 +2068,8 @@ final class AccountService: ObservableObject {
     // app kill at any later point leaves it, and the next launch finishes
     // this sign-out (`finishInterruptedSignOutIfNeeded`).
     signOutProgress.begin(ownerId: identity?.userId ?? deviceOwnershipStore.state.ownerId)
+    // A live call reports what it used with this account's sign-in.
+    await VoiceCallCenter.shared.endBeforeSignOut()
     // Capture the current credential and persist the cleanup obligation before
     // invalidating local authorization. The UI/account boundary is then
     // committed before the bounded Relay request begins.
@@ -1965,10 +2307,10 @@ final class AccountService: ObservableObject {
       snapshot: existing
     )
     if let failureMessage = pendingAckOutcome.failureMessage {
-      attentionAckFailure = failureMessage
+      publishIfChanged(\.attentionAckFailure, failureMessage)
     } else if !pendingAckOutcome.attemptedItemIds.isEmpty,
               pendingAckOutcome.staleItemIds.isEmpty {
-      attentionAckFailure = nil
+      publishIfChanged(\.attentionAckFailure, nil)
     }
     // A cursor saved by a build that did not ask for agent messages has
     // already moved past the ones the relay held back, so the first fetch
@@ -2004,13 +2346,26 @@ final class AccountService: ObservableObject {
         current: current,
         incoming: delta
       )
-      guard ADESharedContainer.writeAttentionSnapshot(complete) else { return }
+      guard await ADESharedContainer.storeAttentionSnapshot(complete),
+            isPairingCommitAuthorized(initialSession.authorization),
+            identity?.userId == requestedOwnerId else {
+        return
+      }
       if !cursorIncludesMessages {
         ADESharedContainer.defaults.set(true, forKey: Self.attentionCursorIncludesMessagesKey)
       }
-      attentionRefreshFailure = nil
-      attentionSnapshotRevision &+= 1
-      WidgetReloadBridge.reloadAllTimelines()
+      publishIfChanged(\.attentionRefreshFailure, nil)
+      let now = Date()
+      // A snapshot older than a day is not drawn (`ActivityDrawerModel`), so the
+      // same content with a new time shows again.
+      let changed = current.map {
+        now.timeIntervalSince($0.generatedAt) > 86_400 || accountAttentionContentChanged(from: $0, to: complete)
+      } ?? true
+      if changed { attentionSnapshotRevision &+= 1 }
+      if changed || now.timeIntervalSince(attentionWidgetsReloadedAt) > Self.attentionWidgetFreshnessReloadInterval {
+        attentionWidgetsReloadedAt = now
+        WidgetReloadBridge.reloadAllTimelines()
+      }
       // An alert for something already looked at on another device (or gone)
       // should not sit in Notification Center waiting to be looked at again.
       let settledIds = accountAttentionSettledItemIds(
@@ -2037,19 +2392,19 @@ final class AccountService: ObservableObject {
           limitingTo: retryItemIds
         )
         if let failureMessage = retryOutcome.failureMessage {
-          attentionAckFailure = failureMessage
+          publishIfChanged(\.attentionAckFailure, failureMessage)
         } else if !retryOutcome.staleItemIds.isEmpty {
-          attentionAckFailure = "Activity changed again before the update was applied. Try again."
+          publishIfChanged(\.attentionAckFailure, "Activity changed again before the update was applied. Try again.")
         } else {
-          attentionAckFailure = nil
+          publishIfChanged(\.attentionAckFailure, nil)
         }
       } else if pendingAckOutcome.failureMessage == nil {
-        attentionAckFailure = nil
+        publishIfChanged(\.attentionAckFailure, nil)
       }
     } catch {
       // Keep the last-known account snapshot and machine-local fallback, but
       // say so: an unreachable relay must not read as "nothing is happening".
-      attentionRefreshFailure = "Couldn't reach your computers. Showing the last known activity."
+      publishIfChanged(\.attentionRefreshFailure, "Couldn't reach your computers. Showing the last known activity.")
     }
   }
 
@@ -2631,12 +2986,12 @@ final class AccountService: ObservableObject {
   }
 
   private func clearAttentionSnapshot() {
-    guard ADESharedContainer.defaults.data(
+    let hadSnapshot = ADESharedContainer.defaults.data(
       forKey: ADESharedContainer.attentionSnapshotKey
-    ) != nil else {
-      return
-    }
+    ) != nil
+    // Also with nothing saved: a write still on its way is dropped.
     ADESharedContainer.clearAttentionSnapshot()
+    guard hadSnapshot else { return }
     attentionSnapshotRevision &+= 1
     WidgetReloadBridge.reloadAllTimelines()
   }
@@ -2686,19 +3041,20 @@ final class AccountService: ObservableObject {
   private func performLoadMachines() async {
     guard isSignedIn, let requestedOwnerId = identity?.userId else { return }
     guard let baseURL = AccountConfig.directoryBaseURL else {
-      machinesState = .unconfigured
+      publishIfChanged(\.machinesState, .unconfigured)
       return
     }
     guard let initialSession = await pairingSession() else {
       guard identity?.userId == requestedOwnerId, phase == .signedIn else { return }
-      machinesState = .unreachable("Sign in again to load your computers.")
+      publishIfChanged(\.machinesState, .unreachable("Sign in again to load your computers."))
       return
     }
     guard initialSession.authorization.ownerId == requestedOwnerId,
           isPairingCommitAuthorized(initialSession.authorization) else { return }
 
-    if machines.isEmpty {
-      machinesState = .loading
+    // An account known to have no computers is read again behind that answer.
+    if machines.isEmpty, machinesState != .loaded {
+      publishIfChanged(\.machinesState, .loading)
     }
     machinesReadsStarted += 1
     let readOrder = machinesReadsStarted
@@ -2768,10 +3124,10 @@ final class AccountService: ObservableObject {
             readOrder > machinesReadApplied else { return }
       machinesReadApplied = readOrder
       let fetched = list.machines
-      machines = fetched
-      forgottenMachines = list.forgotten
-      removedMachines = list.removed
-      machineWipes = list.wipes
+      publishIfChanged(\.machines, fetched)
+      publishIfChanged(\.forgottenMachines, list.forgotten)
+      publishIfChanged(\.removedMachines, list.removed)
+      publishIfChanged(\.machineWipes, list.wipes)
       rememberFleetKeys(of: fetched, ownerId: requestedOwnerId)
       SyncService.shared?.adoptVerifiedAccountRelayMetadata(
         from: fetched,
@@ -2783,13 +3139,14 @@ final class AccountService: ObservableObject {
         activeMachines: fetched
       )
       lastMachinesReadCompletedAt = Date()
-      machinesState = .loaded
+      publishIfChanged(\.machinesState, .loaded)
+      machinesRead.send(fetched)
     } catch let error as AccountDirectoryClient.DirectoryError {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
-      machinesState = .unreachable(error.localizedDescription)
+      publishIfChanged(\.machinesState, .unreachable(error.localizedDescription))
     } catch {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
-      machinesState = .unreachable("Couldn't load your computers.")
+      publishIfChanged(\.machinesState, .unreachable("Couldn't load your computers."))
     }
   }
 
@@ -3019,6 +3376,16 @@ final class AccountService: ObservableObject {
         guard let signUp = Clerk.shared.auth.currentSignUp else {
           throw AccountError.message("Start the email verification again.")
         }
+        // The code box stays open meanwhile, and a link can bring another code: the account gets the one held now.
+        let metadata = Self.signUpMetadata
+        if signUp.unsafeMetadata != metadata {
+          do {
+            try await signUp.update(unsafeMetadata: metadata)
+          } catch {
+            // Never worth the account: the sign-up goes on with what it has.
+            CrashReporting.capture(error, context: ["area": "account.sign_up_code"])
+          }
+        }
         try await Self.finishSignUp(try await signUp.verifyEmailCode(code))
       }
     )
@@ -3028,7 +3395,13 @@ final class AccountService: ObservableObject {
   /// `unsafe_metadata` (used only when the flow creates an account). A
   /// suggestion: the account server's Clerk webhook keeps it only as a value of
   /// its own closed list (`signupOrigin` in apps/account-directory/src/signupAnalytics.ts).
-  private static let signUpMetadata: JSON = .object(["daex_signup_surface": .string("ios")])
+  /// `daex_signup_code`: the promo code held at sign-in, so the server adds it
+  /// even if this phone never gets to. A friend's invite is entered after sign-in.
+  private nonisolated static var signUpMetadata: JSON {
+    let code = PendingInvite.load().flatMap { PendingInvite.isPromo($0) ? $0 : nil }
+    // Null, not left out: it also clears an earlier one.
+    return .object(["daex_signup_surface": .string("ios"), "daex_signup_code": code.map { JSON.string($0) } ?? JSON.null])
+  }
 
   /// Finishes a sign-up Clerk holds back only for the legal acceptance
   /// (ClerkKit's Google, GitHub and Apple transfer flow does not send it; the
@@ -3151,4 +3524,55 @@ func accountAttentionSettledItemIds(
     settled.insert(id)
   }
   return settled
+}
+
+/// Whether Activity and the widgets draw anything new. Every answer carries a
+/// new time, and a new "last seen" for each computer that is online, which is
+/// drawn only for one that is not.
+func accountAttentionContentChanged(
+  from previous: AccountAttentionSnapshot,
+  to next: AccountAttentionSnapshot
+) -> Bool {
+  func drawn(_ machines: [AccountAttentionMachine]?) -> [String: AccountAttentionMachine] {
+    Dictionary((machines ?? []).map { machine in
+      (machine.machineKey, AccountAttentionMachine(
+        machineKey: machine.machineKey,
+        accountMachineKey: machine.accountMachineKey,
+        name: machine.name,
+        online: machine.online,
+        lastSeenAt: machine.online ? nil : machine.lastSeenAt
+      ))
+    }, uniquingKeysWith: { _, latest in latest })
+  }
+  func byId(_ snapshot: AccountAttentionSnapshot) -> [String: AccountAttentionItem] {
+    Dictionary(snapshot.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  }
+  guard previous.streamId == next.streamId,
+        previous.itemsTruncated == next.itemsTruncated,
+        drawn(previous.machines) == drawn(next.machines)
+  else { return true }
+  // Each item carries its computer's presence too: the earlier items are
+  // compared with the presence of now.
+  let previousItems = previous.merging(AccountAttentionSnapshot(
+    contractVersion: previous.contractVersion,
+    streamId: previous.streamId,
+    revision: previous.revision,
+    generatedAt: next.generatedAt,
+    machines: next.machines,
+    items: []
+  ))
+  return byId(previousItems) != byId(next)
+}
+
+@MainActor
+private final class AccountWebAuthAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    if let window = active?.windows.first(where: \.isKeyWindow) ?? active?.windows.first {
+      return window
+    }
+    if let active { return ASPresentationAnchor(windowScene: active) }
+    return ASPresentationAnchor()
+  }
 }

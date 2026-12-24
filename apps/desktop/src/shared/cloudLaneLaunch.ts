@@ -6,6 +6,7 @@
  * `ade_request_id`, which is the launch id.
  */
 
+import { GIT_ORIGIN } from "../../../account-directory/src/artifacts/contract";
 import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   cloudCatalogOf,
@@ -26,7 +27,13 @@ import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot } from ".
 import type { AgentChatFileRef } from "./types/chat";
 import { DEFAULT_LANE_START } from "./laneStart";
 import { isChatLaunchSucceeded } from "./chatLaunch";
-import { CLOUD_LANE_METADATA, CLOUD_LAUNCH_MAX_ARGS_BYTES, cloudLaneColorOf } from "../../../account-directory/src/cloud/contract";
+import {
+  CLOUD_LANE_METADATA,
+  CLOUD_LAUNCH_MAX_ARGS_BYTES,
+  cloudLaneColorOf,
+  type CloudLaunchAttachment,
+} from "../../../account-directory/src/cloud/contract";
+import { basenameCrossPlatform } from "./pathDisplay";
 import { allocateLaneColor } from "./laneColorPalette";
 import { BRAND } from "./brand";
 
@@ -46,7 +53,7 @@ export type { CloudLaneWithoutComputer } from "../../../account-directory/src/cl
  * the machine list show the new name.
  */
 export function cloudLaneConfig(config: ChatLaunchLaneConfig | null | undefined): ChatLaunchLaneConfig {
-  if (config?.mode === "existing") return config;
+  if (config?.mode === "existing" || config?.mode === "primary") return config;
   const autoName = !config || config.autoName === true;
   const { autoName: _autoName, ...base }: ChatLaunchLaneConfig = config ?? { mode: "new" };
   return { ...base, mode: "new", start: { ...(base.start ?? DEFAULT_LANE_START), on: "remote" }, ...(autoName ? { autoName: true } : {}) };
@@ -65,7 +72,7 @@ export function cloudLaunchLaneFields(
   return {
     name,
     ...(lane.mode === "existing" && lane.branchRef ? { existingBranch: lane.branchRef } : {}),
-    ...(lane.mode !== "existing" && lane.start?.from === "branch" && lane.start.branch ? { from: lane.start.branch } : {}),
+    ...(lane.mode === "new" && lane.start?.from === "branch" && lane.start.branch ? { from: lane.start.branch } : {}),
     ...(lane.mode !== "existing" && lane.autoName ? { autoName: true as const } : {}),
     ...(color ? { color } : {}),
   };
@@ -95,6 +102,60 @@ export function withCloudLaneColor(
 /** Only links: files from the sending computer travel as the server's files, never as its paths. */
 const linksOnly = (list: AgentChatFileRef[] | undefined): AgentChatFileRef[] | undefined =>
   list ? list.filter((file) => file.type === "image-url") : list;
+
+/**
+ * Per-uploaded-file intent metadata carried in `appArgs` when a launch carries
+ * folded pasted prompts (`intent: "user_prompt"`), so older account servers
+ * that predate `CloudLaunchAttachment.intent` still preserve prompt expansion
+ * without ever leaking local file paths into `appArgs`.
+ */
+function cloudFileIntentsOf(list: readonly AgentChatFileRef[] | undefined): Array<"user_prompt" | null> | null {
+  if (!list?.length) return null;
+  const intents = list
+    .filter((file) => file.type !== "image-url")
+    .map((file) => (file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : null));
+  return intents.some((intent) => intent === "user_prompt") ? intents : null;
+}
+
+/** Reads per-file intents persisted by {@link cloudLaunchAppArgs} in `request.launch`. */
+export function readCloudLaunchFileIntents(appArgs: unknown): Array<"user_prompt" | null> {
+  if (!appArgs || typeof appArgs !== "object") return [];
+  const raw = (appArgs as Record<string, unknown>).cloudFileIntents;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => (entry === "user_prompt" ? "user_prompt" : null));
+}
+
+/**
+ * Reads uploaded file descriptors carried in `request.launch` for CLI-mode
+ * cloud lane launches (which travel with `kind: "lane"` and no `request.chat`).
+ * Normalizes `name` to a cross-platform basename for Windows/POSIX safety.
+ */
+export function readCloudLaunchUploadedFiles(appArgs: unknown): CloudLaunchAttachment[] {
+  if (!appArgs || typeof appArgs !== "object") return [];
+  const raw = (appArgs as Record<string, unknown>).cloudUploadedFiles;
+  if (!Array.isArray(raw)) return [];
+  const out: CloudLaunchAttachment[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const fileId = typeof record.fileId === "string" ? record.fileId.trim() : "";
+    const rawName = typeof record.name === "string" ? record.name.trim() : "";
+    const contentType = typeof record.contentType === "string" ? record.contentType.trim() : "";
+    const sizeBytes = typeof record.sizeBytes === "number" && Number.isFinite(record.sizeBytes) && record.sizeBytes >= 0
+      ? record.sizeBytes
+      : null;
+    if (!fileId || !rawName || !contentType || sizeBytes === null) continue;
+    const name = basenameCrossPlatform(rawName) || "file";
+    out.push({
+      fileId,
+      name,
+      contentType,
+      sizeBytes,
+      ...(record.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
+    });
+  }
+  return out;
+}
 
 /** Bytes as the server counts them (UTF-8), not UTF-16 string length. */
 const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -170,15 +231,27 @@ function cutIssueTexts(appArgs: Record<string, unknown>, issues: unknown[]): voi
  * dropped. Null when even that is over: the caller refuses the send, as a
  * chat started from the facts alone would run looser or lose its issue.
  */
-export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "priorStages">): Record<string, unknown> | null {
+export function cloudLaunchAppArgs(
+  launch: Omit<ChatLaunchArgs, "cloud" | "priorStages">,
+  uploadedFiles?: readonly CloudLaunchAttachment[],
+): Record<string, unknown> | null {
   const chatFacts = launch.kind === "chat" && Boolean(launch.chat?.create);
   const { prompt: _prompt, ...rest } = launch;
+  const cloudFileIntents = cloudFileIntentsOf(launch.chat?.message.attachments ?? launch.attachments);
+  const cloudUploadedFiles = launch.kind === "cli" && uploadedFiles?.length
+    ? uploadedFiles.map((file) => ({
+      ...file,
+      name: basenameCrossPlatform(file.name) || "file",
+    }))
+    : null;
   let appArgs: Record<string, unknown> = {
     ...(chatFacts ? rest : launch),
     ...(launch.attachments ? { attachments: linksOnly(launch.attachments) } : {}),
     ...(launch.chat
       ? { chat: { ...launch.chat, message: { ...launch.chat.message, ...(chatFacts ? { text: "" } : {}), attachments: linksOnly(launch.chat.message.attachments) } } }
       : {}),
+    ...(cloudFileIntents ? { cloudFileIntents } : {}),
+    ...(cloudUploadedFiles ? { cloudUploadedFiles } : {}),
     laneConfig: cloudLaneConfig(launch.laneConfig),
   };
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
@@ -216,7 +289,9 @@ export function cloudLaunchAppArgs(launch: Omit<ChatLaunchArgs, "cloud" | "prior
   }
   if (jsonBytes(appArgs) <= CLOUD_LAUNCH_MAX_ARGS_BYTES) return appArgs;
 
-  // d. Without the attachments (issues and links). The create fields stay.
+  // d. Without the attachments (issues and links). The create fields and
+  // `cloudFileIntents` stay so uploaded pasted prompts still expand on older
+  // account servers that strip `attachment.intent`.
   {
     const { attachments: _attachments, ...lighter } = appArgs;
     const chat = lighter.chat as { message?: Record<string, unknown> } | undefined;
@@ -284,6 +359,8 @@ export function cloudLaneStartBlock(
     personMessage?: boolean;
     /** A DAEX Cloud Mac start (`mac`): it always uses credits. */
     os?: "linux" | "mac" | null;
+    /** A DAEX Upstream task: draws from the account's separate monthly Upstream credits first. */
+    upstream?: boolean;
   } = { newLane: true },
 ): CloudLaneStartBlock | null {
   if (!account) return null;
@@ -297,7 +374,8 @@ export function cloudLaneStartBlock(
   // A held free plan (GitHub rules, refused) stops every size, Small too.
   const github = (account as Partial<CloudAccountState>).rules === "free" ? cloudFreePlanOf(account).github : undefined;
   const why = github && github.state !== "ok" ? github.sentence : null;
-  if (cloudOutOfHours(account) && !extraHours?.enabled && (usesHours || why)) {
+  const upstreamCovered = Boolean(options.upstream && !why && (account.upstream?.credits?.leftMilli ?? 0) > 0);
+  if (!upstreamCovered && cloudOutOfHours(account) && !extraHours?.enabled && (usesHours || why)) {
     // The free plan's GitHub rules hold its credits: their sentence says why and what to do.
     return {
       code: "out_of_hours",
@@ -381,10 +459,15 @@ export function githubRepoOf(originUrl: string | null | undefined): { identity: 
   return identity && match ? { identity, owner: match[1]!, repo: match[2]! } : null;
 }
 
-/** True for a GitHub origin: ADE Cloud sets up GitHub repositories only. */
-function isGithubOrigin(originUrl: string | null | undefined): boolean {
-  return githubRepoOf(originUrl) != null;
+/** Match the same canonical hosted origins accepted by the launch Worker. */
+export function daexCloudClone(originUrl: string | null | undefined) {
+  const identity = originUrl?.trim().replace(/^https:\/\//, "").replace(/\.git$/, "") ?? "";
+  const match = GIT_ORIGIN.exec(identity);
+  return match ? { identity, cloneUrl: `https://${identity}.git`, repoName: match[1]! } : null;
 }
+
+/** A start that has no Git address because nothing could read it now; not a project without one. */
+export const PROJECT_ADDRESS_UNREADABLE = `${BRAND.NAME} couldn't read this project's Git address. Try again.`;
 
 /** A start refusal: the sentence, and a short form for a narrow prompt box. */
 export type CloudLaneLaunchRefusal = { message: string; short: string; /** `no_github`: Publish to GitHub lifts it. */ code?: "no_github" };
@@ -400,11 +483,11 @@ export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; origi
     return { message: "A chat launch needs its first message.", short: "Add a message first." };
   }
   if (!args.cloud?.sizeId) return { message: `Pick a size for the ${BRAND.CLOUD_NAME} computer.`, short: "Pick a size first." };
-  if (!isGithubOrigin(input.originUrl)) {
-    const message = `${BRAND.CLOUD_NAME} needs this project on GitHub.`;
+  if (!daexCloudClone(input.originUrl) && !githubRepoOf(input.originUrl)) {
+    const message = `${BRAND.CLOUD_NAME} needs a project synced with DAEX or GitHub.`;
     // Another host's origin: Publish can't add a second one, so no way through here.
-    if (input.originUrl?.trim()) return { message, short: "Needs GitHub." };
-    return { message, short: "Needs GitHub.", code: "no_github" };
+    if (input.originUrl?.trim()) return { message, short: "Needs a synced project." };
+    return { message, short: "Needs a synced project.", code: "no_github" };
   }
   if (args.laneConfig?.start?.on === "uncommitted") {
     return {
@@ -426,6 +509,86 @@ export type CloudLaneLaunchMethod =
   | "queueMessage"
   | "completeClient";
 
+/** Stand-in path prefix for attachments held on this device until Send (`heldChatAttachments.ts`). */
+export const HELD_ATTACHMENT_PATH_PREFIX = "ade-held:";
+
+/** Plain message shown when a device-held attachment's bytes are no longer available. */
+export function heldAttachmentGoneMessage(filePath: string): string {
+  const name = filePath.split(/[\\/]/).pop() || "a file";
+  return `"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`;
+}
+
+/** Known MIME types for cloud launch attachment uploads, by lowercase file extension. */
+export const CLOUD_LAUNCH_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".heic": "image/heic",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".json": "application/json",
+  ".csv": "text/csv",
+};
+
+/**
+ * Where a cloud launch attachment's bytes come from, keyed by `attachment.path`
+ * on `CloudLaneLaunchCallRequest`:
+ * - `bytes`: held on this device (`ade-held:`) or pasted in this window.
+ * - `local`: a real file on THIS computer's disk (even if the draft staged a
+ *   copy on another machine).
+ * - `remote`: the exact remote machine that holds this file (even when the tab
+ *   itself is local on this computer).
+ */
+export type CloudLaneLaunchAttachmentSource =
+  | { kind: "bytes"; data: string; filename: string; mimeType?: string | null }
+  | { kind: "local"; sourcePath: string; filename?: string }
+  | { kind: "remote"; targetId: string; projectId: string; rootPath: string };
+
+/** Validates wire-supplied per-attachment source hints into a null-prototype map. */
+export function parseCloudLaneLaunchAttachmentSources(
+  raw: unknown,
+): Record<string, CloudLaneLaunchAttachmentSource> | null {
+  if (!isPlainRecord(raw)) return null;
+  const parsed = Object.create(null) as Record<string, CloudLaneLaunchAttachmentSource>;
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || !isPlainRecord(value)) continue;
+    if (value.kind === "bytes" && typeof value.data === "string" && typeof value.filename === "string") {
+      parsed[key] = {
+        kind: "bytes",
+        data: value.data,
+        filename: value.filename,
+        ...(typeof value.mimeType === "string" ? { mimeType: value.mimeType } : {}),
+      };
+      count += 1;
+    } else if (value.kind === "local" && typeof value.sourcePath === "string" && value.sourcePath.trim()) {
+      parsed[key] = {
+        kind: "local",
+        sourcePath: value.sourcePath,
+        ...(typeof value.filename === "string" ? { filename: value.filename } : {}),
+      };
+      count += 1;
+    } else if (
+      value.kind === "remote"
+      && typeof value.targetId === "string" && value.targetId.trim()
+      && typeof value.projectId === "string" && value.projectId.trim()
+      && typeof value.rootPath === "string" && value.rootPath.trim()
+    ) {
+      parsed[key] = {
+        kind: "remote",
+        targetId: value.targetId,
+        projectId: value.projectId,
+        rootPath: value.rootPath,
+      };
+      count += 1;
+    }
+  }
+  return count > 0 ? parsed : null;
+}
+
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
   args?: unknown;
@@ -443,6 +606,8 @@ export type CloudLaneLaunchCallRequest = {
      */
     remote?: { targetId: string; projectId: string; rootPath?: string } | null;
   } | null;
+  /** Per-attachment source hints for `start` and `queueMessage`, keyed by `attachment.path`. */
+  attachmentSources?: Record<string, CloudLaneLaunchAttachmentSource> | null;
 };
 
 /**

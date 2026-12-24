@@ -42,6 +42,10 @@ import {
   reportMachineSignedOut,
 } from "./accountMachineSignOut";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
+
+/** Upper bound on token lookup/refresh inside `listMachines()` so wake-time stalls degrade cleanly instead of hitting the 30 s IPC timeout. */
+const ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS = 12_000;
 
 type AccountMachinePairer = {
   pairWithAccountMachine(
@@ -269,6 +273,7 @@ export class AccountMachineDirectoryAnswerError extends Error {
   ) {
     super(message);
     this.name = "AccountMachineDirectoryAnswerError";
+    markExpected(this, "user");
   }
 }
 
@@ -394,9 +399,49 @@ export class AccountMachineDirectoryService {
       }
       return { state: "signed_out", machines: [], message: null };
     }
+    const tokenTimeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS, options.timeoutMs)
+      : ACCOUNT_LIST_MACHINES_TOKEN_TIMEOUT_MS;
+    const makeTokenTimeoutError = (): Error & { retryableRefreshTimeout: true } =>
+      Object.assign(
+        new Error(`${BRAND.NAME} couldn't refresh your account sign-in in time. Try again in a moment.`),
+        { retryableRefreshTimeout: true as const },
+      );
+    const boundedGetAccessToken = async (tokenOptions?: { forceRefresh?: boolean }): Promise<string> => {
+      if (options.signal?.aborted) {
+        throw makeTokenTimeoutError();
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+      const tokenPromise = tokenOptions
+        ? this.account.getAccessToken(tokenOptions)
+        : this.account.getAccessToken();
+      // Avoid unhandled rejection if the timeout/abort settles before the token lookup rejects.
+      void tokenPromise.catch(() => undefined);
+      try {
+        return await Promise.race([
+          tokenPromise,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(makeTokenTimeoutError());
+            }, tokenTimeoutMs);
+            timer.unref?.();
+            if (options.signal) {
+              onAbort = () => {
+                reject(makeTokenTimeoutError());
+              };
+              options.signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (options.signal && onAbort) options.signal.removeEventListener("abort", onAbort);
+      }
+    };
     let token: string;
     try {
-      token = await this.account.getAccessToken();
+      token = await boundedGetAccessToken();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return /not signed in|session expired/i.test(message)
@@ -410,7 +455,7 @@ export class AccountMachineDirectoryService {
         ),
       ),
       accessToken: token,
-      refreshAccessToken: () => this.account.getAccessToken({ forceRefresh: true }),
+      refreshAccessToken: () => boundedGetAccessToken({ forceRefresh: true }),
       fetchImpl: this.options.fetchImpl,
       signal: options.signal,
       timeoutMs: options.timeoutMs,

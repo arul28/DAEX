@@ -1,3 +1,4 @@
+import "../../scripts/check-test-temp.mjs";
 import path from "node:path";
 import { defineConfig } from "vitest/config";
 import { BaseSequencer } from "vitest/node";
@@ -31,6 +32,7 @@ export default defineConfig({
     alias: [
       { find: /^@emoji-mart\/data(?:\/.*)?$/, replacement: emojiDataStub },
       { find: "@lobehub/icons", replacement: lobeIconsStub },
+      { find: /^.*\/lib\/lobeIcons(?:\.ts)?$/, replacement: lobeIconsStub },
       { find: "virtual:ade-scene-three", replacement: sceneThreeStub },
       { find: /^.*browser-mock-ade-snapshot\.generated\.json$/, replacement: browserMockSnapshotStub },
         ],

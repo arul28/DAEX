@@ -44,10 +44,44 @@ Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.t
 ### GitHub relay and App
 
 - `apps/webhook-relay/`: the hosted Cloudflare Worker. Stores GitHub App deliveries in D1 (7 days, slimmed), serves repo-scoped `/status`, `/events` (`seq:<n>` cursors, ascending pages with `hasMore`) and `/subscribe` (WebSocket wake-ups, no payload), webhook heal/delivery routes, and custom hooks. See `apps/webhook-relay/README.md`.
-- `main/services/github/githubRelayConfig.ts`: relay base URL and auth mode.
+- `main/services/github/githubRelayConfig.ts`: relay base URL (from the environment, else DAEX's own) and auth mode.
 - `main/services/github/githubAppUserAuth*.ts`: the App user token (device flow, store, lease, `getValidTokenForRelay`, refresh ledger, failure classification). Use `isGitHubOAuthError`, not `instanceof`, since two hosts load it through different paths.
 - `apps/ade-cli/src/services/credentials/credentialChangeRelayRepair.ts`: ends the relay's auth-pending cooldown when the App credential changes on disk.
 - `renderer/components/github/GitHubAppInstallPanel.tsx`: install, authorize, disconnect per repo.
+
+## Chat event waits
+
+A saved rule belongs to the project or account. A one-shot wait belongs to a
+chat on its host. The old workaround of creating a rule with a chat action
+still creates a saved rule. Firing it, disabling it, or using a test name does
+not prove it can be deleted. Saved shows existing rules unchanged. Active
+waits shows pending conditions and Activity shows recent outcomes.
+
+Use `daex prs watch 3608,3610 --on merge --base main` for both merges or
+`daex chat wait-event linear.issue_status_changed --issue ENG-8 --state Done`.
+For comment waits, DAEX resolves an issue key like ENG-8 once at setup
+because some Linear comments include only the issue ID.
+The CLI uses the bound session or `--session`. MCP exposes `waitForEvent`,
+`listEventWaits` and `cancelEventWait`. For a single private callback use
+`daex chat wait-event webhook`. Treat the URL as a secret. The callback
+signals arrival only. Use a signed saved webhook when the payload matters.
+
+`chatEventWaitRegistry.ts` consumes typed deliveries from existing ingress.
+The host keeps partial matches and delivery claims in machine-local
+`chat_event_waits` outside CRR. It checks numbered merge and close states on
+setup and repairs them after relay cursor loss. The wait adds no network
+timer. Existing relay catch-up, normal PR Watch, native schedules and provider
+cron jobs retain their own cadence. Waiting ends at cancellation, archive,
+deletion or expiry (seven days maximum). A match can wait another day for a
+busy chat. History is pruned when arming new waits. A moved chat must re-arm
+on its new owner. A project needs its own connected event source.
+
+Cloud includes only pending numbers in rest subscriptions. Deploy the webhook
+relay first, then account-directory, before rolling out clients.
+Older relays can miss matching Linear waits or wake computers for unrelated
+PRs. A typed delivery eligible for a wait always checks the directory, even
+if a preceding event found no listeners. Raw events such as check runs still
+share the one-minute cache for topics without subscribers.
 
 ## Gotchas
 
@@ -61,7 +95,7 @@ Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.t
 - **Agent turns have no default clock.** `agentTurnLimits` passes `null` unless the step sets a limit.
 - **Active hours read the zone's clock** (`trigger.activeHours.timezone`). A computer fires cron on its own clock; `trigger.timezone` is read only by DAEX Cloud.
 - **Ingress runs are claimed when they start** (`run_claim`). Pass `claimStart` through `runRule` for a new ingress path.
-- **Every rule is yours.** `.ade/ade.yaml` is not read, so a clone cannot add a rule.
+- **Every rule is yours.** No rule is read from the project folder, so a clone cannot add one.
 
 ## Runtime ownership
 
@@ -89,7 +123,7 @@ account sync runs `migrateAutomationRulesToAccount` and
 - **The lease.** A home starts triggered runs only while it synced with the account in the last 10 minutes (`AUTOMATION_HOME_LEASE_MS`); otherwise the rule shows `homeOutOfTouch` and waits. Run now still works.
 - **Changing the home** (**Runs on**, `daex automations run-on <id> [--device … --name …]`): the new home waits `AUTOMATION_HOME_HANDOVER_MS` (12 minutes) before triggered runs, so the old home has seen the change or lost its lease. Run counts move with the rule.
 - **What stays on this computer** (`localReason`): chat-scoped rules, projects with no remote, rules over the relay's 16 KB per setting, and rules saved signed out or under another account.
-- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `.ade/automation-rules.state.json` until a sync confirms them.
+- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `automation-rules.state.json` beside it until a sync confirms them.
 - **Stale writers.** Only `saveAutomationRule` / `deleteAutomationRule` edit or delete an account rule; a generic `projectConfigService.save` may only add one, and a tombstoned rule does not come back.
 - **Signed out**, the state file's copy keeps rules showing and running; edits wait in `local.yaml` and move on sign-in under the same account only.
 - **Newer DAEX.** A rule this build cannot read back exactly is shown paused with `needsNewerAde`, never run, and refuses edits.
@@ -189,7 +223,7 @@ success.
 
 ### Run on DAEX Cloud
 
-- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, under the agent limits. Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
+- **A run on DAEX Cloud** (`execution.cloud`): the home machine still watches the trigger and keeps history, but each run starts its lane on a new cloud computer through `cloud.lane_launch`, with no card (saving the rule was the yes). Needs `laneMode` "create" or "pr-branch", no bound chat, no step that needs this machine (`automationCloudProblem`). See [DAEX Cloud](../ade-cloud/README.md#a-new-lane).
 - **Runs on: DAEX Cloud**: the server is the home, so the rule runs with no computer on. The home `{ kind: "cloud", deviceId: "ade-cloud" }` makes every brain stamp `runsHere: false`. Only agent rules with a new lane per run and no bound chat, on a schedule, a custom webhook (no secret or filters) or Run now (`automationCloudHomeProblem`); the prompt may use only server-filled variables. `automationCloudRegistrar.ts` sends changed cloud-homed rules after each account sync and removes a rule only on positive evidence (home moved, rule deleted), naming the version it saw. Nothing runs on a timer.
 
 ## Cron and file triggers

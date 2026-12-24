@@ -36,17 +36,18 @@ import type {
 import {
   AGENT_CLI_PROCESS_NAMES,
   CLOUD_UNTOUCHED_IDLE_MS,
+  cloudChatWorks,
   type CloudBusyFacts,
   type CloudIdleFacts,
 } from "../power/cloudKeepAwake";
 
 /**
- * Agents working now: chat turns that aren't waiting on the person, and agent
+ * Agents working now: chats at work (`cloudChatWorks`), and agent
  * CLIs (ADE's own, or one started in a shell) whose screen still moves. An
  * hour with no output and no touch is idle, as in the keep-awake.
  */
 export function cloudRunningAgents(facts: Pick<CloudBusyFacts, "chats" | "terminals">, now: number): number {
-  const chats = facts.chats.filter((chat) => !chat.waitingOnPerson && now - chat.lastActivityAt < CLOUD_UNTOUCHED_IDLE_MS).length;
+  const chats = facts.chats.filter((chat) => cloudChatWorks(chat, now)).length;
   const clis = facts.terminals.filter((terminal) => {
     const agent = terminal.kind === "agent_cli" || (terminal.foreground != null && AGENT_CLI_PROCESS_NAMES.has(terminal.foreground));
     return agent && terminal.state === "running" && now - Math.max(terminal.lastOutputAt, terminal.lastInputAt) < CLOUD_UNTOUCHED_IDLE_MS;

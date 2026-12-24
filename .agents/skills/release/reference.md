@@ -1194,7 +1194,7 @@ release changes one; do not trust this table over the file.
 |---|---|---|---|
 | `daex-web-production` | `apps/web/wrangler.jsonc` | Static Assets `ASSETS` and the apex and www routes of daex.dev and ade-app.dev | `deploy-web.yml` job `website` |
 | `ade-web-client` (Pages) | none in repo; built by `apps/desktop/vite.webclient.config.ts` | custom domain `app.ade-app.dev`, Pages URL `ade-web-client.pages.dev` | `npx wrangler@4.105.0 pages deploy apps/desktop/dist/web-client --project-name ade-web-client` |
-| `ade-account-directory` / `ade-account-directory-production` | `apps/account-directory/wrangler.jsonc` | D1 `DB` → `ade-account-directory` (`215bebd4-6601-4705-ab6e-e6f2d1397156`) / `ade-account-directory-production` (`38ebe0bb-ac4d-4b39-b73e-bab2f0092971`), `migrations_dir: migrations`; R2 `DIAGNOSTICS` → `ade-diagnostics` / `ade-diagnostics-production`; vars `ONLINE_WINDOW_MS`, `WEB_CLIENT_ORIGIN`, `PUSH_RELAY_URL`, `DIAGNOSTICS_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_RETENTION_DAYS`, `USAGE_RESEARCH_STORAGE_CEILING_MB`; secrets `DIRECTORY_AUTH_SECRET`, `CLERK_JWKS_URL`, `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID`; cron `* * * * *`; observability on | `npm run deploy:production` |
+| `ade-account-directory` / `ade-account-directory-production` | `apps/account-directory/wrangler.jsonc` | D1 `DB` -> `ade-account-directory` (`215bebd4-6601-4705-ab6e-e6f2d1397156`) / `ade-account-directory-production` (`38ebe0bb-ac4d-4b39-b73e-bab2f0092971`), `migrations_dir: migrations`; R2 `DIAGNOSTICS` -> `ade-diagnostics` / `ade-diagnostics-production`, `CLOUD_CHATS` -> `ade-cloud-chats`; Artifacts `ARTIFACTS` -> `daex-projects-dev` / `daex-projects` (must exist before deploy: `npx wrangler artifacts namespaces list`); Durable Object `PROJECT_CHANGES` -> `ProjectChanges`, migration tag `v1` (`new_sqlite_classes`); custom domains `git-dev.ade-app.dev` (dev) and `account.ade-app.dev`, `git.ade-app.dev` (prod); vars `ARTIFACTS_GIT_HOST`, `ARTIFACTS_NAMESPACE`, `ARTIFACTS_ACCOUNT_ID`, `ONLINE_WINDOW_MS`, `WEB_CLIENT_ORIGIN`, `PUSH_RELAY_URL`, `DIAGNOSTICS_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_DAILY_GLOBAL_LIMIT`, `USAGE_RESEARCH_RETENTION_DAYS`, `USAGE_RESEARCH_STORAGE_CEILING_MB`; secrets `DIRECTORY_AUTH_SECRET`, `CLOUD_CHAT_MASTER_KEY` (required for `daex_git_v1_` tokens), `CLERK_JWKS_URL`, `CLERK_ISSUER`, `CLERK_OAUTH_CLIENT_ID`; cron `* * * * *`; observability on | `npm run deploy:production` |
 | `ade-github-webhook-relay` | `apps/webhook-relay/wrangler.jsonc` | D1 `DB` → `ade-github-relay` (`65e81b4d-2894-444f-9546-390815533b3b`), `migrations_dir: migrations`; Durable Object `REPO_EVENTS` → `RepoEventsDurableObject`, migration tag `v1` (`new_sqlite_classes`); secret `GITHUB_BETA_DISPATCH_TOKEN` (Beta timer); cron `17,47 * * * *` | `npm run deploy` |
 | `ade-tunnel-relay` | `apps/tunnel-relay/wrangler.jsonc` | Durable Object `TUNNEL` → `TunnelDurableObject`, migration tag `v1` (`new_sqlite_classes`); `version_metadata` binding `CF_VERSION_METADATA`; no D1, no R2, no vars, no secrets; observability on | `npm run deploy` |
 | `ade-password-key-service` | `apps/password-key-service/wrangler.jsonc` | no D1, no R2, no Durable Objects, no vars; secrets `PASSWORD_KEK_MASTER`, `KEY_SERVICE_AUTH_SECRET` (answers 503 `unconfigured` without them); `workers_dev: false` (no public URL; only the push relay calls it); observability on | `npm run deploy` |
@@ -1212,11 +1212,16 @@ Two environment facts that are easy to get wrong:
   the code default.
 
 **Surfaces this repo does not use today.** No wrangler config in `apps/` declares
-KV namespaces, Queues, service bindings, Hyperdrive, Vectorize, Analytics Engine,
-`routes`, or `custom_domain`. Do not run checks for them and do not invent
-resource names. If a wrangler config ever declares one, this checklist applies to
-it unchanged: reconcile the declared name against the account listing before
-deploying, and verify it post-deploy.
+KV namespaces, Queues, Hyperdrive, Vectorize, or Analytics Engine. Do not run
+checks for them and do not invent resource names. (`ade-account-directory` DOES
+declare `artifacts`, `durable_objects`, and `routes` with `custom_domain: true`
+for `account.ade-app.dev`, `git.ade-app.dev`, and `git-dev.ade-app.dev` -- verify
+the namespaces with `cf artifacts namespaces list`. Before first deploy, create
+missing namespaces with `cf artifacts namespaces create --namespace daex-projects`
+and `cf artifacts namespaces create --namespace daex-projects-dev` as documented
+in [Cloudflare Artifacts CLI commands](https://developers.cloudflare.com/artifacts/api/cli-commands/).) If a wrangler config ever declares any other
+surface, this checklist applies to it unchanged: reconcile the declared name
+against the account listing before deploying, and verify it post-deploy.
 
 ### Step 3: Drift preflight — declared bindings vs the account
 
@@ -1230,13 +1235,13 @@ invocation inside a Worker directory:
 ```bash
 npm ci                                                  # repo root: five backend Workers and Wrangler
 npm --prefix apps/web ci                                # public site
-(cd apps/account-directory && npx wrangler --version)   # expect 4.112.0
+(cd apps/account-directory && npx wrangler --version)   # Artifacts requires >= 4.145.0 (pinned 4.173.1)
 (cd apps/account-directory && npx wrangler whoami)      # CLOUDFLARE_ACCOUNT_ID → right account
 ```
 
-Pinned versions: `4.112.0` exactly in `apps/account-directory`,
-`apps/password-key-service` and `apps/tunnel-relay`, `^4.53.0` (locked to
-4.112.0) in the other two, so every Worker runs the one hoisted wrangler.
+Pinned versions: `4.173.1` exactly in `apps/account-directory`,
+`apps/password-key-service` and `apps/tunnel-relay`, `^4.173.1` (locked to
+4.173.1) in the other two, so every Worker runs the one hoisted wrangler.
 Account-level reads (R2, D1, `whoami`) are account-scoped, not app-scoped; run
 them from `apps/account-directory` so the exact pin is the one talking to the
 account.

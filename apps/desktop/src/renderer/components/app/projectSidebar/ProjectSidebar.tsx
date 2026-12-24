@@ -1,4 +1,4 @@
-import React, { startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { GearSix } from "@phosphor-icons/react";
 import { cn } from "../../ui/cn";
@@ -33,6 +33,7 @@ import { cssZoomOf } from "../../../lib/webZoom";
 import { BotsCluster } from "../../bots/BotsCluster";
 import { BotsTabBadge } from "../../bots/BotsTabBadge";
 import { BRAND } from "../../../../shared/brand";
+import { useGithubProjectRemote } from "../../../lib/useGithubProjectRemote";
 
 export { projectSidebarTabForPath };
 
@@ -92,6 +93,8 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   // Select scalars only: the sidebar sits beside every tab page, and a wide
   // selector here would re-render it on every unrelated store write.
   const projectRoot = useAppStore((s) => (s.projectBinding?.kind === "remote" ? s.projectBinding.rootPath : s.project?.rootPath ?? null));
+  const { hasGitHubRemote } = useGithubProjectRemote(projectRoot);
+  const hidePrs = hasGitHubRemote === false;
   const bindingKey = useAppStore((s) => s.projectBinding?.key ?? null);
   const workIndicator = useAppStore((s) => s.terminalAttention.indicator);
   const needsYouCount = useAppStore((s) => s.terminalAttention.needsAttentionCount);
@@ -108,7 +111,8 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   // page, so the page keeps its width either way.
   const hidden = drawer ? !drawerOpen : hiddenByPreference && !settingsActive && !sidebarOverlayActive;
   const settingsVisible = !isWebClientMode() || WEB_CLIENT_TAB_PATHS.has("/settings");
-  const [footerRef, compactFooter] = useCompactFooter(settingsVisible ? "settings" : "");
+  const footerTabs = useMemo(() => visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS), []);
+  const [footerRef, compactFooter] = useCompactFooter(`${settingsVisible ? "settings" : ""} ${footerTabs.length}`);
   const routeKey = projectRouteKey(bindingKey, projectRoot);
   // The star pill is a desktop-only nudge, shown under the Work session list.
   // Only while the sidebar shows: a nudge mounted in a hidden sidebar would spend the unasked budget unseen.
@@ -244,7 +248,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
       data-testid="project-sidebar"
     >
       <nav className="ade-project-sidebar-tabs shrink-0" aria-label="Project tabs" data-ph-unmask="">
-        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS).map((tab) => {
+        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_TABS, { hidePrs }).map((tab) => {
           const active = shownTab === tab.to;
           const attention =
             tab.to !== "/work"
@@ -297,7 +301,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
       <SponsoredSidebarCard visible={active && !hidden && !drawer && !sidebarOverlayActive} />
 
       <div ref={footerRef} className="ade-project-sidebar-footer shrink-0" data-ph-unmask="" data-compact={compactFooter ? "true" : undefined}>
-        {visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).map((item) => {
+        {footerTabs.map((item) => {
           const active = activeTab === item.to;
           // History gives up its label first on a narrow sidebar.
           const iconOnly = compactFooter && item.to !== "/bots";

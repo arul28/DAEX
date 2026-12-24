@@ -314,14 +314,14 @@ export async function freeCloudLaneWithConfirm(input: {
   const ok = input.confirmed === true || await confirmDialog(mac
     ? {
       title: `Delete the Mac of ${laneName} and its drive?`,
-      message: `${mac.stopped ? `${BRAND.NAME} starts the Mac (this uses credits for a few minutes), pushes` : `${BRAND.NAME} pushes`} the lane's work to its branch on GitHub, then deletes the Mac and its drive. The lane, its chats and the work it pushed stay; anything else on the drive is gone. Your next message starts a new Mac.`,
+      message: `${mac.stopped ? "Starts the Mac first, which uses credits for a few minutes. " : ""}The lane's work is pushed to GitHub; anything else on the drive is gone. The lane and its chats stay.`,
       icon: <CloudMark size={16} brand />,
       confirmLabel: "Delete the Mac",
       cancelLabel: "Cancel",
     }
     : {
       title: `Free the computer of ${laneName}?`,
-      message: `${BRAND.NAME} pushes its work to GitHub, then removes the computer. The lane and its chats stay. Your next message makes a new computer.`,
+      message: `${BRAND.NAME} pushes its work to GitHub, then removes the computer. The lane and its chats stay.`,
       icon: <CloudMark size={16} brand />,
       confirmLabel: "Free the computer",
       cancelLabel: "Cancel",
@@ -418,15 +418,20 @@ function KeepChatsChoice({ initial, onChange }: { initial: boolean; onChange: (v
   return <KeepChatsCheckbox checked={checked} onChange={(value) => { setChecked(value); onChange(value); }} />;
 }
 
+/** A computer can hold many branches that no lane names, so the list says how many there are and names the first. */
+const UNPUSHED_SHOWN = 8;
+
 function UnpushedList({ lanes }: { lanes: readonly CloudLaneWorkLane[] }) {
+  const more = lanes.length - UNPUSHED_SHOWN;
   return (
     <ul className="adecl-unpushed">
-      {lanes.map((lane) => (
+      {lanes.slice(0, UNPUSHED_SHOWN).map((lane) => (
         <li key={lane.laneId}>
           <b>{cloudWorkLaneName(lane)}</b>
           <span>{unpushedText(lane)}</span>
         </li>
       ))}
+      {more > 0 ? <li><span>and {more} more ({lanes.length} in all)</span></li> : null}
     </ul>
   );
 }

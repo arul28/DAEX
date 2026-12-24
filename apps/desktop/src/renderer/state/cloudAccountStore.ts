@@ -4,6 +4,7 @@ import { adeCloudEnabled, useAdeCloudEnabled } from "./cloudAccess";
 import { BRAND } from "../../shared/brand";
 import { AdeExpectedError } from "../../shared/expectedError";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { captureCloudAds } from "../lib/cloudAdsAnalytics";
 
 /**
  * The ADE Cloud account (plan, hours, disk, referral) for the always-on
@@ -185,8 +186,9 @@ export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, co
     if (current === generation) refreshCloudAccount();
     throw new AdeExpectedError(next.message, "user");
   }
-  // Another account signed in meanwhile: this answer was the old account's.
+  // Another account signed in meanwhile: this answer was the old account's, and is not counted under the new one.
   if (current !== generation) return;
+  if (consent === "granted" || consent === "declined") captureCloudAds({ action: "ads_answered", outcome: consent });
   noteCloudSponsoredState(next);
   // Pricing v3: the server holds the ads switch and every price in `pricing`.
   // The answer it just took shows at once (the switch, which price leads),
@@ -379,6 +381,28 @@ const notPriced = () => false;
 export function useCloudAccountPhonePriced(active = true): boolean {
   const enabled = useAdeCloudEnabled() && active;
   return useSyncExternalStore(enabled ? subscribe : noop, enabled ? phonePriced : notPriced, notPriced);
+}
+
+const upstream = () => account?.upstream != null;
+/** Whether DAEX Upstream reaches this account (`CloudAccountState.upstream`). A boolean: the shell re-renders only when it changes. */
+export function useUpstreamReaches(active = true): boolean {
+  const enabled = useAdeCloudEnabled(active) && active;
+  return useSyncExternalStore(enabled ? subscribe : noop, enabled ? upstream : notPriced, notPriced);
+}
+
+export const NO_LANE_IDS: ReadonlySet<string> = new Set();
+let taskLaneIds: { of: string; ids: ReadonlySet<string> } = { of: "", ids: NO_LANE_IDS };
+/** One set for as long as the account names the same tasks: a read that changes nothing gives the same one. */
+const upstreamTaskLaneIds = (): ReadonlySet<string> => {
+  const of = account?.upstream?.chats.map((chat) => chat.laneId).join(" ") ?? "";
+  if (of !== taskLaneIds.of) taskLaneIds = { of, ids: of ? new Set(of.split(" ")) : NO_LANE_IDS };
+  return taskLaneIds.ids;
+};
+const noLaneIds = () => NO_LANE_IDS;
+/** The lanes of the account's Upstream tasks (`upstreamLanes.ts`). */
+export function useUpstreamTaskLaneIds(): ReadonlySet<string> {
+  const enabled = useAdeCloudEnabled();
+  return useSyncExternalStore(enabled ? subscribe : noop, enabled ? upstreamTaskLaneIds : noLaneIds, noLaneIds);
 }
 
 const readFailedSnapshot = () => readFailed;

@@ -166,16 +166,94 @@ struct GitHubSignInInsteadButton: View {
 
   var body: some View {
     if connection.offersSignInInstead && !connection.connecting {
-      Button("Already installed? Sign in instead") {
-        Task { @MainActor in
-          await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
-          if connection.state.isConnected { await onConnected() }
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Already installed \(Brand.name) on GitHub? Sign in directly instead.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Button {
+          Task { @MainActor in
+            await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
+            if connection.state.isConnected { await onConnected() }
+          }
+        } label: {
+          Label("Sign in directly with GitHub", systemImage: "arrow.right.circle")
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: false))
+        .overlay(
+          Capsule(style: .continuous)
+            .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+            .allowsHitTesting(false)
+        )
+        .accessibilityIdentifier("GitHub.SignInDirectly")
+      }
+      .padding(.vertical, 4)
+    }
+  }
+}
+
+/// Inline Connect GitHub recovery controls shown alongside Retry whenever a
+/// live PR, Issue, or Git action fails with a GitHub authentication error.
+struct GitHubAuthRecoveryControls: View {
+  @ObservedObject private var connection = GitHubAccountConnection.shared
+  var forCloudLaunch: Bool = false
+  var showHostCliHintWhenConnected: Bool = false
+  var connectAccessibilityIdentifier: String = "GitHub.AuthRecovery.Connect"
+  var onConnected: (@MainActor () async -> Void)? = nil
+  var onRetry: (() -> Void)? = nil
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Button {
+          Task { @MainActor in
+            await connection.connect(forCloudLaunch: forCloudLaunch)
+            if connection.state.isConnected && connection.problem == nil {
+              await onConnected?()
+            }
+          }
+        } label: {
+          HStack(spacing: 6) {
+            if connection.connecting {
+              ProgressView().controlSize(.mini).tint(.white)
+            } else {
+              Image("ProviderGitHub")
+                .renderingMode(.template)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 13, height: 13)
+            }
+            Text(connection.connecting ? "Connecting…" : "Connect GitHub")
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+        .disabled(connection.connecting)
+        .accessibilityIdentifier(connectAccessibilityIdentifier)
+
+        if let onRetry {
+          Button("Retry", action: onRetry)
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(connection.connecting)
         }
       }
-      .buttonStyle(.plain)
-      .font(.footnote.weight(.medium))
-      .foregroundStyle(.secondary)
-      .padding(.vertical, 6)
+
+      GitHubSignInInsteadButton(forCloudLaunch: forCloudLaunch) {
+        await onConnected?()
+      }
+
+      if showHostCliHintWhenConnected && connection.state.isConnected {
+        Text("If this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      if let problem = connection.problem {
+        Text(problem)
+          .font(.caption)
+          .foregroundStyle(ADEColor.dangerText)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
   }
 }
@@ -184,8 +262,11 @@ struct GitHubSignInInsteadButton: View {
 /// starts the sign-in here; a link opens GitHub.
 struct GitHubStateCard: View {
   let copy: GitHubDirectStateCopy
+  var onReturnFromGitHub: (() -> Void)? = nil
   @ObservedObject private var connection = GitHubAccountConnection.shared
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var openedGitHubLink = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -221,6 +302,12 @@ struct GitHubStateCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .adeKitCard(padding: nil)
     .accessibilityElement(children: .contain)
+    .onChange(of: scenePhase) { _, phase in
+      guard phase == .active, openedGitHubLink else { return }
+      openedGitHubLink = false
+      GitHubDirectClient.shared.invalidateDiagnoses()
+      onReturnFromGitHub?()
+    }
   }
 
   @ViewBuilder
@@ -249,8 +336,12 @@ struct GitHubStateCard: View {
       .buttonStyle(ADEKitButtonStyle(prominent: prominent))
       .disabled(connection.connecting)
     case .link(let label, let url):
-      Button(label) { openURL(url) }
-        .buttonStyle(ADEKitButtonStyle(prominent: prominent))
+      Button(label) {
+        openedGitHubLink = true
+        GitHubDirectClient.shared.invalidateDiagnoses()
+        openURL(url)
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: prominent))
     }
   }
 }
@@ -268,6 +359,19 @@ final class PrDirectPullsModel: ObservableObject {
   @Published private(set) var refreshing = false
   /// More open PRs exist than the five pages read.
   @Published private(set) var truncated = false
+
+  func loadedPull(_ repo: GitHubDirectRepoRef, number: Int) -> GitHubDirectPull? {
+    guard repoKey == repo.key else { return nil }
+    return pulls.first { $0.number == number }
+  }
+
+  /// GitHub has said something worth showing about `repo`: its open PRs, or
+  /// what the person has to do first. Not a failure that a retry may fix.
+  func hasAnswer(for repo: GitHubDirectRepoRef) -> Bool {
+    guard repoKey == repo.key, loaded else { return false }
+    guard let error else { return true }
+    return !pulls.isEmpty || githubDirectIsPersonState(error.kind)
+  }
 
   private var repoKey: String?
   private var nextBackgroundAt: Date = .distantPast
@@ -327,14 +431,15 @@ final class PrDirectPullsModel: ObservableObject {
   }
 }
 
-/// Runs the list's reads while the view is on screen and the app is in
-/// front: one at once, then one every 60 s. A new sign-in or an App install
-/// starts over.
+/// Runs the list's reads while the view is on screen, in the tab that shows,
+/// and the app is in front: one at once, then one every 60 s. A new sign-in or
+/// an App install starts over.
 private struct PrDirectPollModifier: ViewModifier {
   let repo: GitHubDirectRepoRef
   @ObservedObject var model: PrDirectPullsModel
   @ObservedObject private var connection = GitHubAccountConnection.shared
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.tabIsActive) private var tabIsActive
 
   private struct Key: Equatable {
     let repo: String
@@ -344,8 +449,9 @@ private struct PrDirectPollModifier: ViewModifier {
   }
 
   func body(content: Content) -> some View {
-    content.task(id: Key(repo: repo.key, active: scenePhase == .active, login: connection.state.login, installations: connection.installationsRevision)) {
-      guard scenePhase == .active else { return }
+    let active = scenePhase == .active && tabIsActive
+    content.task(id: Key(repo: repo.key, active: active, login: connection.state.login, installations: connection.installationsRevision)) {
+      guard active else { return }
       await model.load(repo, background: false)
       while !Task.isCancelled {
         try? await Task.sleep(for: PrDirectPullsModel.refreshInterval)
@@ -435,8 +541,10 @@ struct PrDirectPullRows: View {
       .adeFlatRow(separator: .hidden)
       if let error = model.error {
         if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
-          GitHubStateCard(copy: copy)
-            .adeFlatRow(separator: .hidden)
+          GitHubStateCard(copy: copy) {
+            Task { await model.load(repo, background: false) }
+          }
+          .adeFlatRow(separator: .hidden)
         } else {
           // A failure with no state of its own (GitHub refused the request).
           Text("GitHub did not return this list. Pull down to try again.")
@@ -517,7 +625,7 @@ struct PrDirectListScreen: View {
     .navigationTitle("Pull requests")
     .navigationBarTitleDisplayMode(.inline)
     .navigationDestination(item: $opened) { pull in
-      PrDirectDetailScreen(repo: repo, pull: pull, computerName: computerName)
+      PrDirectDetailScreen(repo: repo, number: pull.number, initialPull: pull, computerName: computerName)
     }
     .prDirectPolling(repo, model: model)
   }
@@ -529,30 +637,102 @@ struct PrDirectListScreen: View {
 /// comments. Changes open on GitHub; lane work waits for a computer.
 struct PrDirectDetailScreen: View {
   let repo: GitHubDirectRepoRef
-  let pull: GitHubDirectPull
+  let number: Int
+  let initialPull: GitHubDirectPull?
   let computerName: String?
+  /// The part the person asked for. This page is one scroll, so it opens there.
+  let initialTab: PrDetailTab
 
   @Environment(\.openURL) private var openURL
   @ObservedObject private var connection = GitHubAccountConnection.shared
-  @State private var detail: GitHubDirectPullDetail?
-  @State private var checks: GitHubDirectChecks?
-  @State private var reviews: [GitHubDirectReview] = []
-  @State private var comments: [GitHubDirectComment] = []
-  @State private var files: [PrFile] = []
-  @State private var filesTruncated = false
+  @State private var copy: Copy
   @State private var error: GitHubDirectError?
   @State private var loading = false
-  /// A checks, reviews, comments or files read failed: that section is empty, not current.
-  @State private var partial = false
+
+  /// Everything read of the PR. Kept in memory, so the PR opened again draws
+  /// it at once and is brought up to date in place.
+  private struct Copy {
+    var detail: GitHubDirectPullDetail?
+    var checks: GitHubDirectChecks?
+    var reviews: [GitHubDirectReview] = []
+    var comments: [GitHubDirectComment] = []
+    var files: [PrFile] = []
+    var filesTruncated = false
+    /// A checks, reviews, comments or files read failed: that section is
+    /// from an earlier read, or empty.
+    var partial = false
+  }
+
+  private var detail: GitHubDirectPullDetail? { copy.detail }
+  private var checks: GitHubDirectChecks? { copy.checks }
+  private var reviews: [GitHubDirectReview] { copy.reviews }
+  private var comments: [GitHubDirectComment] { copy.comments }
+  private var files: [PrFile] { copy.files }
+  private var filesTruncated: Bool { copy.filesTruncated }
+  private var partial: Bool { copy.partial }
+  @State private var diffs = PrDiffPlaces()
+  @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
 
+  init(
+    repo: GitHubDirectRepoRef,
+    number: Int,
+    initialPull: GitHubDirectPull?,
+    computerName: String?,
+    initialTab: PrDetailTab = .overview
+  ) {
+    self.repo = repo
+    self.number = number
+    self.initialPull = initialPull
+    self.computerName = computerName
+    self.initialTab = initialTab
+    _copy = State(initialValue: ScreenMemory.shared.value(Self.memoryKey(repo, number), scope: Self.memoryScope) ?? Copy())
+  }
+
+  private static func memoryKey(_ repo: GitHubDirectRepoRef, _ number: Int) -> String {
+    "pr-direct:\(repo.key)#\(number)"
+  }
+
+  /// What one GitHub sign-in may read, another may not.
+  private static var memoryScope: String {
+    "github:\(GitHubAccountConnection.shared.state.login ?? "")"
+  }
+
+  /// Nil while the part has nothing to show.
+  private var initialSection: String? {
+    switch initialTab {
+    case .overview: return nil
+    case .files: return files.isEmpty ? nil : "files"
+    case .checks: return shownChecks == nil ? nil : "checks"
+    case .activity: return !reviews.isEmpty ? "reviews" : comments.isEmpty ? nil : "comments"
+    }
+  }
+
+  private var shownChecks: GitHubDirectChecks? {
+    checks.flatMap { $0.runs.isEmpty && $0.statuses.isEmpty ? nil : $0 }
+  }
+
   var body: some View {
+    ScrollViewReader { proxy in
+      page
+        .onChange(of: loading) {
+          guard !loading, detail != nil, !shownInitialTab else { return }
+          // A part that failed to load can still show after a refresh.
+          shownInitialTab = initialSection != nil || !partial
+          if let initialSection { proxy.scrollTo(initialSection, anchor: .top) }
+        }
+    }
+  }
+
+  private var page: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        header
+        if let current = detail?.pull ?? initialPull { header(current) }
         if let error {
           if let copy = githubDirectStateCopy(error, owner: repo.owner, name: repo.name, githubLogin: connection.state.login) {
-            GitHubStateCard(copy: copy)
+            GitHubStateCard(copy: copy) {
+              Task { await load() }
+            }
           } else {
             Text(detail == nil
               ? "GitHub did not return this PR. Pull down to try again."
@@ -560,6 +740,11 @@ struct PrDirectDetailScreen: View {
               .font(.system(size: 12))
               .foregroundStyle(ADEColor.warning)
               .fixedSize(horizontal: false, vertical: true)
+          }
+          // The header has this button, and there is no header without a pull request.
+          if detail == nil, initialPull == nil,
+             let url = prGitHubUrl(repoOwner: repo.owner, repoName: repo.name, githubPrNumber: number) {
+            openOnGitHub(url)
           }
         }
         if let detail {
@@ -592,6 +777,7 @@ struct PrDirectDetailScreen: View {
                   files: files,
                   initialIndex: index,
                   canOpenFiles: false,
+                  diffs: diffs,
                   onOpenFile: { _ in },
                   onCopyPath: {
                     UIPasteboard.general.string = $0.filename
@@ -617,9 +803,11 @@ struct PrDirectDetailScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
           }
+          .id("files")
         }
-        if let checks, !(checks.runs.isEmpty && checks.statuses.isEmpty) {
-          section("Checks") { checksList(checks) }
+        if let shownChecks {
+          section("Checks") { checksList(shownChecks) }
+            .id("checks")
         }
         if !reviews.isEmpty {
           section("Reviews") {
@@ -627,6 +815,7 @@ struct PrDirectDetailScreen: View {
               entry(author: review.author, meta: prDirectReviewState(review.state), text: review.body, when: review.submittedAt)
             }
           }
+          .id("reviews")
         }
         if !comments.isEmpty {
           section("Comments") {
@@ -639,6 +828,7 @@ struct PrDirectDetailScreen: View {
               )
             }
           }
+          .id("comments")
         }
         if partial {
           Text("Some parts of this PR did not load. Pull down to try again.")
@@ -653,18 +843,17 @@ struct PrDirectDetailScreen: View {
       .padding(.bottom, 28)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .navigationTitle(Text(verbatim: "#\(pull.number)"))
+    .navigationTitle(Text(verbatim: "#\(number)"))
     .navigationBarTitleDisplayMode(.inline)
     .adeToast($toast)
     .refreshable { await load() }
-    .task(id: pull.number) { await load() }
+    .task(id: number) { await load() }
   }
 
-  /// The newest read of the PR: a refresh updates the title, state and branches.
-  private var current: GitHubDirectPull { detail?.pull ?? pull }
-
-  private var header: some View {
-    VStack(alignment: .leading, spacing: 8) {
+  private func header(_ current: GitHubDirectPull) -> some View {
+    let stateLabel = current.merged ? "merged" : current.draft ? "draft" : current.state
+    let stateTitle = current.merged ? "Merged" : current.draft ? "Draft" : current.state == "closed" ? "Closed" : "Open"
+    return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
         Image(systemName: prStateSymbol(stateLabel))
           .font(.system(size: 12, weight: .semibold))
@@ -705,15 +894,18 @@ struct PrDirectDetailScreen: View {
         }
       }
       if let url = current.htmlUrl.flatMap(URL.init(string:)) {
-        Button {
-          openURL(url)
-        } label: {
-          Label("Open on GitHub", systemImage: "arrow.up.right.square")
-        }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .padding(.top, 4)
+        openOnGitHub(url).padding(.top, 4)
       }
     }
+  }
+
+  private func openOnGitHub(_ url: URL) -> some View {
+    Button {
+      openURL(url)
+    } label: {
+      Label("Open on GitHub", systemImage: "arrow.up.right.square")
+    }
+    .buttonStyle(ADEKitButtonStyle(prominent: true))
   }
 
   private var footer: some View {
@@ -722,14 +914,6 @@ struct PrDirectDetailScreen: View {
       .font(.system(size: 12))
       .foregroundStyle(ADEColor.textMuted)
       .fixedSize(horizontal: false, vertical: true)
-  }
-
-  private var stateLabel: String {
-    current.merged ? "merged" : current.draft ? "draft" : current.state
-  }
-
-  private var stateTitle: String {
-    current.merged ? "Merged" : current.draft ? "Draft" : current.state == "closed" ? "Closed" : "Open"
   }
 
   private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -812,42 +996,47 @@ struct PrDirectDetailScreen: View {
     loading = true
     defer { loading = false }
     let client = GitHubDirectClient.shared
-    switch await client.getPull(repo, number: pull.number) {
+    switch await client.getPull(repo, number: number) {
     case .success(let value):
-      detail = value
+      // The checks belong to one commit.
+      if copy.detail?.pull.headSha != value.pull.headSha { copy.checks = nil }
+      copy.detail = value
       error = nil
     case .failure(let failure):
       error = failure
       return
     }
-    let sha = detail?.pull.headSha ?? pull.headSha
+    guard !Task.isCancelled, let sha = detail?.pull.headSha else { return }
     async let checkAnswer = client.listChecks(repo, sha: sha)
-    async let reviewAnswer = client.listReviews(repo, number: pull.number)
-    async let commentAnswer = client.listComments(repo, number: pull.number)
-    async let fileAnswer = client.listPullFiles(repo, number: pull.number)
-    var failed = false
+    async let reviewAnswer = client.listReviews(repo, number: number)
+    async let commentAnswer = client.listComments(repo, number: number)
+    async let fileAnswer = client.listPullFiles(repo, number: number)
+    // The parts land together: one at a time, each pushed down the one below
+    // it that was already being read. A part that failed keeps what it had.
+    var next = copy
+    next.partial = false
     switch await checkAnswer {
-    case .success(let value): checks = value
-    case .failure: checks = nil; failed = true  // older checks may belong to another commit
+    case .success(let value): next.checks = value
+    case .failure: next.partial = true
     }
     switch await reviewAnswer {
-    case .success(let value): reviews = value.filter { !$0.body.isEmpty || $0.state != "COMMENTED" }
-    case .failure: reviews = []; failed = true
+    case .success(let value): next.reviews = value.filter { !$0.body.isEmpty || $0.state != "COMMENTED" }
+    case .failure: next.partial = true
     }
     switch await commentAnswer {
-    case .success(let value): comments = value
-    case .failure: comments = []; failed = true
+    case .success(let value): next.comments = value
+    case .failure: next.partial = true
     }
     switch await fileAnswer {
     case .success(let value):
-      files = value.files
-      filesTruncated = value.truncated
+      next.files = value.files
+      next.filesTruncated = value.truncated
     case .failure:
-      files = []
-      filesTruncated = false
-      failed = true
+      next.partial = true
     }
-    partial = failed
+    guard !Task.isCancelled else { return }
+    copy = next
+    ScreenMemory.shared.store(copy, Self.memoryKey(repo, number), scope: Self.memoryScope)
   }
 }
 

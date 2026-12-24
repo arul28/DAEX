@@ -59,7 +59,10 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { PermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
+import type { MachineCallScope } from "../account/agentMachineBridge";
+import { remoteActionResult } from "../account/agentRemoteRpc";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
+import { parentSessionLookup } from "../account/remoteWorkCopyDelete";
 
 /** What one machine sends another to wake a parent there. */
 export type RemoteWakePayload = {
@@ -99,6 +102,14 @@ export type CrossScopeChatsDeps = {
   } | null;
   /** Deliver to another machine; absent on a brain with no machine bridge. */
   deliverRemote?: ((machineKey: string, payload: RemoteWakePayload) => Promise<ExternalWakeDeliveryResult>) | null;
+  /** Runs one request on another machine for a chat here; never wakes a sleeping one. */
+  callRemote?: ((input: {
+    machineKey: string;
+    scope: MachineCallScope;
+    method: string;
+    params: Record<string, unknown>;
+    callerChatSessionId: string;
+  }) => Promise<unknown>) | null;
   stateDir: string;
   /**
    * This brain's own endpoint. Brains that share one home each keep their own
@@ -592,7 +603,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     lockedSave(movedParentsPath, () => mergeGrantsFromDisk({ setAside: true }), () => movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
-    runtime.agentChatService?.permissionLevelOf(sessionId) != null;
+    runtime.agentChatService?.permissionLevelOf(sessionId) != null
+    || runtime.sessionService?.get(sessionId) != null;
+
+  /** Every runtime open on this machine: projects, personal chats, scouts. Never boots one. */
+  const openRuntimes = async (): Promise<AdeRuntime[]> => {
+    const projects = deps.projectRegistry.list().map(async (record) =>
+      (await deps.scopeRegistry.getIfBooted(record.projectId)?.catch(() => null))?.runtime ?? null);
+    const others = [deps.personalChatScope, deps.botsScope].map(async (scope) =>
+      await scope?.peekRuntime()?.catch(() => null) ?? null);
+    return (await Promise.all([...projects, ...others])).filter((runtime): runtime is AdeRuntime => runtime != null);
+  };
 
   /**
    * The runtime holding `sessionId` on this machine. Booted scopes are always
@@ -1166,7 +1187,59 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
   };
 
+  /**
+   * Deletes a subagent on another machine whose parent here was deleted. That
+   * machine's own record decides: a chat since made a peer, taken over or
+   * given another parent stays. Its brain takes the subagents below it along.
+   */
+  const deleteRemoteSubagent = async (child: RemoteChildRecord): Promise<void> => {
+    const callRemote = deps.callRemote;
+    if (!callRemote) return;
+    const { machineKey, childSessionId: sessionId, parentChatSessionId } = child;
+    const located = await callRemote({
+      machineKey, scope: { kind: "machine" }, method: "chats.locate", params: { sessionId }, callerChatSessionId: parentChatSessionId,
+    });
+    const scope = isRecord(located) && isRecord(located.scope) ? located.scope : null;
+    if (scope?.kind !== "project" || typeof scope.projectId !== "string") return;
+    const selector = scope.projectId;
+    const act = async (action: string, extra: Record<string, string> = {}) => remoteActionResult(await callRemote({
+      machineKey,
+      scope: { kind: "project", selector },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "chat", action, args: { sessionId, ...extra } } },
+      callerChatSessionId: parentChatSessionId,
+    }));
+    const summary = await act("getSessionSummary");
+    const parent = typeof summary?.orchestrationParentSessionId === "string" ? summary.orchestrationParentSessionId : null;
+    if (!parent || summary?.spawnKind !== "subagent" || parseForeignCallerSessionId(parent)?.chatSessionId !== parentChatSessionId) return;
+    // Checked there again with the delete: it may be taken over in between.
+    await act("deleteSession", { onlyIfSubagentOf: parent });
+    logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
+  };
+
   const router: ExternalParentRouter = {
+    deleteSubagentsElsewhere(parentSessionIds) {
+      const parents = new Set(parentSessionIds);
+      // Another brain on this home may have recorded a child since this one read the file.
+      mergeChildrenFromDisk();
+      const remote = remoteChildren.filter((entry) => parents.has(entry.parentChatSessionId));
+      const warn = (step: string) => (error: unknown): void => {
+        logger?.warn("cross_scope_chats.subagent_delete_failed", { step, parentSessionIds: [...parents], error: errorMessage(error) });
+      };
+      void openRuntimes()
+        .then((runtimes) => Promise.all(runtimes.map((runtime) =>
+          runtime.agentChatService?.deleteSubagentsOfDeletedParents([...parents]).catch(warn("other_project")))))
+        .catch(warn("other_project"));
+      for (const child of remote) void deleteRemoteSubagent(child).catch(warn("other_machine"));
+    },
+    async localLineageOfRemoteChild(foreignSessionId) {
+      const childSessionId = parseForeignCallerSessionId(foreignSessionId)?.chatSessionId;
+      const machineKey = externalChatContext(foreignSessionId)?.machineKey;
+      if (!childSessionId || !machineKey) return null;
+      const startedBy = remoteChildren
+        .find((entry) => entry.childSessionId === childSessionId && entry.machineKey === machineKey)?.parentChatSessionId;
+      return startedBy ? { startedBy, parentSessionIdFor: parentSessionLookup(await openRuntimes()) } : null;
+    },
     route(wake, options) {
       const durable = options?.durable === true;
       const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);

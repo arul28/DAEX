@@ -7,6 +7,7 @@ import {
   type AdeRecoveryErrorCode,
 } from "../../../shared/types/recovery";
 import { readValidJson, writeFileAtomic } from "../state/durableFile";
+import { sliceUtf8 } from "../../../shared/utf8Text";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { sameSocketEndpoint } from "../shared/pathCompare";
@@ -58,9 +59,7 @@ function previousPath(currentPath: string): string {
 
 function boundUtf8(value: string, maxBytes: number): string {
   const normalized = value.replace(/\0/g, "");
-  const encoded = Buffer.from(normalized, "utf8");
-  if (encoded.byteLength <= maxBytes) return normalized;
-  return encoded.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD$/, "");
+  return sliceUtf8(normalized, maxBytes, "start");
 }
 
 function plainMessage(value: string): string {

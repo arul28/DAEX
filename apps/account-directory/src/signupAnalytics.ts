@@ -37,16 +37,19 @@
  */
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
-import { alertSignupBurst, recordSignupIp, signupClientIp } from "./cloud/abuseSignals";
+import { alertSignupBurst, recordSignupIp, signupClientIp, signupUserAgent } from "./cloud/abuseSignals";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
-import { reportCloudFailure } from "./cloud/store";
+import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { hasInternalFlag } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
+import type { CloudWaitUntil } from "./cloud/analytics";
+import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, reportWaitingFirstAgentRuns, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
+import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
 import { upsertClerkAccountCache } from "./laneShares/shareRows";
 
@@ -70,6 +73,11 @@ export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEn
   RESEND_API_KEY?: string;
   CLOUD_ALERT_EMAIL?: string;
   BILLING_RETURN_ORIGIN?: string;
+  /** A sign-up a Gravity ad brought is reported to Gravity (`cloud/gravityAdvertiser.ts`). */
+  GRAVITY_ADVERTISER_API_KEY?: string;
+  GRAVITY_ADVERTISER?: string;
+  GRAVITY_ADVERTISER_TEST_CODE?: string;
+  WEB_CLIENT_ORIGIN?: string;
 };
 
 const ROUTE = "/webhooks/clerk";
@@ -111,9 +119,7 @@ const SIGNUP_ANON_ID = /^[A-Za-z0-9_-]{16,128}$/;
 
 /** Random anonymous PostHog distinct id suggested at sign-up for pre-sign-up stitching; rejects account ids and PII. */
 export function signupAnonId(data: ClerkUserData | undefined): string | null {
-  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
-    ? data.unsafe_metadata as Record<string, unknown>
-    : {};
+  const metadata = signupMetadata(data);
   const raw = metadata.daex_signup_anon_id;
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -168,14 +174,28 @@ type ClerkUserEvent = {
   data?: ClerkUserData;
 };
 
-/** `google`, `github`, … for an OAuth sign-up; `email` otherwise. Never the address. */
+/** The sign-up's `unsafe_metadata`: the client's suggestions, each checked where it is read. */
+function signupMetadata(data: ClerkUserData | undefined): Record<string, unknown> {
+  return typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null ? data.unsafe_metadata as Record<string, unknown> : {};
+}
+
+/** Server-set `daex_signup_method` in Clerk private/public metadata (never `unsafe_metadata`), for Backend API sign-ups. */
+function trustedSignupMethod(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const raw = (metadata as Record<string, unknown>).daex_signup_method;
+  if (typeof raw !== "string") return null;
+  const name = raw.trim().toLowerCase();
+  return SIGNUP_METHODS.has(name) ? name : null;
+}
+
+/** `google`, `github`, … for an OAuth or server-marked 1-step sign-up; `email` otherwise. Never the address. */
 export function signupMethod(data: ClerkUserData | undefined): string {
   const provider = data?.external_accounts?.[0]?.provider;
   if (typeof provider === "string") {
     const name = provider.replace(/^oauth_/, "").toLowerCase();
     return SIGNUP_METHODS.has(name) ? name : "other_oauth";
   }
-  return "email";
+  return trustedSignupMethod(data?.private_metadata) ?? trustedSignupMethod(data?.public_metadata) ?? "email";
 }
 
 /**
@@ -190,9 +210,7 @@ export function signupOrigin(data: ClerkUserData | undefined): {
   /** `signup_campaign` and `first_utm_*`, only those that are slugs. */
   attribution: Record<string, string>;
 } {
-  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
-    ? data.unsafe_metadata as Record<string, unknown>
-    : {};
+  const metadata = signupMetadata(data);
   const pick = (value: unknown, allowed: ReadonlySet<string>): string =>
     typeof value === "string" && allowed.has(value) ? value : "unknown";
   return {
@@ -201,6 +219,41 @@ export function signupOrigin(data: ClerkUserData | undefined): {
     entry: pick(metadata.daex_signup_entry, SIGNUP_ENTRIES),
     attribution: signupAttribution(metadata),
   };
+}
+
+/**
+ * A sign-up that a Gravity ad brought (the web app passed the ad click as
+ * `unsafe_metadata.daex_gr`): the click is kept and the sign-up reported to
+ * Gravity (`cloud/gravityAdvertiser.ts`). Else one the web app marked for
+ * Gravity (`daex_gm: "1"`: the US or Canada, analytics on, no GPC) is reported
+ * without a click. Every other sign-up, and an internal one: nothing. A failed
+ * write throws, so the webhook asks Clerk to deliver again; a redelivery keeps
+ * the first click and saves the same event (`queueGravityConversion`).
+ */
+async function reportGravitySignup(
+  env: GravityAdvertiserEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  data: ClerkUserData | undefined,
+  signupIp: string | null,
+  signupUa: string | null,
+  createdAtMs: number,
+): Promise<void> {
+  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
+    ? data.unsafe_metadata as Record<string, unknown>
+    : {};
+  const measure = metadata.daex_gm === "1";
+  if (metadata.daex_gr === undefined && !measure) return;
+  if (hasInternalFlag(data)) return;
+  const kept = metadata.daex_gr !== undefined
+    && await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs }) !== null;
+  if (!kept) {
+    if (!measure) return;
+    await recordGravityOrganicSignup(env, { userId, signupIp, signupUserAgent: signupUa, signedUpAtMs: createdAtMs });
+  }
+  await queueGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
+  // An agent that already ran before this sign-up was recorded.
+  await reportWaitingFirstAgentRuns(env, waitUntil, userId);
 }
 
 function signupAttribution(metadata: Record<string, unknown>): Record<string, string> {
@@ -252,6 +305,7 @@ function json(status: number, body: Record<string, unknown>): Response {
 export async function handleSignupAnalyticsRequest(
   request: Request,
   env: SignupAnalyticsEnv,
+  waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
   const secret = env.CLERK_WEBHOOK_SIGNING_SECRET?.trim();
@@ -400,6 +454,32 @@ export async function handleSignupAnalyticsRequest(
     const ipHash = await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
     if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
+    // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
+    // failed write asks Clerk to deliver again, after which every step above repeats safely.
+    const signupCode = signupMetadata(payload.data).daex_signup_code;
+    if (signupCode !== undefined) {
+      try {
+        await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, {
+          now: Date.now(),
+          waitUntil,
+          ...(typeof payload.data?.created_at === "number" ? { signedUpAt: payload.data.created_at } : {}),
+        });
+      } catch (error) {
+        reportCloudFailure("cloud.promo.sign_up_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");
+        return json(502, { error: "promo_code_failed" });
+      }
+    }
+    // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
+    // the report to one.
+    try {
+      // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
+      // Worker's own: its address and user agent are not the person's.
+      const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
+      await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
+    } catch (error) {
+      reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+      return json(502, { error: "gravity_report_failed" });
+    }
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
 

@@ -1,10 +1,11 @@
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { HandGrabbing, HandWaving } from "@phosphor-icons/react";
 import type { ToolHold, ToolHoldKind } from "../../../shared/types/toolHolds";
 import { toolHoldNoun } from "../../../shared/types/toolHolds";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { WorkSidebarTab } from "../../state/appStore";
-import { useChatToolHolds } from "../../state/toolHoldStore";
+import { useBrowserSignInWaiting, useChatToolHolds } from "../../state/toolHoldStore";
 import { handBackChatTool, holdKindForWorkTool, takeOverChatTool } from "../../lib/toolHoldActions";
 import { HandBackNote, heldFrameStyle, holdElapsedText, holdTint, type HandBackHandler } from "./toolHoldUi";
 import { workToolDefinition } from "./workTools";
@@ -30,6 +31,7 @@ export function ToolHoldBar({
   agentIdle = false,
   onTakeOver,
   onHandBack,
+  compact = false,
   testIdPrefix = "work-tool",
 }: {
   noun: string;
@@ -41,6 +43,8 @@ export function ToolHoldBar({
   agentIdle?: boolean;
   onTakeOver: (() => void) | null;
   onHandBack: HandBackHandler;
+  /** One row at any width: a held tool's line shows only when it says something new. */
+  compact?: boolean;
   testIdPrefix?: string;
 }) {
   const phase = hold?.phase ?? null;
@@ -48,6 +52,12 @@ export function ToolHoldBar({
   const style = { ["--tool-color" as string]: color } as CSSProperties;
 
   if (phase === "held") {
+    // A touch's hold on a device (`useToolHandoff.touch`) goes back on its
+    // own. A quiet screen hold is the copilot's brake, which does not.
+    const touchHold = hold?.quiet && (hold.kind === "ios" || hold.kind === "android");
+    let reasonLine: string | null = compact ? null : `The agent can't touch the ${noun} until you hand it back.`;
+    if (hold?.reason) reasonLine = hold.reason;
+    else if (touchHold) reasonLine = `The agent waits while you use the ${noun}. It goes back a minute after your last touch.`;
     return (
       <div
         className={cn(WORK_TOOL_CHROME_ROW, "h-auto min-h-10 flex-wrap gap-x-2 gap-y-1 px-3 py-1.5")}
@@ -59,6 +69,7 @@ export function ToolHoldBar({
         <span
           className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 font-sans text-[11.5px] font-semibold text-fg"
           style={{ background: holdTint(color, 26) }}
+          title={`The agent can't touch the ${noun} until you hand it back.`}
         >
           <span aria-hidden="true" className="relative inline-flex h-2 w-2">
             <span className="absolute inline-flex h-full w-full rounded-full opacity-60 motion-safe:animate-ping" style={{ background: color }} />
@@ -69,11 +80,13 @@ export function ToolHoldBar({
         <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-fg/70" title="How long you've had it">
           {holdElapsedText(hold?.takenAt ?? hold?.startedAt, nowMs)}
         </span>
-        <span className="min-w-[8rem] flex-1 truncate font-sans text-[12px] text-fg/70" title={hold?.reason ?? undefined}>
-          {hold?.reason ? hold.reason : `The agent can't touch the ${noun} until you hand it back.`}
-        </span>
+        {reasonLine ? (
+          <span className="min-w-[8rem] flex-1 truncate font-sans text-[12px] text-fg/70" title={hold?.reason ?? undefined}>
+            {reasonLine}
+          </span>
+        ) : null}
         {/* Wraps under the status in a narrow pane; the button never leaves the row. */}
-        <div className="flex min-w-0 flex-[1_1_17rem] items-center gap-1.5">
+        <div className={cn("flex min-w-0 items-center gap-1.5", compact ? "flex-[1_1_14rem]" : "flex-[1_1_17rem]")}>
           <HandBackNote
             onHandBack={onHandBack}
             size="bar"
@@ -131,27 +144,34 @@ export function ToolHoldBar({
         <span className="text-muted-fg">: </span>
         {agentActivity}
       </span>
-      {onTakeOver ? (
-        <button
-          type="button"
-          className={WORK_TOOL_CHROME_CHIP}
-          onClick={onTakeOver}
-          title={`Use the ${noun} yourself. The agent's actions on it are paused until you hand it back.`}
-          data-testid={`${testIdPrefix}-take-over`}
-        >
-          <HandGrabbing size={13} weight="fill" />
-          <span>Take over</span>
-        </button>
-      ) : null}
+      {onTakeOver ? <TakeOverChip noun={noun} agentIdle={agentIdle} onTakeOver={onTakeOver} testIdPrefix={testIdPrefix} /> : null}
     </div>
   );
 }
 
-/**
- * The hold row and frame for one open tool of a chat, outside the Work
- * sidebar (a scout's Computer tab, a personal chat's browser): the same
- * presses, on the brain `pin` names.
- */
+function TakeOverChip({ noun, agentIdle, onTakeOver, testIdPrefix }: {
+  noun: string;
+  agentIdle: boolean;
+  onTakeOver: () => void;
+  testIdPrefix: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={cn(WORK_TOOL_CHROME_CHIP, "shrink-0")}
+      onClick={onTakeOver}
+      // Idle, the person can already use it: a take-over only keeps the agent off.
+      title={agentIdle
+        ? `Optional. Keeps the agent off the ${noun} until you hand it back.`
+        : `Use the ${noun} yourself. The agent's actions on it are paused until you hand it back.`}
+      data-testid={`${testIdPrefix}-take-over`}
+    >
+      <HandGrabbing size={13} weight="fill" />
+      <span>Take over</span>
+    </button>
+  );
+}
+
 type StripTakeOver = {
   chatSessionId: string;
   kind: ToolHoldKind;
@@ -170,12 +190,18 @@ function letGoStripTakeOver(taken: StripTakeOver): void {
   });
 }
 
+/**
+ * The hold row and frame for one open tool of a chat, outside the Work
+ * sidebar (a scout's panel, a personal chat's browser): the same presses, on
+ * the brain `pin` names.
+ */
 export function ChatToolHoldStrip({
   chatSessionId,
   tool,
   pin,
   laneId,
   agentActivity,
+  takeOverSlot,
   testIdPrefix,
   children,
 }: {
@@ -186,12 +212,20 @@ export function ChatToolHoldStrip({
   laneId: string | null;
   /** What the agent does with the tool now; a default line offers Take over whenever the tool is open. */
   agentActivity?: string | null;
+  /**
+   * The host's own row takes the Take over button here (null until it is on
+   * screen), so the tool has no row above it until it is in a person's hands.
+   */
+  takeOverSlot?: HTMLElement | null;
   testIdPrefix: string;
   children: ReactNode;
 }) {
   const kind = holdKindForWorkTool(tool);
   const holds = useChatToolHolds(chatSessionId, laneId);
   const hold = kind ? holds.get(kind) ?? null : null;
+  // The tab is the person's for a sign-in: the browser's own bar says so and
+  // has its Hand back, so no line here says that the agent uses it.
+  const signInWaiting = useBrowserSignInWaiting(chatSessionId) && kind === "browser";
   const color = workToolDefinition(tool)?.color ?? "#8b8bf5";
   // A take-over made here goes back to the agent when the person leaves this
   // view, as the Work pane's does. An agent's hand-off stays theirs until Done.
@@ -211,31 +245,38 @@ export function ChatToolHoldStrip({
   const noun = toolHoldNoun(kind);
   // A lane-mate's hold on the lane's screen or device is that chat's to take and end.
   const holdChat = hold?.chatSessionId ?? chatSessionId;
+  const takeOver = () => {
+    const taken: StripTakeOver = { chatSessionId: holdChat, kind, holdId: null, pin, left: false };
+    takenHere.current = taken;
+    void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin }).then((hold) => {
+      // Not taken, or the agent's own hand-off: not this view's to let go of.
+      if (!hold || hold.origin !== "person") {
+        if (takenHere.current === taken) takenHere.current = null;
+        return;
+      }
+      taken.holdId = hold.holdId;
+      if (taken.left) letGoStripTakeOver(taken);
+    });
+  };
+  const slotted = takeOverSlot !== undefined;
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {slotted && takeOverSlot && !hold && !signInWaiting ? createPortal(
+        <TakeOverChip noun={noun} agentIdle={!agentActivity} onTakeOver={takeOver} testIdPrefix={testIdPrefix} />,
+        takeOverSlot,
+      ) : null}
       <ToolHoldBar
         noun={noun}
         color={color}
         hold={hold}
-        agentActivity={agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
+        agentActivity={signInWaiting || slotted ? null : agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
         agentIdle={!agentActivity}
-        onTakeOver={() => {
-          const taken: StripTakeOver = { chatSessionId: holdChat, kind, holdId: null, pin, left: false };
-          takenHere.current = taken;
-          void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin }).then((hold) => {
-            // Not taken, or the agent's own hand-off: not this view's to let go of.
-            if (!hold || hold.origin !== "person") {
-              if (takenHere.current === taken) takenHere.current = null;
-              return;
-            }
-            taken.holdId = hold.holdId;
-            if (taken.left) letGoStripTakeOver(taken);
-          });
-        }}
+        onTakeOver={takeOver}
         onHandBack={(note) => {
           takenHere.current = null;
           return handBackChatTool({ chatSessionId: holdChat, kind, note, pin });
         }}
+        compact={slotted}
         testIdPrefix={testIdPrefix}
       />
       <div className="min-h-0 flex-1" style={hold?.phase === "held" ? heldFrameStyle(color) : undefined} data-tool-held={hold?.phase === "held" ? "" : undefined}>

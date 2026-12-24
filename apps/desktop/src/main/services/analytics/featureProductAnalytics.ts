@@ -31,7 +31,8 @@ export type FeatureAnalyticsName =
   | "mcp_servers"
   | "ade_mcp"
   | "connections"
-  | "passwords";
+  | "passwords"
+  | "projects";
 
 export type FeatureAnalyticsAction =
   | "account_created"
@@ -59,6 +60,7 @@ export type FeatureAnalyticsAction =
   | "account_switched"
   | "fallback_chain_set"
   | "fallback_chain_moved"
+  | "model_fallback"
   | "turn_resumed"
   | "turn_restarted"
   | "turn_kept_waiting"
@@ -66,6 +68,7 @@ export type FeatureAnalyticsAction =
   | "turn_retried"
   | "new_lane_launch"
   | "voice_conversation_started"
+  | "voice_conversation_ended"
   | "session_continue_chat"
   | "session_copy_chat"
   | "session_continue_cli"
@@ -99,7 +102,12 @@ export type FeatureAnalyticsAction =
   | "agent_signed_in"
   | "agent_signed_up"
   | "secrets_exec"
-  | "card_filled_from_saved";
+  | "card_filled_from_saved"
+  | "device_pick_ios"
+  | "device_pick_android"
+  | "device_pick_mac"
+  | "device_pick_changed"
+  | "t3_import";
 
 export type FeatureAnalyticsOutcome =
   | "completed"
@@ -110,6 +118,10 @@ export type FeatureAnalyticsOutcome =
   | "no_credit"
   | "already_redeemed"
   | "cancelled"
+  | "started"
+  | "denied"
+  | "dismissed"
+  | "blocked"
   | "failed"
   | "kept"
   | "re_asked"
@@ -399,6 +411,25 @@ export function captureWebhookUrlCreatedAnalytics(args: {
 }
 
 /**
+ * A T3 Code import on this computer ended. Whether chats came along is a coarse
+ * bucket. Never a project, folder, chat, model or preference.
+ */
+export function captureT3ImportAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "cancelled" | "failed">;
+  copied: number;
+}): void {
+  const { analytics, outcome, copied } = args;
+  const countBucket = copied <= 1 ? String(copied) : copied <= 5 ? "2_5" : "6_plus";
+  captureFeatureUsedAnalytics({
+    analytics, outcome, surface: "desktop", feature: "projects", action: "t3_import",
+    extraProperties: { count_bucket: countBucket },
+    // Projects first and their chats later in the hour are two facts.
+    dedupeSuffix: countBucket,
+  });
+}
+
+/**
  * A person chose another computer to run an automation that follows their
  * account ("Runs on"). Never the rule, either computer, or the repository.
  */
@@ -479,6 +510,21 @@ export function captureChatAccountSwitchedAnalytics(args: {
     action: "account_switched",
     outcome: "completed",
   });
+}
+
+/**
+ * Claude Code answered on its fallback model because the one asked for failed
+ * (Opus 5.6 with data retention off): the chat moved to it (`completed`) or
+ * kept its model (`kept`). Automatic. Never the models or the chat; the
+ * hourly dedupe per outcome and provider allows one of each an hour.
+ */
+export function captureModelFallbackAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "kept">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "model_fallback", automatic: true });
 }
 
 /**

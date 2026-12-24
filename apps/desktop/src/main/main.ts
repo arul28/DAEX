@@ -1,6 +1,7 @@
 // MUST stay the first import: folds DAEX_* env vars into the ADE_* names the
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
+import "./services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
@@ -41,6 +42,7 @@ import {
   whenSystemCertificateReadSettles,
 } from "./services/shared/outboundNetwork";
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
+import type { AgentChatEventEnvelope, VoiceHangUpReason, VoiceWindowCall } from "../shared/types/chat";
 import { BRAND } from "../shared/brand";
 import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
@@ -113,6 +115,7 @@ import {
   isAdeDeeplinkArg,
   registerAdeProtocolHandler,
 } from "./services/deeplinks/protocolHandler";
+import { registerLocalFileSaveIpc } from "./services/files/localFileSaveIpc";
 import { buildDeeplink, isAccountProjectId } from "../shared/deeplinks";
 import {
   createDesktopAlertPresenter,
@@ -127,6 +130,7 @@ import {
   createDeeplinkOpenGuard,
   dispatchOwnerAwareNavigation,
   resolveAccountProjectNavigation,
+  resolveMachineHintChatNavigation,
   ownerNavigationFailureCopy,
   withOpeningSign,
 } from "./services/deeplinks/ownerAwareNavigation";
@@ -141,7 +145,8 @@ import { accountProjectOrigins, type AccountProjectView } from "../shared/accoun
 import { isAdeCloudBinding } from "../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../shared/crossMachineHandoff";
 import { sameMachineKey } from "../shared/machineAddress";
-import { createTrustedIpcHandle, isTrustedAdeRendererSender } from "./services/ipc/trustedRendererSender";
+import { registerWindowSearch } from "./services/search/windowSearch";
+import { createTrustedIpcHandle, isTrustedAdeRendererSender, isTrustedAdeRendererUrl } from "./services/ipc/trustedRendererSender";
 import { connectBrowserToNowPlaying, registerHomeWidgetsIpc } from "./services/home/registerHomeWidgetsIpc";
 import { registerAppBundleOwnershipIpc } from "./services/updates/registerAppBundleOwnershipIpc";
 import { createClientUpdateGateService, registerClientUpdateGateIpc } from "./services/updates/clientUpdateGate";
@@ -169,6 +174,8 @@ import {
   resolveProductAnalyticsEndpoint,
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
 import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";
@@ -187,8 +194,9 @@ import {
   captureClaudePluginsIgnoredAnalytics,
   captureSessionMetadataRegeneratedAnalytics,
 } from "./services/analytics/agentTurnProductAnalytics";
+import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -202,6 +210,7 @@ import {
 } from "./windowAppearance";
 import type { openKvDb } from "./services/state/kvDb";
 import { ensureAdeDirs } from "./services/state/projectState";
+import { primeTrackedDataFiles } from "./services/projects/trackedDataFiles";
 import {
   persistableRemoteProjectIconDataUrl,
   persistableRemoteProjectBinding,
@@ -219,6 +228,7 @@ import {
   type MainWindowState,
 } from "./services/state/mainWindowState";
 import type { createLaneService, LaneDeleteTeardownDeps } from "./services/lanes/laneService";
+import { removeLaneScreenData } from "./services/macDesktop/laneScreenData";
 import { createProxyService, type ProxyService } from "../../../ade-cli/src/services/proxy/proxyService";
 import { setHarnessProxyStarter } from "./services/chat/harnessLaunchPrepare";
 import { configureAppChromeUserAgentFallback } from "./services/builtInBrowser/builtInBrowserChromeIdentity";
@@ -228,6 +238,12 @@ import {
   shouldSendPtyDataToWebContents,
   pushRemotePtyDataFilters,
 } from "./services/pty/ptyDataSubscriptions";
+import {
+  normalizeChatEventSubscriptions,
+  setChatEventSubscriptionsForSender,
+  shouldSendChatEventToWebContents,
+} from "./services/ipc/chatEventSubscriptions";
+import { shouldFlushChatEventImmediately } from "../shared/chatEventFilter";
 import {
   heldAppControlFrameLanes,
   normalizeAppControlFrameLaneIds,
@@ -251,6 +267,7 @@ import {
 } from "./services/git/git";
 import { ACTION_NOT_CALLABLE_CODE, codedError, GIT_UNTRUSTED_FOLDER_CODE, isCodedError, isUnsupportedAdeActionError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../shared/expectedError";
+import { isRuntimeUpdateInProgressError } from "../shared/runtimeErrors";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
 import { registerVoiceCaptureIpc } from "./services/transcription/voiceCaptureCoordinator";
 import { installEditableContextMenu } from "./editorContextMenu";
@@ -307,9 +324,11 @@ import {
   type SavedChatCopy,
 } from "../shared/savedChatRoute";
 import { pathKey, pathsEqual } from "./services/shared/pathCompare";
+import { sameFolder } from "./services/shared/sameFolder";
 import {
   assertLocalProjectDataAvailable,
   deriveProjectId,
+  openLocalProjectHome,
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
 } from "../../../ade-cli/src/services/projects/projectRegistry";
@@ -324,7 +343,9 @@ import {
   upsertProjectRow,
 } from "./services/projects/projectService";
 import {
+  checkoutRepositoryIdentity,
   inspectRecentProject,
+  readGitOriginUrlWithoutGit,
   readGitOriginUrl,
   type RecentProjectInspection,
 } from "./services/projects/recentProjectSummary";
@@ -334,21 +355,23 @@ import {
   parseSavedRemoteProjectBinding as parseSavedRemoteProjectBindingWith,
   sanitizeRendererProjectBinding as sanitizeRendererProjectBindingWith,
 } from "../shared/projectBinding";
+import { createAccountProjectMetadata } from "./services/projects/accountProjectMetadata";
 import { resolveMobileProjectIconDataUrl } from "./services/projects/projectIconThumbnail";
 import { decodeProjectIconUpload, importProjectIconBytes } from "./services/projects/projectIconResolver";
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
 import {
   buildUpdateWorkspaceWindowSnapshot,
+  repositoryTabsWithFolderInFront,
   selectUpdateWorkspaceRestore,
   type UpdateWorkspaceWindowState,
 } from "./services/updates/updateWorkspace";
-import { IPC } from "../shared/ipc";
+import { IPC, type DesktopStartupStep } from "../shared/ipc";
 import { readRuntimeActionRequest } from "./services/ipc/ipcTimeouts";
 import { resolveAdeLayout } from "../shared/adeLayout";
-import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobileProjectIdentity";
 import type {
   OpenProjectBinding,
   RemoteOpenProjectBinding,
+  SearchQueryResult,
   AppNavigationFailure,
   AppNavigationRequest,
   AgentChatArmUpdateResumeResult,
@@ -424,6 +447,8 @@ import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects
 import {
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
+  isTransientAccountTokenError,
+  requireSignedInAccountAccessToken,
   type AccountAuthService,
 } from "../../../ade-cli/src/services/account/accountAuthService";
 import { createPushRelayClient } from "../../../ade-cli/src/services/push/pushRelayClient";
@@ -432,9 +457,12 @@ import { resolvePushRelayStateFile } from "../../../ade-cli/src/services/push/pu
 import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
-  registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { isDaexHostedRemote } from "../shared/codeHost";
+import { machineGitTokenClient } from "./services/codeHosts/daexGitTokenClient";
+import { localAccountProjectId, resolveAccountProjectIdByDaexSlugFromCache } from "./services/projects/accountProjectMetadata";
+import { noteGuestTurnForGitTokens } from "./services/github/githubShellShim";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
@@ -479,6 +507,7 @@ import {
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
 import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
+import { readDisabledProvidersHere } from "./services/ai/disabledProvidersHere";
 import { chatStartedMarkerFile, noteChatStarted, setChatStartedMarkerFile } from "./services/usage/chatStartedMarker";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
@@ -534,9 +563,14 @@ import { createAppControlScreencastRecorderHost } from "./services/appControl/ap
 import type { ChromiumDemoEngine } from "./services/demoVideo/chromiumDemoEngine";
 import { isDemoEngineInputPath } from "./services/demoVideo/demoMp4Source";
 import { createBuiltInBrowserService } from "./services/builtInBrowser/builtInBrowserService";
-import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBrowser/builtInBrowserHandoffSession";
+import {
+  createBuiltInBrowserHandoffSessionListener,
+  endBrowserHandoffsOfLastRun,
+  type OpenBrowserHandoffStore,
+} from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
+import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services/liveVideo/liveVideoEncoderHost";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
@@ -629,6 +663,7 @@ import {
   replaceMovedRoots,
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
+import { upstreamChatRouteOf } from "../shared/upstreamRoutes";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
 // `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
 let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
@@ -652,6 +687,7 @@ import {
 } from "./services/shared/layers";
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
+import type { DiagnosticsRemoteReaders } from "./services/diagnostics/diagnosticReportService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
 // `./services/diagnostics/diagnosticReportService` and `./services/runtime/tempCleanupService` are loaded lazily on demand.
 import { createAgentToolsCacheService } from "./services/tools/agentToolsCacheService";
@@ -663,15 +699,16 @@ import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./deskto
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
 
 /**
- * ADE's own windows: every BrowserWindow but the hidden offscreen ones that
- * paint a cloud iPhone, the quick prompt pop-up and popped-out chats. For
- * counting and picking windows ("the last window", "a window to show this
- * in"); broadcasts may still reach every window. Those two are left out so
- * they can never be "another window" that keeps DAEX running after the last
+ * ADE's own windows: every BrowserWindow but the hidden ones that paint a
+ * cloud iPhone or encode live video, the quick prompt pop-up and popped-out
+ * chats. For counting and picking windows ("the last window", "a window to
+ * show this in"); broadcasts may still reach every window. Those are left out
+ * so they can never be "another window" that keeps DAEX running after the last
  * project window closes.
  */
 function adeWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
+  return BrowserWindow.getAllWindows().filter((win) =>
+    !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
 }
 
 /**
@@ -792,7 +829,7 @@ if (
   && app.isPackaged
   && deferToRunningWindowsInstall({
     channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-    appVersion: app.getVersion(),
+    appVersion: shellAppVersion(app.getVersion()),
   })
 ) {
   process.exit(0);
@@ -986,7 +1023,7 @@ function installAdeCliForTerminalInBackground(
       logger,
       readState: () => readGlobalState(globalStatePath),
       writeState: (state) => writeGlobalState(globalStatePath, state),
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       repairRequestPath: path.join(resolveMachineAdeLayout().runtimeDir, "cli-shim-repair-request"),
     }).catch((error) => {
       logger.warn("ade_cli.auto_install_failed", {
@@ -1226,7 +1263,7 @@ function buildDesktopPrimaryCredentialStore(
 // shared instance threaded into every project/dormant context. Constructed lazily
 // on first context build.
 let sharedTranscriptionService: ReturnType<typeof createTranscriptionService> | null = null;
-function getSharedTranscriptionService(logger: Logger): ReturnType<typeof createTranscriptionService> {
+function getSharedTranscriptionService(logger: Logger, onModelChanged: () => void): ReturnType<typeof createTranscriptionService> {
   if (!sharedTranscriptionService) {
     sharedTranscriptionService = createTranscriptionService({
       logger,
@@ -1235,6 +1272,7 @@ function getSharedTranscriptionService(logger: Logger): ReturnType<typeof create
       // The ~464 MB model is downloaded at runtime (not bundled) into userData
       // so it never bloats the auto-update zip. See speechModelStore.
       modelDir: path.join(app.getPath("userData"), "whisper"),
+      onModelChanged,
     });
   }
   return sharedTranscriptionService;
@@ -2008,18 +2046,19 @@ protocol.registerSchemesAsPrivileged([
   {
     // Agent-authored scenes. Non-standard on purpose: a non-standard scheme
     // gives the frame an opaque origin, which is exactly what a document ADE
-    // did not write should get. It never streams because a scene is a single
-    // in-memory string, and it never touches the filesystem at all.
+    // did not write should get. `corsEnabled` lets opaque scene frames load
+    // static bundled fonts from `ade-scene://font/<slug>` (`Access-Control-Allow-Origin: *`)
+    // while HTML responses omit CORS headers so no other page can read them.
     scheme: "ade-scene",
-    privileges: { standard: false, supportFetchAPI: true, stream: false },
+    privileges: { standard: false, supportFetchAPI: true, stream: false, corsEnabled: true },
   },
 ]);
 
-// Only Stable claims `ade://` as the default handler. Beta and Alpha still
-// install the single-instance lock + `open-url` listeners (so a manual
-// `duti` binding still works), but they don't ask the OS to make them the
-// default on boot. Source builds and dev Electron launches never claim the OS
-// binding; they only listen for URLs explicitly delivered to that process.
+// Stable claims `ade://` & `daex://` only (never `-beta`, even on the Beta
+// update track). Side-by-side Beta always claims `daex-beta://` & `ade-beta://`
+// immediately, and checks asynchronously after `app.whenReady()` whether to
+// also claim `daex://` & `ade://` when Stable is absent on this machine.
+// Alpha and dev builds skip claiming as default.
 const deeplinkChannel = normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL);
 const deeplinkClaimAsDefault = app.isPackaged && deeplinkChannel === null;
 
@@ -2054,13 +2093,10 @@ let dispatchAppNavigationForProjectRoot:
 const MAX_PENDING_APP_NAVIGATION_REQUESTS = 32;
 
 // How long a launch waits for the post-update transaction to release the pool
-// before going ahead without it. Every install recorded so far took two to four
-// seconds for the whole transaction, so this is the "this install is not going
-// the way it should" bound, not a budget the working case reaches — the pool
-// itself grants a service install 90s and its window 120s, but a launch has no
-// window on screen yet and holding one back that long reads as a hang. Past
-// this, a launch with something to open falls back to what it did before the
-// wait; the resume, which needs no window, does not (see below).
+// before its own project opens. Two to four seconds on a Mac, but a Windows PC
+// often needs 20 to 60 and has needed minutes. Past this the launch opens
+// nothing itself: its windows are on screen already and open their front tab
+// when the service answers. The resume waits as long as it takes (see below).
 const POST_UPDATE_TRANSACTION_WAIT_MS = 30_000;
 
 const dispatchOrQueueAppNavigationRequest = (request: AppNavigationRequest): void => {
@@ -2084,6 +2120,10 @@ const dispatchOrQueueAppNavigationRequest = (request: AppNavigationRequest): voi
   }
   dispatchAppNavigationRequest(request);
 };
+
+// A notice about a link that came before a window could show it waits for the first one.
+let pendingLinkNotice: AppNavigationFailure | null = null;
+let showLinkNotice: ((notice: AppNavigationFailure) => void) | null = null;
 
 // Register the user-facing `ade://` deeplink scheme + single-instance lock so a
 // second `open ade://...` invocation reuses the running window. Dispatch to the
@@ -2116,6 +2156,7 @@ registerAppImageDesktopEntry({
 
 registerAdeProtocolHandler({
   claimAsDefault: deeplinkClaimAsDefault,
+  channel: app.isPackaged ? deeplinkChannel : null,
   dispatch: dispatchOrQueueAppNavigationRequest,
   // Which scheme this build claimed, and which process won the single-instance
   // lock, are facts about the computer, not about any project — and they are
@@ -2124,6 +2165,10 @@ registerAdeProtocolHandler({
   log: (event, fields) => logMachineEvent("info", event, fields),
   flushLog: flushMachineMainLog,
   ...(app.isPackaged ? {} : { onLockLostWithoutForward: exitDevAppSharingUserData }),
+  showNotice: (notice) => {
+    if (showLinkNotice) showLinkNotice(notice);
+    else pendingLinkNotice = notice;
+  },
   // Read only when the lock is lost, for the log line: the update install writes
   // `pendingInstallUpdate` into the global state file, and only the launch that
   // lands the install clears it.
@@ -2158,6 +2203,14 @@ const normalizeExistingAbsoluteOpenFileArg = (arg: unknown): string | null => {
     return stat.isFile() || stat.isDirectory() ? normalized : null;
   } catch {
     return null;
+  }
+};
+
+const isExistingFile = (filePath: string): boolean => {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
   }
 };
 
@@ -2262,6 +2315,8 @@ app.whenReady().then(async () => {
   // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
   // zero double-counting between JS layer strikes and native shell rollback.
   const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  // The version this process booted. A project or connection opened later reads
+  // `effectiveAppVersion` itself: a renderer-only layer can raise it without a relaunch.
   const runningAppVersion = effectiveAppVersion(app.getVersion());
   const runningShellVersion = shellAppVersion(app.getVersion());
   const runningLayerApplied = isLayerApplied();
@@ -2353,7 +2408,9 @@ app.whenReady().then(async () => {
     resourcesPath: process.resourcesPath,
     executablePath: process.execPath,
     userDataPath: app.getPath("userData"),
-    version: app.getVersion(),
+    // The shell binary's version, never the layer's: readers overlay the active
+    // desktop layer themselves (`readInstalledDesktopAppEffective`).
+    version: runningShellVersion,
     downloadUrl: `https://github.com/${packagedReleaseRepository}/releases/latest`,
     logger: getMachineMainLogger(),
   });
@@ -2452,6 +2509,10 @@ app.whenReady().then(async () => {
       return { saved: true, path: choice.filePath };
     },
   );
+  registerLocalFileSaveIpc({
+    ipcMain,
+    isTrustedSender: isTrustedAdeRendererSender,
+  });
   app.on("will-quit", () => {
     void artifactMediaServer.close();
   });
@@ -2472,7 +2533,7 @@ app.whenReady().then(async () => {
       userDataDir: app.getPath("userData"),
       rendererRoot: path.join(__dirname, "../renderer"),
       preloadPath: path.join(__dirname, "../preload/originMigrate.cjs"),
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
       forceRetry: process.env.DAEX_RETRY_ORIGIN_MIGRATION === "1",
       logger: getMachineMainLogger(),
     });
@@ -2495,12 +2556,16 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Handle ade-scene:// requests — serves agent-authored scenes from memory.
-  // The id in `ade-scene://view/<id>` is a key into `sceneDocumentStore`, never
-  // a path: this scheme has no filesystem reach by construction, so there is no
-  // jail here to widen and none of `ade-artifact`'s allow-root applies to it.
+  // Handle ade-scene:// requests — serves agent-authored scenes from memory
+  // plus the two allowlisted bundled variable fonts under `ade-scene://font/*`.
+  // Scene ids in `ade-scene://view/<id>` are memory keys, and font slugs come
+  // from a fixed two-entry allowlist: no caller input ever forms a path.
+  const sceneFontRoots = {
+    appPath: app.getAppPath(),
+    rendererDir: path.join(__dirname, "../renderer"),
+  };
   protocol.handle("ade-scene", (request) => {
-    const { status, body, headers } = respondToSceneProtocolRequest(request.url);
+    const { status, body, headers } = respondToSceneProtocolRequest(request.url, sceneFontRoots);
     return new Response(body, { status, headers });
   });
 
@@ -2609,6 +2674,9 @@ app.whenReady().then(async () => {
     }
     writeGlobalState(globalStatePath, { ...current, mainWindow });
   };
+  /** A folder with DAEX's database and no `.git` of its own was a project: a repository around it is another one. */
+  const projectLostItsOwnGit = (root: string): boolean =>
+    !fs.existsSync(path.join(root, ".git")) && fs.existsSync(path.join(currentProjectAdeDir(root), "ade.db"));
   const readLocalRecentProjects = (): RecentProject[] =>
     (readGlobalState(globalStatePath).recentProjects ?? [])
       .filter((entry) => !entry.remote);
@@ -2747,13 +2815,25 @@ app.whenReady().then(async () => {
   const packagedChannel = normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL);
 
   const envRoot = process.env.ADE_PROJECT_ROOT;
+  // The first window opens the project of what this launch was asked for. A
+  // folder is done with that; a file, or a folder inside a project, still has
+  // to show there, once that window is up.
+  // A lane's folder, and one inside it, read as their project's root here.
+  const isProjectFolderRequest = (filePath: string): boolean => {
+    const root = normalizeProjectPath(filePath);
+    return isLikelyRepoRoot(root) && sameFolder(filePath, root);
+  };
+  const projectRootAround = (filePath: string): string | null => {
+    for (let folder = normalizeProjectPath(filePath); ; folder = path.dirname(folder)) {
+      if (isLikelyRepoRoot(folder)) return normalizeProjectPath(folder);
+      if (path.dirname(folder) === folder) return null;
+    }
+  };
   const pendingStartupProjectRoot =
-    pendingProjectOpenFiles
-      .map((filePath) => normalizeProjectPath(filePath))
-      .find((filePath) => isLikelyRepoRoot(filePath)) ?? null;
+    pendingProjectOpenFiles.map(projectRootAround).find((root) => root != null) ?? null;
   if (pendingStartupProjectRoot) {
     pendingProjectOpenFiles = pendingProjectOpenFiles.filter(
-      (filePath) => normalizeProjectPath(filePath) !== pendingStartupProjectRoot,
+      (filePath) => !(isProjectFolderRequest(filePath) && normalizeProjectPath(filePath) === pendingStartupProjectRoot),
     );
   }
   const startupProject = resolveStartupProject({
@@ -2773,6 +2853,8 @@ app.whenReady().then(async () => {
       }
     }
   };
+
+  const transcriptionModelChanged = () => broadcast(IPC.transcriptionModelChanged, null);
 
   // Window chrome follows renderer zoom. Windows: the caption strip's height
   // and colour. macOS: only the traffic lights' position, since the OS draws
@@ -2820,6 +2902,17 @@ app.whenReady().then(async () => {
     await pushRemotePtyDataFilters(
       event.sender,
       typeof arg?.settleBindingKey === "string" ? arg.settleBindingKey : null,
+    );
+  });
+
+  ipcMain.handle(IPC.chatEventSubscriptions, (
+    event,
+    arg: { wildcard?: unknown; sessionIds?: unknown } | undefined,
+  ) => {
+    if (!isTrustedAdeRendererSender(event)) throw new Error("Chat event subscriptions are only available to the ADE window.");
+    setChatEventSubscriptionsForSender(
+      event.sender,
+      normalizeChatEventSubscriptions(arg),
     );
   });
 
@@ -2885,6 +2978,33 @@ app.whenReady().then(async () => {
         }
       : null,
     logger: { info: (event, data) => localRuntimeLogger.info(event, data), warn: (event, data) => localRuntimeLogger.warn(event, data) },
+  });
+  // The hand-offs a chat still waits on, kept over a restart of the app.
+  const openBrowserHandoffs: OpenBrowserHandoffStore = {
+    read: () => readGlobalState(globalStatePath).builtInBrowserOpenHandoffs ?? [],
+    write: (next) => {
+      const { builtInBrowserOpenHandoffs: before, ...current } = readGlobalState(globalStatePath);
+      if (!next.length && !before?.length) return;
+      writeGlobalState(globalStatePath, next.length ? { ...current, builtInBrowserOpenHandoffs: next } : current);
+    },
+  };
+  const browserHandoffListener = createBuiltInBrowserHandoffSessionListener({
+    getLogger: () => getActiveContext().logger,
+    // A chat session belongs to exactly one project context, and a handoff can
+    // outlive whichever project happens to be active — so find the context
+    // that actually owns the row instead of assuming the foreground one.
+    resolveServices: (chatSessionId) => {
+      for (const ctx of projectContexts.values()) {
+        if (!ctx.sessionService?.get(chatSessionId)) continue;
+        return {
+          sessionService: ctx.sessionService,
+          agentChatService: ctx.agentChatService,
+        };
+      }
+      return { sessionService: null, agentChatService: null };
+    },
+    sendToBrain: (event) => localRuntimePool.callSync<{ delivered?: boolean }>("chats.browserHandoff", { event }),
+    openHandoffs: openBrowserHandoffs,
   });
   const builtInBrowserService = createBuiltInBrowserService({
     getLogger: () => getActiveContext().logger,
@@ -3024,22 +3144,7 @@ app.whenReady().then(async () => {
       },
     },
     onBrowserSettingsChange: (settings) => broadcast(IPC.builtInBrowserSettingsEvent, settings),
-    onHandoff: createBuiltInBrowserHandoffSessionListener({
-      getLogger: () => getActiveContext().logger,
-      // A chat session belongs to exactly one project context, and a handoff can
-      // outlive whichever project happens to be active — so find the context
-      // that actually owns the row instead of assuming the foreground one.
-      resolveServices: (chatSessionId) => {
-        for (const ctx of projectContexts.values()) {
-          if (!ctx.sessionService?.get(chatSessionId)) continue;
-          return {
-            sessionService: ctx.sessionService,
-            agentChatService: ctx.agentChatService,
-          };
-        }
-        return { sessionService: null, agentChatService: null };
-      },
-    }),
+    onHandoff: browserHandoffListener,
   });
   registerBrowserTabPasswordsIpc({
     passwords: localPasswords,
@@ -3063,6 +3168,9 @@ app.whenReady().then(async () => {
   const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
   });
+  // Live video of browser tabs and App Control apps for viewers on other
+  // devices. It opens no window until someone watches.
+  const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
   let builtInBrowserBridgeServer: ReturnType<typeof startBuiltInBrowserDesktopBridgeServer> | null = null;
   // "Update & restart" pressed on another machine, forwarded by this machine's
   // brain. Built once the update service exists, further down.
@@ -3100,6 +3208,7 @@ app.whenReady().then(async () => {
       logger: builtInBrowserBridgeLogger,
       appControlScreencastRecorder,
       demoEngine: chromiumDemoEngine,
+      liveVideo,
       getAppUpdateInstaller: () => remoteUpdateInstaller,
       desktopSettings: createDesktopAppSettings({
         browser: builtInBrowserService,
@@ -3217,6 +3326,8 @@ app.whenReady().then(async () => {
   // never silently discard unsaved files or drop an active recording.
   const dirtyBufferCountByWebContents = new Map<number, number>();
   const voiceDictationActiveByWebContents = new Map<number, boolean>();
+  /** The windows with a live voice call. Null: the window did not say with whom. */
+  const voiceCallByWebContents = new Map<number, VoiceWindowCall | null>();
   const watchedActivityWebContents = new Set<number>();
   // Passive in-app input timestamp (keyDown + window focus) so TrueIdleGate
   // still detects active DAEX interaction when OS-wide idle time is unavailable
@@ -3226,6 +3337,7 @@ app.whenReady().then(async () => {
   const forgetRendererActivityState = (webContentsId: number): void => {
     dirtyBufferCountByWebContents.delete(webContentsId);
     voiceDictationActiveByWebContents.delete(webContentsId);
+    voiceCallByWebContents.delete(webContentsId);
   };
   const watchRendererActivitySender = (sender: WebContents): void => {
     const wcId = sender.id;
@@ -3242,6 +3354,7 @@ app.whenReady().then(async () => {
     return total;
   };
   const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
+  const hasActiveVoiceCall = (): boolean => voiceCallByWebContents.size > 0;
   ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
     if (!isTrustedAdeRendererSender(event)) return;
     watchRendererActivitySender(event.sender);
@@ -3254,6 +3367,35 @@ app.whenReady().then(async () => {
     watchRendererActivitySender(event.sender);
     if (rawActive === true) voiceDictationActiveByWebContents.set(event.sender.id, true);
     else voiceDictationActiveByWebContents.delete(event.sender.id);
+  });
+  ipcMain.on(IPC.appReportVoiceCallActive, (event, rawActive: unknown, rawCall: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    if (rawActive !== true) {
+      voiceCallByWebContents.delete(event.sender.id);
+      return;
+    }
+    const { sessionId, who, live } = (rawCall ?? {}) as Partial<VoiceWindowCall>;
+    voiceCallByWebContents.set(
+      event.sender.id,
+      typeof sessionId === "string" && typeof who === "string"
+        ? { sessionId, who: who.slice(0, 200), live: live !== false }
+        : null,
+    );
+  });
+  // One call at a time in the whole app: a window asks before it takes over
+  // another window's call, and then ends it.
+  ipcMain.handle(IPC.voiceCallInOtherWindow, (event): VoiceWindowCall | null => {
+    if (!isTrustedAdeRendererSender(event)) return null;
+    for (const [id, call] of voiceCallByWebContents) if (id !== event.sender.id && call) return call;
+    return null;
+  });
+  ipcMain.on(IPC.voiceEndCallsInOtherWindows, (event) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed() || win.webContents.id === event.sender.id) continue;
+      win.webContents.send(IPC.voiceSystemSuspend, { reason: "switched" satisfies VoiceHangUpReason });
+    }
   });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
@@ -3281,6 +3423,8 @@ app.whenReady().then(async () => {
     windowKnownLocalProjectRoots.set(windowId, roots);
   };
   const windowPendingProjectRoots = new Map<number, Map<string, number>>();
+  /** The folder a window was opened for, until it binds or can't open: asked for again, it belongs to that window. */
+  const windowAwaitedProjectRoot = new Map<number, string>();
   const windowProjectBindings = new Map<number, RemoteOpenProjectBinding>();
   /**
    * The window session of the quick prompt pop-up, and of each popped-out chat
@@ -3380,6 +3524,15 @@ app.whenReady().then(async () => {
   const localRuntimeLogger = createFileLogger(path.join(app.getPath("userData"), "local-runtime.jsonl"));
   const envAliasConflicts = describeDaexEnvAliasConflicts(takeDaexEnvAliasConflicts());
   if (envAliasConflicts) localRuntimeLogger.warn("env.daex_alias_conflict", { detail: envAliasConflicts });
+  const desktopGitTokenClient = (auth: AccountAuthService, logger: Logger) => machineGitTokenClient(auth, {
+    getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
+    resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
+    getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
+    isTemporaryAccountError: isTransientAccountTokenError,
+    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+    logger,
+  });
+
   /**
    * The signed-in account owner, once there is an auth service to ask.
    *
@@ -3414,6 +3567,14 @@ app.whenReady().then(async () => {
     lastReadableAccountOwnerId = null;
     return null;
   };
+  const mobileMetadata = createAccountProjectMetadata({
+    adeDir: machineAdeLayout.adeDir,
+    userId: readAccountOwnerId,
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+    token: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getAccessToken(),
+    warn: (event) => localRuntimeLogger.warn(event),
+  });
+  const mobileAccountRow = (root: string) => mobileMetadata.linked(new ProjectRegistry(machineAdeLayout).findAtRootPath(root));
   /** The last account notification settings any window loaded, for this computer's alerts. */
   let attentionPreferencesForAlerts: { ownerId: string; preferences: AttentionPreferences } | null = null;
   let notificationPushStore: ReturnType<typeof createPushRegistrationStore> | undefined;
@@ -3466,6 +3627,13 @@ app.whenReady().then(async () => {
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
   connectCuaAnalytics(productAnalyticsService, "desktop");
+  // A Gravity ad that brought the account is credited with its first agent run (`firstAgentRunReport.ts`).
+  const reportFirstAgentRun = createFirstAgentRunReporter({
+    analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
+    account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+    logger: getMachineMainLogger(),
+  });
   if (bootHandle) {
     flushLayerBootTelemetry({
       events: bootHandle.drainBootEvents(),
@@ -3532,7 +3700,7 @@ app.whenReady().then(async () => {
   // records the day once (no I/O for any later focus that day).
   const surveyCloudCredentials = cloudAccessDepsFor({
     account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger: localRuntimeLogger,
     onDirectoryUnavailable: (error) => localRuntimeLogger.warn("product_surveys.reward_directory_unavailable", { error: error instanceof Error ? error.name : "unknown" }),
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
@@ -3656,6 +3824,7 @@ app.whenReady().then(async () => {
       }
     },
   });
+  endBrowserHandoffsOfLastRun(openBrowserHandoffs.read(), browserHandoffListener);
   // Every desktop report says which brain it talked to and which project id
   // it held per folder; a report about an unknown project id also gets the
   // machine's project list and its journal (`shared/sentry/diagnostics.ts`).
@@ -4170,6 +4339,7 @@ app.whenReady().then(async () => {
     const previousRemoteBinding =
       windowId != null ? (windowProjectBindings.get(windowId) ?? null) : null;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, normalizedRoot);
       windowProjectBindings.delete(windowId);
       if (normalizedRoot) {
@@ -4338,6 +4508,91 @@ app.whenReady().then(async () => {
       activeProjectRoot = null;
     }
     return dormantContext;
+  };
+
+  const LOCAL_CHAT_EVENT_BATCH_WINDOW_MS = 6;
+  const LOCAL_CHAT_EVENT_BATCH_MAX_SIZE = 64;
+  type PendingLocalChatBatch = {
+    webContents: WebContents;
+    items: AgentChatEventEnvelope[];
+    timer: ReturnType<typeof setTimeout> | null;
+  };
+  const pendingLocalChatBatches = new Map<number, PendingLocalChatBatch>();
+  const localChatBatchCleanupRegistered = new Set<number>();
+
+  const clearPendingLocalChatBatch = (webContentsId: number): void => {
+    const entry = pendingLocalChatBatches.get(webContentsId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingLocalChatBatches.delete(webContentsId);
+  };
+
+  const flushPendingLocalChatBatch = (webContentsId: number): void => {
+    const entry = pendingLocalChatBatches.get(webContentsId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingLocalChatBatches.delete(webContentsId);
+    if (entry.items.length === 0 || entry.webContents.isDestroyed()) return;
+    try {
+      if (entry.items.length === 1) {
+        entry.webContents.send(IPC.agentChatEvent, entry.items[0]);
+      } else {
+        entry.webContents.send(IPC.agentChatEventBatch, entry.items);
+      }
+    } catch {
+      // Renderer may have closed between the destroyed check and send.
+    }
+  };
+
+  const emitProjectChatEvent = (
+    projectRoot: string,
+    event: AgentChatEventEnvelope,
+  ): void => {
+    const normalizedRoot = normalizeProjectRoot(projectRoot);
+    const immediate = shouldFlushChatEventImmediately(event);
+    for (const win of BrowserWindow.getAllWindows()) {
+      const isActiveInWindow = windowProjectRoots.get(win.id) === normalizedRoot;
+      const isOpenTabInWindow = windowProjectTabRoots.get(win.id)?.has(normalizedRoot) === true;
+      if (!isActiveInWindow && !isOpenTabInWindow) continue;
+      if (!shouldSendChatEventToWebContents(win.webContents, event)) continue;
+      const wc = win.webContents;
+      const wcId = wc.id;
+      if (immediate) {
+        flushPendingLocalChatBatch(wcId);
+        try {
+          wc.send(IPC.agentChatEvent, event);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      let entry = pendingLocalChatBatches.get(wcId);
+      if (!entry) {
+        entry = { webContents: wc, items: [], timer: null };
+        pendingLocalChatBatches.set(wcId, entry);
+        if (!localChatBatchCleanupRegistered.has(wcId) && typeof wc.once === "function") {
+          localChatBatchCleanupRegistered.add(wcId);
+          wc.once("destroyed", () => {
+            localChatBatchCleanupRegistered.delete(wcId);
+            clearPendingLocalChatBatch(wcId);
+          });
+        }
+      }
+      entry.items.push(event);
+      if (entry.items.length >= LOCAL_CHAT_EVENT_BATCH_MAX_SIZE) {
+        flushPendingLocalChatBatch(wcId);
+      } else if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          flushPendingLocalChatBatch(wcId);
+        }, LOCAL_CHAT_EVENT_BATCH_WINDOW_MS);
+      }
+    }
   };
 
   const emitProjectEvent = (
@@ -4648,8 +4903,22 @@ app.whenReady().then(async () => {
   // The launch half of an install holds the pool in an update window until it
   // finishes, and nothing connects while that window is open. Launch work that
   // has to reach a runtime waits on this. Null on every launch that is not
-  // landing an install.
+  // landing an install, and again once the install finished or failed.
   let postUpdateTransactionDone: Promise<void> | null = null;
+
+  // Startup work can begin before the first window exists. Remember the current
+  // step and only publish changes if a slow splash has actually asked for it.
+  let startupStep: DesktopStartupStep | null = null;
+  let watchingStartup = false;
+  const showStartupStep = (step: DesktopStartupStep | null) => {
+    startupStep = step;
+    if (watchingStartup && startupProjectOpen) broadcast(IPC.appStartupStep, step);
+  };
+  createTrustedIpcHandle(getMachineMainLogger())(IPC.appStartupStep, () => {
+    watchingStartup = startupProjectOpen != null;
+    return watchingStartup ? startupStep : null;
+  });
+
   const reinstallRuntimeServiceAfterUpdateAbort = async (reason: string): Promise<void> => {
     // The install is off. Normal recovery owns the service again from here,
     // whether or not this abort has anything to reinstall.
@@ -4753,10 +5022,11 @@ app.whenReady().then(async () => {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
     }
-    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation() || hasActiveVoiceCall())) {
       updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
         unsavedEditors: getTotalDirtyBufferCount(),
         voiceDictationActive: hasActiveVoiceDictation(),
+        voiceCallActive: hasActiveVoiceCall(),
       });
       throw new InstallOnQuitDeferredError({
         action: "defer",
@@ -4808,7 +5078,7 @@ app.whenReady().then(async () => {
     updateLogger.info("autoUpdate.runtime_service_uninstalled_before_install", payload);
     runtimeServiceUninstalledForUpdate = true;
     const installingVersion = autoUpdateService.getSnapshot().version;
-    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, app.getVersion()) < 0) {
+    if (runningAppImagePath() && installingVersion && compareUpdateVersions(installingVersion, runningShellVersion) < 0) {
       await markAppImageDowngrade(installingVersion);
     }
     if (autoUpdateInstallRollbackReason) {
@@ -4906,7 +5176,7 @@ app.whenReady().then(async () => {
   const resolveTrafficCopDirectoryBaseUrl = (): string | null => {
     try {
       return normalizeTrafficCopBaseUrl(
-        getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+        getSharedAccountDirectoryBaseUrl(),
       );
     } catch {
       return null;
@@ -4927,14 +5197,14 @@ app.whenReady().then(async () => {
     ? resolveLayerRuntime({
         isPackaged: app.isPackaged,
         env: process.env,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         resourcesDir: process.resourcesPath ?? null,
         candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
       })
     : null;
   if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
     // Without the stamped contract no layer can be trusted: full updates only.
-    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: runningShellVersion });
   }
   const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
     await saveWindowDraftsBeforeQuit(
@@ -4959,7 +5229,7 @@ app.whenReady().then(async () => {
     ? createDesktopFastLayerHost({
         logger: updateLogger,
         platform: process.platform,
-        shellVersion: app.getVersion(),
+        shellVersion: runningShellVersion,
         effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
         bootHandle: bootHandle ?? null,
         layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
@@ -5025,7 +5295,7 @@ app.whenReady().then(async () => {
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,
-    shellVersion: app.getVersion(),
+    shellVersion: runningShellVersion,
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -5104,14 +5374,14 @@ app.whenReady().then(async () => {
           // Always record the immutable shell binary's version for fallback rescue
           // staging (not the desktop JS layer's effective version), so rescue
           // archives match the `.app` / installer actually on disk.
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
         })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
           channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           productName: appPackageChannelDisplayName(normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)),
-          currentVersion: app.getVersion(),
+          currentVersion: runningShellVersion,
           targetVersion: version,
           appExe: process.execPath,
           installerPath,
@@ -5141,6 +5411,10 @@ app.whenReady().then(async () => {
           hasActiveVoiceDictation()
             ? { blocked: true, reason: "voice_dictation_active" }
             : { blocked: false },
+      },
+      {
+        id: "voice_call",
+        check: () => (hasActiveVoiceCall() ? { blocked: true, reason: "voice_call_active" } : { blocked: false }),
       },
     ],
     idleBlockers: [
@@ -5280,6 +5554,7 @@ app.whenReady().then(async () => {
         return { ok: false, message: "Unsaved edits are open in the editor on that computer. Save or close them, then retry." };
       }
       if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
+      if (hasActiveVoiceCall()) return { ok: false, message: "A voice call is running on that computer. Retry when it ends." };
       return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
     },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
@@ -5350,6 +5625,9 @@ app.whenReady().then(async () => {
     scratchSweepTimer.unref?.();
   }
 
+  /** Late-bound remote/cloud readers wired once `registerIpc` creates `runtimeBridge` and `cloudMachines`. */
+  let diagnosticsRemoteReaders: DiagnosticsRemoteReaders | null = null;
+
   /**
    * Automatic diagnostics: the report nobody was going to press the button for.
    *
@@ -5364,6 +5642,11 @@ app.whenReady().then(async () => {
     logger: localRuntimeLogger,
     capture: (input) => productAnalyticsService.capture(input),
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
+    getAccessToken: () => accountAuthServiceForOwnerId
+      ? getSignedInAccountAccessToken(accountAuthServiceForOwnerId)
+      : Promise.resolve(null),
+    getAccountOwnerId: () => readAccountOwnerId(),
+    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
       const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
@@ -5379,6 +5662,9 @@ app.whenReady().then(async () => {
           installId: productAnalyticsService.getDistinctId(),
           accountUserId: readAccountOwnerId(),
           getLocalRuntimeStatus: () => localRuntimePool.getStatusAfterServiceProbe(),
+          getRemoteRuntimeSnapshot: () => diagnosticsRemoteReaders?.getSnapshot() ?? null,
+          collectRemoteMachineDiagnostics: (hint) =>
+            diagnosticsRemoteReaders ? diagnosticsRemoteReaders.collectRemote(hint) : null,
           // Deliberately no `diagnoseProject`. The recovery diagnosis is itself
           // one of the triggers, so asking for a fresh one while building the
           // report about it would re-enter the code path that asked for it.
@@ -5391,6 +5677,10 @@ app.whenReady().then(async () => {
           technicalDetail: request.technicalDetail ?? null,
           projectRoot,
           extraNotes: request.extraNotes,
+          remoteTargetId: request.remoteTargetId ?? null,
+          remoteMachineKey: request.remoteMachineKey ?? null,
+          remoteProjectId: request.remoteProjectId ?? null,
+          ...(request.localOnly ? { localOnly: true } : {}),
         },
       );
       return { report: result.report, filePath: result.filePath, installId: result.installId, machineId: result.machineId };
@@ -5442,7 +5732,7 @@ app.whenReady().then(async () => {
     logger: localRuntimeLogger,
     connectionPool: localRuntimePool,
     openProjectDataProblem: (projectRoot) => openProjectDataWatch.problem(normalizeProjectRoot(projectRoot)),
-    isGitRepository: hasGitEntryAbove,
+    isGitRepository: (root) => hasGitEntryAbove(root) && !projectLostItsOwnGit(root),
     closeProject: async (projectRoot) => {
       await closeProjectByPath(projectRoot);
       // After the close, so a tick that was already running cannot put the
@@ -5595,7 +5885,7 @@ app.whenReady().then(async () => {
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
       channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-      appVersion: app.getVersion(),
+      appVersion: runningShellVersion,
     }),
   })) {
     app.on("activate", () => installOnQuit.reveal("activate"));
@@ -5621,6 +5911,7 @@ app.whenReady().then(async () => {
       installedVersion: runningAppVersion,
       expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
+        showStartupStep({ kind: "service" });
         // Read who is serving this machine BEFORE the service is replaced. A
         // pre-update brain that outlives the reinstall can only be recognised
         // afterwards if it was seen once beforehand, and this probe is what
@@ -5658,13 +5949,17 @@ app.whenReady().then(async () => {
         // Re-arming per attempt keeps opportunistic repair out of a restart
         // that is still progressing, and a brain that never answers still
         // lets the window expire.
-        onAttemptStart: () => localRuntimePool.beginUpdateWindow("post_update_transaction"),
+        onAttemptStart: () => {
+          showStartupStep({ kind: "restart" });
+          localRuntimePool.beginUpdateWindow("post_update_transaction");
+        },
         // A service the reinstall left starting gets time to answer before the
         // first check, so a brain still booting is not restarted mid-boot.
         serviceStarting: localRuntimePool.getStatus().serviceInstall.starting === true,
         log: (event, meta) => updateLogger.info(event, meta),
       }),
       checkHealth: async () => {
+        showStartupStep({ kind: "verify" });
         const { identity, verdict } = await checkRuntimeIdentity({
           expectedVersion: expectedRuntimeVersion,
           probeIdentity: () => localRuntimePool.probeMachineRuntimeIdentity(),
@@ -5676,12 +5971,15 @@ app.whenReady().then(async () => {
           detail: verdict.detail,
         };
       },
-      checkDatabases: () => verifyRegisteredDatabasesHealth({
-        probeDatabase: async (database) => {
-          const probed = probeLocalDatabaseHealth(database.dbPath);
-          return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
-        },
-      }),
+      checkDatabases: () => {
+        showStartupStep({ kind: "databases" });
+        return verifyRegisteredDatabasesHealth({
+          probeDatabase: async (database) => {
+            const probed = probeLocalDatabaseHealth(database.dbPath);
+            return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
+          },
+        });
+      },
     })
       .then((result) => {
         autoUpdateService.setUpdateTransaction(result);
@@ -5728,7 +6026,9 @@ app.whenReady().then(async () => {
         });
       })
       .finally(() => {
+        showStartupStep(null);
         localRuntimePool.endUpdateWindow("post_update_transaction");
+        postUpdateTransactionDone = null;
       });
   }
 
@@ -5824,6 +6124,7 @@ app.whenReady().then(async () => {
         publishLinearLaneCard,
         createComputerUseArtifactBrokerService,
         createIosSimulatorService,
+        readProjectSimModel,
         createMacDesktopService,
         createAndroidEmulatorService,
         sqlAndroidLaneDeviceRepo,
@@ -5896,7 +6197,6 @@ app.whenReady().then(async () => {
         createKvIngressCursorStore,
         createLinearAccessTokenGetter,
         createLinearIngressService,
-        buildLinearAutomationDispatches,
         createCursorCloudIngressService,
         createCursorCloudFleetService,
         createCloudAgentsServiceFromHost,
@@ -5929,13 +6229,13 @@ app.whenReady().then(async () => {
     assertLocalProjectDataAvailable(projectRoot);
     const hadAdeDir = fs.existsSync(path.join(resolveProjectAdeDir(projectRoot), "ade.db"));
     const scaffoldedFirstOpen = consumeFirstOpenStabilityMarker(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
-    registerAccountConfigProjectRoot(projectRoot);
-    const accountAuthService = getSharedAccountAuthService({
-      projectRoots: () => [projectRoot],
-      logger,
-    });
+    // Before the database opens: an older DAEX's settings come over only when
+    // the database already names this folder.
+    const settingsDir = openLocalProjectHome(projectRoot, logger);
+    const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
       getAccountVault: () => accountVaultBridge,
@@ -5946,6 +6246,17 @@ app.whenReady().then(async () => {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const daexGitTokenClient = desktopGitTokenClient(accountAuthService, logger);
+    const oldOrigin = readGitOriginUrlWithoutGit(projectRoot);
+    if (oldOrigin && isDaexHostedRemote(oldOrigin)) {
+      const { migratePublishedOrigin } = await import("./services/projects/publishedOrigin");
+      const list = await ipcBridge?.readAccountProjectList().catch(() => {
+        logger.warn("project.origin_inventory_failed");
+        return null;
+      });
+      await migratePublishedOrigin(projectRoot, oldOrigin, list?.projects ?? [])
+        .catch(() => logger.warn("project.origin_migration_failed", { projectRoot }));
+    }
     const diskPressureMonitor = createDiskPressureMonitor({
       roots: [projectRoot, machineAdeLayout.adeDir],
       logger,
@@ -6002,7 +6313,7 @@ app.whenReady().then(async () => {
     const db = await measureProjectInitStep("db_open", () =>
       openKvDb(adePaths.dbPath, logger, {
         hasSyncPeers,
-        appVersion: shippedVersionOrNull(app.getVersion()),
+        appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
       }),
     );
     recordLocalProjectDatabaseIdentity(projectRoot, logger);
@@ -6053,12 +6364,14 @@ app.whenReady().then(async () => {
     let laneServiceRef: ReturnType<typeof createLaneService> | null = null;
     let gitServiceRef: ReturnType<typeof createGitOperationsService> | null =
       null;
+    /** This computer and project, for links to this project's items. */
+    const projectLinkOwnership = () => localLinkOwnership(projectRoot, { logger });
     let linearIssueTrackerRef: LinearIssueTracker | null = null;
     let linearLiveStatusServiceRef: LinearLiveStatusService | null = null;
     const linearLiveStatusLaunchKeys = new Set<string>();
     const publishLinearChatCard = createLinearChatLinkPublisher({
       getIssueTracker: () => linearIssueTrackerRef,
-      linkOwnership: () => localLinkOwnership(projectRoot, { logger }),
+      linkOwnership: projectLinkOwnership,
       resolveEnvelope: async ({ laneId }) => {
         const repo = await githubService.getRepoOrThrow().catch(() => null);
         if (!repo) return null;
@@ -6293,7 +6606,7 @@ app.whenReady().then(async () => {
     const diffService = createDiffService({ laneService });
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -6317,18 +6630,16 @@ app.whenReady().then(async () => {
       // shared config, so the executor gets the same trust gate test suites use.
     });
 
-    // The in-process host has no account store: new-lane settings stay in a
-    // file in this project's `.ade` folder (the brain files them under the
-    // account).
+    // The in-process host has no account store: new-lane settings stay in this
+    // project's folder in DAEX's home (the brain files them under the account).
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectConfigService,
       logger,
       readOriginUrl: () => readGitOriginUrl(projectRoot),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -6485,7 +6796,16 @@ app.whenReady().then(async () => {
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       // The account's GitHub App sign-in (`account_app`), served by the account directory.
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = accountAuthService.getStatus().userId;
+        if (!uid) return null;
+        if (daexSlug) return daexGitTokenClient.resolveProjectIdBySlug(daexSlug);
+        const record = new ProjectRegistry(machineAdeLayout).findByRootPath(projectRoot);
+        if (record?.accountProjectUserId === uid && record.accountProjectId) return record.accountProjectId;
+        return localAccountProjectId(machineAdeLayout.adeDir, uid, ipcBridge?.getLocalMachineIdentity().machineKey, projectRoot);
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
       // A repaired or removed App credential ends the relay's auth-pending
       // cooldown at once. Wired here rather than inside either service: the
       // ingress loop must stay free of GitHub internals, and only this owner
@@ -6493,6 +6813,7 @@ app.whenReady().then(async () => {
       onAppUserAuthChanged: () => {
         void automationIngressServiceRef?.pollNow().catch(() => undefined);
       },
+      productAnalyticsService,
     });
 
     const projectScaffoldService = createProjectScaffoldService({
@@ -6546,7 +6867,7 @@ app.whenReady().then(async () => {
       },
       openExternal: openExternalUrl,
       uploadHostedProofFile: async (filePath, contentType) => {
-        const baseUrl = getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir })?.trim() || "";
+        const baseUrl = getSharedAccountDirectoryBaseUrl()?.trim() || "";
         if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
         const { uploadHostedPrProofFile } = await import("./services/prs/prBodyProofStaging");
         return await uploadHostedPrProofFile(filePath, contentType, {
@@ -6778,7 +7099,7 @@ app.whenReady().then(async () => {
         });
       },
       diskPressureMonitor,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       terminalShellPreferences: terminalShellPreferenceStoreFor(resolveMachineAdeDir(), logger),
       loadPty,
       disposePtyBackend: ptyBackend?.dispose,
@@ -6886,7 +7207,7 @@ app.whenReady().then(async () => {
     });
 
     const automationSecretService = createAutomationSecretService({
-      adeDir: adePaths.adeDir,
+      settingsDir,
       logger,
     });
     githubRelaySecretService = automationSecretService;
@@ -6990,23 +7311,22 @@ app.whenReady().then(async () => {
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
     const agentChatService = createAgentChatService({
+      projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),
       museQuota,
       freeModelsRelay: processFreeModelsRelay(() => freeModelsRelayDepsFor({
         account: () => accountAuthService,
-        baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+        baseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
         logger,
       })),
       // One value per machine (in-process runtimes in dev share this machine's).
       readContinueAfterRestart: () => resolveContinueAfterRestart(),
       // A lane a batch move imported here gets the same setup a new lane
       // does: the default lane template, else the project's lane env config.
-      runCrossMachineLaneSetup: async (laneId) => {
-        await runDefaultLaneEnvironmentSetup(
-          { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
-          laneId,
-        );
-      },
+      runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+        { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
+        laneId,
+      ),
       // This host's account machine key, so a scheduled send that names a
       // machine can be matched to it. Resolved lazily and defensively: the
       // bridge may not exist yet at construction time, and a null simply means
@@ -7018,12 +7338,15 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      // Notice links name this computer and project, so another computer opens the chat.
+      getLinkOwnership: projectLinkOwnership,
       callAppsMcp: async (input) => {
         const host = buildAdeActionRuntimeForAutomations();
         const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
         if (typeof call !== "function") throw new Error("Connected apps unavailable");
         return call(input);
       },
+      getVoiceActionServices: () => getAdeActionDomainServices(buildAdeActionRuntimeForAutomations()),
       machineAdeHome: machineAdeLayout.adeDir,
       resolveMcpAuthToken,
       runtimeBudget: chatRuntimeBudget,
@@ -7088,14 +7411,15 @@ app.whenReady().then(async () => {
       ctoStateService,
       ctoMemoryService,
       logger,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       getAdeCliAgentEnv: adeCliService.agentEnv,
       getSessionGithubEnv: (env) => githubService.peekSessionGithubEnv(env),
       getLocalGitHubToken: () => githubService.getGitTransportTokenOrThrowAsync(),
       onLinearIssueChatLinked: publishLinearChatLink,
       onEvent: (event) => {
+        noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
         feedDemoTrackFromChatEvent(event);
-        emitProjectEvent(projectRoot, IPC.agentChatEvent, event);
+        emitProjectChatEvent(projectRoot, event);
       },
       onTurnSettled: (event) => {
         noteChatStarted();
@@ -7104,6 +7428,7 @@ app.whenReady().then(async () => {
           projectId,
           event,
         });
+        reportFirstAgentRun(event);
       },
       requestSessionAttention: (request) =>
         requestSessionAttentionForRuntime(buildAdeActionRuntimeForAutomations(), request),
@@ -7175,6 +7500,12 @@ app.whenReady().then(async () => {
         provider,
       }),
       onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
+        outcome,
+        provider,
+      }),
+      onModelFallback: ({ provider, outcome }) => captureModelFallbackAnalytics({
         analytics: productAnalyticsService,
         surface: "api",
         outcome,
@@ -7288,6 +7619,7 @@ app.whenReady().then(async () => {
     laneTeardownDeps.agentChatService = {
       countActiveForLane: (laneId) => agentChatService.countActiveForLane(laneId),
       listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
+      sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
       persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
       disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
       releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
@@ -7405,15 +7737,16 @@ app.whenReady().then(async () => {
           getAccountAccessToken,
           cursorStore: createKvIngressCursorStore(db),
           hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+          eventWaits: automationService.eventWaits,
           isAdeAppConnection: () =>
             linearCredentialService.getStatus().authMode === "oauth"
             && linearCredentialService.getOAuthClientSource() === "ade-app",
-          dispatch: async (record) => {
+          dispatch: async (record, dispatches) => {
             if (!automationService) return;
             // Rule dispatch is awaited so the relay cursor only advances once
             // every trigger for the delivery has been handed to the engine; a
             // failing rule logs and never wedges polling.
-            await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+            await Promise.all(dispatches.map((dispatch) =>
               automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
                 logger.warn("automations.linear_relay_dispatch_failed", {
                   eventId: record.eventId,
@@ -7638,6 +7971,8 @@ app.whenReady().then(async () => {
     // Backfill starts well past the boot window so index writes never compete
     // with project startup.
     const searchService = createProjectSearchService({
+      automations: automationService,
+      linkOwnership: projectLinkOwnership,
       cacheDir: adePaths.cacheDir,
       transcriptsDir: adePaths.transcriptsDir,
       chatTranscriptsDir: adePaths.chatTranscriptsDir,
@@ -7713,6 +8048,8 @@ app.whenReady().then(async () => {
       // The lanes DB backs `lane_apple_devices`; without it a lane device is
       // remembered only for the life of the process.
       laneDeviceStore: db,
+      // The model the person chose for this project's new simulators (Settings or the plan card).
+      readPreferredDeviceType: () => readProjectSimModel(db, projectId),
       // The recording halves that live outside the simulator service. Overlay
       // switches are account-synced and reach the main process only through
       // the renderer today, so the recorder's own defaults (both ON) stand
@@ -7880,6 +8217,7 @@ app.whenReady().then(async () => {
     if (macDesktopService) {
       laneTeardownDeps.macDesktopService = {
         destroyForLane: (laneId: string) => macDesktopService.destroyForLane(laneId),
+        removeLaneData: (laneId: string) => removeLaneScreenData(laneId, machineAdeLayout.adeDir),
       };
     }
     /**
@@ -8148,7 +8486,7 @@ app.whenReady().then(async () => {
       projectRoot,
       projectId,
       runtimeProjectId: recentProjectInspectionForRoot(projectRoot)?.projectId ?? projectId,
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       localDeviceIdPath: path.join(machineAdeLayout.secretsDir, "sync-device-id"),
       fileService,
       laneService,
@@ -8217,14 +8555,14 @@ app.whenReady().then(async () => {
       },
       projectCatalogProvider: {
         listProjects: listMobileSyncProjects,
+        copyCommand: createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, logger, clone: projectScaffoldService.cloneRepository }).command,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
         browseDirectories: async (input: ProjectBrowseInput) => {
           const { browseProjectDirectories } = await import("./services/projects/projectBrowserService");
           return browseProjectDirectories(input);
         },
-        getDefaultParentDir: async () =>
-          projectScaffoldService.getDefaultParentDir(readLocalRecentProjects()),
+        getDefaultParentDir: () => getDefaultFolder(machineAdeLayout.adeDir),
         openProject: openMobileSyncProject,
         createProject: (input: CreateProjectInput) =>
           createMobileSyncProject(input, projectScaffoldService),
@@ -8415,9 +8753,8 @@ app.whenReady().then(async () => {
 
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,
@@ -8742,7 +9079,7 @@ app.whenReady().then(async () => {
         let stop: ReturnType<typeof startJsonRpcServer> | null = null;
         const rpcHandler = createAdeRpcRequestHandler({
           runtime: rpcRuntime,
-          serverVersion: app.getVersion(),
+          serverVersion: effectiveAppVersion(app.getVersion()),
         });
         stop = startJsonRpcServer(rpcHandler, transport, {
           nonFatal: true,
@@ -8954,7 +9291,7 @@ app.whenReady().then(async () => {
       searchService,
       externalSessionsService,
       jobEngine,
-      transcriptionService: getSharedTranscriptionService(logger),
+      transcriptionService: getSharedTranscriptionService(logger, transcriptionModelChanged),
       automationService,
       automationPlannerService,
       automationIngressService,
@@ -9003,6 +9340,7 @@ app.whenReady().then(async () => {
     // freezes on the same drive.
     if (!refusalChecked) await localRuntimePool.assertProjectOpenable(projectRoot);
     assertLocalProjectDataAvailable(projectRoot);
+    await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
     const project = toProjectInfo(projectRoot, baseRef);
@@ -9017,7 +9355,7 @@ app.whenReady().then(async () => {
           // The machine runtime owns sync and the real storage doctor in this mode;
           // this dormant fallback has no authoritative local peer signal.
           hasSyncPeers: () => true,
-          appVersion: shippedVersionOrNull(app.getVersion()),
+          appVersion: shippedVersionOrNull(effectiveAppVersion(app.getVersion())),
         })),
       import("./services/storage/storageInsightsService"),
       import("./services/storage/diskPressure"),
@@ -9117,11 +9455,20 @@ app.whenReady().then(async () => {
       getAccountAccessToken: (options?: Parameters<typeof getSignedInAccountAccessToken>[1]) =>
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = dormantAccountAuthService.getStatus().userId;
+        return daexSlug && uid
+          ? resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, uid, daexSlug)
+          : null;
+      },
+      getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? null,
+      productAnalyticsService,
     });
     const dormantProjectScaffoldService = createProjectScaffoldService({
       logger,
       githubService: dormantGithubService,
+      getDaexGitTokenClient: () => desktopGitTokenClient(dormantAccountAuthService, logger),
     });
     const adeCliService = createAdeCliService({
       isPackaged: app.isPackaged,
@@ -9161,6 +9508,7 @@ app.whenReady().then(async () => {
           broadcast(IPC.usageEvent, snapshot);
         },
         projectRoot: normalizedRoot || null,
+        disabledProviders: () => readDisabledProvidersHere(resolveMachineAdeDir()),
         dependencies: {
           captureInternalAnalytics: (input) => productAnalyticsService.captureInternal(input),
         },
@@ -9211,7 +9559,7 @@ app.whenReady().then(async () => {
       prWatchService: null,
       terminalWatchService: null,
       jobEngine: null,
-      transcriptionService: getSharedTranscriptionService(logger),
+      transcriptionService: getSharedTranscriptionService(logger, transcriptionModelChanged),
       automationService: null,
       automationPlannerService: null,
       automationIngressService: null,
@@ -9928,7 +10276,10 @@ app.whenReady().then(async () => {
         laneCount = 0;
       }
     }
-    let repositoryIdentity = mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl);
+    let repositoryIdentity = checkoutRepositoryIdentity(
+      ctx.project.rootPath,
+      gitOriginUrl ?? recent?.summary.gitOriginUrl ?? readGitOriginUrl(ctx.project.rootPath),
+    );
     if (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName) {
       try {
         const remote = await ctx.githubService.getRemoteStatus();
@@ -9939,7 +10290,7 @@ app.whenReady().then(async () => {
           };
         }
       } catch {
-        // Repository identity is optional. Keep the paired null fallback so a
+        // Repository identity is optional. Keep what the config said, so a
         // client never guesses ownership from the project display name.
       }
     }
@@ -9950,7 +10301,7 @@ app.whenReady().then(async () => {
       ...repositoryIdentity,
       defaultBaseRef: ctx.project.baseRef,
       lastOpenedAt: recent?.summary.lastOpenedAt ?? null,
-      iconDataUrl: mobileProjectIconDataUrl(ctx.project.rootPath),
+      ...mobileProjectMetadata(ctx.project.rootPath),
       laneCount,
       isAvailable: fs.existsSync(ctx.project.rootPath),
       isCached: false,
@@ -9967,15 +10318,23 @@ app.whenReady().then(async () => {
       id: recent.projectId ?? `root:${normalizedRoot}`,
       displayName: recent.summary.displayName,
       rootPath: recent.summary.rootPath,
-      ...mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl),
+      ...checkoutRepositoryIdentity(recent.summary.rootPath, gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
-      iconDataUrl: mobileProjectIconDataUrl(recent.summary.rootPath),
+      ...mobileProjectMetadata(recent.summary.rootPath),
       laneCount: recent.summary.laneCount ?? 0,
       isAvailable: recent.summary.exists,
       isCached: false,
       isOpen: false,
     };
+  }
+
+  function mobileProjectMetadata(root: string) {
+    const row = mobileAccountRow(root);
+    if (!row) return { iconDataUrl: mobileProjectIconDataUrl(root) };
+    const iconDataUrl = row.iconSource ? row.iconDataUrl ?? null : mobileProjectIconDataUrl(root);
+    mobileMetadata.detect(row, iconDataUrl);
+    return { accountProjectId: row.id, displayName: row.displayName ?? row.name, iconDataUrl };
   }
 
   function mobileProjectIconDataUrl(projectRoot: string): string | null {
@@ -9996,9 +10355,8 @@ app.whenReady().then(async () => {
     );
     // Do not start or repair the machine runtime just to decorate a desktop
     // fallback catalog. When it is already connected, its registry is the
-    // canonical and cheap source of git origins; otherwise current hosts send
-    // paired null coordinates and mobile treats repository-scoped links as
-    // unverified instead of guessing from a same-named folder.
+    // canonical and cheap source of git origins; otherwise each project's own
+    // Git config names it.
     const runtimeProjects = localRuntimePool.getStatus().connectionState === "connected"
       ? await localRuntimePool.projects().catch(() => [])
       : [];
@@ -10011,7 +10369,7 @@ app.whenReady().then(async () => {
       const root = normalizeProjectRoot(recent.summary.rootPath);
       byRoot.set(
         root,
-        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl),
+        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl),
       );
     }
     const contextSummaries = await Promise.all(
@@ -10098,7 +10456,7 @@ app.whenReady().then(async () => {
     input: CloneProjectInput,
     scaffoldService: ReturnType<typeof createProjectScaffoldService>,
   ): Promise<SyncMobileProjectSummary> {
-    const result = await scaffoldService.cloneRepository(input);
+    const result = await createProjectCopyService({ registry: new ProjectRegistry(machineAdeLayout), user: readAccountOwnerId, clone: scaffoldService.cloneRepository }).legacy(input);
     return await mobileProjectSummaryForRoot(result.rootPath);
   }
 
@@ -10135,6 +10493,12 @@ app.whenReady().then(async () => {
     try {
       const upload = decodeProjectIconUpload(input, "project_set_icon_request");
       importProjectIconBytes(root, upload.fileName, upload.data);
+      const row = mobileAccountRow(root);
+      if (row) {
+        const iconDataUrl = mobileProjectIconDataUrl(root);
+        if (!iconDataUrl) throw new Error("Could not make a PNG thumbnail for this icon.");
+        await mobileMetadata.update(row, { iconSource: "custom", iconDataUrl });
+      }
     } catch (error) {
       return {
         ok: false,
@@ -10528,7 +10892,7 @@ app.whenReady().then(async () => {
   };
 
   /**
-   * A project folder that is gone, or that is no longer a Git repository, is
+   * A project folder that is gone, or that has no Git repository, is
    * a typed failure, so the window shows the recovery screen and not git's
    * own words ("not a git repository"). Asked before git reads the folder.
    * ADE never creates the folder again here.
@@ -10546,8 +10910,8 @@ app.whenReady().then(async () => {
 
   /**
    * git's "not a repository" for a folder that holds ADE's data: a project
-   * whose `.git` folder was moved or deleted, not a plain folder the person
-   * just picked.
+   * whose `.git` folder was moved or deleted, or a plain folder ADE once
+   * wrote its data into. Nothing tells the two apart, so the words fit both.
    */
   const projectNotGitRepositoryError = (root: string, error: unknown): unknown => {
     if (expectedErrorKind(error) !== "user") return error;
@@ -10556,15 +10920,16 @@ app.whenReady().then(async () => {
     const customAdeHome = process.env.ADE_HOME?.trim();
     if (pathsEqual(root, os.homedir()) || (customAdeHome && pathsEqual(adeData, customAdeHome))) return error;
     if (!fs.existsSync(adeData) || hasGitEntryAbove(root)) return error;
-    return markExpected(
-      codedError(`The project folder ${root} is no longer a Git repository. Its .git folder isn't there.`, "project_not_git_repository"),
-      "user",
-    );
+    return noGitInProjectError(root);
   };
+  const noGitInProjectError = (root: string): Error => markExpected(
+    codedError(`The project folder ${root} has no Git repository. There is no .git folder in it.`, "project_not_git_repository"),
+    "user",
+  );
 
   const switchProjectFromDialog = async (
     selectedPath: string,
-    options: { trustGitOwnership?: boolean; webContentsId?: number | null } = {},
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
     const startedAt = Date.now();
     const windowId = currentIpcWindowId();
@@ -10649,6 +11014,12 @@ app.whenReady().then(async () => {
       }
       const reusesOpenRoot = knownOpenRoot && isLikelyRepoRoot(openRoot);
       if (!reusesOpenRoot) assertProjectFolderOpenable(openRoot);
+      // A saved project: git would answer with the repository around it. A
+      // folder the person picks may be meant as a part of that repository.
+      if (options.savedProject && !reusesOpenRoot && projectLostItsOwnGit(openRoot)) {
+        attemptedProjectRoots.record(openRoot);
+        throw noGitInProjectError(openRoot);
+      }
       repoRoot = reusesOpenRoot ? openRoot : normalizeProjectRoot(
         await resolveRepoRootForUserOpen(
           selectedPath,
@@ -10813,6 +11184,13 @@ app.whenReady().then(async () => {
       startupRecovery?.noteProjectOpened();
       return ctx.project;
     } catch (error) {
+      if (isRuntimeUpdateInProgressError(error)) {
+        // Refused, not failed: the window's update notice opens it again when
+        // the service answers.
+        projectOpenLogger.info("project.open.refused_during_update", { selectedPath, repoRoot, durationMs: Date.now() - startedAt });
+        throw error;
+      }
+      if (windowId != null) windowAwaitedProjectRoot.delete(windowId);
       const failedRoot = repoRoot ?? normalizeProjectRoot(selectedPath);
       startupRecovery?.noteProjectOpenFailure({ projectRoot: failedRoot, label: path.basename(failedRoot), error });
       projectOpenLogger.error("project.open.failed", {
@@ -11111,9 +11489,17 @@ app.whenReady().then(async () => {
     }
 
     shutdownOpenCodeServersBestEffort();
-    // Chat disposal above leaves the shared Cursor one-shot workers, which
-    // belong to no session. The IPC dispose goes out now; the workers also
-    // exit on their own once this process is gone.
+    // Pooled ACP processes (Antigravity, Grok, Kimi, Devin) and one-shot ACP
+    // connections survive past chat teardown on a 60 s idle timer unless killed here.
+    void import("./services/chat/acpHost/acpSessionPool")
+      .then(({ acpSessionPool }) => acpSessionPool.disposeAll("shutdown", { immediate: true }))
+      .catch(() => {});
+    void import("./services/chat/acpHost/acpConnection")
+      .then(({ killAllLiveAcpConnectionsNow }) => killAllLiveAcpConnectionsNow())
+      .catch(() => {});
+    // Chat disposal above leaves shared SDK workers that belong to no session.
+    // The IPC dispose goes out now; the workers also exit on their own once
+    // this process is gone.
     if (shouldUseInProcessProjectRuntime()) {
       void import("./services/chat/cursorSdkPool")
         .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
@@ -11122,6 +11508,18 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
+      void import("./services/chat/copilotSdkPool")
+        .then(({ disposeAllCopilotSdkConnections }) => disposeAllCopilotSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/droidSdkPool")
+        .then(({ disposeAllDroidSdkConnections }) => disposeAllDroidSdkConnections())
+        .catch(() => {});
+      void import("./services/chat/piSdkPool")
+        .then(async ({ disposeAllPiSdkConnections, waitForPiSdkCredentialWrites }) => {
+          disposeAllPiSdkConnections();
+          await waitForPiSdkCredentialWrites();
+        })
+        .catch(() => {});
     }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
@@ -11321,6 +11719,7 @@ app.whenReady().then(async () => {
         // ignore
       }
       try {
+        liveVideo.dispose();
         appControlScreencastRecorder.dispose();
         chromiumDemoEngine.dispose();
       } catch {
@@ -11732,6 +12131,7 @@ app.whenReady().then(async () => {
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
     isVoiceDictationActive: hasActiveVoiceDictation,
+    isVoiceCallActive: hasActiveVoiceCall,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -11989,10 +12389,10 @@ app.whenReady().then(async () => {
             error: error instanceof Error ? error.message : String(error),
           });
         });
-      void import("./services/processes/orphanedAgentProcessReaper")
-        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
+      void import("./services/processes/brainOrphanSweeper")
+        .then(({ sweepBrainOrphanProcesses }) => sweepBrainOrphanProcesses({ logger: getActiveContext().logger }))
         .catch((error: unknown) => {
-          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
+          getActiveContext().logger.warn("brain_orphan_sweeper.startup_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
@@ -12013,7 +12413,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     arch: process.arch,
     autoUpdate: autoUpdateService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
   });
@@ -12160,21 +12560,25 @@ app.whenReady().then(async () => {
       }
     });
     win.webContents.on("did-navigate", () => {
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       forgetRendererActivityState(windowWebContentsId);
     });
     win.webContents.on("render-process-gone", () => {
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       forgetRendererActivityState(windowWebContentsId);
     });
     win.on("closed", () => {
       forgetRendererActivityState(windowWebContentsId);
       const previousRoot = windowProjectRoots.get(win.id) ?? null;
+      windowSearch.invalidate(win.id);
       windowCommandSubscribers.delete(win.id);
       windowProjectRoots.delete(win.id);
       windowProjectTabRoots.delete(win.id);
       windowKnownLocalProjectRoots.delete(win.id);
       windowPendingProjectRoots.delete(win.id);
+      windowAwaitedProjectRoot.delete(win.id);
       windowProjectBindings.delete(win.id);
       // The saved strip stays: closing the last window is how a person quits.
       windowRepositoryTabs.delete(win.id);
@@ -12297,6 +12701,7 @@ app.whenReady().then(async () => {
       onCreated: (createdWindow) => {
         attachWheelZoom(createdWindow);
         registerWindowSession(createdWindow, prewarmedLocalRoot, restoredRemoteBinding);
+        if (normalizedRequestedLocal && !prewarmedLocalRoot) windowAwaitedProjectRoot.set(createdWindow.id, normalizedRequestedLocal);
         if (args.localTabRoots && args.localTabRoots.length > 0) {
           const authorizedRoots = new Set<string>(prewarmedLocalRoot ? [prewarmedLocalRoot] : []);
           for (const root of args.localTabRoots) {
@@ -12348,11 +12753,31 @@ app.whenReady().then(async () => {
     return getWindowSession(win.id);
   };
 
+  // An update still replacing the background service refuses every open, and
+  // nothing asks again for a folder, file or link that arrived meanwhile. It
+  // waits until the update is done or the pool stops refusing; each restart
+  // attempt makes the pool refuse for longer. An update of the service alone
+  // (another computer pressed "Update & restart") has no promise to wait for:
+  // it ends when the service answers. False when DAEX quits first.
+  const untilUpdateLetsOpen = async (): Promise<boolean> => {
+    while (!shutdownRequested) {
+      const refusedForMs = localRuntimePool.updateWindowRemainingMs();
+      if (refusedForMs <= 0) break;
+      if (!postUpdateTransactionDone && !(await localRuntimePool.refusesForUpdate())) break;
+      // The refusal can end early (a brain update's status file): ask again.
+      await settledWithin(postUpdateTransactionDone ?? new Promise<void>(() => {}), Math.min(refusedForMs, 2_000), undefined);
+    }
+    return !shutdownRequested;
+  };
+
   const deliverAppNavigationToProject = async (
     targetProjectRoot: string,
     request: AppNavigationRequest,
   ): Promise<{ ok: true; windowId: number } | { ok: false; message: string }> => {
     const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
+    if (!projectContexts.has(normalizedRoot) && !(await untilUpdateLetsOpen())) {
+      return { ok: false, message: `${BRAND.NAME} is quitting.` };
+    }
     const candidateWindows = adeWindows().filter(
       (win) => !win.isDestroyed(),
     );
@@ -12361,7 +12786,9 @@ app.whenReady().then(async () => {
       candidateWindows.map((win) => ({
         id: win.id,
         activeProjectRoot: windowProjectRoots.get(win.id) ?? null,
-        openProjectRoots: windowProjectTabRoots.get(win.id) ?? new Set<string>(),
+        openProjectRoots: windowAwaitedProjectRoot.get(win.id) === normalizedRoot
+          ? new Set([normalizedRoot])
+          : windowProjectTabRoots.get(win.id) ?? new Set<string>(),
       })),
     );
 
@@ -12369,10 +12796,15 @@ app.whenReady().then(async () => {
       ? candidateWindows.find((win) => win.id === selection.windowId) ?? null
       : null;
     if (targetWindow && selection?.activateProjectRoot) {
-      bindWindowToProject(targetWindow.id, normalizedRoot, {
-        emit: true,
-        foreground: true,
-      });
+      if (projectContexts.has(normalizedRoot)) {
+        bindWindowToProject(targetWindow.id, normalizedRoot, {
+          emit: true,
+          foreground: true,
+        });
+      } else {
+        // A saved tab nothing opened yet: binding alone would show no project.
+        await ipcWindowScope.run(targetWindow.id, () => switchProjectFromDialog(normalizedRoot));
+      }
     }
     if (!targetWindow) {
       const opened = await openAdeWindow({ projectRoot: normalizedRoot });
@@ -12496,14 +12928,31 @@ app.whenReady().then(async () => {
     };
   };
 
+  /** Says in `target` why a link didn't open. With no window, one opens. */
+  const sendLinkNotice = async (target: BrowserWindow | null, notice: AppNavigationFailure): Promise<void> => {
+    let win = target;
+    if (!win) {
+      const opened = await openAdeWindow();
+      win = opened.windowId != null ? BrowserWindow.fromId(opened.windowId) : null;
+    }
+    if (win && !win.isDestroyed()) win.webContents.send(IPC.appNavigationFailed, notice);
+  };
+
   dispatchAppNavigationRequest = (incoming) => {
     const signId = `deeplink-opening-${++openingSignSeq}`;
     const whileSlow = <T,>(work: Promise<T>): Promise<T> => withOpeningSign(work, () => showOpeningSign(signId));
+    // The request as routing settled it (a located chat gains its pair), for the failure notice.
+    let resolved = incoming;
     // The same link clicked again while its open still runs does nothing new.
     void deeplinkOpens.run(JSON.stringify(incoming.target), async () => {
       // A link that names an account project goes to a reachable copy of it,
       // or opens its tab with no machine (L33). Old links pass unchanged.
-      const request = await whileSlow(keptCloudLaneNavigation(incoming)) ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
+      const request = await whileSlow(keptCloudLaneNavigation(incoming))
+        ?? await whileSlow(resolveMachineHintChatNavigation(incoming, {
+          locateChatOnMachine: async (machineKey, sessionId) => ipcBridge?.locateChatOnMachine(machineKey, sessionId) ?? null,
+          onLocated: (state) => logMachineEvent("info", "deeplink.machine_hint_located", { state }),
+        }))
+        ?? await whileSlow(resolveAccountProjectNavigation(incoming, {
         readAccountList: async () => ipcBridge?.readAccountProjectList() ?? { state: "not_loaded", projects: [] },
         getLocalMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
         connectedMachineKeys: () => ipcBridge?.connectedMachineKeys() ?? [],
@@ -12515,6 +12964,7 @@ app.whenReady().then(async () => {
           return listed?.state === "ok" ? listed.machines.filter((machine) => machine.online).map((machine) => machine.machineKey) : [];
         },
       }));
+      resolved = request;
       const handledByOwner = await dispatchOwnerAwareNavigation(request, {
         getLocalMachineKey: () =>
           ipcBridge?.getLocalMachineIdentity().machineKey ?? "",
@@ -12601,7 +13051,7 @@ app.whenReady().then(async () => {
       targetWindow.focus();
       targetWindow.webContents.send(IPC.appNavigate, request);
     }).catch((error: unknown) => {
-      const ownership = appNavigationOwnership(incoming.target);
+      const ownership = appNavigationOwnership(resolved.target);
       getActiveContext().logger.warn("deeplink.dispatch_window_failed", {
         ...(ownership
           ? {
@@ -12612,55 +13062,43 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
       // Why it didn't open, as a notice in a window: never a dialog that
-      // holds the whole app until it is closed. With no window, one opens.
-      if (ownership) {
+      // holds the whole app until it is closed. With no window, one opens,
+      // but never while DAEX quits.
+      if (ownership && !shutdownRequested) {
         const copy = ownerNavigationFailureCopy(error);
-        void (async () => {
-          let win = linkNoticeWindow();
-          if (!win) {
-            const opened = await openAdeWindow();
-            win = opened.windowId != null ? BrowserWindow.fromId(opened.windowId) : null;
-          }
-          // A cause the person settles (a computer they deleted) is not DAEX's to hear about.
-          if (win && !win.isDestroyed()) win.webContents.send(IPC.appNavigationFailed, { ...copy, expected: expectedErrorKind(error) === "user" });
-        })().catch(() => {});
+        // A cause the person settles (a computer they deleted) is not DAEX's to hear about.
+        void sendLinkNotice(linkNoticeWindow(), { ...copy, expected: expectedErrorKind(error) === "user" }).catch(() => {});
       }
     });
   };
 
   const openProjectRootFromFileRequest = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
-    const existing = BrowserWindow.getAllWindows()
-      .find((win) => !win.isDestroyed() && windowProjectRoots.get(win.id) === normalizedRoot) ?? null;
-    if (existing) {
+    const showExisting = (): boolean => {
+      const existing = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed()
+        && (windowProjectRoots.get(win.id) === normalizedRoot || windowAwaitedProjectRoot.get(win.id) === normalizedRoot));
+      if (!existing) return false;
       if (existing.isMinimized()) existing.restore();
       existing.show();
       existing.focus();
-      return;
-    }
+      return true;
+    };
+    if (showExisting() || !(await untilUpdateLetsOpen()) || showExisting()) return;
     await openAdeWindow({ projectRoot: normalizedRoot });
   };
 
-  const repoRootSearchPathForOpenFileRequest = (filePath: string): string => {
-    try {
-      return fs.statSync(filePath).isFile() ? path.dirname(filePath) : filePath;
-    } catch {
-      return filePath;
-    }
-  };
-
   const openProjectFileRequest = async (filePath: string): Promise<void> => {
-    const projectRoot = normalizeProjectPath(filePath);
-    if (isLikelyRepoRoot(projectRoot)) {
-      await openProjectRootFromFileRequest(projectRoot);
+    if (isProjectFolderRequest(filePath)) {
+      await openProjectRootFromFileRequest(normalizeProjectPath(filePath));
       return;
     }
 
     try {
-      const repoRoot = normalizeProjectRoot(await resolveRepoRoot(repoRootSearchPathForOpenFileRequest(filePath)));
+      // A lane's folder counts as its project's.
+      const repoRoot = normalizeProjectPath(await resolveRepoRoot(isExistingFile(filePath) ? path.dirname(filePath) : filePath));
       if (isLikelyRepoRoot(repoRoot)) {
         await deliverAppNavigationToProject(repoRoot, {
-          target: { kind: "files-external", path: filePath },
+          target: { kind: "files-external", path: filePath, inProject: true },
           source: "desktop",
         });
         return;
@@ -12679,21 +13117,8 @@ app.whenReady().then(async () => {
   // Windows: wait for the DPAPI decrypt started at the top of `whenReady()`
   // (already overlapped with service setup) so the account read below finds the
   // key cached instead of falling back to a blocking synchronous PowerShell
-  // child. Open-file requests that arrive while this waits queue in
-  // `pendingProjectOpenFiles`, because `handleProjectOpenFile` is set after it.
+  // child.
   if (accountKeyPrewarm) await accountKeyPrewarm;
-  handleProjectOpenFile = (filePath) => {
-    void openProjectFileRequest(filePath).catch((error) => {
-      getActiveContext().logger.warn("project.open_file_request_failed", {
-        filePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  };
-
-  for (const filePath of pendingProjectOpenFiles.splice(0)) {
-    handleProjectOpenFile(filePath);
-  }
 
   const projectTabDrag = createProjectTabDragService({
     sanitizeBinding: sanitizeRendererProjectBinding,
@@ -13009,6 +13434,40 @@ app.whenReady().then(async () => {
     win.focus();
   };
 
+  const searchRegistry = new ProjectRegistry(machineAdeLayout);
+  const windowSearch = registerWindowSearch({
+    handle: createTrustedIpcHandle(getMachineMainLogger()),
+    windows: () => liveProjectWindows().filter((win) =>
+      !win.webContents.isDestroyed() && isTrustedAdeRendererUrl(win.webContents.getURL())),
+    strip: (id) => windowRepositoryTabs.get(id),
+    active: (id) => {
+      const binding = windowProjectBindings.get(id);
+      if (binding) return { kind: "remote", binding };
+      const rootPath = windowProjectRoots.get(id);
+      return rootPath ? { kind: "local", rootPath } : null;
+    },
+    localProjects: () => searchRegistry.list({ skipOrigins: true }),
+    connections: () => ipcBridge?.searchConnections() ?? [],
+    refreshProjects: async (targetId) => { await ipcBridge?.refreshSearchProjects(targetId); },
+    queryLocal: async (projectId, args) => {
+      // An index read must not ensure/open even the preferred project.
+      const response = await localRuntimePool.callSync<{ result: SearchQueryResult }>("ade/actions/call", {
+        projectId,
+        name: "run_ade_action",
+        arguments: { domain: "search", action: "query", args },
+      }, { timeoutMs: 15_000 });
+      return response.result;
+    },
+    open: async (pin) => {
+      // A missing checkout must not resolve up to an enclosing repository.
+      if (pin.kind === "local" && (localRuntimePool.isKnownRefused(pin.rootPath) || !isLikelyRepoRoot(pin.rootPath))) return null;
+      return (await openAdeWindow(pin.kind === "local"
+        ? { projectRoot: pin.rootPath }
+        : { remoteBinding: pin })).windowId;
+    },
+    focus: foregroundAttentionWindow,
+  });
+
   /**
    * Bring ADE itself in front of other apps. Window show/focus alone does not
    * do this on macOS when the trigger came from outside ADE (a global capture
@@ -13182,6 +13641,7 @@ app.whenReady().then(async () => {
         savedCopy: true,
         projectKey,
         ...(saved.machineKey ? { accountMachineKey: saved.machineKey } : {}),
+        ...(target.startVoiceCall ? { startVoiceCall: true } : {}),
       },
     };
     host.win.webContents.send(IPC.appNavigate, adeCloudRequest);
@@ -13239,6 +13699,15 @@ app.whenReady().then(async () => {
     item: AttentionItem,
     request: AppNavigationRequest,
   ): Promise<void> => {
+    // A donated chat stays in the Upstream tab: its repository is no project of this person.
+    const upstreamRoute = item.destination.kind === "session"
+      ? upstreamChatRouteOf(ipcBridge?.upstream(), { sessionId: item.destination.sessionId, laneId: item.laneId })
+      : null;
+    if (upstreamRoute) {
+      dispatchOrQueueAppNavigationRequest({ ...request, target: { kind: "route", route: upstreamRoute } });
+      return;
+    }
+
     const accountMachineKey = item.machine.accountMachineKey?.trim() ?? "";
     const localMachineKey = ipcBridge?.getLocalMachineIdentity().machineKey ?? "";
     const targetId = accountMachineKey
@@ -13541,8 +14010,10 @@ app.whenReady().then(async () => {
   // Cross-window voice dictation ownership/status and temporary macOS recording
   // menu bar item (microphone + audio capture stay local to the owning renderer).
   const voiceCapture = registerVoiceCaptureIpc({
+    removeModel: () => getSharedTranscriptionService(getMachineMainLogger(), transcriptionModelChanged).removeModel(),
     logger: getMachineMainLogger(),
-    windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
+    windows: () => BrowserWindow.getAllWindows().filter((win) =>
+      !win.isDestroyed() && !isCloudPhoneViewWindow(win) && !isLiveVideoEncoderWindow(win)),
     focusWindow: (win) => {
       if (win.isDestroyed()) return;
       activateAdeApp();
@@ -13568,7 +14039,7 @@ app.whenReady().then(async () => {
   // no machine pin (see registerGithubAccountAppIpc).
   const accountGithubAppClient = registerGithubAccountAppIpc({
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
     getAccountAccessToken: (options) => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     }), options),
@@ -13594,7 +14065,7 @@ app.whenReady().then(async () => {
       serviceName: "Spotify",
       logger: getMachineMainLogger(),
     }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccountToken: () => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     })),
@@ -13681,6 +14152,7 @@ app.whenReady().then(async () => {
 
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
+    surveyService,
     onScoutScreenControl: (event) => onScoutScreenControl?.(event),
     initialLaunchGateResolved: desktopLaunchGateResolved,
     onLaunchGateResolved: () => {
@@ -13764,6 +14236,9 @@ app.whenReady().then(async () => {
     },
     pushPeerLiveQuota: pushPeerLiveQuotaForDemand,
     autoDiagnosticsService,
+    onDiagnosticsRemoteReadersReady: (readers) => {
+      diagnosticsRemoteReaders = readers;
+    },
     createWindow: openAdeWindow,
     projectTabDrag,
     closeWindow: closeAdeWindow,
@@ -13877,6 +14352,8 @@ app.whenReady().then(async () => {
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
   const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
+  // The project this launch was asked for, once it is open.
+  let startupProjectOpenedRoot: string | null = null;
   const openLaunchProjects = async (): Promise<void> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
@@ -13884,29 +14361,29 @@ app.whenReady().then(async () => {
     // resume with no project to ask — which is how a checked "resume chats" box
     // disappears without a trace. Only a launch that reaches a project waits; the
     // machine the transaction owns past the wait is one this launch cannot fix.
+    let transactionFinished = true;
     if (postUpdateTransactionDone && (shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume)) {
-      const transactionFinished = await settledWithin(
+      transactionFinished = await settledWithin(
         postUpdateTransactionDone.then(() => true),
         POST_UPDATE_TRANSACTION_WAIT_MS,
         false,
       );
       if (!transactionFinished) {
-        // An install slower than the wait. Everything below opens a project and
-        // will be refused by the pool's still-open window, so this launch falls
-        // back to what it did before the wait — the tabs the renderer restores
-        // itself, and a project to open by hand — rather than holding the
-        // window on its splash for as long as that install takes. The resume is
-        // not part of that fallback: it opens no project, so it is still armed
-        // below, the moment the transaction lets the pool go.
+        // An install slower than the wait. The pool would refuse every open
+        // below, so this launch opens nothing: its window was released with its
+        // tabs (`bindLaunchWindow`), says "Finishing the update" and opens the
+        // one in front when the service answers. The resume opens no project, so
+        // it is still armed below, the moment the transaction lets the pool go.
         updateLogger.warn("autoUpdate.post_update_transaction_wait_timeout", {
           waitMs: POST_UPDATE_TRANSACTION_WAIT_MS,
         });
       }
     }
 
-    if (shouldOpenStartupProject && startupProject.rootPath) {
+    if (transactionFinished && shouldOpenStartupProject && startupProject.rootPath) {
       try {
-        await switchProjectFromDialog(startupProject.rootPath);
+        showStartupStep({ kind: "project" });
+        startupProjectOpenedRoot = normalizeProjectRoot((await switchProjectFromDialog(startupProject.rootPath)).rootPath);
       } catch (error) {
         // The window asks for this once it loads and shows the recovery
         // screen, instead of a bare welcome screen with no word of why.
@@ -13918,16 +14395,17 @@ app.whenReady().then(async () => {
       }
     }
 
-    if (warmsUpdateWorkspaceLocalRoots) {
+    if (transactionFinished && warmsUpdateWorkspaceLocalRoots) {
       const warmOrder = [
         ...updateWorkspaceRestore.localRoots.filter((root) => !pathsEqual(root, updateWorkspaceRestore.activeLocalRoot)),
         ...(updateWorkspaceRestore.activeLocalRoot ? [updateWorkspaceRestore.activeLocalRoot] : []),
       ];
-      for (const root of warmOrder) {
+      for (const [index, root] of warmOrder.entries()) {
+        showStartupStep({ kind: "restore", current: index + 1, total: warmOrder.length });
         try {
-          await switchProjectFromDialog(root);
+          await switchProjectFromDialog(root, { savedProject: true });
         } catch {
-          // A checkout that is gone stays off the restored tab strip.
+          // Its window opens the one in front itself, and says why it can't.
         }
       }
     }
@@ -14033,7 +14511,11 @@ app.whenReady().then(async () => {
     });
   }
   // Binds the first window to what the launch opened, as it was bound when it
-  // was created after the opens.
+  // was created after the opens. No other project stands in for the one in
+  // front: when that one is not open (the splash ended first, an update kept it
+  // waiting, its drive is gone), each window opens its own front tab. It joins an
+  // open already on its way, waits out an update with a notice, and says why a
+  // project can't open.
   const bindLaunchWindow = (): void => {
     const primaryLocalCandidates = primaryRestoredWindow?.localRoots ?? [];
     const restoredLocalRoots = primaryLocalCandidates.filter((root) => projectForRoot(root) != null);
@@ -14042,13 +14524,9 @@ app.whenReady().then(async () => {
     // Leaving `restoredActiveRoot` null for an active cloud tab or Home lets
     // TopBar activate the cloud tab (or stay on Home) from `repositoryTabs`.
     const primaryActiveLocal = primaryRestoredWindow?.activeLocalRoot ?? null;
-    const restoredActiveRoot = primaryActiveRemote
+    const restoredActiveRoot = primaryActiveRemote || !primaryActiveLocal
       ? null
-      : (
-          primaryActiveLocal
-            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? restoredLocalRoots[0] ?? null)
-            : null
-        );
+      : restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? null;
     const remoteBinding = shouldOpenStartupProject
       ? null
       : restoresUpdateWorkspace
@@ -14056,7 +14534,7 @@ app.whenReady().then(async () => {
         : (restoredLocalRoots.length > 0 ? null : savedRemoteProjectBinding);
     const windowProjectRoot = remoteBinding
       ? null
-      : shouldOpenStartupProject ? activeProjectRoot : restoredActiveRoot;
+      : shouldOpenStartupProject ? startupProjectOpenedRoot : restoredActiveRoot;
     if (initialWindow.isDestroyed()) return;
     assignWindowSession(initialWindow.id, windowProjectRoot, remoteBinding);
     if (restoredLocalRoots.length > 0) {
@@ -14064,6 +14542,18 @@ app.whenReady().then(async () => {
     }
     if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
       windowRestoreRepositoryTabs.set(initialWindow.id, primaryRestoredWindow.repositoryTabs);
+    }
+    // The folder this launch was asked for, else the one that was in front last
+    // time. An older build's saved state has only folders and no strip, so its
+    // other folders get their tabs here too.
+    const frontRoot = shouldOpenStartupProject ? startupProject.rootPath : primaryActiveLocal;
+    if (!windowProjectRoot && frontRoot) {
+      let strip = windowRestoreRepositoryTabs.get(initialWindow.id) ?? null;
+      for (const root of [...primaryLocalCandidates, frontRoot]) {
+        strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
+      }
+      if (strip) windowRestoreRepositoryTabs.set(initialWindow.id, strip);
+      windowAwaitedProjectRoot.set(initialWindow.id, normalizeProjectRoot(frontRoot));
     }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
@@ -14075,27 +14565,15 @@ app.whenReady().then(async () => {
     try {
       // Bounded: a project open that hangs (an unreachable mount, a brain that
       // stopped answering) must not hold the window on its splash. Past the
-      // wait the window binds what has opened and the open finishes on its own.
-      const opened = await settledWithin(
-        startupProjectOpenTask.then(() => true),
-        STARTUP_PROJECT_WINDOW_WAIT_MS,
-        false,
-      );
-      if (!opened) {
+      // wait the window binds what has opened and opens its front tab itself.
+      const settled = await settledWithin(startupProjectOpenTask.then(() => true), STARTUP_PROJECT_WINDOW_WAIT_MS, false);
+      if (!settled) {
         getActiveContext().logger.warn("startup.project_open_wait_exceeded", { waitMs: STARTUP_PROJECT_WINDOW_WAIT_MS });
-        // The window answered without the project; give it the project once
-        // the open lands, unless the user picked something meanwhile.
-        void startupProjectOpenTask?.then(() => {
-          if (initialWindow.isDestroyed() || windowProjectRoots.get(initialWindow.id) || !activeProjectRoot) return;
-          bindWindowToProject(initialWindow.id, activeProjectRoot, { emit: true, foreground: false });
-        }).catch((error: unknown) => {
-          getActiveContext().logger.warn("startup.project_open_late_bind_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
       }
       bindLaunchWindow();
     } finally {
+      showStartupStep(null);
+      watchingStartup = false;
       startupProjectOpen = null;
       releaseStartupWindow();
     }
@@ -14109,13 +14587,9 @@ app.whenReady().then(async () => {
         const secondaryLocalRoots = secondary.localRoots.filter((root) => projectForRoot(root) != null);
         // Only bind a local project when the saved active tab was itself local,
         // leaving active cloud tabs or Home to `repositoryTabs`.
-        const secondaryActiveLocal = secondary.activeRemoteBinding
+        const secondaryActiveLocal = secondary.activeRemoteBinding || !secondary.activeLocalRoot
           ? null
-          : (
-              secondary.activeLocalRoot
-                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? secondaryLocalRoots[0] ?? null)
-                : null
-            );
+          : secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? null;
         await openAdeWindow({
           projectRoot: secondaryActiveLocal,
           remoteBinding: secondary.activeRemoteBinding,
@@ -14154,6 +14628,26 @@ app.whenReady().then(async () => {
   builtInBrowserService.attachToWindow(initialWindow);
   initialWindowNavigationReady = true;
   drainPendingAppNavigationRequests();
+  showLinkNotice = (notice) => {
+    const win = focusedProjectWindow() ?? liveProjectWindows()[0] ?? null;
+    if (win) foregroundAttentionWindow(win);
+    void sendLinkNotice(win, notice).catch(() => {});
+  };
+  if (pendingLinkNotice) showLinkNotice(pendingLinkNotice);
+  pendingLinkNotice = null;
+  // Folders and files opened until now waited in `pendingProjectOpenFiles`: with
+  // no window up yet, each would have opened one beside the launch's own.
+  handleProjectOpenFile = (filePath) => {
+    void openProjectFileRequest(filePath).catch((error) => {
+      getActiveContext().logger.warn("project.open_file_request_failed", {
+        filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  for (const filePath of pendingProjectOpenFiles.splice(0)) {
+    handleProjectOpenFile(filePath);
+  }
   // Compile caches of earlier builds go once the first window is up. An explicit
   // ADE_COMPILE_CACHE_DIR or NODE_COMPILE_CACHE is the caller's directory, so it is left alone.
   if (!process.env.ADE_COMPILE_CACHE_DIR?.trim() && !process.env.NODE_COMPILE_CACHE?.trim()) {

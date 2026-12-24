@@ -614,16 +614,27 @@ func workModelCatalog(
   mode: String,
   refreshProvider: String? = nil
 ) async -> AgentChatModelCatalog? {
+  try? await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider)
+}
+
+/// `workModelCatalog(on:)` with the reason of a failed read. Nil when the
+/// machine is not connected or is too old to answer.
+@MainActor
+func workReadModelCatalog(
+  on host: ProviderAccountsHost,
+  mode: String,
+  refreshProvider: String? = nil
+) async throws -> AgentChatModelCatalog? {
   if let sync = host as? SyncService {
-    return try? await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
+    return try await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
   }
   let action = "personalChats.modelCatalog"
   guard host.providerAccountsConnected, host.supportsProviderAccountsAction(action) else { return nil }
   var args: [String: Any] = ["mode": mode]
   if let refreshProvider { args["refreshProvider"] = refreshProvider }
-  guard let raw = try? await host.runProviderAccountsCommand(action, args: args),
-        let data = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
-  return try? JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
+  let raw = try await host.runProviderAccountsCommand(action, args: args)
+  let data = try JSONSerialization.data(withJSONObject: raw)
+  return try JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
 }
 
 /// The free models the machine behind `host` lists now. A cached catalog
@@ -1070,9 +1081,13 @@ struct WorkFreeModelsConsentSheet: View {
     error = nil
     Task { @MainActor in
       // Apple's question first, while the line that explains it is still on screen (once;
-      // nothing if already answered): the saved yes lets the chat send at once, and its
-      // first call must not reach the server before the answer does.
+      // nothing if already answered): if the user denies tracking, do NOT save consent
+      // and launch a doomed chat — let the parent gate switch straight to the recovery sheet.
       await CloudSponsoredStore.shared.askTrackingOnce()
+      if CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized {
+        busy = false
+        return
+      }
       error = await onAgree()
       busy = false
     }
@@ -1106,10 +1121,16 @@ struct WorkFreeModelsGateSheet: View {
   let onClose: () -> Void
   /// Not now saves the no (`WorkFreeModelsConsentSheet.onDecline`); nil only closes.
   var onDecline: (@MainActor () async -> String?)? = nil
+  /// Local-only switch to OpenCode Zen from the tracking-off recovery sheet.
+  /// Never revokes an already-granted account consent on the server.
+  var onSwitchToOpenCodeZen: (@MainActor () async -> Void)? = nil
   @ObservedObject private var accountStore = AccountCloudStore.shared
+  @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
+  @Environment(\.scenePhase) private var scenePhase
 
   private enum Phase: Equatable {
     case locked(CloudFreeModelsLock)
+    case trackingOff
     case consent
     case ready
     case gone
@@ -1117,6 +1138,7 @@ struct WorkFreeModelsGateSheet: View {
     var key: String {
       switch self {
       case .locked: return "locked"
+      case .trackingOff: return "tracking_off"
       case .consent: return "consent"
       case .ready: return "ready"
       case .gone: return "gone"
@@ -1127,6 +1149,13 @@ struct WorkFreeModelsGateSheet: View {
   private var phase: Phase {
     guard let state = accountStore.account?.freeModels, state.lists(modelId) else { return .gone }
     if let lock = state.locked { return .locked(lock) }
+    let tracking = sponsoredStore.tracking
+    if tracking != CloudSponsoredTracking.authorized && tracking != CloudSponsoredTracking.notDetermined {
+      return .trackingOff
+    }
+    if state.granted && tracking != CloudSponsoredTracking.authorized {
+      return .trackingOff
+    }
     return state.granted ? .ready : .consent
   }
 
@@ -1136,6 +1165,16 @@ struct WorkFreeModelsGateSheet: View {
       switch phase {
       case .locked(let lock):
         WorkFreeModelsLockSheet(lock: lock, modelName: modelName, onDone: onClose)
+      case .trackingOff:
+        WorkTrackingOffRecoverySheet(
+          onSwitchToOpenCodeZen: {
+            if let onSwitchToOpenCodeZen {
+              await onSwitchToOpenCodeZen()
+            } else {
+              onClose()
+            }
+          }
+        )
       case .consent:
         WorkFreeModelsConsentSheet(modelName: modelName, onAgree: onAgree, onNotNow: onClose, onDecline: onDecline)
       case .ready, .gone:
@@ -1147,6 +1186,9 @@ struct WorkFreeModelsGateSheet: View {
       }
     }
     .animation(.smooth(duration: 0.2), value: phase.key)
+    .onChange(of: scenePhase) { _, next in
+      if next == .active { sponsoredStore.refreshTracking() }
+    }
     .task(id: phase.key) {
       switch phase {
       case .ready: onReady()
@@ -1154,6 +1196,193 @@ struct WorkFreeModelsGateSheet: View {
       default: break
       }
     }
+  }
+}
+
+/// Custom recovery sheet shown whenever a person tries to send on an
+/// ad-supported DAEX Free Model while Apple App Tracking Transparency is off.
+/// Keeps their draft intact and offers three direct paths:
+/// 1. Allow tracking (asks ATT if not determined, else opens Settings) — primary filled CTA
+/// 2. Switch to OpenCode Zen (free, no ads or tracking, with OpenCode mark)
+/// 3. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
+struct WorkTrackingOffRecoverySheet: View {
+  let onSwitchToOpenCodeZen: @MainActor () async -> Void
+  /// Invoked when ATT tracking becomes authorized (prompt accepted or enabled in Settings).
+  /// Leave nil inside `WorkFreeModelsGateSheet` so its phase transition advances to `.ready` / `onReady()`.
+  var onAuthorized: (() -> Void)? = nil
+
+  @ObservedObject private var sponsoredStore = CloudSponsoredStore.shared
+  @State private var switching = false
+  @State private var providerSignInOpen = false
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Ads keep this model free")
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          Text("\(Brand.name) shows ads to pay for free models, and iPhone requires tracking permission to load them. Your message is kept.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Option 1 (Primary filled): Allow tracking so ad-supported free models can run.
+        let canPromptTracking = sponsoredStore.tracking == CloudSponsoredTracking.notDetermined
+        Button {
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.settings.rawValue)
+          if canPromptTracking {
+            Task { @MainActor in
+              await sponsoredStore.askTrackingOnce()
+              if sponsoredStore.tracking == CloudSponsoredTracking.authorized {
+                onAuthorized?()
+              }
+            }
+          } else if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+          }
+        } label: {
+          HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(canPromptTracking ? "Allow tracking" : "Turn on tracking in Settings")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+              Text("Loads ads so \(Brand.name) free models work")
+                .font(.caption)
+                .foregroundStyle(Color.white.opacity(0.84))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Text(canPromptTracking ? "Allow" : "Settings")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 11)
+              .padding(.vertical, 6)
+              .background(Color.white.opacity(0.22), in: Capsule())
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.accentDeep, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(switching)
+        .accessibilityIdentifier("Work.TrackingOff.Settings")
+
+        // Option 2 (Secondary with OpenCode logo): Switch to OpenCode Zen — free, no ads, no tracking.
+        secondaryOptionRow(
+          title: "OpenCode Zen",
+          subtitle: "Free · no ads or tracking",
+          cta: "Switch",
+          brand: ADEBrand.provider("opencode"),
+          busy: switching,
+          identifier: "Work.TrackingOff.SwitchOpenCodeZen"
+        ) {
+          guard !switching else { return }
+          switching = true
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.opencodeZen.rawValue)
+          Task { @MainActor in
+            await onSwitchToOpenCodeZen()
+            switching = false
+          }
+        }
+
+        // Option 3 (Secondary): Sign into your own AI subscription directly from iPhone.
+        secondaryOptionRow(
+          title: "Use your own plan",
+          subtitle: "Claude, Codex, Copilot & more",
+          cta: "Sign in",
+          brand: nil,
+          busy: false,
+          identifier: "Work.TrackingOff.UseOwnPlan"
+        ) {
+          ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.ownPlan.rawValue)
+          providerSignInOpen = true
+        }
+      }
+      .padding(20)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .adeScreenBackground()
+    .presentationDetents([.medium, .large])
+    .presentationDragIndicator(.visible)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Ads keep this model free")
+    .onAppear {
+      ProductAnalytics.shared.captureOnboardingAction(.freeModelsTrackingRecovery, outcome: ADEAnalyticsTrackingRecoveryOutcome.shown.rawValue)
+    }
+    .onChange(of: sponsoredStore.tracking) { _, next in
+      if next == CloudSponsoredTracking.authorized {
+        onAuthorized?()
+      }
+    }
+    .sheet(isPresented: $providerSignInOpen) {
+      NavigationStack {
+        let sync = SyncMenuSafePublisher.shared.service
+        if sync.presentedLink.showsLive {
+          SettingsProviderAccountsPage(syncService: sync)
+        } else {
+          ScrollView {
+            SettingsCloudAccountProviders(syncService: sync)
+              .padding(16)
+          }
+          .adeScreenBackground()
+          .navigationTitle("Providers")
+          .navigationBarTitleDisplayMode(.inline)
+        }
+      }
+    }
+  }
+
+  private func secondaryOptionRow(
+    title: String,
+    subtitle: String,
+    cta: String,
+    brand: ADEBrand?,
+    busy: Bool,
+    identifier: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 12) {
+        if let brand {
+          ADEBrandTile(brand: brand, size: 34)
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 8)
+        if busy {
+          ProgressView().controlSize(.small)
+        } else {
+          HStack(spacing: 4) {
+            Text(cta)
+              .font(.caption.weight(.semibold))
+            Image(systemName: "chevron.right")
+              .font(.caption2.weight(.semibold))
+          }
+          .foregroundStyle(ADEColor.accentText)
+        }
+      }
+      .padding(14)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(ADEKit.surface.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+          .allowsHitTesting(false)
+      }
+    }
+    .buttonStyle(.plain)
+    .disabled(switching)
+    .accessibilityIdentifier(identifier)
   }
 }
 
@@ -1207,27 +1436,41 @@ struct WorkFreeModelsLockSheet: View {
             fact("laptopcomputer", "\(cloudCardElsewhereLine) It unlocks them on every device.")
           }
         }
-        if let problem = github.problem, lock.reason == CloudFreeModelsLock.noGithub {
+        let canSwitchGithub = (lock.reason == CloudFreeModelsLock.tooNew || lock.reason == CloudFreeModelsLock.used)
+          && github.state != .signedOut && github.state != .unsupported
+        if let problem = github.problem, lock.reason == CloudFreeModelsLock.noGithub || canSwitchGithub {
           Text(problem)
             .font(.system(size: 11.5))
             .foregroundStyle(ADEColor.danger)
         }
-        HStack(spacing: 8) {
-          if lock.reason == CloudFreeModelsLock.noGithub {
-            WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Connect GitHub", primary: true) { connectGitHub() }
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            if lock.reason == CloudFreeModelsLock.noGithub {
+              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Verify with GitHub", primary: !lock.canUnlockWithCard) { connectGitHub() }
+                .disabled(github.connecting)
+                .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
+            }
+            if lock.reason == CloudFreeModelsLock.tooNew {
+              // A new GitHub account waits for the unlock date; its own provider runs chats now.
+              WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
+                .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
+            }
+            if canSwitchGithub && lock.reason == CloudFreeModelsLock.used {
+              WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
+                .disabled(github.connecting)
+                .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
+            }
+            WorkSponsoredCTA(
+              title: "OK",
+              primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+            ) { onDone() }
+              .accessibilityIdentifier("Work.FreeModelsLock.OK")
+          }
+          if canSwitchGithub && lock.reason == CloudFreeModelsLock.tooNew {
+            WorkSponsoredCTA(title: github.connecting ? "Switching…" : "Switch GitHub account", primary: false) { switchGitHub() }
               .disabled(github.connecting)
-              .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
+              .accessibilityIdentifier("Work.FreeModelsLock.SwitchGitHub")
           }
-          if lock.reason == CloudFreeModelsLock.tooNew {
-            // A new GitHub account waits for the unlock date; its own provider runs chats now.
-            WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
-              .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
-          }
-          WorkSponsoredCTA(
-            title: "OK",
-            primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
-          ) { onDone() }
-            .accessibilityIdentifier("Work.FreeModelsLock.OK")
         }
         if lock.reason == CloudFreeModelsLock.noGithub {
           GitHubSignInInsteadButton()
@@ -1281,6 +1524,13 @@ struct WorkFreeModelsLockSheet: View {
       await github.connect()
       // The account settles its GitHub rule on the next read.
       if github.state.isConnected { await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances() }
+    }
+  }
+
+  private func switchGitHub() {
+    Task { @MainActor in
+      await github.switchAccount()
+      await SyncMenuSafePublisher.shared.service.refreshCloudServerInstances()
     }
   }
 }
@@ -1392,15 +1642,26 @@ struct WorkCloudFreeModelsAskSheet: ViewModifier {
 
   func body(content: Content) -> some View {
     content.sheet(item: $ask) { ask in
-      WorkFreeModelsGateSheet(modelId: ask.modelId, modelName: ask.modelName) {
-        await answer(ask, CloudSponsoredState.granted)
-      } onReady: {
-        finish(ask, CloudSponsoredState.granted)
-      } onClose: {
-        finish(ask, nil)
-      } onDecline: {
-        await answer(ask, CloudSponsoredState.declined)
-      }
+      WorkFreeModelsGateSheet(
+        modelId: ask.modelId,
+        modelName: ask.modelName,
+        onAgree: {
+          await answer(ask, CloudSponsoredState.granted)
+        },
+        onReady: {
+          finish(ask, CloudSponsoredState.granted)
+        },
+        onClose: {
+          finish(ask, nil)
+        },
+        onDecline: {
+          await answer(ask, CloudSponsoredState.declined)
+        },
+        onSwitchToOpenCodeZen: {
+          // Local switch for this draft only — do not overwrite an existing account-wide consent.
+          finish(ask, CloudSponsoredState.declined)
+        }
+      )
       .onDisappear { ask.answer(nil) }
     }
   }

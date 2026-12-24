@@ -29,6 +29,7 @@ const MESSAGE_LIMIT = 200;
 const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g,
+  /\b(?:art_v[12]|daex_git_v\d+)_[A-Za-z0-9._~+/=-]+(?:\?expires=\d+)?/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
@@ -39,6 +40,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\b(?:xai-|gsk_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}/g,
   /\b(?:npm|hf)_[A-Za-z0-9]{30,}\b/g,
   /\bya29\.[A-Za-z0-9._-]{20,}/g,
+  /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /(?:api[_-]?key|token|secret|password|authorization|cookie)\s*[:=]\s*\S+/gi,
@@ -56,6 +58,7 @@ const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/|\/)[^\s?"'<>]*)\?[^\s"'<>]*/gi;
 const RELAY_KEY_PATH = /\/(host|connect|prewarm|machines)\/[^\s/?#"']+/g;
 const RELAY_EXPO_PATH = /\/e\/+[^\s/?#"']+(?:\/+[^\s/?#"']*)?/g;
 const RELAY_HOOK_PATH = /\/hooks\/(?!(?:register|events|ack|subscribe)(?:[/?#\s"']|$))[^\s/?#"']+\/[^\s/?#"']+/g;
+const VOICE_AUTH_TOKEN_PATH = /\/auth_tokens\/[^\s/?#"']+/g;
 
 // Object keys whose values are never sent, whatever object they sit in.
 // "payload" covers tunnel frames and webhook deliveries; "body" covers HTTP bodies.
@@ -63,7 +66,11 @@ const SENSITIVE_KEY = /token|secret|passw|authorization|cookie|api[_-]?key|crede
 
 export function scrubString(value: string): string {
   let out = value.replace(URL_QUERY, "$1?[redacted]");
-  out = out.replace(RELAY_KEY_PATH, "/$1/[key]").replace(RELAY_EXPO_PATH, "/e/[key]/[token]").replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]");
+  out = out
+    .replace(RELAY_KEY_PATH, "/$1/[key]")
+    .replace(RELAY_EXPO_PATH, "/e/[key]/[token]")
+    .replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]")
+    .replace(VOICE_AUTH_TOKEN_PATH, "/auth_tokens/[token]");
   for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, REDACTED);
   return out;
 }

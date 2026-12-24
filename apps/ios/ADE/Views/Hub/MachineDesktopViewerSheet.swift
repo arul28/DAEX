@@ -761,10 +761,9 @@ struct MachineDesktopViewerSheet: View {
             .disabled(loading)
         }
       }
-      .confirmationDialog(
+      .alert(
         "Set up a display on \(machine.title)?",
-        isPresented: $confirmSetup,
-        titleVisibility: .visible
+        isPresented: $confirmSetup
       ) {
         Button("Set up") { setup = Task { await setUp() } }
         Button("Cancel", role: .cancel) {}

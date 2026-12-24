@@ -237,7 +237,7 @@ profile's `chat.mcp` row in `shared/providerCapabilities.ts`) has a row for all
 summary's `mcpCapability` is `{ level, mechanism, residual, delivered,
 strictRequested }`: read `strictRequested`, then `level`; only `"enforced"` means
 "nothing but my servers"; `residual` names what leaks. Codex, Pi, Muse and
-Antigravity refuse `sse` servers. Reserved names: `computer_use`, `daex-cto` and its old name `ade-cto`.
+Antigravity refuse `sse` servers. Reserved names: `computer_use`, `daex-cto`, `daex-apps`, its old name `ade-cto`, and underscore/case variants.
 At most 32 servers. Do not market strict mode as uniform.
 
 ## Instructions, cwd, settingSources
@@ -321,7 +321,7 @@ host must render a card for each, or use `fallback: "deny"`. Answer with
 scope). On Claude it records a session override unless the ask sets
 `suppressAlwaysAllowRule`. With `fallback: "deny"` on Codex the transcript still
 records the request and a declined `pending_input_resolved`. `pendingInputs`
-lists what is still waiting (resident state only; empty after a restart). The
+lists what is still waiting, also a request a restart left open. The
 SDK raises `approval_not_found` for an already-settled item.
 `approvalTimeoutMs` is stripped before the wire and enforced in `thread.ts`: an
 approval this client saw that nobody answered in time is declined.

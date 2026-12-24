@@ -2,7 +2,7 @@
 import SwiftUI
 
 @MainActor
-private enum WorkPreviewData {
+enum WorkPreviewData {
   // The lane mirrors the local .ade database in this worktree. This checkout
   // does not currently have saved chat sessions, so the chat transcript below
   // is representative data attached to that real lane.
@@ -566,6 +566,7 @@ func workPreviewChatSessionView(
   isStreaming: Bool = false,
   ctoLive: CtoLiveModel? = nil,
   modelUpgradeCandidates: [String]? = nil,
+  editSummary: ((inout AgentChatSessionSummary) -> Void)? = nil,
   chatGoal: ChatGoal? = nil,
   codexGoal: AgentChatCodexGoal? = nil,
   artifacts: [ComputerUseArtifactSummary] = [WorkPreviewData.artifact],
@@ -581,6 +582,7 @@ func workPreviewChatSessionView(
     summary.model = provider
     summary.modelId = nil
   }
+  editSummary?(&summary)
   summary.chatGoal = chatGoal
   summary.codexGoal = codexGoal
   if isSideChat {
@@ -598,6 +600,33 @@ func workPreviewChatSessionView(
   }
   var summaryContext = WorkChatSummaryRenderContext(summary)
   summaryContext.offersSideChat = !isSideChat
+  let actions = WorkChatSessionActions(
+    onOpenLane: {},
+    onSend: { _, _, _ in true },
+    onSendWithCompaction: compactFirst ? { _, _, _, _ in true } : nil,
+    onInterrupt: { _ in },
+    onRestoreCancelledQueue: nil,
+    onApproveRequest: { _, _, _ in },
+    onRespondToQuestion: { _, _, _, _ in },
+    onSubmitQuestionAnswers: { _, _, _ in },
+    onDeclineQuestion: { _ in },
+    onRespondToPermission: { _, _ in },
+    onRetryLoad: {},
+    onOpenFile: { _ in },
+    onOpenPr: { _ in },
+    onLoadArtifact: { _, _ in },
+    onRefreshArtifacts: {},
+    onCancelSteer: { _ in },
+    onEditSteer: { _, _ in },
+    onDispatchSteerInline: nil,
+    onDispatchSteerInterrupt: nil,
+    onMoveSteer: nil,
+    onSelectModel: { _, _ in true },
+    onSelectRuntimeMode: { _ in true },
+    onSelectEffort: { _ in },
+    onSelectCodexFastMode: { _ in true },
+    onSelectCopilotTiers: { _, _ in true }
+  )
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
     chatSummaryContext: summaryContext,
@@ -637,32 +666,8 @@ func workPreviewChatSessionView(
     queueAwareStopAvailable: true,
     transportHealth: .connected,
     composerDraftRestore: nil,
-    transitionNamespace: nil,
-    onOpenLane: {},
-    onSend: { _, _, _ in true },
-    onSendWithCompaction: compactFirst ? { _, _, _, _ in true } : nil,
-    onInterrupt: { _ in },
-    onRestoreCancelledQueue: nil,
-    onApproveRequest: { _, _, _ in },
-    onRespondToQuestion: { _, _, _, _ in },
-    onSubmitQuestionAnswers: { _, _, _ in },
-    onDeclineQuestion: { _ in },
-    onRespondToPermission: { _, _ in },
-    onRetryLoad: {},
-    onOpenFile: { _ in },
-    onOpenPr: { _ in },
-    onLoadArtifact: { _, _ in },
-    onRefreshArtifacts: {},
-    onCancelSteer: { _ in },
-    onEditSteer: { _, _ in },
-    onDispatchSteerInline: nil,
-    onDispatchSteerInterrupt: nil,
-    onMoveSteer: nil,
-    onSelectModel: { _, _ in true },
-    onSelectRuntimeMode: { _ in true },
-    onSelectEffort: { _ in },
-    onSelectCodexFastMode: { _ in true },
-    onSelectCopilotTiers: { _, _ in true },
+    actions: actions,
+    actionsAvailabilityMask: actions.availabilityMask,
     resolvedSessionStatus: compactFirst ? "idle" : normalizedWorkChatSessionStatus(
       session: WorkPreviewData.terminalSession,
       summary: WorkPreviewData.chatSummary
@@ -873,7 +878,6 @@ func workPreviewThreadModel(
     cacheOrigin: .host,
     sessionDeleted: false,
     visibleTimelineCount: workTimelinePageSize,
-    prependedTimelineCount: 0,
     didResetHistory: false,
     isUrgent: true,
     resumePoint: nil,
@@ -1053,8 +1057,7 @@ private struct WorkLanePickerMenuPreviewHost: View {
       selectedLaneId: WorkPreviewData.lane.id,
       showsAutoCreateOption: true,
       searchQuery: $searchQuery,
-      onSelect: { _ in },
-      newLaneStartDetail: "from origin/main"
+      onSelect: { _ in }
     )
   }
 }
@@ -1114,8 +1117,7 @@ private struct WorkReportBackMenuPreviewHost: View {
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1160,8 +1162,7 @@ private struct WorkPreviewSessionListScreen: View {
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1242,8 +1243,7 @@ private struct WorkRootPreviewHarness: View {
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
-                  transitionNamespace: nil,
-                  selectedSessionId: $selectedSessionId,
+                  selectedSessionId: selectedSessionId,
                   isSelecting: false,
                   isChecked: false,
                   onLongPressSelect: { _ in },
@@ -1354,10 +1354,9 @@ private struct WorkStreamGroupsPreviewHost: View {
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
-      transitionNamespace: nil,
       compact: compact,
       showsLaneIdentity: showsLaneIdentity,
-      selectedSessionId: $selectedSessionId,
+      selectedSessionId: selectedSessionId,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },
@@ -1396,31 +1395,30 @@ private struct WorkStreamGroupsPreviewHost: View {
           Section {
             if !collapsed(bucket) {
               ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                WorkStreamGroupItemCell(
-                  item: item,
-                  groupKey: bucket.canonicalKey,
-                  railColor: rail,
-                  isFirst: index == 0,
-                  isLast: index == items.count - 1,
-                  nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                  wide: false,
-                  rowInsets: rowInsets,
-                  onToggleMarker: toggleCollapsed
-                ) { session, layout in
-                  row(
-                    session,
-                    compact: layout.compact,
-                    showsLaneIdentity: layout.showsLane,
+                ListCell {
+                  WorkStreamGroupItemCell(
+                    item: item,
+                    groupKey: bucket.canonicalKey,
                     railColor: rail,
-                    isFirst: layout.isFirst,
-                    isLast: layout.isLast,
-                    showsDivider: layout.showsDivider,
-                    cluster: layout.cluster
-                  )
-                  .listRowInsets(rowInsets)
-                  .listRowBackground(Color.clear)
-                  .listRowSeparator(.hidden)
+                    isFirst: index == 0,
+                    isLast: index == items.count - 1,
+                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+                    wide: false,
+                    onToggleMarker: toggleCollapsed
+                  ) { session, layout in
+                    row(
+                      session,
+                      compact: layout.compact,
+                      showsLaneIdentity: layout.showsLane,
+                      railColor: rail,
+                      isFirst: layout.isFirst,
+                      isLast: layout.isLast,
+                      showsDivider: layout.showsDivider,
+                      cluster: layout.cluster
+                    )
+                  }
                 }
+                .workListCellTraits(insets: rowInsets)
               }
             }
           } header: {
@@ -2078,6 +2076,12 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The real chat on Sonnet 5 on a machine that lists Sonnet 5.5: the
   /// composer offers the switch (ADE-300).
   case chatModelUpgrade = "chat-model-upgrade"
+  /// A chat on Opus 5.5 with Fast on, on a machine that lists Opus 5.6: the
+  /// strip says the switch turns Fast off.
+  case chatModelUpgradeOpus = "chat-model-upgrade-opus"
+  /// That chat after Opus 5.6 failed over to 5.5 (data retention off): the
+  /// warning in the transcript and no strip (`WorkModelFallbackPreviewData`).
+  case chatModelFallback = "chat-model-fallback"
   /// The real model picker with fixture Custom harnesses. See
   /// `WorkModelPickerPreviewHost`.
   case modelPicker = "model-picker"
@@ -2142,9 +2146,18 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
-  /// Settings › Chat with no machine: the phone's own Dictation language row.
+  /// Settings › Chat with no machine.
   /// See `SettingsChatPreviewHost`.
+  case settingsAppearance = "settings-appearance"
   case settingsChat = "settings-chat"
+  /// Settings › Voice, signed in. See `SettingsVoicePreviewHost`.
+  case settingsVoice = "settings-voice"
+  /// A voice call: the page talking, dialing and on a project chat, and the
+  /// pill. See `VoiceCallPreviewHost`.
+  case voiceCall = "voice-call"
+  case voiceCallDialing = "voice-call-dialing"
+  case voiceCallChat = "voice-call-chat"
+  case voiceCallPill = "voice-call-pill"
   /// The Work list's slim "Couldn't load your chats" notice. See
   /// `WorkLoadNoticePreviewHost`.
   case workLoadNotice = "work-load-notice"
@@ -2262,6 +2275,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botScreen = "bot-screen"
   case botScreenOffline = "bot-screen-offline"
   case botScreenFirst = "bot-screen-first"
+  /// A new cloud scout with two waiting messages: its computer starts, and
+  /// the start of both failed.
+  case botScreenStarting = "bot-screen-starting"
+  case botScreenStartFailed = "bot-screen-start-failed"
   case botScreenAsk = "bot-screen-ask"
   case botProfileComputer = "bot-profile-computer"
   case botProfileComputerResting = "bot-profile-computer-resting"
@@ -2273,6 +2290,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botSettingsMemory = "bot-settings-memory"
   case botSettingsComputer = "bot-settings-computer"
   case botSettingsOffline = "bot-settings-offline"
+  case botSettingsTexting = "bot-settings-texting"
   /// The launch update gate: the phone's cover (App Store, TestFlight) and a
   /// machine's card (from the phone, too old, ADE Cloud). See `UpdateGateViews.swift`.
   case updateGatePhone = "update-gate-phone"
@@ -2303,19 +2321,40 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
+  /// A scout's texting setup card; `-scoutTexts` picks the step (`BotsPreviews`).
+  case scoutTextingCard = "scout-texting-card"
   /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
   case applePlanTest = "apple-plan-test"
+  case applePlanNamed = "apple-plan-named"
+  case applePlanNamedLong = "apple-plan-named-long"
   case applePlanMyIphone = "apple-plan-my-iphone"
   case applePlanShare = "apple-plan-share"
   case applePlanShip = "apple-plan-ship"
   case applePlanShipTeams = "apple-plan-ship-teams"
   case applePlanSetup = "apple-plan-setup"
   case applePlanLegacy = "apple-plan-legacy"
+  /// The simulator model line: a model already chosen, and none chosen yet.
+  case applePlanSimModel = "apple-plan-sim-model"
+  case applePlanSimModelChoose = "apple-plan-sim-model-choose"
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
+  /// "Where should iPhone work run?": asked by the chat and by a helper, for
+  /// Android and a Mac app; the small line, its Change sheet, and a closed card.
+  case applePlanWhere = "apple-plan-where"
+  case applePlanWhereHelper = "apple-plan-where-helper"
+  case applePlanWhereAndroid = "apple-plan-where-android"
+  case applePlanWhereMac = "apple-plan-where-mac"
+  case devicePickLine = "device-pick-line"
+  case devicePickChange = "device-pick-change"
+  case devicePickClosed = "device-pick-closed"
+  /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
+  case turnErrorReconnecting = "turn-error-reconnecting"
+  /// Import session on a lane, and an ended shell that ran two agent sessions.
+  case importSession = "import-session"
+  case endedShellSessions = "ended-shell-sessions"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2454,8 +2493,22 @@ struct ADEPreviewScreenHost: View {
       SettingsIntegrationsPreviewHost()
     case .settingsSpendCap:
       SpendCapPreviewHost()
+    case .settingsAppearance:
+      NavigationStack {
+        ADESettingsPage(route: .appearance) { SettingsAppearanceSection() }
+      }
     case .settingsChat:
       SettingsChatPreviewHost()
+    case .settingsVoice:
+      SettingsVoicePreviewHost()
+    case .voiceCall:
+      VoiceCallPreviewHost(scene: .talking)
+    case .voiceCallDialing:
+      VoiceCallPreviewHost(scene: .dialing)
+    case .voiceCallChat:
+      VoiceCallPreviewHost(scene: .chat)
+    case .voiceCallPill:
+      VoiceCallPreviewHost(scene: .pill)
     case .settingsMachinePage:
       SettingsMachinesPreviewHost(showsPage: true)
     case .settingsMachinePageFailing:
@@ -2551,6 +2604,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true
@@ -2559,6 +2613,7 @@ struct ADEPreviewScreenHost: View {
       WorkToolsSheet(
         laneId: WorkProofPreviewData.laneId,
         tool: .browser,
+        stage: WorkToolsBrowserStageHost(),
         previewState: WorkProofPreviewData.toolsState,
         previewFrame: WorkProofPreviewData.toolsFrame,
         previewLiveBrowser: true,
@@ -2716,6 +2771,21 @@ struct ADEPreviewScreenHost: View {
           modelUpgradeCandidates: ["anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5"]
         )
       }
+    case .chatModelUpgradeOpus:
+      NavigationStack {
+        workPreviewChatSessionView(
+          modelUpgradeCandidates: WorkModelFallbackPreviewData.candidates,
+          editSummary: WorkModelFallbackPreviewData.onOpus55
+        )
+      }
+    case .chatModelFallback:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkModelFallbackPreviewData.transcript,
+          modelUpgradeCandidates: WorkModelFallbackPreviewData.candidates,
+          editSummary: WorkModelFallbackPreviewData.fellBack
+        )
+      }
     case .modelPicker:
       WorkModelPickerPreviewHost()
     case .modelPickerActions:
@@ -2737,9 +2807,13 @@ struct ADEPreviewScreenHost: View {
     case .hubComposer:
       HubComposerPreviewHost()
     case .personalNewChat:
-      NavigationStack { PersonalChatNewScreen() }
+      NavigationStack { PersonalChatNewScreen(draft: PersonalChatDraft()) }
     case .draftSchedule:
       WorkDraftSchedulePreviewHost()
+    case .importSession:
+      WorkImportSessionPreviewHost(endedShell: false)
+    case .endedShellSessions:
+      WorkImportSessionPreviewHost(endedShell: true)
     case .handoffSheet:
       WorkCrossMachineHandoffSheet(
         target: WorkCrossMachineHandoffPreviewData.target,
@@ -2818,6 +2892,10 @@ struct ADEPreviewScreenHost: View {
       BotScreenPreviewScreen(variant: .ask)
     case .botScreenFirst:
       BotScreenPreviewScreen(variant: .firstMessage)
+    case .botScreenStarting:
+      BotScreenPreviewScreen(variant: .starting)
+    case .botScreenStartFailed:
+      BotScreenPreviewScreen(variant: .startFailed)
     case .botProfileComputer:
       BotScreenPreviewScreen(variant: .profileComputer)
     case .botProfileComputerResting:
@@ -2838,6 +2916,8 @@ struct ADEPreviewScreenHost: View {
       BotSettingsPreviewScreen(route: .home)
     case .botSettingsOffline:
       BotSettingsPreviewScreen(route: .memory, offline: true)
+    case .botSettingsTexting:
+      BotSettingsPreviewScreen(route: ProcessInfo.processInfo.arguments.contains("-scoutTextsHome") ? nil : .texting, texts: BotsPreviewData.texts)
     case .updateGatePhone:
       PhoneUpdateGatePreviewHost()
     case .updateGatePhoneTestFlight:
@@ -2928,14 +3008,27 @@ struct ADEPreviewScreenHost: View {
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
     case .applePlanPreview: WorkApplePlanCardPreview(variant: "preview")
     case .applePlanTest: WorkApplePlanCardPreview(variant: "test")
+    case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
+    case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .scoutTextingCard: ScoutTextingCardPreview()
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")
     case .applePlanSetup: WorkApplePlanCardPreview(variant: "setup")
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
+    case .applePlanSimModel: WorkApplePlanCardPreview(variant: "sim-model")
+    case .applePlanSimModelChoose: WorkApplePlanCardPreview(variant: "sim-model-choose")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
+    case .applePlanWhere: WorkApplePlanCardPreview(variant: "where")
+    case .applePlanWhereHelper: WorkApplePlanCardPreview(variant: "where-helper")
+    case .applePlanWhereAndroid: WorkApplePlanCardPreview(variant: "where-android")
+    case .applePlanWhereMac: WorkApplePlanCardPreview(variant: "where-mac")
+    case .devicePickLine: WorkDevicePickPreview()
+    case .devicePickChange: WorkDevicePickPreview(change: true)
+    case .devicePickClosed: WorkDevicePickPreview(closed: true)
+    case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     }
   }
 }
@@ -3154,22 +3247,7 @@ private struct WorkCrossMachineHandoffCardsPreviewHost: View {
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .confirmationDialog(
-      "This chat continues on \(gate.prompt?.machine ?? "another machine")",
-      isPresented: Binding(get: { gate.prompt != nil }, set: { if !$0 { gate.answer(.cancel) } }),
-      titleVisibility: .visible
-    ) {
-      Button("Continue on \(gate.prompt?.machine ?? "the other machine")") { gate.answer(.continueThere) }
-      Button("Work here instead") { gate.answer(.workHere) }
-      Button("Cancel", role: .cancel) { gate.answer(.cancel) }
-    } message: {
-      // Same copy as the chat's own dialog (`WorkChatSessionView`).
-      Text(
-        "Continue there takes your message to that chat (it's copied, paste it there). "
-          + (gate.prompt?.branch.map { "Working here instead means both machines may change \($0)." }
-            ?? "Working here instead means both machines may change the same branch.")
-      )
-    }
+    .workHandoffSendAlert(gate)
   }
 }
 
@@ -3490,6 +3568,112 @@ private enum WorkModelPickerPreviewData {
   ]
 }
 
+/// Import session, or an ended shell, on made-up sessions with no machine behind them.
+private struct WorkImportSessionPreviewHost: View {
+  let endedShell: Bool
+  @EnvironmentObject private var syncService: SyncService
+  @State private var seeded = false
+
+  private static let lane = WorkPreviewData.iosSimLane
+  private static let now = Date().timeIntervalSince1970 * 1000
+
+  private static func session(
+    _ provider: String,
+    _ title: String,
+    minutesAgo: Double,
+    prompts: Int,
+    ranInTerminal: String? = nil,
+    importedBefore: Bool = false
+  ) -> ExternalSessionSummary {
+    var row = ExternalSessionSummary(
+      provider: provider,
+      id: "preview-\(provider)-\(Int(minutesAgo))",
+      cwd: lane.worktreePath,
+      title: title,
+      preview: title,
+      messages: [
+        ExternalSessionMessage(role: "user", text: title),
+        ExternalSessionMessage(role: "assistant", text: "Done. The tests pass."),
+      ],
+      updatedAt: now - minutesAgo * 60_000,
+      messageCount: prompts,
+      importedBefore: importedBefore,
+      capabilities: ExternalSessionCapabilities(resumeInPlace: true, fork: true, importToChat: true),
+      home: ExternalSessionHome(
+        kind: "lane",
+        laneId: lane.id,
+        laneName: lane.name,
+        branchRef: lane.branchRef,
+        color: lane.color,
+        laneType: lane.laneType,
+        atLaneRoot: true
+      ),
+      sizeBytes: 820_000
+    )
+    row.ranInTerminal = ranInTerminal
+    return row
+  }
+
+  private static let sessions = [
+    session("claude", "Fix the flaky checkout test", minutesAgo: 25, prompts: 2, ranInTerminal: "output"),
+    session("codex", "Add an order history page", minutesAgo: 60, prompts: 14, ranInTerminal: "time", importedBefore: true),
+    session("grok", "Find unused API routes", minutesAgo: 1_500, prompts: 3),
+    session("kimi", "Tidy the product card styles", minutesAgo: 1_620, prompts: 5),
+    session("qwen", "Draft the release notes", minutesAgo: 4_300, prompts: 4),
+  ]
+
+  private static let shell = TerminalSessionSummary(
+    id: "preview-ended-shell",
+    laneId: lane.id,
+    laneName: lane.name,
+    ptyId: nil,
+    tracked: true,
+    pinned: false,
+    manuallyNamed: false,
+    goal: nil,
+    toolType: "shell",
+    title: "Terminal",
+    status: "exited",
+    startedAt: WorkPreviewData.threeHoursAgo,
+    endedAt: WorkPreviewData.timestamp,
+    exitCode: 0,
+    transcriptPath: "",
+    headShaStart: nil,
+    headShaEnd: nil,
+    lastOutputPreview: nil,
+    summary: nil,
+    runtimeState: "exited",
+    resumeCommand: nil,
+    resumeMetadata: nil,
+    chatIdleSinceAt: nil
+  )
+
+  var body: some View {
+    NavigationStack {
+      if !seeded {
+        Color.clear
+      } else if endedShell {
+        TerminalSessionScreen(session: Self.shell, laneName: Self.lane.name)
+      } else {
+        WorkImportSessionScreen(
+          lane: Self.lane,
+          lanes: WorkPreviewData.rootLanes,
+          onCliImported: { _ in },
+          onChatImported: { _ in }
+        )
+      }
+    }
+    .onAppear {
+      syncService.seedPreviewExternalSessions(Self.sessions)
+      // Without the detail command the phone takes the host for an old one, and hides the ACP agents.
+      syncService.seedRemoteCommandActionsForPreview([
+        "work.listExternalSessions", "work.getExternalSessionDetail", "work.importExternalSession",
+      ])
+      seeded = true
+    }
+  }
+}
+
 /// Backdrop that opens `WorkQueuedSteerDetailSheet` on appear, so the fixture
 /// screenshot shows the sheet as the phone presents it.
 private struct WorkDraftSchedulePreviewHost: View {
@@ -3620,7 +3804,7 @@ struct WorkConnectivityBannerPreviewHost: View {
   @State private var seeded = false
 
   var body: some View {
-    WorkRootScreen(isTabActive: true)
+    WorkRootScreen()
       .environmentObject(drawer)
       .onAppear(perform: seed)
   }
@@ -3727,7 +3911,7 @@ struct WorkListPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -4306,6 +4490,40 @@ private enum WorkSideChatPreviewData {
         turnId: "s-3", itemId: "s-a3"
       )),
     ]
+  }
+}
+
+/// `chat-model-upgrade-opus` and `chat-model-fallback`: an Opus 5.5 chat with
+/// Fast on, before and after Opus 5.6 failed over to it.
+@MainActor
+enum WorkModelFallbackPreviewData {
+  static let candidates = ["anthropic/claude-opus-5-6", "anthropic/claude-opus-5-5"]
+
+  nonisolated static func onOpus55(_ summary: inout AgentChatSessionSummary) {
+    summary.model = "claude-opus-5-5"
+    summary.modelId = "anthropic/claude-opus-5-5"
+    summary.fastMode = true
+  }
+
+  nonisolated static func fellBack(_ summary: inout AgentChatSessionSummary) {
+    onOpus55(&summary)
+    summary.fastMode = false
+    summary.fellBackToModelId = "anthropic/claude-opus-5-5"
+  }
+
+  /// The host's warning (desktop `handleClaudeModelFallback`), then the answer.
+  static var transcript: [WorkChatEnvelope] {
+    let session = WorkPreviewData.chatSummary.sessionId
+    let events: [(Int, String)] = [
+      (3, #"{"type":"user_message","text":"Shorten the onboarding headings.","turnId":"t-1"}"#),
+      (3, #"{"type":"system_notice","noticeKind":"warning","severity":"warning","status":"model_fallback","message":"Opus 5.6 needs data retention turned on, so this chat switched to Opus 5.5.","detail":"Once data retention is on for your organization, pick Opus 5.6 again from the model menu.","turnId":"t-1"}"#),
+      (2, #"{"type":"text","text":"Done: the three onboarding screens now use shorter headings.","turnId":"t-1","itemId":"a-1"}"#),
+      (2, #"{"type":"done","turnId":"t-1","status":"completed"}"#),
+    ]
+    let lines = events.enumerated().map { index, entry in
+      #"{"sessionId":"\#(session)","timestamp":"\#(WorkPreviewData.iso(minutesAgo: entry.0))","sequence":\#(index + 1),"event":\#(entry.1)}"#
+    }
+    return parseWorkChatTranscript(lines.joined(separator: "\n"))
   }
 }
 
@@ -4964,7 +5182,7 @@ struct WorkPhoneLaunchPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -5331,6 +5549,51 @@ struct WorkApplePlanCardPreview: View {
     return NavigationStack { chatView }
   }
 }
+
+#Preview("Apple plan - simulator model") {
+  WorkApplePlanCardPreview(variant: "sim-model")
+}
+
+#Preview("Apple plan - choose a simulator model") {
+  WorkApplePlanCardPreview(variant: "sim-model-choose")
+}
+#endif
+
+#if DEBUG
+/// `device-pick-*`: the small line in the real chat, its Change sheet, and
+/// what a closed card leaves.
+struct WorkDevicePickPreview: View {
+  let transcript: [WorkChatEnvelope]
+
+  /// Each row a minute after the last: a card's place in the chat is its time.
+  private static func row(_ sequence: Int, event: WorkChatEvent) -> WorkChatEnvelope {
+    WorkChatEnvelope(sessionId: WorkPreviewData.chatSummary.sessionId, timestamp: WorkPreviewData.iso(minutesAgo: 10 - sequence), sequence: sequence, event: event)
+  }
+
+  init(change: Bool = false, closed: Bool = false) {
+    WorkDevicePickFixtures.panel = WorkDevicePickFixtures.samplePanel()
+    WorkDevicePickFixtures.opensChange = change
+    let (question, detail) = WorkApplePlanCardFixtures.detailText("where")
+    let ask = Self.row(1, event: .userMessage(text: "Show me the sign-in screen.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true))
+    transcript = closed ? [
+      ask,
+      Self.row(2, event: .approvalRequest(description: question, detail: detail, itemId: "where-1", turnId: "turn-1")),
+      Self.row(3, event: .pendingInputResolved(itemId: "where-1", resolution: "cancelled", turnId: "turn-1")),
+      Self.row(4, event: .assistantText(text: "The code is done. I'll open it on an iPhone once you pick a place.", turnId: "turn-1", itemId: "a1")),
+    ] : [
+      ask,
+      Self.row(2, event: .adeCard(WorkDevicePickFixtures.movedLine)),
+      Self.row(3, event: .assistantText(text: "It's up on the cloud iPhone.", turnId: "turn-1", itemId: "a1")),
+      Self.row(4, event: .userMessage(text: "Use my Mac Studio from now on.", attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)),
+      Self.row(5, event: .adeCard(WorkDevicePickFixtures.currentLine)),
+      Self.row(6, event: .assistantText(text: "Moved over. The sign-in screen is open on your Mac Studio.", turnId: "turn-2", itemId: "a2")),
+    ]
+  }
+
+  var body: some View {
+    NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
+  }
+}
 #endif
 
 #if DEBUG
@@ -5343,16 +5606,20 @@ struct WorkApplePhoneLinkPreview: View {
   }
 
   var body: some View {
-    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to install it on this iPhone.","phoneLink":{"kind":"install_link","url":"https://appdrop.example/i/abc123"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.example/i/abc123"}"#)
+    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Opens in your browser to install.","phoneLink":{"kind":"install_link","url":"https://appdrop.app/d/pulse42","version":"1.2"},"actions":[{"id":"open_on_phone","label":"Open install link","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.app/d/pulse42"}"#)
     let expo = Self.card(#"{"cardId":"apple-phone-link:expo_go:mock-2","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to open it in Expo Go.","phoneLink":{"kind":"expo_go","laneId":"lane-preview-1","expiresAt":"2099-01-01T00:00:00Z"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Your preview is ready in Expo Go. Open it from DAEX on your iPhone."}"#)
+    let watch = Self.card(#"{"cardId":"apple-phone-link:simulator:mock-3","variant":"apple_phone_link","state":"terminal","title":"Pulse is running","subtitle":"Live from your Mac. Nothing to install.","phoneLink":{"kind":"simulator","laneId":"lane-preview-1"},"actions":[{"id":"open_on_phone","label":"Watch on this iPhone","kind":"primary"}],"fallbackText":"Pulse is running on this Mac's simulator. Watch it live in DAEX on your iPhone."}"#)
     let transcript = [
       WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Put it on my phone.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
       WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "Building the install link now.", turnId: "turn-1", itemId: "a1")),
       WorkPreviewData.envelope(sequence: 3, event: .adeCard(install)),
       WorkPreviewData.envelope(sequence: 4, event: .assistantText(text: "The Expo preview is up too.", turnId: "turn-1", itemId: "a2")),
       WorkPreviewData.envelope(sequence: 5, event: .adeCard(expo)),
+      WorkPreviewData.envelope(sequence: 6, event: .assistantText(text: "It’s running on your Mac’s simulator.", turnId: "turn-1", itemId: "a3")),
+      WorkPreviewData.envelope(sequence: 7, event: .adeCard(watch)),
     ]
     return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
+      .environment(\.workWatchSimulator, { _ in })
   }
 }
 #endif
@@ -5674,6 +5941,18 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       "reason": "Sign in to the App Store Connect account, then hand it back.",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 1), "expiresAt": Self.iso(minutesAgo: -14),
     ]),
+    // A long address must wrap at its "/", and never push the button aside.
+    Self.card("waiting-url", state: "live", title: "The agent handed you the browser", hold: [
+      "holdId": "hold-waiting-url", "kind": "browser", "origin": "agent", "phase": "waiting",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 0.2), "expiresAt": Self.iso(minutesAgo: -14),
+    ]),
+    Self.card("held-reason", state: "live", title: "You have the browser", hold: [
+      "holdId": "hold-held-reason", "kind": "browser", "origin": "agent", "phase": "held",
+      "reason": "Sign in at https://the-internet.herokuapp.com/login so I can continue",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 2), "takenAt": Self.iso(minutesAgo: 1),
+      "expiresAt": Self.iso(minutesAgo: -27),
+    ]),
     Self.card("held", state: "live", title: "You have the iOS Simulator", hold: [
       "holdId": "hold-held", "kind": "ios", "origin": "person", "phase": "held",
       "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 3), "takenAt": Self.iso(minutesAgo: 3),
@@ -5704,6 +5983,9 @@ private struct WorkToolHandoffCardsPreviewHost: View {
       .padding(16)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+    // The phone can open these tools, so the held cards show both buttons.
+    .environment(\.workHeldTools, WorkHeldTools(kinds: ["browser", "screen", "ios", "android"]))
+    .environment(\.ctoBotAvatar, CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif
@@ -5774,5 +6056,190 @@ private struct CloudIphoneIdlePreviewHost: View {
         model = seeded
       }
   }
+}
+
+/// Standalone preview harness showcasing BOTH the flush top-nav
+/// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
+/// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
+/// CLI error, expanded `Details`, and GitHub auth action).
+struct WorkChatErrorAndReconnectingPreviewHarness: View {
+  @State private var liveConnectionState: WorkChatHeaderConnectionState = .reconnecting
+  @State private var hasDraft = true
+
+  private var rawCliErrorCard: WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-cli-error",
+      kind: "error",
+      title: "This turn stopped",
+      icon: "exclamationmark.triangle.fill",
+      tint: .warning,
+      timestamp: "2026-12-18T18:00:00Z",
+      turnId: "turn-1",
+      body: "Error: --permission-mode acceptEdits is only supported when the session runs on the daemon",
+      bullets: [],
+      metadata: ["configuration"],
+      technicalDetail: nil,
+      nextAction: ""
+    )
+    card.errorCategory = "configuration"
+    card.turnModelLabel = "Grok 4.5"
+    card.turnDurationLabel = "2.7s"
+    return card
+  }
+
+  private var githubAuthErrorCard: WorkEventCardModel {
+    var card = WorkEventCardModel(
+      id: "preview-github-auth-error",
+      kind: "error",
+      title: "Authentication issue",
+      icon: "lock.trianglebadge.exclamationmark",
+      tint: .danger,
+      timestamp: "2026-12-18T18:01:00Z",
+      turnId: "turn-2",
+      body: "Your GitHub token expired. Reconnect GitHub to keep pushing changes.",
+      bullets: [],
+      metadata: ["auth"],
+      technicalDetail: "HTTP 401 Bad credentials (gh auth token expired)",
+      nextAction: ""
+    )
+    card.errorCategory = "auth"
+    card.turnModelLabel = "Claude Sonnet 4.5"
+    card.turnDurationLabel = "1.4s"
+    return card
+  }
+
+  private func previewCloudBadge(state: WorkChatHeaderConnectionState) -> some View {
+    let dotColor: Color = state == .connected ? ADEColor.success : ADEColor.warning
+    return CloudLogo(size: 14)
+      .frame(width: 44, height: 44)
+      .workChatGlass(in: Circle(), interactive: true)
+      .overlay(alignment: .bottomTrailing) {
+        WorkPulsingStatusDot(
+          color: dotColor,
+          size: 7,
+          pulsing: state == .reconnecting
+        )
+        .offset(x: -7, y: -7)
+        .animation(.easeInOut(duration: 0.25), value: state)
+      }
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Interactive Header Transition")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 16)
+
+          Picker("Connection", selection: $liveConnectionState) {
+            Text("Connected").tag(WorkChatHeaderConnectionState.connected)
+            Text("Reconnecting").tag(WorkChatHeaderConnectionState.reconnecting)
+            Text("Offline").tag(WorkChatHeaderConnectionState.offline)
+          }
+          .pickerStyle(.segmented)
+          .padding(.horizontal, 16)
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: liveConnectionState,
+            onBack: {},
+            trailingControls: {
+              HStack(spacing: 8) {
+                previewCloudBadge(state: liveConnectionState)
+                WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
+              }
+            }
+          )
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Side-by-Side Header Comparison")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 16)
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: .connected,
+            onBack: {},
+            trailingControls: { previewCloudBadge(state: .connected) }
+          )
+
+          WorkChatGlassHeader(
+            title: "Try now",
+            subtitle: Brand.cloudName,
+            connectionState: .reconnecting,
+            onBack: {},
+            trailingControls: { previewCloudBadge(state: .reconnecting) }
+          )
+        }
+
+        VStack(alignment: .leading, spacing: 12) {
+          Text("Merged Turn Error Blocks")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+
+          Text("1 · Collapsed CLI error")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: rawCliErrorCard,
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {}
+          )
+
+          Text("2 · Expanded details")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: rawCliErrorCard,
+            detailsExpanded: true,
+            onRetry: {},
+            onSwitchModel: {}
+          )
+
+          Text("3 · GitHub sign-in expired")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+          WorkTurnErrorBlockView(
+            card: githubAuthErrorCard,
+            detailsExpanded: false,
+            onRetry: {},
+            onSwitchModel: {},
+            onConnectGitHub: {}
+          )
+        }
+        .padding(.horizontal, 16)
+
+        VStack(alignment: .leading, spacing: 8) {
+          Toggle("Has unsent draft while reconnecting", isOn: $hasDraft)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+
+          if liveConnectionState != .connected && hasDraft {
+            Text("Draft stays here · send once reconnected")
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+              .padding(.horizontal, 6)
+              .transition(.opacity)
+          }
+        }
+        .padding(.horizontal, 16)
+      }
+      .padding(.vertical, 16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
+#Preview("Turn Error & Reconnecting") {
+  WorkChatErrorAndReconnectingPreviewHarness()
+    .preferredColorScheme(.dark)
 }
 #endif

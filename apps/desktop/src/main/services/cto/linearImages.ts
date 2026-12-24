@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { sniffWebPictureType, WEB_PICTURE_EXTENSIONS } from "../../../shared/imageSniff";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
@@ -273,7 +274,10 @@ export async function saveLinearImages(args: {
     result.notes.push("Pictures not downloaded: Linear is not connected on this machine.");
     return result;
   }
-  await pruneOldIssueFolders(linearDir, args.logger, Date.now());
+  // `<root>/.ade/cache/linear`: only a folder in the project's own cache is cleaned.
+  if (isAtOwnPlace(path.resolve(cacheRoot, "..", ".."), linearDir)) {
+    await pruneOldIssueFolders(linearDir, args.logger, Date.now());
+  }
   try {
     await fs.promises.mkdir(dir, { recursive: true });
   } catch (error) {

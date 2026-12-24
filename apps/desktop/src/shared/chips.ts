@@ -40,6 +40,7 @@ import { openPlaceById } from "./openPlaces";
 import { settingsEntryById, settingsEntryLabel } from "./settingsManifest";
 import { getModelById, resolveProviderGroupForModel } from "./modelRegistry";
 import { modelMentionChipLabel, parseModelMentions, type ModelMention } from "./modelMentions";
+import { cloudMentionChipLabel, parseCloudMentions, type CloudMention } from "./cloudMentions";
 import { findSmartLinks, type SmartLinkPreview } from "./smartLinks";
 import type { ChatMentionKind } from "./types/chatMentions";
 import { BRAND } from "./brand";
@@ -66,6 +67,8 @@ export type ChipKind =
   | "web_page"
   /** A model with a thinking level and a permission mode (`@model:<id>?…`). */
   | "model"
+  /** DAEX Cloud target with OS and size (`@cloud:linux?size=…` / `@cloud:mac`). */
+  | "cloud"
   /** A provider permission mode an agent named, e.g. `bypassPermissions`. */
   | "permission"
   /** A slash command or skill this chat can run, e.g. `/quality`. */
@@ -101,6 +104,7 @@ export type ChipSource =
   | { origin: "url"; url: string }
   | { origin: "attachment"; attachmentKind: AttachmentLabelKind; ordinal: number; name?: string }
   | { origin: "model"; mention: ModelMention }
+  | { origin: "cloud"; mention: CloudMention }
   | { origin: "permission"; provider: string; value: string }
   | { origin: "skill"; name: string }
   | { origin: "browser_tab"; tabId: string; url: string | null };
@@ -146,6 +150,7 @@ export const CHIP_GLYPH: Record<ChipKind, string> = {
   linear_issue: "L",
   web_page: "↗",
   model: "✦",
+  cloud: "☁",
   permission: "⛨",
   skill: "/",
   ade_link: "A",
@@ -228,6 +233,16 @@ export function chipFromModelMention(mention: ModelMention, token: string): Chip
     token,
     label: modelMentionChipLabel(mention, displayName, descriptor ? resolveProviderGroupForModel(descriptor) : null),
     source: { origin: "model", mention },
+  };
+}
+
+/** A DAEX Cloud chip (`@cloud:linux?size=medium`, `@cloud:mac`). */
+export function chipFromCloudMention(mention: CloudMention, token: string): Chip {
+  return {
+    kind: "cloud",
+    token,
+    label: cloudMentionChipLabel(mention),
+    source: { origin: "cloud", mention },
   };
 }
 
@@ -326,6 +341,13 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
     case "bot":
       // An address only: the scout's name is the account's, read where it opens.
       return { kind: "ade_link", token: url, label: `${BRAND.NAME} ${BRAND.BOT_NOUN}`, source };
+    case "call":
+      return {
+        kind: "ade_link",
+        token: url,
+        label: target.targetKind === "bot" ? `Call ${BRAND.BOT_NOUN}` : "Voice call",
+        source,
+      };
     case "automation-run":
       return { kind: "ade_link", token: url, label: "Automation run", source };
     case "open": {
@@ -503,6 +525,11 @@ export function parseChips(text: string, limit = 24): ChipMatch[] {
   for (const model of parseModelMentions(text)) {
     const chip = chipFromModelMention(model, model.token);
     matches.push({ ...chip, start: model.start, end: model.end });
+  }
+
+  for (const cloud of parseCloudMentions(text)) {
+    const chip = chipFromCloudMention(cloud, cloud.token);
+    matches.push({ ...chip, start: cloud.start, end: cloud.end });
   }
 
   for (const link of findSmartLinks(text, limit)) {

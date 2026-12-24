@@ -12,6 +12,9 @@ import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { historyCommitsPath } from "../history/historyUrlHydration";
 import { useLaneShareMenu } from "../laneShare/useLaneShareMenu";
+import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
+import { DELETED_CLOUD_COMPUTER_MACHINE_ID } from "../cloudLane/cloudLanesWithoutComputer";
+import { openLaneOnMachinePath } from "../../lib/laneNavigation";
 
 /**
  * The lane menu, hosted as a submenu of a singleton lane's session menu.
@@ -97,47 +100,38 @@ export function LaneActionsSubmenu({
     }),
   });
 
-  const groups = useMemo(() => {
-    const openIn = resolveOpenInTarget({
-      worktreePath: lane?.worktreePath,
-      binding: binding ?? projectBinding,
-    });
-    return buildLaneMenuGroups({
-      laneId,
-      lane,
-      lanesById: menuLanesById,
-      visibleLaneIds: [laneId],
-      isRemoteProject: isRemoteProject || binding?.kind === "remote",
-      onClose,
-      ...actions,
-      onStartChatInLane: (id) => actions.onStartChatInLane(id, { machineId: startChatMachineId }),
-      onOpenHistory: (id) => navigate(historyCommitsPath(id, isForeignLane ? startChatMachineId : null)),
-      onToggleWorkPin,
-      workPinnedLaneIds,
-      workPinLaneId,
-      ...(openIn ? { openIn } : {}),
-      runtimePin: binding,
-      omitTabActions: isForeignLane,
-      share,
-    });
-  }, [
-    share,
-    actions,
-    binding,
-    isForeignLane,
-    isRemoteProject,
-    lane,
+  // The session menu says the computer rests, and has its Wake, above this submenu.
+  const cloud = useCloudLaneMenu({ laneId, laneName, pin: binding ?? projectBinding, onClose });
+  const openInLanes = () => void navigate(openLaneOnMachinePath(
     laneId,
-    menuLanesById,
-    navigate,
-    onClose,
-    onToggleWorkPin,
-    projectBinding,
-    startChatMachineId,
-    workPinLaneId,
-    workPinnedLaneIds,
-  ]);
+    cloud?.rest === "gone" ? DELETED_CLOUD_COMPUTER_MACHINE_ID : machineId ?? boundMachineId,
+  ));
 
+  // Not memoized: the menu lives for one click and its cloud part follows live stores.
+  const openInTarget = resolveOpenInTarget({
+    worktreePath: lane?.worktreePath,
+    binding: binding ?? projectBinding,
+  });
+  const groups = buildLaneMenuGroups({
+    laneId,
+    lane,
+    lanesById: menuLanesById,
+    visibleLaneIds: [laneId],
+    isRemoteProject: isRemoteProject || binding?.kind === "remote",
+    onClose,
+    ...actions,
+    onStartChatInLane: (id) => actions.onStartChatInLane(id, { machineId: startChatMachineId }),
+    onOpenHistory: (id) => navigate(historyCommitsPath(id, isForeignLane ? startChatMachineId : null)),
+    onToggleWorkPin,
+    workPinnedLaneIds,
+    workPinLaneId,
+    ...(openInTarget ? { openIn: openInTarget } : {}),
+    runtimePin: binding,
+    omitTabActions: isForeignLane,
+    share,
+    cloud: cloud ? { ...cloud, wake: null } : null,
+    onOpenInLanes: openInLanes,
+  });
   return (
     <MenuSubmenu
       data-testid="session-menu-lane-actions"

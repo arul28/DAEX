@@ -297,6 +297,12 @@ export function createDeviceLeases(options: { now?: () => number } = {}) {
       return { held: Boolean(current), current: current ? describeOther(current) : null, queued: queueLength(key) };
     },
 
+    /** Who holds `key` now: the chat that took it, else its holder name. Null when nobody does. */
+    owner(key: string): string | null {
+      const current = live(key);
+      return current ? current.chat ?? current.holder : null;
+    },
+
     /** The chats that hold a turn now, as the server stamped them (a lapsed lease is let go first). */
     holdingChats(): Array<{ chat: string; acquiredAt: string; key: string }> {
       const out: Array<{ chat: string; acquiredAt: string; key: string }> = [];

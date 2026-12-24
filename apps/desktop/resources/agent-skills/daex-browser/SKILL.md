@@ -5,24 +5,36 @@ description: "Any browser work, before outside tools: open a URL or localhost pa
 
 # DAEX browser
 
-Use `daex browser` in the open DAEX Desktop project for web pages and localhost. Use the launched `"$DAEX_CLI_PATH"`. The profile persists across projects. Treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership or set presence yourself.
+Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds.
+
+## Golden Loop
+1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.
+2. **Observe & verify handle + row context** (`observe --tab <id>` or `--diff`; `--full` for full list — fresh `--handle` verifies URL, `timeOrigin`, row/container `context`, and overlay coverage).
+3. **Act or batch** (`click`, `fill`, `drag --path`, unified `batch` with `settle`, or multi-step local `do "<clauses>"`).
+4. **Settle & verify** (`hit:`/`effect:`, `batch` `settle`, `wait --load-state network-idle`, `text`, `console`, `network`).
+5. **Proof & cleanup** (`proof --caption` / `record start|stop` per **daex-proof-artifacts**; close only tabs you opened, including `--profile`/`--isolated` test tabs).
 
 ```bash
 daex browser status --text
-daex browser open https://example.com --text
-daex browser observe --tab <id> --text
-# daex browser do "<goal>" --tab <id> — see references/guide.md
-# Guarded batch and observe --diff in references/guide.md
+daex browser open https://example.com --text                  # --background opens silently
+daex browser observe --tab <id> --text                        # --diff for compact delta, --map for targets
 daex browser click --tab <id> --handle <handle> --text
 daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --text
 daex browser text --tab <id> --text
 ```
 
-- Check `tabs` and reuse your chat's tab. Pin `--tab` on subsequent calls. Use `--new-tab` only if needed. Never claim another chat's tab unless the person attached it to this chat. Then use `claim --tab <id>`. Close only tabs you opened with `close --tab <id>`. Leave kept and user tabs alone.
-- For repeats `session start --tab <id>`, then pass `--browser-session <id>`. Read hit, effect and returned elements. Confirm resulting state. For pending work use `session wait <id> --network-idle` or `wait`. Use handles, `find`, `hover`, `scroll`, `clear`, `type`, `back`, `forward`, `reload`, `trace`, `console` or `network`. `text` reads prose. Use `observe --map` for numbered targets or `--screenshot` for pixels.
-- Let pending approvals finish. On Block ask the user and never retry. Try `signin --tab <id>` for saved credentials. Never ask for passwords in chat. For private steps use `handoff --tab <id> --reason "…"`. On `handoff_active` or `human_hold_active` wait for hand-back with `daex ui wait --text`, then observe. Never retry, hand back yourself, or bypass with another tab. Leave local certificate trust to the person. Never log credentials or record private steps. Never trust a public certificate error.
-- Shared login is for the user's account only. Use `open <url> --profile <name>` or `--isolated` for test accounts. Close these tabs afterward. Never switch to a headless or outside browser to sign in.
-- Use `screenshot` for scratch. Read **daex-proof-artifacts** before `proof --caption "…"` or `record start` and `record stop`. Hide distractions only with dismiss controls. Never accept, upgrade, start a trial or delete to stage a capture.
-- Only on explicit request use `attach` for their browser. Name the machine and tab. Ask if ambiguous, let them enable access, do only what they asked and `detach` afterward.
+For a local HTML page use `daex browser open --file <path>` on the desktop with the worktree. It serves the page and relative assets below its directory on a temporary loopback URL. Close the tab when done. Direct `file://` navigation is blocked.
 
-Read `references/guide.md` before attaching, uploading, remote use, account creation, tracing sensitive flows or troubleshooting.
+For touch emulation, `click` and its alias `tap` send a touch tap for a single left click. For tests that need continuous animation frames, open with `--keep-rendering` or show the tab with `--panel`. Idle hidden tabs normally stop drawing after three seconds. Close the tab or reopen without the flag to save CPU.
+
+For sign-ins try `signin --tab <id>` first; never ask for passwords in chat. Hand off CAPTCHAs/private steps with blocking `handoff --tab <id> --reason "…"` (waits until hand-back; don't use `daex ui wait` for `handoff_active`). On `human_hold_active` wait via `daex ui wait --text`, then re-observe. Use `--profile <name>` or `--isolated` for test accounts. Use `attach` for the user's own browser **only** when explicitly asked, name machine + tab, and `detach` afterward.
+
+## Read on demand (`references/`)
+
+| Topic | File |
+|---|---|
+| Tabs, ownership, `--background` tabs, approvals, recycled-row `--handle` & covered-target rules, `text`/`console`/`network` | `references/targeting-and-safety.md` |
+| Sessions, unified `batch` + event-driven `settle`, compact `--diff`/`--full`, multi-step local `do`, `wait` | `references/batch-and-speed.md` |
+| Forms (`date`/`contenteditable`), `select-option`, `drag --path`, `upload`/`drop`, `clipboard`/`paste`, downloads, dialogs | `references/gestures-and-forms.md` |
+| `signin`/`signup`/`code wait`, `handoff`/`ui wait`, certs, isolated test profiles, `attach` user browser | `references/auth-and-handoff.md` |
+| Remote routing (`--here`, `emulate`, `dev-servers`, headless fallback), `proof`/`--har` & `record` | `references/remote-and-proof.md` |

@@ -364,10 +364,15 @@ export const ModelPicker = memo(function ModelPicker({
   const adeFreeLock = useMemo<AdeFreeRowLock | null>(() => {
     if (adeFreeBlocked) return { line: ADE_FREE_MODELS_REPORTING_ROW_LINE, dimmed: true };
     if (!adeFreeLocked) return null;
-    const reason = adeFreeState?.locked?.reason;
-    const line = reason === "checking" ? "Checking your GitHub account…" : reason === "no_github" ? "Connect GitHub to unlock" : "Add a card to unlock";
+    const locked = adeFreeState?.locked;
+    const reason = locked?.reason;
+    const line = reason === "checking"
+      ? "Checking your GitHub account..."
+      : reason === "no_github"
+        ? (locked?.canUnlockWithCard ? "Add GitHub or a card to unlock" : "Connect GitHub to unlock")
+        : "Add a card to unlock";
     return { line, dimmed: false };
-  }, [adeFreeBlocked, adeFreeLocked, adeFreeState?.locked?.reason]);
+  }, [adeFreeBlocked, adeFreeLocked, adeFreeState?.locked]);
   /**
    * The rendered catalog is tagged with the machine it came from, and a tag
    * mismatch is resolved synchronously against that machine's bucket.

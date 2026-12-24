@@ -103,7 +103,7 @@ import { formatTime, sentenceCase } from "../../lib/format";
 import { isRestartInterruptedNotice } from "../../../shared/chatAutoResume";
 import { subscribeToTicker } from "../../lib/ticker";
 import { toLayoutPx } from "../../lib/webZoom";
-import { navigateToAppTarget, openExternalUrl, openLinkFromUi } from "../../lib/openExternal";
+import { navigateToAppTarget } from "../../lib/openExternal";
 import { ChipText } from "./ChipText";
 import { normalizePath } from "../../lib/pathUtils";
 import { ProofCitationProvider } from "./ChatProofCitation";
@@ -159,6 +159,9 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
+import { useChatLinkOpener } from "./useChatLinkOpener";
+import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
 import { confirmRootFullAccess } from "./rootFullAccessPrompt";
 import { transcriptRowGapPx } from "./chatAppearance";
 import { UserMessageIssueContext } from "./UserMessageIssueContext";
@@ -261,7 +264,7 @@ import { PrWatchWakeLine } from "./PrWatchWakeLine";
 import { AdeCard } from "./AdeCard";
 import { ToolHandoffCard } from "./ToolHandoffCard";
 import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
-import { LaneSetupTranscriptCard } from "./launch/LaneSetupCard";
+import { LaneSetupTranscriptCard } from "./launch/LaneSetupTranscriptCard";
 import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
@@ -277,6 +280,8 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
+import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
+import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureLine } from "./TurnFailureLine";
@@ -306,9 +311,12 @@ import { ProjectSecretRequestReceipt } from "./ProjectSecretCard";
 import { IntegrationConnectReceipt } from "./IntegrationConnectCard";
 import { CloudLaneApprovalReceipt } from "./CloudLaneApprovalCard";
 import { ApplePlanReceipt } from "./ApplePlanCard";
+import { DevicePickLine, DevicePickReceipt } from "./DevicePickLine";
+import { DEVICE_PICK_CARD_VARIANT, isDevicePickKind } from "../../../shared/devicePicks";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
+import { ScoutTextingReceipt } from "./ScoutTextingCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestReceipt } from "./PasswordLoginCard";
 import { isQuestionKind } from "../../../shared/pendingInputAnswers";
@@ -351,6 +359,13 @@ import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } fr
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
+import {
+  deriveSentSubagentAnswersIncremental,
+  deriveSettledQueueRecoveryIdsIncremental,
+  deriveStaleInterruptReceiptsIncremental,
+  detectTailOnlyTextGrowth,
+  patchTailRow,
+} from "./chatTranscriptTailPatch";
 
 export { deriveTranscriptToolActivity, deriveTurnStartedAtMs, stabilizeTranscriptToolActivity } from "./chatTranscriptPresentation";
 export { sameKeyList, sameMapContents, sameSetContents } from "../../lib/stableIdentity";
@@ -398,22 +413,23 @@ import { useChatComposerOverlayInset } from "./chatComposerOverlayInset";
 import { ChatJumpToLatestPill } from "./ChatJumpToLatestPill";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
-import { withChatPin } from "./chatMachinePin";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { CtoFreshContextDivider, CtoToolChips } from "./cto/CtoToolChips";
 import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards } from "../bots/ScoutHandoffCard";
 import { CtoSentBadge, RemoteMachineName, useChatSender } from "../bots/ChatSender";
 import { ScoutHandoffContext, useScoutHandoffThread } from "../bots/handoffNavigation";
 import { CtoLearnedRow } from "./cto/CtoLearnedRow";
 import { CtoWorkingLine } from "./cto/CtoWorkingLine";
+import { useScoutStart } from "./cto/scoutStart";
 import { CtoSpawnRows } from "./cto/CtoSpawnRows";
 import { ctoTranscriptRows } from "./cto/ctoSpawnRules";
 import {
   deriveCtoStallNudgeOutcomes,
   deriveCtoTurnTrackedSpawns,
-  drawsCtoChips,
-  keepCtoChipRowsVisible,
+  type CtoToolChip,
   type CtoTrackedChatInfo,
 } from "./cto/ctoToolWords";
+import { ctoChipsForDrawnRow, deriveCtoTurnChips, onlyProseGrew, type CtoTurnChips } from "./cto/ctoTurnChips";
 import { SponsoredInlineOutlet } from "./sponsored/sponsoredOutlets";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -509,9 +525,9 @@ function ResetCreditNoticeRow({
   const [outcome, setOutcome] = useState<string | null>(null);
   // The credit belongs to the account on the chat's machine, which is not
   // always the machine the tab is bound to.
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const consume = window.ade?.usage?.consumeResetCredit;
-  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome;
+  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome && (scoutRests === undefined || pin != null);
   const spend = useLatestCallback(async () => {
     if (!accountId) return;
     const call = window.ade?.usage?.consumeResetCredit;
@@ -597,10 +613,10 @@ function RootFullAccessNoticeRow({
   icon: React.ReactNode;
   chipLabel: string;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const [allowed, setAllowed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed;
+  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed && (scoutRests === undefined || pin != null);
   const allow = useLatestCallback(async () => {
     setBusy(true);
     try {
@@ -649,17 +665,19 @@ function SubagentAnswerUnsentNoticeRow({
   alreadySent: boolean;
   sessionId: string | null | undefined;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { pin, homePin } = useChatRuntimeScope();
+  const api = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [sendState, setState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const state = alreadySent ? "sent" : sendState;
   const send = useLatestCallback(async () => {
-    const call = window.ade?.agentChat?.send;
+    const call = api?.send;
     if (!sessionId || !answerText || !isAdeAvailable(call)) return;
     setState("sending");
     try {
       const clientSendId = newClientSendId();
-      await withChatPin(pin, (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
-      noteCloudAdsSentInChat(pin, sessionId, clientSendId);
+      await withChatPin(chatApiPin(pin, bound), (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
+      noteCloudAdsSentInChat(homePin, sessionId, clientSendId);
       setState("sent");
     } catch {
       setState("failed");
@@ -692,6 +710,7 @@ function turnHealthCardIsOwnSession(event: TurnHealthCardRenderEvent, sessionId:
 }
 
 function turnRecoveryLabel(event: CodexTurnRecoveryEvent): string {
+  if (event.automatic && event.action === "wait" && event.state === "recovered") return "Quiet notice closed";
   if (event.state === "recovered") return "Recovered";
   if (event.state === "failed") return "Recovery failed";
   return "Recovering";
@@ -1184,7 +1203,7 @@ function UserMessageStatusRow({
 }) {
   const status = describeUserMessageStatus(event);
   if (!status) return null;
-  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed") return null;
+  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed" && status.kind !== "sending") return null;
   return (
     <div className="mt-1 flex min-w-0 max-w-[82%] flex-col items-end" data-testid="user-message-status-row">
       {status.kind === "steer_unprocessed" ? (
@@ -1456,12 +1475,26 @@ function statusColorClass(status: string | undefined): string {
   }
 }
 
+function CloudRunPrLink({ url }: { url: string }) {
+  const openChatLink = useChatLinkOpener();
+  return (
+    <button
+      type="button"
+      onClick={(event) => openChatLink(url, event)}
+      className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-violet-200/70 hover:text-violet-100"
+    >
+      PR
+    </button>
+  );
+}
+
 type WebSearchActionListProps = {
   actions: NonNullable<Extract<AgentChatEvent, { type: "web_search" }>["actions"]>;
   isFailed: boolean;
 };
 
 function WebSearchActionList({ actions, isFailed }: WebSearchActionListProps) {
+  const openChatLink = useChatLinkOpener();
   const [expanded, setExpanded] = useState(false);
   const HEAD = 8;
   const showAll = expanded || actions.length <= HEAD;
@@ -1496,7 +1529,7 @@ function WebSearchActionList({ actions, isFailed }: WebSearchActionListProps) {
             type="button"
             className={className}
             title={title}
-            onClick={(event) => openLinkFromUi(action.url, event)}
+            onClick={(event) => openChatLink(action.url, event)}
           >
             {content}
           </button>
@@ -1530,6 +1563,7 @@ type WebSearchResultListProps = {
 };
 
 function WebSearchResultList({ results, resultsTotal, isFailed }: WebSearchResultListProps) {
+  const openChatLink = useChatLinkOpener();
   const HEAD = 8;
   const visible = results.slice(0, HEAD);
   const total = typeof resultsTotal === "number" ? resultsTotal : results.length;
@@ -1557,7 +1591,7 @@ function WebSearchResultList({ results, resultsTotal, isFailed }: WebSearchResul
             type="button"
             className={className}
             title={display.href}
-            onClick={(event) => openLinkFromUi(display.href, event)}
+            onClick={(event) => openChatLink(display.href, event)}
           >
             {body}
           </button>
@@ -2196,6 +2230,9 @@ function oneLineCommand(command: string): string {
   return oneLineRedacted(command, RUNNING_COMMAND_LABEL_MAX);
 }
 
+/** The tools an agent asks the person a question with, by their bare name. */
+const ASK_TOOLS = new Set(["askuserquestion", "askuserquestions", "askuser", "requestuserinput", "askquestion", "question"]);
+
 /**
  * Name what a "Calling tool" / "Running command" wait is actually waiting on:
  * the newest entry still running in the turn. A bare "Calling tool · 2m 47s"
@@ -2210,6 +2247,7 @@ function runningToolLabel(entries: readonly ChatWorkLogEntry[]): string | null {
     if (computerUseSummaryForEntry(entry)) return null;
     if (entry.entryKind === "command" && entry.command?.trim()) return `Running ${oneLineCommand(entry.command)}`;
     if (entry.entryKind !== "tool" || !entry.toolName) continue;
+    if (ASK_TOOLS.has(entry.toolName.split(/__|\./).at(-1)!.toLowerCase().replace(/[^a-z]/g, ""))) return "Waiting for your answer";
     const args = readRecord(entry.args) ?? {};
     const meta = getToolMeta(entry.toolName);
     const command = typeof args.command === "string" ? args.command : null;
@@ -2431,7 +2469,7 @@ function WorkingIndicator({
           aria-expanded={activityOpen}
           aria-label={`${activityOpen ? "Hide" : "Show"} activity from the active turn`}
           onClick={() => setActivityOpen((open) => !open)}
-          className="flex max-w-full items-center rounded-md py-0.5 text-left transition-colors hover:text-fg/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/40"
+          className="flex min-w-0 max-w-full items-center rounded-md py-0.5 text-left transition-colors hover:text-fg/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/40"
         >
           {status}
         </button>
@@ -3223,6 +3261,7 @@ function renderEvent(
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
     onChooseProviderFailureModel?: () => void;
+    onSwitchFreeModel?: () => void;
     onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
     onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
     onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -3300,6 +3339,14 @@ function renderEvent(
   }
 ) {
   const event = envelope.event;
+  // Keep imported text inert in a continuation as well as in the source
+  // reader. In particular, never hydrate scenes or fetch embedded images.
+  if ((event.type === "user_message" || event.type === "text") && event.messageId?.startsWith("t3-history:")) {
+    return <div className="whitespace-pre-wrap break-words py-2">
+      <div className="text-xs opacity-60">{event.type === "user_message" ? "You" : "Assistant"} · T3 Code</div>
+      {event.text}
+    </div>;
+  }
   // False only for a row the view opened with (no entrance on a switch).
   const playEntrance = options?.playEntrance !== false;
 
@@ -3520,7 +3567,8 @@ function renderEvent(
 
   /* ── User message ── */
   if (event.type === "user_message" && userBody) {
-    const playSendEntrance = claimUserMessageSendEntrance(envelope.key) && playEntrance;
+    // By the send's id where there is one: the message's own row takes over from the bubble it was sent with.
+    const playSendEntrance = claimUserMessageSendEntrance(event.clientSendId ?? envelope.key) && playEntrance;
     const copyText = userMessageCopyText(event);
     const metadataKind = event.metadata?.hideFullPrompt === true && typeof event.metadata?.kind === "string"
       ? event.metadata.kind
@@ -3529,7 +3577,9 @@ function renderEvent(
       ? event.metadata.remoteMcp.label.trim()
       : event.metadata?.sideChat
         ? "your side chat"
-        : "";
+        : event.metadata?.phoneText
+          ? "Messages"
+          : "";
     // Lane sharing: a guest's message names its author (set by the host).
     // The owner's own messages stay unlabelled, as before.
     const guestAuthor = parseMessageAuthor(event.metadata?.author);
@@ -4189,7 +4239,8 @@ function renderEvent(
         sessionId={options?.sessionId}
         // `turnActive` is scoped to this row's turn. A card about another
         // chat's turn (a subagent's) cannot be judged by this chat's turn.
-        turnEnded={!options?.turnActive && turnHealthCardIsOwnSession(event, options?.sessionId)}
+        turnEnded={!options?.turnActive || !options.sessionTurnActive || !turnHealthCardIsOwnSession(event, options.sessionId)
+          || event.health.provider !== options.sessionProvider}
         // A subagent's card mirrored here is about another chat's model.
         modelLabel={turnHealthCardIsOwnSession(event, options?.sessionId) ? options?.turnModel?.label ?? null : null}
         onRecover={options?.onQuietTurnRecovery}
@@ -4935,6 +4986,10 @@ function renderEvent(
       );
     }
 
+    if (nativeCard?.kind === "scout-texting") {
+      return <ScoutTextingReceipt card={nativeCard.card} resolution={isResolved ? (resolvedState ?? "cancelled") : null} />;
+    }
+
     if (nativeCard?.kind === "connection-approval") {
       return (
         <ConnectionApprovalReceipt
@@ -4960,6 +5015,17 @@ function renderEvent(
           card={nativeCard.card}
           resolution={isResolved ? (resolvedState ?? "cancelled") : null}
           answers={options?.resolvedInputAnswers?.get(event.itemId)}
+        />
+      );
+    }
+
+    if (nativeCard?.kind === "apple-plan" && nativeCard.card.where) {
+      return (
+        <DevicePickReceipt
+          card={nativeCard.card}
+          resolution={isResolved ? (resolvedState ?? "cancelled") : null}
+          answers={options?.resolvedInputAnswers?.get(event.itemId)}
+          sessionId={options?.sessionId ?? null}
         />
       );
     }
@@ -5079,22 +5145,13 @@ function renderEvent(
           displayName={agentCliInfo.displayName}
           machineName={options?.runtimeName?.trim() || "This computer"}
           sessionId={options?.sessionId ?? null}
-          details={(
-            <details>
-              <summary className="cursor-pointer list-none font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-muted-fg/40 transition-colors hover:text-muted-fg/65">
-                Details
-              </summary>
-              <div className="mt-1.5 flex items-start gap-2 rounded-[calc(var(--chat-radius-card)-8px)] border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
-                <div className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[length:calc(var(--chat-font-size)*10/14)] leading-relaxed text-fg/55 [[data-theme=light]_&]:text-muted-fg">
-                  {errorCopyValue}
-                </div>
-                <MessageCopyButton value={errorCopyValue} className="shrink-0" />
-              </div>
-            </details>
-          )}
+          details={errorCopyValue}
         />
       );
     }
+    const isOpenCodeZenFreeLimit = event.detail === "opencode_zen_free_rate_limited"
+      || event.detail === "opencode_zen_free_allowance";
+    const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
     return (
       <div className="flex flex-col gap-2">
         <TurnFailureLine
@@ -5104,6 +5161,8 @@ function renderEvent(
           disabled={Boolean(options?.sessionTurnActive)}
           {...(freeModelsRefusal === "locked"
             ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
+            : isOpenCodeZenFreeLimit && switchFreeModel
+              ? { action: { label: "Switch free model", onClick: switchFreeModel } }
             : freeModelsRefusal === "used_up" && options?.onChooseProviderFailureModel
               ? { action: { label: "Switch model", onClick: options.onChooseProviderFailureModel } }
             : errorCategory === "budget"
@@ -5161,15 +5220,7 @@ function renderEvent(
         <span className="font-medium">{label}</span>
         {event.detail ? <span className="truncate text-fg/45">· {event.detail}</span> : null}
         {event.gitBranch ? <span className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-fg/35">{event.gitBranch}</span> : null}
-        {event.prUrl ? (
-          <button
-            type="button"
-            onClick={(clickEvent) => openLinkFromUi(event.prUrl, clickEvent)}
-            className="font-mono text-[length:calc(var(--chat-font-size)*9/14)] text-violet-200/70 hover:text-violet-100"
-          >
-            PR
-          </button>
-        ) : null}
+        {event.prUrl ? <CloudRunPrLink url={event.prUrl} /> : null}
       </div>
     );
   }
@@ -5193,6 +5244,10 @@ function renderEvent(
     // take-over, with Take over / Done — hand back right here in the chat.
     if (event.variant === TOOL_HANDOFF_CARD_VARIANT || (event.variant === "browser_login_handoff" && event.toolHold)) {
       return <ToolHandoffCard card={event} sessionId={options?.sessionId ?? null} />;
+    }
+    // Where one kind of device work runs, with Change right on the line.
+    if (event.variant === DEVICE_PICK_CARD_VARIANT && event.devicePick && isDevicePickKind(event.devicePick.kind)) {
+      return <DevicePickLine pick={event.devicePick} sessionId={options?.sessionId ?? null} />;
     }
     // An MCP App: the page a server ships with a tool, run in the scene
     // sandbox. Where this build cannot host one (the web client) the card
@@ -6017,6 +6072,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
+  onSwitchFreeModel?: () => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -6027,7 +6083,8 @@ type EventRowProps = SpawnedChatProviderProps & {
   onJumpToReplyTarget?: (targetKey: string, sourceRowKey: string) => void;
   replyToLoading?: boolean;
   replyToUnavailable?: boolean;
-  suppressedTrackedSessionIds?: ReadonlySet<string>;
+  /** CTO chats only: the chips this tool row draws (`deriveCtoTurnChips`). */
+  ctoChips?: readonly CtoToolChip[];
   trackedSpawnsBySessionId?: ReadonlyMap<string, CtoTrackedChatInfo>;
   foldedMessageOutcome?: string | null;
   surfaceMode?: ChatSurfaceMode;
@@ -6115,6 +6172,7 @@ function EventRowContent({
   onRetryCompaction,
   latestCompactionKey,
   onChooseProviderFailureModel,
+  onSwitchFreeModel,
   onRunUnprocessedMessage,
   onEditUnprocessedMessage,
   onDismissUnprocessedMessage,
@@ -6124,7 +6182,7 @@ function EventRowContent({
   onJumpToReplyTarget,
   replyToLoading,
   replyToUnavailable,
-  suppressedTrackedSessionIds,
+  ctoChips,
   trackedSpawnsBySessionId,
   foldedMessageOutcome,
   surfaceMode = "standard",
@@ -6253,13 +6311,7 @@ function EventRowContent({
         // state changes, drawn as quiet chips.
         // An ask of a scout draws its live handoff card on every surface.
         <>
-          {surfaceProfile === "persistent_identity" && drawsCtoChips(envelope.event.entries, suppressedTrackedSessionIds) ? (
-            <CtoToolChips
-              entries={envelope.event.entries}
-              suppressedTrackedSessionIds={suppressedTrackedSessionIds}
-              trackedBySessionId={trackedSpawnsBySessionId}
-            />
-          ) : null}
+          {ctoChips ? <CtoToolChips chips={ctoChips} trackedBySessionId={trackedSpawnsBySessionId} /> : null}
           {hasComputerUseEntries(envelope.event.entries)
             ? <ChatComputerUseActionRun entries={envelope.event.entries} compactAll={envelope.event.computerUseCompact === true} />
             : null}
@@ -6276,6 +6328,7 @@ function EventRowContent({
             onRetryCompaction,
             latestCompactionKey,
             onChooseProviderFailureModel,
+            onSwitchFreeModel,
             onRunUnprocessedMessage,
             onEditUnprocessedMessage,
             onDismissUnprocessedMessage,
@@ -6581,6 +6634,11 @@ function movedByAPixel(current: number, next: number): boolean {
 /** Number of extra rows to render above/below the visible viewport. */
 /** Minimum number of rows before virtualization kicks in. */
 const VIRTUALIZATION_THRESHOLD = 24;
+/**
+ * Character budget that also triggers virtualization even with fewer than 24
+ * rows (e.g., 10 long markdown/code responses totaling >24 KB of text).
+ */
+const VIRTUALIZATION_CHAR_THRESHOLD = 24_000;
 /**
  * Height of the last chat scroll pane that measured above zero. A list that
  * mounts (every chat switch) sizes its first virtualized window from it until
@@ -7010,7 +7068,7 @@ function HistoryPagingSlot({
 }
 
 function AgentChatMessageListMain({
-  events,
+  events: inputEvents,
   chatSources = null,
   showStreamingIndicator = false,
   textPacingEnabled = true,
@@ -7025,6 +7083,7 @@ function AgentChatMessageListMain({
   onRetryCompaction,
   latestCompactionKey,
   onChooseProviderFailureModel,
+  onSwitchFreeModel,
   onRunUnprocessedMessage,
   onEditUnprocessedMessage,
   onDismissUnprocessedMessage,
@@ -7034,6 +7093,7 @@ function AgentChatMessageListMain({
   assistantLabel,
   threadTitle = null,
   sessionTurnActive = false,
+  hostTurnId,
   fallbackTurnStartedAtMs = null,
   wakingSinceMs = null,
   wakingLabel = null,
@@ -7124,6 +7184,7 @@ function AgentChatMessageListMain({
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
+  onSwitchFreeModel?: () => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -7135,6 +7196,7 @@ function AgentChatMessageListMain({
   /** This thread's name, for the "Back to …" pill after a handoff card opens another thread. */
   threadTitle?: string | null;
   sessionTurnActive?: boolean;
+  hostTurnId?: string | null;
   /**
    * Fallback turn-start timestamp (epoch ms) when `showStreamingIndicator` is
    * active before the transcript has received its own `status: started` event
@@ -7211,8 +7273,16 @@ function AgentChatMessageListMain({
    * `whenScrollQuiet` is null while the reader is not scrolling, else a promise
    * that settles once the scrolling goes quiet. The owner awaits it before it
    * prepends a page that arrived mid-scroll.
+   *
+   * `roomFrom` answers which newest rows the owner may drop to make room for
+   * the page: those from this time (ms) on, or none (null). Rows on screen or close
+   * below it never go. Left out for a jump, which may leave them.
    */
-  onLoadOlderHistory?: (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null }) => void;
+  onLoadOlderHistory?: (options?: {
+    backfill?: boolean;
+    whenScrollQuiet?: () => Promise<void> | null;
+    roomFrom?: () => number | null;
+  }) => void;
   /**
    * Page the rest of the transcript in during idle time. Only for owners whose
    * loader refuses a backfill page that would hit the resident cap (the cap
@@ -7227,7 +7297,7 @@ function AgentChatMessageListMain({
    */
   autoFillOlderHistory?: boolean;
   /** Called when the user explicitly retries a failed older-history page. */
-  onRetryOlderHistory?: () => void;
+  onRetryOlderHistory?: (options?: { roomFrom?: () => number | null }) => void;
   /** Called when a detached historical window returns to the live transcript tail. */
   onReturnToLatest?: () => void;
   /**
@@ -7273,12 +7343,15 @@ function AgentChatMessageListMain({
   /** "Fork from here" on a finished turn's end line. Absent where forking is unavailable. */
   onForkFromTurn?: (request: { turnId: string; timestamp: string }) => void;
 }) {
+  const events = parentChatEvents(inputEvents);
   const chatTranscriptDensity = useAppStore((s) => s.chatTranscriptDensity);
   // The machine label belongs to the CHAT, not to the tab. A Work tab unions
   // chats from every machine, so reading the tab's binding labelled a foreign
   // chat's rows with whichever machine the tab happened to be pointed at.
   const chatScope = useChatRuntimeScope();
-  const runtimeName = chatScope.isRemote ? chatScope.machineName : null;
+  // A scout's chat names its own home: its scope has no project to read it from.
+  const scopeMachineName = useChatPaneScope()?.machineName?.trim() || null;
+  const runtimeName = scopeMachineName ?? (chatScope.isRemote ? chatScope.machineName : null);
   const timelineRowGapPx = useMemo(() => transcriptRowGapPx(chatTranscriptDensity), [chatTranscriptDensity]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const listRootRef = useRef<HTMLDivElement | null>(null);
@@ -7286,8 +7359,8 @@ function AgentChatMessageListMain({
   // does not hold.
   const scopeLaneName = chatScope.lane?.id === laneId ? chatScope.lane?.name ?? null : null;
   const createIssueFromSelection = useCallback((text: string) => {
-    requestIssueCreate(issueCreateRequestFromSelection(text, { sessionId: sessionId ?? null, laneId: laneId ?? null, laneName: scopeLaneName }));
-  }, [laneId, scopeLaneName, sessionId]);
+    requestIssueCreate(issueCreateRequestFromSelection(text, { sessionId: sessionId ?? null, laneId: laneId ?? null, laneName: scopeLaneName, binding: chatScope.binding }));
+  }, [chatScope.binding, laneId, scopeLaneName, sessionId]);
   const contentWrapperRef = useRef<HTMLDivElement | null>(null);
   const olderHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const lastHandledScrollToRowRequestIdRef = useRef<number | null>(null);
@@ -7370,6 +7443,8 @@ function AgentChatMessageListMain({
   const programmaticScrollTargetRef = useRef<number | null>(null);
   const lastScrollClientHeightRef = useRef(0);
   const scrollToBottomSoonRef = useRef<((followUpFrames?: number) => void) | null>(null);
+  /** Keeps a scrolled-up reader's place when the column width changes; set below, where the reader anchor lives. */
+  const holdReaderThroughReflowRef = useRef<((pane: HTMLElement) => void) | null>(null);
   // Turn-fold scroll bookkeeping. A fold change moves rows, so the row the
   // reader is looking at is pinned across it (see the fold anchor effect).
   const pendingFoldAnchorRef = useRef<PendingFoldAnchor | null>(null);
@@ -7652,6 +7727,25 @@ function AgentChatMessageListMain({
       check();
     });
   }, []);
+  /**
+   * `roomFrom` of `onLoadOlderHistory`: the time of the first row past the
+   * runway below the view. A card or a group can sit below newer rows, so
+   * never earlier than the rows above it.
+   */
+  const olderHistoryRoomFrom = useCallback((): number | null => {
+    const el = scrollRef.current;
+    // A hidden list has no height: nothing says what its reader looks at.
+    if (!el || stickToBottomRef.current || el.clientHeight === 0) return null;
+    const keep = el.scrollTop + el.clientHeight + resolveOlderHistoryPrefetchTriggerPx(el.clientHeight);
+    let top = 0;
+    let latest = 0;
+    for (const row of groupedRowsRef.current) {
+      latest = Math.max(latest, Date.parse(row.timestamp) || 0);
+      if (top >= keep) return latest;
+      top += heightForKey(row.key) + timelineRowGapPxRef.current;
+    }
+    return null;
+  }, [heightForKey]);
   const armOlderHistoryBackfill = useCallback(() => {
     const { armed, key } = backfillArmStateRef.current;
     if (armed) return;
@@ -7666,7 +7760,7 @@ function AgentChatMessageListMain({
 
   const maybeRequestOlderHistory = useCallback((
     scrollTopNow: number,
-    source: "reader" | "auto" | "walk" | "underfill" | "backfill",
+    source: "reader" | "jump" | "auto" | "walk" | "underfill" | "backfill",
   ) => {
     // Two viewport-heights of runway, falling back to the near-top threshold
     // before the pane has been measured. See PREFETCH_OLDER_VIEWPORT_HEIGHTS.
@@ -7689,8 +7783,12 @@ function AgentChatMessageListMain({
       if (walkOlderLoadsSinceUserScrollRef.current >= MAX_CHAINED_OLDER_WALK_LOADS) return;
       walkOlderLoadsSinceUserScrollRef.current += 1;
     }
-    onLoadOlderHistoryRef.current?.({ backfill: source === "backfill", whenScrollQuiet });
-  }, [whenScrollQuiet]);
+    onLoadOlderHistoryRef.current?.({
+      backfill: source === "backfill",
+      whenScrollQuiet,
+      roomFrom: source === "jump" ? undefined : olderHistoryRoomFrom,
+    });
+  }, [olderHistoryRoomFrom, whenScrollQuiet]);
 
   // Re-arm after a batch that changed nothing visible.
   //
@@ -7836,19 +7934,21 @@ function AgentChatMessageListMain({
 
   const rows = useMemo(() => {
     const cached = collapseCacheState.cache;
+    // Not in the cache: with a bubble at its end, each new row had the chat's end built again.
+    const { transcript, bubbles } = splitOutgoingBubbles(events);
     const { rows: nextRows, context } = collapseChatTranscriptEventsIncrementalWithContext(
-      events,
+      transcript,
       cached.events,
       cached.rows,
       cached.context,
     );
     const nextCache: TranscriptCollapseCache = {
-      events, rows: nextRows, context,
+      events: transcript, rows: nextRows, context,
       grouped: nextRows === cached.rows ? cached.grouped : undefined,
     };
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
-    return nextRows;
+    return bubbles.length ? [...nextRows, ...collapseChatTranscriptEvents(bubbles)] : nextRows;
   }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
   // Until the layout changes, the live heights are safe to share. After
   // a resize the reader still needs them for anchoring, but a reopened pane
@@ -7865,34 +7965,89 @@ function AgentChatMessageListMain({
     }
     collapseCacheState.cache.geometry = reusableGeometry.current;
   }, [collapseCacheState, columnWidthPx, events, fontSize, timelineRowGapPx]);
+  const tailGrowthCacheRef = useRef<{
+    prevRows: readonly TranscriptRenderEnvelope[];
+    rows: readonly TranscriptRenderEnvelope[];
+    isTailOnly: boolean;
+    prevTail: TranscriptRenderEnvelope | null;
+    nextTail: TranscriptRenderEnvelope | null;
+  }>({ prevRows: [], rows: [], isTailOnly: false, prevTail: null, nextTail: null });
+  const tailGrowthInfo = useMemo(() => {
+    const prev = tailGrowthCacheRef.current;
+    if (prev.rows === rows) return prev;
+    const isTailOnly = detectTailOnlyTextGrowth(prev.rows, rows);
+    const next = {
+      prevRows: prev.rows,
+      rows,
+      isTailOnly,
+      prevTail: isTailOnly ? prev.rows[prev.rows.length - 1]! : null,
+      nextTail: isTailOnly ? rows[rows.length - 1]! : null,
+    };
+    tailGrowthCacheRef.current = next;
+    return next;
+  }, [rows]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
-  const allGroupedRows = useMemo(
+  // `structureRows`, on both row stages: the rows as last built in full. A tail
+  // patch only grows the last row's text, so what reads keys, members or row
+  // kinds takes these and is not worked out again for each streamed token.
+  const previousAllGroupedOutputRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
+    surfaceProfile: ChatSurfaceProfile | undefined;
+    rows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
+  } | null>(null);
+  const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
     // `--chat-row-gap` on each side, and leaving it in the group input also
     // broke activity phases — two Thinking rows separated only by a hidden
     // `context_usage` row stayed two rows instead of merging into one.
     () => {
+      const prevOut = previousAllGroupedOutputRef.current;
       const cached = collapseCacheState.cache;
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
-        return cached.grouped;
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
+        return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+      }
+      if (
+        tailGrowthInfo.isTailOnly
+        && tailGrowthInfo.nextTail
+        && prevOut
+        && prevOut.inputRows === tailGrowthInfo.prevRows
+        && prevOut.surfaceProfile === surfaceProfile
+      ) {
+        const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
+        const patchedOut = prevOut.rows === previousAllGroupedRowsRef.current
+          ? patchedRaw
+          : patchTailRow(prevOut.rows, tailGrowthInfo.nextTail);
+        if (patchedRaw && patchedOut) {
+          cached.grouped = patchedRaw;
+          previousAllGroupedRowsRef.current = patchedRaw;
+          const { structureRows } = prevOut;
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
+          return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
+        }
       }
       const visible = filterVisibleTranscriptRows(rows);
       const grouped = foldTurnFailureRows(groupChatTranscriptRows(visible, previousAllGroupedRowsRef.current));
       // The grouping pass reuses its own previous output, so it keeps the unfiltered rows.
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
-      return surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
+      const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
+      return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
-    [collapseCacheState, rows, surfaceProfile],
+    [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
+  const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
   const checkpointDiffTurnIds = useMemo(
     () => new Set((turnDiffSummaries ?? []).map((summary) => summary.turnId)),
     [turnDiffSummaries],
   );
+  const quietTurnId = sessionTurnActive && onQuietTurnRecovery ? liveTranscriptTurnId(events, hostTurnId) : null;
   const {
     activeTurnId,
     activeTurnStartedAt,
@@ -7902,7 +8057,7 @@ function AgentChatMessageListMain({
     turnStartedAtMs,
   } = useTranscriptPresentation({
     events,
-    rows: allGroupedRows,
+    structureRows: allGroupedStage.structureRows,
     showStreamingIndicator,
     sessionEnded,
   });
@@ -7933,39 +8088,84 @@ function AgentChatMessageListMain({
     }
     return false;
   }, [events, activeTurnId]);
+  const doneTurnIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ids: Set<string>;
+  } | null>(null);
   const doneTurnIds = useMemo(() => {
+    const prev = doneTurnIdsCacheRef.current;
+    if (allGroupedStage.isTailPatched && prev && prev.inputRows === allGroupedStage.prevRows) {
+      doneTurnIdsCacheRef.current = { inputRows: allGroupedRows, ids: prev.ids };
+      return prev.ids;
+    }
     const ids = new Set<string>();
     for (const row of allGroupedRows) {
       if (row.event.type === "done" && row.event.turnId) ids.add(row.event.turnId);
     }
+    doneTurnIdsCacheRef.current = { inputRows: allGroupedRows, ids };
     return ids;
-  }, [allGroupedRows]);
+  }, [allGroupedRows, allGroupedStage]);
   // Turns that `/compact` opened and that did nothing else. The compaction
   // line is their whole story, so they get no working indicator and no
   // turn-end line of their own. A turn that also drew anything (text, tools,
   // an error) keeps both: its turn-end line carries that work.
+  const compactOnlyTurnIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    provider: string | null | undefined;
+    ids: Set<string>;
+  } | null>(null);
   const compactOnlyTurnIds = useMemo(() => {
+    const prev = compactOnlyTurnIdsCacheRef.current;
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.provider === sessionProvider
+    ) {
+      compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids: prev.ids };
+      return prev.ids;
+    }
     const ids = new Set<string>();
     for (const row of allGroupedRows) {
       if (row.event.type === "user_message" && row.event.turnId && isCompactCommandMessage(row.event, sessionProvider)) ids.add(row.event.turnId);
     }
-    if (ids.size === 0) return ids;
+    if (ids.size === 0) {
+      compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids };
+      return ids;
+    }
     for (const row of allGroupedRows) {
       const type = row.event.type;
       if (type === "user_message" || type === "done" || type === "context_compact" || type === "codex_context_compaction") continue;
       const turnId = getGroupedTurnId(row);
       if (turnId && ids.has(turnId) && !transcriptEventDrawsNothing(row.event)) ids.delete(turnId);
     }
+    compactOnlyTurnIdsCacheRef.current = { inputRows: allGroupedRows, provider: sessionProvider, ids };
     return ids;
-  }, [allGroupedRows, sessionProvider]);
+  }, [allGroupedRows, allGroupedStage, sessionProvider]);
   // Row keys that were live when their turn ended. Consecutive background jobs
   // group only with jobs that share that fate, so the fold can hide the ones
   // that finished and keep the ones still running (`groupBackgroundJobRuns`).
+  const turnEndLiveRowKeysCacheRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
+    collapseCacheState: typeof collapseCacheState;
+    value: ReadonlySet<string>;
+  } | null>(null);
   const turnEndLiveRowKeys = useStableIdentity(
-    useMemo(
-      () => collectTurnEndLiveRowKeys(readTurnEndSnapshots(collapseCacheState.cache.context)),
-      [collapseCacheState, rows],
-    ),
+    useMemo(() => {
+      const prev = turnEndLiveRowKeysCacheRef.current;
+      if (
+        tailGrowthInfo.isTailOnly
+        && prev
+        && prev.inputRows === tailGrowthInfo.prevRows
+        && prev.collapseCacheState === collapseCacheState
+      ) {
+        turnEndLiveRowKeysCacheRef.current = { inputRows: rows, collapseCacheState, value: prev.value };
+        return prev.value;
+      }
+      const next = collectTurnEndLiveRowKeys(readTurnEndSnapshots(collapseCacheState.cache.context));
+      turnEndLiveRowKeysCacheRef.current = { inputRows: rows, collapseCacheState, value: next };
+      return next;
+    }, [collapseCacheState, rows, tailGrowthInfo]),
     sameSetContents,
   );
   // `work_log_group` rows no longer render anything in the timeline: tool
@@ -7978,27 +8178,110 @@ function AgentChatMessageListMain({
   // Then one row per schedule (`foldScheduledWorkRows`), and an ended turn's
   // schedules move onto its turn-end line (`moveScheduledWorkToTurnEnds`).
   const ctoSurface = surfaceProfile === "persistent_identity";
+  const scoutStartOfPage = useScoutStart();
   // Match same-turn `trackWork(chatSessionId)` calls to the "Started a new task"
   // rows so they render as one element instead of a spawn row + separate chip.
-  const ctoTurnTrackedSpawns = useMemo(
-    () => (ctoSurface ? deriveCtoTurnTrackedSpawns(allGroupedRows) : null),
-    [allGroupedRows, ctoSurface],
-  );
-  const ctoStallNudgeOutcomes = useMemo(
-    () => (ctoSurface ? deriveCtoStallNudgeOutcomes(allGroupedRows) : null),
-    [allGroupedRows, ctoSurface],
-  );
+  const ctoTurnTrackedSpawnsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ctoSurface: boolean;
+    value: ReturnType<typeof deriveCtoTurnTrackedSpawns> | null;
+  } | null>(null);
+  const ctoTurnTrackedSpawns = useMemo(() => {
+    const prev = ctoTurnTrackedSpawnsCacheRef.current;
+    if (
+      prev
+      && prev.ctoSurface === ctoSurface
+      && ((allGroupedStage.isTailPatched && prev.inputRows === allGroupedStage.prevRows)
+        || (ctoSurface && onlyProseGrew(prev.inputRows, allGroupedRows)))
+    ) {
+      ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value: prev.value };
+      return prev.value;
+    }
+    const value = ctoSurface ? deriveCtoTurnTrackedSpawns(allGroupedRows) : null;
+    ctoTurnTrackedSpawnsCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, ctoSurface]);
+  // Each turn's state changes share one row of chips; null off the CTO thread.
+  const ctoTurnChipsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    visibleRows: readonly TranscriptGroupedEnvelope[];
+    trackedSpawns: typeof ctoTurnTrackedSpawns;
+    value: CtoTurnChips | null;
+  } | null>(null);
+  const ctoTurnChips = useMemo(() => {
+    const prev = ctoTurnChipsCacheRef.current;
+    const { chipRows } = allGroupedStage;
+    if (
+      prev
+      && prev.trackedSpawns === ctoTurnTrackedSpawns
+      && ((allGroupedStage.isTailPatched && prev.visibleRows === allGroupedStage.prevRows)
+        || (ctoTurnTrackedSpawns != null && onlyProseGrew(prev.inputRows, chipRows)))
+    ) {
+      ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value: prev.value };
+      return prev.value;
+    }
+    const value = ctoTurnTrackedSpawns
+      // Successful local launches leave the visible log, but their original
+      // arguments are still needed to identify a recovered failure.
+      ? deriveCtoTurnChips(chipRows, ctoTurnTrackedSpawns.suppressedSessionIdsByRowKey, prev?.value ?? null)
+      : null;
+    ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, ctoTurnTrackedSpawns]);
+  const ctoStallNudgeOutcomesCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ctoSurface: boolean;
+    value: ReturnType<typeof deriveCtoStallNudgeOutcomes> | null;
+  } | null>(null);
+  const ctoStallNudgeOutcomes = useMemo(() => {
+    const prev = ctoStallNudgeOutcomesCacheRef.current;
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.ctoSurface === ctoSurface
+    ) {
+      ctoStallNudgeOutcomesCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value: prev.value };
+      return prev.value;
+    }
+    const value = ctoSurface ? deriveCtoStallNudgeOutcomes(allGroupedRows) : null;
+    ctoStallNudgeOutcomesCacheRef.current = { inputRows: allGroupedRows, ctoSurface, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, ctoSurface]);
   // A scout's started chat (`BotChildChatPage`) is a scout transcript too.
   const scoutTranscriptAround = useContext(ChipPrOpensInProjectContext);
   // Scouts' answers to this thread's asks and the way back, for handoff rows.
   const scoutHandoffContext = useScoutHandoffThread(events, sessionId ?? null, laneId ?? null, threadTitle ?? null);
-  const scheduledWorkAtTurnEnd = useMemo(
-    () => moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
+  const scheduledWorkCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    ctoSurface: boolean;
+    ctoTurnChips: typeof ctoTurnChips;
+    doneTurnIds: Set<string>;
+    value: ReturnType<typeof moveScheduledWorkToTurnEnds>;
+  } | null>(null);
+  const scheduledWorkAtTurnEnd = useMemo(() => {
+    const prev = scheduledWorkCacheRef.current;
+    if (
+      allGroupedStage.isTailPatched
+      && tailGrowthInfo.nextTail
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.ctoSurface === ctoSurface
+      && prev.ctoTurnChips === ctoTurnChips
+      && prev.doneTurnIds === doneTurnIds
+    ) {
+      const patchedRows = patchTailRow(prev.value.rows, tailGrowthInfo.nextTail);
+      if (patchedRows) {
+        const nextValue = { rows: patchedRows, byTurnEndKey: prev.value.byTurnEndKey };
+        scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnChips, doneTurnIds, value: nextValue };
+        return { ...nextValue, prevRows: prev.value.rows, isTailPatched: true };
+      }
+    }
+    const value = moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
       if (row.event.type === "work_log_group") {
-        const suppressed = ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey.get(row.key);
         return hasComputerUseEntries(row.event.entries)
           || hasScoutAskEntries(row.event.entries)
-          || (ctoSurface && drawsCtoChips(row.event.entries, suppressed));
+          || Boolean(ctoTurnChips?.byRowKey.has(row.key));
       }
       // The CTO re-sends the person's message after a fresh context or a model
       // switch, or runs an internal reaction action (e.g. 👍 approval / 👎 stop);
@@ -8010,32 +8293,61 @@ function AgentChatMessageListMain({
         && doneTurnIds.has(row.event.turnId)
       ) return false;
       return true;
-    }))),
-    [allGroupedRows, ctoSurface, ctoTurnTrackedSpawns, doneTurnIds],
-  );
+    })));
+    scheduledWorkCacheRef.current = { inputRows: allGroupedRows, ctoSurface, ctoTurnChips, doneTurnIds, value };
+    return { ...value, prevRows: prev?.value.rows ?? null, isTailPatched: false };
+  }, [allGroupedRows, allGroupedStage, ctoSurface, ctoTurnChips, doneTurnIds, tailGrowthInfo]);
   const scheduledWorkByTurnEndKey = scheduledWorkAtTurnEnd.byTurnEndKey;
-  const previousPresentedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
-  const presentedRows = useMemo(
+  const previousPresentedStageRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    turnEndLiveRowKeys: ReadonlySet<string>;
+    rows: readonly TranscriptGroupedEnvelope[];
+  } | null>(null);
+  const presentedStage = useMemo(
     // Consecutive same-kind subagent cards then join one side-by-side grid row
     // keyed by its first card (`groupSubagentCardGrids`). That runs here, on
     // the drawn rows and before the turn fold, so hidden rows never split a
     // run and the fold sees one kept row per grid. Consecutive background job
     // lines join one compact row the same way (`groupBackgroundJobRuns`).
     () => {
-      const previous = previousPresentedRowsRef.current;
+      const prev = previousPresentedStageRef.current;
+      const previous = prev?.rows ?? [];
+      if (
+        scheduledWorkAtTurnEnd.isTailPatched
+        && tailGrowthInfo.nextTail
+        && prev
+        && prev.inputRows === scheduledWorkAtTurnEnd.prevRows
+        && prev.turnEndLiveRowKeys === turnEndLiveRowKeys
+      ) {
+        const patched = patchTailRow(previous, tailGrowthInfo.nextTail);
+        if (patched) {
+          previousPresentedStageRef.current = { inputRows: scheduledWorkAtTurnEnd.rows, turnEndLiveRowKeys, rows: patched };
+          return { rows: patched, prevRows: previous, isTailPatched: true };
+        }
+      }
       const next = groupBackgroundJobRuns(groupSubagentCardGrids(mergeAdjacentActivityBundleRows(
         scheduledWorkAtTurnEnd.rows,
       ), previous), turnEndLiveRowKeys, previous);
-      previousPresentedRowsRef.current = next;
-      return next;
+      previousPresentedStageRef.current = { inputRows: scheduledWorkAtTurnEnd.rows, turnEndLiveRowKeys, rows: next };
+      return { rows: next, prevRows: prev?.rows ?? null, isTailPatched: false };
     },
-    [scheduledWorkAtTurnEnd, turnEndLiveRowKeys],
+    [scheduledWorkAtTurnEnd, tailGrowthInfo, turnEndLiveRowKeys],
   );
+  const presentedRows = presentedStage.rows;
   // Which scene rows the reader has answered: the message of theirs that
   // follows the row. Walked from the end so a row after the last user message
   // costs nothing, and equal contents keep one identity, so a streaming delta
   // never re-renders a scene.
+  const sceneAnswersCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   const sceneAnswers = useStableIdentity(useMemo(() => {
+    const prev = sceneAnswersCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      sceneAnswersCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
+    }
     const answers = new Map<string, string>();
     let nextUserText: string | null = null;
     for (let index = presentedRows.length - 1; index >= 0; index -= 1) {
@@ -8051,47 +8363,142 @@ function AgentChatMessageListMain({
         answers.set(row.sceneScopeKey, nextUserText);
       }
     }
+    sceneAnswersCacheRef.current = { inputRows: presentedRows, value: answers };
     return answers;
-  }, [presentedRows]), sameMapContents);
+  }, [presentedRows, presentedStage]), sameMapContents);
   // A card drawn inside a grid row answers to that row: jumps, highlights, and
   // event anchors that name the card land on its grid.
-  const subagentGridKeyByMemberKey = useMemo(
-    () => subagentCardGridKeyByMemberKey(presentedRows),
-    [presentedRows],
-  );
+  const subagentGridCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
+  const subagentGridKeyByMemberKey = useMemo(() => {
+    const prev = subagentGridCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      subagentGridCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
+    }
+    const next = subagentCardGridKeyByMemberKey(presentedRows);
+    subagentGridCacheRef.current = { inputRows: presentedRows, value: next };
+    return next;
+  }, [presentedRows, presentedStage]);
   const subagentGridKeyByMemberKeyRef = useRef(subagentGridKeyByMemberKey);
   subagentGridKeyByMemberKeyRef.current = subagentGridKeyByMemberKey;
   // Likewise a job line drawn inside a background-job group row.
   const backgroundJobGroupKeyByMemberKeyRef = useRef<Map<string, string>>(new Map());
-  backgroundJobGroupKeyByMemberKeyRef.current = useMemo(
-    () => deriveBackgroundJobGroupKeyByMemberKey(presentedRows),
-    [presentedRows],
-  );
+  const backgroundJobGroupCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
+  backgroundJobGroupKeyByMemberKeyRef.current = useMemo(() => {
+    const prev = backgroundJobGroupCacheRef.current;
+    if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+      backgroundJobGroupCacheRef.current = { inputRows: presentedRows, value: prev.value };
+      return prev.value;
+    }
+    const next = deriveBackgroundJobGroupKeyByMemberKey(presentedRows);
+    backgroundJobGroupCacheRef.current = { inputRows: presentedRows, value: next };
+    return next;
+  }, [presentedRows, presentedStage]);
   // ── Turn fold ──
   // A finished turn's intermediate work folds into one `Worked for …` row
   // (rules: shared/chatTurnFold.ts). Derived in one O(n) pass per rows
   // identity; the keep-visible decisions read the turn-end snapshots the
   // collapse pass recorded when each `done` arrived, so they never move later.
+  const turnFoldsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    collapseCacheState: typeof collapseCacheState;
+    ctoTurnChips: typeof ctoTurnChips;
+    value: ReturnType<typeof deriveChatTranscriptTurnFolds>;
+  } | null>(null);
   const turnFolds = useStableIdentity(
-    useMemo(
-      () => deriveChatTranscriptTurnFolds(
+    useMemo(() => {
+      const prev = turnFoldsCacheRef.current;
+      if (
+        presentedStage.isTailPatched
+        && prev
+        && prev.inputRows === presentedStage.prevRows
+        && prev.collapseCacheState === collapseCacheState
+        && prev.ctoTurnChips === ctoTurnChips
+      ) {
+        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
+        return prev.value;
+      }
+      const value = deriveChatTranscriptTurnFolds(
         presentedRows,
         readTurnEndSnapshots(collapseCacheState.cache.context),
         // The CTO's state chips stay visible under its fold: they are what
         // the turn changed, not how it got there.
         // An ask's handoff card stays too: it is where its answer lands.
         (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
-          || (ctoSurface && keepCtoChipRowsVisible(row, ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey)),
-      ),
-      [collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, presentedRows],
-    ),
+          || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
+      );
+      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
+      return value;
+    }, [collapseCacheState, ctoTurnChips, presentedRows, presentedStage]),
     sameTurnFolds,
   );
   // Copy turn follows the readable transcript: prose hidden inside a closed
   // turn fold is omitted. Per-message copy remains available on any text row
   // that the reader reveals by opening the fold.
   const previousAssistantTurnCopyRef = useRef<Map<string, AssistantTurnCopyInfo>>(new Map());
+  const assistantTurnCopyStateRef = useRef<{
+    inputRows: readonly TranscriptRenderEnvelope[];
+    compactOnlyTurnIds: Set<string>;
+    turnFolds: typeof turnFolds;
+    hiddenTextRowKeys: Set<string>;
+    result: {
+      assistantTurnCopyByTurnId: Map<string, AssistantTurnCopyInfo>;
+      interimTextRowKeys: Set<string>;
+      turnEndTextRowKeys: Set<string>;
+    };
+  } | null>(null);
   const { assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys } = useMemo(() => {
+    const prevState = assistantTurnCopyStateRef.current;
+    if (
+      tailGrowthInfo.isTailOnly
+      && tailGrowthInfo.prevTail
+      && tailGrowthInfo.nextTail
+      && prevState
+      && prevState.inputRows === tailGrowthInfo.prevRows
+      && prevState.compactOnlyTurnIds === compactOnlyTurnIds
+      && prevState.turnFolds === turnFolds
+    ) {
+      const nextTail = tailGrowthInfo.nextTail;
+      const prevTail = tailGrowthInfo.prevTail;
+      const prevTailEvent = prevTail.event;
+      const nextTailEvent = nextTail.event;
+      if (prevTailEvent.type === "text" && nextTailEvent.type === "text") {
+        const turnId = nextTailEvent.turnId ?? null;
+        if (!turnId || prevState.hiddenTextRowKeys.has(nextTail.key)) {
+          assistantTurnCopyStateRef.current = { ...prevState, inputRows: rows };
+          return prevState.result;
+        }
+        const existing = prevState.result.assistantTurnCopyByTurnId.get(turnId);
+        if (
+          existing
+          && existing.lastTextEventKey === nextTail.key
+          && existing.text.endsWith(prevTailEvent.text)
+        ) {
+          const prefixLen = existing.text.length - prevTailEvent.text.length;
+          const nextText = existing.text.slice(0, prefixLen) + nextTailEvent.text;
+          const byTurnId = new Map(prevState.result.assistantTurnCopyByTurnId);
+          byTurnId.set(turnId, {
+            text: nextText,
+            lastTextEventKey: nextTail.key,
+            textEventCount: existing.textEventCount,
+          });
+          previousAssistantTurnCopyRef.current = byTurnId;
+          const nextResult = {
+            assistantTurnCopyByTurnId: byTurnId,
+            interimTextRowKeys: prevState.result.interimTextRowKeys,
+            turnEndTextRowKeys: prevState.result.turnEndTextRowKeys,
+          };
+          assistantTurnCopyStateRef.current = { ...prevState, inputRows: rows, result: nextResult };
+          return nextResult;
+        }
+      }
+    }
     const previous = previousAssistantTurnCopyRef.current;
     const hiddenTextRowKeys = new Set<string>();
     for (const fold of turnFolds) {
@@ -8125,13 +8532,28 @@ function AgentChatMessageListMain({
       if (last && last !== row.key) interim.add(row.key);
       else if (last && turnId && endedTurnIds.has(turnId)) turnEnd.add(row.key);
     }
-    return { assistantTurnCopyByTurnId: byTurnId, interimTextRowKeys: interim, turnEndTextRowKeys: turnEnd };
-  }, [compactOnlyTurnIds, rows, turnFolds]);
+    const result = { assistantTurnCopyByTurnId: byTurnId, interimTextRowKeys: interim, turnEndTextRowKeys: turnEnd };
+    assistantTurnCopyStateRef.current = { inputRows: rows, compactOnlyTurnIds, turnFolds, hiddenTextRowKeys, result };
+    return result;
+  }, [compactOnlyTurnIds, rows, tailGrowthInfo, turnFolds]);
   // Unfolded row keys: the logical order jumps, the fork divider, the "N new"
   // count, and the measured-height cache work in. Stable across pure content
   // deltas, like `groupedRowKeys` below.
+  const presentedRowKeysCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: string[];
+  } | null>(null);
   const presentedRowKeys = useStableIdentity(
-    useMemo(() => presentedRows.map((row) => row.key), [presentedRows]),
+    useMemo(() => {
+      const prev = presentedRowKeysCacheRef.current;
+      if (presentedStage.isTailPatched && prev && prev.inputRows === presentedStage.prevRows) {
+        presentedRowKeysCacheRef.current = { inputRows: presentedRows, value: prev.value };
+        return prev.value;
+      }
+      const next = presentedRows.map((row) => row.key);
+      presentedRowKeysCacheRef.current = { inputRows: presentedRows, value: next };
+      return next;
+    }, [presentedRows, presentedStage]),
     sameKeyList,
   );
   const {
@@ -8237,30 +8659,13 @@ function AgentChatMessageListMain({
   // A stop receipt auto-collapses once its queued messages have run — best-effort:
   // once a *later* turn (different turnId, i.e. the next turn) completes. The
   // interrupted turn's own `done` does not count.
-  const staleInterruptReceipts = useStableIdentity(useMemo(() => {
-    const stale = new Set<string>();
-    const pending: { identity: string; turnId: string | undefined; donesAfter: number }[] = [];
-    for (const envelope of events) {
-      const evt = envelope.event;
-      if (evt.type === "interrupt_receipt") {
-        pending.push({ identity: interruptReceiptIdentity(evt), turnId: evt.turnId, donesAfter: 0 });
-      } else if (evt.type === "done") {
-        for (const p of pending) {
-          if (stale.has(p.identity)) continue;
-          if (p.turnId && evt.turnId && evt.turnId !== p.turnId) {
-            stale.add(p.identity);
-          } else if (p.turnId && evt.turnId === p.turnId) {
-            // Interrupted turn's own done — wait for the next turn.
-          } else {
-            // Missing turnId on either side: fall back to "second done after".
-            p.donesAfter += 1;
-            if (p.donesAfter >= 2) stale.add(p.identity);
-          }
-        }
-      }
-    }
-    return stale;
-  }, [events]), sameSetContents);
+  const staleInterruptReceipts = useStableIdentity(
+    useMemo(
+      () => deriveStaleInterruptReceiptsIncremental(events, interruptReceiptIdentity),
+      [events],
+    ),
+    sameSetContents,
+  );
   // What decides that a row draws nothing (`transcriptEventDrawsNothing`):
   // `renderEvent` and the Thought-run merge read the same answer.
   const rowDrawContext = useMemo<TranscriptRowDrawContext>(
@@ -8277,7 +8682,7 @@ function AgentChatMessageListMain({
    * grows the live turn, so only that turn is joined and read again.
    */
   const citedIdsByTurnRef = useRef(new Map<string, { pieces: number; chars: number; ids: string[] }>());
-  const answerCitedProofIds = useMemo(() => {
+  const answerCitedProofIds = useStableIdentity(useMemo(() => {
     if (!proofArtifacts.length) return EMPTY_PROOF_IDS;
     const piecesByTurn = new Map<string, string[]>();
     for (const envelope of events) {
@@ -8302,11 +8707,20 @@ function AgentChatMessageListMain({
     }
     citedIdsByTurnRef.current = next;
     return cited.size ? cited : EMPTY_PROOF_IDS;
-  }, [events, proofArtifacts.length]);
+  }, [events, proofArtifacts.length]), sameSetContents);
 
   // Proof a "Filed proof" row already shows under its line. While the turn
   // runs, the inline "N proof filed" line skips it; the turn-end count keeps it.
+  const actionShownProofIdsCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: ReadonlySet<string>;
+  } | null>(null);
   const actionShownProofIds = useMemo(() => {
+    const prev = actionShownProofIdsCacheRef.current;
+    if (allGroupedStage.isTailPatched && prev && prev.inputRows === allGroupedStage.prevRows) {
+      actionShownProofIdsCacheRef.current = { inputRows: allGroupedRows, value: prev.value };
+      return prev.value;
+    }
     let ids: Set<string> | null = null;
     for (const env of allGroupedRows) {
       if (env.event.type !== "work_log_group") continue;
@@ -8314,8 +8728,10 @@ function AgentChatMessageListMain({
         for (const id of computerUseShownProofIds(summary)) (ids ??= new Set()).add(id);
       }
     }
-    return ids ?? EMPTY_PROOF_IDS;
-  }, [allGroupedRows]);
+    const result = ids ?? EMPTY_PROOF_IDS;
+    actionShownProofIdsCacheRef.current = { inputRows: allGroupedRows, value: result };
+    return result;
+  }, [allGroupedRows, allGroupedStage]);
 
   /**
    * Proof captured during each turn, keyed by the turn's `done` row, for its
@@ -8324,11 +8740,50 @@ function AgentChatMessageListMain({
    * turn anchors on the row it follows. Bucketing is by wall clock because
    * artifacts carry `createdAt`, not turnId.
    */
+  const turnProofTimelineCacheRef = useRef<{
+    allGroupedRows: readonly TranscriptGroupedEnvelope[];
+    presentedRows: readonly TranscriptGroupedEnvelope[];
+    hasOlderHistory: boolean | undefined;
+    proofArtifacts: typeof proofArtifacts;
+    answerCitedProofIds: ReadonlySet<string>;
+    actionShownProofIds: ReadonlySet<string>;
+    value: {
+      byDoneRowKey: Map<string, ComputerUseArtifactView[]>;
+      inlineByRowKey: Map<string, ComputerUseArtifactView[]>;
+      unanchored: ComputerUseArtifactView[];
+    };
+  } | null>(null);
   const turnProofTimeline = useMemo(() => {
+    const prev = turnProofTimelineCacheRef.current;
+    if (
+      allGroupedStage.isTailPatched
+      && presentedStage.isTailPatched
+      && prev
+      && prev.allGroupedRows === allGroupedStage.prevRows
+      && prev.presentedRows === presentedStage.prevRows
+      && prev.hasOlderHistory === hasOlderHistory
+      && prev.proofArtifacts === proofArtifacts
+      && (proofArtifacts.length === 0 || tailGrowthInfo.prevTail?.timestamp === tailGrowthInfo.nextTail?.timestamp)
+      && prev.answerCitedProofIds === answerCitedProofIds
+      && prev.actionShownProofIds === actionShownProofIds
+    ) {
+      turnProofTimelineCacheRef.current = {
+        allGroupedRows,
+        presentedRows,
+        hasOlderHistory,
+        proofArtifacts,
+        answerCitedProofIds,
+        actionShownProofIds,
+        value: prev.value,
+      };
+      return prev.value;
+    }
     const byDoneRowKey = new Map<string, ComputerUseArtifactView[]>();
     const inlineByRowKey = new Map<string, ComputerUseArtifactView[]>();
     if (!proofArtifacts.length) {
-      return { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
+      const value = { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      return value;
     }
     const stamped = proofArtifacts
       .filter((artifact) => !answerCitedProofIds.has(artifact.id))
@@ -8336,20 +8791,24 @@ function AgentChatMessageListMain({
       .filter((entry) => Number.isFinite(entry.at))
       .sort((left, right) => left.at - right.at);
     if (!stamped.length) {
-      return { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
+      const value = { byDoneRowKey, inlineByRowKey, unanchored: EMPTY_PROOF_ARTIFACTS };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      return value;
     }
     const loadedTranscriptStart = allGroupedRows.reduce((earliest, env) => {
       const at = Date.parse(env.timestamp);
       return Number.isFinite(at) ? Math.min(earliest, at) : earliest;
     }, Number.POSITIVE_INFINITY);
     if (!Number.isFinite(loadedTranscriptStart)) {
-      return {
+      const value = {
         byDoneRowKey,
         inlineByRowKey,
         // With no loaded rows, an older page means this is not the transcript
         // boundary. Do not pull unknown historic proof into the visible tail.
         unanchored: hasOlderHistory ? EMPTY_PROOF_ARTIFACTS : stamped.map((entry) => entry.artifact),
       };
+      turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+      return value;
     }
     const visibleStamped = stamped.filter((entry) => entry.at >= loadedTranscriptStart);
     const assignedIds = new Set<string>();
@@ -8400,12 +8859,14 @@ function AgentChatMessageListMain({
       inlineByRowKey.set(anchorKey, existing);
     }
 
-    return {
+    const value = {
       byDoneRowKey,
       inlineByRowKey,
       unanchored,
     };
-  }, [allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds]);
+    turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, presentedRows, presentedStage, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, tailGrowthInfo]);
   const turnProofByRowKey = turnProofTimeline.byDoneRowKey;
   // Sources the agent used per turn: the turn-end chip and the fold count.
   // A turn's list keeps its identity while its sources are unchanged, so a
@@ -8429,7 +8890,65 @@ function AgentChatMessageListMain({
   // minimap, jumps — works on this list, so a folded row is simply not a row
   // until revealed, and a merged Thought member answers to its merged row.
   const previousDrawnSubagentGridRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
-  const groupedRows = useMemo(() => {
+  const groupedRowsDepsRef = useRef<{
+    presentedRows: readonly TranscriptGroupedEnvelope[];
+    outputRows: readonly TranscriptGroupedEnvelope[];
+    structureRows: readonly TranscriptGroupedEnvelope[];
+    activeTurnId: string | null;
+    checkpointDiffTurnIds: Set<string>;
+    ctoSurface: boolean;
+    foldedTurnEndKeys: Set<string>;
+    openTurnFolds: ReadonlySet<string>;
+    rowDrawContext: TranscriptRowDrawContext;
+    scheduledWorkByTurnEndKey: typeof scheduledWorkByTurnEndKey;
+    sessionEnded: boolean | undefined;
+    transcriptToolActivity: typeof transcriptToolActivity;
+    turnProofByRowKey: typeof turnProofByRowKey;
+    turnProofTimeline: typeof turnProofTimeline;
+    turnSourcesByTurnId: typeof turnSourcesByTurnId;
+    showStreamingIndicator: boolean | undefined;
+    turnFolds: typeof turnFolds;
+    unreadSince: { sinceMs: number; openedAtMs: number } | null | undefined;
+    wakeChainByAnchorKey: typeof wakeChainByAnchorKey;
+    wakeChains: typeof wakeChains;
+    wakeTurnFoldIdByTurnEndKey: typeof wakeTurnFoldIdByTurnEndKey;
+    wakeTurnIds: typeof wakeTurnIds;
+  } | null>(null);
+  const groupedStage = useMemo(() => {
+    const prevDeps = groupedRowsDepsRef.current;
+    if (
+      presentedStage.isTailPatched
+      && tailGrowthInfo.nextTail
+      && prevDeps
+      && prevDeps.presentedRows === presentedStage.prevRows
+      && prevDeps.activeTurnId === activeTurnId
+      && prevDeps.checkpointDiffTurnIds === checkpointDiffTurnIds
+      && prevDeps.ctoSurface === ctoSurface
+      && prevDeps.foldedTurnEndKeys === foldedTurnEndKeys
+      && prevDeps.openTurnFolds === openTurnFolds
+      && prevDeps.rowDrawContext === rowDrawContext
+      && prevDeps.scheduledWorkByTurnEndKey === scheduledWorkByTurnEndKey
+      && prevDeps.sessionEnded === sessionEnded
+      && prevDeps.transcriptToolActivity === transcriptToolActivity
+      && prevDeps.turnProofByRowKey === turnProofByRowKey
+      && prevDeps.turnProofTimeline === turnProofTimeline
+      && prevDeps.turnSourcesByTurnId === turnSourcesByTurnId
+      && prevDeps.showStreamingIndicator === showStreamingIndicator
+      && prevDeps.turnFolds === turnFolds
+      && prevDeps.unreadSince === unreadSince
+      && (unreadSince == null || tailGrowthInfo.prevTail?.timestamp === tailGrowthInfo.nextTail?.timestamp)
+      && prevDeps.wakeChainByAnchorKey === wakeChainByAnchorKey
+      && prevDeps.wakeChains === wakeChains
+      && prevDeps.wakeTurnFoldIdByTurnEndKey === wakeTurnFoldIdByTurnEndKey
+      && prevDeps.wakeTurnIds === wakeTurnIds
+    ) {
+      const patched = patchTailRow(prevDeps.outputRows, tailGrowthInfo.nextTail);
+      if (patched) {
+        previousDrawnSubagentGridRowsRef.current = patched;
+        groupedRowsDepsRef.current = { ...prevDeps, presentedRows, outputRows: patched };
+        return { rows: patched, structureRows: prevDeps.structureRows, prevRows: prevDeps.outputRows, isTailPatched: true };
+      }
+    }
     const turnFolded = applyChatTranscriptTurnFolds(
       presentedRows,
       turnFolds,
@@ -8494,26 +9013,84 @@ function AgentChatMessageListMain({
     // non-drawing row filters so a parallel spawn never splits into 2 + 1 rows.
     const regrouped = groupSubagentCardGrids(filtered, previousDrawnSubagentGridRowsRef.current);
     previousDrawnSubagentGridRowsRef.current = regrouped;
-    return regrouped;
-  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+    groupedRowsDepsRef.current = {
+      presentedRows,
+      outputRows: regrouped,
+      structureRows: regrouped,
+      activeTurnId,
+      checkpointDiffTurnIds,
+      ctoSurface,
+      foldedTurnEndKeys,
+      openTurnFolds,
+      rowDrawContext,
+      scheduledWorkByTurnEndKey,
+      sessionEnded,
+      transcriptToolActivity,
+      turnProofByRowKey,
+      turnProofTimeline,
+      turnSourcesByTurnId,
+      showStreamingIndicator,
+      turnFolds,
+      unreadSince,
+      wakeChainByAnchorKey,
+      wakeChains,
+      wakeTurnFoldIdByTurnEndKey,
+      wakeTurnIds,
+    };
+    return { rows: regrouped, structureRows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
+  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+  const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
   // can still reveal their fold) with post-fold mappings (covers grids merged
   // after folds/filters).
+  const effectiveSubagentGridCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    pre: Map<string, string>;
+    value: Map<string, string>;
+  } | null>(null);
   const effectiveSubagentGridKeyByMemberKey = useMemo(() => {
+    const prev = effectiveSubagentGridCacheRef.current;
+    if (
+      groupedStage.isTailPatched
+      && prev
+      && prev.inputRows === groupedStage.prevRows
+      && prev.pre === subagentGridKeyByMemberKey
+    ) {
+      effectiveSubagentGridCacheRef.current = { inputRows: groupedRows, pre: subagentGridKeyByMemberKey, value: prev.value };
+      return prev.value;
+    }
     const drawn = subagentCardGridKeyByMemberKey(groupedRows);
-    if (drawn.size === 0) return subagentGridKeyByMemberKey;
-    if (subagentGridKeyByMemberKey.size === 0) return drawn;
-    const merged = new Map(subagentGridKeyByMemberKey);
-    for (const [memberKey, gridKey] of drawn) merged.set(memberKey, gridKey);
-    return merged;
-  }, [groupedRows, subagentGridKeyByMemberKey]);
+    let value: Map<string, string>;
+    if (drawn.size === 0) value = subagentGridKeyByMemberKey;
+    else if (subagentGridKeyByMemberKey.size === 0) value = drawn;
+    else {
+      const merged = new Map(subagentGridKeyByMemberKey);
+      for (const [memberKey, gridKey] of drawn) merged.set(memberKey, gridKey);
+      value = merged;
+    }
+    effectiveSubagentGridCacheRef.current = { inputRows: groupedRows, pre: subagentGridKeyByMemberKey, value };
+    return value;
+  }, [groupedRows, groupedStage, subagentGridKeyByMemberKey]);
   subagentGridKeyByMemberKeyRef.current = effectiveSubagentGridKeyByMemberKey;
   // A Thought row merged into the row before it answers to that row: jumps,
   // highlights, event anchors, inline proof, and scroll-memory anchors that
   // name it land on the merged row.
   const thoughtRunKeyByMemberKeyRef = useRef<Map<string, string>>(new Map());
+  const thoughtRunCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    value: Map<string, string>;
+  } | null>(null);
   const thoughtRunKeyByMember = useStableIdentity(
-    useMemo(() => thoughtRunKeyByMemberKey(groupedRows), [groupedRows]),
+    useMemo(() => {
+      const prev = thoughtRunCacheRef.current;
+      if (groupedStage.isTailPatched && prev && prev.inputRows === groupedStage.prevRows) {
+        thoughtRunCacheRef.current = { inputRows: groupedRows, value: prev.value };
+        return prev.value;
+      }
+      const next = thoughtRunKeyByMemberKey(groupedRows);
+      thoughtRunCacheRef.current = { inputRows: groupedRows, value: next };
+      return next;
+    }, [groupedRows, groupedStage]),
     sameMapContents,
   );
   thoughtRunKeyByMemberKeyRef.current = thoughtRunKeyByMember;
@@ -8584,7 +9161,7 @@ function AgentChatMessageListMain({
   }, [rowEntranceGate, rowEntranceOpeningRows]);
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
-  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedRows, [
+  const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedStage.structureRows, [
     effectiveSubagentGridKeyByMemberKey,
     backgroundJobGroupKeyByMemberKey,
     answerKeyByDuplicateKey,
@@ -8595,7 +9172,7 @@ function AgentChatMessageListMain({
     backgroundJobGroupKeyByMemberKey,
     effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
-    groupedRows,
+    groupedStage.structureRows,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -8603,6 +9180,8 @@ function AgentChatMessageListMain({
   // Mirrored for the render-free paths (scroll handler, unmount snapshot) that
   // must not re-subscribe every time the transcript grows.
   const groupedRowKeysRef = useRef<readonly string[]>(groupedRowKeys);
+  /** The rows of those keys. */
+  const groupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>(groupedRows);
   // The approval rows ahead of every other row: the unanswered cards a trim
   // keeps ahead of the window (`retainUnresolvedApprovalRequests`). Read for
   // the rows on screen before this render's change, like the keys above.
@@ -8643,6 +9222,10 @@ function AgentChatMessageListMain({
     presented: readonly string[];
     widthStep: number;
   } | null>(null);
+  // The estimates this render replaces, when the column width moved a step: the
+  // rows above the reader all get new heights in one commit (see the list
+  // anchor capture below).
+  let replacedEstimates: ReadonlyMap<string, number> | null = null;
   if (
     lastEstimateSourcesRef.current?.grouped !== groupedRowKeys
     || lastEstimateSourcesRef.current?.presented !== presentedRowKeys
@@ -8650,7 +9233,8 @@ function AgentChatMessageListMain({
   ) {
     const estimates = rowEstimatesRef.current;
     if (estimates.widthStep !== estimateWidthStep) {
-      estimates.byKey.clear();
+      if (estimates.byKey.size > 0) replacedEstimates = estimates.byKey;
+      estimates.byKey = new Map();
       estimates.widthStep = estimateWidthStep;
     }
     for (const list of [presentedRows, groupedRows]) {
@@ -8738,7 +9322,12 @@ function AgentChatMessageListMain({
   // they are. Read here, before the commit replaces the DOM; applied by the
   // list anchor layout effect. Stands down for the paths that place the view
   // themselves: bottom-follow, a fold change, a jump, a restore.
-  if (groupedRowKeysRef.current !== groupedRowKeys) {
+  //
+  // New estimates for the same rows need it as much: opening the tools pane
+  // narrows the column, every unmeasured row above the reader is estimated
+  // taller, and the window drawn at the old scrollTop held rows from many turns
+  // earlier.
+  if (groupedRowKeysRef.current !== groupedRowKeys || replacedEstimates) {
     const container = scrollRef.current;
     if (
       container
@@ -8759,6 +9348,9 @@ function AgentChatMessageListMain({
         .slice(0, 4);
       if (visible.length) {
         const previousKeys = groupedRowKeysRef.current;
+        const previousHeightForKey = (key: string | undefined): number => (
+          (key && !measuredHeights.current.has(key) ? replacedEstimates?.get(key) : undefined) ?? heightForKey(key)
+        );
         let model: PendingListAnchor["model"] = null;
         let windowScrollTop: number | null = null;
         for (const row of visible) {
@@ -8767,7 +9359,7 @@ function AgentChatMessageListMain({
           if (nextIndex < 0) continue;
           const previousOffset = computeRowStartOffsets(
             previousIndex + 1,
-            (index) => heightForKey(previousKeys[index]),
+            (index) => previousHeightForKey(previousKeys[index]),
             timelineRowGapPx,
           )[previousIndex]!;
           const nextOffset = computeRowStartOffsets(
@@ -8784,6 +9376,7 @@ function AgentChatMessageListMain({
     }
   }
   groupedRowKeysRef.current = groupedRowKeys;
+  groupedRowsRef.current = groupedRows;
   leadingApprovalRowKeysRef.current = leadingApprovalRowKeys;
   // The fork divider belongs between two LOGICAL rows. When its row is hidden in
   // a closed fold it draws on that fold's row instead: the fold row takes the
@@ -8847,27 +9440,21 @@ function AgentChatMessageListMain({
   // A subagent's answer the person already sent on to the main agent: its
   // notice row no longer offers the send (it reads the transcript, so a reload
   // or another device agrees).
-  const sentSubagentAnswers = useStableIdentity(useMemo(() => {
-    const offered = new Set<string>();
-    for (const { event } of events) {
-      if (event.type === "system_notice" && event.status === SUBAGENT_ANSWER_UNSENT_NOTICE_STATUS && typeof event.detail === "string") {
-        offered.add(event.detail);
-      }
-    }
-    if (!offered.size) return EMPTY_STRING_SET;
-    const sent = new Set<string>();
-    for (const { event } of events) {
-      if (event.type === "user_message" && offered.has(event.text)) sent.add(event.text);
-    }
-    return sent;
-  }, [events]), sameSetContents);
+  const sentSubagentAnswers = useStableIdentity(
+    useMemo(
+      () => deriveSentSubagentAnswersIncremental(events, SUBAGENT_ANSWER_UNSENT_NOTICE_STATUS, EMPTY_STRING_SET),
+      [events],
+    ),
+    sameSetContents,
+  );
 
-  const settledQueueRecoveryIds = useStableIdentity(useMemo(() => new Set(
-    events.flatMap(({ event }) =>
-      event.type === "queue_recovery" && event.state !== "available"
-        ? [event.recoveryId]
-        : []),
-  ), [events]), sameSetContents);
+  const settledQueueRecoveryIds = useStableIdentity(
+    useMemo(
+      () => deriveSettledQueueRecoveryIdsIncremental(events, EMPTY_STRING_SET),
+      [events],
+    ),
+    sameSetContents,
+  );
 
   const locationLaneId = typeof (location.state as { laneId?: unknown } | null)?.laneId === "string"
     ? (location.state as { laneId: string }).laneId
@@ -8896,10 +9483,26 @@ function AgentChatMessageListMain({
   }, [events]);
   // Per-turn worked-for duration, keyed by grouped-row index, derived from the
   // universal `done` event (runtime-agnostic — no reliance on turnId).
-  const turnEndDurationByRowKey = useMemo(
-    () => deriveTurnEndDurations(allGroupedRows, turnStartedAtMs),
-    [allGroupedRows, turnStartedAtMs],
-  );
+  const turnEndDurationCacheRef = useRef<{
+    inputRows: readonly TranscriptGroupedEnvelope[];
+    turnStartedAtMs: ReadonlyMap<string, number>;
+    value: ReturnType<typeof deriveTurnEndDurations>;
+  } | null>(null);
+  const turnEndDurationByRowKey = useMemo(() => {
+    const prev = turnEndDurationCacheRef.current;
+    if (
+      allGroupedStage.isTailPatched
+      && prev
+      && prev.inputRows === allGroupedStage.prevRows
+      && prev.turnStartedAtMs === turnStartedAtMs
+    ) {
+      turnEndDurationCacheRef.current = { inputRows: allGroupedRows, turnStartedAtMs, value: prev.value };
+      return prev.value;
+    }
+    const value = deriveTurnEndDurations(allGroupedRows, turnStartedAtMs);
+    turnEndDurationCacheRef.current = { inputRows: allGroupedRows, turnStartedAtMs, value };
+    return value;
+  }, [allGroupedRows, allGroupedStage, turnStartedAtMs]);
 
   // Proof stays visible when its row folds: it draws on the fold row.
   // Likewise proof anchored on a Thought row that merged into the one before it
@@ -8991,6 +9594,8 @@ function AgentChatMessageListMain({
     const el = contentWrapperRef.current;
     if (!el || isInParkedSurface(el)) return;
     const width = Math.max(el.clientWidth, toLayoutPx(el.getBoundingClientRect().width));
+    // No box (the tools pane covers the chat at full size) is not a new width.
+    if (width <= 0) return;
     setColumnWidthPx((current) => (movedByAPixel(current, width) ? width : current));
   }, []);
 
@@ -9127,9 +9732,10 @@ function AgentChatMessageListMain({
     }
     let skippedWhileParked = false;
     let unparkFrame = 0;
+    let lastReflowWidth = wrapper.clientWidth;
     const applyContentResize = () => {
-      // One observation, two consumers: bottom-follow and the minimap's gutter
-      // maths. The rail costs no extra observer, and the width setter has a 1px
+      // One observation, three consumers: bottom-follow, the reader's place and
+      // the minimap's gutter maths. The rail costs no extra observer, and the width setter has a 1px
       // deadband so streaming height churn never re-renders for it.
       measureContentColumnWidth();
       // Layout is current in an observer callback, so the pin reads the new
@@ -9138,6 +9744,10 @@ function AgentChatMessageListMain({
       // streamed update a frame late and kept two more frames running after it.
       const el = scrollRef.current;
       if (stickToBottomRef.current && el) pinScrollToBottomNow(el);
+      const width = wrapper.clientWidth;
+      if (width <= 0 || !movedByAPixel(lastReflowWidth, width)) return;
+      lastReflowWidth = width;
+      if (el && !stickToBottomRef.current) holdReaderThroughReflowRef.current?.(el);
     };
     const ro = new ResizeObserver(() => {
       if (isInParkedSurface(wrapper)) {
@@ -9245,10 +9855,40 @@ function AgentChatMessageListMain({
     olderHistoryError,
   ]);
 
-  // Decided on the unfolded row count: a fold closing (or opening) must never
-  // flip the list between the plain and virtualized render paths, which would
-  // remount every row and drop its measured height.
-  const shouldVirtualize = presentedRows.length >= VIRTUALIZATION_THRESHOLD;
+  // Decided on the unfolded row count or character volume, latched sticky per
+  // mounted session key: a fold closing (or opening) or transient edit must
+  // never flip the list between the plain and virtualized render paths, which
+  // would remount every row and drop its measured height.
+  const reachesVirtualizationThreshold = useMemo(() => {
+    if (presentedRows.length >= VIRTUALIZATION_THRESHOLD) return true;
+    let totalChars = 0;
+    for (let i = 0; i < presentedRows.length; i += 1) {
+      const ev = presentedRows[i].event;
+      if (ev.type === "text" || ev.type === "user_message" || ev.type === "reasoning") {
+        totalChars += ev.text.length;
+      } else if ("entries" in ev && Array.isArray(ev.entries)) {
+        totalChars += ev.entries.length * 160;
+      } else if ("items" in ev && Array.isArray(ev.items)) {
+        totalChars += ev.items.length * 160;
+      }
+      if (totalChars >= VIRTUALIZATION_CHAR_THRESHOLD) return true;
+    }
+    return false;
+  }, [presentedRows]);
+  const stickyVirtualizedRef = useRef<{ key: string | null; virtualized: boolean }>({
+    key: resolvedScrollMemoryKey ?? null,
+    virtualized: false,
+  });
+  const currentVirtualizeKey = resolvedScrollMemoryKey ?? null;
+  if (stickyVirtualizedRef.current.key !== currentVirtualizeKey) {
+    stickyVirtualizedRef.current = {
+      key: currentVirtualizeKey,
+      virtualized: reachesVirtualizationThreshold,
+    };
+  } else if (reachesVirtualizationThreshold) {
+    stickyVirtualizedRef.current.virtualized = true;
+  }
+  const shouldVirtualize = stickyVirtualizedRef.current.virtualized;
   // A chat opening at its end paints only the rows on screen. The rest of
   // the overscan mounts in the commit after that paint. Rows
   // above the view are parsed, drawn and measured for a scroll that has not
@@ -9499,7 +10139,7 @@ function AgentChatMessageListMain({
       setReplyToUnavailableRowKey(null);
       setReplyToJumpPending({ targetKey, sourceRowKey });
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
       return;
     }
     flashReplyToUnavailable(sourceRowKey);
@@ -9531,7 +10171,7 @@ function AgentChatMessageListMain({
     if (!loadingOlderHistory) {
       replyToLoadPagesRef.current += 1;
       armOlderHistoryBackfill();
-      maybeRequestOlderHistory(0, "reader");
+      maybeRequestOlderHistory(0, "jump");
     }
   }, [
     armOlderHistoryBackfill,
@@ -9684,52 +10324,65 @@ function AgentChatMessageListMain({
     return byKey;
   }, [groupedRowKeys]);
   /**
-   * What the reader is looking at: an element at the top of the view, held
-   * with its offset in the content when scrolling settles. A row resizing
-   * moves the view by exactly how far that element moved, so growth above
-   * it (an image loading) keeps the reader in place and growth below it
-   * (streamed text) moves nothing. Valid only for the rows it was taken over
-   * and near where it was taken.
+   * What the reader is looking at, taken when scrolling settles and when they
+   * press something. A row resizing moves the view by exactly how far it moved,
+   * so growth above it (an image loading) keeps the reader in place and growth
+   * below it (streamed text) moves nothing.
    */
-  const readerAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number; keys: readonly string[] } | null>(null);
-  const captureReaderAnchor = useCallback(() => {
-    readerAnchorRef.current = null;
+  const readerAnchorRef = useRef<ReaderAnchor | null>(null);
+  const captureReaderAnchor = useCallback((pressed?: Element | null) => {
     const pane = scrollRef.current;
-    if (!pane || stickToBottomRef.current || isInParkedSurface(pane)) return;
-    const box = pane.getBoundingClientRect();
-    const column = contentWrapperRef.current?.getBoundingClientRect();
-    const x = column ? column.left + column.width / 2 : box.left + box.width / 2;
-    // The first element under the view's top smaller than the view: a block
-    // the reader is on, not the row or column that holds it.
-    for (const dy of [4, 40, 96, 180]) {
-      const hit = document.elementFromPoint(x, box.top + dy);
-      if (!hit || !pane.contains(hit) || !hit.closest("[data-chat-row-key]")) continue;
-      const rect = hit.getBoundingClientRect();
-      if (rect.height <= 0 || rect.height >= box.height) continue;
-      readerAnchorRef.current = {
-        el: hit,
-        // Rects are screen pixels under hosted-web zoom; scrollTop is layout pixels.
-        offset: toLayoutPx(rect.top - box.top) + pane.scrollTop,
-        scrollTop: pane.scrollTop,
-        keys: groupedRowKeysRef.current,
-      };
-      return;
-    }
+    readerAnchorRef.current = pane && !stickToBottomRef.current && !isInParkedSurface(pane)
+      ? readReaderAnchor({ pane, column: contentWrapperRef.current, keys: groupedRowKeysRef.current, pressed })
+      : null;
   }, []);
   /** How far the reader's anchor moved in the content since it was taken, or null when it no longer applies. */
   const takeReaderAnchorShift = useCallback((pane: HTMLElement): number | null => {
     const anchor = readerAnchorRef.current;
     if (
-      !anchor
-      || !anchor.el.isConnected
+      !anchor?.el?.isConnected
       || anchor.keys !== groupedRowKeysRef.current
       || Math.abs(pane.scrollTop - anchor.scrollTop) > pane.clientHeight / 2
     ) return null;
-    const offset = toLayoutPx(anchor.el.getBoundingClientRect().top - pane.getBoundingClientRect().top) + pane.scrollTop;
+    const offset = readerAnchorOffset(anchor, pane);
+    if (offset === null) return null;
     const shift = offset - anchor.offset;
     anchor.offset = offset;
     return shift;
   }, []);
+  /**
+   * The column got wider or narrower under a scrolled-up reader: text above
+   * them wraps to a new height, so put what they were on back where they saw
+   * it. Runs in the resize observer, before the reflowed frame paints.
+   */
+  holdReaderThroughReflowRef.current = (pane) => {
+    const anchor = readerAnchorRef.current;
+    if (!anchor || anchor.keys !== groupedRowKeysRef.current || pane.clientHeight <= 0) return;
+    if (scrollRestoreActiveRef.current || readerPointerHeldRef.current) return;
+    const offset = readerAnchorOffset(anchor, pane);
+    if (offset === null) return;
+    const target = Math.max(0, offset - anchor.viewTop);
+    if (movedByAPixel(pane.scrollTop, target)) setScrollTop(writeListScrollTop(pane, target));
+    if (anchor.el && !anchor.el.isConnected) {
+      captureReaderAnchor();
+      return;
+    }
+    anchor.offset = offset;
+    anchor.scrollTop = pane.scrollTop;
+  };
+  /** The rows changed and the view was put back: the anchor now belongs to the new rows. */
+  const rebaseReaderAnchor = useCallback((pane: HTMLElement) => {
+    const anchor = readerAnchorRef.current;
+    const offset = !anchor || anchor.el?.isConnected === false ? null : readerAnchorOffset(anchor, pane);
+    if (!anchor || offset === null) {
+      captureReaderAnchor();
+      return;
+    }
+    anchor.offset = offset;
+    anchor.scrollTop = pane.scrollTop;
+    anchor.viewTop = offset - pane.scrollTop;
+    anchor.keys = groupedRowKeysRef.current;
+  }, [captureReaderAnchor]);
 
   const handleMeasure = useCallback((key: string, height: number) => {
     const index = rowIndexByKey.get(key);
@@ -9914,7 +10567,8 @@ function AgentChatMessageListMain({
   // ── List anchoring ─────────────────────────────────────────────────────
   // When the row list changes under a reader who is scrolled up — an older
   // page prepended, a front trim, a snapshot merge, rows regrouped or removed
-  // above them — keep what they were looking at exactly where it was. The rows
+  // above them, or new height estimates after the column width changed — keep
+  // what they were looking at exactly where it was. The rows
   // on screen were read from the DOM before the commit (`pendingListAnchorRef`,
   // captured during render); here the first of them that is still mounted is
   // read again and scrollTop moves by exactly how far it moved. That is exact
@@ -9958,10 +10612,12 @@ function AgentChatMessageListMain({
       // Nothing moved on screen, but the window may have been sized from the
       // shifted model position; resync it with the real scrollTop.
       if (anchor.windowScrollTop !== null) setScrollTop(el.scrollTop);
-      return;
+    } else {
+      setScrollTop(writeListScrollTop(el, Math.max(0, el.scrollTop + shift)));
     }
-    setScrollTop(writeListScrollTop(el, Math.max(0, el.scrollTop + shift)));
-  }, [groupedRowKeys, measuredRowStartOffsets, pinScrollToBottomNow, writeListScrollTop]);
+    rebaseReaderAnchor(el);
+    // `estimateWidthStep`: new estimates move the rows above the reader too.
+  }, [groupedRowKeys, estimateWidthStep, measuredRowStartOffsets, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // Apply a pending fold anchor: move scrollTop by exactly how far the anchor
   // row moved, so the fold change reads as happening below/inside the reader's
@@ -9997,6 +10653,7 @@ function AgentChatMessageListMain({
     if (shift !== null && movedByAPixel(0, shift)) {
       setScrollTop(writeListScrollTop(el, el.scrollTop + shift));
     }
+    if (!stickToBottomRef.current) rebaseReaderAnchor(el);
     // Resume bottom-follow when the change left the view at the end: always
     // after a toggle that suspended it, and after a CLOSE even from a detached
     // view — closing can reveal the end without any scroll event. A turn
@@ -10014,7 +10671,7 @@ function AgentChatMessageListMain({
     } else if (pending.wasStuck) {
       markDetachAnchor();
     }
-  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow, writeListScrollTop]);
+  }, [groupedRowKeys, markDetachAnchor, measuredRowStartOffsets, onReturnToLatest, pinScrollToBottomNow, rebaseReaderAnchor, writeListScrollTop]);
 
   // ── Smart-hybrid scroll restore ────────────────────────────────────────
   // Pinned readers come back to the live tail (the bottom-stick path already
@@ -10252,6 +10909,27 @@ function AgentChatMessageListMain({
     };
   }, [resolvedScrollMemoryKey]);
 
+  /** One exact commit, reader anchor and scroll-memory read once scrolling has been quiet. */
+  const armScrollSettle = useCallback(() => {
+    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
+    scrollSettleTimerRef.current = setTimeout(() => {
+      scrollSettleTimerRef.current = null;
+      const settledScrollTop = lastScrollTopRef.current;
+      setScrollTop(settledScrollTop);
+      captureReaderAnchor();
+      // Refine scroll memory with an exact DOM read once scrolling settles.
+      const settledMemoryKey = resolvedScrollMemoryKeyRef.current;
+      const el = scrollRef.current;
+      if (settledMemoryKey && scrollRestoreSettledRef.current && !scrollRestoreActiveRef.current) {
+        rememberBoundedChatScrollMemory(
+          scrollMemorySnapshotByKeyRef.current,
+          settledMemoryKey,
+          captureScrollMemory(groupedRowKeysRef.current, stickToBottomRef.current, el, settledScrollTop),
+        );
+      }
+    }, SCROLL_SETTLE_COMMIT_MS);
+  }, [captureReaderAnchor, captureScrollMemory]);
+
   const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
     const target = event.currentTarget;
     const previousScrollTop = lastScrollTopRef.current;
@@ -10270,9 +10948,23 @@ function AgentChatMessageListMain({
       programmaticScrollTargetRef.current = null;
       lastScrollClientHeightRef.current = target.clientHeight;
       commitPinnedScrollTop(target.scrollTop);
+      // A jump or a restore took a scrolled-up reader somewhere the anchor does
+      // not describe; the list's own corrections keep it exact.
+      const anchor = readerAnchorRef.current;
+      if (
+        !stickToBottomRef.current
+        && (!anchor || movedByAPixel(anchor.offset - anchor.viewTop, target.scrollTop))
+      ) {
+        // An anchor from before the jump would undo it on the next reflow. A
+        // correction the list made itself wrote this scrollTop on its anchor.
+        if (anchor && movedByAPixel(anchor.scrollTop, target.scrollTop)) readerAnchorRef.current = null;
+        armScrollSettle();
+      }
       return;
     }
     programmaticScrollTargetRef.current = null;
+    // Until the scroll settles and the anchor is taken again, it moves with the view.
+    if (readerAnchorRef.current) readerAnchorRef.current.viewTop -= target.scrollTop - previousScrollTop;
     const nextClientHeight = target.clientHeight;
     const previousClientHeight = lastScrollClientHeightRef.current;
     lastScrollClientHeightRef.current = nextClientHeight;
@@ -10381,23 +11073,7 @@ function AgentChatMessageListMain({
     ) {
       setScrollTop(target.scrollTop);
     }
-    if (scrollSettleTimerRef.current) clearTimeout(scrollSettleTimerRef.current);
-    scrollSettleTimerRef.current = setTimeout(() => {
-      scrollSettleTimerRef.current = null;
-      const settledScrollTop = lastScrollTopRef.current;
-      setScrollTop(settledScrollTop);
-      captureReaderAnchor();
-      // Refine scroll memory with an exact DOM read once scrolling settles.
-      const settledMemoryKey = resolvedScrollMemoryKeyRef.current;
-      const el = scrollRef.current;
-      if (settledMemoryKey && scrollRestoreSettledRef.current && !scrollRestoreActiveRef.current) {
-        rememberBoundedChatScrollMemory(
-          scrollMemorySnapshotByKeyRef.current,
-          settledMemoryKey,
-          captureScrollMemory(groupedRowKeysRef.current, stickToBottomRef.current, el, settledScrollTop),
-        );
-      }
-    }, SCROLL_SETTLE_COMMIT_MS);
+    armScrollSettle();
     // The scroll memory follows the reader here rather than on a commit: this
     // scroll may never render, and a chat switch can land before the settle
     // commit. Use the cached height model (`skipDomRead`) during active
@@ -10422,7 +11098,7 @@ function AgentChatMessageListMain({
     // A scrollbar drag upward (wheel, keys and touch arm through the scroll direction).
     if (readerPointerHeldRef.current && target.scrollTop < previousScrollTop - 0.5) armOlderHistoryBackfill();
     maybeRequestOlderHistory(target.scrollTop, "reader");
-  }, [armOlderHistoryBackfill, captureReaderAnchor, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
+  }, [armOlderHistoryBackfill, armScrollSettle, captureScrollMemory, commitPinnedScrollTop, markDetachAnchor, maybeRequestNewerHistory, maybeRequestOlderHistory, onReturnToLatest, pinScrollToBottomNow, scrollToBottomSoon, sessionId]);
 
   /** The reader scrolled up (true) or down (false): starts or ends the re-pin hold. */
   const noteReaderScrollDirection = useCallback((up: boolean) => {
@@ -10459,6 +11135,7 @@ function AgentChatMessageListMain({
   const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     noteReaderScrollIntent();
     readerPointerHeldRef.current = true;
+    if (event.target instanceof Element) captureReaderAnchor(event.target);
     // A middle-click can start autoscroll, which moves the pane after the
     // button is up, until the next press, key or wheel. While it is armed, a
     // scroll down is the reader's.
@@ -10478,7 +11155,7 @@ function AgentChatMessageListMain({
     };
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
-  }, [noteReaderScrollIntent]);
+  }, [captureReaderAnchor, noteReaderScrollIntent]);
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!SCROLL_KEYS.has(event.key)) return;
@@ -10547,7 +11224,10 @@ function AgentChatMessageListMain({
     [groupedRowKeys, presentedRowKeys, turnFolds, detachAnchorRowKey],
   );
 
-  const groupedRowIndexByKey = useMemo(() => buildDrawnRowKeyIndex(groupedRows), [groupedRows]);
+  const groupedRowIndexByKey = useMemo(
+    () => buildDrawnRowKeyIndex(groupedStage.structureRows),
+    [groupedStage.structureRows],
+  );
   // Collected on the unfolded rows so a closed fold never drops an item (or a
   // reply preview) from the rail, then placed on the drawn rows: an item hidden
   // in a closed fold sits on the fold row and its jump opens the fold.
@@ -10723,7 +11403,11 @@ function AgentChatMessageListMain({
       && currentTurn != null
       && checkpointDiffTurnIds.has(currentTurn);
 
-    const rowTurnActive = Boolean(currentTurn && activeTurnId && currentTurn === activeTurnId) && !sessionEnded;
+    // A mirror or an old health event can itself be the last row naming a
+    // turn. Only the owning lifecycle can verify a quiet card's actions.
+    const rowTurnActive = envelope.event.type === "turn_health_card"
+      ? !sessionEnded && sessionTurnActive && currentTurn != null && currentTurn === quietTurnId
+      : Boolean(currentTurn && activeTurnId && currentTurn === activeTurnId) && !sessionEnded;
     const anchored = envelope.key === anchoredRowKey;
     const assistantTurnCopyText = envelope.event.type === "done" && envelope.event.turnId
       ? assistantTurnCopyByTurnId.get(envelope.event.turnId)?.text ?? null
@@ -10741,7 +11425,7 @@ function AgentChatMessageListMain({
     const showReplyTo = replyToShownRowKeys.has(envelope.key);
     const replyToLoading = Boolean(showReplyTo && replyToJumpPending?.sourceRowKey === envelope.key);
     const replyToUnavailable = Boolean(showReplyTo && replyToUnavailableRowKey === envelope.key);
-    const suppressedTrackedSessionIds = ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey.get(envelope.key);
+    const ctoChips = ctoTurnChips ? ctoChipsForDrawnRow(ctoTurnChips, envelope) : undefined;
     const trackedSpawnsBySessionId = ctoTurnTrackedSpawns?.trackedByRowKey.get(envelope.key);
     const foldedMessageOutcome = ctoStallNudgeOutcomes?.get(envelope.key) ?? null;
 
@@ -10776,6 +11460,7 @@ function AgentChatMessageListMain({
           onRetryCompaction={onRetryCompaction}
           latestCompactionKey={latestCompactionKey}
           onChooseProviderFailureModel={onChooseProviderFailureModel}
+          onSwitchFreeModel={onSwitchFreeModel}
           onRunUnprocessedMessage={onRunUnprocessedMessage}
           onEditUnprocessedMessage={onEditUnprocessedMessage}
           onDismissUnprocessedMessage={onDismissUnprocessedMessage}
@@ -10785,7 +11470,7 @@ function AgentChatMessageListMain({
           onJumpToReplyTarget={showReplyTo ? handleJumpToReplyTarget : undefined}
           replyToLoading={replyToLoading}
           replyToUnavailable={replyToUnavailable}
-          suppressedTrackedSessionIds={suppressedTrackedSessionIds}
+          ctoChips={ctoChips}
           trackedSpawnsBySessionId={trackedSpawnsBySessionId}
           foldedMessageOutcome={foldedMessageOutcome}
           surfaceMode={surfaceMode}
@@ -10866,6 +11551,7 @@ function AgentChatMessageListMain({
         onRetryCompaction={onRetryCompaction}
         latestCompactionKey={latestCompactionKey}
         onChooseProviderFailureModel={onChooseProviderFailureModel}
+        onSwitchFreeModel={onSwitchFreeModel}
         onRunUnprocessedMessage={onRunUnprocessedMessage}
         onEditUnprocessedMessage={onEditUnprocessedMessage}
         onDismissUnprocessedMessage={onDismissUnprocessedMessage}
@@ -10875,7 +11561,7 @@ function AgentChatMessageListMain({
         onJumpToReplyTarget={showReplyTo ? handleJumpToReplyTarget : undefined}
         replyToLoading={replyToLoading}
         replyToUnavailable={replyToUnavailable}
-        suppressedTrackedSessionIds={suppressedTrackedSessionIds}
+        ctoChips={ctoChips}
         trackedSpawnsBySessionId={trackedSpawnsBySessionId}
         foldedMessageOutcome={foldedMessageOutcome}
         surfaceMode={surfaceMode}
@@ -10927,7 +11613,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
@@ -10947,6 +11633,10 @@ function AgentChatMessageListMain({
   // The same indicator element, so a live turn that follows the wake takes it
   // over in place instead of a second one fading in.
   const wakingIndicator = !liveTurnIndicator && !sessionEnded && wakingSinceMs != null;
+  // A scout's first computer: its start waits on this line like a wake, and a
+  // start that failed reads like a failed turn. The chat's own wake line wins.
+  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator ? scoutStartOfPage?.waiting ?? null : null;
+  const scoutStartFailure = ctoSurface && !sessionEnded && !liveTurnIndicator && !wakingIndicator ? scoutStartOfPage?.failure ?? null : null;
   // Each line says what the send waits for now: the computer to wake, then
   // the agent to start (or to download), then what the turn does.
   const workingActivity = wakingIndicator
@@ -10962,7 +11652,7 @@ function AgentChatMessageListMain({
     wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries,
     { waking: wakingIndicator || Boolean(agentSetupWait), retrying: Boolean(activeProviderRetryActivity) },
   );
-  const streamingIndicator = liveTurnIndicator || wakingIndicator ? (
+  const streamingIndicator = liveTurnIndicator || wakingIndicator || scoutStart ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
       // Read when it mounts: shown with the chat it opened with, it does not fade in.
@@ -10972,9 +11662,9 @@ function AgentChatMessageListMain({
     >
       {ctoSurface ? (
         <CtoWorkingLine
-          activity={workingActivity}
-          startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
-          toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
+          activity={scoutStart?.label ?? workingActivity}
+          startedAt={scoutStart?.sinceMs ?? (wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs))}
+          toolEntries={scoutStart || wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           onNavigateSuggestion={handleNavigateSuggestion}
           onInsertDraft={onInsertDraft}
           onRevealChatTerminal={onRevealChatTerminal}
@@ -10994,6 +11684,14 @@ function AgentChatMessageListMain({
         />
       )}
     </motion.div>
+  ) : scoutStartFailure ? (
+    <div className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2">
+      <TurnFailureLine
+        presentation={{ title: "The computer didn't start", body: scoutStartFailure.reason }}
+        disabled={false}
+        onRetry={scoutStartFailure.retry}
+      />
+    </div>
   ) : null;
 
   // End-of-turn dividers now render inline at each `done` row (DoneTurnDivider),
@@ -11079,7 +11777,7 @@ function AgentChatMessageListMain({
               label="earlier"
               loading={loadingOlderHistory}
               error={olderHistoryError}
-              onRetry={onRetryOlderHistory}
+              onRetry={() => onRetryOlderHistory?.({ roomFrom: olderHistoryRoomFrom })}
               sentinelRef={olderHistorySentinelRef}
             />
           ) : null}

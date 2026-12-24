@@ -70,8 +70,10 @@
  *    mode, with per-session header isolation; SSE still bridges over stdio via
  *    `daex mcp stdio-bridge`). Client MCP servers load tools lazily through
  *    `call_mcp_tool` by default; DAEX passes `_meta.antigravity.eagerMcpServers`
- *    for its own internal lease servers (`daex-cto`). Terminals still use
- *    `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
+ *    only for compact servers (`daex-apps`), while `daex-cto` marks its hot
+ *    core with per-tool `_meta["antigravity/alwaysLoad"]: true` so its 155
+ *    tools never overflow agy's 20k-token customization budget. Terminals
+ *    still use `.agents/mcp_config.json` (`mcp/antigravityWorkspaceMcp.ts`).
  * 4. Session modes `default`, `accept-edits`, `plan`, and `auto` (1.5.4+,
  *    not for Gemini Enterprise accounts). There is no full-access mode: a
  *    Full access chat runs in `default` and ADE answers each request. A new
@@ -459,9 +461,9 @@ export const antigravityDialect = defineAcpDialect({
   // `_meta.antigravity.systemPrompt.append` (advertised in `initialize`).
   systemPromptMeta: (append) => ({ antigravity: { systemPrompt: { append } } }),
   // 1.5.26+ loads client MCP servers lazily via `call_mcp_tool` by default.
-  // Keep DAEX's own internal lease servers (such as `daex-cto` for scouts)
-  // eager so their tools are immediately visible while user/registry MCP
-  // servers benefit from lazy loading.
+  // Keep compact DAEX servers (such as `daex-apps`) eager while `daex-cto`
+  // uses per-tool `_meta["antigravity/alwaysLoad"]: true` and user/registry
+  // MCP servers benefit from lazy loading.
   eagerMcpServersMeta: (serverNames) => ({ antigravity: { eagerMcpServers: [...serverNames] } }),
   // 1.5.25+ attaches `_meta.antigravity.autoReview` on `session/request_permission`
   // when `auto` or `accept-edits` mode escalates a tool call to the user.
@@ -477,6 +479,12 @@ export const antigravityDialect = defineAcpDialect({
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,
+  // Before it opens a session agy asks Google for its flags, with no time
+  // limit. While Google's service has trouble (503s, calls left without an
+  // answer; seen 2026-12-23 on 1.5.32), one lost call hangs that process for
+  // good, and the next process gets its answer. A healthy open takes about
+  // 3 s, the first one on a small cloud computer 8 s.
+  sessionOpenTriesMs: [20_000, 20_000, 20_000, 60_000],
   // agy saves every session as a conversation, and has no ACP delete (1.5.32).
   probeReusesSession: true,
   // `ask_question` ends the turn; the answer is the next message.
@@ -503,12 +511,12 @@ export const antigravityDialect = defineAcpDialect({
   // `<folder>/.agents/skills` in "the folder where you start `agy`, plus any
   // folder that you add with `--add-dir` or `/add-dir`", walking up to the
   // folder's repository root (antigravity.google/docs/customization-discovery);
-  // `agy acp` takes such folders as `session/new` `additionalDirectories`
-  // (advertised in `sessionCapabilities`). The folder is the lane's skill
+  // `agy acp` takes such folders as `additionalDirectories` on `session/new`,
+  // `session/resume`, and `session/load` (`handleSessionLoad` ->
+  // `applySessionEnvironment`). The folder is the lane's skill
   // shim (`cursorAgentSkillShim.ts`), and agy lists its skills in the ACP `/`
-  // menu, so `/daex-*` runs as agy's own skill. Sent on `session/new` only,
-  // as for Kimi; whether a resumed conversation keeps the folder is not
-  // checked. 1.5.20 also logs "Backend already running with other MCP servers
+  // menu, so `/daex-*` runs as agy's own skill. 1.5.20 also logs "Backend
+  // already running with other MCP servers
   // or project directories; this session's are not added to its
   // configuration", so a chat that joins a lane process started without the
   // folder (a personal chat first) may not get it. Not yet checked live.

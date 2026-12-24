@@ -1,6 +1,39 @@
 import { steerNoticeMovesSteer, steerNoticeResolvesSteer } from "./steerOrder";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatUserMessageDeliveryState } from "./types";
 
+/** Parent transcripts share storage and sequence space with private child threads.
+ * Filter by ownership, never by event type: parent-facing lifecycle and approval
+ * events are ordinary parent rows. Keep the physical parser lossless. */
+export function isParentVisibleTranscriptEnvelope(entry: Pick<AgentChatEventEnvelope, "provenance">): boolean {
+  const kind = entry.provenance?.targetKind;
+  return typeof kind !== "string" || (kind !== "subagent" && !kind.endsWith("_subagent"));
+}
+
+export const STALE_TURN_CODE = "stale_turn";
+
+type TurnIdentity = { sourceSessionId?: string; provider?: string; turnId: string };
+
+export function turnHealthKey(event: TurnIdentity, sessionId: string): string {
+  return JSON.stringify([event.sourceSessionId?.trim() || sessionId, event.provider || "codex", event.turnId.trim()]);
+}
+
+/** Old receipts omit the owner. Only infer it when there is exactly one candidate. */
+export function recoveryHealthKey(
+  receipt: TurnIdentity,
+  sessionId: string,
+  candidates: Iterable<TurnIdentity>,
+): string | null {
+  if (receipt.sourceSessionId?.trim()) return turnHealthKey(receipt, sessionId);
+  let match: string | null = null;
+  for (const card of candidates) {
+    if (card.turnId.trim() !== receipt.turnId.trim() || (card.provider || "codex") !== (receipt.provider || "codex")) continue;
+    const key = turnHealthKey(card, sessionId);
+    if (match && match !== key) return null;
+    match = key;
+  }
+  return match;
+}
+
 const MATERIAL_WORKER_EVENT_TYPES = new Set<AgentChatEvent["type"]>([
   "text",
   "reasoning",
@@ -35,9 +68,11 @@ const SAFE_ASCII_SESSION_ID_RE = /^[A-Za-z0-9_.:-]+$/;
 export function parseTranscriptLineEnvelope(
   trimmed: string,
   sessionIdFilter?: string,
+  onMalformedLine?: () => void,
 ): AgentChatEventEnvelope | null {
   if (
-    sessionIdFilter !== undefined
+    !onMalformedLine
+    && sessionIdFilter !== undefined
     && sessionIdFilter.length > 0
     && SAFE_ASCII_SESSION_ID_RE.test(sessionIdFilter)
     && !trimmed.includes(sessionIdFilter)
@@ -67,7 +102,8 @@ export function parseTranscriptLineEnvelope(
           : undefined,
     };
   } catch {
-    // Ignore malformed transcript lines.
+    // Ignore malformed transcript lines; notify caller when completeness matters.
+    onMalformedLine?.();
     return null;
   }
 }
@@ -77,6 +113,8 @@ export type ParseAgentChatTranscriptOptions = {
   startOffset?: number;
   outStartOffsets?: number[];
   byteLength?: (rawLine: string) => number;
+  /** Called for each non-empty line that fails `JSON.parse` (e.g. crash-truncated tail). */
+  onMalformedLine?: () => void;
 };
 
 export type ParseAgentChatTranscriptAsyncOptions = ParseAgentChatTranscriptOptions & {
@@ -127,13 +165,14 @@ function parseNextTranscriptLine(
   startOffset: number,
   outStartOffsets: number[] | undefined,
   byteLength: ((rawLine: string) => number) | undefined,
+  onMalformedLine?: () => void,
 ): number {
   const lineStart = cursor.lineStart;
   const nl = raw.indexOf("\n", lineStart);
   const lineEndWithNl = nl >= 0 ? nl + 1 : len;
   const trimmed = sliceTrimmedLine(raw, lineStart, nl >= 0 ? nl : len);
   if (trimmed.length > 0) {
-    const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter);
+    const envelope = parseTranscriptLineEnvelope(trimmed, sessionIdFilter, onMalformedLine);
     if (envelope) {
       events.push(envelope);
       if (outStartOffsets && byteLength) outStartOffsets.push(startOffset + cursor.rawByteOffset);
@@ -155,10 +194,11 @@ export function parseAgentChatTranscript(
   const outStartOffsets = options?.outStartOffsets;
   const byteLength = options?.byteLength;
   const startOffset = options?.startOffset ?? 0;
+  const onMalformedLine = options?.onMalformedLine;
   const cursor: TranscriptParseCursor = { lineStart: 0, rawByteOffset: 0 };
   const len = raw.length;
   while (cursor.lineStart < len) {
-    parseNextTranscriptLine(raw, len, cursor, events, sessionIdFilter, startOffset, outStartOffsets, byteLength);
+    parseNextTranscriptLine(raw, len, cursor, events, sessionIdFilter, startOffset, outStartOffsets, byteLength, onMalformedLine);
   }
   return events;
 }
@@ -215,11 +255,11 @@ export async function parseAgentChatTranscriptAsync(
 }
 
 export function hasMaterialWorkerChatEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => MATERIAL_WORKER_EVENT_TYPES.has(entry.event.type));
+  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && MATERIAL_WORKER_EVENT_TYPES.has(entry.event.type));
 }
 
 export function hasWorkerChatLifecycleEvent(events: AgentChatEventEnvelope[]): boolean {
-  return events.some((entry) => entry.event.type !== "user_message");
+  return events.some((entry) => isParentVisibleTranscriptEnvelope(entry) && entry.event.type !== "user_message");
 }
 
 export function deriveAgentChatTranscriptSummary(
@@ -227,6 +267,7 @@ export function deriveAgentChatTranscriptSummary(
   maxChars = 280,
 ): string | null {
   const candidates = events
+    .filter(isParentVisibleTranscriptEnvelope)
     .map((entry) => readSummaryCandidate(entry.event))
     .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
   if (!candidates.length) return null;
@@ -513,6 +554,7 @@ export function canonicalSteerRows(
   for (let index = 0; index < envelopes.length; index += 1) {
     const envelope = envelopes[index]!;
     const event = envelope.event;
+    if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
     if (options?.sessionId != null && envelope.sessionId !== options.sessionId) continue;
     if (isSteerDeliveringNotice(event)) {
       deliveringAtBySteerId.set(event.steerId.trim(), index);

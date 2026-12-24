@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import MachO
 import SQLite3
 import os
 
@@ -292,6 +294,7 @@ final class DatabaseService {
   }
 
   private func closeReadConnectionOnReadQueue() {
+    finalizeReadStatementsOnReadQueue()
     if let readDb {
       sqlite3_close_v2(readDb)
       self.readDb = nil
@@ -321,8 +324,39 @@ final class DatabaseService {
   nonisolated(unsafe) static var mainThreadWaitReporter: ((Double, String) -> Void)?
 
   private var db: OpaquePointer?
-  private let encoder = JSONEncoder()
+  private let encoder: JSONEncoder = {
+    let encoder = JSONEncoder()
+    // Equal values must give equal text: the hydration writes compare the
+    // stored JSON to skip rows that did not change.
+    encoder.outputFormatting = [.sortedKeys]
+    return encoder
+  }()
   private let decoder = JSONDecoder()
+  /// Bounded prepared-statement cache for the writer connection (`accessQueue`-confined).
+  private var writerStmtCache: [String: OpaquePointer] = [:]
+  private let writerStmtCacheLimit = 96
+  /// Bounded prepared-statement cache for the read-only connection (`readQueue`-confined).
+  private var readStmtCache: [String: OpaquePointer] = [:]
+  private let readStmtCacheLimit = 64
+  private let readStmtCacheGenerationState = OSAllocatedUnfairLock(initialState: 0)
+  private var lastReadStmtCacheGeneration = 0
+
+  /// Lock-protected schema cache shared by writer & read queues, invalidated on
+  /// DDL (`create`/`alter`/`drop`), bootstrap, close, and `resetReplica`.
+  private struct SchemaCacheState {
+    var generation: UInt64 = 0
+    var knownTables: Set<String>? = nil
+    var knownColumns: [String: Set<String>] = [:]
+  }
+  private let schemaCacheState = OSAllocatedUnfairLock(initialState: SchemaCacheState())
+
+  private static let sharedIsoFormatterLock = NSLock()
+  private nonisolated(unsafe) static let sharedIsoFormatter = ISO8601DateFormatter()
+  private static func iso8601NowString() -> String {
+    sharedIsoFormatterLock.lock()
+    defer { sharedIsoFormatterLock.unlock() }
+    return sharedIsoFormatter.string(from: Date())
+  }
   private let fileManager: FileManager
   private let appURL: URL
   private let dbURL: URL
@@ -371,12 +405,16 @@ final class DatabaseService {
     cachedSiteIdHex = localSiteId()
     cachedSiteIdBlob = Data(hex: cachedSiteIdHex) ?? Data()
 
+    let openedPrepared: Bool
     do {
       try fileManager.createDirectory(at: appURL, withIntermediateDirectories: true)
       try resetLegacyCacheDatabaseIfNeeded()
-      try resetDisposableDatabaseIfNeeded(at: dbURL)
-      try openConnection(at: dbURL)
-      try migrateAndPrepare()
+      openedPrepared = openPreparedDatabase()
+      if !openedPrepared {
+        try resetDisposableDatabaseIfNeeded(at: dbURL)
+        if db == nil { try openConnection(at: dbURL) }
+        try migrateAndPrepare()
+      }
     } catch {
       close()
       initializationError = error as NSError
@@ -391,11 +429,18 @@ final class DatabaseService {
       if !touchedTables.isEmpty {
         notifyDidChange(touchedTables: touchedTables)
       }
+      if openedPrepared {
+        // Queued again, so the launch reads that wait for this block go first.
+        accessQueue.async { [self] in checkPreparedDatabaseLocked() }
+      }
     }
   }
 
   deinit {
-    close()
+    // Not `close()`: a block of `init` can hold the last reference, so this can
+    // run ON `accessQueue`, where `accessQueue.sync` traps. Nothing else holds
+    // the object now, so there is nothing to wait for.
+    closeLocked()
   }
 
   func close() {
@@ -404,10 +449,87 @@ final class DatabaseService {
 
   private func closeLocked() {
     closeReadConnectionLocked()
+    finalizeWriterStatementsLocked()
+    invalidateSchemaCache()
     if let db {
       sqlite3_close(db)
       self.db = nil
     }
+  }
+
+  private func invalidateSchemaCache() {
+    schemaCacheState.withLock {
+      $0.generation &+= 1
+      $0.knownTables = nil
+      $0.knownColumns.removeAll()
+    }
+    readStmtCacheGenerationState.withLock { $0 &+= 1 }
+  }
+
+  private func finalizeWriterStatementsLocked() {
+    for stmt in writerStmtCache.values {
+      sqlite3_finalize(stmt)
+    }
+    writerStmtCache.removeAll(keepingCapacity: false)
+  }
+
+  private func finalizeReadStatementsOnReadQueue() {
+    for stmt in readStmtCache.values {
+      sqlite3_finalize(stmt)
+    }
+    readStmtCache.removeAll(keepingCapacity: false)
+  }
+
+  private static func sqlMutatesSchema(_ sql: String) -> Bool {
+    let trimmed = sql.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return trimmed.hasPrefix("create ")
+      || trimmed.hasPrefix("alter ")
+      || trimmed.hasPrefix("drop ")
+      || trimmed.contains("create table")
+      || trimmed.contains("alter table")
+      || trimmed.contains("drop table")
+  }
+
+  private static func canCacheStatement(_ sql: String) -> Bool {
+    // Never cache temp-table statements (dropped & recreated per hydration), PRAGMAs, or EXPLAIN plans.
+    let lower = sql.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.contains("temp_") || lower.hasPrefix("pragma") || lower.hasPrefix("explain") { return false }
+    return true
+  }
+
+  private func takeCachedStatement(for sql: String, isReadHandle: Bool) -> OpaquePointer? {
+    if isReadHandle {
+      let currentGen = readStmtCacheGenerationState.withLock { $0 }
+      if lastReadStmtCacheGeneration != currentGen {
+        finalizeReadStatementsOnReadQueue()
+        lastReadStmtCacheGeneration = currentGen
+      }
+      return readStmtCache.removeValue(forKey: sql)
+    }
+    return writerStmtCache.removeValue(forKey: sql)
+  }
+
+  private func returnCachedStatement(_ stmt: OpaquePointer, for sql: String, isReadHandle: Bool) {
+    if isReadHandle {
+      let currentGen = readStmtCacheGenerationState.withLock { $0 }
+      if lastReadStmtCacheGeneration != currentGen {
+        sqlite3_finalize(stmt)
+        finalizeReadStatementsOnReadQueue()
+        lastReadStmtCacheGeneration = currentGen
+        return
+      }
+      if readStmtCache[sql] != nil || readStmtCache.count >= readStmtCacheLimit {
+        sqlite3_finalize(stmt)
+        return
+      }
+      readStmtCache[sql] = stmt
+      return
+    }
+    if writerStmtCache[sql] != nil || writerStmtCache.count >= writerStmtCacheLimit {
+      sqlite3_finalize(stmt)
+      return
+    }
+    writerStmtCache[sql] = stmt
   }
 
   /// Deletes this phone's replica and opens an empty one under a new site id,
@@ -596,6 +718,9 @@ final class DatabaseService {
            siteId: "?7", cl: "?8", seq: "?9", requireClockAdvance: true
          ))
       """
+      var lastSiteIdHex = ""
+      var lastSiteIdBlob = Data()
+      var hasLastSiteIdBlob = false
       for rawChange in changes {
         if shouldIgnoreIncomingSyncTable(rawChange.table) {
           continue
@@ -612,6 +737,15 @@ final class DatabaseService {
           continue
         }
         let change = normalizeIncomingChange(rawChange)
+        if !hasLastSiteIdBlob || change.siteId != lastSiteIdHex {
+          guard let decoded = Data(hex: change.siteId) else {
+            throw sqliteError("Invalid hex string for blob binding.")
+          }
+          lastSiteIdHex = change.siteId
+          lastSiteIdBlob = decoded
+          hasLastSiteIdBlob = true
+        }
+        let siteBlobToBind = lastSiteIdBlob
         let changed = try execute(sql) { statement in
           try bindText(change.table, to: statement, index: 1)
           try bindScalar(change.pk, to: statement, index: 2)
@@ -619,10 +753,10 @@ final class DatabaseService {
           try bindScalar(change.val, to: statement, index: 4)
           sqlite3_bind_int64(statement, 5, sqlite3_int64(change.colVersion))
           sqlite3_bind_int64(statement, 6, sqlite3_int64(change.dbVersion))
-          try bindHexBlob(change.siteId, to: statement, index: 7)
+          try bindBlob(siteBlobToBind, to: statement, index: 7)
           sqlite3_bind_int64(statement, 8, sqlite3_int64(change.cl))
           sqlite3_bind_int64(statement, 9, sqlite3_int64(change.seq))
-          try bindHexBlob(cachedSiteIdHex, to: statement, index: 10)
+          try bindBlob(cachedSiteIdBlob, to: statement, index: 10)
         }
         appliedCount += changed
         if changed > 0 {
@@ -921,12 +1055,36 @@ final class DatabaseService {
       }
   }
 
+  /// The ids `fetchLanes(includeArchived: true)` lists, without building the
+  /// lanes.
+  func fetchLaneIds() -> [String] {
+    withReadLock {
+      let projectId = currentProjectIdLocked()
+      if projectId == nil && projectCount() > 0 {
+        return []
+      }
+      return query(
+        projectId == nil ? "select id from lanes" : "select id from lanes where project_id = ?",
+        bind: { [self] statement in
+          if let projectId {
+            try self.bindText(projectId, to: statement, index: 1)
+          }
+        }
+      ) { statement in
+        stringValue(statement, index: 0) ?? ""
+      }
+    }
+  }
+
+  /// `replicaEpoch`: as for `applyChanges`.
   func replaceLaneSnapshots(
     _ lanes: [LaneSummary],
     snapshots: [LaneListSnapshot]? = nil,
-    expectedProjectId: String? = nil
+    expectedProjectId: String? = nil,
+    replicaEpoch: Int? = nil
   ) throws {
     try withLock {
+      try requireReplicaEpochLocked(replicaEpoch)
       try replaceLaneSnapshotsLocked(
         lanes,
         snapshots: snapshots,
@@ -953,7 +1111,7 @@ final class DatabaseService {
 
     let orderedLanes = lanes.sorted { $0.createdAt < $1.createdAt }
     let orderedLaneIds = Set(orderedLanes.map(\.id))
-    let snapshotUpdatedAt = ISO8601DateFormatter().string(from: Date())
+    let snapshotUpdatedAt = Self.iso8601NowString()
     let hydratedSnapshots = (snapshots ?? orderedLanes.map { lane in
       LaneListSnapshot(
         lane: lane,
@@ -1197,7 +1355,7 @@ final class DatabaseService {
     guard fetchLaneDetailLocked(laneId: detail.lane.id) != detail else { return }
 
     let encodedDetail = try encodeJsonString(detail)
-    let updatedAt = ISO8601DateFormatter().string(from: Date())
+    let updatedAt = Self.iso8601NowString()
     _ = try execute("""
       insert into lane_detail_snapshots(
         lane_id, detail_json, updated_at
@@ -1252,22 +1410,70 @@ final class DatabaseService {
     return decodeJson(row.detailJson, as: LaneDetailPayload.self)
   }
 
+  enum TerminalSessionPruneScope {
+    case all
+    case unarchivedOnly
+    case archivedOnly
+  }
+
+  /// Writes, and announces, only the rows that differ from the stored ones: a
+  /// list that changed nothing moves no projection revision.
+  /// `replicaEpoch`: as for `applyChanges`.
   func replaceTerminalSessions(
     _ sessions: [TerminalSessionSummary],
     expectedProjectId: String? = nil,
-    pruneAbsent: Bool = true
+    pruneAbsent: Bool = true,
+    pruneScope: TerminalSessionPruneScope = .all,
+    preserveSessionIds: Set<String> = [],
+    replicaEpoch: Int? = nil
   ) throws {
     try withLock {
-      try replaceTerminalSessionsLocked(sessions, expectedProjectId: expectedProjectId, pruneAbsent: pruneAbsent)
+      try requireReplicaEpochLocked(replicaEpoch)
+      try replaceTerminalSessionsLocked(
+        sessions,
+        expectedProjectId: expectedProjectId,
+        pruneAbsent: pruneAbsent,
+        pruneScope: pruneScope,
+        preserveSessionIds: preserveSessionIds
+      )
     }
   }
+
+  /// In bind order: `replaceTerminalSessionsLocked` binds column n at index n.
+  private static let hydratedTerminalSessionColumns = [
+    "id", "lane_id", "lane_name", "pty_id", "tracked", "goal", "tool_type", "pinned", "title", "started_at",
+    "ended_at", "exit_code", "transcript_path", "head_sha_start", "head_sha_end", "status",
+    "last_output_preview", "last_output_at", "summary", "runtime_state", "resume_command",
+    "resume_metadata_json", "manually_named", "chat_idle_since_at", "chat_session_id",
+    "pending_input_item_id", "archived_at", "settled_at", "status_note", "attention_requested_at",
+    "attention_message", "attention_source", "last_turn_failed_at", "settle_override", "settle_source",
+    "snoozed_until", "snoozed_at", "woke_at", "woke_reason", "activity_status_json",
+    "activity_status_changed_at", "work_group_json",
+  ]
+
+  private static let terminalSessionUpsertSql: String = {
+    let columns = hydratedTerminalSessionColumns
+    let updated = columns.dropFirst()
+    return """
+      insert into terminal_sessions(\(columns.joined(separator: ", ")))
+      values (\(Array(repeating: "?", count: columns.count).joined(separator: ", ")))
+      on conflict(id) do update set
+        \(updated.map { "\($0) = excluded.\($0)" }.joined(separator: ", "))
+      where \(updated.map { "terminal_sessions.\($0) is not excluded.\($0)" }.joined(separator: " or "))
+    """
+  }()
 
   private func replaceTerminalSessionsLocked(
     _ sessions: [TerminalSessionSummary],
     expectedProjectId: String? = nil,
     /// False for a partial list (a first connect's head rows): rows it does
     /// not name are kept, with their deltas, checkpoints and links.
-    pruneAbsent: Bool = true
+    pruneAbsent: Bool = true,
+    pruneScope: TerminalSessionPruneScope = .all,
+    /// Additional session ids already stored in SQLite (e.g. explicitly paged
+    /// older Work rows) that `pruneAbsent` must keep without re-inserting or
+    /// overwriting their live local columns.
+    preserveSessionIds: Set<String> = []
   ) throws {
     guard db != nil else { return }
     guard let projectId = currentProjectIdLocked() else {
@@ -1287,6 +1493,14 @@ final class DatabaseService {
     })
     let hydratableSessions = sessions.filter { laneIds.contains($0.laneId) }
     let sessionIds = hydratableSessions.map(\.id)
+    let keepSessionIds: [String]
+    if preserveSessionIds.isEmpty {
+      keepSessionIds = sessionIds
+    } else {
+      var kept = Set(sessionIds)
+      kept.formUnion(preserveSessionIds)
+      keepSessionIds = Array(kept)
+    }
 
     let shouldRestoreForeignKeys = (queryInt64("pragma foreign_keys") ?? 0) != 0
     if shouldRestoreForeignKeys {
@@ -1298,20 +1512,39 @@ final class DatabaseService {
       }
     }
 
+    var touchedTables = Set<String>()
+    func runTouching(_ table: String, _ sql: String) throws {
+      if try execute(sql, bind: { _ in }) > 0 {
+        touchedTables.insert(table)
+      }
+    }
+
     try exec("begin")
     do {
       try prepareTemporaryIdTable(named: "temp_project_lane_ids", ids: laneIds.sorted())
-      if !sessionIds.isEmpty {
-        try prepareTemporaryIdTable(named: "temp_hydrated_session_ids", ids: sessionIds)
+      if !keepSessionIds.isEmpty {
+        try prepareTemporaryIdTable(named: "temp_hydrated_session_ids", ids: keepSessionIds)
       }
-      if pruneAbsent, hasTable(named: "session_deltas") {
-        _ = try execute("delete from session_deltas where project_id = ?") { statement in
+      let pruneArchiveFilterSql: String
+      switch pruneScope {
+      case .all:
+        pruneArchiveFilterSql = ""
+      case .unarchivedOnly:
+        pruneArchiveFilterSql = " and terminal_sessions.archived_at is null"
+      case .archivedOnly:
+        pruneArchiveFilterSql = " and terminal_sessions.archived_at is not null"
+      }
+      if pruneAbsent, pruneScope != .archivedOnly, hasTable(named: "session_deltas") {
+        let deleted = try execute("delete from session_deltas where project_id = ?") { statement in
           try bindText(projectId, to: statement, index: 1)
+        }
+        if deleted > 0 {
+          touchedTables.insert("session_deltas")
         }
       }
       if pruneAbsent, hasTable(named: "checkpoints") {
-        if sessionIds.isEmpty {
-          try exec("""
+        if keepSessionIds.isEmpty {
+          try runTouching("checkpoints", """
             update checkpoints
                set session_id = null
              where session_id in (
@@ -1321,11 +1554,11 @@ final class DatabaseService {
                   select 1
                     from temp_project_lane_ids project_lanes
                    where project_lanes.id = terminal_sessions.lane_id
-                )
+                )\(pruneArchiveFilterSql)
              )
           """)
         } else {
-          try exec("""
+          try runTouching("checkpoints", """
             update checkpoints
                set session_id = null
              where session_id is not null
@@ -1336,7 +1569,7 @@ final class DatabaseService {
                     select 1
                       from temp_project_lane_ids project_lanes
                      where project_lanes.id = terminal_sessions.lane_id
-                  )
+                  )\(pruneArchiveFilterSql)
                )
                and not exists (
                  select 1
@@ -1347,8 +1580,8 @@ final class DatabaseService {
         }
       }
       if pruneAbsent, hasTable(named: "claude_sessions") {
-        if sessionIds.isEmpty {
-          try exec("""
+        if keepSessionIds.isEmpty {
+          try runTouching("claude_sessions", """
             update claude_sessions
                set chat_session_id = null
              where chat_session_id in (
@@ -1358,11 +1591,11 @@ final class DatabaseService {
                   select 1
                     from temp_project_lane_ids project_lanes
                    where project_lanes.id = terminal_sessions.lane_id
-                )
+                )\(pruneArchiveFilterSql)
              )
           """)
         } else {
-          try exec("""
+          try runTouching("claude_sessions", """
             update claude_sessions
                set chat_session_id = null
              where chat_session_id is not null
@@ -1373,7 +1606,7 @@ final class DatabaseService {
                     select 1
                       from temp_project_lane_ids project_lanes
                      where project_lanes.id = terminal_sessions.lane_id
-                  )
+                  )\(pruneArchiveFilterSql)
                )
                and not exists (
                  select 1
@@ -1385,57 +1618,7 @@ final class DatabaseService {
       }
 
       for session in hydratableSessions {
-        _ = try execute("""
-          insert into terminal_sessions(
-            id, lane_id, lane_name, pty_id, tracked, goal, tool_type, pinned, title, started_at, ended_at,
-            exit_code, transcript_path, head_sha_start, head_sha_end, status, last_output_preview,
-            last_output_at, summary, runtime_state, resume_command, resume_metadata_json, manually_named, chat_idle_since_at, chat_session_id,
-            pending_input_item_id, archived_at, settled_at, status_note, attention_requested_at, attention_message, attention_source, last_turn_failed_at,
-            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at, work_group_json
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          on conflict(id) do update set
-            lane_id = excluded.lane_id,
-            lane_name = excluded.lane_name,
-            pty_id = excluded.pty_id,
-            tracked = excluded.tracked,
-            goal = excluded.goal,
-            tool_type = excluded.tool_type,
-            pinned = excluded.pinned,
-            title = excluded.title,
-            started_at = excluded.started_at,
-            ended_at = excluded.ended_at,
-            exit_code = excluded.exit_code,
-            transcript_path = excluded.transcript_path,
-            head_sha_start = excluded.head_sha_start,
-            head_sha_end = excluded.head_sha_end,
-            status = excluded.status,
-            last_output_preview = excluded.last_output_preview,
-            last_output_at = excluded.last_output_at,
-            summary = excluded.summary,
-            runtime_state = excluded.runtime_state,
-            resume_command = excluded.resume_command,
-            resume_metadata_json = excluded.resume_metadata_json,
-            manually_named = excluded.manually_named,
-            chat_idle_since_at = excluded.chat_idle_since_at,
-            chat_session_id = excluded.chat_session_id,
-            pending_input_item_id = excluded.pending_input_item_id,
-            archived_at = excluded.archived_at,
-            settled_at = excluded.settled_at,
-            status_note = excluded.status_note,
-            attention_requested_at = excluded.attention_requested_at,
-            attention_message = excluded.attention_message,
-            attention_source = excluded.attention_source,
-            last_turn_failed_at = excluded.last_turn_failed_at,
-            settle_override = excluded.settle_override,
-            settle_source = excluded.settle_source,
-            snoozed_until = excluded.snoozed_until,
-            snoozed_at = excluded.snoozed_at,
-            woke_at = excluded.woke_at,
-            woke_reason = excluded.woke_reason,
-            activity_status_json = excluded.activity_status_json,
-            activity_status_changed_at = excluded.activity_status_changed_at,
-            work_group_json = excluded.work_group_json
-        """) { statement in
+        let written = try execute(Self.terminalSessionUpsertSql) { statement in
           try bindText(session.id, to: statement, index: 1)
           try bindText(session.laneId, to: statement, index: 2)
           try bindText(session.laneName, to: statement, index: 3)
@@ -1599,27 +1782,30 @@ final class DatabaseService {
             sqlite3_bind_null(statement, 42)
           }
         }
+        if written > 0 {
+          touchedTables.insert("terminal_sessions")
+        }
       }
 
       if !pruneAbsent {
         // A partial list: nothing it leaves out is removed.
-      } else if sessionIds.isEmpty {
-        try exec("""
+      } else if keepSessionIds.isEmpty {
+        try runTouching("terminal_sessions", """
           delete from terminal_sessions
            where exists (
              select 1
                from temp_project_lane_ids project_lanes
               where project_lanes.id = terminal_sessions.lane_id
-           )
+           )\(pruneArchiveFilterSql)
         """)
       } else {
-        try exec("""
+        try runTouching("terminal_sessions", """
           delete from terminal_sessions
            where exists (
              select 1
                from temp_project_lane_ids project_lanes
               where project_lanes.id = terminal_sessions.lane_id
-           )
+           )\(pruneArchiveFilterSql)
              and not exists (
              select 1
                from temp_hydrated_session_ids hydrated
@@ -1631,7 +1817,9 @@ final class DatabaseService {
       try exec("drop table if exists temp_project_lane_ids")
 
       try exec("commit")
-      notifyDidChange(touchedTables: ["terminal_sessions", "session_deltas", "checkpoints", "claude_sessions"])
+      if !touchedTables.isEmpty {
+        notifyDidChange(touchedTables: touchedTables)
+      }
     } catch {
       try? exec("rollback")
       try? exec("drop table if exists temp_hydrated_session_ids")
@@ -1653,6 +1841,18 @@ final class DatabaseService {
       )
     }
   }
+
+  /// `merged_at` keeps the stored value when a list leaves it out.
+  private static let pullRequestHydrationDiffersSql: String = {
+    let columns = [
+      "project_id", "lane_id", "repo_owner", "repo_name", "github_pr_number", "github_url", "github_node_id",
+      "title", "state", "base_branch", "head_branch", "checks_status", "review_status", "additions", "deletions",
+      "last_synced_at", "created_at", "updated_at", "checks_reason", "checks_missing_required",
+    ]
+    return (columns.map { "pull_requests.\($0) is not excluded.\($0)" }
+      + ["coalesce(excluded.merged_at, pull_requests.merged_at) is not pull_requests.merged_at"])
+      .joined(separator: " or ")
+  }()
 
   private func replacePullRequestHydrationLocked(
     _ payload: PullRequestRefreshPayload,
@@ -1698,9 +1898,16 @@ final class DatabaseService {
       // A bounded refresh (open PRs and live lanes only) says nothing about
       // the snapshots it left out; clearing those would wipe every merged PR's
       // cached detail on each hydration.
+      // The snapshots it carries are written over below.
       let snapshotClearPrIds = payload.coversEveryListedSnapshot
-        ? hydratablePrIds
-        : hydratablePrIds.intersection(payload.snapshots.map(\.prId))
+        ? hydratablePrIds.subtracting(payload.snapshots.map(\.prId))
+        : []
+      // Only rows that differ are written: most refreshes find the same PRs,
+      // and Lanes and Work reload on every `pull_requests` announcement. The
+      // PR readers hear about each finished refresh (`pull_request_snapshots`
+      // reaches only them): an open chat asks for its PR watch again on it,
+      // which is how a read that failed while offline recovers.
+      var touchedTables: Set<String> = ["pull_request_snapshots"]
 
       if !snapshotClearPrIds.isEmpty {
         let placeholders = Array(repeating: "?", count: snapshotClearPrIds.count).joined(separator: ", ")
@@ -1715,7 +1922,7 @@ final class DatabaseService {
       }
 
       for pr in hydratablePrs {
-        _ = try execute("""
+        let written = try execute("""
           insert into pull_requests(
             id, project_id, lane_id, repo_owner, repo_name, github_pr_number, github_url, github_node_id,
             title, state, base_branch, head_branch, checks_status, review_status, additions, deletions,
@@ -1745,6 +1952,7 @@ final class DatabaseService {
             -- when a later rollup no longer needs to explain itself.
             checks_reason = excluded.checks_reason,
             checks_missing_required = excluded.checks_missing_required
+          where \(Self.pullRequestHydrationDiffersSql)
         """) { statement in
           try bindText(pr.id, to: statement, index: 1)
           try bindText(projectId, to: statement, index: 2)
@@ -1785,16 +1993,20 @@ final class DatabaseService {
           }
           try bindOptionalJson(pr.checksMissingRequired, to: statement, index: 22)
         }
+        if written > 0 { touchedTables.insert("pull_requests") }
 
-        _ = try execute("""
+        let stackWritten = try execute("""
           insert into pull_request_stack_snapshots(pr_id, stack_json)
           values (?, ?)
           on conflict(pr_id) do update set
             stack_json = excluded.stack_json
+          where pull_request_stack_snapshots.stack_json is not excluded.stack_json
         """) { statement in
           try bindText(pr.id, to: statement, index: 1)
           try bindOptionalJson(pr.stack, to: statement, index: 2)
         }
+        // The stack is part of the PR row the lists read.
+        if stackWritten > 0 { touchedTables.formUnion(["pull_requests", "pull_request_stack_snapshots"]) }
       }
 
       for snapshot in payload.snapshots {
@@ -1812,6 +2024,8 @@ final class DatabaseService {
             files_json = excluded.files_json,
             commits_json = excluded.commits_json,
             updated_at = excluded.updated_at
+          where \(["detail_json", "status_json", "checks_json", "reviews_json", "comments_json", "files_json", "commits_json"]
+            .map { "pull_request_snapshots.\($0) is not excluded.\($0)" }.joined(separator: " or "))
         """) { statement in
           try bindText(snapshot.prId, to: statement, index: 1)
           try bindOptionalJson(snapshot.detail, to: statement, index: 2)
@@ -1821,20 +2035,20 @@ final class DatabaseService {
           try bindOptionalJson(snapshot.comments, to: statement, index: 6)
           try bindOptionalJson(snapshot.files, to: statement, index: 7)
           try bindOptionalJson(snapshot.commits, to: statement, index: 8)
-          try bindText(snapshot.updatedAt ?? ISO8601DateFormatter().string(from: Date()), to: statement, index: 9)
+          try bindText(snapshot.updatedAt ?? Self.iso8601NowString(), to: statement, index: 9)
         }
       }
 
       if pruneStale {
+        let changesBefore = sqlite3_total_changes(db)
         try deleteStalePullRequestRows(projectId: projectId, keeping: payload.prs.map(\.id))
+        if sqlite3_total_changes(db) != changesBefore {
+          touchedTables.formUnion(["pull_requests", "pull_request_stack_snapshots"])
+        }
       }
 
       try exec("commit")
-      notifyDidChange(touchedTables: [
-        "pull_requests",
-        "pull_request_snapshots",
-        "pull_request_stack_snapshots",
-      ])
+      notifyDidChange(touchedTables: touchedTables)
     } catch {
       try? exec("rollback")
       throw error
@@ -1979,7 +2193,7 @@ final class DatabaseService {
         }
       }
 
-      let timestamp = ISO8601DateFormatter().string(from: Date())
+      let timestamp = Self.iso8601NowString()
       for workspace in workspaces {
         _ = try execute(
           """
@@ -2022,8 +2236,11 @@ final class DatabaseService {
     }
   }
 
-  func cacheDirectorySnapshot(workspaceId: String, parentPath: String, includeHidden: Bool, nodes: [FileTreeNode]) throws {
-    try withLock { try cacheDirectorySnapshotLocked(workspaceId: workspaceId, parentPath: parentPath, includeHidden: includeHidden, nodes: nodes) }
+  func cacheDirectorySnapshot(workspaceId: String, parentPath: String, includeHidden: Bool, nodes: [FileTreeNode], replicaEpoch: Int? = nil) throws {
+    try withLock {
+      try requireReplicaEpochLocked(replicaEpoch)
+      try cacheDirectorySnapshotLocked(workspaceId: workspaceId, parentPath: parentPath, includeHidden: includeHidden, nodes: nodes)
+    }
   }
 
   private func cacheDirectorySnapshotLocked(workspaceId: String, parentPath: String, includeHidden: Bool, nodes: [FileTreeNode]) throws {
@@ -2036,13 +2253,14 @@ final class DatabaseService {
       on conflict(workspace_id, parent_path, include_hidden) do update set
         nodes_json = excluded.nodes_json,
         updated_at = excluded.updated_at
+      where file_directory_snapshots.nodes_json is not excluded.nodes_json
       """
     ) { statement in
       try bindText(workspaceId, to: statement, index: 1)
       try bindText(parentPath, to: statement, index: 2)
       sqlite3_bind_int(statement, 3, includeHidden ? 1 : 0)
       try bindText(json, to: statement, index: 4)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 5)
+      try bindText(Self.iso8601NowString(), to: statement, index: 5)
     }
   }
 
@@ -2091,7 +2309,7 @@ final class DatabaseService {
       try bindText(workspaceId, to: statement, index: 1)
       try bindText(path, to: statement, index: 2)
       try bindText(json, to: statement, index: 3)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 4)
+      try bindText(Self.iso8601NowString(), to: statement, index: 4)
     }
   }
 
@@ -2137,7 +2355,7 @@ final class DatabaseService {
       try bindText(path, to: statement, index: 2)
       try bindText(mode, to: statement, index: 3)
       try bindText(json, to: statement, index: 4)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 5)
+      try bindText(Self.iso8601NowString(), to: statement, index: 5)
     }
   }
 
@@ -2183,7 +2401,7 @@ final class DatabaseService {
       try bindText(workspaceId, to: statement, index: 1)
       try bindText(path, to: statement, index: 2)
       try bindText(json, to: statement, index: 3)
-      try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 4)
+      try bindText(Self.iso8601NowString(), to: statement, index: 4)
     }
   }
 
@@ -2209,16 +2427,92 @@ final class DatabaseService {
     return decodeJson(raw, as: [GitFileHistoryEntry].self)
   }
 
-  func fetchSessions() -> [TerminalSessionSummary] {
-    withReadLock { fetchSessionsLocked() }
+  func fetchSessions(retaining ids: [String] = []) -> [TerminalSessionSummary] {
+    withReadLock { fetchSessionsLocked(retaining: ids) }
   }
 
   func fetchSession(id sessionId: String) -> TerminalSessionSummary? {
     withReadLock { fetchSessionLocked(id: sessionId) }
   }
 
-  private func fetchSessionsLocked() -> [TerminalSessionSummary] {
+  /// Returns `id -> isArchived` for sessions currently present in the active
+  /// project's `terminal_sessions` table, using fixed-size chunked PK lookups
+  /// under a single read lock without decoding full session rows or polluting
+  /// the prepared statement cache.
+  func fetchSessionPresence(ids: [String]) -> [String: Bool] {
+    withReadLock { fetchSessionPresenceLocked(ids: ids) }
+  }
+
+  private static let sessionPresenceChunkSize = 64
+  private static let sessionPresenceSql: String = {
+    let placeholders = Array(repeating: "?", count: sessionPresenceChunkSize).joined(separator: ", ")
+    return """
+      select s.id, s.archived_at is not null
+        from terminal_sessions s
+        join lanes l on l.id = s.lane_id
+       where l.project_id = ?
+         and s.id in (\(placeholders))
+    """
+  }()
+
+  private func fetchSessionPresenceLocked(ids: [String]) -> [String: Bool] {
+    guard !ids.isEmpty, let projectId = currentProjectIdLocked() else { return [:] }
+    var uniqueIds: [String] = []
+    uniqueIds.reserveCapacity(ids.count)
+    var seen = Set<String>()
+    seen.reserveCapacity(ids.count)
+    for raw in ids {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+      uniqueIds.append(trimmed)
+    }
+    guard !uniqueIds.isEmpty else { return [:] }
+    var result: [String: Bool] = [:]
+    result.reserveCapacity(uniqueIds.count)
+    let chunkSize = Self.sessionPresenceChunkSize
+    var offset = 0
+    while offset < uniqueIds.count {
+      let end = min(offset + chunkSize, uniqueIds.count)
+      let chunk = uniqueIds[offset..<end]
+      offset = end
+      let rows = query(Self.sessionPresenceSql, bind: { [self] statement in
+        try self.bindText(projectId, to: statement, index: 1)
+        var paramIndex: Int32 = 2
+        for id in chunk {
+          try self.bindText(id, to: statement, index: paramIndex)
+          paramIndex += 1
+        }
+        while paramIndex <= Int32(chunkSize + 1) {
+          sqlite3_bind_null(statement, paramIndex)
+          paramIndex += 1
+        }
+      }) { statement -> (String, Bool)? in
+        guard let id = self.stringValue(statement, index: 0) else { return nil }
+        return (id, sqlite3_column_int(statement, 1) != 0)
+      }
+      for entry in rows {
+        if let (id, isArchived) = entry {
+          result[id] = isArchived
+        }
+      }
+    }
+    return result
+  }
+
+  private func fetchSessionsLocked(retaining ids: [String] = []) -> [TerminalSessionSummary] {
     guard let projectId = currentProjectIdLocked() else { return [] }
+    // A settled page can jump far past the newest 800 rows. Select the
+    // requested IDs exactly, even if the replica already held those rows.
+    // One bound JSON array avoids both a variable-count limit and a new
+    // prepared statement per page. UNION deduplicates overlap with the head.
+    let retained = ids.isEmpty ? "" : """
+          union
+          select s.id
+            from json_each(?2) requested
+            join terminal_sessions s on s.id = requested.value
+            join lanes l on l.id = s.lane_id
+           where l.project_id = ?1 and s.archived_at is null
+      """
     let sql = """
       select s.id, s.lane_id, coalesce(nullif(s.lane_name, ''), l.name, s.lane_id), s.pty_id, s.tracked, s.pinned, s.manually_named, s.goal, s.tool_type,
              s.title, s.status, s.started_at, s.ended_at, s.exit_code, s.transcript_path,
@@ -2227,15 +2521,36 @@ final class DatabaseService {
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
              s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
-        from terminal_sessions s
+        from (
+          select id from (
+            select s.id
+              from terminal_sessions s
+              join lanes l on l.id = s.lane_id
+             where l.project_id = ?1 and s.archived_at is null
+             order by s.started_at desc
+             limit 800
+          )
+          \(retained)
+          union all
+          select id from (
+            select s.id
+              from terminal_sessions s
+              join lanes l on l.id = s.lane_id
+             where l.project_id = ?1 and s.archived_at is not null
+             order by s.started_at desc
+             limit 500
+          )
+        ) picked
+        join terminal_sessions s on s.id = picked.id
         left join lanes l on l.id = s.lane_id
-       where l.project_id = ?
        order by s.started_at desc
-       limit 200
     """
 
     return query(sql, bind: { [self] statement in
       try self.bindText(projectId, to: statement, index: 1)
+      if !ids.isEmpty {
+        try self.bindText(try self.encodeJsonString(ids), to: statement, index: 2)
+      }
     }) { statement in
       sessionRow(from: statement)
     }.map(terminalSessionSummary(from:))
@@ -2266,8 +2581,57 @@ final class DatabaseService {
     }.first
   }
 
+  /// Single-pass decoder combining `TerminalResumeMetadata` and
+  /// `TerminalSpawnLineage` from one `resume_metadata_json` parse instead of
+  /// decoding the same JSON column twice per session row.
+  private struct CombinedResumeMetadataAndLineage: Decodable {
+    let resumeMetadata: TerminalResumeMetadata?
+    let spawnLineage: TerminalSpawnLineage?
+
+    private enum CodingKeys: String, CodingKey {
+      case provider, targetKind, targetId, launch, target, permissionMode
+      case orchestrationParentSessionId, launchedBySessionId, spawnKind
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      let rawOrch = (try? c.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)) ?? nil
+      let rawLaunched = (try? c.decodeIfPresent(String.self, forKey: .launchedBySessionId)) ?? nil
+      let trimmedOrch = rawOrch?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let trimmedLaunched = rawLaunched?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let spawnKind = (try? c.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)) ?? nil
+
+      spawnLineage = TerminalSpawnLineage(
+        orchestrationParentSessionId: trimmedOrch?.isEmpty == false ? trimmedOrch : nil,
+        launchedBySessionId: trimmedLaunched?.isEmpty == false ? trimmedLaunched : nil,
+        spawnKind: spawnKind
+      )
+
+      if let provider = try? c.decode(String.self, forKey: .provider),
+         let targetKind = try? c.decode(String.self, forKey: .targetKind),
+         let launch = try? c.decode(TerminalResumeLaunchConfig.self, forKey: .launch) {
+        resumeMetadata = TerminalResumeMetadata(
+          provider: provider,
+          targetKind: targetKind,
+          targetId: (try? c.decodeIfPresent(String.self, forKey: .targetId)) ?? nil,
+          launch: launch,
+          target: (try? c.decodeIfPresent(String.self, forKey: .target)) ?? nil,
+          permissionMode: (try? c.decodeIfPresent(String.self, forKey: .permissionMode)) ?? nil,
+          orchestrationParentSessionId: rawOrch,
+          launchedBySessionId: rawLaunched,
+          spawnKind: spawnKind
+        )
+      } else {
+        resumeMetadata = nil
+      }
+    }
+  }
+
   private func sessionRow(from statement: OpaquePointer) -> SessionRow {
-    SessionRow(
+    let rawResumeJson = stringValue(statement, index: 21)
+    let combinedResume = decodeJson(rawResumeJson, as: CombinedResumeMetadataAndLineage.self)
+    let activeDecoder = isOnReadQueue ? readDecoder : decoder
+    return SessionRow(
       id: stringValue(statement, index: 0) ?? "",
       laneId: stringValue(statement, index: 1) ?? "",
       laneName: stringValue(statement, index: 2) ?? "",
@@ -2289,8 +2653,8 @@ final class DatabaseService {
       summary: stringValue(statement, index: 18),
       runtimeState: stringValue(statement, index: 19) ?? runtimeState(for: stringValue(statement, index: 10) ?? "unknown"),
       resumeCommand: stringValue(statement, index: 20),
-      resumeMetadata: decodeJson(stringValue(statement, index: 21), as: TerminalResumeMetadata.self),
-      spawnLineage: decodeJson(stringValue(statement, index: 21), as: TerminalSpawnLineage.self),
+      resumeMetadata: combinedResume?.resumeMetadata,
+      spawnLineage: combinedResume?.spawnLineage,
       chatIdleSinceAt: stringValue(statement, index: 22),
       chatSessionId: stringValue(statement, index: 23),
       pendingInputItemId: stringValue(statement, index: 24),
@@ -2310,7 +2674,7 @@ final class DatabaseService {
       activityStatus: decodeJson(stringValue(statement, index: 38), as: SessionActivityReport.self),
       activityStatusChangedAt: stringValue(statement, index: 39),
       lastActivityAt: stringValue(statement, index: 40),
-      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41))
+      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41), using: activeDecoder)
     )
   }
 
@@ -3123,7 +3487,7 @@ final class DatabaseService {
         try bindOptionalJson(commentsToStore, to: statement, index: 6)
         try bindOptionalJson(filesToStore, to: statement, index: 7)
         try bindOptionalJson(snapshot.commits, to: statement, index: 8)
-        try bindText(ISO8601DateFormatter().string(from: Date()), to: statement, index: 9)
+        try bindText(Self.iso8601NowString(), to: statement, index: 9)
       }
     }
   }
@@ -3142,6 +3506,14 @@ final class DatabaseService {
     }
   }
 
+  func queryExplainPlanDetailsForTesting(_ sql: String) -> [String] {
+    withReadLock {
+      query("EXPLAIN QUERY PLAN \(sql)") { stmt in
+        stringValue(stmt, index: 3) ?? ""
+      }
+    }
+  }
+
   func hasHydratedControllerData() -> Bool {
     withReadLock { hasHydratedControllerDataLocked() }
   }
@@ -3153,10 +3525,108 @@ final class DatabaseService {
     return laneCount > 0 || sessionCount > 0 || pullRequestCount > 0
   }
 
-  private func migrateAndPrepare() throws {
+  private func applyWriterPragmas() throws {
     try exec("pragma journal_mode = wal")
     try exec("pragma synchronous = normal")
     try exec("pragma busy_timeout = 5000")
+  }
+
+  /// One row, written last by a complete `migrateAndPrepare`: which build
+  /// prepared this file, and SQLite's own schema counter at that moment.
+  private static let preparedSchemaTable = "ade_prepared_schema"
+
+  /// The build that holds this code, as the linker stamped it: any change to
+  /// the prepare steps below makes another build. Read from the image and not
+  /// from the bundle version, which a development build does not move.
+  private static let codeImageUUID: String? = {
+    let image = #dsohandle
+    let header = image.load(as: mach_header_64.self)
+    guard header.magic == MH_MAGIC_64 else { return nil }
+    var cursor = image + MemoryLayout<mach_header_64>.size
+    for _ in 0..<header.ncmds {
+      let command = cursor.loadUnaligned(as: load_command.self)
+      if command.cmd == UInt32(LC_UUID) {
+        return UUID(uuid: cursor.loadUnaligned(as: uuid_command.self).uuid).uuidString
+      }
+      cursor += Int(command.cmdsize)
+    }
+    return nil
+  }()
+
+  private func preparedSchemaFingerprint() throws -> String? {
+    guard let build = Self.codeImageUUID else { return nil }
+    return "\(build)|\(SHA256.hash(data: Data(try loadBootstrapSQL().utf8)).adeLowercaseHex)"
+  }
+
+  /// Opens a file this build already prepared, without the bootstrap, the
+  /// table scans or a write: they held the first frame of every launch.
+  /// False sends the caller down the full path. That is the answer for a new,
+  /// upgraded or legacy file, for one whose schema anything changed since
+  /// (SQLite moves `schema_version` on every schema change), and for one that
+  /// cannot be read. A file that only lacks this build's stamp stays open, so
+  /// the full path goes on with that connection.
+  private func openPreparedDatabase() -> Bool {
+    guard fileManager.fileExists(atPath: dbURL.path) else { return false }
+    do {
+      guard let fingerprint = try preparedSchemaFingerprint() else { return false }
+      try openConnection(at: dbURL)
+      let stamp = querySingle("select fingerprint, schema_version from \(Self.preparedSchemaTable)") { statement in
+        (fingerprint: stringValue(statement, index: 0), schemaVersion: sqlite3_column_int64(statement, 1))
+      }
+      if let stamp,
+         stamp.fingerprint == fingerprint,
+         stamp.schemaVersion == queryInt64("pragma schema_version"),
+         readCurrentSiteId() == cachedSiteIdHex {
+        try applyWriterPragmas()
+        return true
+      }
+      return false
+    } catch {
+      // The full path reports what is wrong with the file.
+    }
+    closeLocked()
+    return false
+  }
+
+  private func stampPreparedSchema() throws {
+    // The drop of a retired table is best effort: one that is still here gets
+    // another try on the next launch.
+    guard !Self.droppedIncomingSyncTables.contains(where: { hasTable(named: $0) }),
+          let fingerprint = try preparedSchemaFingerprint()
+    else { return }
+    try exec("create table if not exists \(Self.preparedSchemaTable) (fingerprint text not null, schema_version integer not null)")
+    guard let schemaVersion = queryInt64("pragma schema_version") else { return }
+    try exec("begin")
+    do {
+      try exec("delete from \(Self.preparedSchemaTable)")
+      _ = try execute("insert into \(Self.preparedSchemaTable)(fingerprint, schema_version) values (?, ?)") { statement in
+        try bindText(fingerprint, to: statement, index: 1)
+        sqlite3_bind_int64(statement, 2, schemaVersion)
+      }
+      try exec("commit")
+    } catch {
+      try? exec("rollback")
+      throw error
+    }
+  }
+
+  /// The data checks of the full path, after a prepared open: off the caller's
+  /// thread. Rows with a broken key need a new file, so that check takes the
+  /// stamp away and the next launch runs the full path.
+  private func checkPreparedDatabaseLocked() {
+    guard let db else { return }
+    let changesBefore = sqlite3_total_changes(db)
+    try? repairPullRequestProjectionIntegrity()
+    if sqlite3_total_changes(db) != changesBefore {
+      notifyDidChange(touchedTables: Set(Self.pullRequestChildTables))
+    }
+    if hasMalformedTextPrimaryKeys(in: db) {
+      try? exec("delete from \(Self.preparedSchemaTable)")
+    }
+  }
+
+  private func migrateAndPrepare() throws {
+    try applyWriterPragmas()
 
     // Before the bootstrap: its `alter table ... add column` steps record
     // the columns whose stored changes need a replay.
@@ -3170,6 +3640,7 @@ final class DatabaseService {
     let bootstrapSQL = try loadBootstrapSQL()
     try executeBootstrapSQL(bootstrapSQL)
     try ensureHydrationProjectionColumns()
+    try ensurePerformanceIndexes()
     try ensureSyncMetadataTables()
     try ensureCrrTables()
     try repairPullRequestProjectionIntegrity()
@@ -3181,14 +3652,20 @@ final class DatabaseService {
     if readCurrentSiteId() != desiredSiteId {
       closeLocked()
       try openConnection(at: dbURL)
-      try exec("pragma journal_mode = wal")
-      try exec("pragma synchronous = normal")
-      try exec("pragma busy_timeout = 5000")
+      try applyWriterPragmas()
       try ensureSyncMetadataTables()
       try forceSiteId(desiredSiteId)
     }
     localDbVersion = readMaxDbVersion()
+    // Last: a prepare that threw leaves no stamp for its half-done file.
+    try? stampPreparedSchema()
   }
+
+  private static let pullRequestChildTables = [
+    "pull_request_snapshots",
+    "pull_request_chat_sessions",
+    "pull_request_chat_session_dismissals",
+  ]
 
   private func repairPullRequestProjectionIntegrity() throws {
     guard hasTable(named: "pull_requests") else { return }
@@ -3197,11 +3674,8 @@ final class DatabaseService {
     shouldCaptureLocalChanges = false
     defer { shouldCaptureLocalChanges = previousCaptureState }
 
-    for tableName in [
-      "pull_request_snapshots",
-      "pull_request_chat_sessions",
-      "pull_request_chat_session_dismissals",
-    ] where hasTable(named: tableName) && tableHasColumn(tableName: tableName, columnName: "pr_id") {
+    for tableName in Self.pullRequestChildTables
+    where hasTable(named: tableName) && tableHasColumn(tableName: tableName, columnName: "pr_id") {
       try exec("""
         delete from \(tableName)
          where pr_id is not null
@@ -3211,6 +3685,13 @@ final class DatabaseService {
               where pull_requests.id = \(tableName).pr_id
            )
       """)
+    }
+  }
+
+  private func ensurePerformanceIndexes() throws {
+    if hasTable(named: "terminal_sessions"),
+       tableHasColumn(tableName: "terminal_sessions", columnName: "archived_at") {
+      try run("create index if not exists idx_terminal_sessions_lane_archived_started on terminal_sessions(lane_id, archived_at, started_at desc)")
     }
   }
 
@@ -3643,9 +4124,10 @@ final class DatabaseService {
       currentStatement.append(contentsOf: line)
       currentStatement.append("\n")
 
+      // Only a semicolon ends a statement, so the other lines need no look at
+      // the whole of it.
+      guard line.utf8.contains(UInt8(ascii: ";")) else { continue }
       let trimmed = currentStatement.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { continue }
-
       let isComplete = trimmed.withCString { sqlite3_complete($0) == 1 }
       guard isComplete else { continue }
 
@@ -3789,6 +4271,7 @@ final class DatabaseService {
     "lane_list_snapshots",
     "pr_auto_link_ignores",
     DatabaseService.pendingColumnReplaysTable,
+    DatabaseService.preparedSchemaTable,
   ]
 
   /// Local bookkeeping: columns an app update added whose stored changes are
@@ -3914,9 +4397,23 @@ final class DatabaseService {
 
   private func tableHasColumn(tableName: String, columnName: String) -> Bool {
     let normalizedColumnName = columnName.lowercased()
-    return query("pragma table_info('\(tableName.replacingOccurrences(of: "'", with: "''"))')") { statement in
-      (stringValue(statement, index: 1) ?? "").lowercased()
-    }.contains(normalizedColumnName)
+    let cachedOrGeneration: (columns: Set<String>?, generation: UInt64) = schemaCacheState.withLock {
+      ($0.knownColumns[tableName], $0.generation)
+    }
+    if let cached = cachedOrGeneration.columns {
+      return cached.contains(normalizedColumnName)
+    }
+    let columns = Set(
+      query("pragma table_info('\(tableName.replacingOccurrences(of: "'", with: "''"))')") { statement in
+        (stringValue(statement, index: 1) ?? "").lowercased()
+      }
+    )
+    schemaCacheState.withLock {
+      if $0.generation == cachedOrGeneration.generation {
+        $0.knownColumns[tableName] = columns
+      }
+    }
+    return columns.contains(normalizedColumnName)
   }
 
   private func forceSiteId(_ siteId: String) throws {
@@ -3946,36 +4443,37 @@ final class DatabaseService {
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(legacyURL.path)-wal"))
   }
 
+  /// Checks the file through the connection `openPreparedDatabase` left open,
+  /// or through one of its own. The file is closed before it is copied away.
   private func resetDisposableDatabaseIfNeeded(at url: URL) throws {
     guard fileManager.fileExists(atPath: url.path) else { return }
-    var scratch: OpaquePointer?
-    guard sqlite3_open_v2(url.path, &scratch, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+    if db != nil {
+      guard isDisposableDatabase(db) else { return }
+      closeLocked()
+    } else {
+      var scratch: OpaquePointer?
+      let openCode = sqlite3_open_v2(url.path, &scratch, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+      let isDisposable = openCode == SQLITE_OK && isDisposableDatabase(scratch)
       sqlite3_close(scratch)
-      return
+      guard isDisposable else { return }
     }
-    defer {
-      if let scratch {
-        sqlite3_close(scratch)
-      }
-    }
-
-    let tableNames = query(with: scratch, "select name from sqlite_master where type = 'table'") { statement in
-      stringValue(statement, index: 0) ?? ""
-    }
-    let hasCrrMetadata = tableNames.contains(where: { $0 == "crsql_master" || $0 == "crsql_site_id" || $0.hasSuffix("__crsql_clock") })
-    let isLegacyCacheOnly = Set(tableNames).isSubset(of: ["cached_json", "sync_metadata", "sqlite_sequence"])
-    let hasMalformedReplicaRows = hasMalformedTextPrimaryKeys(in: scratch)
-    guard isLegacyCacheOnly || !hasCrrMetadata || hasMalformedReplicaRows else { return }
 
     let backupURL = url.appendingPathExtension("phase6-backup")
     if !fileManager.fileExists(atPath: backupURL.path) {
       try? fileManager.copyItem(at: url, to: backupURL)
     }
-    sqlite3_close(scratch)
-    scratch = nil
     try? fileManager.removeItem(at: url)
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(url.path)-shm"))
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(url.path)-wal"))
+  }
+
+  private func isDisposableDatabase(_ handle: OpaquePointer?) -> Bool {
+    let tableNames = query(with: handle, "select name from sqlite_master where type = 'table'") { statement in
+      stringValue(statement, index: 0) ?? ""
+    }
+    let hasCrrMetadata = tableNames.contains(where: { $0 == "crsql_master" || $0 == "crsql_site_id" || $0.hasSuffix("__crsql_clock") })
+    let isLegacyCacheOnly = Set(tableNames).isSubset(of: ["cached_json", "sync_metadata", "sqlite_sequence"])
+    return isLegacyCacheOnly || !hasCrrMetadata || hasMalformedTextPrimaryKeys(in: handle)
   }
 
   private func hasMalformedTextPrimaryKeys(in handle: OpaquePointer?) -> Bool {
@@ -4010,10 +4508,12 @@ final class DatabaseService {
         continue
       }
 
+      // SQLite sorts every blob after every text, so this finds one through
+      // the key's index and does not read the table.
       let malformed = !query(with: handle, """
         select 1
           from \(quoteIdentifier(tableName))
-         where typeof(\(quoteIdentifier(primaryKey.name))) = 'blob'
+         where \(quoteIdentifier(primaryKey.name)) >= x''
          limit 1
       """) { _ in true }.isEmpty
       if malformed {
@@ -4035,8 +4535,11 @@ final class DatabaseService {
     }
   }
 
+  /// Does not wait for `accessQueue`, which a changeset apply holds for a
+  /// whole batch while the main thread opens a project. A write reads the id
+  /// once, at its start, so a switch in the middle of it changes nothing.
   func setActiveProjectId(_ projectId: String?) {
-    withLock { activeProjectIdOverride = projectId }
+    activeProjectIdOverride = projectId
   }
 
   func hasProject(id: String) -> Bool {
@@ -4068,7 +4571,7 @@ final class DatabaseService {
       throw sqliteError(SyncHydrationMessaging.waitingForProjectData)
     }
 
-    let now = ISO8601DateFormatter().string(from: Date())
+    let now = Self.iso8601NowString()
     let displayName = nonEmpty(project.displayName)
       ?? rootPath.split(separator: "/").last.map(String.init)
       ?? "Project"
@@ -4233,13 +4736,23 @@ final class DatabaseService {
   }
 
   private func hasTable(named tableName: String) -> Bool {
-    querySingle(
-      "select 1 from sqlite_master where type = 'table' and name = ? limit 1",
-      bind: { [self] statement in
-        try self.bindText(tableName, to: statement, index: 1)
-      },
-      map: { _ in true }
-    ) ?? false
+    let cachedOrGeneration: (tables: Set<String>?, generation: UInt64) = schemaCacheState.withLock {
+      ($0.knownTables, $0.generation)
+    }
+    if let known = cachedOrGeneration.tables {
+      return known.contains(tableName)
+    }
+    let tables = Set(
+      query("select name from sqlite_master where type = 'table'") { statement in
+        stringValue(statement, index: 0) ?? ""
+      }
+    )
+    schemaCacheState.withLock {
+      if $0.generation == cachedOrGeneration.generation {
+        $0.knownTables = tables
+      }
+    }
+    return tables.contains(tableName)
   }
 
   private func prepareTemporaryIdTable(named tableName: String, ids: [String]) throws {
@@ -4309,6 +4822,10 @@ final class DatabaseService {
       }
       throw sqliteError(message)
     }
+    if Self.sqlMutatesSchema(sql) {
+      finalizeWriterStatementsLocked()
+      invalidateSchemaCache()
+    }
   }
 
   private func exec(_ sql: String) throws {
@@ -4347,11 +4864,26 @@ final class DatabaseService {
 
   private func execute(_ sql: String, bind: (OpaquePointer) throws -> Void) throws -> Int {
     guard let db else { throw sqliteError("Database is not open.") }
-    var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-      throw sqliteError(sqliteMessage(db))
+    let cacheable = Self.canCacheStatement(sql)
+    let statement: OpaquePointer
+    if cacheable, let cached = takeCachedStatement(for: sql, isReadHandle: false) {
+      statement = cached
+    } else {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        throw sqliteError(sqliteMessage(db))
+      }
+      statement = prepared
     }
-    defer { sqlite3_finalize(statement) }
+    defer {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      if cacheable {
+        returnCachedStatement(statement, for: sql, isReadHandle: false)
+      } else {
+        sqlite3_finalize(statement)
+      }
+    }
     try bind(statement)
     let result = sqlite3_step(statement)
     guard result == SQLITE_DONE || result == SQLITE_ROW else {
@@ -4366,11 +4898,28 @@ final class DatabaseService {
 
   private func query<T>(with handle: OpaquePointer?, _ sql: String, bind: ((OpaquePointer) throws -> Void)? = nil, map: (OpaquePointer) -> T) -> [T] {
     guard let handle else { return [] }
-    var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-      return []
+    let isReadHandle = isOnReadQueue && handle == readDb
+    let isWriterHandle = !isOnReadQueue && handle == db
+    let cacheable = (isReadHandle || isWriterHandle) && Self.canCacheStatement(sql)
+    let statement: OpaquePointer
+    if cacheable, let cached = takeCachedStatement(for: sql, isReadHandle: isReadHandle) {
+      statement = cached
+    } else {
+      var prepared: OpaquePointer?
+      guard sqlite3_prepare_v2(handle, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+        return []
+      }
+      statement = prepared
     }
-    defer { sqlite3_finalize(statement) }
+    defer {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      if cacheable {
+        returnCachedStatement(statement, for: sql, isReadHandle: isReadHandle)
+      } else {
+        sqlite3_finalize(statement)
+      }
+    }
     do {
       try bind?(statement)
     } catch {
@@ -4405,16 +4954,20 @@ final class DatabaseService {
     }
   }
 
-  private func bindHexBlob(_ value: String, to statement: OpaquePointer, index: Int32) throws {
-    guard let data = Data(hex: value) else {
-      throw sqliteError("Invalid hex string for blob binding.")
-    }
+  private func bindBlob(_ data: Data, to statement: OpaquePointer, index: Int32) throws {
     try data.withUnsafeBytes { rawBuffer in
       let bytes = rawBuffer.baseAddress
       if sqlite3_bind_blob(statement, index, bytes, Int32(data.count), sqliteTransient) != SQLITE_OK {
         throw sqliteError(sqliteMessage(sqlite3_db_handle(statement)))
       }
     }
+  }
+
+  private func bindHexBlob(_ value: String, to statement: OpaquePointer, index: Int32) throws {
+    guard let data = Data(hex: value) else {
+      throw sqliteError("Invalid hex string for blob binding.")
+    }
+    try bindBlob(data, to: statement, index: index)
   }
 
   private func bindScalar(_ value: SyncScalarValue, to statement: OpaquePointer, index: Int32) throws {
@@ -4518,9 +5071,7 @@ final class DatabaseService {
   }
 
   private func tableExists(_ name: String) -> Bool {
-    queryInt64("select 1 from sqlite_master where type = 'table' and name = ? limit 1") { [self] statement in
-      try self.bindText(name, to: statement, index: 1)
-    } != nil
+    hasTable(named: name)
   }
 
   private func parseAlterTableTarget(_ sql: String) -> String? {
@@ -4585,6 +5136,7 @@ final class DatabaseService {
     """)
     try run("create unique index if not exists idx_crsql_changes_unique on crsql_changes([table], pk, cid, db_version, site_id, cl, seq)")
     try run("create index if not exists idx_crsql_changes_version on crsql_changes(db_version, cl, seq)")
+    try run("create index if not exists idx_crsql_changes_site_version on crsql_changes(site_id, db_version, cl, seq)")
     // `idx_crsql_changes_unique` leads with ([table], pk), so it already serves
     // every per-row lookup; a second index on that prefix only added a B-tree
     // write to every synced change (ADE-IOS-1C).
@@ -4837,8 +5389,9 @@ final class DatabaseService {
         ? persistedChangesForRow(table: first.table, pk: first.pk)
         : rowChanges
       let effectiveRowChanges = materializationChanges.isEmpty ? rowChanges : materializationChanges
+      let sortedRowChanges = effectiveRowChanges.sorted(by: sortChanges)
 
-      if rowChangesRepresentDeletedRow(effectiveRowChanges, in: tableInfo, primaryKeyColumn: primaryKeyColumn) {
+      if rowChangesRepresentDeletedRow(sortedRowChanges: sortedRowChanges, in: tableInfo, primaryKeyColumn: primaryKeyColumn) {
         if existingRow != nil {
           try deleteRow(in: tableInfo, pkPairs: pkPairs)
         }
@@ -4848,7 +5401,7 @@ final class DatabaseService {
       var finalRow = existingRow
       var sawDelete = false
 
-      for change in effectiveRowChanges.sorted(by: sortChanges) {
+      for change in sortedRowChanges {
         if isDeleteColumnId(change.cid) {
           finalRow = nil
           sawDelete = true
@@ -5284,11 +5837,11 @@ final class DatabaseService {
   }
 
   private func rowChangesRepresentDeletedRow(
-    _ rowChanges: [CrsqlChangeRow],
+    sortedRowChanges rowChanges: [CrsqlChangeRow],
     in tableInfo: SyncTableInfo,
     primaryKeyColumn: String
   ) -> Bool {
-    if let latestChange = rowChanges.sorted(by: sortChanges).last, isDeleteColumnId(latestChange.cid) {
+    if let latestChange = rowChanges.last, isDeleteColumnId(latestChange.cid) {
       return true
     }
 

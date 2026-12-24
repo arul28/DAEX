@@ -8,6 +8,13 @@ export const SUPPORTED_LANGUAGES: readonly BundledLanguage[] = [
   "markdown", "diff", "c", "cpp", "ruby", "php", "swift", "kotlin",
 ];
 
+/** The short names agents write after a fence. */
+const LANGUAGE_ALIASES: Readonly<Record<string, BundledLanguage>> = {
+  ts: "typescript", mts: "typescript", cts: "typescript", js: "javascript", mjs: "javascript", cjs: "javascript",
+  py: "python", rs: "rust", golang: "go", sh: "bash", zsh: "bash", console: "bash", yml: "yaml", jsonc: "json",
+  md: "markdown", patch: "diff", "c++": "cpp", rb: "ruby", kt: "kotlin",
+};
+
 export const DEFAULT_SHIKI_THEME = "github-dark-dimmed";
 
 type ShikiHighlighter = {
@@ -144,7 +151,8 @@ export function createShikiHighlightEngine(options: HighlightEngineOptions = {})
     } catch {
       return "";
     }
-    const lang = isSupportedShikiLanguage(language) ? language : "text";
+    const named = LANGUAGE_ALIASES[language.toLowerCase()] ?? language.toLowerCase();
+    const lang = isSupportedShikiLanguage(named) ? named : "text";
     if (lang !== "text") {
       try {
         await ensureLanguage(highlighter, lang);

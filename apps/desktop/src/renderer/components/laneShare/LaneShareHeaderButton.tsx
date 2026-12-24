@@ -19,7 +19,8 @@ export const LANE_SHARE_PANEL_WIDTH = 340;
 
 /**
  * The Share button of a lane: in the chat header and the lane header, on
- * every lane that can be shared (not the main checkout). It is the header's
+ * every lane, the main checkout included (its panel says when Collaborate
+ * would run agents in the repository root). It is the header's
  * own quiet icon button: unshared, a single glyph; shared, the people's faces
  * (a ring on whoever is here now). An accent dot says someone is asking to
  * join. It opens the Share panel in a popover under it, and reads the lane
@@ -40,8 +41,25 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
   /** `lane`: the lane header's 28 px ghost square; `chat`: the chat header's 24 px glyph. */
   variant?: "chat" | "lane";
 }) {
-  const laneType = useAppStore((s) => (laneId ? s.lanes.find((lane) => lane.id === laneId)?.laneType ?? null : null));
-  const shareable = Boolean(laneId) && laneType !== "primary";
+  const laneType = useAppStore((s) => {
+    if (!laneId) return null;
+    const pinKey = pin?.key ?? null;
+    if (!pinKey || pinKey === s.projectBinding?.key) {
+      const own = s.lanes.find((lane) => lane.id === laneId);
+      if (own) return own.laneType ?? null;
+    }
+    const slices = Object.values(s.crossMachineLanesByMachineId);
+    if (pinKey) {
+      const matched = slices.find((slice) => slice.binding?.key === pinKey)?.lanes.find((lane) => lane.id === laneId);
+      if (matched) return matched.laneType ?? null;
+    }
+    for (const slice of slices) {
+      const found = slice.lanes.find((lane) => lane.id === laneId);
+      if (found) return found.laneType ?? null;
+    }
+    return s.lanes.find((lane) => lane.id === laneId)?.laneType ?? null;
+  });
+  const shareable = Boolean(laneId);
   const { key, entry, pin: listPin } = useLaneShareList(pin, { enabled: shareable });
   const requests = useLaneShareRequests(key);
   const removing = useLaneShareStore((s) => s.removing);
@@ -60,7 +78,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
     live.length === 0 ? "Share lane" : `Shared with ${live.length === 1 ? laneSharePerson(live[0]!).name : `${live.length} people`}`,
     here > 0 ? `${here} here now` : null,
     asks > 0 ? `${asks} asking to join` : null,
-  ].filter(Boolean).join(" · ");
+  ].filter(Boolean).join(", ");
   const shared = live.length > 0;
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -74,6 +92,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
           )}
           data-variant={variant}
           data-shared={shared || undefined}
+          data-asks={asks > 0 || undefined}
           title={label}
           aria-label={label}
           data-testid="lane-share-header-button"
@@ -83,7 +102,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
           ) : (
             <UserPlus size={16} weight={variant === "lane" ? "regular" : "bold"} aria-hidden />
           )}
-          {asks > 0 ? <span className="ade-ls-share-dot" aria-hidden /> : null}
+          {asks > 0 ? <span key={asks} className="ade-ls-share-dot" aria-hidden /> : null}
         </button>
       </Popover.Trigger>
       <Popover.Portal container={portalContainer ?? undefined}>
@@ -105,6 +124,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
             listKey={key}
             machineName={pin?.kind === "remote" ? pin.runtimeName : null}
             sessionId={sessionId}
+            isPrimary={laneType === "primary"}
             onClose={() => setOpen(false)}
           />
         </Popover.Content>

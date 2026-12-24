@@ -26,6 +26,7 @@
 
 import { createHash } from "node:crypto";
 import type { Logger } from "../../logging/logger";
+import { isPathInside } from "../../shared/pathCompare";
 import {
   createAcpConnection,
   initializeAcpConnection,
@@ -90,6 +91,30 @@ export function hashSpawnInvocation(plan: Pick<AcpSpawnPlan, "command" | "args">
   return hash.digest("hex").slice(0, 16);
 }
 
+/**
+ * Per-chat identity/lineage environment variables that must never be shared
+ * across pooled ACP processes (Scout chats and Scout-spawned child chats on
+ * pooled dialects such as Kimi, Grok, and Devin). When any of these is set,
+ * the pool isolates the chat into its own private process so `ADE_CHAT_SESSION_ID`
+ * and lineage env vars stay bound to the owning chat.
+ */
+const SCOUT_OR_CHILD_PRIVATE_ENV_KEYS = [
+  "ADE_PARENT_CHAT_SESSION_ID",
+  "DAEX_PARENT_CHAT_SESSION_ID",
+  "ADE_SPAWN_KIND",
+  "DAEX_SPAWN_KIND",
+  "ADE_BOT_SUBJECT_ID",
+  "DAEX_BOT_SUBJECT_ID",
+] as const;
+
+export function envRequiresPrivateAcpProcess(env: NodeJS.ProcessEnv | undefined): boolean {
+  if (!env) return false;
+  return SCOUT_OR_CHILD_PRIVATE_ENV_KEYS.some((key) => {
+    const value = env[key];
+    return typeof value === "string" && value.trim().length > 0;
+  });
+}
+
 export function buildAcpPoolKey(parts: AcpPoolKeyParts): string {
   const base = `${parts.providerId}:${parts.cwd}:${parts.envHash}:${parts.invocationHash}:g${parts.loginGeneration ?? 0}`;
   return parts.privateToken ? `${base}:${parts.privateToken}` : base;
@@ -99,14 +124,20 @@ export type AcpPooledConnection = {
   connection: AcpConnection;
   generation: number;
   poolKey: string;
-  /** Release this lease. Idempotent. */
-  release: () => void;
+  /**
+   * Release this lease. Idempotent. `keepWarm: false`: the process hangs, so
+   * no later lease gets it. It ends now, or with the last chat that holds it.
+   */
+  release: (options?: { keepWarm?: boolean }) => void;
   /** End the process now, whatever the reference count says. */
   evict: (reason: string) => void;
 };
 
 type PoolEntry = {
+  /** Where the pool keeps it: its lease key, or its own once it is retired. */
+  poolKey: string;
   providerId: string;
+  cwd: string;
   connection: AcpConnection;
   generation: number;
   refCount: number;
@@ -121,7 +152,12 @@ export type AcpSessionPool = {
   /** True when the key currently holds a live connection. */
   has(poolKey: string): boolean;
   /** End every connection. Call on shutdown. */
-  disposeAll(reason: string): void;
+  disposeAll(reason: string, options?: { immediate?: boolean }): void;
+  /**
+   * End every pooled connection whose working directory is inside
+   * `workspacePath` (lane delete or archive/reclaim). Returns how many ended.
+   */
+  evictForWorkspace(workspacePath: string, reason?: string, options?: { immediate?: boolean }): number;
   /**
    * End this provider's unused connections now instead of after the idle
    * window: its login changed, so a warm process holds the old one. A
@@ -161,53 +197,58 @@ export function createAcpSessionPool(): AcpSessionPool {
   const building = new Map<string, Promise<PoolEntry>>();
   let generationCounter = 0;
 
-  const dropEntry = (poolKey: string, entry: PoolEntry, reason: string) => {
-    if (entries.get(poolKey) !== entry) return;
-    entries.delete(poolKey);
+  const dropEntry = (entry: PoolEntry, reason: string, options?: { immediate?: boolean }) => {
+    if (entries.get(entry.poolKey) !== entry) return;
+    entries.delete(entry.poolKey);
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    entry.connection.dispose(reason);
+    entry.connection.dispose(reason, options);
   };
 
-  const startIdleTimer = (poolKey: string, entry: PoolEntry) => {
+  /** No new lease gets this process, and it ends with its last one. The chats on it go on. */
+  const retireEntry = (entry: PoolEntry) => {
+    entries.delete(entry.poolKey);
+    entry.poolKey = `retired:${entry.generation}`;
+    entry.idleTtlMs = 0;
+    entries.set(entry.poolKey, entry);
+  };
+
+  const startIdleTimer = (entry: PoolEntry) => {
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
     if (entry.idleTtlMs <= 0) {
-      dropEntry(poolKey, entry, "idle, no warm window for this dialect");
+      dropEntry(entry, "idle, no warm window");
       return;
     }
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
       if (entry.refCount > 0) return;
-      dropEntry(poolKey, entry, "idle time to live elapsed");
+      dropEntry(entry, "idle time to live elapsed");
     }, entry.idleTtlMs);
     entry.idleTimer.unref?.();
   };
 
-  const lease = (poolKey: string, entry: PoolEntry): AcpPooledConnection => {
+  const lease = (entry: PoolEntry): AcpPooledConnection => {
     entry.refCount += 1;
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
     }
-    const generation = entry.generation;
     let released = false;
     return {
       connection: entry.connection,
-      generation,
-      poolKey,
-      release: () => {
+      generation: entry.generation,
+      poolKey: entry.poolKey,
+      release: (options) => {
         if (released) return;
         released = true;
-        const current = entries.get(poolKey);
         // A stale release must not touch the connection that replaced this one.
-        if (!current || current.generation !== generation) return;
-        current.refCount = Math.max(0, current.refCount - 1);
-        if (current.refCount === 0) startIdleTimer(poolKey, current);
+        if (entries.get(entry.poolKey) !== entry) return;
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        if (options?.keepWarm === false) retireEntry(entry);
+        if (entry.refCount === 0) startIdleTimer(entry);
       },
       evict: (reason: string) => {
         released = true;
-        const current = entries.get(poolKey);
-        if (!current || current.generation !== generation) return;
-        dropEntry(poolKey, current, reason);
+        dropEntry(entry, reason);
       },
     };
   };
@@ -228,13 +269,17 @@ export function createAcpSessionPool(): AcpSessionPool {
         ...(args.handshakeTimeoutMs !== undefined ? { timeoutMs: args.handshakeTimeoutMs } : {}),
       });
     } catch (error) {
-      connection.dispose("handshake failed");
+      connection.dispose("handshake failed", { intentional: false });
       throw error;
     }
-    const isPrivate = args.dialect.oneProcessPerSession || args.privateProcess === true;
+    const isPrivate = args.dialect.oneProcessPerSession
+      || args.privateProcess === true
+      || envRequiresPrivateAcpProcess(args.spawnPlan.env);
     generationCounter += 1;
     const entry: PoolEntry = {
+      poolKey,
       providerId: args.dialect.providerId,
+      cwd: args.spawnPlan.cwd,
       connection,
       generation: generationCounter,
       refCount: 0,
@@ -242,7 +287,7 @@ export function createAcpSessionPool(): AcpSessionPool {
       idleTtlMs: isPrivate ? 0 : args.idleTtlMs ?? ACP_IDLE_TTL_MS,
     };
     connection.onExit(() => {
-      dropEntry(poolKey, entry, "agent process exited");
+      dropEntry(entry, "agent process exited");
     });
     entries.set(poolKey, entry);
     return entry;
@@ -250,7 +295,9 @@ export function createAcpSessionPool(): AcpSessionPool {
 
   return {
     acquire: async (args: AcquireAcpConnectionArgs) => {
-      const isPrivate = args.dialect.oneProcessPerSession || args.privateProcess === true;
+      const isPrivate = args.dialect.oneProcessPerSession
+        || args.privateProcess === true
+        || envRequiresPrivateAcpProcess(args.spawnPlan.env);
       const poolKey = buildAcpPoolKey({
         providerId: args.dialect.providerId,
         cwd: args.spawnPlan.cwd,
@@ -263,8 +310,8 @@ export function createAcpSessionPool(): AcpSessionPool {
       const STALE_INIT_RETRY_LIMIT = 2;
       for (let staleInitRetries = 0; ; staleInitRetries += 1) {
         const existing = entries.get(poolKey);
-        if (existing?.connection.isAlive()) return lease(poolKey, existing);
-        if (existing) dropEntry(poolKey, existing, "connection is not alive");
+        if (existing?.connection.isAlive()) return lease(existing);
+        if (existing) dropEntry(existing, "connection is not alive");
 
         let inFlight = building.get(poolKey);
         if (!inFlight) {
@@ -276,7 +323,7 @@ export function createAcpSessionPool(): AcpSessionPool {
         // The connection may have died, or been evicted, while it was building.
         // Retry briefly rather than handing out a corpse, capped so a process
         // that exits immediately after initialize cannot spin forever.
-        if (current === built && built.connection.isAlive()) return lease(poolKey, built);
+        if (current === built && built.connection.isAlive()) return lease(built);
         if (staleInitRetries >= STALE_INIT_RETRY_LIMIT) {
           throw new Error(`${args.dialect.displayName} ACP connection exited immediately after initialization.`);
         }
@@ -284,17 +331,26 @@ export function createAcpSessionPool(): AcpSessionPool {
     },
     size: () => entries.size,
     has: (poolKey: string) => entries.get(poolKey)?.connection.isAlive() === true,
-    disposeAll: (reason: string) => {
-      for (const [poolKey, entry] of [...entries.entries()]) {
-        dropEntry(poolKey, entry, reason);
+    disposeAll: (reason: string, options?: { immediate?: boolean }) => {
+      for (const entry of [...entries.values()]) {
+        dropEntry(entry, reason, options);
       }
       entries.clear();
     },
+    evictForWorkspace: (workspacePath: string, reason = "workspace retired", options?: { immediate?: boolean }) => {
+      let ended = 0;
+      for (const entry of [...entries.values()]) {
+        if (!isPathInside(entry.cwd, workspacePath)) continue;
+        dropEntry(entry, reason, options);
+        ended += 1;
+      }
+      return ended;
+    },
     disposeIdle: (providerId: string | null, reason: string) => {
       let ended = 0;
-      for (const [poolKey, entry] of [...entries.entries()]) {
+      for (const entry of [...entries.values()]) {
         if ((providerId !== null && entry.providerId !== providerId) || entry.refCount > 0) continue;
-        dropEntry(poolKey, entry, reason);
+        dropEntry(entry, reason);
         ended += 1;
       }
       return ended;

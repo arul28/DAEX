@@ -151,22 +151,36 @@ public struct InputEffectCheck: Equatable, Sendable {
     public let changed: Bool
     public let finalHash: Int?
     public let samples: Int
+    public let elapsedMs: Int
 
-    public init(changed: Bool, finalHash: Int?, samples: Int) {
+    public init(changed: Bool, finalHash: Int?, samples: Int, elapsedMs: Int = 0) {
         self.changed = changed
         self.finalHash = finalHash
         self.samples = samples
+        self.elapsedMs = elapsedMs
     }
 }
 
-/// Compares post-input frames against a pre-input baseline with optional motion
-/// settle checking so rubber-band bounce-backs (e.g. Photos edge swipe) do not
-/// report false-positive `observed` changes.
+/// Compares post-input frames against a pre-input baseline with adaptive early-exit
+/// settle checking: snappy taps exit as soon as 2 consecutive post-change
+/// frames stabilize (~50–120 ms), while still allowing up to `budgetMs` for slow
+/// animations/transitions. A swipe that rubber-bands back to where it started is
+/// "no change" as soon as it rests there. A tap never is: its first frames are
+/// often a highlight that fades before the app has answered, so "no change" is
+/// only said once the whole window has passed.
 public enum InputEffectPoller {
     /// Default wait budget for post-input observation (400 ms).
     public static let defaultBudgetMs = 400
+    /// How long a tap is watched before it is called "no change". Only a tap
+    /// that changes nothing waits this long: one whose change is still moving
+    /// (a switch's spring) is answered after `defaultBudgetMs`.
+    public static let defaultTapBudgetMs = 800
     /// Default motion settle window for swipes and scrolls (120 ms).
     public static let defaultSwipeSettleMs = 120
+    /// Adaptive early-exit minimum stable window for snappy taps (~32 ms = 2 stable frames).
+    public static let defaultTapMinSettleMs = 32
+    /// Consecutive matching post-change frames required before adaptive early exit.
+    public static let defaultMinStableFrames = 2
     public static let defaultPollIntervalMs = 16
 
     public static func waitForEffect(
@@ -174,59 +188,325 @@ public enum InputEffectPoller {
         budgetMs: Int = defaultBudgetMs,
         settleMs: Int = 0,
         pollIntervalMs: Int = defaultPollIntervalMs,
+        adaptiveSettleMs: Int? = nil,
+        minStableFrames: Int = defaultMinStableFrames,
+        allowActiveTransitionExit: Bool = false,
         nowMs: @Sendable () -> Double,
         sleepMs: @Sendable (Int) async throws -> Void,
         readHash: @Sendable () async -> Int?
     ) async -> InputEffectCheck {
         let start = nowMs()
         let deadline = start + Double(max(0, budgetMs))
+        let requiredFrames = max(1, minStableFrames)
         var samples = 0
         var lastHash: Int? = nil
+        var consecutiveSame = 0
+        var distinctChangedFrames = 0
         var stableSince = start
         var sawTransientChange = false
 
+        func finish(_ changed: Bool, _ finalHash: Int?) -> InputEffectCheck {
+            let elapsed = max(0, Int((nowMs() - start).rounded()))
+            return InputEffectCheck(changed: changed, finalHash: finalHash, samples: samples, elapsedMs: elapsed)
+        }
+
         while true {
             guard let current = await readHash() else {
-                return InputEffectCheck(changed: lastHash != nil && lastHash != before, finalHash: lastHash, samples: samples)
+                return finish(lastHash != nil && lastHash != before, lastHash)
             }
             samples += 1
             let now = nowMs()
 
-            if settleMs <= 0 {
+            if lastHash == current {
+                consecutiveSame += 1
+            } else {
+                lastHash = current
+                consecutiveSame = 1
+                stableSince = now
+                if current != before {
+                    distinctChangedFrames += 1
+                }
+            }
+            if current != before {
+                sawTransientChange = true
+            }
+
+            if let adaptiveMs = adaptiveSettleMs {
+                let stableFor = now - stableSince
+                // Adaptive early exit: 2+ consecutive identical post-change frames
+                // held for at least `adaptiveMs` confirms the UI updated cleanly.
+                if current != before && consecutiveSame >= requiredFrames && stableFor >= Double(max(0, adaptiveMs)) {
+                    return finish(true, current)
+                }
+                // For taps (which never rubber-band), 3+ distinct consecutive
+                // non-baseline frames over >= 48 ms unambiguously confirm an
+                // active transition animation (e.g. UINavigationController push)
+                // without waiting out the full animation budget.
+                if allowActiveTransitionExit && current != before && distinctChangedFrames >= 3 && (now - start) >= 48 {
+                    return finish(true, current)
+                }
+                // Back at the baseline is not an answer here (a tap's highlight
+                // fades before a slow app reacts): keep watching to the deadline.
+                if now >= deadline || (current != before && now - start >= Double(defaultBudgetMs)) {
+                    return finish(current != before, current)
+                }
+            } else if settleMs <= 0 {
                 if current != before || now >= deadline {
-                    return InputEffectCheck(changed: current != before, finalHash: current, samples: samples)
+                    return finish(current != before, current)
                 }
             } else {
-                if current != before {
-                    sawTransientChange = true
-                }
-                if lastHash != current {
-                    lastHash = current
-                    stableSince = now
-                }
                 let stableFor = now - stableSince
                 // Exit early once a real non-baseline frame has held steady for `settleMs`.
                 if current != before && stableFor >= Double(settleMs) {
-                    return InputEffectCheck(changed: true, finalHash: current, samples: samples)
+                    return finish(true, current)
                 }
                 // Exit early if a transient bounce returned to baseline and stayed there for `settleMs`.
                 if sawTransientChange && current == before && stableFor >= Double(settleMs) {
-                    return InputEffectCheck(changed: false, finalHash: current, samples: samples)
+                    return finish(false, current)
                 }
                 if now >= deadline {
-                    return InputEffectCheck(changed: current != before, finalHash: current, samples: samples)
+                    return finish(current != before, current)
                 }
             }
 
             let remaining = deadline - now
             if remaining <= 0 {
-                return InputEffectCheck(changed: current != before, finalHash: current, samples: samples)
+                return finish(current != before, current)
             }
             let wait = min(max(1, pollIntervalMs), max(1, Int(remaining.rounded(.up))))
             do {
                 try await sleepMs(wait)
             } catch {
-                return InputEffectCheck(changed: current != before, finalHash: current, samples: samples)
+                return finish(current != before, current)
+            }
+        }
+    }
+}
+
+/// Minimal frame stamp sample consumed by `FrameSettler` (status-bar-masked hash + monotonic seq).
+public struct FrameStampSample: Equatable, Sendable {
+    public let hash: Int
+    public let frameSeq: UInt64
+
+    public init(hash: Int, frameSeq: UInt64) {
+        self.hash = hash
+        self.frameSeq = frameSeq
+    }
+}
+
+/// Result of `apple settle`: waits for UI quiescence backed by status-bar-masked IOSurface hashing.
+public struct FrameSettleResult: Equatable, Sendable {
+    public let settled: Bool
+    public let changed: Bool
+    public let hash: Int?
+    public let frameSeq: UInt64?
+    public let elapsedMs: Int
+    public let changes: Int
+    public let quietMs: Int
+
+    public init(
+        settled: Bool,
+        changed: Bool,
+        hash: Int?,
+        frameSeq: UInt64?,
+        elapsedMs: Int,
+        changes: Int,
+        quietMs: Int
+    ) {
+        self.settled = settled
+        self.changed = changed
+        self.hash = hash
+        self.frameSeq = frameSeq
+        self.elapsedMs = elapsedMs
+        self.changes = changes
+        self.quietMs = quietMs
+    }
+}
+
+/// Result of `apple watch`: waits for the next status-bar-masked frame change (and optional settle).
+public struct FrameWatchResult: Equatable, Sendable {
+    public let changed: Bool
+    public let settled: Bool
+    public let hash: Int?
+    public let frameSeq: UInt64?
+    public let elapsedMs: Int
+
+    public init(
+        changed: Bool,
+        settled: Bool,
+        hash: Int?,
+        frameSeq: UInt64?,
+        elapsedMs: Int
+    ) {
+        self.changed = changed
+        self.settled = settled
+        self.hash = hash
+        self.frameSeq = frameSeq
+        self.elapsedMs = elapsedMs
+    }
+}
+
+/// Event-driven UI quiescence and frame-change waiter backed by `FrameCapture`
+/// `frameSeq` + status-bar-masked pixel hashing.
+public enum FrameSettler {
+    public static let defaultQuietMs = 150
+    public static let minQuietMs = 32
+    public static let maxQuietMs = 5_000
+    public static let defaultTimeoutMs = 5_000
+    public static let minTimeoutMs = 50
+    public static let maxTimeoutMs = 25_000
+    public static let defaultPollIntervalMs = 16
+
+    public static func waitForSettle(
+        quietMs: Int = defaultQuietMs,
+        timeoutMs: Int = defaultTimeoutMs,
+        waitForChange: Bool = false,
+        pollIntervalMs: Int = defaultPollIntervalMs,
+        nowMs: @Sendable () -> Double,
+        sleepMs: @Sendable (Int) async throws -> Void,
+        readStamp: @Sendable () async -> FrameStampSample?
+    ) async -> FrameSettleResult {
+        let clampedQuiet = max(minQuietMs, min(maxQuietMs, quietMs))
+        let clampedTimeout = max(minTimeoutMs, min(maxTimeoutMs, timeoutMs))
+        let start = nowMs()
+        let deadline = start + Double(clampedTimeout)
+
+        var initialHash: Int? = nil
+        var lastSample: FrameStampSample? = nil
+        var consecutiveSame = 0
+        var stableSince = start
+        var changes = 0
+        var sawChange = false
+
+        func finish(_ settled: Bool) -> FrameSettleResult {
+            let elapsed = max(0, Int((nowMs() - start).rounded()))
+            return FrameSettleResult(
+                settled: settled,
+                changed: sawChange,
+                hash: lastSample?.hash,
+                frameSeq: lastSample?.frameSeq,
+                elapsedMs: elapsed,
+                changes: changes,
+                quietMs: clampedQuiet
+            )
+        }
+
+        while true {
+            guard let sample = await readStamp() else {
+                return finish(false)
+            }
+            let now = nowMs()
+            if initialHash == nil {
+                initialHash = sample.hash
+                lastSample = sample
+                consecutiveSame = 1
+                stableSince = now
+            } else if lastSample?.hash == sample.hash {
+                lastSample = sample
+                consecutiveSame += 1
+            } else {
+                lastSample = sample
+                consecutiveSame = 1
+                stableSince = now
+                changes += 1
+                if sample.hash != initialHash {
+                    sawChange = true
+                }
+            }
+
+            let stableFor = now - stableSince
+            let changeSatisfied = !waitForChange || sawChange
+            if changeSatisfied && consecutiveSame >= 2 && stableFor >= Double(clampedQuiet) {
+                return finish(true)
+            }
+            if now >= deadline {
+                return finish(false)
+            }
+            let remaining = deadline - now
+            let wait = min(max(1, pollIntervalMs), max(1, Int(remaining.rounded(.up))))
+            do {
+                try await sleepMs(wait)
+            } catch {
+                return finish(false)
+            }
+        }
+    }
+
+    public static func waitForChange(
+        sinceHash: Int? = nil,
+        sinceSeq: UInt64? = nil,
+        timeoutMs: Int = defaultTimeoutMs,
+        settleMs: Int = 0,
+        pollIntervalMs: Int = defaultPollIntervalMs,
+        nowMs: @Sendable () -> Double,
+        sleepMs: @Sendable (Int) async throws -> Void,
+        readStamp: @Sendable () async -> FrameStampSample?
+    ) async -> FrameWatchResult {
+        let clampedTimeout = max(minTimeoutMs, min(maxTimeoutMs, timeoutMs))
+        let clampedSettle = max(0, min(maxQuietMs, settleMs))
+        let start = nowMs()
+        let deadline = start + Double(clampedTimeout)
+
+        var baselineHash = sinceHash
+        let baselineSeq = sinceSeq
+        var lastSample: FrameStampSample? = nil
+        var consecutiveSame = 0
+        var stableSince = start
+        var changed = false
+
+        func finish(changed: Bool, settled: Bool) -> FrameWatchResult {
+            let elapsed = max(0, Int((nowMs() - start).rounded()))
+            return FrameWatchResult(
+                changed: changed,
+                settled: settled,
+                hash: lastSample?.hash,
+                frameSeq: lastSample?.frameSeq,
+                elapsedMs: elapsed
+            )
+        }
+
+        while true {
+            guard let sample = await readStamp() else {
+                return finish(changed: changed, settled: false)
+            }
+            let now = nowMs()
+            if baselineHash == nil && baselineSeq == nil {
+                baselineHash = sample.hash
+            }
+            if lastSample?.hash == sample.hash {
+                lastSample = sample
+                consecutiveSame += 1
+            } else {
+                lastSample = sample
+                consecutiveSame = 1
+                stableSince = now
+            }
+
+            let hashChanged = baselineHash.map { sample.hash != $0 } ?? false
+            let seqChanged = baselineHash == nil && baselineSeq.map { sample.frameSeq != $0 } ?? false
+            if hashChanged || seqChanged {
+                changed = true
+            }
+
+            if changed {
+                if clampedSettle <= 0 {
+                    return finish(changed: true, settled: true)
+                }
+                let stableFor = now - stableSince
+                if consecutiveSame >= 2 && stableFor >= Double(clampedSettle) {
+                    return finish(changed: true, settled: true)
+                }
+            }
+
+            if now >= deadline {
+                return finish(changed: changed, settled: changed && clampedSettle <= 0)
+            }
+            let remaining = deadline - now
+            let wait = min(max(1, pollIntervalMs), max(1, Int(remaining.rounded(.up))))
+            do {
+                try await sleepMs(wait)
+            } catch {
+                return finish(changed: changed, settled: false)
             }
         }
     }

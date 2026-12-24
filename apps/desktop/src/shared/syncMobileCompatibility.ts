@@ -261,9 +261,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // limited.
   "ai.cursorCloudFleet",
   "ai.getCursorCloudFleet",
-  // The phone's ADE Cloud page; optional so an older brain simply omits it.
+  // The phone's ADE Cloud page & out-of-chat approval push actions; optional so an older brain simply omits them.
   "cloud.read",
   "cloud.write",
+  "cloud.respondExternalApproval",
   // A kept ADE Cloud lane moved to this machine (ADE Web and the phone pin it); an older brain omits them.
   "cloud.previewKeptLaneRestore",
   "cloud.restoreKeptLane",
@@ -283,6 +284,16 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "laneShare.denyRequest",
   "laneShare.laneSettings",
   "laneShare.setLaneSettings",
+  "laneShare.moveReceivePrepare",
+  "laneShare.moveReceiveBegin",
+  "laneShare.moveReceiveChunk",
+  "laneShare.moveReceiveLand",
+  "laneShare.moveReceiveStatus",
+  "laneShare.moveReceiveCancel",
+  "laneShare.movePackStart",
+  "laneShare.movePackStatus",
+  "laneShare.movePackChunk",
+  "laneShare.movePackRelease",
   // The account's sign-ins (Settings › Providers and the ADE Cloud page on the
   // phone and the web app); optional so an older brain simply omits them.
   "providerLogins.status",
@@ -306,6 +317,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "cloudPhone.stop",
   "cloudPhone.keepAlive",
   "cloudPhone.screenshot",
+  "cloudPhone.record",
   "ai.cursorCloudResolveLane",
   "ai.cursorCloudPullIntoLane",
   "ai.cursorCloudStopRun",
@@ -346,6 +358,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // older brain omits them and the phone shows the last screenshot instead.
   "workTools.readBrowserTabFrame",
   "workTools.sendBrowserTabInput",
+  // The same tab as live video, and live input on its socket. Optional: an
+  // older brain omits them and the viewers keep reading picture by picture.
+  "workTools.browserStreamTicket",
+  "workTools.browserControlGrant",
   // The lane's dev servers, and opening one in a background desktop tab to
   // watch from the phone. Optional: an older brain omits them and the phone
   // hides its Dev servers list.
@@ -419,6 +435,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "appControl.reload",
   "appControl.resizeWindow",
   "appControl.logs",
+  // The app as live video, and live input on its socket. Optional: an older
+  // brain omits them and the viewers keep the JPEG subscription.
+  "appControl.streamTicket",
+  "appControl.controlGrant",
   // Apple device environment. Optional in both directions: an older brain
   // simply omits them and the phone's Simulator card says the Mac needs an
   // update, rather than a version mismatch flipping the phone to "limited".
@@ -427,6 +447,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // The phone's "Open on this iPhone" for a running preview with no link yet.
   "apple.sendPreviewToPhone",
   "apple.streamTicket",
+  // Live touch and hinge input on the stream socket. Without it the phone
+  // sends each touch as `apple.input`.
+  "apple.controlGrant",
   "apple.input",
   "apple.invoke",
   "apple.deviceList",
@@ -440,6 +463,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // P1 brain) the viewer shows screenshots in place of the live picture.
   "android.status",
   "android.streamTicket",
+  // Live touch and hinge input on the stream socket. Without it the phone
+  // sends each touch as `android.input`.
+  "android.controlGrant",
   "android.input",
   "android.invoke",
   "android.deviceList",

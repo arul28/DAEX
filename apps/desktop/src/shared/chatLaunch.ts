@@ -285,6 +285,20 @@ export function chatLaunchStageLabel(
   }
 }
 
+/**
+ * The words of a project copy to one of the person's own computers ("Copying
+ * acme-web to Studio Mac..."), or null for any other stage. A DAEX Cloud
+ * launch's `clone` always follows its `computer` or `join` step and keeps the
+ * plain label.
+ */
+export function chatLaunchCopyText(
+  stage: Pick<ChatLaunchStage, "id" | "detail">,
+  stages: readonly Pick<ChatLaunchStage, "id">[],
+): string | null {
+  if (stage.id !== "clone" || stages.some((other) => other.id === "computer" || other.id === "join")) return null;
+  return stage.detail?.trim() || null;
+}
+
 /** Present-tense label for the stage currently running ("Checking out files"). */
 function chatLaunchStageActiveLabel(
   id: ChatLaunchStageId,
@@ -399,6 +413,8 @@ export function chatLaunchStatusLine(launch: ChatLaunchSnapshot): string {
   if (launch.cloud?.signIn) return "Waiting for sign-in";
   const active = chatLaunchActiveStage(launch);
   if (!active) return "Setting up lane";
+  const copyText = chatLaunchCopyText(active, launch.stages);
+  if (copyText) return copyText;
   const label = chatLaunchStageActiveLabel(active.id, context);
   // A stale base names what it is waiting on. The generic label does not.
   if (active.id === "fetch" && active.detail?.trim()) return active.detail.trim();
@@ -511,24 +527,32 @@ function laneSetupRowIcon(status: ChatLaunchStageStatus): AdeCardIcon {
  */
 /** The setup card's title for a launch refused before anything was made. */
 export const CHAT_LAUNCH_REFUSED_TITLE = "Couldn't start this lane";
+/** The setup card's title for a launch the person cancelled. */
+export const CHAT_LAUNCH_CANCELLED_TITLE = "Lane setup cancelled";
 
 export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number): AdeCardPayload {
   const context = { kind: snapshot.kind, templateName: snapshot.templateName };
+  // Its open steps read "skipped", so the cancel decides before the steps do.
+  const cancelled = snapshot.phase === "cancelled";
   const rows: AdeCardRow[] = snapshot.stages.map((stage) => {
     const duration = formatChatLaunchDuration(chatLaunchStageDurationMs(stage, nowMs));
     // A warning keeps its detail ("Fetch timed out; using …") and adds why it warns.
+    const copyText = chatLaunchCopyText(stage, snapshot.stages);
     const text = stage.status === "warning" && stage.error && stage.detail
       ? `${stage.detail} — ${stage.error}`
-      : stage.error ?? stage.detail;
-    const detail = [text, stage.status === "running" ? null : duration || null]
+      : stage.error ?? (copyText ? null : stage.detail);
+    // The card keeps no steps, so what they left out goes here.
+    const notes = stage.steps?.map((step) => step.note) ?? [];
+    const detail = [...notes, text, stage.status === "running" ? null : duration || null]
       .filter((part): part is string => Boolean(part))
       .join(" · ");
     return {
       key: stage.id,
       icon: laneSetupRowIcon(stage.status),
-      text: chatLaunchStageLabel(stage.id, context),
+      text: copyText ?? chatLaunchStageLabel(stage.id, context),
       detail: detail || null,
-      ...(stage.status === "failed" || stage.status === "warning" ? { tone: "warning" as const } : {}),
+      // A cancelled card's skipped steps warn too: each client draws a card with no warning row as a clean setup.
+      ...(stage.status === "failed" || stage.status === "warning" || (cancelled && stage.status === "skipped") ? { tone: "warning" as const } : {}),
     };
   });
   const allSettled = snapshot.stages.every((stage) => stage.status !== "pending" && stage.status !== "running");
@@ -546,6 +570,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const refused = isChatLaunchRefused(snapshot);
   const title = refused
     ? CHAT_LAUNCH_REFUSED_TITLE
+    : cancelled
+    ? CHAT_LAUNCH_CANCELLED_TITLE
     : failed
     ? "Lane setup failed"
     : allSettled
@@ -555,6 +581,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
       : "Setting up lane";
   const fallbackText = refused
     ? `${CHAT_LAUNCH_REFUSED_TITLE}: ${snapshot.error ?? "unknown error"}`
+    : cancelled
+    ? `Lane ${snapshot.laneName} setup cancelled.`
     : failed
     ? `Lane ${snapshot.laneName} setup failed: ${snapshot.error ?? "unknown error"}`
     : allSettled
@@ -563,7 +591,7 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   return {
     cardId: laneSetupCardId(snapshot.launchId),
     variant: "lane_setup",
-    state: allSettled && !failed ? "terminal" : "live",
+    state: cancelled || (allSettled && !failed) ? "terminal" : "live",
     title,
     subtitle: `${snapshot.laneName}${base}${snapshot.templateName ? ` · ${snapshot.templateName}` : ""}`,
     ...(snapshot.templateName ? { metrics: [{ label: LANE_SETUP_CARD_TEMPLATE_METRIC, value: snapshot.templateName }] } : {}),

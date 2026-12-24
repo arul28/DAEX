@@ -8,10 +8,11 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { spawnAsync } from "../shared/utils";
 import {
-  augmentProcessPathWithShellAndKnownCliDirs,
+  augmentProcessPathWithShellAndKnownCliDirsAsync,
   invalidateExecutableLookupCache,
   refreshWindowsPersistedPathDirs,
   setPathEnvValue,
+  warmExecutableDirCacheAsync,
 } from "./cliExecutableResolver";
 import { getLocalProviderDefaultEndpoint, type LocalProviderFamily } from "../../../shared/modelRegistry";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
@@ -412,6 +413,19 @@ function hasPattern(text: string, patterns: RegExp[]): boolean {
 /** The spawn ADE's copy of a CLI needs: its entry, plus a script for a JS CLI on a pinned Node. */
 type PinnedCliCommand = { command: string; leadingArgs: string[] };
 
+const PINNED_CURSOR_CLI_CACHE_TTL_MS = 10_000;
+let cachedPinnedCursorCli: { at: number; value: ReturnType<typeof resolvePinnedCursorAgentCli> } | null = null;
+
+function getCachedPinnedCursorAgentCli(): ReturnType<typeof resolvePinnedCursorAgentCli> {
+  const now = Date.now();
+  if (cachedPinnedCursorCli && now - cachedPinnedCursorCli.at < PINNED_CURSOR_CLI_CACHE_TTL_MS) {
+    return cachedPinnedCursorCli.value;
+  }
+  const value = resolvePinnedCursorAgentCli();
+  cachedPinnedCursorCli = { at: now, value };
+  return value;
+}
+
 /**
  * Where ADE's own copy of a provider CLI is, through the resolver that
  * provider's runtime uses, or null when this machine has none. Never a PATH,
@@ -428,7 +442,7 @@ function pinnedCliCommand(cli: CliName): PinnedCliCommand | null {
       case "copilot": return resolveCopilotSdkRuntime({ env });
       case "cursor": {
         // Diagnostic only: Cursor chat runs on the bundled @cursor/sdk.
-        const pinned = resolvePinnedCursorAgentCli();
+        const pinned = getCachedPinnedCursorAgentCli();
         return pinned ? { path: pinned.command, source: "tools-cache", args: pinned.leadingArgs } : null;
       }
       default: return resolveAcpExecutable(cli, { env });
@@ -443,12 +457,12 @@ function probeEnv(cli: CliName): NodeJS.ProcessEnv {
   return {
     ...process.env,
     ...providerSelfUpdateEnv(cli),
-    ...(cli === "cursor" ? resolvePinnedCursorAgentCli()?.env : {}),
+    ...(cli === "cursor" ? getCachedPinnedCursorAgentCli()?.env : {}),
   };
 }
 
 async function refreshProcessPathFromShell(): Promise<void> {
-  const nextPath = augmentProcessPathWithShellAndKnownCliDirs({
+  const nextPath = await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: process.env,
     includeInteractiveShell: true,
     timeoutMs: 2_000,
@@ -1407,6 +1421,7 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
   // Cached for 30 s, so a non-forced pass usually costs nothing. Provider CLIs
   // themselves are never looked up on the PATH: ADE runs its own copies.
   await refreshWindowsPersistedPathDirs({ force: options?.force === true });
+  await warmExecutableDirCacheAsync();
   // The login-shell PATH read starts a shell and blocks until it answers, so
   // a status read never pays for it; only a check that spawns the CLIs does.
   if ((options?.force && !skipAuthProbe) || process.platform === "win32") {
@@ -1415,27 +1430,53 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
 
   const cliChecks: CliName[] = ["claude", "codex", "cursor", "droid", "copilot", ...ACP_CLI_NAMES];
 
-  // Probe all CLIs in parallel
-  const statuses = await Promise.all(
-    cliChecks.map(async (cli): Promise<CliAuthStatus> => {
-      const pinned = pinnedCliCommand(cli);
-      const tool = pinnedToolForProvider(cli);
-      const presence = tool
-        ? pinnedToolPresence(tool.tool, tool.label, pinned?.command ?? null)
-        : { installed: pinned !== null, path: pinned?.command ?? null, state: "ready" as const, blocker: null, fetchAllowed: false };
-      const installed = pinned !== null;
-      const path = presence.path;
-      const pinnedDownloadPending = !installed && Boolean(tool) && (
-        presence.state === "downloading" || (presence.state === "missing" && presence.fetchAllowed)
-      );
-      const base = {
+  // Resolve each CLI's synchronous binary/presence check with an event-loop
+  // yield between CLIs so cold manifest/fs lookups never stall Brain RPCs,
+  // then run all async credential probes in parallel.
+  const resolvedChecks: Array<{
+    cli: CliName;
+    pinned: ReturnType<typeof pinnedCliCommand>;
+    pinnedDownloadPending: boolean;
+    base: {
+      cli: CliName;
+      installed: boolean;
+      path: string | null;
+      pinnedState: ReturnType<typeof pinnedToolPresence>["state"];
+      pinnedBlocker: string | null;
+      pinnedDownloadPending?: boolean;
+    };
+  }> = [];
+  for (let index = 0; index < cliChecks.length; index += 1) {
+    if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const cli = cliChecks[index]!;
+    const pinned = pinnedCliCommand(cli);
+    const tool = pinnedToolForProvider(cli);
+    const presence = tool
+      ? pinnedToolPresence(tool.tool, tool.label, pinned?.command ?? null)
+      : { installed: pinned !== null, path: pinned?.command ?? null, state: "ready" as const, blocker: null, fetchAllowed: false };
+    const installed = pinned !== null;
+    const path = presence.path;
+    const pinnedDownloadPending = !installed && Boolean(tool) && (
+      presence.state === "downloading" || (presence.state === "missing" && presence.fetchAllowed)
+    );
+    resolvedChecks.push({
+      cli,
+      pinned,
+      pinnedDownloadPending,
+      base: {
         cli,
         installed,
         path,
         pinnedState: presence.state,
         pinnedBlocker: presence.blocker,
         ...(pinnedDownloadPending ? { pinnedDownloadPending } : {}),
-      };
+      },
+    });
+  }
+
+  // Probe all CLIs in parallel
+  const statuses = await Promise.all(
+    resolvedChecks.map(async ({ cli, pinned, pinnedDownloadPending, base }): Promise<CliAuthStatus> => {
       // Disk-only sign-ins are read whether or not ADE's copy is here yet, so
       // a signed-in provider reads "downloading", not "not signed in". Copilot
       // chats run on ADE's runtime, so a sign-in counts with no CLI at all.
@@ -1619,6 +1660,7 @@ export async function detectAllAuth(
 
 export function resetLocalProviderDetectionCache(): void {
   cachedLocalProviders = null;
+  cachedPinnedCursorCli = null;
   clearLocalProviderInspectionCache();
 }
 

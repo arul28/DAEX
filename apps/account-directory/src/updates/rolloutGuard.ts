@@ -11,8 +11,8 @@
  * revokes it on the failing platform only (`revoked_releases`) with a
  * deterministic reason. Its ledger (`update_auto_brakes`) is written in the
  * same batch, so a revocation the owner removed is not written again unless
- * a new account fails. Promotion goes through `promoteRing`, which never
- * carries a layer offer to the target ring.
+ * a new account fails. Promotion goes through `promoteRing`, which carries
+ * a layer offer only onto target pins marked `auto_layer_offer`.
  */
 
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
@@ -284,11 +284,18 @@ export async function evaluateAutoBrake(
   for (const platform of platforms) {
     const counts: HealthCounts = summary.byPlatform[platform]!;
     const accounts = summary.accountsByPlatform[platform] ?? { accounts: 0, failingAccounts: 0 };
+    const layerAccounts = summary.layerAccountsByPlatform[platform] ?? { accounts: 0, failingAccounts: 0 };
     const founder = summary.byPlatformRing[platform]?.[FOUNDER_RING];
     const founderFailing = founder ? failingOf(founder) : 0;
     const revocation = findRevocation(revokedList, version, platform);
-    const trips = brakeTrips(policy, accounts, founderFailing);
-    const reason = autoBrakeReason(accounts.failingAccounts, accounts.accounts, platform);
+    // Fast-layer check-ins alone also trip it, so healthy full updates of the
+    // same release never mask a layer-only failure at a partial rollout. The
+    // ledger keeps counting every failing account (it only ever grows).
+    const allTrips = brakeTrips(policy, accounts, founderFailing);
+    const layerTrips = !allTrips && brakeTrips(policy, layerAccounts, 0);
+    const trips = allTrips || layerTrips;
+    const shown = layerTrips ? layerAccounts : accounts;
+    const reason = autoBrakeReason(shown.failingAccounts, shown.accounts, platform);
     const { status, write } = classifyBrake({
       trips,
       revocation,
@@ -513,7 +520,7 @@ async function evaluateStage(
     toRing,
     version: promoted.targetVersion,
     healthy: result.healthy,
-    // Pins that took the source's fast-layer offer (target pins marked auto); `default` is always 0.
+    // Pins that took the source's fast-layer offer (target pins marked auto).
     layerOffers: promoted.promoted.filter((pin) => pin.hasLayerOffer).length,
   }));
   args.hooks?.onControlEvent?.(

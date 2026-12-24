@@ -11,6 +11,8 @@ import type {
   CtoSnapshot,
 } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { AgentChatPane, type AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import { openWorkDraftFromScout, StartModeSwitch } from "../work/StartModeSwitch";
@@ -37,11 +39,12 @@ import { resolveCtoAvatarLook } from "./avatar/ctoAvatarLook";
 import { CtoLookProvider, ctoLookAccent, rememberCtoLook, type CtoDrawnLook } from "./ctoLook";
 import { updateBotRecord, useCtoBot } from "../bots/avatar/botLookRegistry";
 import { useScoutWorkspaceSettings } from "../bots/botSettingsSections";
+import { ScoutTextingAskContext } from "../bots/scoutTexts";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { ProjectScoutSetup } from "../bots/ProjectScoutSetup";
 import { useBotsLoad } from "../../state/botsStore";
 import type { BotSummary } from "../../../shared/types/bots";
-import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
+import { DEFAULT_CTO_AVATAR_LOOK, foldCtoPreferenceProvider } from "../../../shared/types/cto";
 import { CtoHeader } from "./CtoHeader";
 import { CtoSidePanel, type CtoPanelTab } from "./CtoSidePanel";
 import { CtoWelcome } from "./CtoWelcome";
@@ -56,11 +59,14 @@ import {
 } from "./ctoSessionViewState";
 import { useCtoCloudHome } from "./useCtoCloudHome";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { signInCloudComputerAgain } from "../cloudLane/cloudSignInAgain";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_SIGN_IN_LABEL } from "../../../shared/cloudMac";
 import { showToast } from "../app/toast/toastStore";
 import type { CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { CtoGreeting } from "./CtoGreeting";
 import { CtoAccountCopyView } from "./CtoAccountCopyView";
-import { useBotHome } from "../bots/botHome";
+import { useBotHome, useSlowWaitHint } from "../bots/botHome";
 import { ChatHostContext } from "../popout/popoutChats";
 import { ScoutHeaderControls, useScoutWindow } from "../popout/ScoutWindowControls";
 import "./ctoPage.css";
@@ -69,7 +75,8 @@ import type { PopoutTarget } from "../../../shared/popout";
 import { useMachineLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { useGatedReadEffect } from "../app/pageReadGate";
 
-const MAX_WAKING_RETRIES = 4;
+/** At most one short retry for non-timeout startup races; timeouts and expected refusals surface immediately. */
+const MAX_WAKING_RETRIES = 1;
 
 /** Says what came along when the CTO moved and its new home restored it from the account copy. */
 function announceCtoMove(adopted: CtoAdoptAccountCopyResult | null): void {
@@ -181,13 +188,15 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const awayCloudGone = awayCloudInstanceId != null
     && cloudMachines.result?.state === "ok"
     && (!awayCloudMachine || awayCloudMachine.state === "deleting");
+  const awayCloudSignedOutId = awayCloudMachine?.signedOut ? awayCloudInstanceId : null;
+  const awayCloudSigningIn = useCloudLanePendingPower(awayCloudSignedOutId) === "waking";
   const [waking, setWaking] = useState(false);
-  const wakeCloudHome = useCallback(async () => {
+  const wakeCloudHome = useCallback(async (justSignedIn = false) => {
     if (!awayCloudInstanceId) return;
     setWaking(true);
     try {
       // The person's own Wake: Pricing v3 counts it as use (at most 1.5 s, never fails the wake).
-      await noteCloudPersonStart(awayCloudInstanceId);
+      if (!justSignedIn) await noteCloudPersonStart(awayCloudInstanceId);
       // A paired computer wakes by connecting; one this app has no
       // connection to yet is woken through ADE Cloud.
       const target = ctoHome.home && !ctoHome.home.isThisMachine ? ctoHome.home.machineId : null;
@@ -236,11 +245,15 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   }, [isCurrentCto, noteSessionWrite]);
 
   const [session, setSession] = useState<AgentChatSession | null>(() => ctoPrimarySessions.get(sessionCacheKey) ?? null);
-  const [error, setError] = useState<string | null>(null);
-  // Bumped by "Try again" on the failure pane; re-runs the wake effect from a
-  // clean retry budget instead of leaving the user stranded on the error.
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const error = sessionError ?? summaryError;
+  // Bumped by "Try again" on the failure pane; re-runs both state and session
+  // wakes from a clean retry budget instead of leaving the user stranded.
   const [wakeAttempt, setWakeAttempt] = useState(0);
   const [ctoIdentity, setCtoIdentity] = useState<CtoIdentity | null>(null);
+  const ctoIdentityRef = useRef(ctoIdentity);
+  ctoIdentityRef.current = ctoIdentity;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string>("look");
   const [switchingModel, setSwitchingModel] = useState(false);
@@ -312,20 +325,32 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   ctoPinRef.current = ctoPin;
   const ctoPinKey = ctoPin?.key ?? null;
 
-  const loadSummary = useCallback(async () => {
+  const loadSummary = useCallback(async (signal?: { cancelled: boolean }) => {
     const pin = ctoPinRef.current;
     const ctoApi = window.ade?.cto;
     if (!ctoApi || !pin) return;
     const key = sessionCacheKey;
-    try {
-      const snapshot = await ctoApi.getState({}, pin);
-      if (isCurrentCto(key)) {
+    const run = async (attemptIndex: number): Promise<void> => {
+      try {
+        const snapshot = await ctoApi.getState({}, pin);
+        if (signal?.cancelled || !isCurrentCto(key)) return;
         setCtoIdentity((prev) => reuseStructurallyEqualValue(snapshot.identity, prev));
         setHomeCrossMachine(readCrossMachineCapability(snapshot));
+        setSummaryError(null);
+      } catch (err) {
+        if (signal?.cancelled || !isCurrentCto(key)) return;
+        const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+        if (!failFast && attemptIndex < MAX_WAKING_RETRIES) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (signal?.cancelled || !isCurrentCto(key)) return;
+          return run(attemptIndex + 1);
+        }
+        // Without an identity the session effect never runs (`!identityLoaded`),
+        // so swallowing this error would strand the page on "Waking up…" forever.
+        if (!ctoIdentityRef.current) setSummaryError(err instanceof Error ? err.message : String(err));
       }
-    } catch {
-      // Non-fatal: keep the waking state and let the session/lane effects retry.
-    }
+    };
+    await run(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto and ctoPinRef read refs; keyed on ctoPinKey
   }, [ctoPinKey, sessionCacheKey]);
 
@@ -337,7 +362,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     setSession(ctoPrimarySessions.get(sessionCacheKey) ?? null);
     setCtoIdentity(null);
     setHomeCrossMachine(null);
-    setError(null);
+    setSummaryError(null);
+    setSessionError(null);
     setWelcomeWaking(false);
     wakingRetriesRef.current = 0;
   }, [sessionCacheKey]);
@@ -367,10 +393,14 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   }, [isCurrentCto]);
 
   useGatedReadEffect(() => {
-    void loadSummary();
-    if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) return;
+    const signal = { cancelled: false };
+    void loadSummary(signal);
+    if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) {
+      return () => { signal.cancelled = true; };
+    }
     rereadSession(sessionCacheKey, ctoPin);
-  }, [ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen], active, Boolean(ctoPin));
+    return () => { signal.cancelled = true; };
+  }, [ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen, wakeAttempt], active, Boolean(ctoPin));
 
   // The CTO keeps the person's clock: routines and "now" use this zone even
   // when it lives on a computer in another one (ADE Cloud runs on UTC). Written
@@ -423,7 +453,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     if (cached) {
       setSession((prev) => (prev === cached ? prev : cached));
     }
-    setError(null);
+    setSessionError(null);
 
     const attempt = () => {
       if (cancelled || !read.stillShown()) return;
@@ -434,18 +464,20 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           if (cancelled || sessionWriteVersionRef.current !== writeVersion) return;
           ctoPrimarySessions.set(sessionCacheKey, next);
           wakingRetriesRef.current = 0;
+          setSessionError(null);
           setSession((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         })
         .catch((err) => {
           if (cancelled || !read.stillShown()) return;
-          if (wakingRetriesRef.current < MAX_WAKING_RETRIES) {
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && wakingRetriesRef.current < MAX_WAKING_RETRIES) {
             wakingRetriesRef.current += 1;
             retryTimer = setTimeout(() => {
               retryTimer = null;
               attempt();
             }, 800);
           } else {
-            setError(err instanceof Error ? err.message : String(err));
+            setSessionError(err instanceof Error ? err.message : String(err));
           }
         });
     };
@@ -498,8 +530,46 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
    */
   const handleModelChange = useCallback(async (modelId: string, reasoningEffort: string | null) => {
     if (!window.ade?.cto || switchingModel || !ctoPin) return false;
-    const selection = resolveModelSelection(modelId, reasoningEffort);
+    const current = ctoIdentity?.modelPreferences ?? null;
+    const currentPresetId = current?.presetId?.trim() || null;
+    const currentCredentialId = !currentPresetId ? (current?.credentialId?.trim() || null) : null;
+    const sameStoredModel = Boolean(
+      current
+      && (
+        (current.modelId && current.modelId === modelId)
+        || (!current.modelId && current.model === modelId)
+      ),
+    );
+    const resolvedSelection = resolveModelSelection(modelId, reasoningEffort);
+    // Custom provider presets and API-key credentials may run custom model
+    // slugs not in the static catalog; a reasoning-only edit keeps the active
+    // route intact.
+    const selection = resolvedSelection ?? (
+      sameStoredModel && current && (currentPresetId || currentCredentialId)
+        ? {
+            provider: current.provider,
+            model: current.model,
+            modelId: current.modelId ?? modelId,
+            reasoningEffort: reasoningEffort ?? null,
+            supportsFastMode: false,
+          }
+        : null
+    );
     if (!selection) return false;
+    const sameResolvedModel = Boolean(
+      current
+      && (
+        sameStoredModel
+        || (current.modelId && current.modelId === selection.modelId)
+      ),
+    );
+    const preservePresetId = sameResolvedModel && currentPresetId ? currentPresetId : null;
+    const preserveCredentialId = !preservePresetId
+      && sameResolvedModel
+      && currentCredentialId
+      && foldCtoPreferenceProvider(current?.provider) === foldCtoPreferenceProvider(selection.provider)
+      ? currentCredentialId
+      : null;
     // Fast mode is a property of the model, not of the picker: carrying a true
     // onto a model that has no fast tier asks the chat service for a mode that
     // does not exist there.
@@ -510,15 +580,17 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     // bring back the model (or the chain) this change replaces.
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const saved = await window.ade.cto.updateIdentity({
         patch: {
           modelPreferences: {
-            provider: selection.provider,
-            model: selection.model,
+            provider: preservePresetId && current ? current.provider : selection.provider,
+            model: preservePresetId && current ? current.model : selection.model,
             modelId: selection.modelId,
             reasoningEffort: selection.reasoningEffort,
+            ...(preservePresetId ? { presetId: preservePresetId } : {}),
+            ...(preserveCredentialId ? { credentialId: preserveCredentialId } : {}),
           },
         },
       }, ctoPin);
@@ -536,16 +608,24 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           .catch(() => true)
         : session?.fallbackChainState?.origin);
       if (session && !keepsChainStep) {
-        const modelUpdate = selection.modelId === session.modelId
+        const sameSessionModel = selection.modelId === session.modelId
+          || Boolean(preservePresetId && session.presetId === preservePresetId && selection.model === session.model)
+          || Boolean(preserveCredentialId && session.credentialId === preserveCredentialId && selection.model === session.model);
+        const modelUpdate = sameSessionModel
           ? { reasoningEffort: selection.reasoningEffort }
           : {};
         // The saved Copilot window and Fusion profile ride along, so "Switch
         // back" from a backup lands on the main pick's, not the backup's.
         const contextTier = saved.identity.modelPreferences?.copilotContextTier;
         const autoTier = saved.identity.modelPreferences?.copilotAutoTier;
+        const routeTarget = preservePresetId
+          ? { presetId: preservePresetId }
+          : sameSessionModel && preserveCredentialId
+            ? {}
+            : { modelId: selection.modelId };
         const updated = await window.ade.agentChat.updateSession({
           sessionId: session.id,
-          modelId: selection.modelId,
+          ...routeTarget,
           ...modelUpdate,
           fastMode: nextFastMode,
           ...(contextTier ? { copilotContextTier: contextTier } : {}),
@@ -559,7 +639,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       setCtoIdentity(saved.identity);
       return true;
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't switch the model.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't switch the model.");
       return false;
     } finally {
       setSwitchingModel(false);
@@ -615,7 +695,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     const key = sessionCacheKey;
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const { instanceId: _previous, ...rest } = current;
       const saved = await window.ade.cto.updateIdentity({
@@ -626,7 +706,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       if (!isCurrentCto(key)) return;
       setCtoIdentity(saved.identity);
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't switch the account.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't switch the account.");
     } finally {
       setSwitchingModel(false);
     }
@@ -715,7 +795,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     const key = sessionCacheKey;
     noteSessionWrite();
     setSwitchingModel(true);
-    setError(null);
+    setSessionError(null);
     try {
       const targetSession = session ?? await refreshSession();
       if (!isCurrentCto(key)) return;
@@ -726,7 +806,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       }, ctoPin);
       applyWrittenSession(key, updated);
     } catch (err) {
-      if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't update Fast mode.");
+      if (isCurrentCto(key)) setSessionError(err instanceof Error ? err.message : "Couldn't update Fast mode.");
     } finally {
       setSwitchingModel(false);
     }
@@ -851,6 +931,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     offline,
     awayCloud: awayCloudInstanceId != null,
     awayCloudGone,
+    awayCloudSignedOut: awayCloudSignedOutId != null,
     identityLoaded,
     facts: {
       turnActive: live.turnActive,
@@ -957,6 +1038,16 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     ? <CtoAccountCopyView origin={ctoHome.origin} active={active} homeOnAdeCloud={stage !== "away"} onSavedName={setCopyName} />
     : null;
 
+  const isWaitingStage = stage === "loading" || stage === "waking";
+  const slowWaking = useSlowWaitHint(isWaitingStage && active, `${sessionCacheKey}:${wakeAttempt}`);
+
+  const retryWake = () => {
+    wakingRetriesRef.current = 0;
+    setSummaryError(null);
+    setSessionError(null);
+    setWakeAttempt((n) => n + 1);
+  };
+
   const renderStage = (): React.ReactNode => {
     switch (stage) {
       case "bridgeMissing":
@@ -979,7 +1070,17 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           />
         );
       case "loading":
-        return <CtoStateCard look={drawnLook} name={ctoDisplayName} avatar="thinking" status="Waking up…" />;
+      case "waking":
+        return (
+          <CtoStateCard
+            look={drawnLook}
+            name={ctoDisplayName}
+            avatar="thinking"
+            status={slowWaking && ctoHome.homeName ? `Waiting for ${ctoHome.homeName}…` : "Waking up…"}
+            statusHint={slowWaking ? `${ctoHome.homeName ?? "Its computer"} is taking longer than usual to respond.` : undefined}
+            action={stage === "waking" && slowWaking ? { label: "Try again", onClick: retryWake } : undefined}
+          />
+        );
       case "cloudGone":
         return (
           <CtoStateCard
@@ -1000,6 +1101,26 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           />
         );
       case "cloudAsleep":
+        if (awayCloudSignedOutId) {
+          return (
+            <CtoStateCard
+              look={drawnLook}
+              name={ctoDisplayName}
+              avatar="asleep"
+              status={awayCloudSigningIn ? "Signing in its computer…" : `Its computer is signed out of ${BRAND.NAME}`}
+              statusHint={awayCloudSigningIn ? "This takes a few minutes. You can leave this page." : CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}
+              action={{
+                label: awayCloudSigningIn ? "Signing in…" : CLOUD_COMPUTER_SIGN_IN_LABEL,
+                onClick: () => void signInCloudComputerAgain(awayCloudSignedOutId, `${ctoDisplayName}'s computer`).then((signedIn) => {
+                  if (signedIn) void wakeCloudHome(true);
+                }),
+                disabled: awayCloudSigningIn,
+              }}
+              secondaryAction={{ label: "Move to…", onClick: () => setChooserOpen(true) }}
+              below={accountCopy}
+            />
+          );
+        }
         return (
           <CtoStateCard
             look={drawnLook}
@@ -1079,25 +1200,20 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             name={ctoDisplayName}
             avatar="error"
             status="Couldn't wake up"
-            statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+            statusHint="Nothing was lost."
             tone="crit"
             detail={error}
             action={{
               label: "Try again",
-              onClick: () => {
-                wakingRetriesRef.current = 0;
-                setError(null);
-                setWakeAttempt((n) => n + 1);
-              },
+              onClick: retryWake,
             }}
           />
         );
-      case "waking":
-        return <CtoStateCard look={drawnLook} name={ctoDisplayName} avatar="thinking" status="Waking up…" />;
     }
   };
 
   return (
+    <ScoutTextingAskContext.Provider value={ctoScoutSettings.textingAsk}>
     <CtoLookProvider look={look} botLook={botLook} cloudHome={homeOnCloud} homeOffline={offline}>
     <div
       ref={pageRootRef}
@@ -1198,6 +1314,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       ) : null}
     </div>
     </CtoLookProvider>
+    </ScoutTextingAskContext.Provider>
   );
 }
 

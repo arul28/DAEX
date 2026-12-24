@@ -418,13 +418,6 @@ export type RecentProjectLocation = {
   reachable: boolean;
 };
 
-/** The welcome page's human label for a project location. */
-export function welcomeProjectMachineName(location: RecentProjectLocation): string {
-  return location.summary.kind === "remote" && location.summary.remote
-    ? location.machineName || location.summary.remote.runtimeName
-    : "This machine";
-}
-
 export type RecentProjectGroup = {
   id: string;
   displayName: string;
@@ -722,7 +715,7 @@ export function accountProjectGroups(args: {
       const lastOpenedAt = copy.lastSeenAt > 0 ? new Date(copy.lastSeenAt).toISOString() : "";
       if (thisMachineKey && copy.machineKey === thisMachineKey) {
         locations.push({
-          summary: { rootPath: copy.rootPath, displayName: project.name, lastOpenedAt, exists: true, kind: "local", gitOriginUrl },
+          summary: { rootPath: copy.rootPath, displayName: project.displayName ?? project.name, lastOpenedAt, exists: true, kind: "local", gitOriginUrl },
           recentKey: null,
           machineId: LOCAL_MACHINE_ID,
           machineName: LOCAL_MACHINE_NAME,
@@ -743,7 +736,7 @@ export function accountProjectGroups(args: {
       locations.push({
         summary: {
           rootPath: copy.rootPath,
-          displayName: project.name,
+          displayName: project.displayName ?? project.name,
           lastOpenedAt,
           exists: row?.exists !== false,
           kind: "remote",
@@ -754,7 +747,7 @@ export function accountProjectGroups(args: {
             runtimeName,
             hostname: connection?.target.hostname ?? "",
             gitOriginUrl,
-            iconDataUrl: row?.icon?.dataUrl ?? null,
+            iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : row?.icon?.dataUrl ?? null,
             ...(connection?.target.transport ? { transport: connection.target.transport } : {}),
           },
         },
@@ -798,7 +791,7 @@ export function accountProjectGroups(args: {
       locations.push({
         summary: {
           rootPath: "",
-          displayName: project.name,
+          displayName: project.displayName ?? project.name,
           lastOpenedAt: addedAt,
           exists: true,
           kind: "remote",
@@ -809,7 +802,7 @@ export function accountProjectGroups(args: {
             runtimeName: "No computer",
             hostname: "",
             gitOriginUrl,
-            iconDataUrl: null,
+            iconDataUrl: project.iconDataUrl ?? null,
           },
         },
         recentKey: null,
@@ -826,7 +819,7 @@ export function accountProjectGroups(args: {
       ?? locations[0]!;
     groups.push({
       id: project.id,
-      displayName: project.name,
+      displayName: project.displayName ?? project.name,
       locations,
       primary,
       recentKeys: [],

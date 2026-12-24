@@ -18,6 +18,7 @@ import { wokenMachineConnectWaitMs } from "../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../shared/cloudMac";
 import { rootAppStoreApi } from "./appStore";
 import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, cloudLaneIndexFresh } from "./adeCloudLaneIndex";
+import { getChatLaunchEntry } from "./chatLaunchStore";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { sameRepositoryNow } from "./accountProjectListStore";
@@ -26,13 +27,14 @@ import { MachineConnectError } from "../../shared/machineAddress";
 import { adeCloudEnabled } from "./cloudAccess";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
-import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import {
   cloudConnectionMachineKey,
   isCloudPin,
   isSavedChatsMachineId,
   isSavedChatsPin,
+  patchSavedChatLocations,
   rememberCloudConnectionTarget,
   replaceCloudConnectionTargets,
   registerSavedChatLocation,
@@ -51,6 +53,7 @@ import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTermin
 import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { scoutsByChatId } from "./botsStore";
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
 const goneMachineKeys = new Set<string>();
@@ -66,8 +69,6 @@ registerAccountOwnedCache("cloud: saved chats sync state", () => {
 
 const REFRESH_DEBOUNCE_MS = 500;
 const MIN_REFRESH_INTERVAL_MS = 30_000;
-/** `POST /cloud/chats/:m/settle` takes at most 200 ids; a group of rows can be larger. */
-const SAVED_CHATS_SETTLE_BATCH = 200;
 
 export type SavedChatsContext = {
   connections: readonly RemoteRuntimeConnectionStatus[];
@@ -156,6 +157,40 @@ export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[
   }
 }
 
+/** The delete clock now, for `forgetCloudSavedChatsDeleted`: take it before an undo is asked. */
+export function savedChatsDeleteTick(): number {
+  return deleteTick;
+}
+
+/** An undo brought these chats back: a read on its way may list them again. A delete made after `upTo` stands. */
+export function forgetCloudSavedChatsDeleted(chatIds: Iterable<string>, upTo: number): void {
+  for (const chatId of chatIds) {
+    const key = deletedChatKey(chatId);
+    if ((deletedSince.get(key) ?? Infinity) <= upTo) deletedSince.delete(key);
+  }
+}
+
+/** What a client can change on a saved row, chat or CLI. */
+export type SavedRowPatch = Partial<Pick<CloudSavedChatRow, "title" | "pinned" | "snoozedUntil" | "settledAt">>;
+/** Changes this window made, each with its tick on the delete clock: a read that started before one still answers with the older values. */
+let patchedSince: Array<{ tick: number; sessionIds: ReadonlySet<string>; patch: SavedRowPatch }> = [];
+
+/** `row` as a read that started at `startTick` returned it, with this window's later changes on it. */
+function withLaterPatches<T extends SavedRowPatch>(startTick: number, sessionId: string, row: T): T {
+  return patchedSince.reduce((shown, change) => (change.tick > startTick && change.sessionIds.has(sessionId) ? { ...shown, ...change.patch } : shown), row);
+}
+
+/** The account took a change to these saved sessions: every row this window holds of them shows it, and a read already on its way can't take it back. */
+export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: SavedRowPatch): void {
+  patchedSince.push({ tick: ++deleteTick, sessionIds: new Set(chatIds), patch });
+  patchSavedChatLocations(chatIds, patch);
+  for (const entry of hydratedSavedChatRows.values()) {
+    if (!chatIds.has(entry.row.chatId)) continue;
+    entry.row = { ...entry.row, ...patch };
+    entry.location = { ...entry.location, row: { ...entry.location.row, ...patch } };
+  }
+}
+
 /** Whether a read that started at `startTick` predates the delete of this lane or chat. */
 function deletedAfter(startTick: number, laneId: string | null | undefined, chatId?: string | null): boolean {
   const lane = laneId ? deletedSince.get(deletedLaneKey(laneId)) : undefined;
@@ -163,9 +198,10 @@ function deletedAfter(startTick: number, laneId: string | null | undefined, chat
   return (lane != null && lane > startTick) || (chat != null && chat > startTick);
 }
 
-/** A read that started at `startTick` finished: the deletes it saw are the server's now. */
-function forgetDeletesBefore(startTick: number): void {
+/** A read that started at `startTick` finished: the deletes and changes it saw are the server's now. */
+function forgetChangesBefore(startTick: number): void {
   for (const [key, tick] of deletedSince) if (tick <= startTick) deletedSince.delete(key);
+  patchedSince = patchedSince.filter((change) => change.tick > startTick);
 }
 
 /** Reads the list soon, unless it was read in the last 30 seconds. `force` skips that wait. */
@@ -427,6 +463,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor, SAVED_CHATS_MAX_PAGES - 1) : null;
     }
     if (!list || !context.isActive()) return;
+    // A CTO or scout whose home is a DAEX Cloud computer has its chat saved with
+    // the others, and a saved row does not say whose it is; its scout does. It
+    // is read on the scout's own page, so it lists nowhere here.
+    const scoutChats = list.chats.length || hydratedSavedChatRows.size ? await scoutsByChatId() : new Map<string, string>();
+    if (!context.isActive()) return;
     const store = rootAppStoreApi.getState();
     // Live here: connected, and its rows not dimmed. A connection can stay up
     // after its computer stopped answering (ADE Web's relay holds it), and the
@@ -443,8 +484,10 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       (context.projectKey
         ? (!row.projectKey || sameRepositoryNow(row.projectKey, context.projectKey))
         : (context.projectId != null && row.projectId === context.projectId))
+      && !scoutChats.has(row.chatId)
+      && !isNativeSubagentCopy(row)
       && !deletedAfter(startTick, row.laneId, row.chatId),
-    );
+    ).map((row) => withLaterPatches(startTick, row.chatId, row));
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
       const rows = byMachine.get(row.machineKey);
       if (rows) rows.push(row);
@@ -753,12 +796,13 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     }
     const terminalsByMachine = new Map<string, NonNullable<CloudProjectOverview["sessions"]>>();
     for (const row of overview?.sessions ?? []) {
-      if (!row.machineKey || deletedAfter(startTick, row.laneId)) continue;
+      if (!row.machineKey || deletedAfter(startTick, row.laneId, row.sessionId)) continue;
       // A copy that moved with its lane has no instance id; an ADE Cloud computer's copy always has one.
       if (!row.instanceId && notCloudMachineKeys.has(row.machineKey.toLowerCase())) continue;
+      const shown = withLaterPatches(startTick, row.sessionId, row);
       const rows = terminalsByMachine.get(row.machineKey);
-      if (rows) rows.push(row);
-      else terminalsByMachine.set(row.machineKey, [row]);
+      if (rows) rows.push(shown);
+      else terminalsByMachine.set(row.machineKey, [shown]);
     }
     for (const [machineKey, rows] of terminalsByMachine) {
       const lowerKey = machineKey.toLowerCase();
@@ -834,7 +878,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       });
     }
     for (const [hydratedKey, entry] of hydratedSavedChatRows) {
-      if (entry.accountGeneration !== hydratedAccountGeneration || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
+      if (entry.accountGeneration !== hydratedAccountGeneration || scoutChats.has(entry.row.chatId) || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
         hydratedSavedChatRows.delete(hydratedKey);
         continue;
       }
@@ -915,7 +959,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       });
     }
     if (emptied.length) store.dropCrossMachineLanes(emptied);
-    forgetDeletesBefore(startTick);
+    forgetChangesBefore(startTick);
   } catch (error) {
     // Keep what the list last showed; the next focus or connection change reads again.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));
@@ -981,7 +1025,7 @@ function laneComputerLane(computer: { laneId: string; laneName: string; laneColo
   };
 }
 
-const machineOnline = (machineId: string): boolean =>
+export const machineOnline = (machineId: string): boolean =>
   rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId]?.online === true;
 
 /** Whether the chat API answers this chat from its saved copy: its computer is not live in this window. */
@@ -1117,6 +1161,37 @@ export async function sendWithCloudWakeMark<T>(
   }
 }
 
+/** Wakes and connects the computer behind `machineKey`: the pin of the same project there. The chat says it is waking meanwhile. */
+async function wokenPin(
+  machineKey: string,
+  pin: OpenProjectBinding & { kind: "remote" },
+  sessionId: string | null | undefined,
+): Promise<OpenProjectBinding | null> {
+  const mark = sessionId ? beginCloudWakeMark(sessionId) : null;
+  try {
+    const { pin: woken } = await projectPinOnMachine(machineKey, {
+      projectId: pin.projectId,
+      rootPath: pin.rootPath,
+      originUrl: pin.gitOriginUrl ?? null,
+    }, { forceWakeCheck: true });
+    if (woken?.kind === "remote") rememberCloudConnectionTarget(woken.targetId, machineKey);
+    return woken;
+  } finally {
+    mark?.();
+  }
+}
+
+/**
+ * Where an action that needs the session's own computer goes: the pin as it
+ * is, or the woken computer's when the pin is a resting DAEX Cloud computer.
+ */
+export async function awakeSessionPin(pin: OpenProjectBinding, sessionId: string): Promise<OpenProjectBinding> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey || pin.kind !== "remote") return pin;
+  if (cloudComputerGone(pin)) throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
+  return await wokenPin(machineKey, pin, sessionId) ?? pin;
+}
+
 const wrappedApis = new WeakMap<object, AgentChatApi>();
 
 /**
@@ -1162,34 +1237,26 @@ export function savedChatAwareAgentChatApi(api: AgentChatApi): AgentChatApi {
         queueSend: sendThroughAdeCloudQueue,
         wakeForSend: async (pin, sessionId) => {
           const machineKey = cloudConnectionMachineKey(pin.targetId);
-          if (!machineKey) return null;
-          // The chat says it is waking the computer, as a send to a saved chat does.
-          const mark = sessionId ? beginCloudWakeMark(sessionId) : null;
-          try {
-            const { pin: woken } = await projectPinOnMachine(machineKey, {
-              projectId: pin.projectId,
-              rootPath: pin.rootPath,
-              originUrl: pin.gitOriginUrl ?? null,
-            }, { forceWakeCheck: true });
-            if (woken?.kind === "remote") rememberCloudConnectionTarget(woken.targetId, machineKey);
-            return woken;
-          } finally {
-            mark?.();
-          }
+          return machineKey ? wokenPin(machineKey, pin, sessionId) : null;
         },
       }
     : null;
-  const wrapped = withSavedChatReads(api, window.ade?.cloud?.savedChats, machineOnline, reach);
+  const wrapped = withSavedChatReads(api, window.ade?.cloud?.savedChats, machineOnline, reach, async (location, pin, edit) => {
+    // Loaded on use: that module reads this one.
+    const { editSavedCloudSessions } = await import("./cloudSavedSessionEdits");
+    await editSavedCloudSessions(location.machineKey, [location.chatId], edit, pin);
+  }, (chatId) => getChatLaunchEntry(chatId)?.snapshot ?? null);
   wrappedApis.set(api, wrapped);
   return wrapped;
 }
 
 /**
- * The saved-chats machine key when a settle/unsettle for `pin` should go to
- * the account server instead of dialing a remote runtime (a deleted or resting
- * DAEX Cloud computer). Null when the machine is online or not a cloud copy.
+ * The account key of the DAEX Cloud computer behind `pin` while it is not
+ * connected here (asleep, stopped or deleted): a change to one of its chats or
+ * CLIs then goes to the account, which keeps it for the computer's next wake.
+ * Null when the machine is online or not a cloud computer.
  */
-export function savedChatsSettleMachineKey(pin: OpenProjectBinding | null | undefined): string | null {
+export function cloudMachineKeyAtRest(pin: OpenProjectBinding | null | undefined): string | null {
   if (pin?.kind !== "remote") return null;
   const fromSynthetic = savedChatsMachineKey(pin.targetId);
   if (fromSynthetic) return fromSynthetic;
@@ -1200,99 +1267,9 @@ export function savedChatsSettleMachineKey(pin: OpenProjectBinding | null | unde
   return null;
 }
 
-/**
- * Some of a bulk settle's batches reached the account and a later one failed.
- * The changed ids stay settled (and keep their Undo); the caller reports the
- * ids the server did not change.
- */
-export class PartialSavedChatsSettleError extends Error {
-  readonly changed: readonly string[];
-  readonly failed: readonly string[];
-
-  constructor(changed: readonly string[], failed: readonly string[], cause?: unknown) {
-    super("Some saved chats couldn't be settled.");
-    this.name = "PartialSavedChatsSettleError";
-    this.changed = changed;
-    this.failed = failed;
-    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
-  }
-}
-
-/**
- * Settles or unsettles saved DAEX Cloud chats on the account server without
- * waking a computer (ADE-325), then patches the local saved slices immediately
- * so the row moves to/from the Settled shelf without waiting for the next poll.
- */
-export async function settleSavedCloudChats(
-  machineKey: string,
-  chatIds: readonly string[],
-  settled: boolean,
-  pin?: OpenProjectBinding | null,
-): Promise<string[]> {
-  const api = window.ade?.cloud?.savedChats?.settle;
-  if (!api) {
-    throw new Error("Settling saved chats isn't available right now.");
-  }
-  const ids = [...new Set(chatIds.filter(Boolean))];
-  if (ids.length === 0) return [];
-  // A chat whose lane moved to a new computer is listed under that computer
-  // but read from the old one's copy until the new one saves its own: settle
-  // the copy that exists, grouping the ids by its machine key.
-  const groups = new Map<string, { machineKey: string; ids: string[] }>();
-  for (const id of ids) {
-    const readKey = (pin ? savedChatLocation(pin, id, machineOnline)?.readMachineKey : null)?.trim() || machineKey;
-    const groupKey = readKey.toLowerCase();
-    const group = groups.get(groupKey) ?? { machineKey: readKey, ids: [] };
-    group.ids.push(id);
-    groups.set(groupKey, group);
-  }
-  // The server takes at most 200 ids a call; a whole computer's group can be
-  // larger (a read keeps up to 5,000 saved rows), so send it in batches.
-  const changedIds: string[] = [];
-  const failedIds: string[] = [];
-  let firstError: unknown = null;
-  let settledAt: string | null = null;
-  for (const group of groups.values()) {
-    for (let start = 0; start < group.ids.length; start += SAVED_CHATS_SETTLE_BATCH) {
-      const batch = group.ids.slice(start, start + SAVED_CHATS_SETTLE_BATCH);
-      try {
-        const result = await api({ machineKey: group.machineKey, chatIds: batch, settled });
-        changedIds.push(...result.chatIds);
-        settledAt = result.settledAt;
-      } catch (error) {
-        // A later batch failing leaves the earlier ones changed on the
-        // server: keep those rows settled (and in Undo), and report the rest.
-        failedIds.push(...batch);
-        if (firstError === null) firstError = error;
-      }
-    }
-  }
-  const changed = new Set(changedIds);
-  if (changed.size > 0) {
-    const store = rootAppStoreApi.getState();
-    const targetMachineKey = machineKey.toLowerCase();
-    for (const [sliceId, entry] of Object.entries(store.crossMachineLanesByMachineId)) {
-      const sliceKey = (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId))?.toLowerCase();
-      if (sliceKey !== targetMachineKey) continue;
-      let touched = false;
-      const nextSessions = entry.sessions.map((session) => {
-        if (!changed.has(session.id)) return session;
-        touched = true;
-        return {
-          ...session,
-          settledAt,
-          ...(settled ? {} : { settleOverride: session.settleOverride === "settled" ? null : session.settleOverride }),
-        };
-      });
-      if (touched) {
-        store.mergeCrossMachineLanes({ ...entry, sessions: nextSessions });
-      }
-    }
-  }
-  if (failedIds.length > 0) {
-    throw new PartialSavedChatsSettleError([...changed], failedIds, firstError);
-  }
-  return [...changed];
+/** Whether the cloud computer behind `pin` was deleted: only its saved copies are left. */
+export function cloudComputerGone(pin: OpenProjectBinding | null | undefined): boolean {
+  return pin?.kind === "remote" && rootAppStoreApi.getState().crossMachineLanesByMachineId[pin.targetId]?.computerGone === true;
 }
 
 /**

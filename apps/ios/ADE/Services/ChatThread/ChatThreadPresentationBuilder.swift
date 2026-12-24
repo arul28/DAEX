@@ -15,6 +15,12 @@ struct WorkTimelinePresentation: Equatable {
   let timelineLastId: String?
   let hiddenCount: Int
   let signature: Int
+  /// Per-row revisions computed in the same single pass as `signature` so
+  /// `ChatThreadEngine.buildFrame` reuses them instead of hashing every row twice.
+  let rowRevisions: [String: Int]
+  /// The paging window used: the one asked for, or more when it had to reach
+  /// back to `WorkTimelineWindowStart`.
+  var visibleCount = 0
 
   static let empty = WorkTimelinePresentation(
     visibleEntries: [],
@@ -23,11 +29,29 @@ struct WorkTimelinePresentation: Equatable {
     timelineFirstId: nil,
     timelineLastId: nil,
     hiddenCount: 0,
-    signature: 0
+    signature: 0,
+    rowRevisions: [:]
   )
 
   static func == (lhs: WorkTimelinePresentation, rhs: WorkTimelinePresentation) -> Bool {
     lhs.signature == rhs.signature
+  }
+}
+
+/// The oldest entry the paging window must keep showing: by id, or by time when
+/// that entry is gone.
+struct WorkTimelineWindowStart {
+  var entryId: String? = nil
+  var timestamp: String? = nil
+  /// Entries above it to show as well.
+  var margin = 0
+
+  /// How many of the newest entries reach back to it. 0 when it is not here.
+  func visibleCount(in timeline: [WorkTimelineEntry]) -> Int {
+    let index = entryId.flatMap { id in timeline.lastIndex { $0.id == id } }
+      ?? timestamp.flatMap { time in timeline.firstIndex { $0.timestamp >= time } }
+    guard let index else { return 0 }
+    return min(timeline.count, timeline.count - index + margin)
   }
 }
 
@@ -41,9 +65,11 @@ func makeWorkTimelinePresentation(
   /// Every other finished turn folds into one "Worked for …" row.
   expandedTurnIds: Set<String> = [],
   /// The per-turn tool and file lists the fold rows count.
-  toolActivity: WorkTurnToolActivityIndex? = nil
+  toolActivity: WorkTurnToolActivityIndex? = nil,
+  windowStart: WorkTimelineWindowStart? = nil
 ) -> WorkTimelinePresentation {
   let timeline = workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
+  let visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
   let rawVisibleEntries = visibleWorkTimelineEntries(from: timeline, visibleCount: visibleCount)
   let visibleEntries = workTimelineEntriesWithAssistantPreviews(
     rawVisibleEntries,
@@ -55,6 +81,14 @@ func makeWorkTimelinePresentation(
     splitAssistantMessageId: workLatestAssistantMessageId(in: timeline)
   )
   let hiddenCount = max(timeline.count - rawVisibleEntries.count, 0)
+  let (signature, rowRevisions) = workTimelinePresentationSignatureAndRowRevisions(
+    timelineCount: timeline.count,
+    timelineFirstId: timeline.first?.id,
+    timelineLastId: timeline.last?.id,
+    visibleEntries: visibleEntries,
+    renderEntries: renderEntries,
+    hiddenCount: hiddenCount
+  )
   return WorkTimelinePresentation(
     visibleEntries: visibleEntries,
     renderEntries: renderEntries,
@@ -62,14 +96,9 @@ func makeWorkTimelinePresentation(
     timelineFirstId: timeline.first?.id,
     timelineLastId: timeline.last?.id,
     hiddenCount: hiddenCount,
-    signature: workTimelinePresentationSignature(
-      timelineCount: timeline.count,
-      timelineFirstId: timeline.first?.id,
-      timelineLastId: timeline.last?.id,
-      visibleEntries: visibleEntries,
-      renderEntries: renderEntries,
-      hiddenCount: hiddenCount
-    )
+    signature: signature,
+    rowRevisions: rowRevisions,
+    visibleCount: visibleCount
   )
 }
 
@@ -80,14 +109,14 @@ func workTimelineVisibleCountAfterHistoryPrepend(
   max(0, currentVisibleCount) + min(max(0, prependedCount), workTimelinePageSize)
 }
 
-private func workTimelinePresentationSignature(
+private func workTimelinePresentationSignatureAndRowRevisions(
   timelineCount: Int,
   timelineFirstId: String?,
   timelineLastId: String?,
   visibleEntries: [WorkTimelineEntry],
   renderEntries: [WorkTimelineRenderEntry],
   hiddenCount: Int
-) -> Int {
+) -> (signature: Int, rowRevisions: [String: Int]) {
   var hasher = Hasher()
   hasher.combine(hiddenCount)
   hasher.combine(timelineCount)
@@ -97,10 +126,14 @@ private func workTimelinePresentationSignature(
   hasher.combine(visibleEntries.first?.id)
   hasher.combine(visibleEntries.last?.id)
   hasher.combine(renderEntries.count)
+  var rowRevisions: [String: Int] = [:]
+  rowRevisions.reserveCapacity(renderEntries.count)
   for entry in renderEntries {
-    hasher.combine(workChatTranscriptRowRevision(entry))
+    let revision = workChatTranscriptRowRevision(entry)
+    rowRevisions[entry.id] = revision
+    hasher.combine(revision)
   }
-  return hasher.finalize()
+  return (hasher.finalize(), rowRevisions)
 }
 
 /// Everything about one render row that can change what it draws.
@@ -149,6 +182,62 @@ func workChatTranscriptRowRevision(_ entry: WorkTimelineRenderEntry) -> Int {
   return hasher.finalize()
 }
 
+/// The proof one row draws, by artifact id. Pictures and the chat's proof list
+/// arrive on their own, so the row's revision cannot cover them: whoever draws
+/// the row adds what each of these looks like now.
+func workTimelineRowProofIds(_ entry: WorkTimelineRenderEntry) -> [String] {
+  switch entry.payload {
+  case .assistantMarkdownBlock(let model):
+    switch model.block.kind {
+    case .proofCitation(let artifactId, _):
+      return [artifactId]
+    case .proofCompare(let compare):
+      return [compare.before.artifactId, compare.after.artifactId]
+    case .code(let language, let code):
+      // A Markdown block has a rendered preview.
+      return workIsMarkdownFenceLanguage(language) ? workProofIdsInText(code) : []
+    default:
+      return []
+    }
+  case .assistantMonospaced:
+    return []
+  case .userSegment(let model):
+    return workProofIdsInText(model.segment.text)
+  case .entry(let timelineEntry):
+    switch timelineEntry.payload {
+    case .message(let message):
+      return workProofIdsInText(message.markdown)
+    case .toolCard(let card):
+      return workComputerUseActions(from: [.tool(card)]).flatMap(workComputerUseShownProofIds)
+    case .commandCard(let card):
+      return workComputerUseActions(from: [.command(card)]).flatMap(workComputerUseShownProofIds)
+    case .toolGroup(let group):
+      return workComputerUseActions(from: group.members).flatMap(workComputerUseShownProofIds)
+    case .eventCard(let card):
+      return [card.body, card.planApprovalModel?.planText].compactMap { $0 }.flatMap(workProofIdsInText)
+    default:
+      return []
+    }
+  }
+}
+
+private let workProofReferencePattern = try! NSRegularExpression(
+  pattern: #"ade-proof:/{0,2}([^/?#\s>)]+)"#,
+  options: [.caseInsensitive]
+)
+
+/// Every id a text can draw proof for. Wider than `workCitedProofArtifactIds`
+/// (it also reads code): a row too many costs one redraw, a row too few keeps
+/// its spinner.
+private func workProofIdsInText(_ text: String) -> [String] {
+  guard text.range(of: "proof", options: .caseInsensitive) != nil else { return [] }
+  let range = NSRange(text.startIndex..., in: text)
+  let cited = workProofReferencePattern.matches(in: text, range: range).compactMap { match in
+    Range(match.range(at: 1), in: text).flatMap { workProofArtifactId(fromToken: String(text[$0])) }
+  }
+  return cited + workProofCompareBlocks(text).flatMap { [$0.before.artifactId, $0.after.artifactId] }
+}
+
 /// The person's reaction pill draws under an answer's last row, so the emoji
 /// changes what every row's menu offers and the last row's height. Which row
 /// is last matters only once there is an emoji to draw.
@@ -164,7 +253,8 @@ private func workCombineAssistantReactionSignature(_ reaction: WorkAssistantReac
 private func workCombineTimelineEntryRowSignature(_ timelineEntry: WorkTimelineEntry, into hasher: inout Hasher) {
   hasher.combine(timelineEntry.id)
   hasher.combine(timelineEntry.timestamp)
-  hasher.combine(timelineEntry.rank)
+  // `rank` is a sort tie-breaker derived from array index and shifts for every
+  // existing entry when an older page prepends; no row view reads it.
   // Messages take the digest-based fast path below; every other card kind
   // hashes its whole model, so an in-place update (a tool card gaining its
   // result, a subagent card gaining a summary, a pending-input card gaining

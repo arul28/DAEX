@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -38,7 +39,8 @@ import {
   type UsageGroup,
 } from "./ProjectWelcomeSidePanels";
 import { BRAND } from "../../../shared/brand";
-import { connectGithubForCloud } from "../../lib/githubConnect";
+import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { askToPublishToGitHub } from "./accountProjectCopies";
 
 // ---------------------------------------------------------------------------
@@ -78,7 +80,7 @@ export function WelcomeHero({
   machinesTotal: number;
 }) {
   const { status } = useAccountStatus();
-  const firstName = status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
+  const firstName = !useStreamerMode() && status.signedIn ? status.name?.trim().split(/\s+/)[0] || null : null;
   const now = new Date();
   const date = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   const target = headline?.target;
@@ -751,6 +753,7 @@ export function PullRequestsCard({
   onOpenPrs?: () => void;
 }) {
   const { open, recent, loaded, error: prLoadError, retrying, retry: retryPullRequests } = prs;
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const errorAction = prs.errorAction ?? { label: "Retry", onClick: retryPullRequests };
   const notice = open.length + recent.length === 0 ? prs.notice ?? null : null;
   const counts = useMemo(() => {
@@ -787,13 +790,17 @@ export function PullRequestsCard({
         ) : notice === "no_github" ? (
           <div className="ade-home-empty" data-testid="home-prs-no-github">
             <GithubLogo size={18} aria-hidden />
-            <span>Connect GitHub to see pull requests.</span>
+            <span>{githubCliOnly ? "Sign in with GitHub CLI to see pull requests." : "Connect GitHub to see pull requests."}</span>
             <button
               type="button"
               className="ade-home-line-link"
-              onClick={() => connectGithubForCloud("home_card", { onDone: retryPullRequests })}
+              onClick={() => (
+                githubCliOnly
+                  ? openGithubSettings()
+                  : connectGithubForCloud("home_card", { onDone: retryPullRequests })
+              )}
             >
-              Connect GitHub
+              {githubCliOnly ? "Open GitHub settings" : "Connect GitHub"}
             </button>
           </div>
         ) : (

@@ -1,0 +1,140 @@
+---
+title: "Troubleshooting"
+description: "Fixes for sign-in, GitHub, missing agents, cloud computers that will not start, and iPhone pairing."
+icon: "wrench"
+---
+
+Find your problem below. Each one starts with what you see, then the fix.
+
+If nothing here helps, run this in a terminal. It checks DAEX on your computer and says what to fix:
+
+```bash
+daex doctor --text
+```
+
+## Sign-in
+
+### The browser does not open when I sign in
+
+DAEX waits in the sign-in screen. Click **Open browser again**, or **Copy sign-in link** and paste it into any browser. You can also click **Sign in from your phone or another device**, scan the QR code and approve there. Your password is never typed on the computer.
+
+### The email code does not arrive
+
+Check spam, then click **Resend code**. If you typed the wrong address, click **Use a different email**. Or sign in with **GitHub**, **Apple** or **Google** instead. Use the same method you used the first time, or you may create a second account.
+
+### GitHub sign-in ends on a GitHub "Configure" page
+
+You are already installed. Click **Already installed? Sign in directly** on the DAEX sign-in screen and approve.
+
+### DAEX says my session expired
+
+Sign in again from the banner. Your lanes and chats are not lost.
+
+## GitHub
+
+### "Connect GitHub" blocks my send
+
+DAEX needs GitHub to open pull requests and to start cloud lanes. Open **Settings > Integrations**, find **GitHub**, and click **Connect GitHub**. Approve on GitHub.
+
+### "DAEX doesn't have access to owner/repo"
+
+The DAEX GitHub app is not allowed to see that repository.
+
+1. Click the button on the card. It opens GitHub.
+2. Install **DAEX for GitHub** on the owner, or select the repository in its settings.
+3. Return to DAEX and click **Check again**.
+
+For an organization, an owner may need to approve the app first. The card says "Waiting on approval" until they do.
+
+### "DAEX Cloud needs this project on GitHub"
+
+Cloud lanes start from a pushed branch. Click **Publish to GitHub** on the card, then send again. Changes you have not committed and pushed stay on your computer.
+
+### Free credits are on hold
+
+The Free plan needs a GitHub account at least 30 days old. With a newer account, add a card to start now. It is not charged.
+
+## Agents
+
+### An agent shows no models, or says "isn't downloaded"
+
+DAEX downloads each agent the first time a computer uses it. You never install it yourself.
+
+1. Click **Download** (or **Retry**) on the card in the chat, or on the agent's page in **Settings > Providers**.
+2. Wait for the progress bar to finish.
+3. Sign in if the card asks.
+
+From a terminal, `daex tools status --text` shows what is downloaded and `daex tools ensure codex` fetches one.
+
+### An agent asks me to sign in on a cloud computer
+
+Open the link on the card, approve, and paste the code it shows back into the chat. You have 30 minutes. Claude needs a Claude subscription. To start now with no account, click **Start with ... instead** to use a free model.
+
+### `daex: command not found` in my terminal
+
+Open **Settings > Advanced**, find **Command line**, and click **Install for Terminal**. Then open a new terminal window.
+
+## DAEX Cloud
+
+### A cloud computer will not start
+
+Read the line above the message box. The common ones:
+
+| You see | Fix |
+|---|---|
+| "You're out of DAEX Cloud credits for this period." | Pick Small, turn on ads in **Settings > DAEX Cloud**, or wait for the reset. A paid plan can turn on extra credits. |
+| "You're using all N of your cloud computers." | Free up a computer from another lane, delete a lane, or move to a bigger plan. |
+| "A cloud lane starts from the pushed copy of its branch" | Commit and push first. |
+| Waiting on an agent sign-in | Finish the sign-in on the card. |
+
+Click **Try again** once it is fixed. See [Plans and credits](/cloud/plans-and-credits).
+
+### My message did not get a reply and the computer is asleep
+
+Sending wakes it, usually in under 30 seconds. DAEX holds your message and delivers it once, even if you close the tab. If it says it could not wake, check your credits above.
+
+### A cloud computer says Signed out
+
+Press **Sign in again**. Its files are safe. Signing in stops work that still runs on it.
+
+### I came back and my computer is gone
+
+Unused computers are deleted after 3 days on Free and 10 days on a paid plan. The lane and its chats stay. Send a message in the lane and DAEX makes a new computer from the lane's branch. See [Cloud computers](/cloud/computers).
+
+## iPhone
+
+### My computer does not show on the phone
+
+1. Check the computer is on, DAEX is open and you are signed in to the same account.
+2. On your other computer, open **Settings > Your computers** and check that it reads **Online**.
+3. Close and reopen the iPhone app.
+
+If a computer shows offline, run `daex brain status --text` on it. If the service is stopped, run `daex brain start`.
+
+### The phone cannot scan or accept a pairing code
+
+- **Not a DAEX pairing code.** Scan the code in **Connections > Phone** on the computer, not a different QR code.
+- **Camera access needed.** Open iPhone **Settings**, find DAEX, and allow the camera.
+- **Set a PIN to connect.** The computer has no pairing code yet. Run `daex brain pin generate` on it, or create one in **Connections > Phone**, then try again.
+- **Computers do not appear under Nearby.** The phone and computer need the same Wi-Fi or the same Tailscale network.
+
+### "Pair again"
+
+The saved key for the computer cannot be read. Tap **Pair again** and scan a fresh code.
+
+### The app asks me to update
+
+A computer on an old DAEX version blocks its tabs. Update DAEX on that computer. The iPhone app needs iOS 26 or later.
+
+## Still stuck
+
+Run `daex report-issue` to make a redacted report. Add `--send` to hand it to DAEX privately.
+
+<CardGroup cols={2}>
+  <Card title="The daex command" icon="terminal" href="/help/cli">
+    Commands used on this page.
+  </Card>
+  <Card title="iPhone app" icon="mobile-screen" href="/devices/iphone-app">
+    Pair and use the phone app.
+  </Card>
+</CardGroup>

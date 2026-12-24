@@ -4,6 +4,7 @@ import {
   CLOUD_PATHS,
   CLOUD_SPONSORED_CHOICES,
   CLOUD_SPONSORED_DEVICE_TYPES,
+  CLOUD_SPONSORED_FEEDBACK,
   CLOUD_SPONSORED_FORMATS,
   CLOUD_SPONSORED_MESSAGE_MAX_CHARS,
   CLOUD_SPONSORED_NEED_MAX_CHARS,
@@ -13,9 +14,12 @@ import {
   CLOUD_SPONSORED_TRACKING,
   SIDEBAR_KEY_PREFIX,
   TIMED_KEY_PREFIX,
+  isGravityUrl,
   type CloudSponsoredAdAnswer,
+  type CloudSponsoredAd,
   type CloudSponsoredConsent,
   type CloudSponsoredDevice,
+  type CloudSponsoredFeedbackAnswer,
   type CloudSponsoredFormat,
   type CloudSponsoredSurface,
   type CloudSponsoredIndexAnswer,
@@ -24,7 +28,7 @@ import {
   type CloudSponsoredState,
 } from "./contract";
 import { readClerkUser } from "./email";
-import { FAVICON_TIMEOUT_MS, adOfGravity, inlineFavicon, modelUsageOf, pickOfIndex } from "./gravityAd";
+import { FAVICON_TIMEOUT_MS, adOfGravity, gravityConsentFor, gravityUserTags, inlineFavicon, modelUsageOf, pickOfIndex, type GravityUserTags } from "./gravityAd";
 import { PREFETCH_LATEST_TURN_ID, STALE_CLAIM_MS, TURN_TTL_MS, claimPrefetchedLatest, claimRetry, claimTurn, markTurnShown, readLatestUnshownTurn, readTurn, releaseIncompatiblePrefetch, releaseTurn, restoreSendNoFill, saveTurn, type PrefetchTargets, type StoredTurn } from "./sponsoredTurns";
 import { CARD_RETRY_MS, handleRoutedAd, handleSidebarAd, twice, writeCardProof, type BackgroundCardDeps } from "./gravityCards";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
@@ -48,12 +52,13 @@ import {
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
 import { readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import type { CloudWaitUntil } from "./analytics";
-import { gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
+import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
 import { adsOnHere, adsOnOf, cloudNetworkOf, isServerRowId, markNoticeShown, NOTICE_KEY_PREFIX, toldHere, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteSendCardRequest, noteUnverified, syncAccountPrices, startMeterOverOnce, turnRequestTargets, type ProofAnswer, type ProofTargets } from "./adPrice";
 import { handleSent, handleStarted } from "./adProof";
+import { isChatRunnerComputer } from "./runnerComputers";
 import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, claimCardSlot, isServerCardKey, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
-import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat } from "./freeModelsConsent";
+import { freeYesHolds, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
 import {
   loadAccount,
   logCloud,
@@ -350,6 +355,12 @@ function surfaceOf(value: unknown, device: CloudSponsoredDevice): CloudSponsored
   return device.os === "ios" ? "ios" : "desktop";
 }
 
+
+/** The account's plan, for its tags; no row is a Free account that has not used DAEX Cloud yet. */
+async function readPlanOf(env: GravityEnv, userId: string): Promise<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> | null> {
+  return env.DB.prepare("select plan, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">>();
+}
+
 /* ---- Counting ---- */
 
 export function countStatement(env: GravityEnv, day: string, userId: string, kind: string) {
@@ -466,6 +477,12 @@ const IOS_APP_USER_AGENT = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}-iOS\/`
 /** A DAEX desktop app's own user agent (`DAEX/1.2.3`, `ADE/` before the rename). */
 const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN})\/`);
 
+/** The DAEX iPhone and iPad app's App Store bundle ID (`com.ade.ios`, kept from before the rename). */
+export const IOS_APP_BUNDLE_ID = "com.ade.ios";
+/** The DAEX iPhone and iPad app itself, by its own user agent: never the web on an iPhone, nor the desktop app. */
+export const isIosApp = (device: { os: string | null; ua?: string | null } | null): boolean =>
+  device?.os === "ios" && IOS_APP_USER_AGENT.test(device.ua ?? "");
+
 /**
  * The account's hashed email for Gravity, when this device may send it. The
  * DAEX iPhone and iPad app (its own `DAEX-iOS/` user agent, `ADE-iOS/` before
@@ -476,8 +493,7 @@ const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN}
  */
 export function hashedEmailFor(device: { os: string | null; ua?: string | null; tracking?: string | null } | null, emailHash: string | null): string | null {
   if (!emailHash) return null;
-  const iosApp = device?.os === "ios" && IOS_APP_USER_AGENT.test(device.ua ?? "");
-  if (iosApp && device?.tracking !== "authorized") return null;
+  if (isIosApp(device) && device?.tracking !== "authorized") return null;
   return emailHash;
 }
 
@@ -513,6 +529,7 @@ export async function routeSponsored(request: Request, path: string, env: Gravit
   if (path === CLOUD_PATHS.sponsoredAd) return request.method === "POST" ? handleAd(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredIndex) return request.method === "POST" ? handleIndex(request, env, userId, now) : notFound();
   if (path === CLOUD_PATHS.sponsoredHide) return request.method === "POST" ? handleHide(request, env, userId, now) : notFound();
+  if (path === CLOUD_PATHS.sponsoredFeedback) return request.method === "POST" ? handleFeedback(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredSent) return request.method === "POST" ? handleSent(request, env, userId, now, waitUntil) : notFound();
   if (path === CLOUD_PATHS.sponsoredStarted) return request.method === "POST" ? handleStarted(request, env, userId, now, waitUntil) : notFound();
   return null;
@@ -815,6 +832,7 @@ async function chatRunsOn(
   instanceId: string,
   { newChat = false, now }: { newChat?: boolean; now?: number } = {},
 ): Promise<boolean> {
+  if (await isChatRunnerComputer(env, userId, instanceId, chatId)) return true;
   const copies = await env.DB.prepare(`
     select count(*) as total,
       coalesce(max(parent_chat_id is not null and coalesce(spawn_kind, 'subagent') <> 'peer'), 0) as child,
@@ -949,12 +967,20 @@ export async function freeModelAdGate(
     ]);
     if (!seen || !(reportedOpen || (meter && throttleOf(meter, now)))) return null;
   } else if (chat.last_at < now - TURN_TTL_MS && !throttleOf(await readFreeModelMeter(env, userId), now)) return null;
-  const inference = await inferenceSwitch(env);
+  const settings = await readCloudSettings(env);
+  const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return null;
   // A browser's Global Privacy Control from the US opts the account out of ADE Free Models too.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   if (!freeYesHolds(consent, who)) return { reason: "consent" };
-  if (outsideInferenceCountries(env, who.country)) return { reason: "country" };
+  if (outsideInferenceCountries(env, who.country)) {
+    // Countries inside `GRAVITY_COUNTRIES` (e.g. UK, AU) run DAEX Free Models strictly via DAEX's own key
+    // when fallback is active and still show Gravity ads here to reset their Free Models meter.
+    if (outsideCountryList(env, who.country) || fallbackMode(env, settings) === "off") {
+      return { reason: "country" };
+    }
+    if (!yesNamesOtherProviders(consent)) return { reason: "consent" };
+  }
   return { live: inference.live, emailHash: consent.email_hash, usage: chat ? modelUsageOf(chat.last_usage_json) : null, verifiedChat: chat != null };
 }
 
@@ -1177,7 +1203,16 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // Stopped/failed turns only count when server-clock proof shows the turn ran >= 2 min before stopping.
   if (stoppedTurn && !atSend && !timed) {
     const stoppedStatus = await stoppedTurnCheck(env, userId, chatId, turnId, targets, now);
-    if (stoppedStatus !== "ok") return none(stoppedStatus);
+    if (stoppedStatus !== "ok") {
+      // The app shows the notice under a short stopped turn too: the server records it as shown, so the next
+      // reply's request is a normal one. It is no proof of use, and nothing goes to Gravity. A stop upload not
+      // recorded yet stays `unavailable` (the app asks again, and then a turn that ran long enough is proof).
+      if (deliversNotice && !isPrefetch) {
+        await markNoticeShown(env, userId, now);
+        if (stoppedStatus !== "unavailable") return none("notice");
+      }
+      return none(stoppedStatus);
+    }
   }
   // From the network of the account's own cloud computers: no proof, nothing sent to Gravity, no DAEX Free
   // Models meter start over. Under Pricing v3 for every chat; with it off, for a DAEX Free Models chat (the
@@ -1214,7 +1249,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // The inline format is ADE's own linked sentence at the reply's end, never a
   // card, so it never asks for Gravity's design.
   const renderer = format === "inline" ? null : CLOUD_SPONSORED_RENDERERS.find((entry) => entry === body.renderer) ?? null;
-  const placementId = `ade-${surfaceOf(body.surface, device)}-${PLACEMENTS[format].slug}`;
+  const surface = surfaceOf(body.surface, device);
+  const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
   // Chat-level unread warm-up (`phase: "prefetch", turnId: "latest"`): reuse any existing unshown card for
   // this chat first (including one fetched at `send`) so Gravity is never called twice.
   if (prefetchLatest) {
@@ -1225,7 +1261,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         : json({ ad: existing.ad, ...(existing.turnId !== PREFETCH_LATEST_TURN_ID ? { key: existing.turnId } : {}) } satisfies CloudSponsoredAdAnswer);
     }
   }
-  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, kind: "reply" };
+  const ask: GravityAsk = { userId, sessionChatId: chatId, device, emailHash, messages, format, placementId, renderer, live, freeModel: free != null, usage: free?.usage ?? null, tags: gravityUserTags(account, surface, free != null), country: who.country, kind: "reply" };
   if (timed) {
     // The turn's own card request (the ask sent with its message: its mark, or its turn row), kept by this server
     // in the last `TIMED_TURN_MS`, and no reply's-end proof of it yet. A turn no ask was sent with (an older app,
@@ -1657,6 +1693,10 @@ export type GravityAsk = {
   /** A DAEX Free Models chat's card: counted as one of theirs. */
   freeModel: boolean;
   usage: ModelUsage | null;
+  /** Cohort tags for Gravity's reports (`gravityUserTags`). */
+  tags: GravityUserTags;
+  /** The person's country (Cloudflare's), for the request's privacy signal (`gravityConsentFor`); null unknown. */
+  country: string | null;
   /**
    * Which request this is, for the owner's counts, each in its own columns so the reply's fill rates and the
    * formats' A/B test hold only the turn's first requests: `reply`, a turn's first; `retry`, its second
@@ -1699,18 +1739,22 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   const ip = clientIp(request);
   await countLater(env, now, userId, askCounts(ask).request, waitUntil);
   const hashedEmail = hashedEmailFor(device, ask.emailHash);
+  const consent = gravityConsentFor(ask.country);
   const result = await gravityAds(
     {
       body: {
         gravity_context: {
           sessionId: await gravitySessionId(userId, ask.sessionChatId),
-          user: { id: await gravityUserId(userId), ...(hashedEmail ? { hashed_email: hashedEmail } : {}) },
+          user: { id: await gravityUserId(userId), ...(hashedEmail ? { hashed_email: hashedEmail } : {}), tags: ask.tags },
           device: {
             ua: clientUa(request, device) ?? undefined,
             device_type: device.type,
             os: device.os,
             ...(device.osVersion ? { os_version: device.osVersion } : {}),
+            // Gravity returns native-compatible designs to a server-proxied mobile app that names its bundle.
+            ...(isIosApp(device) ? { bundle: IOS_APP_BUNDLE_ID } : {}),
           },
+          ...(consent ? { consent } : {}),
         },
       },
       headers: ip ? { "x-forwarded-for": ip } : {},
@@ -1758,7 +1802,7 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
 const FREE_MODEL_COVER_DAILY: DailyRequest = { kind: "fm_cover_request", limit: ACCOUNT_DAILY_FREE_MODEL_ADS / 2 };
 
 /** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` (or a launch) last recorded them. */
-type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null; country: string | null };
 
 /**
  * A user agent Gravity may see for the watcher: a browser's, or a DAEX app's. A launch's stand-in record
@@ -1828,6 +1872,9 @@ export async function askFreeModelCoverage(
       live,
       freeModel: true,
       usage: null,
+      tags: gravityUserTags(await readPlanOf(env, userId), surface, true),
+      // The country the watcher's device was last seen in: its privacy signal, as on the reply's own requests.
+      country: input.watcher.country,
       kind: "cover",
     }, now, waitUntil);
     // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).
@@ -1928,6 +1975,81 @@ async function handleHide(request: Request, env: GravityEnv, userId: string, now
     env.DB.prepare(`update cloud_sponsored_turns set hidden_at = ? where ${unhidden}`).bind(now, userId, chatId, turnId, since),
   ]);
   return json({ ok: true, counted: (results[2]?.meta?.changes ?? 0) > 0 });
+}
+
+/** Gravity's endpoint for a person's thumbs up or down on an ad (`docs: engine/ad-feedback`). */
+export const FEEDBACK_URL = `${PLATFORM_URL}/ad-feedback`;
+/** Gravity's SDKs send this reason with a thumbs down; DAEX asks for no reason (one tap). */
+const THUMBS_DOWN_REASONS = ["not_interested"];
+
+/**
+ * The person's thumbs up or down on a card they were shown, forwarded to
+ * Gravity with the key (never a client's). Named as a hide names it: the
+ * server reads the card's view link (`impUrl`) and the Gravity session it was
+ * asked under from its own kept row, so a client can only react to a card
+ * this account got, within the day it is kept. One reaction per card (the
+ * first write wins), which also bounds the rate: never more than the account's
+ * cards. Nothing goes while the card's own ads are off: a DAEX Free Models
+ * chat's by that answer (`freeModelAdGate`), any other by the switch and the
+ * sponsored answer (a US browser's Global Privacy Control saved as a no). Gravity's answer never
+ * reaches the person (`waitUntil`); a failure is the owner's to hear of.
+ */
+async function handleFeedback(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const chatId = shortString(body.chatId, 160);
+  const turnId = shortString(body.turnId, 160);
+  const sentiment = CLOUD_SPONSORED_FEEDBACK.find((entry) => entry === body.sentiment);
+  if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId) || !sentiment) return badRequest("Name the chat, its reply and a thumbs up or down.");
+  const answer = (recorded: boolean) => json({ ok: true, recorded } satisfies CloudSponsoredFeedbackAnswer);
+  if (!env.GRAVITY_API_KEY?.trim()) return answer(false);
+  const who = sponsoredRequester(request);
+  // A DAEX Free Models chat's card follows that answer (`freeModelAdGate`), any other card the sponsored one. A US
+  // browser's Global Privacy Control is saved as the account's no here too, as on every other ads route.
+  const free = await freeModelAdGate(env, userId, chatId, who, now);
+  if (!free || "reason" in free) {
+    const account = await loadAccount(env, userId, now);
+    if (!(await switchReaches(env, account, (await gravitySwitches(env)).mode))) return answer(false);
+    const consent = await honorGpc(env, account, await readConsent(env, userId), who, now);
+    if (consent?.consent === "declined" || gpcOverrides(consent, who)) return answer(false);
+  }
+  // The first reaction claims the kept card; a repeat (or a card this account never got) changes nothing.
+  const row = await env.DB.prepare(`
+    update cloud_sponsored_turns set feedback = ?
+    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and feedback is null and created_at >= ?
+    returning ad_json, session_chat_id
+  `).bind(sentiment, userId, chatId, turnId, now - TURN_TTL_MS).first<{ ad_json: string; session_chat_id: string | null }>();
+  if (!row) return answer(false);
+  let ad: CloudSponsoredAd | null = null;
+  try { ad = JSON.parse(row.ad_json) as CloudSponsoredAd; } catch { /* a row this server wrote: never unreadable */ }
+  const impUrl = [ad?.impUrl, ad?.gravity?.impUrl].find((url) => isGravityUrl(url));
+  if (!impUrl) return answer(false);
+  const ip = clientIp(request);
+  // A browser's or a DAEX app's own agent only, never a network library's (the iPhone app's requests carry CFNetwork's).
+  const ua = watcherUa(request.headers.get("user-agent")?.trim().slice(0, 512) ?? null);
+  const send = async () => {
+    const response = await fetch(FEEDBACK_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": env.GRAVITY_API_KEY!.trim() },
+      body: JSON.stringify({
+        sessionId: await gravitySessionId(userId, row.session_chat_id ?? chatId),
+        impUrl,
+        sentiment,
+        ...(sentiment === "thumbs_down" ? { reasons: THUMBS_DOWN_REASONS } : {}),
+        userId: await gravityUserId(userId),
+        ...(ip || ua ? { device: { ...(ip ? { ip } : {}), ...(ua ? { ua } : {}) } } : {}),
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) reportCloudFailure("cloud.sponsored.feedback_failed", { status: response.status });
+  };
+  const work = Promise.all([
+    send().catch(() => reportCloudFailure("cloud.sponsored.feedback_failed", { status: 0 })),
+    count(env, now, userId, [`ad_feedback:${sentiment}`]).catch(() => reportCloudFailure("cloud.sponsored.count_failed", {})),
+  ]);
+  if (waitUntil) waitUntil(work);
+  else await work;
+  return answer(true);
 }
 
 /**

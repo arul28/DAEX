@@ -12,9 +12,22 @@ final class CloudComputerActions: ObservableObject {
 
   /// The computers with an action running now, by instance id, from any screen.
   @Published private(set) var inFlight: Set<String> = []
+  /// Of those, the ones that sign in to DAEX again.
+  @Published private(set) var signingIn: Set<String> = []
 
   func isRunning(_ instanceId: String?) -> Bool {
     instanceId.map { inFlight.contains($0) } ?? false
+  }
+
+  func isSigningIn(_ instanceId: String?) -> Bool {
+    instanceId.map { signingIn.contains($0) } ?? false
+  }
+
+  func signIn(instanceId: String, using sync: SyncService) async -> CloudComputerOutcome? {
+    guard !isRunning(instanceId) else { return nil }
+    signingIn.insert(instanceId)
+    defer { signingIn.remove(instanceId) }
+    return await run(instanceId: instanceId, using: sync) { try await $0.signInComputer(instanceId: instanceId) }
   }
 
   /// Marks an action running on a computer; false when one already runs there.
@@ -55,12 +68,40 @@ final class CloudComputerActions: ObservableObject {
   }
 }
 
+/// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
+/// it wakes if it rests, takes a new sign-in, and its DAEX restarts. Takes up
+/// to a few minutes; a toast says how it went. `name` is the computer in a
+/// sentence ("web's computer"). True once it is signed in.
+@discardableResult
+@MainActor
+func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncService) async -> Bool {
+  guard !CloudComputerActions.shared.isRunning(instanceId) else { return false }
+  await cloudNotePersonStart(instanceId: instanceId)
+  guard let outcome = await CloudComputerActions.shared.signIn(instanceId: instanceId, using: sync) else { return false }
+  if outcome.ok { ADEHaptics.success() } else { ADEHaptics.error() }
+  if let url = outcome.approvalUrl { _ = await UIApplication.shared.open(url) }
+  CloudLaneActions.shared.toast = ADEToastMessage(
+    text: outcome.approvalUrl != nil ? "Approve the sign-in of \(name)" : outcome.ok ? "\(name) is signed in" : "Couldn't sign in \(name)",
+    kind: outcome.ok ? .success : .failure,
+    detail: cloudPhoneWords(outcome.message)
+  )
+  await sync.refreshCloudServerInstances()
+  return outcome.ok && outcome.approvalUrl == nil
+}
+
+@discardableResult
+@MainActor
+func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) async -> Bool {
+  let name = box.laneName.map { "\($0)'s \(box.isMac ? "Mac" : "computer")" } ?? box.name ?? "The computer"
+  return await signInCloudComputerAgain(instanceId: box.id, name: name, sync: sync)
+}
+
 /// What the Clear caches and Free computer confirms say, on every screen.
 enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }
 
   static func clearBody(awake: Bool) -> String {
-    "\(awake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay. It measures its disk again when it's next idle."
+    "\(awake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay."
   }
 
   static func freeTitle(_ name: String, mac: Bool) -> String {
@@ -72,9 +113,9 @@ enum CloudComputerActionWords {
   static func freeBody(mac: Bool, awake: Bool) -> String {
     if mac {
       // What costs credits and what is lost (desktop's Mac confirm).
-      return "\(awake ? "\(Brand.name) pushes" : "\(Brand.name) starts the Mac (this uses credits for a few minutes), pushes") the lane's work to its branch on GitHub, then deletes the Mac and its drive. The lane, its chats and the work it pushed stay; anything else on the drive is gone. Your next message starts a new Mac."
+      return "\(awake ? "" : "Starts the Mac first, which uses credits for a few minutes. ")The lane's work is pushed to GitHub; anything else on the drive is gone. The lane and its chats stay."
     }
-    return "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay. Your next message makes a new computer."
+    return "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay."
   }
 
   static func freed(_ name: String, mac: Bool) -> String { mac ? "Deleted \(name)'s Mac" : "Freed \(name)'s computer" }

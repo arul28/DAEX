@@ -43,13 +43,15 @@ final class WorkLaunchAccountState {
 
   /// Read the account commands from the machine that owns the launch. A
   /// machine with no live roster must never fall back to the focused host's
-  /// accounts: that id would name a different machine's login.
+  /// accounts: that id would name a different machine's login. True when the
+  /// machine answered for this scope: only then do `choices` prove a pick wrong.
+  @discardableResult
   func load(
     provider: ProviderAccountProvider?,
     machineKey: String?,
     machineFleet: MachineFleet,
     syncService: SyncService
-  ) async {
+  ) async -> Bool {
     let scope = Self.scope(provider: provider, machineKey: machineKey)
     if loadedScope != scope {
       // A provider or machine change must never show the previous scope's
@@ -61,7 +63,7 @@ final class WorkLaunchAccountState {
     guard let provider else {
       accounts = []
       failure = nil
-      return
+      return false
     }
     let host: ProviderAccountsHost?
     if let machineKey {
@@ -71,27 +73,37 @@ final class WorkLaunchAccountState {
     }
     guard let host else {
       failure = .retryable
-      return
+      return false
     }
+    // A return to the app dials the computer again: the read waits for that,
+    // and the accounts on screen stay.
+    if let connection = host as? MachineConnection {
+      try? await connection.waitForResumingLink()
+    } else {
+      try? await syncService.waitForResumingLink(targetProjectId: nil, actsInOpenProject: false)
+    }
+    guard loadedScope == scope, !Task.isCancelled else { return false }
     guard host.providerAccountsConnected else {
       failure = .retryable
-      return
+      return false
     }
     guard host.supportsProviderAccounts else {
       // An older host, or a machine still connecting, cannot answer. Keep the
       // current pick and say so instead of pretending there are no accounts.
       failure = .unsupported
-      return
+      return false
     }
     do {
       let accounts = try await ProviderAccountsClient(host: host).list(provider)
-      guard loadedScope == scope, !Task.isCancelled else { return }
+      guard loadedScope == scope, !Task.isCancelled else { return false }
       self.accounts = accounts
       failure = nil
+      return true
     } catch {
       // A cancelled read belongs to a provider or machine the screen moved off.
-      guard loadedScope == scope, !Task.isCancelled else { return }
+      guard loadedScope == scope, !Task.isCancelled else { return false }
       failure = .retryable
+      return false
     }
   }
 }

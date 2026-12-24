@@ -214,3 +214,44 @@ function createServiceWithClaudeResponse() {
   const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
   return { service, send, events };
 }
+
+// The app shows a message at Enter and swaps it for its row by this id: a row
+// with another message's id, or none, shows the message twice or loses it.
+describe("a steer that carries its client's send id", () => {
+  it("is written once under its id, never under another steer's, and can go again after a full queue", async () => {
+    const { service, session, events, activeTurn, finishActiveTurn } = await startHeldClaudeTurn();
+    const sendIdsOf = (steerId: string) => events.flatMap(({ event }) => (
+      event.type === "user_message" && event.steerId === steerId ? [event.clientSendId] : []
+    ));
+    const steer = (text: string, clientSendId?: string) => (
+      service.steer({ sessionId: session.id, text, ...(clientSendId ? { clientSendId } : {}) })
+    );
+
+    const mine = await steer("Then the footer.", "send-1");
+    const unnamed = await steer("From an older client.");
+    // The answer was lost and the app sends it again.
+    const repeat = await steer("Then the footer.", "send-1");
+    expect(mine.queued).toBe(true);
+    expect(repeat.steerId).toBe(mine.steerId);
+    expect(sendIdsOf(mine.steerId)).toEqual(["send-1"]);
+    expect(sendIdsOf(unnamed.steerId)).toEqual([undefined]);
+    // A shared lane's guest can read that id. With it they get no hold of the owner's queued message.
+    const guest = await service.steerUserMessage(
+      { sessionId: session.id, text: "Then the footer.", clientSendId: "send-1" },
+      { author: { kind: "guest", userId: "guest-1", name: null } },
+    );
+    expect(guest.queued).toBe(true);
+    expect(guest.steerId).not.toBe(mine.steerId);
+
+    for (let i = 0; i < 7; i += 1) await steer(`filler ${i}`);
+    expect(await steer("One too many.", "send-2")).toMatchObject({ queued: false, reason: "queue_full" });
+    await service.cancelSteer({ sessionId: session.id, steerId: unnamed.steerId });
+    const retried = await steer("One too many.", "send-2");
+    expect(retried.queued).toBe(true);
+    expect(sendIdsOf(retried.steerId)).toEqual(["send-2"]);
+
+    finishActiveTurn();
+    await activeTurn;
+    service.forceDisposeAll();
+  });
+});

@@ -20,6 +20,7 @@ import {
   rememberWorkPtyLaunchPin,
   workPtyLaunchPinFor,
 } from "./cliLaunch";
+import { movedCloudLaneMachineKeyFor } from "../cloudLane/cloudLaneStores";
 
 type WorkRuntimePinLookup = {
   id?: string | null;
@@ -66,7 +67,7 @@ export function useWorkMachineRouter(
   const lanes = useAppStore((s) => s.lanes);
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const liveCrossMachineSlices = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const liveCrossMachineSlices = useRootAppStore((s) => s.crossMachineMetaByMachineId);
 
   return useMemo(() => {
     const machines = crossMachineSlices;
@@ -132,6 +133,17 @@ export function useWorkMachineRouter(
         if (lanePin) return lanePin;
         const rememberedPin = workPtyLaunchPinFor(session);
         if (!rememberedPin) return null;
+        // If a cloud lane just moved to a new computer and the remembered pin
+        // points at a dead target no longer in `liveOpenBindings`, drop it so
+        // callers never cling to the replaced computer's target id.
+        if (
+          rememberedPin.kind === "remote"
+          && !isLivePinnedBinding(rememberedPin, liveOpenBindings)
+          && movedCloudLaneMachineKeyFor({ laneId: session.laneId ?? null, fromInstanceId: rememberedPin.hostname ?? null })
+        ) {
+          forgetWorkPtyLaunchPin(session);
+          return null;
+        }
         // A remembered pin can become the active binding after the tab is
         // rebound: the tab's binding object stands for it, and preload gives it
         // the bound path's caches and event stream.

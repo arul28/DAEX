@@ -78,8 +78,11 @@ enum CrashReporting {
       options.tracePropagationTargets = firstPartyTargets
       options.enableCaptureFailedRequests = true
       options.failedRequestTargets = firstPartyTargets
+      // With both rates 0 the SDK never draws the screen. Any rate above 0
+      // draws it on the main thread all through the launch, error or not, so
+      // the choice is per launch and a chosen one keeps every error's replay.
       options.sessionReplay.sessionSampleRate = 0
-      options.sessionReplay.onErrorSampleRate = 1.0
+      options.sessionReplay.onErrorSampleRate = LaunchRecorder.thisLaunch == .sentryOnError ? 1.0 : 0
       options.sessionReplay.maskAllText = true
       options.sessionReplay.maskAllImages = true
       options.beforeBreadcrumb = { crumb in ADECrashScrubber.scrub(crumb) }
@@ -100,10 +103,9 @@ enum CrashReporting {
       }
     }
     // The tags every ADE Sentry project carries (`sentryCommonTags` in
-    // `shared/sentry/config.ts`). `is_internal` is set for Apple's review farm
-    // only; a person's phone has no team-install marker. The OS is Sentry's
-    // own `os` tag. `machine_id` is this app on this phone, the value PostHog
-    // events carry (`DirectPostHogProductAnalyticsSink.machineID`).
+    // `shared/sentry/config.ts`). The OS is Sentry's own `os` tag. `machine_id`
+    // is this app on this phone, the value PostHog events carry
+    // (`DirectPostHogProductAnalyticsSink.machineID`).
     let reportEnvironment = sentryEnvironment(isDevelopmentRun: isDevelopmentRun, releaseChannel: distribution.releaseChannel)
     SentrySDK.configureScope { scope in
       scope.setTag(value: "ios", key: "surface")
@@ -111,21 +113,38 @@ enum CrashReporting {
       scope.setTag(value: isDevelopmentRun ? "development" : distribution.releaseChannel, key: "release_channel")
       scope.setTag(value: reportEnvironment, key: "environment")
       scope.setTag(value: distribution.rawValue, key: "distribution")
-      if let review = ADEAnalyticsReviewContext.current {
-        scope.setTag(value: review.rawValue, key: "review_context")
-        scope.setTag(value: "true", key: "is_internal")
-      }
+      // Lets hangs be compared between launches with and without a recorder.
+      scope.setTag(value: LaunchRecorder.thisLaunch.rawValue, key: "launch_recorder")
       if let machineID = DirectPostHogProductAnalyticsSink.machineID {
         scope.setTag(value: machineID, key: "machine_id")
       }
     }
+    setReviewTags()
     setUser(accountId: nil)
+  }
+
+  /// Marks, or stops marking, every later event as one from Apple's review farm.
+  /// `is_internal` means only that here: a person's phone has no team-install
+  /// marker.
+  static func setReviewTags() {
+    guard didStart else { return }
+    let review = ADEAnalyticsReviewContext.current
+    SentrySDK.configureScope { scope in
+      if let review {
+        scope.setTag(value: review.rawValue, key: "review_context")
+        scope.setTag(value: "true", key: "is_internal")
+      } else {
+        scope.removeTag(key: "review_context")
+        scope.removeTag(key: "is_internal")
+      }
+    }
   }
 
   /// Reports a handled error. `context` holds short facts such as `area`; values
   /// are scrubbed before they are sent. Cancellations and benign offline states
-  /// are dropped, because they are not bugs.
-  static func capture(_ error: Error, context: [String: String] = [:]) {
+  /// are dropped, because they are not bugs. `withText: false` leaves out what
+  /// the error says: a computer's answer can name a project or a folder.
+  static func capture(_ error: Error, context: [String: String] = [:], withText: Bool = true) {
     if error is CancellationError { return }
     if let urlError = error as? URLError, benignURLErrorCodes.contains(urlError.code) { return }
     // A paired machine that is asleep, busy or on a slow link; the user is
@@ -134,13 +153,49 @@ enum CrashReporting {
     let area = context["area"] ?? "unknown"
     let typeName = errorTypeName(error)
     let fingerprint = ["ios", area, typeName]
-    _ = SentrySDK.capture(error: reportableError(error, typeName: typeName)) { scope in
+    var reported = reportableError(error, typeName: typeName)
+    if !withText {
+      let bare = reported as NSError
+      reported = NSError(domain: bare.domain, code: bare.code, userInfo: [NSLocalizedDescriptionKey: typeName])
+    }
+    _ = SentrySDK.capture(error: reported) { scope in
       scope.setFingerprint(fingerprint)
       scope.setTag(value: area, key: "area")
       scope.setContext(value: ADECrashScrubber.scrubDictionary(context as [String: Any]), key: "ade")
+      guard withText else { return }
       // The associated values, which the title must not carry, with every
       // quoted value (a machine name, a route label) left out.
       scope.setExtra(value: redactedErrorDescription(error), key: "error_description")
+    }
+  }
+
+  /// Reports a project change or copy that failed beside the message the
+  /// person sees: its category and codes, never its text. An expected refusal
+  /// (no connection, a rule of the account, a folder to choose) is not a bug,
+  /// so it stays a breadcrumb.
+  static func captureProjectFailure(_ error: Error, area: String) {
+    var context = ["area": area]
+    var expected = false
+    if let change = error as? AccountProjectsClient.ChangeError {
+      if let status = change.status {
+        context["category"] = status >= 500 || change.unconfirmed ? "server" : "refused"
+        context["status"] = String(status)
+      } else {
+        context["category"] = "no_answer"
+      }
+      context["code"] = change.code
+      expected = change.status == nil || change.code == "verification_required"
+    } else if let copy = error as? PhoneCopyFailure {
+      context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
+      expected = copy.isRefusal
+    } else {
+      context["category"] = "failed"
+      context["code"] = String((error as NSError).code)
+    }
+    if expected {
+      breadcrumb(area, message: "expected refusal", data: context)
+    } else {
+      capture(error, context: context, withText: false)
     }
   }
 
@@ -222,6 +277,7 @@ enum CrashReporting {
       scope.setTag(value: screen, key: "screen")
     }
     breadcrumb("screen", message: screen)
+    MainStackMonitor.checkSoon()
   }
 
   /// Sets the Sentry user. A non-empty `accountId` (the Clerk user id) is hashed
@@ -675,7 +731,7 @@ enum ADECrashScrubber {
     #"(?i)(?:Bearer|Basic)\s+\S+"#,
     #"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#,
     #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin)\s*[:=]\s*\S+"#,
+    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#,
     #"phc_[A-Za-z0-9_-]{8,}"#,
     #"/Users/[^/\s]+"#,
   ].compactMap { try? NSRegularExpression(pattern: $0) }

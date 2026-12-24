@@ -135,6 +135,13 @@ enum CloudAtRestPreviews {
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.failed)))
     case "duo-lane-move-delete-failed":
       return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.deleteFailed)))
+    case "duo-lane-move-push-first":
+      return AnyView(LaneMoveProgressFixture(run: LaneMoveData.run(.pushFirst)))
+    case "duo-lane-move-push-first-restarted":
+      // The app started again since: the run keeps its reason, not its rows.
+      var restarted = LaneMoveData.run(.pushFirst)
+      restarted.batch = nil
+      return AnyView(LaneMoveProgressFixture(run: restarted))
     case "duo-lane-move-tag":
       // The prompt box's machine label, as a control and as a plain label.
       return AnyView(LaneMoveTagFixture())
@@ -352,7 +359,7 @@ private struct CloudWorkFixture: View {
             .listRowBackground(Color.clear)
         }
         Section("Fix flaky upload test") {
-          row(symbol: "bubble.left.and.text.bubble.right", title: "Fix the flaky upload test", detail: "Claude, 40 min ago")
+          chatRow("chat-asleep", title: "Fix the flaky upload test", rest: .asleep)
           row(symbol: "arrow.turn.down.right", title: "Find every fixed sleep in the tests", detail: "Subagent, 52 min ago")
             .padding(.leading, 22)
           Button { opened = CloudAtRestPreviews.Data.cliCopy } label: {
@@ -363,6 +370,9 @@ private struct CloudWorkFixture: View {
             row(symbol: "chevron.left.forwardslash.chevron.right", title: "Shell", detail: "Saved copy, 55 min ago")
           }
           .buttonStyle(.plain)
+        }
+        Section("Computer deleted") {
+          chatRow("chat-deleted", title: "Tidy the pricing page", rest: .deleted)
         }
       }
       .navigationTitle("Work")
@@ -377,6 +387,54 @@ private struct CloudWorkFixture: View {
           : CloudAtRestPreviews.Data.cliCopyText
       )
     }
+  }
+
+  /// The real Work row, so a long press shows the menu a chat has while its computer rests.
+  private func chatRow(_ id: String, title: String, rest: CloudSessionRest) -> some View {
+    var session = WorkPreviewData.terminalSession
+    session.id = id
+    session.title = title
+    session.status = "completed"
+    session.runtimeState = "idle"
+    var summary = WorkPreviewData.chatSummary
+    summary.sessionId = id
+    summary.title = title
+    summary.status = "idle"
+    let asleep = rest == .asleep
+    var lane = WorkPreviewData.lane
+    lane.name = asleep ? "fix-flaky-upload" : "pricing-page"
+    lane.laneType = "worktree"
+    return WorkSessionListRow(
+      session: session,
+      lane: lane,
+      chatSummary: summary,
+      isArchived: false,
+      selectedSessionId: nil,
+      isSelecting: false,
+      isChecked: false,
+      onLongPressSelect: { _ in },
+      onToggleSelect: { _ in },
+      onOpen: { _ in },
+      onPin: { _ in },
+      onRename: { _ in },
+      onStopRuntime: { _ in },
+      onDelete: { _ in },
+      onCopyId: { _ in },
+      onCopyDeepLink: { _ in },
+      onGoToLane: { _ in },
+      cloudRest: rest,
+      lifecycleAvailable: true,
+      snoozeAvailable: true,
+      deleteSessionAvailable: true,
+      laneMenu: WorkSessionLaneMenuActions(
+        restsOnCloud: { _ in true },
+        hasCloudComputer: { _ in asleep },
+        canDelete: { _ in asleep }
+      ),
+      restartAvailable: asleep,
+      localHandoffAvailable: asleep,
+      crossMachineHandoffAvailable: true
+    )
   }
 
   private func row(symbol: String, title: String, detail: String) -> some View {
@@ -567,6 +625,11 @@ private enum LaneMoveData {
                           error: failedChat ? "Mac Studio couldn't start a Kimi chat: Kimi isn't signed in there." : nil),
       ]
     )
+    let error: String? = switch phase {
+    case .deleteFailed: "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again."
+    case .pushFirst: "The \(ADECloudMachine.name) computer also has work from outside this lane that isn't on GitHub, so \(Brand.name) kept the computer. Push it to GitHub first."
+    default: nil
+    }
     return LaneMoveRun(
       id: "batch-fixture",
       kind: .live,
@@ -576,9 +639,9 @@ private enum LaneMoveData {
       route: route,
       computer: cloudSource.computer,
       phase: phase,
-      error: phase == .deleteFailed ? "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again." : nil,
+      error: error,
       startedAt: Date().addingTimeInterval(-40),
-      arrived: phase == .done || phase == .deleteFailed,
+      arrived: phase == .done || phase == .deleteFailed || phase == .pushFirst,
       batch: batch
     )
   }

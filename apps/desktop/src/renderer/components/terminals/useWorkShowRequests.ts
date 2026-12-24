@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import type { WorkToolShowRequest, WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import type { WorkSidebarTab } from "../../state/appStore";
@@ -11,6 +11,7 @@ import {
   type WorkToolShowOutcome,
 } from "../../lib/workToolShowRequests";
 import { floatAppleMiniPlayerForChat, type AppleMiniPlayerSurface } from "../apple/appleMiniPlayerStore";
+import { requestChatTerminalFocus } from "../chat/chatTerminalFocus";
 import { appleEventAddresses } from "../apple/appleDeviceState";
 import {
   floatWorkLiveCardForChat,
@@ -30,6 +31,7 @@ const WORK_PAGE_SHOW_SURFACES: readonly WorkToolShowSurface[] = [
   "apple",
   "floating-apple",
   "browser",
+  "terminal",
   "mac-desktop",
   "floating-mac-desktop",
   "app-control",
@@ -324,6 +326,10 @@ export function useWorkShowRequests({
     },
   }), [desktopTool, showFloatingAndroid, showFloatingAppControl, showFloatingApple, showFloatingMacDesktop]);
 
+  // An asynchronous lookup must not open a tab after the person switched chats.
+  const terminalRequest = useRef<string | null>(null);
+  useEffect(() => () => { terminalRequest.current = null; }, [active, activeWorkSession?.id, scopeKey]);
+
   const showWorkSurface = useCallback((
     request: WorkToolShowRequest,
   ): WorkToolShowOutcome | Promise<WorkToolShowOutcome> => {
@@ -347,6 +353,28 @@ export function useWorkShowRequests({
      * The browser is the same kind of case by choice — `ade browser handoff` is
      * an agent saying it cannot get past a page and the person has to act there.
      */
+    if (request.surface === "terminal") {
+      const { chatSessionId, terminalId } = request;
+      terminalRequest.current = request.requestId;
+      if (!terminalId) {
+        setWorkSidebarTool("terminal");
+        return showOutcomeWhenOnScreen(workSurfaceKey("terminal", scopeKey, chatSessionId));
+      }
+      const pin = runtimePin ?? projectBinding;
+      if (!pin) return "declined";
+      // The wire carries an id, never authority to attach a PTY. Resolve it
+      // only from this chat's own terminals on the machine hosting the chat.
+      return window.ade.terminal.list({ chatSessionId, limit: 500 }, pin).then((rows) => {
+        if (terminalRequest.current !== request.requestId) return "declined" as const;
+        const row = rows.find((entry) => entry.terminalId === terminalId && entry.chatSessionId === chatSessionId);
+        if (!row?.ptyId) return "declined" as const;
+        requestChatTerminalFocus(chatSessionId, {
+          terminalId, ptyId: row.ptyId, label: row.title || "Terminal", ended: row.status !== "running",
+        });
+        setWorkSidebarTool("terminal");
+        return showOutcomeWhenOnScreen(workSurfaceKey("terminal-tab", scopeKey, terminalId));
+      });
+    }
     if (request.surface === "browser") {
       setWorkSidebarTool("browser");
       return showOutcomeWhenOnScreen(workSurfaceKey("browser", scopeKey, activeLaneId));
@@ -405,6 +433,8 @@ export function useWorkShowRequests({
     closedWorkTools,
     floatsOnChatLane,
     paneSurfaces,
+    projectBinding?.key,
+    runtimePin?.key,
     scopeKey,
     setWorkSidebarTool,
     showFloatingAndroid,

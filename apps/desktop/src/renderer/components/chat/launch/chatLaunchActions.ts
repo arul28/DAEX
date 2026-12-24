@@ -1,4 +1,4 @@
-import type { AgentChatContextAttachment, AgentChatFileRef, ChatLaunchSnapshot, OpenProjectBinding } from "../../../../shared/types";
+import type { AgentChatContextAttachment, AgentChatFileRef, ChatLaunchSnapshot, ChatLaunchStage, OpenProjectBinding } from "../../../../shared/types";
 import {
   appendOptimisticQueuedMessage,
   applyChatLaunchSnapshot,
@@ -8,9 +8,13 @@ import {
   getChatLaunchLocalRecord,
   markChatLaunchStartFailed,
   noteChatLaunchCancelHere,
+  noteChatLaunchPromptRestored,
+  recordChatLaunchAcceptedHeldPaths,
   removeChatLaunch,
   removeOptimisticQueuedMessage,
+  registerChatLaunchLocalRecord,
   resetChatLaunchStartFailure,
+  setChatLaunchCopyStep,
   setChatLaunchWakeWait,
 } from "../../../state/chatLaunchStore";
 import {
@@ -20,9 +24,14 @@ import {
   parseCodedErrorMessage,
 } from "../../../../shared/codedError";
 import { toQueuedMessage } from "../../../../shared/chatLaunch";
+import { remoteProjectBindingKey } from "../../../../shared/projectIdentity";
+import type { RemoteRuntimeTarget } from "../../../../shared/types/remoteRuntime";
+import type { CopyOpenTarget } from "../../projects/projectCopies";
+import { afterFailedTry, cancelCopyJob, runCopyJob } from "../../projects/projectCopyJobs";
 import { newClientSendId } from "../../../../shared/adeCloud/chatQueue";
 import { showToast } from "../../app/toast/toastStore";
 import { forgetCloudLaneComputer } from "../../../state/adeCloudLaneIndex";
+import { cloudAccountNow } from "../../../state/cloudAccountStore";
 import { extractError } from "../../../lib/format";
 import {
   announceChatLaunchClosed,
@@ -31,11 +40,15 @@ import {
   type ChatLaunchClosedNotice,
   type ChatLaunchDraftRestoreRequest,
 } from "./chatLaunchDraftRestore";
+import { dropCopyDraft } from "./keptCopyDraft";
 import { requireChatPin } from "../chatMachinePin";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../../../account-directory/src/cloud/contract";
 import { CLOUD_WAKE_WAIT_MS } from "../../../../shared/adeCloud";
+import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../../../shared/cloudMac";
 import { BRAND } from "../../../../shared/brand";
-import type { ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
+import type { ChatLaunchCopyFirst, ChatLaunchLocalRecord } from "../../../state/chatLaunchStore";
+import { resolveCloudLaunchAttachmentSources } from "./cloudLaunchAttachmentSources";
+import { keepUpstreamMessage } from "../../upstream/upstreamMessages";
 
 /**
  * Every button a launch surface offers (thread card, slide-out, sidebar) goes
@@ -132,6 +145,8 @@ async function startAfterCloudWake(
       try {
         woken = (await projectPinOnMachine(machineKey, { projectId: pin.projectId, rootPath: pin.rootPath, originUrl: pin.gitOriginUrl ?? null })).pin;
       } catch (error) {
+        // Signed out: it can't answer until the person signs it in again.
+        if (error instanceof Error && error.message === CLOUD_COMPUTER_SIGNED_OUT_CONNECT) throw error;
         // Still going to sleep, or waking: the link is closed meanwhile.
         lastError = error;
         continue;
@@ -164,6 +179,85 @@ async function startAfterCloudWake(
   throw new Error(`${name} went to sleep before this launch could start, and it is not awake yet${reason}. Nothing was started. Retry once it is awake.`);
 }
 
+/** Launches still resolving renderer-side cloud attachments before `api.start` has been sent. */
+const pendingPreStartLaunches = new Set<string>();
+/** Launches cancelled locally while `resolveCloudLaunchAttachmentSources` was still running. */
+const cancelledBeforeStartLaunches = new Set<string>();
+
+/** The copy step's one line, in the words of its state ("Copying acme-web to Studio Mac..."). */
+export function copyStepText(copy: ChatLaunchCopyFirst, done = false): string {
+  const { displayName, machine } = copy.job;
+  const where = machine.targetId ? machine.name : "this computer";
+  if (copy.found) return done ? `Using ${displayName} on ${where}` : `Opening ${displayName} on ${where}...`;
+  return done ? `Copied ${displayName} to ${where}` : `Copying ${displayName} to ${where}...`;
+}
+
+/** The copy step as the card shows it from its first frame. */
+export function firstCopyStage(copy: ChatLaunchCopyFirst): ChatLaunchStage {
+  return {
+    id: "clone",
+    status: "running",
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    percent: null,
+    detail: copyStepText(copy),
+    error: null,
+  };
+}
+
+/** The address of a project that was just copied to a connected computer. */
+export function remoteCopyBinding(
+  target: RemoteRuntimeTarget,
+  copy: Extract<CopyOpenTarget, { kind: "remote" }>,
+  originUrl: string,
+): OpenProjectBinding {
+  return {
+    kind: "remote",
+    key: remoteProjectBindingKey(target.id, copy.projectId),
+    targetId: target.id,
+    runtimeName: target.name?.trim() || target.hostname || target.id,
+    transport: target.transport ?? "ssh",
+    ...(target.hostname ? { hostname: target.hostname } : {}),
+    projectId: copy.projectId,
+    rootPath: copy.rootPath,
+    displayName: copy.displayName,
+    gitOriginUrl: originUrl,
+  };
+}
+
+/**
+ * Copies the project to the launch's computer first, as the card's first step,
+ * then hands the launch over: its record and entry go on with that computer's
+ * address, and `start` carries the finished step so the host's card keeps it.
+ * Null when the launch was cancelled meanwhile.
+ */
+async function copyProjectFirst(
+  launchId: string,
+  record: ChatLaunchLocalRecord,
+  copy: ChatLaunchCopyFirst,
+): Promise<ChatLaunchLocalRecord | null> {
+  const cancelled = () => cancelledBeforeStartLaunches.has(launchId) || !getChatLaunchEntry(launchId);
+  const started = setChatLaunchCopyStep(launchId, { status: "running", detail: copyStepText(copy) });
+  const target = await runCopyJob(copy.job);
+  if (cancelled()) return null;
+  const next = await copy.finish(target);
+  if (cancelled()) return null;
+  const step = setChatLaunchCopyStep(launchId, { status: "done", detail: copyStepText(copy, true), binding: next.binding });
+  const moved: ChatLaunchLocalRecord = {
+    ...record,
+    pin: next.binding,
+    cli: next.cli,
+    copyFirst: null,
+    args: {
+      ...next.args,
+      ...(step ? { priorStages: [step] } : {}),
+      ...(started?.startedAt ? { setupStartedAt: started.startedAt } : {}),
+    },
+  };
+  registerChatLaunchLocalRecord(launchId, moved);
+  return moved;
+}
+
 /**
  * Send (or re-send) this window's `start` for a launch it registered. Never
  * awaited by the launching composer: the UI has already moved on. With
@@ -176,23 +270,74 @@ export function startChatLaunch(
 ): Promise<StartChatLaunchOutcome> {
   const record = getChatLaunchLocalRecord(launchId);
   if (!record) return Promise.resolve("failed");
+  cancelledBeforeStartLaunches.delete(launchId);
   const api = window.ade?.chatLaunch;
   const fail = (error: unknown): StartChatLaunchOutcome => {
+    pendingPreStartLaunches.delete(launchId);
+    if (cancelledBeforeStartLaunches.delete(launchId)) return "failed";
     if (options.onUnsupported && (!api || isChatLaunchUnsupportedError(error))) {
-      const snapshot = getChatLaunchEntry(launchId)?.snapshot ?? null;
+      const entry = getChatLaunchEntry(launchId) ?? null;
       removeChatLaunch(launchId);
       forgetChatLaunchLocalRecord(launchId);
-      if (snapshot) announceChatLaunchClosed(closedNoticeFor(snapshot));
+      if (entry) announceChatLaunchClosed(closedNoticeFor(entry));
       options.onUnsupported();
       return "unsupported";
     }
-    markChatLaunchStartFailed(launchId, error);
+    // The project was copied there first, so there is no older path to fall back to.
+    const outdated = !record.args.cloud && record.args.priorStages?.length && isChatLaunchUnsupportedError(error);
+    markChatLaunchStartFailed(launchId, outdated
+      ? new Error(`Update ${BRAND.NAME} on ${record.pin?.kind === "remote" ? record.pin.runtimeName : "that computer"}, then retry.`)
+      : error);
     return "failed";
   };
   if (!api) return Promise.resolve(fail(new Error("New-lane launches are not available in this window.")));
-  let request: Promise<ChatLaunchSnapshot>;
+  const copy = record.copyFirst;
+  if (copy) {
+    pendingPreStartLaunches.add(launchId);
+    return copyProjectFirst(launchId, record, copy).then(
+      (moved): StartChatLaunchOutcome | Promise<StartChatLaunchOutcome> => {
+        pendingPreStartLaunches.delete(launchId);
+        if (!moved) {
+          cancelledBeforeStartLaunches.delete(launchId);
+          return "failed";
+        }
+        return startChatLaunch(launchId, options);
+      },
+      (error: unknown): StartChatLaunchOutcome => {
+        pendingPreStartLaunches.delete(launchId);
+        // The plan this try used is spent: Retry asks the computer again, and
+        // goes only to the folder agreed to, or to the one this failure names.
+        copy.job = afterFailedTry(copy.job, error);
+        if (copy.job.destination) copy.found = copy.job.destination.placement !== "clone";
+        if (!cancelledBeforeStartLaunches.delete(launchId)) {
+          setChatLaunchCopyStep(launchId, { status: "failed", error: extractError(error) });
+        }
+        return "failed";
+      },
+    );
+  }
+  let request: Promise<ChatLaunchSnapshot | null>;
   try {
-    request = api.start(record.args, requireChatPin(record.pin));
+    const pin = requireChatPin(record.pin);
+    const cloudAttachments = record.args.cloud
+      ? [
+        ...(record.args.attachments ?? []),
+        ...(record.args.chat?.message?.attachments ?? []),
+      ]
+      : [];
+    if (cloudAttachments.length > 0) {
+      pendingPreStartLaunches.add(launchId);
+      request = resolveCloudLaunchAttachmentSources(cloudAttachments, record.attachmentOwner ?? null).then((attachmentSources) => {
+        pendingPreStartLaunches.delete(launchId);
+        const current = getChatLaunchEntry(launchId);
+        if (cancelledBeforeStartLaunches.delete(launchId) || !current || current.snapshot.phase === "cancelled") {
+          return null;
+        }
+        return attachmentSources ? api.start(record.args, pin, attachmentSources) : api.start(record.args, pin);
+      });
+    } else {
+      request = api.start(record.args, pin);
+    }
   } catch (error) {
     return Promise.resolve(fail(error));
   }
@@ -201,6 +346,7 @@ export function startChatLaunch(
     .catch((error: unknown) => (refusedForSleep(error) ? startAfterCloudWake(launchId, record, api, error) : Promise.reject(error)))
     .then(
       (snapshot): StartChatLaunchOutcome => {
+        if (!snapshot) return "failed";
         applyResult(launchId, snapshot);
         return "started";
       },
@@ -224,18 +370,47 @@ export async function startChatLaunchNow(launchId: string): Promise<void> {
   applyResult(launchId, await window.ade.chatLaunch.startNow({ launchId }, requireChatPin(pinFor(launchId))));
 }
 
-function closedNoticeFor(snapshot: ChatLaunchSnapshot): ChatLaunchClosedNotice {
-  return { launchId: snapshot.launchId, sessionId: snapshot.sessionId, kind: snapshot.kind };
+function launchOriginScope(
+  launchId: string,
+  entry: { bindingKey: string; binding: OpenProjectBinding | null },
+): { bindingKey: string | null; projectRoot: string | null } {
+  const localRecord = getChatLaunchLocalRecord(launchId);
+  return {
+    bindingKey: localRecord?.originBindingKey ?? (entry.bindingKey || null),
+    projectRoot: localRecord?.originProjectRoot ?? entry.binding?.rootPath ?? null,
+  };
 }
 
-function restoreRequestFor(launchId: string, snapshot: ChatLaunchSnapshot): ChatLaunchDraftRestoreRequest {
+function closedNoticeFor(entry: {
+  snapshot: ChatLaunchSnapshot;
+  bindingKey: string;
+  binding: OpenProjectBinding | null;
+}): ChatLaunchClosedNotice {
+  const scope = launchOriginScope(entry.snapshot.launchId, entry);
+  return {
+    launchId: entry.snapshot.launchId,
+    sessionId: entry.snapshot.sessionId,
+    kind: entry.snapshot.kind,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
+  };
+}
+
+function restoreRequestFor(
+  launchId: string,
+  entry: { snapshot: ChatLaunchSnapshot; bindingKey: string; binding: OpenProjectBinding | null },
+): ChatLaunchDraftRestoreRequest {
+  const scope = launchOriginScope(launchId, entry);
   return {
     launchId,
-    kind: snapshot.kind,
+    kind: entry.snapshot.kind,
+    bindingKey: scope.bindingKey,
+    projectRoot: scope.projectRoot,
     draftSnapshot: getChatLaunchLocalRecord(launchId)?.draftSnapshot ?? null,
     prompt: {
-      text: snapshot.prompt.text,
-      attachments: snapshot.prompt.attachments,
+      text: entry.snapshot.prompt.text,
+      attachments: entry.snapshot.prompt.attachments,
+      contextAttachments: entry.snapshot.prompt.contextAttachments,
     },
   };
 }
@@ -255,20 +430,33 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
   if (!entry) return;
   const snapshot = entry.snapshot;
   const restorePrompt = options.restorePrompt ?? true;
-  const restore = restorePrompt ? restoreRequestFor(launchId, snapshot) : null;
+  // An Upstream task's message goes back to its issue: no project's composer may take it.
+  const upstreamTask = cloudAccountNow()?.upstream?.chats.find((chat) => chat.laneId === launchId) ?? null;
+  const restore = restorePrompt && !upstreamTask ? restoreRequestFor(launchId, entry) : null;
   // The prompt goes back now. The host cancel waits out an in-flight fetch,
   // and the composer must not stay empty for that. The tab stays until the
   // host accepts: a refusal means the agent is already running, and closing
   // its tab would leave that prompt free to send a second time.
-  if (restore) queueChatLaunchDraftRestore(restore);
-  const closeTab = () => announceChatLaunchClosed(closedNoticeFor(snapshot), restore);
+  if (restore) {
+    noteChatLaunchPromptRestored(launchId, true);
+    queueChatLaunchDraftRestore(restore);
+  }
+  const closeTab = () => {
+    if (restorePrompt && upstreamTask) keepUpstreamMessage(upstreamTask, snapshot.prompt.text);
+    announceChatLaunchClosed(closedNoticeFor(entry), restore);
+  };
   try {
-    // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`): the host never took it either.
-    if (!entry.hostSeen && (entry.startError != null || entry.waitingForWake)) {
+    // Waiting here for a sleeping DAEX Cloud computer (`startAfterCloudWake`) or resolving
+    // cloud attachments before `api.start`: the host has not taken this launch yet.
+    const resolvingAttachments = pendingPreStartLaunches.has(launchId);
+    if (!entry.hostSeen && (entry.startError != null || entry.waitingForWake || resolvingAttachments)) {
+      if (resolvingAttachments) cancelledBeforeStartLaunches.add(launchId);
+      const copy = getChatLaunchLocalRecord(launchId)?.copyFirst;
+      if (copy) cancelCopyJob(copy.job);
       // The host never accepted it. Cancel anyway in case a timed-out start did
       // land, but never let that block removing the card.
-      if (entry.binding) void window.ade?.chatLaunch?.cancel({ launchId }, entry.binding).catch(() => undefined);
-      removeChatLaunch(launchId);
+      if (entry.binding && !copy) void window.ade?.chatLaunch?.cancel({ launchId }, entry.binding).catch(() => undefined);
+      removeChatLaunch(launchId, { keepHeldAttachments: restorePrompt });
       closeTab();
       return;
     }
@@ -286,7 +474,10 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     if (endNote) showToast({ title: snapshot.kind === "lane" ? "Lane cancelled" : "Chat cancelled", message: endNote, tone: "info" });
   } catch (error) {
     noteChatLaunchCancelHere(launchId, true);
-    if (cancelWasRefused(error)) consumeChatLaunchDraftRestore(launchId);
+    if (cancelWasRefused(error)) {
+      noteChatLaunchPromptRestored(launchId, false);
+      consumeChatLaunchDraftRestore(launchId);
+    }
     throw error;
   } finally {
     // Drop the local record only after the host has been told. Forgetting it
@@ -294,6 +485,7 @@ export async function cancelChatLaunch(launchId: string, options: { restorePromp
     // would no longer have the command to start.
     if (!getChatLaunchEntry(launchId) || getChatLaunchEntry(launchId)?.snapshot.phase === "cancelled") {
       forgetChatLaunchLocalRecord(launchId);
+      dropCopyDraft(launchId);
     }
   }
 }
@@ -361,6 +553,7 @@ export function queueChatLaunchMessage(
     attachments?: AgentChatFileRef[];
     contextAttachments?: AgentChatContextAttachment[];
   },
+  options: { attachmentOwner?: OpenProjectBinding | null } = {},
 ): Promise<{ issueContextKept: boolean }> {
   const clientSendId = newClientSendId();
   const optimisticId = `local:${clientSendId}`;
@@ -369,11 +562,21 @@ export function queueChatLaunchMessage(
   const send = async (): Promise<{ issueContextKept: boolean }> => {
     await whenHostAccepted(launchId);
     const { id: _id, createdAt: _createdAt, ...fields } = queued;
-    const snapshot = await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, requireChatPin(pinFor(launchId)));
+    const pin = requireChatPin(pinFor(launchId));
+    const isCloudLaunch = getChatLaunchEntry(launchId)?.snapshot.cloud != null;
+    const attachmentSources = isCloudLaunch && fields.attachments?.length
+      ? await resolveCloudLaunchAttachmentSources(fields.attachments, options.attachmentOwner ?? null)
+      : null;
+    const snapshot = attachmentSources
+      ? await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin, attachmentSources)
+      : await window.ade.chatLaunch.queueMessage({ launchId, ...fields, clientSendId }, pin);
     // An older host answers an unknown launch with null instead of throwing.
     if (!snapshot) throw new Error(LAUNCH_NOT_FOUND_MESSAGE);
     // The host's copy (its own id) replaces the stand-in.
     removeOptimisticQueuedMessage(launchId, optimisticId);
+    if (isCloudLaunch && fields.attachments?.length) {
+      recordChatLaunchAcceptedHeldPaths(launchId, fields.attachments);
+    }
     applyResult(launchId, snapshot);
     return { issueContextKept: hostKeptQueuedIssueContext(snapshot, message) };
   };

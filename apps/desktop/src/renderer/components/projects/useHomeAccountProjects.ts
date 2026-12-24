@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import type { RecentProjectSummary, RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
 import { useAppStore } from "../../state/appStore";
-import { adeCloudProjectOf } from "../../state/adeCloudTabs";
+import { adeCloudProjectOf, canonicalAccountProjectOrigin } from "../../state/adeCloudTabs";
 import { useAccountProjectList, useRepositoryCopySources, useThisMachineKey } from "../../state/useRepositoryCopies";
 import { readThisComputerCatalog, useThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import { foreignCopyPaths } from "../app/projectTabGrouping";
@@ -70,8 +70,8 @@ const rememberedIcons = new Map<string, string>();
 /**
  * Home's project list (one source, see `homeProjectRows`): one row per
  * account project, the same projects and count on every client, with or
- * without a machine connection; this computer's other folders in groups
- * below. `openNoMachineTab` opens a row's repository as a tab with no machine
+ * without a machine connection, and the folders kept on one computer in the
+ * same list. `openNoMachineTab` opens a row's repository as a tab with no machine
  * (0M); it returns false when the row has no repository address.
  */
 export function useHomeAccountProjects(args: {
@@ -87,6 +87,9 @@ export function useHomeAccountProjects(args: {
   pendingForgetKeys: ReadonlySet<string>;
 }): {
   list: HomeProjectList;
+  accountListState: "unknown" | "signed_out" | "ready";
+  /** The account's first list read keeps failing: Home says so and offers Retry. */
+  accountListFailed: boolean;
   openNoMachineTab: (rp: RecentProjectSummary) => boolean;
 } {
   const { webMode, recentProjects, recentsLoaded, webRecents, webComputers, webComputersByKey, remoteSnapshot, pendingForgetKeys } = args;
@@ -108,7 +111,6 @@ export function useHomeAccountProjects(args: {
     machineKey: thisMachineKey,
   });
   const hidden = useHomeHiddenProjects();
-  const thisMachineName = (thisMachineKey ? accountList.machineNames?.[thisMachineKey]?.trim() : null) || "this computer";
 
   const list = useMemo(() => {
     const built = buildHomeProjectList({
@@ -121,39 +123,38 @@ export function useHomeAccountProjects(args: {
       webComputersByKey,
       hidden,
       foreignPaths: webMode ? new Set() : foreignCopyPaths({ projects: accountProjects, thisMachineKey }),
-      thisMachineName,
       rememberedIcons,
     });
-    for (const row of built.accountRows) {
-      if (row.iconDataUrl) rememberedIcons.set(row.key, row.iconDataUrl);
+    for (const row of built.rows) {
+      if (row.kind === "account" && row.iconDataUrl) rememberedIcons.set(row.key, row.iconDataUrl);
     }
     if (pendingForgetKeys.size === 0) return built;
-    return {
-      ...built,
-      localGroups: built.localGroups
-        .map((group) => ({ ...group, rows: group.rows.filter((row) => !pendingForgetKeys.has(row.group.id)) }))
-        .filter((group) => group.rows.length > 0),
-    };
-  }, [accountProjects, desktopFolders, hidden, pendingForgetKeys, remoteSnapshot, sources, thisMachineKey, thisMachineName, webComputers, webComputersByKey, webMode, webRecents]);
+    return { ...built, rows: built.rows.filter((row) => row.kind === "account" || !pendingForgetKeys.has(row.group.id)) };
+  }, [accountProjects, desktopFolders, hidden, pendingForgetKeys, remoteSnapshot, sources, thisMachineKey, webComputers, webComputersByKey, webMode, webRecents]);
 
   // A project with no own computer online opens as its repository tab, bound
   // to ADE Cloud: the normal project tabs, with its cloud lanes.
   const openAdeCloudProject = useAppStore((s) => s.openAdeCloudProject);
   const openNoMachineTab = useCallback((rp: RecentProjectSummary): boolean => {
+    const projectById = rp.remote?.projectId && accountProjects
+      ? accountProjects.find((entry) => entry.id === rp.remote?.projectId) ?? null
+      : null;
     const originUrl = rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null;
-    const origin = cachedGitRemoteIdentity(originUrl);
+    const project = projectById ?? (accountProjects ? accountProjectForOrigin(accountProjects, originUrl) : null);
+    if (project?.storageKind === "local") return false;
+    const canonicalOrigin = project ? canonicalAccountProjectOrigin(project) : originUrl;
+    const origin = cachedGitRemoteIdentity(canonicalOrigin);
     if (!origin) return false;
-    const project = accountProjects ? accountProjectForOrigin(accountProjects, originUrl) : null;
     void openAdeCloudProject({
       accountProjectId: project?.id ?? `repo:${origin}`,
-      displayName: project?.name ?? rp.displayName,
-      gitOriginUrl: project ? `https://${project.host || "github.com"}/${project.owner}/${project.name}` : originUrl,
-      iconDataUrl: rp.remote?.iconDataUrl ?? (project ? rememberedIcons.get(project.id) ?? null : null),
+      displayName: project?.displayName ?? project?.name ?? rp.displayName,
+      gitOriginUrl: canonicalOrigin,
+      iconDataUrl: project?.iconSource ? project.iconDataUrl ?? null : rp.remote?.iconDataUrl ?? (project ? rememberedIcons.get(project.id) ?? null : null),
     }).catch(() => undefined);
     return true;
   }, [accountProjects, openAdeCloudProject]);
 
-  return { list, openNoMachineTab };
+  return { list, accountListState: accountList.state, accountListFailed: accountList.state === "unknown" && accountList.loadFailed === true, openNoMachineTab };
 }
 
 const DESKTOP_FIRST_TAB_KEY = "ade.desktopFirstAccountTab.v1";

@@ -1773,8 +1773,15 @@ describe("ptyService", () => {
       // Past the 30 s backoff earlier tests' failed probes of this shell left.
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 60_000);
-      mocks.execFileSync.mockImplementation((_file, args) =>
-        Array.isArray(args) && args[0] === "-lc" ? "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__" : "");
+      mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+        const args = callArgs[1];
+        const callback = callArgs.at(-1);
+        const stdout = Array.isArray(args) && args[0] === "-lc"
+          ? "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__"
+          : "";
+        if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, stdout, "");
+        return { kill: vi.fn(), stdin: { end: vi.fn() } };
+      });
       setPlatform(platform);
       try {
         const { service, loadPty } = createHarness();
@@ -1805,7 +1812,11 @@ describe("ptyService", () => {
         if (previousPath == null) delete process.env.PATH;
         else process.env.PATH = previousPath;
         vi.useRealTimers();
-        mocks.execFileSync.mockImplementation(() => "");
+        mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+          const callback = callArgs.at(-1);
+          if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, "", "");
+          return { kill: vi.fn(), stdin: { end: vi.fn() } };
+        });
       }
     });
 
@@ -1844,11 +1855,15 @@ describe("ptyService", () => {
       // probes of this shell failed; past that window this test probes afresh.
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 60_000);
-      mocks.execFileSync.mockImplementation((_file, args) => {
+      mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+        const args = callArgs[1];
+        const callback = callArgs.at(-1);
         const shellFlag = Array.isArray(args) ? args[0] : null;
-        if (shellFlag === "-lc") return "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__";
-        if (shellFlag === "-ic") return "__ADE_PATH_START__/custom/nvm/bin:/usr/bin__ADE_PATH_END__";
-        return "";
+        let stdout = "";
+        if (shellFlag === "-lc") stdout = "__ADE_PATH_START__/login/bin:/usr/bin__ADE_PATH_END__";
+        if (shellFlag === "-ic") stdout = "__ADE_PATH_START__/custom/nvm/bin:/usr/bin__ADE_PATH_END__";
+        if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, stdout, "");
+        return { kill: vi.fn(), stdin: { end: vi.fn() } };
       });
       try {
         const { service, loadPty, mockPty } = createHarness();
@@ -1881,10 +1896,11 @@ describe("ptyService", () => {
           path.join(os.homedir(), ".asdf", "shims"),
           path.join(os.homedir(), ".mise", "shims"),
         ]));
-        expect(mocks.execFileSync).toHaveBeenCalledWith(
+        expect(mocks.execFile).toHaveBeenCalledWith(
           "/bin/zsh",
           ["-ic", expect.stringContaining("__ADE_PATH_START__")],
           expect.objectContaining({ env: expect.objectContaining({ SHELL: "/bin/zsh" }) }),
+          expect.any(Function),
         );
         expect(mockPty.write).toHaveBeenCalledWith("npm test\r");
       } finally {
@@ -1893,7 +1909,11 @@ describe("ptyService", () => {
         if (previousPath == null) delete process.env.PATH;
         else process.env.PATH = previousPath;
         vi.useRealTimers();
-        mocks.execFileSync.mockImplementation(() => "");
+        mocks.execFile.mockImplementation((...callArgs: unknown[]) => {
+          const callback = callArgs.at(-1);
+          if (typeof callback === "function") (callback as (...a: unknown[]) => void)(null, "", "");
+          return { kill: vi.fn(), stdin: { end: vi.fn() } };
+        });
       }
     });
 
@@ -4925,7 +4945,10 @@ describe("ptyService", () => {
       expect(createArgs?.resumeMetadata).toEqual(expect.objectContaining({ provider: "qwen", targetId: "uuid-3" }));
     });
 
-    it("reattaches a resumed tracked session instead of creating a duplicate terminal row", async () => {
+    it.each([
+      ["its own log", "/tmp/transcripts/session-existing.log", false],
+      ["a log in another folder", "/tmp/elsewhere/session-existing.log", true],
+    ])("reattaches a resumed tracked session with %s instead of creating a duplicate terminal row", async (_name, storedPath, moves) => {
       const { service, sessionService } = createHarness();
       sessionService.create({
         sessionId: "session-existing",
@@ -4934,7 +4957,7 @@ describe("ptyService", () => {
         tracked: true,
         title: "Codex CLI",
         startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-existing.log",
+        transcriptPath: storedPath,
         toolType: "codex",
         resumeCommand: "codex --no-alt-screen resume thread-existing",
         resumeMetadata: {
@@ -4967,7 +4990,9 @@ describe("ptyService", () => {
         sessionId: "session-existing",
         ptyId: expect.any(String),
         startedAt: expect.any(String),
+        ...(moves ? { transcriptPath: path.join("/tmp/transcripts", "session-existing.log") } : {}),
       });
+      expect(vi.mocked(fs.createWriteStream).mock.calls.map(([file]) => file)).toEqual([path.join("/tmp/transcripts", "session-existing.log")]);
       expect(sessionService.create).toHaveBeenCalledTimes(createCallsBeforeResume);
     });
 
@@ -10198,21 +10223,13 @@ describe("ptyService", () => {
           chatSessionId: "chat-signal-windows-stubborn",
           signal: "SIGTERM",
         });
-        expect(mockPty.kill).toHaveBeenCalledWith("SIGTERM");
-        expect(mocks.execFile).toHaveBeenCalledWith(
-          "taskkill.exe",
-          ["/PID", "12345", "/T"],
-          expect.objectContaining({ windowsHide: true }),
-          expect.any(Function),
-        );
-
-        await vi.advanceTimersByTimeAsync(1_500);
         expect(mocks.execFile).toHaveBeenCalledWith(
           "taskkill.exe",
           ["/PID", "12345", "/T", "/F"],
           expect.objectContaining({ windowsHide: true }),
           expect.any(Function),
         );
+        expect(mockPty.kill).toHaveBeenCalledWith("SIGTERM");
         expect(mocks.spawnSync).not.toHaveBeenCalled();
       } finally {
         setPlatform(originalPlatform);

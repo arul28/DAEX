@@ -26,6 +26,7 @@ import {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
+import { brainOwnedAppSettings, updateOverrides } from "../settings/brainOwnedAppSettings";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
 import { clearPassedWentBack, migrateAutoUpdateDefaultOn } from "./autoUpdateDefaultOn";
 import {
@@ -78,7 +79,11 @@ import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
 import { InstallOnQuitDeferredError } from "./installOnQuit";
-import { captureError, setSentryUpdateRingResolver } from "../../../shared/sentry/capture";
+import {
+  classifyRemoteUpdateTransportFailure,
+  describeFetchTransportFailure,
+} from "../../../shared/fetchTransportFailure";
+import { captureError, sendSentryLog, setSentryUpdateRingResolver } from "../../../shared/sentry/capture";
 import {
   createRecentInteractionBlocker,
   createTrueIdleGate,
@@ -441,6 +446,7 @@ type CreateAutoUpdateServiceArgs = {
   getRuntimeActivitySummary?: () => Promise<{
     idle: boolean;
     activeAgentTurns?: number;
+    waitingOnPersonTurns?: number;
     activeAgentCliSessions?: number;
     lastRemoteInteractionAtMs?: number | null;
     nextScheduledWakeAtMs?: number | null;
@@ -1027,9 +1033,11 @@ function applyUpdateInfo(
 export function updateHasRunningAgents(activity: {
   idle: boolean;
   activeAgentTurns?: number;
+  waitingOnPersonTurns?: number;
   activeAgentCliSessions?: number;
 }): boolean {
   return (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) !== 0
+    || (activity.waitingOnPersonTurns ?? 0) !== 0
     || (activity.activeAgentCliSessions ?? 0) !== 0;
 }
 
@@ -1277,6 +1285,15 @@ export function createAutoUpdateService({
   let autoUpdatePreferences = normalizeAutoUpdatePreferences(
     initialState.state.autoUpdatePreferences,
   );
+  const machineSettings = brainOwnedAppSettings();
+  try {
+    const saved = updateOverrides(machineSettings.read());
+    if (initialState.state.wentBackFrom?.pausedAutomaticInstall) delete saved.automaticInstall;
+    autoUpdatePreferences = { ...autoUpdatePreferences, ...saved };
+  } catch (error) {
+    logger.warn("autoUpdate.machine_settings_load_failed", { message: scrubFreeTextThenCut(formatErrorMessage(error), 300) });
+    autoUpdatePreferences.automaticInstall = false;
+  }
   let accountManagedTrack = false;
   let currentRing: string | null = null;
   // Updater events in Sentry say which rollout ring this account is in.
@@ -2324,11 +2341,21 @@ export function createAutoUpdateService({
       logger.warn("autoUpdate.policy_fetch_failed", {
         error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
       });
-      captureError(error, {
-        level: "warning",
-        tags: { area: "auto_update", step: "traffic_cop_policy" },
-        fingerprint: ["auto_update", "traffic_cop_policy_fetch_failed"],
-      });
+      const transportKind = classifyRemoteUpdateTransportFailure(error, baseUrl);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "traffic_cop_policy",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "traffic_cop_policy" },
+          fingerprint: ["auto_update", "traffic_cop_policy_fetch_failed"],
+        });
+      }
       return { policy: null, auth, halted: false };
     }
   };
@@ -2366,11 +2393,27 @@ export function createAutoUpdateService({
         track: trackFeed.state().switching ?? trackFeed.state().selected,
         error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
       });
-      captureError(error, {
-        level: "warning",
-        tags: { area: "auto_update", step: "traffic_cop_feed_fallback" },
-        fingerprint: ["auto_update", "traffic_cop_fallback_to_github"],
-      });
+      let feedBaseUrl: string | null = null;
+      try {
+        feedBaseUrl = trafficCopBaseUrl?.()?.trim() || null;
+      } catch {
+        feedBaseUrl = null;
+      }
+      const transportKind = classifyRemoteUpdateTransportFailure(error, feedBaseUrl);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "traffic_cop_feed_fallback",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "traffic_cop_feed_fallback" },
+          fingerprint: ["auto_update", "traffic_cop_fallback_to_github"],
+        });
+      }
       trafficCopCheckInProgress = false;
       updater.requestHeaders = null;
       trackFeed.configure({ useGithubFallback: true });
@@ -3531,11 +3574,27 @@ export function createAutoUpdateService({
       logger.warn("autoUpdate.fast_layer_check_failed", {
         error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
       });
-      captureError(error, {
-        level: "warning",
-        tags: { area: "auto_update", step: "fast_layer_check" },
-        fingerprint: ["auto_update", "fast_layer_check_threw"],
-      });
+      let layerBaseUrl: string | null = null;
+      try {
+        layerBaseUrl = trafficCopBaseUrl?.()?.trim() || null;
+      } catch {
+        layerBaseUrl = null;
+      }
+      const transportKind = classifyRemoteUpdateTransportFailure(error, layerBaseUrl);
+      if (transportKind) {
+        sendSentryLog("warn", "auto_update.remote_transport_failure", {
+          area: "auto_update",
+          step: "fast_layer_check",
+          kind: transportKind,
+          code: describeFetchTransportFailure(error) ?? transportKind,
+        });
+      } else {
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "fast_layer_check" },
+          fingerprint: ["auto_update", "fast_layer_check_threw"],
+        });
+      }
       outcome = { kind: "fallback", stage: "stage", reason: "threw" };
     }
     if (outcome.kind === "staged") {
@@ -4333,7 +4392,12 @@ export function createAutoUpdateService({
       return { ...autoUpdatePreferences };
     },
     setPreferences(next: unknown): AutoUpdatePreferences {
-      autoUpdatePreferences = normalizeAutoUpdatePreferences(next);
+      const preferences = normalizeAutoUpdatePreferences(next);
+      machineSettings.patch({
+        "updates.automatic": preferences.automaticInstall,
+        "updates.onlyWhenIdle": preferences.onlyWhenIdle,
+      });
+      autoUpdatePreferences = preferences;
       const currentState = readGlobalState(globalStatePath);
       // An explicit opt-out overrides any earlier rollback pause so a later
       // version passing `wentBackFrom.version` never turns auto-updates back on.

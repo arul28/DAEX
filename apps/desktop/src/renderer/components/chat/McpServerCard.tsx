@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { ArrowSquareOut, Copy, LockKey, Plugs, SpinnerGap } from "@phosphor-icons/react";
+import { ArrowSquareOut, Copy, Plugs, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import { MCP_TRANSPORT_LABEL } from "../../../shared/mcpRegistry";
 import { matchMcpCatalogue, mcpCatalogueEntry, type McpCatalogueEntry } from "../../../shared/mcpCatalogue";
@@ -10,19 +10,18 @@ import {
   type McpServerRequestCard,
 } from "../../../shared/mcpServerRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { providerDisplayName } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
-import { integrationThemeVars } from "../settings/integrations/integrationBrand";
-import { MCP_ACCENT, mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
+import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
 import { mcpCatalogueSettingsEntryId } from "../settings/settingsManifest";
 import { McpRunsLine } from "../settings/mcp/McpRunsLine";
-import { SolidLogo } from "../settings/providers/ProviderHero";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
-import "./mcpServerCard.css";
+import { CardError, CardFieldInput, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardChip, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
+import { AppTile, McpTile, PlugArt } from "./promptCardArt";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -74,7 +73,7 @@ export function McpServerRequestComposer({
   /** The chat's provider: the agent that ran the command, which the card names. */
   chatProvider?: string | null;
 }) {
-  const scope = useChatRuntimeScope();
+  const { homePin } = useChatRuntimeScope();
   const { server } = card;
   const entry = cardCatalogueEntry(card);
   const brand = entry ? mcpCatalogueBrand(entry) : null;
@@ -119,13 +118,13 @@ export function McpServerRequestComposer({
   // runs this chat.
   const settingsEntryId = entry && !entry.native && server.name === entry.id ? mcpCatalogueSettingsEntryId(entry.id) : "mcp.servers";
   const openSettings = useCallback(() => {
-    navigateToAppTarget({ kind: "settings", entryId: settingsEntryId, machineId: chatSettingsMachineId(scope) });
-  }, [scope, settingsEntryId]);
+    navigateToAppTarget({ kind: "settings", entryId: settingsEntryId, machineId: chatSettingsMachineId({ pin: homePin }) });
+  }, [homePin, settingsEntryId]);
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const { family } = useCardAsker(request.source, chatProvider);
+  const asker = usePromptCardAsker(family);
   // A second PostHog (`posthog-2`) says so, so it does not read as a duplicate.
   const title = entry ? (server.name === entry.id ? entry.name : `${entry.name} (${server.name})`) : server.name;
   const savedTitle = `Saved to your account, on all your machines.${card.secrets.length ? " Values are never shown to the agent." : ""}`;
@@ -133,61 +132,48 @@ export function McpServerRequestComposer({
   // The catalogue's name for a value ("API key"); otherwise the variable or header name.
   const secretLabel = (name: string) => entry?.secrets?.find((candidate) => candidate.name === name)?.label ?? name;
 
-  // With nothing to type, what runs and the button share one line.
-  const inlineRuns = !asked.length && !copied.length;
-  const runs = (
-    <McpRunsLine server={server} line={card.runs} inline={inlineRuns}>
-      {card.source === "imported" && card.providers.length ? (
-        <span className="ade-mcpc-from" title={`In ${toolList(card.providers)}'s settings on this computer`}>
-          {card.providers.slice(0, 3).map((provider) => <ProviderLogo key={provider} family={provider} size={11} />)}
-        </span>
-      ) : null}
-    </McpRunsLine>
-  );
+  const decline = () => {
+    if (signingIn) cancelSignIn();
+    onDecline();
+  };
   return (
-    <div
-      role="group"
-      aria-label={`${asker} asks to add the MCP server ${server.name}`}
-      data-testid="mcp-server-composer"
-      data-server={server.name}
-      data-catalogue={entry?.id}
-      data-ink={brand?.inkDark ? "dark" : undefined}
-      className="ade-icc ade-mcpc"
-      style={integrationThemeVars(brand?.accent ?? MCP_ACCENT)}
-      onKeyDown={onKeyDown}
-      tabIndex={-1}
-    >
-      <div className="ade-icc-banner ade-mcpc-banner" style={brand?.banner}>
-        <span className="ade-icc-logo">
-          {brand ? (
-            <SolidLogo spec={{ ...brand.logo, size: 24 }} straight />
-          ) : (
-            <span className="ade-mcpc-tile" aria-hidden><Plugs size={17} weight="duotone" /></span>
-          )}
-        </span>
-        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to add" title={title} mono={!entry} />
-        <span className="ade-icc-banner-tools">
+    <PromptCard
+      testId="mcp-server-composer"
+      label={`${asker.name} asks to add the MCP server ${server.name}`}
+      asker={asker}
+      question={entry ? `Add ${title}?` : <>Add <code>{title}</code>?</>}
+      art={<PlugArt app={entry
+        ? <McpTile entry={entry} size={56} />
+        : <AppTile size={56} background="#fff" color="#3f3f46"><Plugs size={32} weight="duotone" /></AppTile>} />}
+      sky="60% 35%"
+      chips={(
+        <>
           {entry ? (
-            <span className="ade-icc-chip" title={`${entry.publisher}'s own server, set up by ${BRAND.NAME}.`} data-testid="mcp-server-publisher">
-              By {entry.publisher}
-            </span>
+            <PromptCardChip title={`${entry.publisher}'s own server, set up by ${BRAND.NAME}.`} testId="mcp-server-publisher">By {entry.publisher}</PromptCardChip>
           ) : (
-            <span className="ade-icc-chip" title={`A server ${BRAND.NAME} has no setup for. Check what it runs before you add it.`} data-testid="mcp-server-custom">
-              Custom
-            </span>
+            <PromptCardChip title={`A server ${BRAND.NAME} has no setup for. Check what it runs before you add it.`} testId="mcp-server-custom">Custom</PromptCardChip>
           )}
-          <span className="ade-icc-chip" data-testid="mcp-server-transport">{MCP_TRANSPORT_LABEL[server.transport]}</span>
-          <CardBannerButtons onOpenSettings={openSettings} onDecline={onDecline} responding={responding} signingIn={signingIn} cancelSignIn={cancelSignIn} testIdPrefix="mcp-server" />
-        </span>
-      </div>
-
-      <div className="ade-icc-body">
-        {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
-
-        {inlineRuns ? null : runs}
-
-        <div className="ade-icc-row" data-fields={asked.length}>
-          {inlineRuns ? runs : null}
+          <PromptCardChip testId="mcp-server-transport">{MCP_TRANSPORT_LABEL[server.transport]}</PromptCardChip>
+        </>
+      )}
+      onOpenSettings={openSettings}
+      settingsTestId="mcp-server-settings"
+      onClose={decline}
+      closeTestId="mcp-server-decline"
+      closeDisabled={responding}
+      rootProps={{ "data-server": server.name, "data-catalogue": entry?.id }}
+      onKeyDown={onKeyDown}
+    >
+      {card.reason ? <PromptCardFact>{card.reason}</PromptCardFact> : null}
+      <McpRunsLine server={server} line={card.runs}>
+        {card.source === "imported" && card.providers.length ? (
+          <span className="ade-pc-from" title={`In ${toolList(card.providers)}'s settings on this computer`}>
+            {card.providers.slice(0, 3).map((provider) => <ProviderLogo key={provider} family={provider} size={13} />)}
+          </span>
+        ) : null}
+      </McpRunsLine>
+      {asked.length || copied.length ? (
+        <div className="ade-pc-row" data-fields={asked.length}>
           {asked.length ? (
             <span className="ade-icc-fields" title={savedTitle}>
               {asked.map((secret, index) => (
@@ -208,43 +194,44 @@ export function McpServerRequestComposer({
             </span>
           ) : null}
           {copied.length ? (
-            <span className="ade-icc-chip ade-mcpc-copied" title={`Copied from ${card.providers.length ? toolList(card.providers) : "the other tool"}'s settings into your account vault.`}>
-              <Copy size={11} weight="bold" /> {copied.map((secret) => secret.name).join(", ")} copied
-            </span>
+            <PromptCardChip title={`Copied from ${card.providers.length ? toolList(card.providers) : "the other tool"}'s settings into your account vault.`}>
+              <Copy size={11} weight="bold" aria-hidden /> {copied.map((secret) => secret.name).join(", ")} copied
+            </PromptCardChip>
           ) : null}
-          {asked.length && entry?.tokenUrl ? (
-            <button type="button" className="ade-icc-link" onClick={() => openExternalUrl(entry.tokenUrl)}>
-              Get a key
-              <ArrowSquareOut size={10} weight="bold" />
-            </button>
-          ) : null}
-          {!asked.length && !inlineRuns ? <span className="ade-mcpc-spacer" /> : null}
-          {signingIn ? (
-            <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={cancelSignIn}>Cancel</button>
-          ) : null}
-          <button
-            type="button"
-            className={signsIn ? "ade-icc-primary ade-icc-primary-brand" : "ade-icc-primary"}
-            disabled={busy}
-            autoFocus={!asked.length}
-            title={savedTitle}
-            data-testid="mcp-server-add"
-            onClick={add}
-          >
-            {busy ? (
-              <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
-            ) : signsIn && brand ? (
-              <span className="ade-icc-primary-mark" aria-hidden>{brand.logo.mark(13)}</span>
-            ) : (
-              <LockKey size={12} weight="bold" />
-            )}
-            {signingIn ? "Waiting for the browser…" : responding ? "Adding…" : signsIn ? `Continue with ${entry?.name ?? title}` : "Add server"}
-          </button>
         </div>
-
-        {shownError ? <CardError id="mcp-server-error" message={shownError} /> : null}
+      ) : null}
+      <div className="ade-pc-actions">
+        <button
+          type="button"
+          className="ade-pc-btn"
+          data-kind="primary"
+          disabled={busy}
+          autoFocus={!asked.length}
+          title={savedTitle}
+          data-testid="mcp-server-add"
+          onClick={add}
+        >
+          {busy ? (
+            <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
+          ) : signsIn && brand ? (
+            <span className="ade-icc-primary-mark" aria-hidden>{brand.logo.mark(14)}</span>
+          ) : null}
+          {signingIn ? "Waiting for the browser…" : responding ? "Adding…" : signsIn ? `Continue with ${entry?.name ?? title}` : "Add server"}
+        </button>
+        {signingIn ? (
+          <button type="button" className="ade-pc-btn" data-kind="quiet" onClick={cancelSignIn}>Cancel</button>
+        ) : (
+          <button type="button" className="ade-pc-btn" disabled={busy} onClick={decline}>Not now</button>
+        )}
+        {asked.length && entry?.tokenUrl ? (
+          <button type="button" className="ade-icc-link ade-pc-push" onClick={() => openExternalUrl(entry.tokenUrl)}>
+            Get a key
+            <ArrowSquareOut size={11} weight="bold" aria-hidden />
+          </button>
+        ) : null}
       </div>
-    </div>
+      {shownError ? <CardError id="mcp-server-error" message={shownError} /> : null}
+    </PromptCard>
   );
 }
 
@@ -263,15 +250,7 @@ export function McpServerRequestReceipt({
 }) {
   const entry = cardCatalogueEntry(card);
   const brand = entry ? mcpCatalogueBrand(entry) : null;
-  const logo = brand ? (
-    <span className="ade-icc-receipt-logo" style={{ ...brand.banner, color: brand.logo.face }} aria-hidden>
-      {brand.logo.mark(11)}
-    </span>
-  ) : (
-    <span className="ade-icc-receipt-logo ade-mcpc-receipt-plain" aria-hidden>
-      <Plugs size={11} weight="bold" />
-    </span>
-  );
+  const logo = <PromptCardReceiptMark>{entry ? <McpTile entry={entry} size={14} /> : <Plugs size={11} weight="fill" />}</PromptCardReceiptMark>;
   if (resolution === null) {
     return <CardReceipt testId="mcp-server-receipt-open" logo={logo} state="open" before="Add MCP server " name={card.server.name} />;
   }

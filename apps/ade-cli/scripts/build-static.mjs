@@ -4,6 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runSentryCli, sourceMapsRequested, warn } from "../../../scripts/sentry/sentry-cli.mjs";
+import {
+  prepareDarwinX64MachOForPostject,
+  verifyDarwinX64MachONoRelocation,
+} from "./darwin-x64-macho-sea.mjs";
 
 const execFileAsync = promisify(execFile);
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -276,23 +280,43 @@ async function removeSignatureIfNeeded(binaryPath) {
   }
 }
 
-async function adHocSignIfNeeded(binaryPath) {
+async function adHocSignIfNeeded(binaryPath, identifier) {
   if (process.platform !== "darwin") return;
-  await run("codesign", ["--sign", "-", binaryPath]);
+  const args = ["--sign", "-"];
+  if (identifier) args.push("--identifier", identifier);
+  args.push(binaryPath);
+  await run("codesign", args);
 }
 
 async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (!canExecuteTarget(target)) return;
-  const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+  // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
+  const env = { ...process.env, NODE_OPTIONS: "" };
+  const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
-    env: {
-      ...process.env,
-      ADE_CLI_VERSION: "",
-    },
+    env: { ...env, ADE_CLI_VERSION: "" },
   });
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
     throw new Error(`Static ADE runtime version mismatch: expected ${expectedVersion}, got ${actual || "<empty>"}.`);
+  }
+  // Node says so when the blob's code cache does not fit this binary; every
+  // command would then start slowly and print the warning.
+  if (/code cache data rejected/i.test(stderr)) {
+    throw new Error(`Static ADE runtime for ${target} rejected its own code cache.`);
+  }
+  // The agent SDKs load through `import()`, which Node's docs say does not work
+  // next to the code cache. It does in the Node 24 we build with (tried on 24.22
+  // and 24.24). This command loads an SDK, then stops at the unknown name before
+  // any network call. import() searches from the build folder, so it finds the
+  // repository's SDK: this checks import(), not the packaged files.
+  const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
+    cwd: packageRoot,
+    env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+  }).catch((error) => error);
+  const answer = `${probe.stdout}${probe.stderr}`;
+  if (!/subcommand 'import-probe'/.test(answer)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
   }
 }
 
@@ -572,6 +596,51 @@ async function writeSeaSourceMap(outDir, seaEntryPath, cliPath, prefix, droppedS
   }
 }
 
+/**
+ * Stages and atomically publishes the `darwin-x64` runtime binary in `outDir`.
+ *
+ * Clearing any prior final binary before staging and publishing via same-directory
+ * `fs.rename` only after injection, repair, signing, native packaging, and
+ * `--version` ensures neither a thrown error nor a hard kill (`SIGKILL`) can
+ * leave an unrepaired executable at the final path or pair a prior binary with
+ * a newly written native archive. Non-Intel targets run in place unchanged.
+ */
+export async function runStaticBinaryStaging({
+  target,
+  outDir,
+  binaryName,
+  build,
+}) {
+  const isDarwinX64 = target === "darwin-x64";
+  const binaryPath = path.join(outDir, binaryName);
+  if (!isDarwinX64) {
+    await build(binaryPath);
+    return { binaryPath, stagedBinaryPath: binaryPath };
+  }
+
+  const stagedBinaryPath = path.join(outDir, `.${binaryName}.staging`);
+  let published = false;
+  await fs.rm(binaryPath, { force: true });
+  await fs.rm(stagedBinaryPath, { force: true });
+  try {
+    await build(stagedBinaryPath);
+    await fs.rename(stagedBinaryPath, binaryPath);
+    published = true;
+    return { binaryPath, stagedBinaryPath };
+  } finally {
+    if (!published) {
+      try {
+        await fs.rm(stagedBinaryPath, { force: true });
+      } catch (cleanupError) {
+        process.stderr.write(
+          `[build-static] Failed to remove staged ${stagedBinaryPath}: `
+          + `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}\n`,
+        );
+      }
+    }
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   await assertHostOrExplicitBinary(args.target);
@@ -600,9 +669,8 @@ async function main() {
   const seaEntryPath = await writeSeaEntry(workDir, sentryDir);
   const sourceNodeBinary = process.env.ADE_STATIC_NODE_BINARY || process.execPath;
   await assertSeaCapableNodeBinary(sourceNodeBinary);
-  // The SEA Node writes its own blob below. The blob is portable across
-  // architectures (no code cache, no snapshot), but this step still has to run
-  // that Node here.
+  // The SEA Node writes its own blob below, so this step has to run that Node
+  // here. The code cache in it only fits the V8 build that wrote it.
   if (sourceNodeBinary !== process.execPath && !canExecuteTarget(args.target)) {
     throw new Error(
       `Cannot run the ${args.target} Node (${sourceNodeBinary}) on ${currentTarget()} to write the SEA blob.`
@@ -616,9 +684,11 @@ async function main() {
     main: seaEntryPath,
     output: blobPath,
     disableExperimentalSEAWarning: true,
-    // Both stay off: either one makes the blob specific to the architecture
-    // that wrote it, and the darwin-x64 runtime is built on Apple Silicon.
-    useCodeCache: false,
+    // The compiled code of the CLI, saved in the blob: a command starts in
+    // about a quarter of the time, with nothing written on the person's disk.
+    // Node checks it at start and compiles as before when it does not fit.
+    // Off for darwin-x64, which is built on Apple Silicon through Rosetta.
+    useCodeCache: args.target !== "darwin-x64",
     useSnapshot: false,
     // Node 24's V8 sizes the young generation by the machine's memory, which
     // left an idle brain ~55 MB larger than on Node 22. 16 MB is Node 22's
@@ -638,53 +708,85 @@ async function main() {
     },
   };
   await fs.writeFile(seaConfigPath, `${JSON.stringify(seaConfig, null, 2)}\n`, "utf8");
-  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath]);
+  // A V8 flag in NODE_OPTIONS here would make a code cache that no person's `daex` accepts.
+  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath], { env: { ...process.env, NODE_OPTIONS: "" } });
 
   const binaryName = `ade-${args.target}${args.target.startsWith("win32-") ? ".exe" : ""}`;
-  const binaryPath = path.join(args.outDir, binaryName);
-  await fs.copyFile(sourceNodeBinary, binaryPath);
-  await fs.chmod(binaryPath, 0o755);
-  await removeSignatureIfNeeded(binaryPath);
-
-  const postjectArgs = [
-    binaryPath,
-    "NODE_SEA_BLOB",
-    blobPath,
-    "--sentinel-fuse",
-    fuse,
-  ];
-  if (args.target.startsWith("darwin-")) {
-    postjectArgs.push("--macho-segment-name", "NODE_SEA");
-  }
-  if (process.platform === "win32") {
-    await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
-  } else {
-    await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
-  }
-  await adHocSignIfNeeded(binaryPath);
-
   let nativeArchivePath = null;
   const nativeStagingRoot = path.join(args.outDir, `ade-${args.target}.native`);
   const shouldRemoveNativeStaging = !args.skipNativeDeps && process.env.ADE_KEEP_NATIVE_RUNTIME_STAGING !== "1";
 
+  let binaryPath;
   try {
-    if (!args.skipNativeDeps) {
-      await run(process.execPath, [
-        path.join(packageRoot, "scripts", "package-native-deps.mjs"),
-        "--target",
-        args.target,
-        "--out-dir",
-        args.outDir,
-      ], {
-        env: {
-          ...process.env,
-          ADE_KEEP_NATIVE_RUNTIME_STAGING: "1",
-        },
-      });
-      nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
-    }
+    ({ binaryPath } = await runStaticBinaryStaging({
+      target: args.target,
+      outDir: args.outDir,
+      binaryName,
+      build: async (targetBinaryPath) => {
+        await fs.copyFile(sourceNodeBinary, targetBinaryPath);
+        await fs.chmod(targetBinaryPath, 0o755);
+        await removeSignatureIfNeeded(targetBinaryPath);
 
-    await assertStaticRuntimeVersion(binaryPath, runtimeVersion, args.target);
+        // Official darwin-x64 Node 24.24+ leaves only 128 B of Mach-O load-command
+        // slack, causing postject (152 B) to shift __TEXT/__DATA and break TLS and
+        // chained fixups. Reclaim 40 B of empty optional metadata before postject
+        // when slack < 168 B (152 B NODE_SEA + 16 B LC_CODE_SIGNATURE); no-op when
+        // sufficient slack already exists.
+        if (args.target === "darwin-x64") {
+          const preflight = await prepareDarwinX64MachOForPostject(targetBinaryPath);
+          if (preflight.compacted) {
+            process.stdout.write(
+              `[build-static] Freed ${preflight.bytesFreed} B darwin-x64 Mach-O header slack `
+              + `(${preflight.slackBefore} B -> ${preflight.slackAfter} B): `
+              + `${preflight.changes.join(", ")}.\n`,
+            );
+          }
+        }
+
+        const postjectArgs = [
+          targetBinaryPath,
+          "NODE_SEA_BLOB",
+          blobPath,
+          "--sentinel-fuse",
+          fuse,
+        ];
+        if (args.target.startsWith("darwin-")) {
+          postjectArgs.push("--macho-segment-name", "NODE_SEA");
+        }
+        if (process.platform === "win32") {
+          await run(process.execPath, [path.join(packageRoot, "node_modules", "postject", "dist", "cli.js"), ...postjectArgs]);
+        } else {
+          await run(path.join(packageRoot, "node_modules", ".bin", "postject"), postjectArgs);
+        }
+        if (args.target === "darwin-x64") {
+          const verified = await verifyDarwinX64MachONoRelocation(sourceNodeBinary, targetBinaryPath);
+          process.stdout.write(
+            `[build-static] Verified darwin-x64 Mach-O layout unchanged across `
+            + `${verified.verifiedSectionCount} original sections `
+            + `(${verified.remainingSlack} B slack remaining for codesign).\n`,
+          );
+        }
+        await adHocSignIfNeeded(targetBinaryPath, args.target === "darwin-x64" ? binaryName : undefined);
+
+        if (!args.skipNativeDeps) {
+          await run(process.execPath, [
+            path.join(packageRoot, "scripts", "package-native-deps.mjs"),
+            "--target",
+            args.target,
+            "--out-dir",
+            args.outDir,
+          ], {
+            env: {
+              ...process.env,
+              ADE_KEEP_NATIVE_RUNTIME_STAGING: "1",
+            },
+          });
+          nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
+        }
+
+        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target);
+      },
+    }));
   } finally {
     if (shouldRemoveNativeStaging) {
       await fs.rm(nativeStagingRoot, { recursive: true, force: true });
@@ -701,7 +803,9 @@ async function main() {
   }, null, 2)}\n`);
 }
 
-main().catch((error) => {
-  process.stderr.write(`[build-static] ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    process.stderr.write(`[build-static] ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}

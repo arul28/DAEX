@@ -4,6 +4,8 @@ import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
+import { httpAuthChallengeTarget } from "../../desktop/src/shared/types/builtInBrowser";
+import type { LaneScreenOpenResult } from "../../desktop/src/shared/types/macDesktop";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
 import { displayClusters, padDisplayEnd, terminalDisplayWidth } from "./lib/displayWidth";
 import { asString } from "./lib/cliRequest";
@@ -269,9 +271,11 @@ export function formatIosSimSnapshot(value: unknown): string {
       && elements.some((element) => isRecord(element.metadata) && element.metadata.ADEUnplaced === true)
       ? "note: a window could not be placed on the screen this time, so rows marked (unplaced) have frames relative to their window; snapshot again (on iPadOS, daex apple window --fill also fixes it)."
       : "",
-    !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
-      ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
-      : "",
+    !elements.length && isRecord(snapshot.appHealth) && asString(snapshot.appHealth.hint)
+      ? `note: ${asString(snapshot.appHealth.hint)}`
+      : !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
+        ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
+        : "",
     elements.some(isInferred)
       ? `note: (inferred) rows are tabs ${BRAND.NAME} placed from the source, as slices of the Tab Bar; the bar showed no tab items. Their frames are guesses and tap-element refuses them.`
       : "",
@@ -363,8 +367,12 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
-  else if (effect && "changed" in effect && effect.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
-  else if (status === "unconfirmed") {
+  else if (effect && "changed" in effect && effect.changed === false) {
+    // A slow app can still answer a tap; a swipe that moved nothing is over.
+    effectLine = action.includes("tap")
+      ? "effect: unconfirmed — no change seen yet; take a snapshot"
+      : "effect: unchanged — the screen image stayed the same";
+  } else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
   } else if (status === "waiting_for_approval") {
@@ -455,7 +463,9 @@ export function formatBrowserAction(value: unknown): string {
     : signin.created === true
       ? `signed up: a new password for ${signinSite}${asString(signin.username) ? ` (${asString(signin.username)})` : ""} is saved in Passwords and typed into the form (filled: ${signinFilled.join(", ") || "nothing"}). Submit the form; \`daex browser signin\` uses it from now on.`
       : signin.signInYourself === true
-        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`daex browser handoff --tab <id> --reason "sign in to ${signinSite}"\` to wait for them.`
+        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`${asString(result.userBrowserTarget)
+          ? "daex screen handoff"
+          : "daex browser handoff --tab <id>"} --reason "sign in to ${signinSite}"\` to wait for them.`
         : `signed in: ${signinSite} as ${asString(signin.username) ?? "(saved login)"} (filled: ${signinFilled.join(", ") || "nothing"})`;
   return [
     ...(signinLine ? [signinLine] : []),
@@ -488,14 +498,14 @@ export function formatAppControlObservation(value: unknown, action = false): str
   const dom = observation ? firstRecord(observation, ["dom"]) : null;
   const elements = firstArray(dom ?? {}, ["elements"]);
   const header = renderKeyValues(BRAND.NAME + (action ? " App Control action" : " App Control observation"), [
-    ["ok", result.ok ?? true],
+    ["ok", result.ok === false ? false : null],
     ["action", trace?.action],
     ["url", observation?.url],
     ["title", observation?.title],
     ["image", observation?.filePath ?? observation?.relativePath],
     ["screenshotScale", webScale(observation)],
     ["element map", firstRecord(observation ?? {}, ["elementMap"])?.filePath],
-    ["trace", trace?.id],
+    ["trace", action ? null : trace?.id],
     [
       "dom elements",
       dom ? `${elements.length}/${dom.elementCount ?? elements.length}` : null,
@@ -524,7 +534,7 @@ export function formatAppleAction(value: unknown, action: string): string {
     ...lines,
     "",
     renderKeyValues(`${BRAND.NAME} Apple device action`, [
-      ["ok", result.ok ?? true],
+      ["ok", result.ok === false ? false : null],
       ["action", asString(result.action) ?? action],
       ["matches", typeof result.matchCount === "number" && result.matchCount > 1 ? result.matchCount : null],
       ["held", typeof result.durationMs === "number" ? `${result.durationMs} ms` : null],
@@ -538,22 +548,55 @@ export function formatAppleAction(value: unknown, action: string): string {
   ].join("\n");
 }
 
+function formatTabViewportSummary(
+  viewportState: JsonObject | null,
+  dom?: JsonObject | null,
+  sleeping?: unknown,
+): string | null {
+  const parts: string[] = [];
+  const domVp = dom ? firstRecord(dom, ["viewport"]) : null;
+  const stateVp = viewportState ? firstRecord(viewportState, ["viewport"]) : null;
+  const vp = domVp ?? stateVp;
+  if (vp && typeof vp.width === "number" && typeof vp.height === "number") {
+    parts.push(`${Math.round(vp.width)}x${Math.round(vp.height)}`);
+  }
+  const scroll = dom ? firstRecord(dom, ["scroll"]) : null;
+  if (scroll && typeof scroll.x === "number" && typeof scroll.y === "number") {
+    parts.push(`scroll ${Math.round(scroll.x)},${Math.round(scroll.y)}`);
+  }
+  const surface = viewportState ? asString(viewportState.surface) : null;
+  if (surface) parts.push(surface);
+  if (viewportState?.throttled === true) parts.push("throttled");
+  if (viewportState?.keepRendering === true) parts.push("keep-rendering");
+  if (sleeping === true) parts.push("sleeping");
+  const visibilityState = dom ? asString(dom.visibilityState) : null;
+  if (visibilityState) parts.push(visibilityState);
+  const readyState = dom ? asString(dom.readyState) : null;
+  if (readyState) parts.push(readyState);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function formatBrowserObservation(value: unknown, action = false): string {
   const result = isRecord(value) ? value : {};
   const observation = firstRecord(result, ["observation"]) ?? result;
   const status = firstRecord(result, ["status"]);
   const trace = firstRecord(result, ["trace"]);
   const session = firstRecord(result, ["session"]);
-  const cleanup = firstRecord(observation, ["cleanup"]);
   const dom = firstRecord(observation, ["dom"]);
+  const viewportState = firstRecord(observation, ["viewportState"]);
+  const viewportSummary = formatTabViewportSummary(viewportState, dom);
   const elementMap = firstRecord(observation, ["elementMap"]);
   const diagnostics = firstRecord(observation, ["diagnostics"]);
   const consoleDiagnostics = firstArray(diagnostics ?? {}, ["console"]);
   const networkDiagnostics = firstArray(diagnostics ?? {}, ["network"]);
   const elements = firstArray(dom ?? {}, ["elements"]);
+  const traceStatus = asString(trace?.status);
+  const pendingRequests = typeof diagnostics?.pendingRequestCount === "number" && diagnostics.pendingRequestCount > 0
+    ? diagnostics.pendingRequestCount
+    : null;
   const header = renderKeyValues(`${BRAND.NAME} browser observation`, [
-    ["ok", result.ok ?? true],
-    ["session", session?.id ?? observation.sessionId ?? trace?.sessionId],
+    ["ok", result.ok === false ? false : null],
+    ["session", action ? null : session?.id ?? observation.sessionId ?? trace?.sessionId],
     ["tab", observation.tabId ?? status?.activeTabId],
     ["url", observation.url ?? status?.url],
     ["title", observation.title ?? status?.title],
@@ -563,17 +606,18 @@ export function formatBrowserObservation(value: unknown, action = false): string
     ["element map", elementMap?.filePath ?? elementMap?.relativePath],
     [
       "size",
-      observation.width && observation.height
+      !action && observation.width && observation.height
         ? `${observation.width}x${observation.height}`
         : null,
     ],
-    ["captured", observation.capturedAt],
-    ["tab owner lane", observation.ownerLaneId ?? status?.ownerLaneId],
-    ["tab owner chat", observation.ownerChatSessionId ?? status?.ownerChatSessionId],
-    ["trace", trace?.id],
-    ["trace status", trace?.status],
+    ["viewport", action ? null : viewportSummary],
+    ["captured", action ? null : observation.capturedAt],
+    ["tab owner lane", action ? null : observation.ownerLaneId ?? status?.ownerLaneId],
+    ["tab owner chat", action ? null : observation.ownerChatSessionId ?? status?.ownerChatSessionId],
+    ["trace", action ? null : trace?.id],
+    ["trace status", traceStatus && traceStatus !== "ok" && traceStatus !== "completed" ? traceStatus : null],
     ["trace error", trace?.error],
-    ["pending requests", diagnostics?.pendingRequestCount],
+    ["pending requests", pendingRequests],
     ["console issues", consoleDiagnostics.length || null],
     ["network issues", networkDiagnostics.length || null],
     [
@@ -582,13 +626,6 @@ export function formatBrowserObservation(value: unknown, action = false): string
         ? `${elements.length}/${dom.elementCount ?? elements.length}`
         : null,
     ],
-    [
-      "scratch kept",
-      cleanup
-        ? `${cleanup.keptCount ?? "?"}/${cleanup.keepCount ?? "?"}`
-        : null,
-    ],
-    ["scratch deleted", cleanup?.deletedCount],
   ]);
   const sections = [header];
   // A full sentence with two commands in it: its own line, where a key/value
@@ -629,6 +666,300 @@ export function formatBrowserObservation(value: unknown, action = false): string
     );
   }
   return sections.join("\n");
+}
+
+/** The chat's attachment to the user's own browser, as `browser status` shows it. */
+function formatUserBrowserStatus(userBrowser: JsonObject): string {
+  const tab = firstRecord(userBrowser, ["tab"]);
+  const available = firstArray(userBrowser, ["available"]);
+  const rows: Array<[string, unknown]> = userBrowser.attached === true
+    ? [
+      ["attached", `${asString(userBrowser.browserLabel) ?? "browser"} on ${asString(userBrowser.machine) ?? "this computer"}`],
+      ["tab", tab?.title],
+      ["url", tab?.url],
+      ["since", userBrowser.attachedAt],
+    ]
+    : [
+      ["attached", `no — this chat uses ${BRAND.NAME}'s browser`],
+      [
+        "remote debugging on",
+        available.filter((entry) => entry.remoteDebugging === true).map((entry) => entry.label).join(", ") || "none",
+      ],
+    ];
+  return renderKeyValues("Your browser", rows);
+}
+
+/** Shared by `cli.ts` and the fast path for `browser status|tabs|open|close`. */
+export function formatBrowserStatus(value: unknown, compactActionLabel?: string): string {
+  const status = isRecord(value) ? value : {};
+  const userBrowser = firstRecord(status, ["userBrowser"]);
+  if (userBrowser) {
+    const { userBrowser: _userBrowser, builtInUnavailable, ...builtIn } = status;
+    const unavailable = asString(builtInUnavailable);
+    const rest = unavailable
+      ? `${BRAND.NAME} browser: ${unavailable}`
+      : Object.keys(builtIn).length ? formatBrowserStatus(builtIn) : "";
+    return [formatUserBrowserStatus(userBrowser), ...(rest ? ["", rest] : [])].join("\n");
+  }
+  if (status.status === "forwarded_to_desktop") {
+    const desktop = asString(status.desktopLabel);
+    const reason = asString(status.reason);
+    const nextStep = asString(status.nextStep);
+    const noLaneToPin = Boolean(nextStep && !nextStep.startsWith("Or "));
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      [
+        "opened",
+        status.awaitingApproval === true
+          ? `waiting for approval on ${desktop ?? "the attached desktop"} — reaching this port needs a yes in ${BRAND.NAME}`
+          : status.acknowledged === true
+            ? `on ${desktop ?? "the attached desktop"} via tunnel`
+            : noLaneToPin
+              ? "no desktop is attached to this machine"
+              : `no desktop is attached to this machine; open ${BRAND.NAME} Desktop with this lane pinned`,
+      ],
+      ["request", status.requestId],
+      ["note", reason],
+      ["screen", asString(status.screenError) ? `could not open it on this lane's screen: ${asString(status.screenError)}` : null],
+      ...(status.acknowledged === true ? [] : [["next", nextStep] as [string, unknown]]),
+    ], ["next"]);
+  }
+  if (status.status === "opened_on_lane_screen") {
+    const opened = status as Partial<LaneScreenOpenResult>;
+    const windows = Array.isArray(opened.windows) ? opened.windows.filter(isRecord) : [];
+    return renderKeyValues(`${BRAND.NAME} browser`, [
+      ["url", status.url],
+      ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
+      ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
+      ["next", opened.browserAttached === true
+        ? `${BRAND.CLI} browser observe --text, then ${BRAND.CLI} browser click / fill / type on what it lists (this chat drives that page over CDP)`
+        : `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
+    ], ["next"]);
+  }
+  const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];
+  const otherBrowsers = Array.isArray(status.otherBrowsers) ? status.otherBrowsers.filter(isRecord) : [];
+  const tabs = [
+    ...ownTabs,
+    ...otherBrowsers.flatMap((browser) => (Array.isArray(browser.tabs) ? browser.tabs.filter(isRecord) : [])),
+  ];
+  const activeTabId = asString(status.activeTabId);
+  const machineLabel = (machine: unknown): string | null => {
+    if (!isRecord(machine)) return null;
+    const name = asString(machine.name) ?? "?";
+    if (machine.userComputer === true) return `${name} (the user's)`;
+    return machine.here === true ? `${name} (here)` : name;
+  };
+  const usage = (count: unknown, limit: unknown): string => {
+    const tabCount = typeof count === "number" ? count : 0;
+    if (typeof limit !== "number" || limit <= 0) return String(tabCount);
+    return `${tabCount} of ${limit}${tabCount >= limit ? " (full)" : ""}`;
+  };
+  const ownCount = typeof status.tabCount === "number" ? status.tabCount : ownTabs.length;
+  const tabUsage = otherBrowsers.length > 0 || isRecord(status.machine)
+    ? [
+      `${machineLabel(status.machine) ?? "this chat's browser"}: ${usage(ownCount, status.tabLimit)}`,
+      ...otherBrowsers.map((browser) => `${machineLabel(browser.machine) ?? "?"}: ${usage(browser.tabCount, browser.tabLimit)}`),
+    ].join("; ")
+    : typeof status.tabLimit === "number"
+      ? `${ownCount} of ${status.tabLimit}${ownCount >= status.tabLimit ? " — at the limit; close one of your tabs or a free one before opening another" : ""}`
+      : String(ownCount);
+  const idleForTab = (tab: Record<string, unknown>): string | null => {
+    const last = asString(tab.ownerLastActiveAt);
+    if (!last) return null;
+    const elapsed = Date.now() - Date.parse(last);
+    if (!Number.isFinite(elapsed) || elapsed < 60_000) return null;
+    const minutes = Math.round(elapsed / 60_000);
+    return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
+  };
+  const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
+  const ownerForTab = (tab: Record<string, unknown>): string => {
+    const id = asString(tab.id) ?? "<id>";
+    const lane = asString(tab.ownerLaneId);
+    const chat = asString(tab.ownerChatSessionId);
+    if (asString(tab.ownerChatSessionId) === callerChatSessionId && callerChatSessionId) {
+      const idle = idleForTab(tab);
+      return idle ? `this chat · ${idle}` : "this chat";
+    }
+    if (tab.claimable === true) {
+      if (chat || lane) return `free (its chat went idle) — daex browser claim --tab ${id}`;
+      return asString(tab.openedBy) === "human" || tab.keptByPerson === true
+        ? `free (the user's tab; ask first) — daex browser claim --tab ${id}`
+        : `free — daex browser claim --tab ${id}`;
+    }
+    const chatTitle = asString(tab.ownerChatTitle);
+    const laneName = asString(tab.ownerLaneName);
+    const holder = [
+      chat ? (chatTitle ? `"${chatTitle}"` : `chat ${chat}`) : null,
+      lane ? `lane ${laneName ?? lane}` : null,
+    ].filter(Boolean).join(" · ");
+    const idle = idleForTab(tab);
+    const handoff = isRecord(tab.handoff) ? tab.handoff : null;
+    const handoffExpiresAt = handoff ? asString(handoff.expiresAt) : null;
+    const handoffText = handoff
+      ? (handoffExpiresAt ? `the user (signing in, until ${handoffExpiresAt})` : "the user (signing in)")
+      : null;
+    const text = [holder || handoffText || "free", idle].filter(Boolean).join(" · ");
+    return tab.heldByOtherChat === true ? `${text} (held)` : text;
+  };
+  const openedForTab = (tab: Record<string, unknown>): string => {
+    const by = asString(tab.openedBy);
+    if (by === "chat") {
+      const chat = asString(tab.openedByChatSessionId);
+      if (chat && chat === callerChatSessionId) return "this chat";
+      const title = asString(tab.openedByChatTitle);
+      return title ? `"${title}"` : chat ? `chat ${chat}` : "an agent";
+    }
+    if (by === "human") return "the user";
+    return "";
+  };
+  const signInForTab = (tab: Record<string, unknown>): string => {
+    const profile = asString(tab.isolatedProfile);
+    const base = profile ? `isolated "${profile}"` : "shared";
+    return isRecord(tab.pendingHttpAuth) ? `${base} (sign-in needed)` : base;
+  };
+  const loadFailureForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
+    const failure = isRecord(tab?.loadError) ? tab.loadError : null;
+    return failure ? asString(failure.description) ?? "the page did not load" : null;
+  };
+  const httpSignInForTab = (tab: Record<string, unknown> | null | undefined): string | null => {
+    const challenge = isRecord(tab?.pendingHttpAuth) ? tab.pendingHttpAuth : null;
+    if (!challenge) return null;
+    const target = httpAuthChallengeTarget({
+      isProxy: challenge.isProxy === true,
+      origin: asString(challenge.origin) ?? null,
+      host: asString(challenge.host) ?? "this page",
+      port: typeof challenge.port === "number" ? challenge.port : 0,
+    });
+    const realm = asString(challenge.realm);
+    return `${target}${realm ? ` (realm "${realm}")` : ""} waits for a person to sign in; ask the user, or open another page to cancel`;
+  };
+  const closedTab = isRecord(status.closedTab) ? status.closedTab : null;
+  const closedLine = closedTab
+    ? `closed: ${asString(closedTab.id) ?? "?"}${asString(closedTab.url) ? ` ${asString(closedTab.url)}` : ""} (opened by ${openedForTab(closedTab) || "?"}; held by ${ownerForTab({ ...closedTab, claimable: undefined, heldByOtherChat: undefined }) || "nobody"})`
+    : null;
+  const targetTabId = asString(status.targetTabId)
+    ?? (compactActionLabel ? activeTabId : null);
+  const targetTab = targetTabId ? ownTabs.find((tab) => asString(tab.id) === targetTabId) ?? null : null;
+  const targetVerb = compactActionLabel
+    ? "tab"
+    : status.targetTabCreated === true
+      ? "opened"
+      : "navigated";
+  const targetLine = targetTabId
+    ? `${targetVerb}: ${targetTabId}${
+      asString(targetTab?.url) ? ` ${asString(targetTab?.url)}` : ""
+    }`
+    : null;
+  if (closedLine && !targetLine) {
+    return [
+      closedLine,
+      renderKeyValues(`${BRAND.NAME} browser`, [
+        ["tabs", tabUsage],
+        ["active tab", activeTabId],
+      ]),
+    ].join("\n");
+  }
+  if (targetLine) {
+    const otherTabs = ownTabs.length - (targetTab ? 1 : 0);
+    return [
+      targetLine,
+      "",
+      renderKeyValues(`${BRAND.NAME} browser`, [
+        ["title", targetTab?.title],
+        ["loading", targetTab?.isLoading ?? targetTab?.loading],
+        ["load failed", loadFailureForTab(targetTab)],
+        ["sign-in needed", httpSignInForTab(targetTab)],
+        ["owner", targetTab ? ownerForTab(targetTab) : null],
+        ["sign-in", targetTab ? signInForTab(targetTab) : null],
+        ["viewport", targetTab ? formatTabViewportSummary(firstRecord(targetTab, ["viewportState"]), null, targetTab.sleeping) : null],
+        ["other tabs", otherTabs > 0 ? `${otherTabs} (daex browser status lists them)` : null],
+      ], ["sign-in needed"]),
+    ].join("\n");
+  }
+  const route = isRecord(status.route) ? status.route : null;
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth || isRecord(tab.handoff) ||
+    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
+  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
+  const showMachines = listed.some((tab) => isRecord(tab.machine));
+  const showViewport = listed.some((tab) => isRecord(tab.viewportState));
+  const activeTabRecord = ownTabs.find((tab) => asString(tab.id) === activeTabId) ?? null;
+  const pendingSignInSummaries = ownTabs
+    .map((tab) => {
+      const note = httpSignInForTab(tab);
+      if (!note) return null;
+      const tabId = asString(tab.id);
+      return tabId && tabId !== activeTabId ? `${tabId}: ${note}` : note;
+    })
+    .filter((entry): entry is string => entry !== null);
+  const signInNeededSummary = pendingSignInSummaries.length > 0
+    ? pendingSignInSummaries.join("; ")
+    : null;
+  const availability = asString(status.availability) ?? asString(route?.availability);
+  return [
+    ...(closedLine ? [closedLine, ""] : []),
+    renderKeyValues(`${BRAND.NAME} browser`, [
+      ["availability", availability && availability !== "ready" ? availability : null],
+      ["route", route ? `${machineLabel(route.browser) ?? "?"} — ${asString(route.reason) ?? ""}` : null],
+      ["isolated tabs", route?.isolatedTabs],
+      ["--tab commands", route?.tabCommands],
+      ["fallback", route?.fallback],
+      ["tabs", tabUsage],
+      ["visible", status.visible],
+      ["attached", status.attached],
+      ["active tab", activeTabId],
+      ["url", status.url],
+      ["title", status.title],
+      ["loading", status.isLoading ?? status.loading],
+      ["load failed", loadFailureForTab(activeTabRecord)],
+      ["viewport", activeTabRecord ? formatTabViewportSummary(firstRecord(activeTabRecord, ["viewportState"]), null, activeTabRecord.sleeping) : null],
+      ["sign-in needed", signInNeededSummary],
+      ["back", status.canGoBack],
+      ["forward", status.canGoForward],
+      ["inspecting", status.isInspecting ?? status.inspecting],
+      ["selection", status.hasSelection],
+      ["active tab owner lane", status.ownerLaneId],
+      ["active tab owner chat", status.ownerChatSessionId],
+      ["active tab owner claimed", status.ownerClaimedAt],
+    ], ["availability", "route", "isolated tabs", "--tab commands", "fallback", "tabs", "sign-in needed"]),
+    "",
+    renderTable(
+      ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", ...(showViewport ? ["viewport"] : []), "title", "url"],
+      listed.map((tab) => [
+        asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
+        tab.id,
+        ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
+        ownerForTab(tab),
+        openedForTab(tab),
+        signInForTab(tab),
+        ...(showViewport ? [formatTabViewportSummary(firstRecord(tab, ["viewportState"]), null, tab.sleeping) ?? ""] : []),
+        tab.title,
+        tab.url,
+      ]),
+      "Browser tabs\n(no browser tabs)",
+      { fullColumns: ["tab", "machine", "owner"] },
+    ),
+    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
+    ...(tabs.length > 0
+      ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
+      : []),
+  ].join("\n");
+}
+
+/** The page text itself, under one line saying which slice of how much it is. */
+export function formatBrowserText(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const text = asString(result.text) ?? "";
+  const offset = typeof result.offset === "number" ? result.offset : 0;
+  const total = typeof result.totalChars === "number" ? result.totalChars : text.length;
+  const nextOffset = typeof result.nextOffset === "number" ? result.nextOffset : null;
+  const header = [
+    asString(result.title) ?? asString(result.url) ?? `${BRAND.NAME} browser text`,
+    `chars ${offset}-${offset + text.length} of ${total} (${asString(result.source) ?? "body"})`,
+  ];
+  const footer = nextOffset == null
+    ? []
+    : ["", `(more: daex browser text --offset ${nextOffset}${result.tabId ? ` --tab ${String(result.tabId)}` : ""})`];
+  return [...header, "", text || "(no text on this page)", ...footer].join("\n");
 }
 
 /** `deviceNotice` / `deviceNotices` on an Apple result, as lines. */

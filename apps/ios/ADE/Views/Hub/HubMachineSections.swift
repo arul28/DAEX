@@ -10,7 +10,7 @@ import SwiftUI
 // (`SettingsMachineFleet.swift`), not here.
 
 /// Where a Hub chat or lane from another machine really lives.
-struct HubRemoteOwner: Equatable {
+struct HubRemoteOwner: Codable, Equatable {
   let machineKey: String
   /// That machine's project (its own id and root).
   let project: MobileProjectSummary
@@ -83,9 +83,8 @@ struct HubFleetMerge: Equatable {
   /// Extra project card id -> the machine that opens it.
   var projectOwners: [String: HubRemoteOwner] = [:]
   /// Card id (a focused-machine project's id, or an extra card's id) -> every
-  /// other machine that has this project, with its own id and root there. The
-  /// card's machine chip counts them, and a change to the project (its icon)
-  /// is sent to each.
+  /// other machine that has this project, with its own id and root there. A
+  /// change to the project (its icon) is sent to each.
   var projectLocations: [String: [HubRemoteOwner]] = [:]
   /// Card id -> the account project its folders are copies of, when the
   /// resolver knew one (`hubMergeFleetRosters(resolver:)`).
@@ -511,7 +510,7 @@ func hubSendProjectIcon(
   for location in locations {
     let name = fleet.machine(for: location.machineKey)?.name ?? "Another computer"
     guard let connection = fleet.connection(for: location.machineKey),
-          connection.isLive, connection.supportsProjectIcon else {
+          connection.presentedLink.showsLive, connection.supportsProjectIcon else {
       failures.append("\(name): can’t reach it, or its \(Brand.name) is too old")
       continue
     }
@@ -535,11 +534,51 @@ func hubRosterWithoutWork(_ roster: RemoteRosterProject) -> RemoteRosterProject 
   return copy
 }
 
-/// A machine as the Hub merges it: one whose work is not listed
-/// (`fleetMachineListsWork`) keeps its project cards, without chats or lanes.
+/// A machine as the Hub merges it: one whose rows do not show
+/// (`MachineRowState.off`) keeps its project cards, without chats or lanes.
 func hubMachineWithListedWork(_ machine: MachineFleet.Machine) -> MachineFleet.Machine {
-  guard !machine.listsWork else { return machine }
+  guard machine.rowState == .off else { return machine }
   var copy = machine
   copy.projects = machine.projects.map(hubRosterWithoutWork)
   return copy
+}
+
+// MARK: - Agents of a computer that does not answer
+
+/// The other computers whose agents the wide Hub shows dimmed, by machine key.
+func hubAwayMachines(_ machines: [MachineFleet.Machine]) -> [String: WorkAwayMachine] {
+  var away: [String: WorkAwayMachine] = [:]
+  for machine in machines where machine.rowState != .off {
+    if let gone = WorkAwayMachine(machine) { away[machine.machineKey] = gone }
+  }
+  return away
+}
+
+private struct HubAwayMachinesKey: EnvironmentKey {
+  static let defaultValue: [String: WorkAwayMachine] = [:]
+}
+
+extension EnvironmentValues {
+  /// `hubAwayMachines`, for the wide Hub's agent list.
+  var hubAwayMachines: [String: WorkAwayMachine] {
+    get { self[HubAwayMachinesKey.self] }
+    set { self[HubAwayMachinesKey.self] = newValue }
+  }
+}
+
+/// How the agent list draws the rows of those computers, by row id, as Work
+/// draws them. The note stands on the first row of each.
+func hubAgentRowComputers(_ items: [DuoNeedsYouItem], away: [String: WorkAwayMachine]) -> [String: WorkRowComputer] {
+  guard !away.isEmpty else { return [:] }
+  var noted = Set<String>()
+  var rows: [String: WorkRowComputer] = [:]
+  for item in items {
+    guard let machineKey = workParseRemoteLaneId(item.row.chat.laneId)?.machineKey,
+          let machine = away[machineKey] else { continue }
+    let isFirst = noted.insert(machineKey).inserted
+    rows[item.id] = WorkRowComputer(
+      isAway: true, blockedLine: machine.blockedLine, note: isFirst ? machine.note : nil, hint: machine.hint
+    )
+  }
+  return rows
 }

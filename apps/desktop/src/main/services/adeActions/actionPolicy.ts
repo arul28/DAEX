@@ -18,6 +18,7 @@ import {
 import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
+import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
 
@@ -189,7 +190,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // The App Store Connect key is the person's: an agent asks with the connect card.
   app_store_connect: {
     only: [
-      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
       "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     ],
   },
@@ -331,6 +332,10 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "startCodexRealtime",
       "stopCodexRealtime",
       "getCodexRealtimeState",
+      "startGeminiVoice",
+      "executeGeminiVoiceTool",
+      "syncGeminiVoiceState",
+      "stopGeminiVoice",
     ],
   },
   // ── Domain-coverage decisions (deliberately NOT added here) ──
@@ -471,7 +476,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // Saving, removing or moving the App Store Connect key is the person's, from
   // Settings or the connect card; `verify` only re-asks Apple and stays open.
   app_store_connect: [
-    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
   ],
   // Only the person's desktop saves a key or runs Claude's sign-in for new machines.
@@ -481,8 +486,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // (`clear_caches` is not here: an agent may ask, and the action asks the person with a card.)
   // Moving a kept ADE Cloud lane to this machine brings its branch and every chat here and
   // then forgets the lane on ADE Cloud: the person's call, as a batch move of chats is.
-  // Answering an agent's size request is the person's: an agent never answers its own card.
-  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer"],
+  // Answering an agent's size request or out-of-chat approval card is the person's: an agent never answers its own card.
+  cloud: [...CLOUD_SIGN_IN_WRITES, "invite_redeem", "kept_lane_move", "tier_request_answer", "pending_approvals", "respond_approval"],
   // An agent asking to move a chat or batch must not approve its own request.
   // Only a person's client hosts an MCP App, so only it may pass an app's call on.
   chat: [
@@ -502,6 +507,17 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // that set one would speak for them. Phone and web send it through the
     // sync command `chat.reactToMessage`, which this list does not gate.
     "reactToMessage",
+    // Voice sessions control the person's microphone and paid voice tokens;
+    // no agent (including a Scout/CTO) may start, tool-drive, sync, or stop them.
+    "startCodexRealtime",
+    "stopCodexRealtime",
+    "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
+    // Where device work runs is the person's pick; an agent asks (`askDevicePick`).
+    "setDevicePick",
   ],
   // Granting an outside AI app this computer is the person's call. `ade mcp`
   // in their own terminal reaches the same service through `remoteMcp.call`.
@@ -525,7 +541,10 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // it skips the ownership and access checks agent browser commands keep.
   // Taking a chat's tool from its agent and handing it back are the person's
   // presses (Take over, Done — hand back); an agent hands over with `handoff`.
-  work_tools: ["readBrowserTabFrame", "sendBrowserTabInput", "takeOver", "handBack"],
+  work_tools: [
+    "readBrowserTabFrame", "sendBrowserTabInput", "surfaceStreamTicket", "surfaceControlGrant",
+    "takeOver", "handBack",
+  ],
   lane_share: [
     "updateRights", "resendInvite", "listReceived", "leave",
     "createLink", "revokeLink", "approveRequest", "denyRequest", "setLaneSettings",
@@ -540,9 +559,14 @@ export function isUserOnlyAdeAction(domain: AdeActionDomain, action: string): bo
 /**
  * Account settings only the person changes: the start rights of every new lane
  * share (an agent that raised them would widen the next share a person makes
- * without looking), and whether DAEX Cloud computers use the account's Passwords.
+ * without looking), whether DAEX Cloud computers use the account's Passwords,
+ * and where device work runs everywhere (the pick agents are held to).
  */
-const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([LANE_SHARE_DEFAULT_RIGHTS_KEY, PASSWORDS_CLOUD_SETTING_KEY]);
+const PERSON_ONLY_ACCOUNT_SETTINGS: ReadonlySet<string> = new Set([
+  LANE_SHARE_DEFAULT_RIGHTS_KEY,
+  PASSWORDS_CLOUD_SETTING_KEY,
+  ...DEVICE_PICK_KINDS.map(devicePickSettingKey),
+]);
 
 /** Why a caller that is not the person may not make this `account_settings` write, or null when it may. */
 export function personOnlyAccountSettingRefusal(
@@ -579,8 +603,10 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's lanes, saved chats, copies, backups and jobs are read from any folder
   // (`ade cloud lanes|chats|sessions|backups|jobs|project`); `lane_keep` only restarts an idle clock.
   cloud: [
-    "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
+    "access", "status", "list", "hours", "limits", "sleep", "wake", "computer_sign_in", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
+    "pending_approvals", "respond_approval",
+    "runner_status", "runner_ensure", "runner_stop",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -598,6 +624,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // The account's App Store Connect key, from a window with no project (`appStoreConnect.call`).
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "setAllowLocalAscLogin", "getLocalWebSessionStatus",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     "listApps", "appStatus", "activity",
   ],
@@ -759,7 +786,7 @@ export const BOTS_CALL_READ_METHODS = [
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
   "chat.streamEvents",
   // Reads of the scout's own chat for its page (W2's router serves them; nothing changes).
-  "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
+  "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
   // The Activity tab's PRs and proof: what the scout's chat and the chats it started produced.
   "chat.listOutputs",
   // The pictures and videos its replies show.
@@ -769,20 +796,21 @@ export const BOTS_CALL_READ_METHODS = [
 /**
  * Canonical `bots.call` methods that must never wake a resting DAEX Cloud scout
  * or reset an awake scout's idle sleep timer: every read method plus non-waking
- * lifecycle/cleanup/warmup hooks.
+ * lifecycle/cleanup/warmup hooks. What the person does themselves (Stop, closing
+ * a card, a file on a message) wakes it, as in any cloud chat.
  */
 export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>([
   ...BOTS_CALL_READ_METHODS,
   "ensureSession",
-  "chat.interrupt",
-  "chat.dismissPendingInput",
   "chat.cancelStart",
   "chat.heldStart",
-  "chat.saveTempAttachment",
   "chat.terminalResize",
   "chat.terminalDispose",
   "chat.warmupModel",
   "chat.prewarmDraft",
+  // Hanging up: a computer already at rest has no call left to end.
+  "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
 ]);
 
 /** `bots.call` methods only the person's own client may send. */
@@ -807,6 +835,16 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   // Which accounts and models a scout may fall back to, and spending another
   // account's limit now, are the person's choices. So is a reaction: it is shown as theirs.
   "chat.setFallbackChain", "chat.continueUsageLimitOnAlternate", "chat.resumeUsageLimitNow", "chat.reactToMessage",
+  // The card that says the scout couldn't reconnect: Try again or Start fresh thread is the person's pick.
+  "chat.recoverContinuity",
+  // Live voice calls use the person's own microphone and account spend.
+  "chat.startCodexRealtime",
+  "chat.getCodexRealtimeState",
+  "chat.stopCodexRealtime",
+  "chat.startGeminiVoice",
+  "chat.executeGeminiVoiceTool",
+  "chat.syncGeminiVoiceState",
+  "chat.stopGeminiVoice",
 ] as const;
 
 export type BotsCallCaller = {
@@ -988,6 +1026,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setComputerBranchNames",
     "switchBranch",
     "unarchive",
+    "finish",
+    "undoFinish",
     "unlinkLinearIssues",
     "updateAppearance",
   ],
@@ -1133,6 +1173,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "rerunChecks",
     "setLabels",
     "addLabels",
+    "removeLabels",
     "setAssignees",
     "setReviewThreadResolved",
     "preflightCreateLaneFromPrBranch",
@@ -1167,6 +1208,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // `ade devices use|current`: the caller's own chat's device sources (self-scoped by the RPC server).
     "getDeviceSources",
     "setDeviceSource",
+    // Where iPhone, Android and Mac app work runs. An agent reads and asks; only the person sets it.
+    "getDevicePick",
+    "askDevicePick",
+    "setDevicePick",
     "createSession",
     "deleteSession",
     // Settings › Recently deleted (`ade chat deleted`). Agents may list and
@@ -1205,6 +1250,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "startCodexRealtime",
     "stopCodexRealtime",
     "getCodexRealtimeState",
+    "startGeminiVoice",
+    "executeGeminiVoiceTool",
+    "syncGeminiVoiceState",
+    "stopGeminiVoice",
     "getCodexGoal",
     "resetCodexMemory",
     "terminateCodexBackgroundTerminal",
@@ -1226,6 +1275,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "controlSubagent",
     "restartSession",
     "waitFor",
+    "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",
     "listWaits",
     "cancelWait",
@@ -1551,6 +1601,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // Status (never the key), Apple check, and the person's own writes.
   app_store_connect: [
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "setAllowLocalAscLogin", "getLocalWebSessionStatus",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
     "listApps", "appStatus", "activity",
   ],
@@ -1558,13 +1609,16 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
   integration_connect: ["request", "status"],
+  // `request` raises the in-chat Publish to GitHub card for DAEX-hosted or local-only projects.
+  project_publish: ["request"],
   // the provider: the machine verbs. What spends money or deletes asks the
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [
     // `status` is the whole account in one read (plan, hours, disk, lanes,
-    // sizes, agent limits, canStartLane); no key, no wake, no spend.
-    "access", "status", "list", "hours", "create", "sleep", "wake", "resize", "update",
-    "copy", "move", "delete", "make_status", "limits", "set_limits",
+    // sizes, canStartLane); no key, no wake, no spend. `limits` and
+    // `set_limits` read and save the always-allow rules.
+    "access", "status", "list", "hours", "sleep", "wake", "computer_sign_in", "resize", "update",
+    "delete", "limits", "set_limits",
     // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
     "health",
     // Which asleep computer saved a chat, and its project there: no wake, no messages.
@@ -1580,7 +1634,9 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "lane_launch", "lane_launch_status", "lane_launch_cancel",
     // An agent asks the person for a tier change: a card in its chat; it changes nothing.
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
-    "tier_request", "tier_request_answer",
+    "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
+    // Borrowed DAEX Cloud runners for offloading heavy tools from a local chat.
+    "runner_status", "runner_ensure", "runner_stop",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.
@@ -1841,6 +1897,10 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // their input when they take control. User clients only (adeRpcServer).
     "readBrowserTabFrame",
     "sendBrowserTabInput",
+    // The same view as live video, for a browser tab or the lane's app, and
+    // the right to send input on it.
+    "surfaceStreamTicket",
+    "surfaceControlGrant",
     // Take over and hand back (`shared/types/toolHolds.ts`). The person's two
     // presses are user-only; an agent hands its own chat's tool over, waits
     // for it, withdraws its hand-off and reads its holds (adeRpcServer pins it

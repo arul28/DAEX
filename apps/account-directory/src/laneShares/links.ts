@@ -3,6 +3,7 @@ import { boundedDisplayText } from "../displayText";
 import { logLaneShare } from "../logging";
 import { sha256Hex, utcDayKey } from "../sinkUtils";
 import { budgetedClerkProfile, type ClerkProfile } from "./clerkProfile";
+import { hasGuestPushRelay, notifyLaneShareGuest, scheduleGuestPush } from "./guestPush";
 import {
   LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID,
   LANE_SHARE_MAX_GUESTS_PER_LANE,
@@ -94,7 +95,10 @@ import {
 /** Wakes a resting cloud computer, through the same checks as a person's wake (`cloud/routes.ts`). */
 export type LaneShareGuestWake = (giverUserId: string, instanceId: string, now: number) => Promise<string>;
 
-export type LaneShareLinkOptions = { wakeComputer?: LaneShareGuestWake };
+export type LaneShareLinkOptions = {
+  wakeComputer?: LaneShareGuestWake;
+  waitUntil?: (promise: Promise<unknown>) => void;
+};
 
 type LinkRow = {
   id: string;
@@ -1120,6 +1124,17 @@ async function handleApprove(
     throw error;
   }
   logLaneShare({ event: "lane_share.request_approved", userId, grantId: grantId ?? undefined, code: row.kind });
+  if (grantId && (row.kind === "join" || row.kind === "upgrade") && hasGuestPushRelay(env)) {
+    // Lock-screen privacy: never include user-controlled lane or project labels in APNs payloads.
+    const note = row.kind === "join"
+      ? { title: "Lane access approved", body: "Open DAEX to view this shared lane.", grantId }
+      : { title: "Lane access updated", body: "Open DAEX to view this shared lane.", grantId };
+    scheduleGuestPush(
+      options,
+      () => notifyLaneShareGuest(env, row.requester_user_id, note),
+      { userId: row.requester_user_id, grantId },
+    );
+  }
   const decision: LaneShareRequestDecision = {
     request: giverRequestView(await reloadRequest(env, row.id), now),
     grant: grantId ? giverView(await reload(env, grantId), now) : null,

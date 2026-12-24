@@ -21,9 +21,13 @@ if (args[0] !== "runtime" || args[1] !== "run" || !socketPath) {
 }
 
 // The tests assert on this: the sidecar must pass the caller's isolated home
-// through as ADE_HOME, and must ask for the embedded profile.
+// through as ADE_HOME, and must ask for the embedded profile. When TMPDIR is
+// long, the socket itself falls back to /tmp/ade-sdk-<user>/, so write the
+// record under ADE_HOME rather than assuming <home>/sock/ade.sock.
+const recordDir = process.env.ADE_HOME || path.join(path.dirname(socketPath), "..");
+fs.mkdirSync(recordDir, { recursive: true });
 fs.writeFileSync(
-  path.join(path.dirname(socketPath), "..", "spawn-record.json"),
+  path.join(recordDir, "spawn-record.json"),
   JSON.stringify({
     argv: args,
     profile,

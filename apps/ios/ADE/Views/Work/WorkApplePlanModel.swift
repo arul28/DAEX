@@ -19,7 +19,7 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   let costBadge: String
   /// The badge names a paid outside account (Apple's developer membership).
   var costOutside = false
-  let recommended: Bool
+  var recommended: Bool
   let requiresSpendConsent: Bool
   /// Shown but not pickable yet, with why in plain words ("Not connected").
   var unavailable: String? = nil
@@ -30,6 +30,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var outsideReady: Bool? = nil
   /// The account machine this option runs on, for its usual icon and color.
   var machineKey: String? = nil
+  /// That machine's system (`darwin`, `win32`, `linux`), when it may not be a Mac.
+  var platform: String? = nil
   /// The brain's words for the person holding the iPhone (`onPhone`). Nil
   /// from an older brain: the card then derives them from the row's kind.
   var onPhone: WorkApplePlanPhoneText? = nil
@@ -38,6 +40,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var team: WorkApplePlanTeam? = nil
   /// A checklist line's fix ("Fix it for me"), not a place to run.
   var fix = false
+  /// Others can open what it makes (a link, a build): "Use this next time" never starts ticked.
+  var publishes = false
 }
 
 struct WorkApplePlanTeam: Hashable {
@@ -69,11 +73,37 @@ struct WorkApplePlanCardModel: Hashable {
   var explainer: String? = nil
   /// The brain's shorter question for a narrow phone (`questionNarrow`).
   var questionNarrow: String? = nil
+  /// The app the agent chose, when the repository can hold more than one.
+  var appName: String? = nil
   /// What must be true first; the main button stays off while a line is not ok.
   var checklist: [WorkApplePlanCheck] = []
   var options: [WorkApplePlanOption]
   let canRemember: Bool
   let rememberScopeLabel: String
+  /// The model a new lane simulator will be (`simulatorModel`). Nil from an
+  /// older brain and whenever no option would make a new simulator.
+  var simulatorModel: WorkApplePlanSimulatorModel? = nil
+  /// The card asks where one kind of work runs, for every build, run and test
+  /// after it. Nil on the other cards, and from an older brain.
+  var asksWhere: WorkDevicePickCardInfo? = nil
+}
+
+/// One simulator model the person can pick ("iPhone 18 Pro").
+struct WorkApplePlanSimulatorChoice: Hashable {
+  /// The device type identifier the brain stores (`sim_model`).
+  let id: String
+  let label: String
+}
+
+/// "Simulator: iPhone 18 Pro · Change", under the options that make a new simulator.
+struct WorkApplePlanSimulatorModel: Hashable {
+  /// The options the line belongs to.
+  let optionIds: Set<String>
+  /// What a new simulator would be; nil until the person has chosen one for
+  /// this project, and then the main button waits for a pick. Always one of `choices`.
+  let current: WorkApplePlanSimulatorChoice?
+  /// Already ordered by the brain, at most `workApplePlanSimModelChoicesMax`.
+  let choices: [WorkApplePlanSimulatorChoice]
 }
 
 /// The answer keys the brain reads (`APPLE_PLAN_*_QUESTION_ID` in `shared/applePlan.ts`).
@@ -82,6 +112,8 @@ enum WorkApplePlanAnswerKey {
   static let remember = "apple_plan_remember"
   static let spendConfirm = "apple_plan_spend_confirm"
   static let spendConfirmValue = "confirm"
+  /// The simulator model's device type id, sent only with an option in `simulatorModel.optionIds`.
+  static let simModel = "apple_plan_sim_model"
 }
 
 private let workApplePlanIntents: Set<String> = ["preview", "my-iphone", "share", "ship", "test"]
@@ -106,6 +138,28 @@ private func planFlag(_ value: Any?) -> Bool? {
 
 private func planSteps(_ value: Any?, limit: Int) -> [String] {
   Array(((value as? [Any]) ?? []).compactMap(planText).prefix(limit))
+}
+
+private func planSimChoice(_ value: Any?) -> WorkApplePlanSimulatorChoice? {
+  guard let entry = value as? [String: Any], let id = planText(entry["id"]), let label = planText(entry["label"]) else { return nil }
+  return WorkApplePlanSimulatorChoice(id: id, label: label)
+}
+
+/// The most simulator models the line offers (`APPLE_PLAN_SIM_MODEL_CHOICES_MAX`).
+private let workApplePlanSimModelChoicesMax = 40
+
+/// `simulatorModel`, leniently: anything malformed, no options or no choices
+/// means no line, never a lost card. A `current` that isn't `{id, label}`, or
+/// isn't among the offered choices, reads as not chosen yet, as on desktop.
+private func planSimulatorModel(_ value: Any?) -> WorkApplePlanSimulatorModel? {
+  guard let raw = value as? [String: Any] else { return nil }
+  let optionIds = Set(((raw["optionIds"] as? [Any]) ?? []).compactMap(planText))
+  var seen = Set<String>()
+  let choices = Array(((raw["choices"] as? [Any]) ?? []).compactMap(planSimChoice).filter { seen.insert($0.id).inserted }
+    .prefix(workApplePlanSimModelChoicesMax))
+  guard !optionIds.isEmpty, !choices.isEmpty else { return nil }
+  let current = planSimChoice(raw["current"]).flatMap { current in choices.contains { $0.id == current.id } ? current : nil }
+  return WorkApplePlanSimulatorModel(optionIds: optionIds, current: current, choices: choices)
 }
 
 /// Parses `providerMetadata.applePlanChoice`, as `readApplePlanCard` does on
@@ -142,6 +196,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       setup: planSteps(entry["setup"], limit: 10),
       outsideReady: planFlag(entry["outsideReady"]),
       machineKey: planText(entry["machineKey"]),
+      platform: planText(entry["platform"]),
       onPhone: (entry["onPhone"] as? [String: Any]).flatMap { phone in
         let text = WorkApplePlanPhoneText(
           label: planText(phone["label"]),
@@ -155,7 +210,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
         guard let id = planText(team["id"]), let label = planText(team["label"]) else { return nil }
         return WorkApplePlanTeam(id: id, label: label)
       },
-      fix: planTrue(entry["fix"])
+      fix: planTrue(entry["fix"]),
+      publishes: planTrue(entry["publishes"])
     )
   }
   guard !options.isEmpty else { return nil }
@@ -176,10 +232,13 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
     question: question,
     explainer: planText(raw["explainer"]),
     questionNarrow: planText(raw["questionNarrow"]),
+    appName: planText(raw["appName"]),
     checklist: checklist,
     options: options,
     canRemember: planTrue(raw["canRemember"]),
-    rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace"
+    rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace",
+    simulatorModel: planSimulatorModel(raw["simulatorModel"]),
+    asksWhere: WorkDevicePickCardInfo(raw["where"])
   )
 }
 
@@ -189,7 +248,13 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
 @MainActor
 enum WorkApplePlanPicks {
   /// The team is kept on its own: a team with no ready place has no option to keep.
-  struct Pick { var optionId: String?; var remember: Bool?; var teamId: String? = nil }
+  struct Pick {
+    var optionId: String?
+    var remember: Bool?
+    var teamId: String? = nil
+    var simModelId: String? = nil
+    var scope: WorkDevicePickScope? = nil
+  }
   static var kept: [String: Pick] = [:]
   static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
@@ -220,6 +285,20 @@ extension WorkApplePlanCardModel {
       if WorkApplePlanWords.tileKind(option) == .phone, option.id != "physical-iphone", phones > 1 { return option }
       WorkApplePlanPhoneWords.derive(&option, intent: intent, mac: macName)
       return option
+    }
+    // On this iPhone, streaming from the Mac needs zero install or setup:
+    // lead with it whenever it is ready, keeping every other option in order below.
+    if intent == "my-iphone",
+       let watchIndex = card.options.firstIndex(where: { WorkApplePlanWords.tileKind($0) == .watch && $0.unavailable == nil }) {
+      let watchId = card.options[watchIndex].id
+      var reordered = card.options.map { option -> WorkApplePlanOption in
+        var updated = option
+        updated.recommended = option.id == watchId
+        return updated
+      }
+      let watch = reordered.remove(at: watchIndex)
+      reordered.insert(watch, at: 0)
+      card.options = reordered
     }
     return card
   }
@@ -269,6 +348,9 @@ enum WorkApplePlanPhoneWords {
         "Opens here. No code to scan.",
         "Works while your computer is on.",
       ] + publishWarnings(option.needs)
+    case .watch:
+      option.label = "Stream it here"
+      option.subtitle = "Live from your Mac. Nothing to install."
     default:
       break
     }
@@ -284,7 +366,7 @@ enum WorkApplePlanPhoneWords {
 // MARK: - Words (desktop `ApplePlanCard.tsx`)
 
 enum WorkApplePlanTileKind {
-  case mac, cloud, flight, link, expo, phone, shot, setup
+  case mac, cloud, flight, link, expo, phone, shot, setup, watch
 }
 
 enum WorkApplePlanWords {
@@ -294,10 +376,11 @@ enum WorkApplePlanWords {
     if id == "check-again" || id == "connect-asc" || id.hasPrefix("fix-") { return .setup }
     if id.hasPrefix("peer-mac:") || id.hasPrefix("local") || id.hasPrefix("release-local") || id.hasPrefix("release-peer-mac:") { return .mac }
     // `release-cloud:team:<id>` when the account has several Apple teams.
-    if id == "cloud-iphone" || id.hasPrefix("cloud-mac:") || id == "release-cloud" || id.hasPrefix("release-cloud:") { return .cloud }
+    if id == "cloud-iphone" || id == "cloud-linux" || id.hasPrefix("cloud-mac") || id == "release-cloud" || id.hasPrefix("release-cloud:") { return .cloud }
     if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
     if id.hasPrefix("share-static-proof") { return .shot }
     if id.hasPrefix("expo-go") { return .expo }
+    if id == "watch-in-mobile" { return .watch }
     return id == "physical-iphone" || id.hasPrefix("physical-iphone:") ? .phone : .mac
   }
 
@@ -342,9 +425,18 @@ enum WorkApplePlanWords {
   }
 
   static func question(_ card: WorkApplePlanCardModel) -> String {
+    // An app's own name can hold a filtered word ("slot-machine"): never hide it.
+    if card.appName != nil { return card.question }
     // An older brain's simulator question, in the person's words.
     if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app?" }
     return friendly(card.question, fallback: "Which option would you like to use?")
+  }
+
+  /// The message that asks the chat for fresh choices. It names the app when
+  /// the repository can hold several. Desktop twin: `optionsOf` in `ApplePlanCard.tsx`.
+  static func refreshRequest(_ card: WorkApplePlanCardModel) -> String {
+    let subject = card.appName.map { "the \($0) app" } ?? "this request"
+    return "Please refresh the Apple \(card.intent) options for \(subject). Show me the choices before continuing."
   }
 
   /// A question's shorter words, for when the full one doesn't fit one line.
@@ -363,17 +455,23 @@ enum WorkApplePlanWords {
     option.requiresSpendConsent || option.costKind == "credits"
   }
 
-  /// Choices that publish never start remembered; the person ticks it themselves.
-  static func publishes(_ option: WorkApplePlanOption?, intent: String) -> Bool {
+  /// Choices that publish, spend credits, or stream to this phone never start
+  /// remembered; the person ticks "Use this next time" themselves.
+  static func startsUnticked(_ option: WorkApplePlanOption?, intent: String) -> Bool {
     guard let option else { return false }
     let kind = tileKind(option)
-    // The resolver marks Expo Go on a phone as publishing: it puts the app on a public relay.
-    return intent == "ship" || kind == .flight || kind == .link || option.id == "expo-go-phone"
+    // Mirrors desktop's `startsUnticked`, plus `.watch` so a quick phone tap
+    // never silently locks the Mac into streaming later.
+    return option.publishes || intent == "ship" || isPaid(option) || kind == .flight || kind == .link || kind == .expo || kind == .watch
   }
 
-  /// The main button: what happens, plus the price when it costs credits.
-  static func actionLabel(_ option: WorkApplePlanOption, intent: String) -> String {
-    isPaid(option) ? "\(actionVerb(option, intent: intent)) · \(costText(option))" : actionVerb(option, intent: intent)
+  /// "Use Mac Studio": the main button of a card that asks where work runs.
+  static func pickVerb(_ option: WorkApplePlanOption) -> String {
+    if tileKind(option) == .expo { return "Use Expo Go" }
+    let name = place(cleanTitle(option.label))
+      .replacingOccurrences(of: #"^This\b"#, with: "this", options: .regularExpression)
+      .replacingOccurrences(of: #"^Your\b"#, with: "your", options: .regularExpression)
+    return "Use \(name)"
   }
 
   /// What the main button does, without the price.
@@ -392,6 +490,8 @@ enum WorkApplePlanWords {
     case .shot: verb = "Make screenshots"
     // The plugged-in phone may not be the one in hand: never "this iPhone".
     case .phone: verb = "Install on my iPhone"
+    // Answered here: the stream opens on this phone.
+    case .watch: verb = "Stream it here"
     case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
     case _ where intent == "test": verb = "Run tests on \(where_)"
     case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
@@ -399,6 +499,14 @@ enum WorkApplePlanWords {
     default: verb = "Open on \(where_)"
     }
     return verb
+  }
+
+  /// A computer's shape: a Mac's from its name, another one's from its system.
+  static func computerSymbol(_ name: String, platform: String?) -> String {
+    switch platform?.lowercased() {
+    case nil, "darwin", "macos": return macSymbol(name)
+    default: return macSymbol(name) == "laptopcomputer" ? "laptopcomputer" : "pc"
+    }
   }
 
   /// A Mac's shape from its name, as the desktop's `machineFormFactor` reads it.
@@ -450,12 +558,22 @@ enum WorkApplePlanCardFixtures {
     let base: [String: Any] = ["v": 1, "canRemember": true, "rememberScopeLabel": "Remember for this project", "defaultSpendCapMinutes": 60]
     var card: [String: Any]
     switch variant {
+    case "where": card = WorkDevicePickFixtures.card(.ios)
+    case "where-helper": card = WorkDevicePickFixtures.card(.ios, helper: true)
+    case "where-android": card = WorkDevicePickFixtures.card(.android)
+    case "where-mac": card = WorkDevicePickFixtures.card(.mac)
     case "test":
       card = ["planId": "ap_mock_test", "intent": "test", "question": "Where should I run the tests?", "options": [
         opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Results show up here.", "eta": "2–4 min", "recommended": true]),
         opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on your MacBook.", "eta": "2–4 min"]),
         cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
       ]]
+    // A repository with several apps: the title names the one the agent chose.
+    case "named", "named-long":
+      let app = variant == "named" ? "admin-ios" : "customer-companion-ios-enterprise"
+      return Self.card("test").merging([
+        "appName": app, "question": "Where should I test the \(app) app?", "questionNarrow": "Where should I test \(app)?",
+      ]) { _, new in new }
     case "my-iphone":
       card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
         // The brain's own phone words (`onPhone`); the other rows are derived on the phone.
@@ -479,6 +597,11 @@ enum WorkApplePlanCardFixtures {
              "eta": "5–10 min the first time", "recommended": true]),
         opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it.",
              "needs": ["Get Expo Go from the App Store.", "Scan the code with your camera.", "Anyone with the link can open it."],
+             "eta": "About 1 min"]),
+        opt(["id": "watch-in-mobile", "label": "Stream to \(Brand.name) Mobile", "subtitle": "Live from your Mac. Nothing to install.",
+             "onPhone": ["label": "Stream it here", "subtitle": "Live from your Mac. Nothing to install.",
+                         "needs": ["Your Mac’s simulator, streamed here.", "Tap and type on it like a phone.", "Camera and haptics act like a simulator.", "Keep your Mac on while you watch."]],
+             "needs": ["Your Mac’s simulator, streamed to \(Brand.name) on your iPhone.", "Tap and type on it like a phone."],
              "eta": "About 1 min"]),
         opt(["id": "testflight", "label": "TestFlight", "subtitle": "From Apple’s TestFlight app.",
              "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
@@ -526,6 +649,28 @@ enum WorkApplePlanCardFixtures {
              "unavailable": "Asleep", "setup": ["Wake your MacBook.", "Then tap Check again."]]),
         opt(["id": "check-again", "label": "Check again", "subtitle": "Looks for your Macs again."]),
       ]]
+    case "sim-model", "sim-model-choose":
+      // A new lane simulator: "Simulator: <model> · Change" under the Mac rows,
+      // and with no model chosen yet for this project, a pick before Open.
+      let models: [[String: Any]] = [
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", "label": "iPhone 18 Pro"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max", "label": "iPhone 18 Pro Max"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-18", "label": "iPhone 18"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo", "label": "iPhone Duo"],
+        ["id": "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M6-12GB", "label": "iPad Pro 13-inch (M6) with an unusually long name"],
+      ]
+      card = ["planId": "ap_mock_\(variant)", "intent": "preview", "question": "Where should I open your app?",
+              "simulatorModel": [
+                "optionIds": ["peer-mac:studio", "peer-mac:macbook"],
+                "current": variant == "sim-model" ? models[0] as Any : NSNull(),
+                "choices": models,
+              ],
+              "options": [
+                opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Streams here, live.",
+                     "needs": ["Opens in a simulator on your Mac Studio.", "It streams here, so you can tap around."], "eta": "About 1 min", "recommended": true]),
+                opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "A simulator on your MacBook.", "eta": "About 1 min"]),
+                cloudIphone,
+              ]]
     case "legacy":
       // An older brain: no needs, eta, unavailable, setup, checklist or machine key.
       card = ["planId": "ap_mock_legacy", "intent": "preview", "question": "Where should I run the iPhone Simulator?", "options": [
@@ -562,7 +707,8 @@ enum WorkApplePlanCardFixtures {
       "kind": "structured_question",
       "title": question,
       "description": question,
-      "blocking": true,
+      // The question about where work runs leaves the text box open.
+      "blocking": card["where"] == nil,
       "allowsFreeform": false,
       "providerMetadata": ["applePlanChoice": card],
       "questions": [["id": WorkApplePlanAnswerKey.option, "header": "Apple target", "question": question, "allowsFreeform": false, "options": options]],

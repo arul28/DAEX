@@ -50,12 +50,18 @@ Cloudflare front refuses default library user agents (Python's urllib) with
    across every machine) or local `projectId` as `project`. If a machine has
    more than one checkout of the same `ap_…`, DAEX lists both local ids and
    paths so you can pick the right checkout.
+   With full access, set `clone: true` on a project tool to reuse or add a
+   missing GitHub or DAEX private project on one named computer. Set
+   `cloneDir` to a parent directory there, or use its default Projects folder.
+   The `daex` tool also accepts `--machine`, `--project`, `--clone` and
+   `--clone-dir` in its args. The result shows the target project path.
 3. A device there: `["devices","--text"]` through the `daex` tool with that
    `machine` lists them; device commands take `--lane <lane there>`.
    Passing `--machine <target>` inside `daex` args automatically routes through
    the tool's `machine` input (except `--machine cloud` on `chat create`,
-   `lanes create`, and `chat launch-status`, for DAEX Cloud). `devices use` is
-   refused.
+   `lanes create`, `chat launch`, `chat launch-status`, and `chat launch-cancel`,
+   for DAEX Cloud). Account-wide `daex cloud …` commands need no `machine`.
+   `devices use` is refused.
 
 **Device work (an iPhone simulator, an emulator) stays inside DAEX.** Best:
 `chat_start` a chat whose prompt asks for it; the chat drives its own lane's
@@ -117,8 +123,12 @@ A chat id finds its own project and machine. `chat_status`, `chat_read`,
   branch locally). It waits up to 45 s; `phase: "setting_up"` means the lane
   is still being made: `chat_wait` next.
 - `chat_update` changes model, effort or permissions in place; the id stays.
-- A lane on its own cloud computer: only when the `daex-cloud` prompt is
-  listed (the account has it); that prompt has the steps and the rules.
+- A lane on its own cloud computer: pass `machine: "cloud"` (and optional
+  `size`, `os: "mac"`, `launch_id`) to `chat_start` or `lanes_create`, or run
+  `daex cloud …` / `chat create --machine cloud` through the `daex` tool. When
+  the `daex-cloud` prompt is listed, follow its steps and limits; actions that
+  need a person's yes open a native approval card in the DAEX desktop app and
+  on signed-in phones.
 
 ## 3. Know when it is done
 

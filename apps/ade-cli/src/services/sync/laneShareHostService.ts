@@ -457,7 +457,7 @@ export function createLaneShareHostService(options: {
   };
 
 
-  /** Throws unless `laneId` is an active worktree lane of this computer: the main checkout is never shared. */
+  /** Throws unless `laneId` is an active, readable lane of this computer. */
   const assertShareableLane = (laneId: string): void => {
     const laneState = options.store.laneState(laneId);
     if (laneState === "archived") {
@@ -466,14 +466,11 @@ export function createLaneShareHostService(options: {
     if (laneState !== "active") {
       throw new LaneShareHostError("invalid_args", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
     }
-    // An active lane whose row cannot be read is refused: the main-checkout check must not pass by default.
+    // An active lane whose row cannot be read is refused rather than sharing blind.
     const laneInfo = options.store.laneInfo(laneId);
     if (!laneInfo) {
       options.logger?.warn("lane_share.host_lane_unreadable", { laneId });
       throw new LaneShareHostError("unavailable", `${BRAND.NAME} couldn't read this lane right now. Try again.`);
-    }
-    if (laneInfo.type === "primary") {
-      throw new LaneShareHostError("invalid_args", "The main checkout can't be shared. Share a lane instead.");
     }
   };
 
@@ -553,27 +550,11 @@ export function createLaneShareHostService(options: {
       const createdBy = caller === "person" ? "person" : "agent";
       const laneId = typeof args.laneId === "string" ? args.laneId.trim() : "";
       if (!laneId) throw new LaneShareHostError("invalid_args", "Choose a lane to share.");
-      const laneState = options.store.laneState(laneId);
-      if (laneState === "archived") {
-        throw new LaneShareHostError("invalid_args", "This lane is archived. Unarchive it to share it.");
-      }
-      if (laneState !== "active") {
-        throw new LaneShareHostError("invalid_args", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
-      }
       assertShareableLane(laneId);
       const github = cleanGithubReceiver(args.receiverGithub);
       if (args.receiverGithub !== undefined && args.receiverGithub !== null && (!github || caller !== "person")) {
         if (caller !== "person") requirePerson(caller);
         throw new LaneShareHostError("invalid_args", "That GitHub account isn't valid.");
-      }
-      // An active lane whose row cannot be read is refused: the main-checkout check must not pass by default.
-      const laneInfo = options.store.laneInfo(laneId);
-      if (!laneInfo) {
-        options.logger?.warn("lane_share.host_lane_unreadable", { laneId });
-        throw new LaneShareHostError("unavailable", `${BRAND.NAME} couldn't read this lane right now. Try again.`);
-      }
-      if (laneInfo.type === "primary") {
-        throw new LaneShareHostError("invalid_args", "The main checkout can't be shared. Share a lane instead.");
       }
       if (createdBy === "agent" && args.shareBackOf !== undefined) requirePerson(caller);
       const shareBackOf = args.shareBackOf === undefined ? null : cleanGrantId(args.shareBackOf);

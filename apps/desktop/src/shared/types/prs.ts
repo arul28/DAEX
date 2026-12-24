@@ -178,6 +178,8 @@ export type PrStatus = {
   checksReason?: string | null;
   /** See `PrSummary.checksMissingRequired`. */
   checksMissingRequired?: string[] | null;
+  /** The checks couldn't be read: the three above are the saved ones, maybe of an earlier commit. */
+  checksUnread?: true;
   reviewStatus: PrReviewStatus;
   isMergeable: boolean;
   mergeConflicts: boolean;
@@ -189,6 +191,8 @@ export type PrStatus = {
   mergeStateStatus?: MergeStateStatus | null;
   /** GitHub GraphQL `reviewDecision`. */
   reviewDecision?: PrReviewDecision;
+  /** Standing approvals while GitHub still requires review. These are not a count of qualifying votes. */
+  pendingReviewApprovers?: string[];
   /** Approving reviews counted, and required count, when GitHub exposes them (for "0 of 1"). */
   approvalsCount?: number | null;
   requiredApprovals?: number | null;
@@ -287,6 +291,26 @@ export type PrReviewThreadComment = {
   /** REST database id used by the inline-comment edit endpoint. */
   githubId?: number | null;
   reactions?: PrReviewThreadReaction[];
+};
+
+/** One read of a pull request's checks, with what else that read saw of the commit they ran on. */
+export type PrHeadChecks = {
+  /** The pull request's head, which can be newer than its row's. */
+  headSha: string | null;
+  checks: PrCheck[];
+  /** False when GitHub gave only part of the list. */
+  complete: boolean;
+  /** `graphql` when REST could not answer. The PR row's rollup comes from REST alone, so it is old then. */
+  source: "rest" | "graphql";
+  mergeConflicts: boolean | null;
+};
+
+/** One review thread's state alone: a much cheaper read than its comments. */
+export type PrReviewThreadState = {
+  isResolved: boolean;
+  isOutdated: boolean;
+  /** GraphQL node ids, as {@link PrComment.nodeId} carries them. */
+  commentNodeIds: string[];
 };
 
 export type PrReviewThread = {
@@ -1036,6 +1060,13 @@ export function parseSyntheticGithubPrId(prId: string): PrGithubCoords | null {
 /** Full PR detail fetched from GitHub API with body, labels, assignees, etc. */
 export type PrDetail = {
   prId: string;
+  /** Absent on older hosts. */
+  state?: PrState;
+  /** Available on newer hosts even for a GitHub PR outside the loaded list. */
+  title?: string;
+  baseBranch?: string | null;
+  headBranch?: string | null;
+  headSha?: string | null;
   body: string | null;
   /** Global GraphQL node id for the pull request itself. */
   nodeId?: string | null;
@@ -1424,6 +1455,7 @@ export type UpdatePrTitleArgs = {
 };
 
 export type UpdatePrBodyArgs = {
+  preserveManagedBlocks?: boolean;
   prId: string;
   body: string;
 };

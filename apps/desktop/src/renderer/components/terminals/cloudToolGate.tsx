@@ -4,12 +4,14 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObjec
 import type { CloudGitChangedFile, CloudGitSummary, CloudGitSummaryCounts, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { FileChange, GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { CloudLaneSavedWork } from "../cloudLane/CloudLaneSavedWork";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { freeWithAdsNow, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { computerIsDown, useCloudComputer } from "../remoteTargets/useCloudComputer";
 import { Banner } from "../ui/notice";
@@ -17,6 +19,7 @@ import { useNativeToolFeeds } from "./NativeToolFeedsContext";
 import { BRAND } from "../../../shared/brand";
 import { captureError } from "../../../shared/sentry/capture";
 import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
+import { savedMentionSnapshot } from "../chat/cloudMentionSnapshotCache";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
@@ -25,6 +28,7 @@ import {
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { useAppStore } from "../../state/appStore";
+import { useRemoteConnectionMark } from "../../state/projectMachines";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_PHASE_LABEL, cloudMacPhaseOf, cloudMacSentence } from "../../../shared/cloudMac";
 
@@ -307,13 +311,9 @@ function RestingCloudToolSavedPreview({
 
     // Saved file tree index from the resting lane's mention snapshot (zero wake).
     const mentionFilesRead: Promise<{ files: string[]; truncated: boolean }> =
-      isFiles && machineKey && normalizedOrigin && typeof accountCall === "function"
-        ? accountCall({ call: "mentionSnapshot", machineKey, projectKey: normalizedOrigin, laneId })
-            .then((answer) => {
-              if (!answer?.ok || !answer.result || ("unchanged" in answer.result && answer.result.unchanged)) {
-                return { files: [], truncated: false };
-              }
-              const snap = "snapshot" in answer.result ? answer.result.snapshot : null;
+      isFiles && machineKey && normalizedOrigin
+        ? savedMentionSnapshot({ machineKey, projectKey: normalizedOrigin, laneId }, { waitMs: null, fresh: true })
+            .then((snap) => {
               const entry = snap?.files?.[laneId] ?? (snap?.files ? Object.values(snap.files)[0] : undefined);
               return { files: entry?.files ?? [], truncated: Boolean(entry?.truncated) };
             })
@@ -635,6 +635,10 @@ export function CloudToolGate({
   useStillWatching(tool, pin, box, needsComputer, opened, toolContainerRef);
 
   const down = computerIsDown(box);
+  // A connected computer is signed in, whatever the last list read said. Its own project window has no pin.
+  const binding = effectiveRuntimeBinding(pin, useAppStore((state) => state.projectBinding ?? null));
+  const connected = useRemoteConnectionMark(binding?.kind === "remote" ? binding.targetId : null) !== "";
+  const signedOut = box?.signedOut === true && !connected;
   // Out of hours stops the sizes that use them; a Small computer keeps working.
   const tier = box ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
   // A free plan the GitHub rule holds has no hours for any size, Small too: the hold says why, not "out of credits".
@@ -670,7 +674,7 @@ export function CloudToolGate({
     );
   }, [instanceId, refresh]);
 
-  if (!needsComputer || !box || (!down && !waking && box.state !== "starting")) {
+  if (!needsComputer || !box || (!down && !waking && !signedOut && box.state !== "starting")) {
     return (
       <div ref={toolContainerRef} className="flex h-full min-h-0 flex-1 flex-col">
         {children}
@@ -713,6 +717,9 @@ export function CloudToolGate({
       />,
     );
   }
+  if (signedOut) {
+    return restingBody(<CloudSignedOutBanner instanceId={box.instanceId} phrase="this lane's computer" onSignedIn={refresh} />);
+  }
   if (hold && down) {
     return restingBody(
       <CloudFreeGithubHold
@@ -748,6 +755,7 @@ export function CloudToolGate({
     );
   }
   const comingUp = waking || box.state === "starting";
+  const restart = cloudComputerRestartOf(box);
   return restingBody(
       <Banner
         layout="inline"
@@ -757,7 +765,7 @@ export function CloudToolGate({
           report: wakeError ? { surface: "cloud_tool_wake" } : false,
           busy: comingUp,
           title: comingUp
-            ? (isMac ? "Starting Mac…" : "Waking computer…")
+            ? (restart ? (restart === "update" ? "Updating computer…" : "Restarting computer…") : isMac ? "Starting Mac…" : "Waking computer…")
             : (isMac ? "This lane's Mac is stopped" : "This lane's computer is asleep"),
           dismiss: wakeError ? { onDismiss: () => setWakeError(null) } : undefined,
           detail: wakeError ?? (pressWakes && !comingUp

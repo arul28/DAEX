@@ -15,14 +15,14 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@sentry/cloudflare": "^11.7.0",
-    "jose": "^6.2.3"
+    "@sentry/cloudflare": "^11.25.0",
+    "jose": "^6.3.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260620.0",
     "@types/node": "^20.11.30",
     "typescript": "^5.7.3",
     "vitest": "^0.34.6",
-    "wrangler": "^4.53.0"
+    "wrangler": "^4.173.1"
   }
 }

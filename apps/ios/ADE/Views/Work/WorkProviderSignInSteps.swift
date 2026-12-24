@@ -33,6 +33,7 @@ func providerSignInQRImage(_ text: String) -> UIImage? {
 
 /// The three steps, each with its state, and the approve step's controls.
 struct ProviderSignInStepList: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var controller: WorkProviderSignInController
   @Binding var code: String
   /// The chat card is narrower and quieter than the sheet.
@@ -133,7 +134,7 @@ struct ProviderSignInStepList: View {
             copied = true
           } label: {
             VStack(alignment: .leading, spacing: 3) {
-              Text(deviceCode)
+              Text(streamerMode ? StreamerMode.hidden : deviceCode)
                 .font(.system(size: compact ? 20 : 26, weight: .semibold, design: .monospaced))
                 .tracking(2)
                 .foregroundStyle(ADEColor.textPrimary)
@@ -145,9 +146,9 @@ struct ProviderSignInStepList: View {
             }
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("Copy the code \(deviceCode)")
+          .accessibilityLabel(streamerMode ? "Copy the code" : "Copy the code \(deviceCode)")
           Spacer(minLength: 0)
-          if let url = controller.url, let qr = providerSignInQRImage(url) {
+          if !streamerMode, let url = controller.url, let qr = providerSignInQRImage(url) {
             Image(uiImage: qr)
               .interpolation(.none)
               .resizable()
@@ -157,7 +158,7 @@ struct ProviderSignInStepList: View {
               .accessibilityLabel("QR code of the sign-in page")
           }
         }
-      } else if let url = controller.url, let qr = providerSignInQRImage(url), !compact {
+      } else if !streamerMode, let url = controller.url, let qr = providerSignInQRImage(url), !compact {
         Image(uiImage: qr)
           .interpolation(.none)
           .resizable()
@@ -182,6 +183,7 @@ struct ProviderSignInStepList: View {
       if controller.awaitingCode {
         HStack(spacing: 8) {
           TextField(controller.kind == .antigravity ? "Paste the code or address" : "Paste the code it shows", text: $code)
+            .streamerFieldMask(streamerMode && !code.isEmpty)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.adeMono(13))
@@ -238,6 +240,7 @@ struct ProviderSignInStepList: View {
 /// for the machine the phone drives. The end states are "Signed in as …", or
 /// in red "This is B, not A" with Keep B and Try again.
 struct ProviderSignInSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let provider: String
   let machineName: String
   /// The account the person means to sign in as (a sign-in again), or nil.
@@ -293,7 +296,7 @@ struct ProviderSignInSheet: View {
       banner
       ScrollView {
         VStack(alignment: .leading, spacing: 18) {
-          ADESettingsNotice(message: providerSignInAccountNote(provider: provider, expected: expected), tone: .warn)
+          ADESettingsNotice(message: providerSignInAccountNote(provider: provider, expected: streamerMode ? nil : expected), tone: .warn)
           ProviderSignInStepList(controller: controller, code: $code)
           if controller.phase == .done {
             endState
@@ -380,14 +383,14 @@ struct ProviderSignInSheet: View {
   private var endState: some View {
     if wrongAccount, let expected, let signedInAs {
       VStack(alignment: .leading, spacing: 10) {
-        Text("This is \(signedInAs), not \(expected).")
+        Text(streamerMode ? "You signed in to a different account." : "This is \(signedInAs), not \(expected).")
           .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.danger)
-        Text("\(label) on \(machineName) now uses \(signedInAs).")
+        Text("\(label) on \(machineName) now uses \(streamerMode ? "that account" : signedInAs).")
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
         HStack(spacing: 10) {
-          Button("Keep \(signedInAs)") { dismiss() }
+          Button(streamerMode ? "Keep this account" : "Keep \(signedInAs)") { dismiss() }
             .buttonStyle(ADEKitButtonStyle())
           Button("Try again") {
             self.signedInAs = nil
@@ -404,7 +407,8 @@ struct ProviderSignInSheet: View {
           .font(.system(size: 22))
           .foregroundStyle(ADEColor.success)
         VStack(alignment: .leading, spacing: 2) {
-          Text(signedInAs.map { "Signed in as \($0)" } ?? (readDone ? "Signed in" : "Signed in. Reading the account…"))
+          let visibleAccount = streamerMode ? nil : signedInAs
+          Text(visibleAccount.map { "Signed in as \($0)" } ?? (readDone ? "Signed in" : "Signed in. Reading the account…"))
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text("on \(machineName)")

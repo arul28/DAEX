@@ -39,14 +39,14 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 ];
 
 /** Query parameters whose value is a credential. */
-const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth)=)[^&#\s]*/gi;
+const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth|(?:__clerk_)?ticket)=)[^&#\s]*/gi;
 
 /**
  * Object keys whose string value is dropped wholesale, at any depth. Counts
  * stay: `inputTokens`, `tokenCount` and `tokenId` are not secrets, while
  * `accessToken`, `pushToken` and `token` are.
  */
-const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|cookie|private[_-]?key|machine[_-]?key|pairing[_-]?(?:code|pin)|credential(?!s?[_-]?id)|dsn|token(?!s|[_-]?(?:count|usage|limit|budget|id|ttl|type)))|^pin(?:[_-]?code)?$/i;
+const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|cookie|private[_-]?key|machine[_-]?key|pairing[_-]?(?:code|pin)|credential(?!s?[_-]?id)|dsn|token(?!s|[_-]?(?:count|usage|limit|budget|id|ttl|type)))|^pin(?:[_-]?code)?$|^(?:__clerk_)?ticket$/i;
 
 /**
  * ADE's relays carry a secret in the URL path, not the query string: the
@@ -57,6 +57,7 @@ const SECRET_KEY = /(?:api[_-]?key|apikey|secret|passw(?:or)?d|authorization|coo
  */
 const RELAY_KEY_PATH = /\/(host|connect|prewarm|machines)\/[^\s/?#"']+/g;
 const RELAY_HOOK_PATH = /\/hooks\/(?!(?:register|events|ack|subscribe)(?:[/?#\s"']|$))[^\s/?#"']+\/[^\s/?#"']+/g;
+const VOICE_AUTH_TOKEN_PATH = /\/auth_tokens\/[^\s/?#"']+/g;
 const URL_WITH_PATH = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 
 /**
@@ -73,6 +74,7 @@ export function scrubRelayPath(input: string): string {
   return input
     .replace(RELAY_KEY_PATH, "/$1/[key]")
     .replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]")
+    .replace(VOICE_AUTH_TOKEN_PATH, "/auth_tokens/[token]")
     .replace(MEDIA_TOKEN_PATH, "/[token]")
     .replace(MEDIA_TOKEN_PATH_IN_URL, "$1/[token]");
 }
@@ -81,7 +83,7 @@ export function scrubRelayPath(input: string): string {
  * Keys whose value is user content. Their value is replaced by its length, so a
  * report can still say "a 12,000 character prompt" without carrying it.
  */
-const CONTENT_KEY = /^(?:prompt|prompts|text|content|contents|message_text|messageText|body|input|inputs|output|outputs|transcript|diff|patch|stdout|stderr_text|clipboard|selection|excerpt|messageExcerpt|query_text|instructions|raw|payload|args|argv|env)$/i;
+const CONTENT_KEY = /^(?:prompt|prompts|text|content|contents|message_text|messageText|body|input|inputs|output|outputs|transcript|transcriptLines|userSpokeText|systemInstruction|system_instruction|offerSdp|answerSdp|offer_sdp|answer_sdp|videoFrame|dataBase64|audioBase64|diff|patch|stdout|stderr_text|clipboard|selection|excerpt|messageExcerpt|query_text|instructions|raw|payload|args|argv|env)$/i;
 
 export function scrubString(input: string, options?: { maxLength?: number }): string {
   if (!input) return input;
@@ -135,6 +137,15 @@ export function scrubFreeText(input: string, options?: { maxLength?: number }): 
  */
 const SCRUB_THEN_CUT_MAX_INPUT = 64_000;
 
+/** The note {@link scrubString} leaves where it cut a long text. */
+const TRUNCATED_NOTE = /… \[truncated \d+ chars\]$/;
+
+/** `text` up to its last whitespace: without the token a cut landed in. */
+function withoutLastToken(text: string): string {
+  const lastSpace = text.search(/\s\S*$/);
+  return lastSpace > 0 ? text.slice(0, lastSpace) : "";
+}
+
 /**
  * {@link scrubFreeText}, then cut to `maxLength`. Scrubbing first means a
  * secret, email or path that straddles the cut is replaced whole, never left
@@ -145,16 +156,17 @@ const SCRUB_THEN_CUT_MAX_INPUT = 64_000;
  * dropping the token the bound landed in: a URL credential or token cut before
  * the part its pattern needs (the `@` of `scheme://user:pass@`) would otherwise
  * be left unmatched. A private key or quoted secret cut there still goes, since
- * those patterns run to the end of the text.
+ * those patterns run to the end of the text. Text that {@link scrubString}
+ * already cut (an error message in a Sentry event) loses its cut token too.
  */
 export function scrubFreeTextThenCut(input: string, maxLength: number): string {
   const bound = Math.max(maxLength, SCRUB_THEN_CUT_MAX_INPUT);
-  let bounded = input;
-  if (input.length > bound) {
-    const head = input.slice(0, bound);
+  const earlierCut = input.search(TRUNCATED_NOTE);
+  let bounded = earlierCut >= 0 ? `${withoutLastToken(input.slice(0, earlierCut))}…` : input;
+  if (bounded.length > bound) {
+    const head = bounded.slice(0, bound);
     // A bound that lands on whitespace cut no token.
-    const lastSpace = /\s/.test(input.charAt(bound)) ? bound : head.search(/\s\S*$/);
-    bounded = lastSpace > 0 ? head.slice(0, lastSpace) : "";
+    bounded = /\s/.test(bounded.charAt(bound)) ? head : withoutLastToken(head);
   }
   const scrubbed = scrubFreeText(bounded, { maxLength: Math.max(bounded.length, 1) });
   return scrubbed.length > maxLength ? `${scrubbed.slice(0, maxLength)}…` : scrubbed;
@@ -296,17 +308,17 @@ export function scrubValue(value: unknown, depth = 0, key?: string): unknown {
  * text), because those files exist to show what the process was doing. Keys
  * that name a secret are still dropped and secret shapes still redacted.
  */
-export function scrubSecretsValue(value: unknown, depth = 0, key?: string): unknown {
+export function scrubSecretsValue(value: unknown, depth = 0, key?: string, maxLength = MAX_STRING_LENGTH): unknown {
   if (key !== undefined && SECRET_KEY.test(key) && (typeof value === "string" || (typeof value === "object" && value !== null))) {
     return REDACTED;
   }
-  if (typeof value === "string") return scrubString(value);
+  if (typeof value === "string") return scrubString(value, { maxLength });
   if (value == null || typeof value !== "object") return value;
   if (depth >= MAX_DEPTH) return "[depth limit]";
-  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubSecretsValue(item, depth + 1));
+  if (Array.isArray(value)) return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubSecretsValue(item, depth + 1, undefined, maxLength));
   const output: Record<string, unknown> = {};
   for (const [entryKey, entryValue] of Object.entries(value as Record<string, unknown>)) {
-    output[entryKey] = scrubSecretsValue(entryValue, depth + 1, entryKey);
+    output[entryKey] = scrubSecretsValue(entryValue, depth + 1, entryKey, maxLength);
   }
   return output;
 }
@@ -321,25 +333,28 @@ function redactSecretKeysInJsonText(line: string): string {
 
 /**
  * Remove secrets from a diagnostic file line by line. A JSON line is scrubbed
- * by key (`accessToken`, `pushToken`, `secret`) as well as by shape. A JSON
- * line cut short keeps that for its string values; any other line is scrubbed
- * by shape only.
+ * by key (`accessToken`, `pushToken`, `secret`) as well as by shape. Any other
+ * line (JSON cut short, JSON after a prefix, one row of indented JSON) keeps
+ * that for its `"key": "value"` strings. `maxValueLength` bounds each string
+ * inside a JSON line, `maxLineLength` every other line.
  */
-export function scrubDiagnosticText(text: string, maxLineLength = MAX_STRING_LENGTH): string {
+export function scrubDiagnosticText(
+  text: string,
+  maxLineLength = MAX_STRING_LENGTH,
+  maxValueLength = MAX_STRING_LENGTH,
+): string {
   if (!text) return text;
   return text.split("\n").map((line) => {
     const trimmed = line.trim();
     if (trimmed.startsWith("{")) {
       try {
-        return JSON.stringify(scrubSecretsValue(JSON.parse(trimmed)));
+        return JSON.stringify(scrubSecretsValue(JSON.parse(trimmed), 0, undefined, maxValueLength));
       } catch {
         // A JSON line cut short or torn (a process died during the write and
-        // the next one appended to it). It cannot be read by key as JSON, so
-        // its string values under a secret key are taken out as text first.
-        return scrubString(redactSecretKeysInJsonText(line), { maxLength: maxLineLength });
+        // the next one appended to it): scrubbed as text below.
       }
     }
-    return scrubString(line, { maxLength: maxLineLength });
+    return scrubString(redactSecretKeysInJsonText(line), { maxLength: maxLineLength });
   }).join("\n");
 }
 

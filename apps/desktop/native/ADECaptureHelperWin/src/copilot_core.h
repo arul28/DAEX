@@ -464,6 +464,7 @@ struct StageCommand {
   std::string label;
   std::string detail;
   std::string path;
+  std::string ocr_path;
   Tone tone = Tone::Cyan;
   BorderState border = BorderState::Off;
   Box rect;
@@ -711,6 +712,7 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
   if (c.type == "look") {
     if (!has_id || c.path.empty()) return std::nullopt;
     c.max_side = static_cast<int>(std::clamp(f.Number("maxSide").value_or(1568), 320.0, 8192.0));
+    c.ocr_path = f.Text("ocrPath");
     return c;
   }
   if (c.type == "say" && !c.label.empty()) return c;

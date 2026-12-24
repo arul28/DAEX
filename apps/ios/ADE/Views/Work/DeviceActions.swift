@@ -142,10 +142,11 @@ final class DeviceActions: ObservableObject {
   private var fallbackBundleId: () -> String? = { nil }
   /// Runs after each action, so the viewer's status follows at once.
   private var onDone: () async -> Void = {}
-  /// Tracks whether the last rotate request asked for landscape, so a
-  /// simulator whose framebuffer stayed portrait can still toggle back to portrait.
-  private var lastRequestedLandscape = false
+  /// Tracks the last wide/tall state requested by Rotate, so an app whose
+  /// framebuffer refused to rotate can still toggle back on the next tap.
+  private var lastRequestedWide: Bool?
   private var lastRotatedDeviceId: String?
+  private var lastRotatedInnerPanel: Bool?
   private var lastObservedPictureWide: Bool?
 
   init(platform: DevicePlatform) {
@@ -166,8 +167,9 @@ final class DeviceActions: ObservableObject {
     self.deviceUdid = deviceUdid
     self.fallbackBundleId = fallbackBundleId
     self.onDone = onDone
-    lastRequestedLandscape = false
+    lastRequestedWide = nil
     lastRotatedDeviceId = nil
+    lastRotatedInnerPanel = nil
     lastObservedPictureWide = nil
   }
 
@@ -263,39 +265,53 @@ final class DeviceActions: ObservableObject {
 
   // MARK: Device
 
-  /// Turns the device itself, so the app lays out again. The picture's own
-  /// turn is `LiveStageTurns`.
-  func rotate(pictureIsWide: Bool) {
+  /// Turns the device itself, so the app lays out again.
+  ///
+  /// On an iPhone Duo's inner panel the display is mounted a quarter turn from
+  /// the chassis (`appleDuoPanelOrientation`), so `"portrait"` yields a wide
+  /// inner picture and `"landscape-left"` yields a tall one — the inverse of
+  /// the cover screen and rigid iPhones.
+  func rotate(pictureIsWide: Bool, isDuoInnerPanel: Bool = false) {
     perform(.rotate) { [self] in
       let currentDeviceId = nonEmptyTrimmed(deviceUdid())
-      if currentDeviceId != lastRotatedDeviceId {
+      if currentDeviceId != lastRotatedDeviceId || isDuoInnerPanel != lastRotatedInnerPanel {
         lastRotatedDeviceId = currentDeviceId
-        lastRequestedLandscape = false
+        lastRotatedInnerPanel = isDuoInnerPanel
+        lastRequestedWide = nil
         lastObservedPictureWide = pictureIsWide
       } else if let prevWide = lastObservedPictureWide, prevWide != pictureIsWide {
         // The device rotated externally (on the host or via app transition);
         // resync toggle state to observed orientation.
-        lastRequestedLandscape = pictureIsWide
+        lastRequestedWide = nil
         lastObservedPictureWide = pictureIsWide
       } else {
         lastObservedPictureWide = pictureIsWide
       }
-      let currentlyLandscape = pictureIsWide || lastRequestedLandscape
-      let wantsLandscape = !currentlyLandscape
-      let next = wantsLandscape ? (platform == .apple ? "landscape-left" : "landscape") : "portrait"
+      let currentlyWide = lastRequestedWide ?? pictureIsWide
+      let wantsWide = !currentlyWide
+      let next: String
+      if platform == .apple && isDuoInnerPanel {
+        next = wantsWide ? "portrait" : "landscape-left"
+      } else {
+        next = wantsWide ? (platform == .apple ? "landscape-left" : "landscape") : "portrait"
+      }
       let answer = try await invoke("rotate", scoped(["orientation": next])) as? [String: Any]
       if answer?["applied"] as? Bool == false {
         let reason = answer?["reason"] as? String
         if reason == "APPLE_ROTATE_NOT_ADOPTED" {
           // The hardware rotated even though the foreground screen stayed on
-          // its own axis; remember it so a second tap restores portrait cleanly.
-          lastRequestedLandscape = wantsLandscape
-          flash(wantsLandscape ? "This app stays portrait." : "Returned to portrait.", warning: wantsLandscape)
+          // its own axis; remember it so a second tap restores cleanly.
+          lastRequestedWide = wantsWide
+          if isDuoInnerPanel {
+            flash("This app kept its orientation.", warning: true)
+          } else {
+            flash(wantsWide ? "This app stays portrait." : "Returned to portrait.", warning: wantsWide)
+          }
         } else {
           flash("This app does not rotate.", warning: true)
         }
       } else {
-        lastRequestedLandscape = wantsLandscape
+        lastRequestedWide = wantsWide
       }
     }
   }
@@ -426,17 +442,17 @@ private struct DeviceActionDialogs: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .confirmationDialog(
+      .alert(
         "Build and run",
         isPresented: Binding(
           get: { !actions.launchChoices.isEmpty },
           set: { if !$0 { actions.launchChoices = [] } }
-        ),
-        titleVisibility: .visible
+        )
       ) {
         ForEach(actions.launchChoices) { target in
           Button(target.name) { actions.build(target) }
         }
+        Button("Cancel", role: .cancel) {}
       }
       .alert(
         actions.failure?.title ?? "",

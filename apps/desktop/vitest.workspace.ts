@@ -1,3 +1,4 @@
+import "../../scripts/check-test-temp.mjs";
 import path from "node:path";
 import { defineWorkspace } from "vitest/config";
 import { windowsScaledTimeout } from "./vitest.timeouts";
@@ -38,6 +39,7 @@ const shared = {
 const sharedResolveAlias = [
   { find: /^@emoji-mart\/data(?:\/.*)?$/, replacement: emojiDataStub },
   { find: "@lobehub/icons", replacement: lobeIconsStub },
+  { find: /^.*\/lib\/lobeIcons(?:\.ts)?$/, replacement: lobeIconsStub },
   { find: "virtual:ade-scene-three", replacement: sceneThreeStub },
   { find: /^.*browser-mock-ade-snapshot\.generated\.json$/, replacement: browserMockSnapshotStub },
 ];

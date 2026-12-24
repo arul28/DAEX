@@ -149,10 +149,14 @@ func workRemoteMachineRepos(
   var repos: [WorkRemoteMachineRepo] = []
   for machine in machines {
     let copies = account?.onMachine(machine.machineKey) ?? (ids: [], main: nil)
+    let needsSavedProjectsCompare = machine.usesSavedProjects || machine.rosterRevision == 0
     let memoKey = WorkRemoteRepoMemoKey(
       machineKey: machine.machineKey,
       machineName: machine.name,
-      projects: machine.projects,
+      connectionIncarnation: machine.connectionIncarnation,
+      rosterRevision: machine.rosterRevision,
+      projectCount: machine.projects.count,
+      savedProjects: needsSavedProjectsCompare ? machine.projects : nil,
       identity: identity,
       folderKey: folderKey,
       accountHost: account?.host,
@@ -160,22 +164,50 @@ func workRemoteMachineRepos(
       copyIds: copies.ids,
       mainCopy: copies.main
     )
-    let repo = workRemoteRepoMemo.value(id: machine.machineKey, key: memoKey) {
-      workRemoteMachineRepo(machine: machine, identity: identity, folderKey: folderKey, account: account, copies: copies)
+    let entry = workRemoteRepoMemo.value(
+      id: machine.machineKey,
+      key: memoKey,
+      isFresh: { $0.liveMetaRevision == machine.liveMetaRevision }
+    ) {
+      // Keep checkout selection memoized on the structural key so a
+      // `liveMetaRevision` advance only refreshes the matched project's chats
+      // without rescanning every project on the machine.
+      let selectedProjectId = workRemoteCheckoutMemo.value(id: machine.machineKey, key: memoKey) {
+        workPickRemoteMachineProject(
+          machine: machine,
+          identity: identity,
+          folderKey: folderKey,
+          account: account,
+          copies: copies
+        )?.projectId
+      }
+      let repo = selectedProjectId
+        .flatMap { projectId in machine.projects.first { $0.projectId == projectId } }
+        .map { project in
+          WorkRemoteMachineRepo(
+            machineKey: machine.machineKey,
+            machineName: machine.name,
+            projectId: project.projectId,
+            rootPath: project.rootPath,
+            lanes: project.lanes,
+            chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
+          )
+        }
+      return WorkRemoteRepoMemoEntry(liveMetaRevision: machine.liveMetaRevision, repo: repo)
     }
-    if let repo { repos.append(repo) }
+    if let repo = entry.repo { repos.append(repo) }
   }
   return repos
 }
 
-/// One machine's checkout of the repository for `workRemoteMachineRepos`.
-private func workRemoteMachineRepo(
+/// One machine's matched checkout of the repository for `workRemoteMachineRepos`.
+private func workPickRemoteMachineProject(
   machine: MachineFleet.Machine,
   identity: String?,
   folderKey: String?,
   account: WorkAccountCopies?,
   copies: (ids: Set<String>, main: String?)
-) -> WorkRemoteMachineRepo? {
+) -> RemoteRosterProject? {
   let matches = machine.projects.filter { project in
     if copies.ids.contains(project.projectId) { return true }
     let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
@@ -192,24 +224,22 @@ private func workRemoteMachineRepo(
   }
   let accountMatches = matches.filter { copies.ids.contains($0.projectId) }
   let mainCopy = copies.main.flatMap { main in accountMatches.first { $0.projectId == main } }
-  guard let project = mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches) else { return nil }
-  return WorkRemoteMachineRepo(
-    machineKey: machine.machineKey,
-    machineName: machine.name,
-    projectId: project.projectId,
-    rootPath: project.rootPath,
-    lanes: project.lanes,
-    chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
-  )
+  return mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches)
 }
 
-/// Everything one machine's `workRemoteMachineRepo` reads. `projects` is the
-/// machine's roster array, which the fleet hands over unchanged between
-/// roster deltas, so an unchanged machine compares in constant time.
+/// Everything one machine's `workRemoteMachineRepo` reads. Keyed on the
+/// monotonic `rosterRevision` instead of `[RemoteRosterProject]` so unchanged
+/// live machines compare in O(1) on every `WorkRootSyncInputs.init` instead of
+/// deep-comparing thousands of `RemoteRosterChat` structs. Resting/saved cloud
+/// machines keep `savedProjects` because their saved snapshots hold
+/// `rosterRevision == 0`.
 private struct WorkRemoteRepoMemoKey: Equatable {
   let machineKey: String
   let machineName: String
-  let projects: [RemoteRosterProject]
+  let connectionIncarnation: UInt64
+  let rosterRevision: Int
+  let projectCount: Int
+  let savedProjects: [RemoteRosterProject]?
   let identity: String?
   let folderKey: String?
   let accountHost: String?
@@ -218,9 +248,23 @@ private struct WorkRemoteRepoMemoKey: Equatable {
   let mainCopy: String?
 }
 
-/// The last repo per machine: `WorkRootSyncInputs` asks on every SyncService
-/// publish.
-private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteMachineRepo?>(capacity: 16)
+private struct WorkRemoteRepoMemoEntry {
+  let liveMetaRevision: Int
+  let repo: WorkRemoteMachineRepo?
+}
+
+/// Structural checkout-selection memo per machine (survives `liveMetaRevision`
+/// updates so only the matched project's chats refresh on live metadata changes).
+private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, String?>(capacity: 16)
+
+/// The last built repo per machine: `WorkRootSyncInputs` asks on every
+/// SyncService publish.
+private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteRepoMemoEntry>(capacity: 16)
+
+func resetWorkRemoteRepoMemoForTesting() {
+  workRemoteCheckoutMemo.removeAll()
+  workRemoteRepoMemo.removeAll()
+}
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {
@@ -341,6 +385,195 @@ func workMergeRemoteMachineRows(
     }
   }
   return WorkRemoteMachineMerge(sessions: mergedSessions, lanes: mergedLanes, remoteChats: remoteChats)
+}
+
+// MARK: - Computers that are away
+
+/// How the rows of another computer are drawn while it does not simply answer.
+/// When is `MachineFleet.Machine.rowState`'s to say; this is what it looks like,
+/// in the desktop's words.
+struct WorkAwayMachine: Equatable {
+  let state: MachineRowState
+  let name: String
+  let updatingLine: String?
+  let isCloud: Bool
+  let lastUpdateAt: Date?
+
+  /// Nil for a computer whose rows are plain, and for one that is only not
+  /// dialed now (parked past the live limit).
+  init?(_ machine: MachineFleet.Machine) {
+    guard machine.rowState != .connected else { return nil }
+    if machine.rowState == .off, machine.isParked || !machine.isWanted { return nil }
+    state = machine.rowState
+    name = machine.isCloud ? ADECloudMachine.name : machine.name
+    // The line names the computer, which for DAEX Cloud is no name of the person's.
+    updatingLine = machine.isCloud ? nil : machine.updatingLine
+    isCloud = machine.isCloud
+    lastUpdateAt = machine.lastUpdateAt
+  }
+
+  /// Why its rows do not open or run; nil while they do. A DAEX Cloud
+  /// computer's always do: a tap or a message reaches it through the account.
+  var blockedLine: String? {
+    guard !isCloud else { return nil }
+    switch state {
+    case .connected, .holding: return nil
+    case .redialing: return "Reconnecting to \(name)…"
+    case .updating: return updatingLine ?? "Updating \(name)…"
+    case .off: return "\(name) is offline"
+    }
+  }
+
+  var note: WorkComputerNote {
+    state == .updating ? .updating : .reconnecting(updatedAt: lastUpdateAt)
+  }
+
+  /// The desktop's hover text.
+  var hint: String {
+    guard state == .updating else {
+      return "Reconnecting to \(name). These are the chats it last sent. Actions work again when it is back."
+    }
+    return "\(updatingLine ?? "Updating \(name)…") Actions work again when the update finishes."
+  }
+}
+
+/// The quiet words about a lane's computer: on the lane's header, or on a card
+/// that names its lane.
+enum WorkComputerNote: Equatable {
+  /// Once per computer, on the first place that shows it.
+  case reconnecting(updatedAt: Date?)
+  case updating
+  /// The server's reason and time (ms), when it knows them.
+  case computerDeleted(reason: String?, at: Double?)
+  /// When the account deletes it (ms).
+  case deletingSoon(at: Double)
+
+  func text(now: Date) -> String {
+    switch self {
+    case .reconnecting(let updatedAt):
+      guard let updatedAt else { return "Reconnecting… · not updated yet" }
+      return "Reconnecting… · updated \(cloudAgo(updatedAt.timeIntervalSince1970 * 1000, now: now))"
+    case .updating: return "Updating"
+    case .computerDeleted: return "Computer deleted"
+    case .deletingSoon: return "Deleting soon"
+    }
+  }
+
+  /// About the link, and not about the lane's computer itself.
+  var isAboutLink: Bool {
+    switch self {
+    case .reconnecting, .updating: return true
+    case .computerDeleted, .deletingSoon: return false
+    }
+  }
+
+  /// With the reason, which the desktop shows on hover.
+  func spoken(now: Date) -> String {
+    switch self {
+    case .reconnecting, .updating:
+      return text(now: now)
+    case .computerDeleted(let reason, let at):
+      let why = cloudComputerFateSentence(cloudComputerFate(serverReason: reason), deletedAt: at)
+      return "\(text(now: now)). \(why)"
+    case .deletingSoon(let at):
+      return "\(text(now: now)). \(Brand.cloudName) deletes this lane's computer on \(cloudDate(at)) because it is unused."
+    }
+  }
+}
+
+/// What a row, or its lane's header, shows and allows because of its computer.
+struct WorkRowComputer: Equatable {
+  /// The rows are the last ones it sent.
+  var isAway = false
+  /// Set while nothing opens or runs there.
+  var blockedLine: String?
+  var note: WorkComputerNote?
+  /// "Waking": in place of the row's own status.
+  var statusWord: String?
+  var hint: String?
+
+  /// The desktop's two dims: one on the whole group, one more on a blocked card.
+  var headerOpacity: Double { isAway ? 0.55 : 1 }
+  var rowOpacity: Double { headerOpacity * (blockedLine == nil ? 1 : 0.6) }
+}
+
+/// Where each away computer's one note stands.
+struct WorkComputerNotePlaces: Equatable {
+  /// `WorkSessionGroup.listId`s.
+  var headers: Set<String> = []
+  /// Session ids.
+  var rows: Set<String> = []
+}
+
+/// What the account says about the DAEX Cloud computers behind the listed
+/// lanes. A saved lane of a deleted computer is under its lane id, any other
+/// under its computer's `workMachineFilterId`.
+struct WorkCloudRowFacts: Equatable {
+  var notes: [String: WorkComputerNote] = [:]
+  /// "Waking", "Starting", "Connecting" or "Updating".
+  var words: [String: String] = [:]
+}
+
+@MainActor
+func workCloudRowFacts(repos: [WorkRemoteMachineRepo], sync: SyncService, fleet: MachineFleet?) -> WorkCloudRowFacts {
+  var facts = WorkCloudRowFacts()
+  let store = AccountCloudStore.shared
+
+  func word(_ instance: CloudServerInstance?) -> String {
+    let computer = CloudLaneComputerWords(instance)
+    if !computer.updating, instance?.isAwake == true { return "Connecting" }
+    // A row says "Starting" for a queued Mac too, as the desktop's does.
+    let macPhase = computer.macPhase.map { _ in CloudMacPhase.starting }
+    return CloudLanePower.waking.text(macPhase: macPhase, updating: computer.updating)
+  }
+  func read(_ fleetKey: String, isLive: Bool, as id: String) {
+    let instance = sync.cloudServerInstance(fleetKey: fleetKey)
+    if !isLive, sync.wakingCloudMachineKeys.contains(fleetKey) || instance?.isComingUp == true {
+      facts.words[id] = word(instance)
+    }
+    // A held one was not deleted, because its work could not be saved.
+    if let due = store.deletingSoon(instanceId: instance?.id), due.held == nil {
+      facts.notes[id] = .deletingSoon(at: due.deletesAt)
+    }
+  }
+
+  if let focused = sync.focusedMachineKey, sync.isCloudFleetKey(focused) {
+    read(focused, isLive: sync.presentedLink.showsLive, as: workPrimaryMachineFilterId)
+  }
+  var savedRepos: [WorkRemoteMachineRepo] = []
+  for repo in repos where sync.isCloudFleetKey(repo.machineKey) {
+    if repo.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
+      savedRepos.append(repo)
+    } else {
+      read(repo.machineKey, isLive: fleet?.isLive(repo.machineKey) == true, as: repo.machineKey)
+    }
+  }
+  guard !savedRepos.isEmpty else { return facts }
+
+  var replacements: [String: CloudServerInstance] = [:]
+  for instance in sync.cloudServerInstances {
+    if let laneId = instance.laneId { replacements[laneId] = instance }
+  }
+  var fates: [String: (reason: String?, at: Double?)] = [:]
+  for chat in sync.cloudSavedChats {
+    guard let laneId = chat.laneId, let computer = chat.computer, computer.isDeleted else { continue }
+    fates[laneId] = (computer.reason, computer.deletedAt)
+  }
+  for lane in store.lanesWithoutComputer {
+    fates[lane.laneId] = (lane.reason ?? fates[lane.laneId]?.reason, lane.since ?? fates[lane.laneId]?.at)
+  }
+  for repo in savedRepos {
+    for lane in repo.lanes {
+      let laneId = workRemoteLaneId(machineKey: repo.machineKey, laneId: lane.id)
+      if let replacement = replacements[lane.id] {
+        // A message already made the lane a new computer: it is on its way.
+        facts.words[laneId] = word(replacement)
+      } else {
+        facts.notes[laneId] = .computerDeleted(reason: fates[lane.id]?.reason, at: fates[lane.id]?.at)
+      }
+    }
+  }
+  return facts
 }
 
 // MARK: - Machine filter

@@ -13,7 +13,17 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { appleWorkspacePath } from "./appleWorkspace";
+import { isPathInside } from "../shared/pathCompare";
 import { resolveExpoCliScript } from "../expo/expoMetroService";
+import {
+  applicationTargets,
+  hasTestTarget,
+  iosBuildSetting,
+  iphoneApplicationTargets,
+  literalBundleId,
+  parseXcodeProject,
+  releaseConfiguration,
+} from "./xcodeProjectFile";
 
 const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
 const MAX_SCAN_FILES = 120;
@@ -245,9 +255,32 @@ async function collectFiles(
 
 type XcodeSource = "project" | "xcodegen" | "package";
 
+async function detectSharedXcodeScheme(containerPath: string): Promise<string | null> {
+  const schemesDir = path.join(containerPath, "xcshareddata", "xcschemes");
+  const entries = await listSubEntries(schemesDir);
+  const schemes = entries
+    .filter((item) => item.isFile() && item.name.endsWith(".xcscheme"))
+    .map((item) => item.name.slice(0, -".xcscheme".length).trim())
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+  if (schemes.length === 1) return schemes[0]!;
+  if (schemes.length > 1) {
+    const baseName = path.basename(containerPath).replace(/\.(?:xcodeproj|xcworkspace)$/, "");
+    const exact = schemes.find((name) => name === baseName);
+    if (exact) return exact;
+  }
+  return null;
+}
+
 /** Native build runners cd to the selected folder. Retain the folder that
  * actually owns the container/spec, including an app's nested ios directory. */
-async function detectXcodeSource(dir: string): Promise<{ kind: XcodeSource; root: string } | null> {
+async function detectXcodeSource(dir: string): Promise<{
+  kind: XcodeSource;
+  root: string;
+  projectPath?: string;
+  scheme?: string | null;
+  generated?: boolean;
+} | null> {
   const entries = await listSubEntries(dir);
   const folders = [{ root: dir, entries }];
   if (entries.some((item) => item.name === "ios" && item.isDirectory())) {
@@ -255,8 +288,34 @@ async function detectXcodeSource(dir: string): Promise<{ kind: XcodeSource; root
     folders.push({ root, entries: await listSubEntries(root) });
   }
   for (const folder of folders) {
-    if (folder.entries.some((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))) {
-      return { kind: "project", root: folder.root };
+    const containers = folder.entries
+      .filter((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))
+      .sort((a, b) => {
+        const aWs = a.name.endsWith(".xcworkspace") ? 0 : 1;
+        const bWs = b.name.endsWith(".xcworkspace") ? 0 : 1;
+        return aWs - bWs || a.name.localeCompare(b.name);
+      });
+    if (containers.length > 0) {
+      const primary = containers[0]!;
+      const projectPath = path.join(folder.root, primary.name);
+      let scheme = await detectSharedXcodeScheme(projectPath);
+      if (!scheme && primary.name.endsWith(".xcworkspace")) {
+        // CocoaPods and similar workspaces often keep shared schemes in the sibling .xcodeproj.
+        const wsBase = primary.name.slice(0, -".xcworkspace".length);
+        const siblingProjects = containers
+          .filter((item) => item.name.endsWith(".xcodeproj"))
+          .sort((a, b) => {
+            const aMatch = a.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            const bMatch = b.name.slice(0, -".xcodeproj".length) === wsBase ? 0 : 1;
+            return aMatch - bMatch || a.name.localeCompare(b.name);
+          });
+        for (const sibling of siblingProjects) {
+          scheme = await detectSharedXcodeScheme(path.join(folder.root, sibling.name));
+          if (scheme) break;
+        }
+      }
+      const generated = folder.entries.some((item) => item.isFile() && item.name === "project.yml");
+      return { kind: "project", root: folder.root, projectPath, scheme, generated };
     }
   }
   for (const folder of folders) {
@@ -325,6 +384,8 @@ async function classifySingleAppDir(
   root: string;
   stack: AppleAppStack;
   hasXCTestTarget: boolean;
+  xcodeProjectUnreadable?: boolean;
+  xcodeGenSpec?: boolean;
   xcodeSource?: XcodeSource | null;
   jsTestRunners: string[];
   bundleIdentifier: string | null;
@@ -542,6 +603,8 @@ async function classifySingleAppDir(
 
   let minXcodeVersion: string | null = null;
   let hasXCTestTarget = false;
+  let projectsRead = 0;
+  let projectsUnread = 0;
   const jsTestRunners: string[] = [];
   const modulesPresentForTests = await hasNodeModules(dir);
   const scriptMentions = (runner: string) =>
@@ -616,18 +679,35 @@ async function classifySingleAppDir(
     }
 
     if (base === "project.pbxproj" || base === "project.yml") {
-      hasXCTestTarget ||= base === "project.yml"
-        ? await xcodeGenHasTests(dir, filePath, text)
-        : /\bproductType\s*=\s*"?com\.apple\.product-type\.bundle\.(?:unit-test|ui-testing)\b/.test(text);
-      if (!bundleIdentifier) {
+      let settingsText = text;
+      if (base === "project.yml") {
+        hasXCTestTarget ||= await xcodeGenHasTests(dir, filePath, text);
+      } else {
+        const project = parseXcodeProject(text, path.dirname(path.dirname(filePath)));
+        if (!project) {
+          projectsUnread += 1;
+          reasons.push(`${path.basename(path.dirname(filePath))} can't be read as an Xcode project.`);
+          continue;
+        }
+        projectsRead += 1;
+        hasXCTestTarget ||= hasTestTarget(project);
+        // The app target's own ID, as a release builds it: the scheme's app first.
+        const apps = iphoneApplicationTargets(project);
+        const app = apps.find((target) => target.name === xcodeSource?.scheme) ?? apps[0] ?? applicationTargets(project)[0];
+        bundleIdentifier ??= app ? literalBundleId(iosBuildSetting(releaseConfiguration(app)?.settings ?? {}, "PRODUCT_BUNDLE_IDENTIFIER")) : null;
+        // One spelling for both file formats: the checks below read it like project.yml.
+        settingsText = project.allSettings
+          .flatMap((settings) => Object.entries(settings).map(([key, value]) => `${key} = ${value}`)).join("\n");
+      }
+      if (!bundleIdentifier && base === "project.yml") {
         // The app's own ID, not a test or extension target's. Extensions extend
         // the app's ID, so an ID others build on is the app's; else the first
         // plain one in file order. Only test or extension IDs: left unknown.
         // A value built from build variables ($(…) or ${…}) is skipped, not cut
         // down to its literal part.
-        const ids = [...text.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([^";\s]+)"?/g)]
+        const ids = [...text.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*:\s*"?([^";\s]+)"?/g)]
           .map((match) => match[1]!)
-          .filter((id) => /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(id));
+          .filter((id) => literalBundleId(id) !== null);
         const plain = ids.filter((id) => !/(?:UI)?Tests$/.test(id)
           && !/[.-](?:ui)?tests?$|[.-](?:widget|extension|intents|clip|watchkitapp|watchkitextension|notification\w*)$/i.test(id));
         const pick = plain.find((id) => ids.some((other) => other !== id && other.startsWith(`${id}.`))) ?? plain[0];
@@ -645,22 +725,22 @@ async function classifySingleAppDir(
         capabilities.icloud = true;
         evidence.add(`${base}:CloudKit`);
       }
-      if (/SDKROOT\s*[:=]\s*"?iphoneos"?|SUPPORTED_PLATFORMS[^\n]*iphoneos|platform:\s*iOS/i.test(text)) {
+      if (/SDKROOT\s*[:=]\s*"?iphoneos"?|SUPPORTED_PLATFORMS[^\n]*iphoneos|platform:\s*iOS/i.test(settingsText)) {
         targets.add("ios");
       }
-      if (/TARGETED_DEVICE_FAMILY\s*[:=]\s*"?1,2"?|TARGETED_DEVICE_FAMILY\s*[:=]\s*"?2"?/.test(text)) {
+      if (/TARGETED_DEVICE_FAMILY\s*[:=]\s*"?1,2"?|TARGETED_DEVICE_FAMILY\s*[:=]\s*"?2"?/.test(settingsText)) {
         targets.add("ipados");
       }
-      if (/SDKROOT\s*[:=]\s*"?watchos"?|SUPPORTED_PLATFORMS[^\n]*watchos|platform:\s*watchOS/i.test(text)) {
+      if (/SDKROOT\s*[:=]\s*"?watchos"?|SUPPORTED_PLATFORMS[^\n]*watchos|platform:\s*watchOS/i.test(settingsText)) {
         targets.add("watchos");
       }
-      if (/SDKROOT\s*[:=]\s*"?appletvos"?|SUPPORTED_PLATFORMS[^\n]*appletvos|platform:\s*tvOS/i.test(text)) {
+      if (/SDKROOT\s*[:=]\s*"?appletvos"?|SUPPORTED_PLATFORMS[^\n]*appletvos|platform:\s*tvOS/i.test(settingsText)) {
         targets.add("tvos");
       }
-      if (/SDKROOT\s*[:=]\s*"?xros"?|SUPPORTED_PLATFORMS[^\n]*xros|platform:\s*visionOS/i.test(text)) {
+      if (/SDKROOT\s*[:=]\s*"?xros"?|SUPPORTED_PLATFORMS[^\n]*xros|platform:\s*visionOS/i.test(settingsText)) {
         targets.add("visionos");
       }
-      if (/SDKROOT\s*[:=]\s*"?macosx"?|SUPPORTED_PLATFORMS[^\n]*macosx|platform:\s*macOS/i.test(text)) {
+      if (/SDKROOT\s*[:=]\s*"?macosx"?|SUPPORTED_PLATFORMS[^\n]*macosx|platform:\s*macOS/i.test(settingsText)) {
         targets.add("macos");
       }
     }
@@ -719,11 +799,24 @@ async function classifySingleAppDir(
   // The same check `expo preview` makes before it says deps_missing (Expo's own CLI is installed).
   const dependenciesInstalled = expoDetection.isExpo ? resolveExpoCliScript(dir) !== null : undefined;
 
+  const appRoot = stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir;
+  let xcodeProjectPath: string | null = null;
+  if (xcodeSource?.projectPath && isPathInside(xcodeSource.projectPath, appRoot)) {
+    const rel = path.relative(appRoot, xcodeSource.projectPath).split(path.sep).join("/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      xcodeProjectPath = rel;
+    }
+  }
+
   return {
-    root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,
+    root: appRoot,
     stack,
     ...(dependenciesInstalled !== undefined ? { dependenciesInstalled } : {}),
     xcodeSource: xcodeSource?.kind ?? null,
+    ...(xcodeProjectPath ? { xcodeProjectPath } : {}),
+    ...(xcodeSource?.scheme ? { xcodeScheme: xcodeSource.scheme } : {}),
+    ...(xcodeSource?.generated ? { xcodeGenSpec: true } : {}),
+    ...(projectsUnread > 0 && projectsRead === 0 ? { xcodeProjectUnreadable: true } : {}),
     hasXCTestTarget,
     jsTestRunners,
     bundleIdentifier,

@@ -23,6 +23,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -63,7 +66,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -96,7 +99,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -120,6 +123,7 @@ Agent-focused command-line interface for DAEX.
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -317,6 +321,8 @@ Lanes
                                                     Restore the worktree to the lane's recorded branch (refuses if dirty)
     $ daex lane drift resolve --lane <lane> --keep-head
                                                     Re-point the lane (and its name) at the live HEAD branch
+    $ daex chat list --lane <lane> --text            Inspect active work before adding --acknowledge-active-work
+    For drift resolve, --expected-head takes the observed branch name from lane drift.
     $ daex lanes templates list --text               List this project's lane templates
     $ daex lanes templates show <id>                 Show one lane template
     $ daex lanes templates save --json '<...>'       Save a LaneTemplate JSON object
@@ -346,7 +352,7 @@ Lanes
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for 30 days
@@ -450,9 +456,12 @@ DAEX Search
 
   Search project-backed chat transcripts across every project registered with
   the machine brain. Terminal scrollback, CLI sessions, PRs, commits, branches,
-  lanes, files, Linear issues, and proof artifacts come from the active project.
-  Personal/no-project chats are excluded. Returns ranked matches with a deep
-  link per result. Prefer this over grepping .ade/ internals.
+  lanes, files, Linear issues, proof and automations come from the active project.
+  Personal chats are excluded. Use daex projects list for the project catalogue.
+
+  Automations require --kind automation or kind:automation. Recent runs include
+  a deep link. Rules have no link. For a rule result with ID automation:abc,
+  drop the automation: prefix and run daex automations show abc.
 
   It searches this machine only; for other machines' chats use
   daex chat list --all-machines --text. Run from inside a chat, --text marks
@@ -476,7 +485,7 @@ DAEX Search
   Flags:
     --kind, --kinds <a,b>   Comma-separated kinds to include. One or more of:
                             lane, chat, terminal, pr, commit, branch, file,
-                            linear, artifact. Unknown kinds are rejected.
+                            linear, artifact, automation. Unknown kinds are rejected.
     --lane, --lane-id <id>  Restrict to a lane (id or name; the service resolves names).
     --limit <n>             Max results to return.
     --cursor <c>            Continue from a previous query's nextCursor.
@@ -500,8 +509,7 @@ Pull requests
   for — quote that one, since most shells treat '#' as a comment.
   Merging, closing, reopening, commenting, reviewing, labels, reviewers, checks and
   branch cleanup all work on any PR in the repo, whether or not a lane exists for it.
-  The exceptions need one: create and link take a lane by definition, and threads
-  and deployments still resolve through DAEX's own row.
+  Reads including threads and deployments work without a lane. Create and link need one.
 
     $ daex prs list --text                          List PRs known to DAEX
     $ daex prs show <pr> --text                     One PR: state, branch, checks and reviews
@@ -513,7 +521,10 @@ Pull requests
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs title <pr> "<new title>"            Rename the PR (or use --title)
+    $ daex prs body <pr> --body "" --allow-empty  Clear the PR description explicitly
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace text, keeping the DAEX link and bot blocks (--file works too)
+    $ daex prs body <pr> --body-file <file> --raw   Replace everything, including managed blocks
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
@@ -521,7 +532,7 @@ Pull requests
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
                                                     the PR holds the lane's commits only
     $ daex prs land <pr> --method squash            Merge; keeps the remote branch
-    $ daex prs land <pr> --delete-remote-branch     Merge and delete the head branch on the remote
+    $ daex prs land <pr> --method squash --delete-remote-branch     Merge and delete the head branch on the remote
     $ daex prs close <pr>                           Close on GitHub; the branch is kept and you can reopen it
     $ daex prs reopen <pr>                          Reopen a closed PR
     $ daex prs draft <pr>                           Convert an open PR back to a draft
@@ -532,10 +543,17 @@ Pull requests
                                                     Delete a merged/closed PR's branch (local too, unless --keep-local)
     $ daex prs link --lane <lane> --url <pr-url>    Point a lane at an existing GitHub PR
     $ daex prs checks <pr> --text                   Show the CI rollup + per-check rows ("not run" = nothing verified the commit)
-    $ daex prs comments <pr> --text                 Show unresolved review work
+    $ daex prs comments <pr> [--full] --text        Show unresolved review work (--full prints untruncated bodies + replies)
+    $ daex prs comment <pr> --body-file <temp>/reply.md
+                                                    Comment on the PR
     $ daex prs reply <pr> --thread <id> --body "..." Reply to one review thread
     $ daex prs comment-edit <pr> --comment <id> --body "..."
                                                     Edit an issue or review comment
+    $ daex prs review submit <pr> --event approve|comment|request_changes [--body "..."]
+                                                    Submit a review
+                                                    Every command that posts text takes --body "<text>" or
+                                                    --body-file <path|-> (- reads stdin), never both. Use the file for
+                                                    more than one line: on Windows an argument ends at its first newline.
     $ daex prs comment-react <pr> --comment <id> --content +1
                                                     React to a PR comment (GraphQL node id or REST database id)
     $ daex prs github-snapshot --include-external-closed --history-page-limit 4
@@ -549,6 +567,8 @@ Pull requests
     $ daex prs stacks unstack --stack 8             Remove eligible pull requests from a GitHub stack
     $ daex prs link-chat --pr <ade-pr-id> --session <id>   Link a pull request to a chat
     $ daex prs unlink-chat --pr <ade-pr-id> --session <id>  Unlink a pull request from a chat (does not revive as fallback)
+    $ daex prs watch 12,13 --on merge [--base main] [--any] [--prompt "..."]
+                                             Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
     $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL
@@ -556,6 +576,7 @@ Pull requests
                                                       --pr takes a DAEX PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
     $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
+    $ daex prs labels remove <pr> bug,ui           Remove only these labels (alias rm)
     $ daex prs labels set <pr> ready-to-merge       Replace every label
     $ daex prs assignees <pr> --add alice --remove bob
                                                     Add or remove assignees; anyone not named is kept
@@ -571,6 +592,10 @@ Shell sessions
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
+    $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
+    $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
+                                                    On Windows use these for a command with double quotes or
+                                                    several lines: an argument loses both.
     $ daex new chat --mode cli --lane <lane> --provider codex --model openai/gpt-5.6-sol --permission-mode edit --prompt "fix tests"
     $ daex shell start-cli codex --lane <lane> --model openai/gpt-5.6-sol --permission-mode edit
     $ daex shell start-cli claude --lane <lane> --model claude-opus-5-5 --reasoning-effort ultracode --prompt "fix tests"
@@ -590,8 +615,15 @@ Shell sessions
     $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
     $ daex shell clean --machine <name>              Delete your code there and everything it held
-    $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
+    $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
+                                                    Unpushed work stays (exit 1) unless --force. The id
+                                                    is workCopy.laneId in that chat's --machine answers.
+    $ daex shell start --machine <name> --clone --wait -- npm test  Reuse or clone this GitHub or DAEX private repo
+                                                    Add --clone-dir <path> for a parent on that machine (default ~/Projects unless configured).
     $ daex shell start --machine <name> --no-code --wait -- nvidia-smi  No code needed: an empty folder there, removed after
+    $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
+                                                    -c takes one line with shell syntax; that machine's own shell
+                                                    runs it (PowerShell on Windows). It works with your code too.
   --code synced (the default) makes your code there match this checkout before
   the command runs. Each call opens a new shell there and syncs again, so put
   all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
@@ -632,6 +664,9 @@ Attached terminal
     $ daex terminal write --terminal <session-id> --data "y" --submit
                                                     Type y and press Enter
     $ daex terminal write --terminal <session-id> --submit  Press Enter
+    $ daex terminal show [<id>]                     Open this chat's terminal pane or a specific tab
+    $ daex terminal stop <id>                       Send SIGTERM (kill sends SIGKILL)
+    $ daex terminal dispose <id>                    Close the terminal (also accepts --pty <id> or the close alias)
     $ daex terminal signal --terminal <session-id> --signal SIGINT
 
   terminal write types --data as keys. It reads \n, \r (Enter in a TUI), \t,
@@ -669,6 +704,7 @@ Work chats
 
     $ daex chat list --lane <lane> --text           List chat sessions (archived chats hidden)
     $ daex chat list --include-archived --text      Also list archived chats ('daex archive list' for all archived items)
+    $ daex chat list --limit 10 --text              Ten most recently active chats or CLI sessions (also works with --personal)
     $ daex chat list --personal --text              List machine personal chats (no project required)
     $ daex chat list --machine "Mac mini" --text    Chats on another machine on your account (this repo's checkout there)
     $ daex chat list --all-machines --text          Every machine in one table, with a machine column
@@ -676,7 +712,8 @@ Work chats
                                                     Start a child on another machine; it wakes you when done.
                                                     Without --lane it starts in the project's main checkout there.
                                                     --project <name|path|id> picks the project there, --clone
-                                                    sets a missing GitHub repo up, "a,b" starts one per machine.
+                                                    sets up a missing GitHub or DAEX private repo in its default Projects folder.
+                                                    --clone-dir <path> chooses the parent there. "a,b" starts one per machine.
     $ daex chat actions --personal --text            List machine personal-chat actions
     $ daex chat action --personal models --input-json '{"provider":"codex"}'
     $ daex chat list --include-automation --text
@@ -751,6 +788,8 @@ Work chats
                                                     (--session <subagent>), never one the user raised.
                                                     Clear it when you asked and then kept working anyway, so the
                                                     row stops saying "Needs you" about a question nobody is on.
+    $ daex chat delete <id> --dry-run             Preview deletion without changing the chat. A delete
+                                                    takes the chat's subagents too, at every depth
     $ daex chat deleted list --text                 Recently deleted chats this machine can still reopen (--query <text>)
     $ daex chat deleted reopen <id> [--lane <lane>]  Reopen one with its history; a chat whose lane is gone needs --lane
                                                     A deleted CLI session (AGENT "claude CLI") relaunches in its lane,
@@ -831,14 +870,16 @@ Work chats
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --note "focus on tests"
                                                     Start a new chat with an extra handoff note
     $ daex chat handoff <session> --model openai/gpt-5.6-sol --target-lane <lane-id>
-                                                    Brief handoff into a different lane (same project)
+                                                    Brief handoff into a different lane (same project; accepts --through-turn too;
+                                                    neither flag works with --to)
     $ daex chat handoff <session> --to "Mac mini" --model anthropic/claude-opus-5 --prompt "run the UI tests next"
                                                     Move the chat to another machine on your account (brief by
                                                     default; --fork carries full history). --to names the
                                                     DESTINATION; the chat moves from here. Without --model it
                                                     keeps the chat's own model. Add --effort,
                                                     --permissions, --include-changes (bring uncommitted and unpushed
-                                                    work), --clone (set the repo up there), --when-turn-ends (queue
+                                                    work), --clone (set the repo up there), --clone-dir <path> (copy now
+                                                    under that parent before asking to move), --when-turn-ends (queue
                                                     it; a newer user message cancels it). Moving your own chat or a
                                                     descendant you started needs no approval at any permission level;
                                                     another chat always needs the person's approval. The moved chat
@@ -863,8 +904,8 @@ Work chats
                                                     --brief). --all includes CLIs.
     $ daex chat move --status <batch-id>             Show batch progress and per-item state
     $ daex chat move --retry <batch-id>              Resume remaining batch items
-    $ daex chat fork <session> --model openai/gpt-5.6-sol
-                                                    Carry this conversation into a new chat (same provider)
+    $ daex chat fork <session> --model openai/gpt-5.6-sol [--target-lane <lane-id>]
+                                                    Carry this conversation into a new chat (same or different provider/lane)
     $ daex chat fork <cli-session> [--model <model>]  A CLI session (Claude Code, Codex, …) forks into a new chat from its
                                                     own conversation file; without --model it keeps the CLI's model.
                                                     handoff <cli-session> sends a brief instead (its terminal output when
@@ -879,6 +920,11 @@ Work chats
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+                                   [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
+                                                    Wake once via relay. webhook returns a private, single-use URL.
+    $ daex chat events-list                         Supported one-time events
+    $ daex chat event-waits [--history | --cancel <id>]   Inspect or cancel this chat's waits
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
                                                     Wake a chat later; also list, cancel, status, pause, resume
                                                     (daex chat scheduled-work --help)
@@ -964,13 +1010,14 @@ Work chats
     reasoning tiers and fast-mode support.
 
   Handoff notes:
-    fork stays on the source provider and in the source lane; brief summarizes
-    the chat, can switch provider, and accepts --target-lane.
-    Claude, Codex, OpenCode, and Droid fork through the provider's own fork.
-    Cursor has no fork surface, so DAEX forks it by replaying this conversation
-    into a fresh Cursor agent instead of copying a provider thread; the oldest
-    turns drop if the transcript exceeds the target model's context window or
-    provider input limit.
+    Both brief and fork accept --target-lane (any active lane in the project)
+    and --through-turn (cut off later turns on a chat), on this computer only;
+    a move with --to refuses both.
+    Same-provider, same-lane forks use the provider's own native fork where
+    available; switching provider or lane replays the transcript onto a fresh
+    thread in the target lane's worktree, dropping oldest turns only if the
+    transcript exceeds the replay budget (a share of the target model's context
+    window) or the provider input limit.
 
   Personal chats attach to the machine-owned DAEX brain and never register a
   project. They work with a desktopless brain and through the same
@@ -1000,6 +1047,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1040,7 +1090,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -1073,7 +1123,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -1097,6 +1147,7 @@ Agent-focused command-line interface for DAEX.
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -1170,7 +1221,7 @@ Linear workflows
     $ daex linear picker-data --text                Workflow states and users (for set-state and assign)
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
-    $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+    $ daex linear comment ENG-431 "Done"            Comment on a specific issue (--body-file <path|-> for longer text)
       An issue synced to GitHub mirrors comments there (`linear issue` shows
       `github sync`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
@@ -1241,6 +1292,9 @@ Linear workflows
 ## daex automations --help
 Automations
 
+  Agents: create one only when the person asks for it. A saved automation runs
+  without asking and can start cloud computers.
+
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
     $ daex automations create --from-file <path>    Create from YAML (also accepts --stdin)
@@ -1286,7 +1340,7 @@ Automations
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]
                                                      One delivery: the prompt the agent got, headers, body
-    $ daex automations webhook test <wh-id> [--body <json>]
+    $ daex automations webhook test <wh-id> [--body <json> | --body-file <path|->]
                                                      Ring the URL like the real service (signed)
     $ daex automations webhook replay <whd-id>       Run a logged delivery again
     $ daex automations webhook url|rotate|retire <wh-id>
@@ -1332,6 +1386,9 @@ Agent-focused command-line interface for DAEX.
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a DAEX Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed DAEX desktop app
@@ -1372,7 +1429,7 @@ Agent-focused command-line interface for DAEX.
                                                     DAEX MCP: let AI apps (claude.ai, ChatGPT, Cursor) use this machine
     $ daex prs list | create | show | checks         Manage PRs and their GitHub state
     $ daex shell start | write | resize | close     Launch and control tracked shell sessions
-    $ daex terminal list | resume | read | write | signal
+    $ daex terminal list | show | resume | read | write | signal | stop | kill | dispose
                                                     Control an attached session terminal
     $ daex history list | show | commits | export    Inspect DAEX operation timeline and lane commits
     $ daex chat list | create | send | ask | note | interrupt
@@ -1405,7 +1462,7 @@ Agent-focused command-line interface for DAEX.
     $ daex browser attach | detach                 The user's own browser, only when they ask
     $ daex work-tools state | actions              Read the desktop Work tools pane for a lane
     $ daex scene preview <file> --text             Check a ```scene before putting it in a reply
-    $ daex ui show apple | floating-apple | browser | proof | mac-desktop | floating-mac-desktop
+    $ daex ui show apple | floating-apple | browser | terminal | proof | mac-desktop | floating-mac-desktop
         | app-control | floating-app-control | android | floating-android
                                                     Show a surface of this chat to the user
     $ daex usage limits --text                      What's left of each subscription, per account
@@ -1429,6 +1486,7 @@ Agent-focused command-line interface for DAEX.
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -1509,8 +1567,9 @@ Proof and computer use
     $ daex proof list --text                        List captured artifacts
     $ daex proof capture --caption "Done"           Capture the lane's Mac Desktop display
     $ daex proof capture --real-screen --caption "Done"  Capture the whole real screen
-    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" Attach an existing image/video
+    $ daex proof attach "$TMPDIR/proof.png" --caption "Done" [--reuse] Attach an existing image/video (--reuse returns existing authorized cite on duplicate)
     $ daex proof publish --pr 12 <id> <id>          Post chosen proof to a PR as one comment (gh 2.99+)
+                                                    --note "…" or --note-file <path|-> adds text above it
     $ daex proof publish --pr 12 --replace <id>     Same, and delete your earlier DAEX proof comments on it
     $ daex proof publish --pr 12 --in-body          Upload the proof the PR text cites, in place (gh 2.99+)
     $ daex proof step "Open the settings page"      Caption the next part of every recording running on this lane (60 chars max)
@@ -1531,7 +1590,14 @@ Proof and computer use
 
   Where proof files may live
 
-  Attach/ingest only import from these roots: the project root, the lane
+  An image or video anywhere else on this computer (~/Desktop, ~/Downloads,
+  another drive) can be attached by its path: `attach` checks its contents
+  and copies it in. Links, network shares, files over 512 MiB, and folders that
+  hold credentials or agent data (.ssh, .aws, .env*, .ade, .daex, .claude,
+  .codex, …) are refused. Logs, archives and other files are not taken from
+  outside the workspace.
+
+  Otherwise attach/ingest only import from these roots: the project root, the lane
   worktree, .ade/artifacts, .ade/cache, .ade/tmp, the OS temp directory
   (`$TMPDIR` on macOS/Linux — under /var/folders on macOS; `%TEMP%` on
   Windows), the conventional `/tmp` (`/private/tmp` on macOS; not a root on
@@ -1539,8 +1605,8 @@ Proof and computer use
 
   `.ade/secrets` is denied even though it sits under the project root, and the
   check resolves symlinks on both sides — a link pointing into it is refused
-  too. Anywhere else (~/Desktop, ~/Downloads) is rejected: copy the file into
-  one of the roots above and retry.
+  too. `ingest` rejects any other path, and so does `attach --machine`:
+  copy the file into one of the roots above and retry.
 
   Which directory the call claims
 
@@ -1555,17 +1621,100 @@ Proof and computer use
   filed and, with --text, end with a line like
   `Attached 1 artifact to lane <id> / chat <id> (<title>)`. Anything else is a
   failure: they exit non-zero and print `daex: proof attach failed — <reason>`.
-  Pass --no-verify to skip the re-read.
+  Pass --no-verify to skip the re-read. With --json, cite is one string (the
+  first citation, or null) and cites lists them all; a --reuse and a
+  PROOF_DUPLICATE answer carry the same two fields.
 
   Attaching a file that is already proof
 
   DAEX hashes every proof file. An attach whose bytes match earlier proof in
-  this project (a renamed copy included) fails with PROOF_DUPLICATE and names
-  the earlier proof with its cite: line. To show a shot DAEX already filed
-  (every "apple screenshot" is), paste that cite: line. Otherwise record a
-  new one, or report that recording failed.
+  this project (a renamed copy included) fails with PROOF_DUPLICATE. When you
+  can read the earlier proof, --text prints its cite: line on stdout, and
+  passing --reuse exits 0 with that existing citation (unauthorized cross-chat
+  or cross-lane duplicates still fail). Otherwise record fresh proof here.
+  Coordinators can review and publish their spawned subagents' proof across lanes.
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
+
+## daex scene --help
+Scenes
+
+  Render a ```scene the way a chat will, before you put it in a reply: the
+  same document, SDK, policy and sandbox. Prints the path of a PNG of the drawn scene (read it to check
+  the layout) and every problem found: script errors, blocked requests, a
+  scene that never settles, and source mistakes the policy turns into blanks.
+  Needs a live DAEX brain. Without the desktop app, the brain uses
+  headless Chromium. Set DAEX_CHROMIUM_PATH on the brain host to select it.
+
+    $ daex scene guide                                 The short rules for writing a scene (read this first)
+    $ daex scene preview /tmp/chart.html --text        Preview a scene file
+    $ daex scene preview /tmp/chart.html --theme light  In the light theme
+    $ daex scene preview /tmp/chart.html --width 980   At another frame width (default 720)
+    $ daex scene preview /tmp/chart.html --out /tmp/scene.png  Write PNG to a chosen path instead of the shared cache
+    $ daex scene preview /tmp/chart.html --no-cache    Check the scene without writing a PNG to the shared cache
+    $ cat draft.md | daex scene preview - --text        A fence or a body on stdin
+
+## daex secrets --help
+DAEX secrets
+
+  A project's secrets live in Passwords & Secrets, encrypted on the person's
+  account and synced to every computer they sign in to: the secrets for every
+  project, then this project's own over them. A secret saved with
+  --storage device stays on this computer only. List output never reveals
+  values and shows where each secret lives.
+
+  Agents use secrets, they never read them: `daex secrets exec` runs a command
+  with the project's secrets in its environment, on this computer, and prints
+  its output with every value masked (also in base64 and URL-encoded form;
+  values under 8 characters are not masked, and it says which). `get` and
+  `copy` are the person's (or an app the person gave full DAEX MCP access);
+  export is in the
+  DAEX desktop app (Settings › Passwords & Secrets).
+  --env NAME (repeatable or A,B) passes only those; any other option before
+  `--` is refused. --timeout is in minutes: 25 and 25m are the same, and 90s
+  or 1h work too (default 10m, at most 60m). --cwd <dir> runs it there
+  (inside this project or a lane only). --raw prints just its masked stdout
+  (stderr to stderr), no JSON. On Windows, sh and bash run in Git Bash.
+  The command inherits the brain's environment and reconstructed PATH.
+  Caller shell exports stay local. Set non-secret overrides in a wrapper,
+  for example daex secrets exec -- sh -c 'MODE=preview npm run deploy'.
+  It exits with the command's own exit code (124 if it timed out).
+
+    $ daex secrets list --text                      List secret names and metadata
+    $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
+    $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
+    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
+                                                    Automatic for regular files or a standalone - in the command
+    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
+    $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
+    $ daex secrets set TOKEN --value local --storage device  This computer only
+    $ printf %s "$TOKEN" | daex secrets set TOKEN --stdin
+    $ daex secrets set TOKEN --value-file token.txt
+    $ daex secrets delete STRIPE_API_KEY            Delete a secret
+    $ daex secrets copy --from owner/other-repo     Copy another project's own secrets here, in one go (the person's;
+                                                    an agent's shell is refused)
+    $ daex secrets copy --from /path/to/other --names STRIPE_API_KEY,SENTRY_DSN --overwrite
+      A name this project already has is skipped (and listed) unless --overwrite.
+      Values never print. --machine <name>: both projects on that machine.
+
+  Asking the person for a secret (agents: use this, never ask them to paste a
+  secret into chat). The chat shows a private card; the value is saved to this
+  project's secrets (Passwords & Secrets) and only the outcome comes back —
+  never the value:
+
+    $ daex secrets request GITHUB_WEBHOOK_SECRET --reason "Signs GitHub deliveries to your triage webhook" --generate
+      --generate offers a strong random value first; --timeout 30m (default)
+      Prints {name, saved: true} | {name, saved: false, kept: true} | {name, saved: false, declined: true}
+
+    $ daex secrets request CLOUDFLARE_API_TOKEN --reason "Deploys the worker with wrangler" --delivery file --request-id cf-deploy
+      For a token a shell CLI needs once, not kept in DAEX. The person picks
+      "Temporary private file" or "Save to Passwords & Secrets" (your --delivery is the
+      default). A file answer prints {name, saved: true, delivery: "file",
+      file, expiresAt}: an owner-only file on this chat's machine. Read it only
+      inside a command: CLOUDFLARE_API_TOKEN="$(cat <file>)" wrangler deploy.
+      Your commands can read it, so never print it. Deleted when the chat is
+      archived or deleted, or after --ttl (24h, the maximum). Re-running with
+      the same --request-id returns the same file without asking again.
 
 ## daex apple --help
 Apple Development
@@ -1576,6 +1725,7 @@ Apple Development
     $ daex apple launch --here                   Use this Mac once without changing the chat default
     $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
     $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+    $ daex apple launch --watch-on-phone         Also post a card that streams this simulator to DAEX Mobile
 
   Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
     $ daex apple extend --minutes 5 --machine cloud
@@ -1633,8 +1783,8 @@ Apple Development
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes)
-    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex apple snapshot --text                 Capture selectable UI context (--diff for compact changes, --full for full)
+    $ daex apple batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex apple do "<goal>" --text              Run a bounded reflex goal on the simulator
     $ daex apple scroll-to --label "<text>" --text Scroll an offscreen element into view
     $ daex apple inspector --text                Show current inspector data
@@ -1702,6 +1852,7 @@ Apple Development
     $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
+    $ daex apple record-status --text            Check the active recording and its mode
     $ daex apple record-start --text             Start a manual recording
     $ daex apple record-stop --keep --text       Stop and keep (or --discard)
     $ daex apple record-list --text              List recordings for this lane
@@ -1980,7 +2131,7 @@ Android Emulator
   Read the screen and act on elements:
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
                                                    (--fresh reads again; --diff for compact changes; kept 5 s)
-    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (tap, drag/points, type, key)
+    $ daex android batch --steps '[...]' --text    Guarded multi-step batch (click/tap, fill, type, press, drag/path, scroll, wait, settle)
     $ daex android do "<goal>" --text              Run a bounded reflex goal on the emulator
     $ daex android scroll-to --text "Item" --text  Scroll an offscreen element into view
     $ daex android find-element --label "Sign in" --text
@@ -2254,7 +2405,9 @@ DAEX devices
 
   The list reads only: it starts and copies nothing. Each row says what the
   device is, its state (off, on, in use by a chat) and what it needs first
-  ("Android SDK missing there", "repository missing there: --clone").
+  (such as a missing Android SDK or repository).
+  For a missing GitHub or DAEX private repo, add --clone to the build command.
+  Use --clone-dir <path> to pick a parent on that computer instead of its default Projects folder.
   A machine that did not answer is a row saying so. A machine that cannot run
   a kind is not listed for it (iPhone simulators run on a Mac).
 
@@ -2584,6 +2737,7 @@ DAEX browser
     --include-ended, --all
                          Include ended browser sessions in browser sessions output.
     --timeout-ms <n>     Wait timeout for browser wait/fill/click readiness.
+    --visible            For browser wait: wait for visual visibility only (allows pointer-events: none and disabled targets).
     --network-idle       Alias for browser wait --load-state network-idle.
     --network-idle-ms <n>
                          Quiet window required for network-idle wait (default 500).

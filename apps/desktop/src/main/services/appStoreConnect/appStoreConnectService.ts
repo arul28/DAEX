@@ -1,5 +1,6 @@
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
+  APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY,
   APP_STORE_CONNECT_MAX_VAULT_VALUE_CHARS,
   APP_STORE_CONNECT_OFF_HERE,
   APP_STORE_CONNECT_PENDING_DEVICE_KEY,
@@ -19,6 +20,7 @@ import {
   mergeAppStoreConnectVaultParts,
   normalizeAppStoreConnectProjectKey,
   normalizeAppStoreConnectTeamId,
+  type AppStoreConnectLocalWebSessionStatus,
   type AppStoreConnectPendingKeySummary,
   type AppStoreConnectStatus,
   type AppStoreConnectTeamCredential,
@@ -39,9 +41,11 @@ import {
   checkAscCredential,
   findAppStoreConnectRawVaultRow,
   findAppStoreConnectVaultRow,
+  readAllowLocalAscLogin,
   readAppStoreConnectBundleHere,
   readDeviceAppStoreConnectBundle,
   readDeviceAppStoreConnectBundleStrict,
+  readLocalAscWebSessionStatus,
   reclaimStaleAscTempDirs,
   runAscReadJson,
   type AppStoreConnectVaultReader,
@@ -50,7 +54,7 @@ import {
   type AscCheckResult,
 } from "./ascProcess";
 import { createAppStoreConnectOverview } from "./appStoreConnectOverview";
-import { lookupAscAppRecord, type AscAppRecordLookup } from "./ascAppRecordLookup";
+import { lookupAscAppRecord, type AscAppRecordLookup, type AscSigningQuestion } from "./ascAppRecordLookup";
 import { createAppleIdSignInManager, type AscWebRunner, type PendingAppleIdKey } from "./appleIdSignIn";
 import { BRAND } from "../../../shared/brand";
 
@@ -128,6 +132,8 @@ export type AppStoreConnectServiceDeps = {
   resolveBinaryPath?: () => Promise<string>;
   /** Override `asc web` subprocess runner (mainly for tests). */
   webRunner?: AscWebRunner;
+  /** Override local Apple web-session status probe (mainly for tests). */
+  readLocalWebSession?: () => Promise<AppStoreConnectLocalWebSessionStatus>;
   /** Start fetching DAEX's `asc` ahead of a check. Defaults to the pinned tools cache. */
   prepare?: () => void;
   now?: () => Date;
@@ -184,6 +190,8 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   const prepare = deps.prepare ?? (() => beginPinnedToolDownload(ASC_TOOL));
   const now = deps.now ?? (() => new Date());
   let lastAppsCount: { keyId: string; count: number } | null = null;
+  let cachedLocalWebSession: { atMs: number; status: AppStoreConnectLocalWebSessionStatus } | null = null;
+  const LOCAL_WEB_SESSION_CACHE_TTL_MS = 30_000;
   // Best-effort startup reclamation of abandoned temp directories from crashed runs.
   void reclaimStaleAscTempDirs({ warn });
 
@@ -218,7 +226,8 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     const store = deps.device();
     const device = maintenance ? store : store?.getSettledSync ? { getSync: store.getSettledSync.bind(store) } : null;
     const here = readAppStoreConnectBundleHere({ vault, device, row, rawRow, teamsRow, warn });
-    return { vault, accountUserId, row, rawRow, teamsRow, rawTeamsRow, here };
+    const allowLocalAscLogin = readAllowLocalAscLogin(device, warn);
+    return { vault, accountUserId, row, rawRow, teamsRow, rawTeamsRow, here, allowLocalAscLogin };
   };
 
   /**
@@ -420,12 +429,13 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       migrateLegacyCombinedIfNeeded(snapshot);
       pruneMigratedDeviceCopyIfConfirmed(snapshot);
     }
-    const { vault, row, here } = snapshot;
+    const { vault, row, here, allowLocalAscLogin } = snapshot;
     const pendingKeys = maintenance ? reconcileAndListPendingKeySummaries(snapshot) : [];
     const base = {
       storageNote: !vault ? SIGNED_OUT_NOTE : here.state === "ready" && here.storage === "device" ? DEVICE_WHILE_SIGNED_IN_NOTE : null,
       where: row?.where ? normalizeWhereScope(row.where) : null,
       canChooseComputers: Boolean(vault?.setWhere),
+      allowLocalAscLogin,
       ...(pendingKeys.length > 0 ? { pendingKeys } : {}),
     };
     if (here.state === "ready") {
@@ -1192,15 +1202,19 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
      * Read-only: is there an App Store Connect app for this bundle ID on the
      * team? Two GETs, nothing created. Not connected here answers `unchecked`.
      */
-    lookupAppRecord: async (input: { bundleId: string; teamId?: string | null }): Promise<AscAppRecordLookup> => {
+    lookupAppRecord: async (input: { bundleId: string; teamId?: string | null } & AscSigningQuestion): Promise<AscAppRecordLookup> => {
       const { here } = readHere(false);
       if (here.state !== "ready") return { state: "unchecked", reason: "App Store Connect is not connected here", keyRefused: false };
       const requested = input.teamId ? normalizeAppStoreConnectTeamId(input.teamId) : null;
-      const team = (requested ? here.bundle.teams.find((t) => t.id === requested) : null)
-        ?? here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId)
-        ?? here.bundle.teams[0];
+      // A named team that isn't here is not answered by another team's key.
+      const team = requested ? here.bundle.teams.find((t) => t.id === requested)
+        : here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId) ?? here.bundle.teams[0];
+      if (!team && requested) return { state: "unchecked", reason: "that App Store Connect team is not connected here", keyRefused: false };
       if (!team) return { state: "unchecked", reason: "no App Store Connect team is connected", keyRefused: false };
-      return await lookupAscAppRecord(team, input.bundleId);
+      return await lookupAscAppRecord(team, input.bundleId, {
+        developerTeam: input.developerTeam,
+        appGroupBundleIds: input.appGroupBundleIds,
+      });
     },
 
     /**
@@ -1215,6 +1229,75 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     setDefaultTeam,
     removeTeam,
     setProjectTeam,
+
+    /**
+     * User-only, machine-local toggle (default OFF): allows `daex asc` to use
+     * this computer's local `asc` login, OS Keychain, and Apple web sessions.
+     * Guarded as user-only + this-desktop-only in `actionPolicy.ts` / `adeActionAccess.ts`.
+     */
+    setAllowLocalAscLogin: (rawArgs?: unknown): AppStoreConnectStatus => {
+      const args = asRecord(rawArgs);
+      const enabled = args.enabled === true;
+      const device = deps.device();
+      if (!device) throw new AppStoreConnectError(`${BRAND.NAME} cannot save local settings on this computer.`);
+      if (device.updateSync) {
+        device.updateSync((values) => {
+          if (enabled) values[APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY] = "1";
+          else delete values[APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY];
+        });
+      } else if (enabled) {
+        device.setSync(APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY, "1");
+      } else {
+        try {
+          device.deleteSync(APP_STORE_CONNECT_LOCAL_LOGIN_DEVICE_KEY);
+        } catch (error) {
+          warn("app_store_connect.local_login_delete_failed", { message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      cachedLocalWebSession = null;
+      deps.logger?.info("app_store_connect.local_login_updated", { enabled });
+      return getStatus();
+    },
+
+    /**
+     * Read-only probe of this computer's cached Apple web session (`asc web auth status`).
+     * Strictly returns `null` unless the user has opted into `allowLocalAscLogin === true`.
+     */
+    getLocalWebSessionStatus: async (rawArgs?: unknown): Promise<AppStoreConnectLocalWebSessionStatus | null> => {
+      const args = asRecord(rawArgs);
+      const fresh = args.fresh === true;
+      if (!readAllowLocalAscLogin(deps.device(), warn)) {
+        cachedLocalWebSession = null;
+        return null;
+      }
+      const nowMs = now().getTime();
+      if (!fresh && cachedLocalWebSession && nowMs - cachedLocalWebSession.atMs < LOCAL_WEB_SESSION_CACHE_TTL_MS) {
+        return cachedLocalWebSession.status;
+      }
+      try {
+        const status = deps.readLocalWebSession
+          ? await deps.readLocalWebSession()
+          : await readLocalAscWebSessionStatus({
+              binaryPath: await resolveBinaryPath(),
+              warn,
+              now,
+            });
+        cachedLocalWebSession = { atMs: now().getTime(), status };
+        return status;
+      } catch (error) {
+        warn("app_store_connect.local_web_session_check_failed", { message: error instanceof Error ? error.message : String(error) });
+        return {
+          state: "unknown",
+          authenticated: false,
+          expiresAt: null,
+          lastUsed: null,
+          autoSignIn: false,
+          autoSignInPausedUntil: null,
+          summary: "Could not check local Apple web session status.",
+          checkedAt: now().toISOString(),
+        };
+      }
+    },
 
     // Local-only 1-click Apple ID sign-in lifecycle
     appleIdStart: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {

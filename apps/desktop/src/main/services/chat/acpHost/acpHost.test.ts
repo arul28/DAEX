@@ -248,7 +248,6 @@ describe("dialect capability declarations", () => {
 // Spawn plans
 // ─────────────────────────────────────────────────────────────────────────────
 
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Handshake and lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
@@ -318,7 +317,7 @@ describe("handshake", () => {
     connection.dispose("test finished");
   });
 
-  it("rejects every pending request when the process exits", async () => {
+  it.each([false, true])("identifies why an in-flight ACP request closed (intentional=%s)", async (intentional) => {
     const agent = createMockAcpAgent();
     const connection = createAcpConnection({
       dialect: qwenDialect,
@@ -331,8 +330,9 @@ describe("handshake", () => {
     agent.on(ACP_METHOD.sessionList, () => new Promise<never>(() => undefined));
     const pending = connection.request(ACP_METHOD.sessionList);
     await agent.waitForMethod(ACP_METHOD.sessionList);
-    agent.exit(1);
-    await withDeadline("rejection", expect(pending).rejects.toThrow(/closed/i));
+    if (intentional) connection.dispose("lane deleting", { immediate: true });
+    else agent.exit(1);
+    await withDeadline("rejection", expect(pending).rejects.toMatchObject({ name: "AcpConnectionClosedError", intentional }));
   });
 
   it("answers an agent request the client never advertised, instead of hanging", async () => {
@@ -526,11 +526,19 @@ describe("session entry policy", () => {
     });
   });
 
-
-
-
-
-
+  it("opens a stored session on a fresh process when the agent hangs, and leaves the other chat on the first one alone", async () => {
+    const agents: MockAcpAgent[] = [];
+    const spawnOverride = () => {
+      const hangs = agents.push(createMockAcpAgent()) === 1;
+      agents.at(-1)!.on(ACP_METHOD.sessionNew, respondWithSession("other-chat"));
+      agents.at(-1)!.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
+      return agents.at(-1)!.child;
+    };
+    const harness = makeHarness({ ...acpDialectFor("antigravity"), sessionOpenTriesMs: [20, 5_000] });
+    await withDeadline("other chat", harness.open({ spawnOverride }));
+    expect(await withDeadline("open", harness.open({ existingSessionId: "kept-session", spawnOverride }))).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
+    expect([agents.length, harness.exits.length]).toEqual([2, 0]);
+  });
 
   it("sends the grok auto-mode neutralizer after session/new, not before", async () => {
     const harness = makeHarness(grokDialect);
@@ -1155,6 +1163,23 @@ describe("tool call translation", () => {
     expect(events.some((event) => event.type === "tool_result")).toBe(true);
   });
 
+  it("says the agent took the prompt at its first update, while the turn still runs", async () => {
+    const harness = makeHarness(grokDialect);
+    let endTurn = (): void => undefined;
+    harness.agent.on(ACP_METHOD.sessionPrompt, async (_params, agent) => {
+      const ended = new Promise<void>((resolve) => { endTurn = resolve; });
+      agent.emitUpdate("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "On it" } });
+      await ended;
+      return { result: { stopReason: "end_turn" } };
+    });
+    const session = await withDeadline("open", harness.open());
+    const order: string[] = [];
+    await withDeadline("turn", session.prompt({
+      turnId: "t1", blocks: [textPromptBlock("go")], onTaken: () => { order.push("taken"); endTurn(); },
+    }).then(() => order.push("ended")));
+    expect(order).toEqual(["taken", "ended"]);
+  });
+
   it("keeps a tool call whose kind and status come from a newer schema", async () => {
     const harness = makeHarness(grokDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, (_params, agent) => {
@@ -1271,8 +1296,6 @@ describe("slash command advertisement", () => {
     expect(seen[1]).toHaveLength(2);
   });
 
-
-
   it("reports config options and mode changes through the typed callback", () => {
     const snapshots: Array<{ currentModeId: string | null; count: number }> = [];
     const translator = createAcpEventTranslator({
@@ -1346,8 +1369,6 @@ describe("session config", () => {
     // As the runtime sets it: the dialect's value, else the ladder word.
     expect(kimiDialect.nativeModeValue?.(acpWord) ?? acpWord).toBe(chatMode);
   });
-
-
 
 });
 
@@ -1845,7 +1866,6 @@ describe("unsupervised session invariant", () => {
     expect(notices(harness)).toHaveLength(0);
   });
 
-
   it("stays silent for a read-only turn, because reads never prompt anywhere", async () => {
     const harness = makeHarness(grokDialect);
     writingTurn(harness, "read");
@@ -2152,7 +2172,6 @@ describe("cancel", () => {
     expect(outcome.interrupted).toBe(true);
   });
 
-
   it("reports an uncancelled turn as not interrupted", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, () => ({ result: { stopReason: "end_turn" } }));
@@ -2324,7 +2343,6 @@ describe("close and eviction", () => {
     expect(harness.agent.methodsReceived().filter((method) => method === ACP_METHOD.sessionClose)).toHaveLength(1);
   });
 
-
 });
 
 describe("pooling", () => {
@@ -2348,6 +2366,17 @@ describe("pooling", () => {
         grokDialect.buildSpawnPlan({ binaryPath: "/bin/grok", cwd: "/lane", baseEnv: {}, modelId }),
       );
     expect(forModel("grok-4")).not.toBe(forModel("grok-4-fast"));
+  });
+
+  it("never shares a Grok process between Accept edits and Ask", () => {
+    // Grok 1.0.112 refuses `acceptEdits` off its daemon, so both spawn at
+    // `default`. Grok keeps the Accept edits grant in the process for a live
+    // session; a chat lowered to Ask must not rejoin that process.
+    const plan = (permissionMode: string) =>
+      grokDialect.buildSpawnPlan({ binaryPath: "/bin/grok", cwd: "/lane", baseEnv: {}, permissionMode });
+    expect(plan("auto-edit").args).toEqual(plan("default").args);
+    expect(hashPoolEnv(plan("auto-edit").env, grokDialect.poolEnvKeys))
+      .not.toBe(hashPoolEnv(plan("default").env, grokDialect.poolEnvKeys));
   });
 
   it("hashes only the declared environment keys", () => {
@@ -2628,48 +2657,63 @@ describe("MCP injection", () => {
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
   });
 
-  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX's own servers on 1.5.26+, leaving user servers lazy", async () => {
-    const harness = makeHarness(acpDialectFor("antigravity"), {
-      agentCapabilities: {
-        loadSession: true,
-        mcpCapabilities: { http: true },
-        _meta: { antigravity: { systemPrompt: { append: true } } },
-      },
-    });
+  it("keeps daex-cto out of Antigravity eagerMcpServers, deduplicates daex-apps, filters leases, and forwards nativeSkillDirs on resume/load", async () => {
+    const agyCaps = {
+      loadSession: true,
+      sessionCapabilities: { resume: {} },
+      mcpCapabilities: { http: true },
+      _meta: { antigravity: { systemPrompt: { append: true } } },
+    };
+    const harness = makeHarness(acpDialectFor("antigravity"), { agentCapabilities: agyCaps });
     await withDeadline(
       "open",
       harness.open({
         systemPromptAppend: "DAEX runtime note",
+        nativeSkillDirs: ["/tmp/daex-skills-shim"],
         mcpServers: [
           { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
           { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
         ],
-        daexHttpMcpLeases: [{
-          name: "daex-cto",
-          url: "http://127.0.0.1:43123/mcp",
-          headers: { Authorization: "Bearer tok-123" },
-          stdioBridgeCommand: "/opt/daex/bin/daex",
-        }],
+        daexHttpMcpLeases: [
+          { name: "daex-cto", url: "http://127.0.0.1:43123/mcp", headers: { Authorization: "Bearer tok-123" }, stdioBridgeCommand: "/opt/daex/bin/daex" },
+          { name: "daex-apps", url: "http://127.0.0.1:43124/mcp", headers: { Authorization: "Bearer tok-apps" }, stdioBridgeCommand: "/opt/daex/bin/daex" },
+        ],
       }),
     );
-    const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
-    const params = call?.params as { mcpServers: Array<Record<string, unknown>>; _meta?: Record<string, unknown> };
-    expect(params.mcpServers).toEqual([
-      { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
-      { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
-      {
-        type: "http",
-        name: "daex-cto",
-        url: "http://127.0.0.1:43123/mcp",
-        headers: [{ name: "Authorization", value: "Bearer tok-123" }],
-      },
-    ]);
-    expect(params._meta).toEqual({
-      antigravity: {
-        systemPrompt: { append: "DAEX runtime note" },
-        eagerMcpServers: ["daex-cto", "daex-apps"],
-      },
-    });
+    const params = harness.agent.received.find((e) => e.method === ACP_METHOD.sessionNew)?.params as {
+      mcpServers: Array<Record<string, unknown>>;
+      _meta?: Record<string, unknown>;
+      additionalDirectories?: string[];
+    };
+    expect(params.mcpServers.map((s) => s.name)).toEqual(["HIGGSFIELD", "daex-cto", "daex-apps"]);
+    expect(params.additionalDirectories).toEqual(["/tmp/daex-skills-shim"]);
+    expect(params._meta).toEqual({ antigravity: { systemPrompt: { append: "DAEX runtime note" }, eagerMcpServers: ["daex-apps"] } });
+
+    // Resume and load both carry additionalDirectories and omit eagerMcpServers when only daex-cto is attached.
+    for (const [mode, method, caps] of [
+      ["resume", ACP_METHOD.sessionResume, agyCaps],
+      ["load", ACP_METHOD.sessionLoad, { loadSession: true, mcpCapabilities: { http: true } }],
+    ] as const) {
+      const rejoin = makeHarness(acpDialectFor("antigravity"), { agentCapabilities: caps });
+      rejoin.agent.on(method, () => ({ result: { sessionId: `stored-${mode}` } }));
+      await withDeadline(mode, rejoin.open({
+        existingSessionId: `stored-${mode}`,
+        adeHasTranscript: true,
+        nativeSkillDirs: ["/tmp/daex-skills-shim"],
+        daexHttpMcpLeases: [{ name: "daex-cto", url: "http://127.0.0.1:43123/mcp", stdioBridgeCommand: "/opt/daex/bin/daex" }],
+      }));
+      const call = rejoin.agent.received.find((e) => e.method === method)?.params as { _meta?: unknown; additionalDirectories?: string[] };
+      expect(call.additionalDirectories).toEqual(["/tmp/daex-skills-shim"]);
+      expect(call._meta).toBeUndefined();
+    }
+
+    // Dialects without mcpInjection (devinCloud) filter out leases too.
+    const cloud = makeHarness(devinCloudDialect, { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } });
+    await withDeadline("cloud", cloud.open({
+      daexHttpMcpLeases: [{ name: "daex-cto", url: "http://127.0.0.1:43123/mcp", stdioBridgeCommand: "/opt/daex/bin/daex" }],
+    }));
+    const cloudCall = cloud.agent.received.find((e) => e.method === ACP_METHOD.sessionNew)?.params as { mcpServers: unknown[] };
+    expect(cloudCall.mcpServers).toEqual([]);
   });
 
   it("coalesces multi-hunk Antigravity 1.5.22+ edit_file diffs on the same path without dropping hunks", () => {

@@ -1,13 +1,12 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   CaretDown,
   Check,
-  CheckCircle,
   CircleNotch,
   FolderSimple,
   Plus,
-  GithubLogo,
 } from "@phosphor-icons/react";
 import {
   EXTERNAL_SESSION_PROVIDER_LABELS,
@@ -15,6 +14,7 @@ import {
   type OnboardingProjectCandidate,
   type OnboardingProjectDiscovery,
 } from "../../../shared/types";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { extractError, relativeWhen } from "../../lib/format";
@@ -23,12 +23,15 @@ import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { rememberFirstRunPreferredProject } from "../../lib/homePromptHandoff";
 import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImports";
 import { requestAddProject } from "../../state/addProjectRequest";
+import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
 import { useAppStore } from "../../state/appStore";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
+import { T3ImportEntry } from "./T3ImportEntry";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
-import { FirstRunGithubStrip, useFirstRunGithub, type FirstRunGithubStripHandle } from "./FirstRunGithubStrip";
+import { FirstRunAccountProjects, useFirstRunAccountProjects } from "./FirstRunAccountProjects";
+import { FirstRunGithubStrip, useFirstRunGithub } from "./FirstRunGithubStrip";
 import { accountInitials, useAccountStatus } from "../../lib/account";
 import type { AdeAccountStatus } from "../../../shared/types";
 import { firstRunAgents } from "./firstRunAgentModel";
@@ -36,7 +39,6 @@ import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import "./firstRunWelcome.css";
 import "./firstRunProjects.css";
-import "./firstRunDevices.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
 
@@ -50,8 +52,8 @@ import { BRAND } from "../../../shared/brand";
  *    import from (Claude Code, Codex, Cursor, OpenCode…) has worked in on this
  *    computer, already found and mostly ticked. Adding them adds them to
  *    Home's recent projects; the first open of each turns its worktrees into
- *    lanes. Each row with recent chats has its own "Import N chats?" pill:
- *    its box turns the import on or off, its count opens a picker of those
+ *    lanes. Each row with recent chats has its own "Add N chats":
+ *    the words turn the import on or off, the caret opens a picker of those
  *    chats (`FirstRunChatPicker`) to leave some out. The ones turned on bring
  *    their chats in on that first open (`useOnboardingChatImport`).
  *
@@ -161,14 +163,21 @@ export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
 
 /**
  * What setup added: every root, in the order shown. `fromGithub`: open Home's
- * Add project window next. `skipped`: the person left with nothing chosen
+ * Add project window next. `openAccountProject`: open that project next.
+ * `skipped`: the person left with nothing chosen
  * (Skip, or Continue with no project), which the funnel counts as a skip.
  */
-export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean; skipped?: boolean };
+export type FirstRunResult = {
+  rootPaths: string[];
+  fromGithub?: boolean;
+  /** A project of the account the person opened here. */
+  openAccountProject?: { id: string; name: string };
+  skipped?: boolean;
+};
 
 /**
  * Adds the chosen projects to this computer's recent projects and queues the
- * chats of the ones whose import pill is on for each one's next open, minus
+ * chats of the ones whose import is on for each one's next open, minus
  * the chats left out in the picker (`excludedByRoot`, `chatImportKey`s).
  * Projects already in ADE (`inAde`) are not added again; their chats can
  * still be queued.
@@ -200,16 +209,23 @@ export async function addFirstRunProjects(
  * top imported project pre-selected in the Project Picker (no abrupt project
  * jump). A replay over an open project keeps it open and adds the new ones as
  * tabs beside it, unopened. "Open from GitHub" goes to Home and its
- * Add project window instead.
+ * GitHub clone window instead, and an account project opens in its own tab.
  */
 export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
   if (result.fromGithub) {
     if (store.project) store.openNewTab();
-    requestAddProject();
+    requestAddProject("project-clone");
     return;
   }
   const first = result.rootPaths[0] ?? null;
+  if (result.openAccountProject) {
+    const { id, name } = result.openAccountProject;
+    if (first) rememberFirstRunPreferredProject(first);
+    // The store reports a tab that cannot open; there is nothing to undo here.
+    void store.openAdeCloudProject(adeCloudProjectForTabId(id, name)).catch(() => undefined);
+    return;
+  }
   if (options?.landOnHome || !store.project || store.showWelcome) {
     if (first) rememberFirstRunPreferredProject(first);
     if (options?.landOnHome && store.project && !store.showWelcome) {
@@ -235,7 +251,8 @@ export function FirstRunProjects({
 }) {
   const [discovery, setDiscovery] = useState<DiscoveryState>({ phase: "loading" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  /** Projects whose import pill is on: their recent chats come in on first open. */
+  const [t3Roots, setT3Roots] = useState<string[]>([]);
+  /** Projects whose import is on: their recent chats come in on first open. */
   const [importing, setImporting] = useState<Set<string>>(new Set());
   /** Per project whose import is on: the chats left out in its picker (`chatImportKey`s). */
   const [excluded, setExcluded] = useState<Map<string, Set<string>>>(new Map());
@@ -251,9 +268,6 @@ export function FirstRunProjects({
   const [discoveryRetry, setDiscoveryRetry] = useState(0);
   const { status: accountStatus } = useAccountStatus();
   const github = useFirstRunGithub({ signedUpWithGithub: accountStatus.provider === "github" });
-  const githubStripRef = useRef<FirstRunGithubStripHandle | null>(null);
-  /** "Open from GitHub" before GitHub is connected: the line that points up at Connect GitHub. */
-  const [githubCue, setGithubCue] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -285,7 +299,16 @@ export function FirstRunProjects({
     };
   }, [discoveryRetry]);
 
-  const projects = discovery.phase === "ready" ? discovery.projects : [];
+  const projects = useMemo(() => {
+    const discovered = discovery.phase === "ready" ? discovery.projects : [];
+    if (!t3Roots.length) return discovered;
+    const rows = discovered.map((p) => (t3Roots.some((root) => arePathsEqual(root, p.rootPath)) ? { ...p, inAde: true } : p));
+    for (const root of t3Roots) {
+      if (!rows.some((p) => arePathsEqual(p.rootPath, root))) rows.push({ ...folderCandidate(root), inAde: true });
+    }
+    return rows;
+  }, [discovery, t3Roots]);
+  const accountProjects = useFirstRunAccountProjects(projects);
   const machineName = discovery.phase === "ready" ? discovery.machineName : null;
   /** Projects setup can add; the rest are already in ADE. */
   const addable = useMemo(() => projects.filter((project) => !project.inAde), [projects]);
@@ -315,7 +338,7 @@ export function FirstRunProjects({
 
   /**
    * A project's import choice: `null` is off, a set is on with those chats
-   * left out (empty: all of them). The pill's box only ever says all or
+   * left out (empty: all of them). The words only ever say all or
    * nothing, so turning it on clears what the picker left out; the picker
    * narrows from there. Importing a new project's chats means adding the
    * project too.
@@ -403,21 +426,23 @@ export function FirstRunProjects({
     if (!target.inAde) setSelected((current) => new Set(current).add(target.rootPath));
   }, [discovery]);
 
-  const finish = useCallback(async (fromGithub = false) => {
-    const next = fromGithub ? { fromGithub } : {};
+  /** Adds what is chosen and closes setup. `next` is what opens after it. */
+  const finish = useCallback(async (next: Pick<FirstRunResult, "fromGithub" | "openAccountProject"> = {}) => {
     if (!chosen.length && !importingInAde.length) {
-      onDone({ rootPaths: [], ...next, ...(fromGithub ? {} : { skipped: true }) });
+      const opensSomething = Boolean(next.fromGithub || next.openAccountProject || t3Roots.length);
+      onDone({ rootPaths: t3Roots, ...next, ...(opensSomething ? {} : { skipped: true }) });
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      onDone({ ...(await addFirstRunProjects([...chosen, ...importingInAde], importing, excluded)), ...next });
+      const result = await addFirstRunProjects([...chosen, ...importingInAde], importing, excluded);
+      onDone({ ...result, rootPaths: [...t3Roots, ...result.rootPaths], ...next });
     } catch (cause) {
       setError({ message: extractError(cause), kind: "failure" });
       setBusy(false);
     }
-  }, [chosen, excluded, importing, importingInAde, onDone]);
+  }, [chosen, excluded, importing, importingInAde, onDone, t3Roots]);
 
   const chatTotal = [...chosen, ...importingInAde].reduce(
     (sum, project) => sum + (importing.has(project.rootPath)
@@ -425,43 +450,29 @@ export function FirstRunProjects({
       : 0),
     0,
   );
-  const laneTotal = chosen.reduce((sum, project) => sum + project.laneCount, 0);
   const hasWork = chosen.length > 0 || importingInAde.length > 0;
   const anyRecentChats = projects.some((project) => project.recentChatCount > 0);
-  // One purple button per card: Connect GitHub leads while GitHub is missing
-  // and nothing is picked; otherwise the bottom button does.
-  const githubLeads = github.state === "not_connected" && !hasWork;
-
-  // Before GitHub is connected there are no repositories to open: stay on
-  // this card and point at Connect GitHub instead of leaving setup.
-  const openFromGithub = useCallback(() => {
-    if (github.state === "not_connected") {
-      setGithubCue(true);
-      githubStripRef.current?.cue();
-      return;
-    }
-    void finish(true);
-  }, [finish, github.state]);
-  useEffect(() => {
-    if (github.state !== "not_connected") setGithubCue(false);
-  }, [github.state]);
 
   return (
-    <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
+    <div ref={cardRef} className="ade-glass-card ade-fr-projects ade-fr-choose" data-testid="first-run-projects">
       <header className="ade-fr-head ade-fr-project-head">
-        <span className="ade-glass-mark">
-          <AdeWordmark draggable={false} />
-        </span>
+        <AdeWordmark className="ade-fr-mark" alt={BRAND.NAME} draggable={false} />
         <div>
           <h1 className="ade-fr-title">Choose your projects</h1>
           <p className="ade-fr-sub">
-            Add projects from {machineName || "this computer"}.{anyRecentChats ? " Recent chats are optional." : ""}
+            Pick from {machineName || "this computer"}.{anyRecentChats ? " Recent chats can come too." : ""}
           </p>
         </div>
-        {accountStatus.signedIn ? <SignedInPill status={accountStatus} /> : null}
+        {accountStatus.signedIn ? <SignedInAs status={accountStatus} /> : null}
       </header>
 
-      <FirstRunGithubStrip ref={githubStripRef} github={github} primary={githubLeads} />
+      <FirstRunAccountProjects
+        projects={accountProjects}
+        disabled={busy}
+        onOpen={(project) => void finish({
+          openAccountProject: { id: project.id, name: project.displayName?.trim() || project.name },
+        })}
+      />
 
       <section className="ade-fr-list" aria-label="Projects found on this computer">
         <div className="ade-fr-list-head">
@@ -475,7 +486,12 @@ export function FirstRunProjects({
 
         <div className="ade-fr-rows" role="group" aria-label="Projects to add">
           {discovery.phase === "loading"
-            ? [0, 1, 2].map((index) => <div key={index} className="ade-fr-row ade-fr-row--skeleton" aria-hidden="true" />)
+            ? [0, 1, 2, 3, 4].map((index) => (
+                <div key={index} className="ade-fr-row ade-fr-row--skeleton" aria-hidden="true">
+                  <span className="ade-fr-check" />
+                  <span className="ade-fr-icon" data-letter="true" />
+                </div>
+              ))
             : projects.map((project, index) => (
                 <ProjectRow
                   key={project.rootPath}
@@ -518,22 +534,26 @@ export function FirstRunProjects({
           <button
             type="button"
             className="ade-fr-add"
-            onClick={openFromGithub}
-            disabled={busy || github.state === "loading"}
+            // A public URL works there without GitHub connected.
+            onClick={() => void finish({ fromGithub: true })}
+            disabled={busy}
           >
-            <GithubLogo size={14} />
+            <BrandMark brand="github" size={14} />
             Open from GitHub
           </button>
-          {githubCue ? (
-            <span className="ade-fr-github-cue" role="status">Connect GitHub above to browse your repos</span>
-          ) : null}
+          <T3ImportEntry onboarding disabled={busy}
+            onImported={(roots) => setT3Roots((previous) => [...new Set([...previous, ...roots])])} />
+        </div>
+        <div className="ade-fr-notes">
+          <FirstRunGithubStrip github={github} />
+          <p className="ade-fr-hint">A folder with no GitHub remote stays on this computer until you publish it.</p>
         </div>
       </section>
 
       {error ? (
         <Banner
           layout="inline"
-          style={{ marginTop: 14 }}
+          style={{ margin: "14px 0" }}
           model={{
             id: "first-run-projects-error",
             ...noticeKindModel(error.kind, error.kind === "failure" ? { surface: "first_run_projects" } : undefined),
@@ -544,39 +564,24 @@ export function FirstRunProjects({
       ) : null}
 
       <footer className="ade-fr-foot">
-        {/* Skip sits beside the primary only when that primary adds something. */}
         {hasWork ? (
           <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
             Skip for now
           </button>
         ) : null}
         <span className="ade-fr-summary" aria-live="polite">
-          {[
-            laneTotal ? pluralize(laneTotal, "lane", "lanes") : null,
-            chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
-          ].filter(Boolean).join(" · ") || null}
+          {chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null}
         </span>
-        {githubLeads ? (
-          <button
-            type="button"
-            className="ade-glass-secondary ade-fr-cta ade-fr-cta--quiet"
-            onClick={() => void finish()}
-            disabled={busy}
-          >
-            Continue to {BRAND.NAME}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="ade-glass-primary ade-fr-cta"
-            onClick={() => void finish()}
-            disabled={busy || discovery.phase === "loading"}
-          >
-            {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
-            {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
-            {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
-          </button>
-        )}
+        <button
+          type="button"
+          className="ade-glass-primary ade-fr-cta"
+          onClick={() => void finish()}
+          disabled={busy || discovery.phase === "loading"}
+        >
+          {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
+          {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
+          {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
+        </button>
       </footer>
 
     </div>
@@ -584,12 +589,13 @@ export function FirstRunProjects({
 }
 
 /**
- * Who is signed in, at the top right of "Choose your projects": the avatar
- * (or initials), the name or email, and a green check.
+ * Who is signed in, at the top right of "Choose your projects": the name or
+ * email and the avatar (or initials).
  */
-function SignedInPill({ status }: { status: AdeAccountStatus }) {
+function SignedInAs({ status }: { status: AdeAccountStatus }) {
   // The URL that failed to load, so a new picture is tried again.
   const [failedImage, setFailedImage] = useState<string | null>(null);
+  if (useStreamerMode()) return <span className="ade-fr-account">Signed in</span>;
   const label = status.name?.trim() || status.email?.trim() || "Signed in";
   const image = status.imageUrl && status.imageUrl !== failedImage ? status.imageUrl : null;
   return (
@@ -598,6 +604,7 @@ function SignedInPill({ status }: { status: AdeAccountStatus }) {
       data-testid="first-run-account"
       title={status.email ? `Signed in as ${status.email}` : "Signed in"}
     >
+      <span className="ade-fr-account-name">{label}</span>
       <span className="ade-fr-account-avatar" aria-hidden="true">
         {image ? (
           <img src={image} alt="" draggable={false} referrerPolicy="no-referrer" onError={() => setFailedImage(image)} />
@@ -605,8 +612,6 @@ function SignedInPill({ status }: { status: AdeAccountStatus }) {
           accountInitials(status)
         )}
       </span>
-      <span className="ade-fr-account-name">{label}</span>
-      <CheckCircle size={15} weight="fill" className="ade-fr-account-check" aria-label="Signed in" />
     </span>
   );
 }
@@ -622,7 +627,7 @@ export function listHeadline(loading: boolean, found: number, addable: number, i
 }
 
 /**
- * How many of a project's chats the pill counts. Until its picker has read
+ * How many of a project's chats the row counts. Until its picker has read
  * the list, discovery's count stands in; once read, the list is the truth
  * (it drops empty and ADE-made sessions discovery's quick count includes).
  */
@@ -673,7 +678,8 @@ export function ProjectRow({
   const icon = useProjectIcon(project.rootPath);
   const pillRef = useRef<HTMLSpanElement | null>(null);
   const pickRef = useRef<HTMLButtonElement | null>(null);
-  const meta = [
+  // One quiet line under the name: where it is, then what is in it.
+  const meta = project.inAde ? [`In ${BRAND.NAME}`] : [
     project.laneCount ? pluralize(project.laneCount, "lane", "lanes") : null,
     project.lastActiveAt ? relativeWhen(new Date(project.lastActiveAt).toISOString()) : null,
   ].filter(Boolean);
@@ -703,26 +709,23 @@ export function ProjectRow({
         title={project.inAde ? `${project.rootPath} is already in ${BRAND.NAME}` : project.rootPath}
       >
         <span className="ade-fr-check" aria-hidden="true">
-          {checked ? <Check size={11} weight="bold" /> : null}
+          {checked ? <Check size={project.inAde ? 13 : 11} weight="bold" /> : null}
         </span>
-        <span className="ade-fr-icon" aria-hidden="true">
-          {icon ? <img src={icon} alt="" draggable={false} /> : <FolderSimple size={16} weight="duotone" />}
+        <span className="ade-fr-icon" data-letter={icon ? undefined : "true"} aria-hidden="true">
+          {icon ? <img src={icon} alt="" draggable={false} /> : [...project.name][0]?.toUpperCase()}
         </span>
         <span className="ade-fr-name">
           <span className="ade-fr-name-main">{project.name}</span>
-          <span className="ade-fr-name-sub">{project.repoLabel ?? project.rootPath}</span>
+          <span className="ade-fr-name-sub">
+            <span className="ade-fr-where">{project.repoLabel ?? project.rootPath}</span>
+            {meta.length ? <span className="ade-fr-meta">{meta.join(" · ")}</span> : null}
+          </span>
         </span>
-        {project.inAde ? (
-          <span className="ade-fr-in-ade">In {BRAND.NAME}</span>
-        ) : meta.length ? (
-          <span className="ade-fr-meta">{meta.join(" · ")}</span>
-        ) : null}
       </button>
       {project.recentChatCount > 0 ? (
-        // Two targets in one pill. The box (with the provider marks) is a
-        // yes/no choice, not an action: it reads as a question while off and
-        // as a ticked "Importing" while on, and nothing imports until Add.
-        // The count opens the picker to leave single chats out.
+        // Two targets. The words are a yes/no choice, not an action: a plus
+        // while off, a tick while on, and nothing imports until Open. The
+        // caret opens the picker to leave single chats out.
         <span
           ref={pillRef}
           className="ade-fr-import"
@@ -742,9 +745,6 @@ export function ProjectRow({
             }
             onClick={() => onSetImport(project.rootPath, !importOn, project.inAde)}
           >
-            <span className="ade-fr-import-box" aria-hidden="true">
-              {narrowed ? <span className="ade-fr-import-dash" /> : <Check size={10} weight="bold" />}
-            </span>
             <span className="ade-fr-import-marks" aria-hidden="true">
               {project.providers.slice(0, MAX_ROW_MARKS).map((provider) => (
                 <ProviderLogo key={provider} family={provider} size={13} />
@@ -753,6 +753,10 @@ export function ProjectRow({
                 <span className="ade-fr-marks-more">+{project.providers.length - MAX_ROW_MARKS}</span>
               ) : null}
             </span>
+            <span>
+              {importOn ? (narrowed ? `${included} of ${chatsLabel}` : chatsLabel) : `Add ${chatsLabel}`}
+            </span>
+            {importOn ? <Check size={11} weight="bold" aria-hidden="true" /> : <Plus size={11} weight="bold" aria-hidden="true" />}
           </button>
           <button
             ref={pickRef}
@@ -764,13 +768,6 @@ export function ProjectRow({
             title="See these chats and choose which come in"
             onClick={() => onTogglePicker(project.rootPath)}
           >
-            <span className="ade-fr-import-label">
-              {importOn
-                ? narrowed
-                  ? `${included} of ${chatsLabel}`
-                  : `${chatsLabel} selected`
-                : `Import ${chatsLabel}`}
-            </span>
             <CaretDown size={10} weight="bold" className="ade-fr-import-caret" aria-hidden="true" />
           </button>
         </span>

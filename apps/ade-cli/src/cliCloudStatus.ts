@@ -9,6 +9,7 @@
  *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
  */
 import { formatCloudHoursRate } from "../../desktop/src/shared/adeCloud";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE } from "../../desktop/src/shared/cloudMac";
 import { CLOUD_CREDIT_WORDS, cloudUnitWords, type CloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isRecord } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
@@ -188,7 +189,7 @@ export function formatCloudStatus(value: unknown): string {
       : null;
     const facts = [
       computers,
-      pricing ? null : "unlimited Small computers",
+      pricing ? null : "unlimited Small Linux hours",
       planHours,
       includes.outsideAgents === false ? "no outside agents" : null,
     ].filter(Boolean).join(", ");
@@ -227,13 +228,6 @@ export function formatCloudStatus(value: unknown): string {
     rows.push(["Computers", `${String(computers.inUse ?? "—")}${of} cloud ${computers.inUse === 1 && !of ? "computer" : "computers"} (asleep or not) · ${String(computers.awake ?? 0)} awake`]);
   }
   rows.push(["Default size", typeof status.defaultSize === "string" ? status.defaultSize : "unknown here (the app's choice)"]);
-  const agents = isRecord(status.agents) ? status.agents : null;
-  if (agents) {
-    const sizes = Array.isArray(agents.sizesAllowed) ? agents.sizesAllowed.join(", ") : "—";
-    rows.push(["Agents", agents.unattendedSpend === true
-      ? `${String(agents.newComputersLeftToday ?? 0)} of ${String(agents.newComputersPerDay ?? 0)} new computers left today · alone up to: ${sizes}`
-      : `agents nobody watches may not use ${words.noun}; attended agents ask in their chat`]);
-  }
   const width = Math.max(...rows.map(([label]) => label.length));
   for (const [label, text] of rows) lines.push(`${label.padEnd(width)}  ${text}`);
   const lanes = Array.isArray(status.lanes) ? status.lanes.filter(isRecord) : [];
@@ -254,7 +248,9 @@ export function formatCloudStatus(value: unknown): string {
     const boxMac = isRecord(box.mac) ? box.mac : null;
     const state = typeof box.unavailable === "string"
       ? "not available"
-      : boxMac ? String(boxMac.label ?? box.state ?? "").toLowerCase() : String(box.state ?? "");
+      : box.signedOut === true
+        ? "signed out"
+        : boxMac ? String(boxMac.label ?? box.state ?? "").toLowerCase() : String(box.state ?? "");
     const rate = boxMac
       ? typeof box.ratePerMinute === "number" ? `${words.count(box.ratePerMinute)} a minute` : "—"
       : cloudRateText(box.hoursRate, words);
@@ -286,6 +282,9 @@ export function formatCloudStatus(value: unknown): string {
   // with what happens next once it fills); a computer DAEX can't wake now says why.
   for (const box of lanes) {
     if (typeof box.unavailable === "string") lines.push(`  ${boxName(box)}: ${box.unavailable}`);
+    else if (box.signedOut === true) {
+      lines.push(`  ${boxName(box)}: ${CLOUD_COMPUTER_SIGNED_OUT_SENTENCE} Run \`daex cloud sign-in ${String(box.instanceId)}\`.`);
+    }
     const boxMac = isRecord(box.mac) ? box.mac : null;
     const driveNow = boxMac && isRecord(boxMac.driveNow) && typeof boxMac.driveNow.text === "string" ? boxMac.driveNow : null;
     if (boxMac?.phase === "running" && driveNow) {

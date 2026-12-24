@@ -34,7 +34,7 @@ import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
 
 /** `{ clientSendId }` when the value is a usable id (`normalizeClientSendId`), else nothing. */
-function clientSendIdField(value: unknown): { clientSendId?: string } {
+export function clientSendIdField(value: unknown): { clientSendId?: string } {
   const clientSendId = normalizeClientSendId(value);
   return clientSendId ? { clientSendId } : {};
 }
@@ -211,11 +211,13 @@ function parseAgentChatMessageFields(value: Record<string, unknown>): Omit<Agent
     ...(asTrimmedString(value.reasoningEffort) ? { reasoningEffort: asTrimmedString(value.reasoningEffort)! } : {}),
     ...(asTrimmedString(value.executionMode) ? { executionMode: asTrimmedString(value.executionMode)! as AgentChatSendArgs["executionMode"] } : {}),
     ...(asTrimmedString(value.interactionMode) ? { interactionMode: asTrimmedString(value.interactionMode)! as AgentChatSendArgs["interactionMode"] } : {}),
-    // Send timing only (`chatSendTiming.ts`): when the person pressed Enter.
-    ...(typeof value.clientSubmittedAtMs === "number" && Number.isFinite(value.clientSubmittedAtMs)
-      ? { clientSubmittedAtMs: value.clientSubmittedAtMs }
-      : {}),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
+}
+
+/** When the person pressed Enter (`AgentChatSendArgs.clientSubmittedAtMs`), when the value is a time. */
+export function clientSubmittedAtField(value: unknown): { clientSubmittedAtMs?: number } {
+  return typeof value === "number" && Number.isFinite(value) ? { clientSubmittedAtMs: value } : {};
 }
 
 /** The guest comments the owner named for this send; only with the chat's own comments. */
@@ -320,6 +322,7 @@ function parseSentByMetadata(value: unknown): AgentChatSentByMetadata | null {
 export function normalizeChatLaunchLaneMode(mode: unknown): ChatLaunchLaneConfig["mode"] | null {
   if (mode === "new" || mode === "root" || mode === "child") return "new";
   if (mode === "existing" || mode === "import") return "existing";
+  if (mode === "primary") return "primary";
   return null;
 }
 

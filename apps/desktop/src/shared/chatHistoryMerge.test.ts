@@ -8,6 +8,10 @@ import {
   mergeAgentChatLiveEvents,
 } from "./chatHistoryMerge";
 import { unresolvedApprovalRequestEnvelopes } from "./chatPendingInputRetention";
+import {
+  hasClippedLeadingAssistantMessage,
+  messageAlignedSnapshotStart,
+} from "./chatSnapshotBoundary";
 
 function envelope(timestamp: string, text: string): AgentChatEventEnvelope {
   return {
@@ -452,5 +456,73 @@ describe("approval cards at the edge of a history read", () => {
 
     expect(merged.map(agentChatEventIdentityKey)).toEqual(newest.map(agentChatEventIdentityKey));
     expect(unresolvedApprovalRequestEnvelopes(merged)).toEqual([]);
+  });
+});
+
+describe("chatSnapshotBoundary clipped-scene detection and alignment", () => {
+  it("flags clipped scene/code tails while leaving complete and streaming scenes unflagged", () => {
+    const clippedScene: AgentChatEventEnvelope[] = [
+      envelope(
+        "2026-12-07T12:00:01.000Z",
+        "ud iPhone.\">Build shape B</button>\n</div>\n</div>\n<style>.x{}</style>\n<script>ade.ready();</script>\n```\n\nThree ways out.",
+      ),
+      toolEnvelope("2026-12-07T12:00:02.000Z", { type: "done", turnId: "t1", status: "completed" }),
+    ];
+    expect(hasClippedLeadingAssistantMessage(clippedScene, { allowStreamingUnclosedTail: true })).toBe(true);
+
+    // Clipped fence followed by a second valid fenced block still flags as clipped.
+    const clippedBeforeSecondFence: AgentChatEventEnvelope[] = [
+      envelope(
+        "2026-12-07T12:00:01.000Z",
+        "return x + 1;\n}\n```\n\nNext:\n```ts\nconst y = 2;\n```\nDone.",
+      ),
+      toolEnvelope("2026-12-07T12:00:02.000Z", { type: "done", turnId: "t1", status: "completed" }),
+    ];
+    expect(hasClippedLeadingAssistantMessage(clippedBeforeSecondFence, { allowStreamingUnclosedTail: true })).toBe(true);
+
+    // Complete scene message never flags.
+    const completeScene: AgentChatEventEnvelope[] = [
+      envelope(
+        "2026-12-07T12:00:01.000Z",
+        "Intro.\n\n```scene\n<div>hi</div>\n<style>.x{}</style>\n<script>ade.ready();</script>\n```\n\nThree ways out.",
+      ),
+      toolEnvelope("2026-12-07T12:00:02.000Z", { type: "done", turnId: "t1", status: "completed" }),
+    ];
+    expect(hasClippedLeadingAssistantMessage(completeScene, { allowStreamingUnclosedTail: true })).toBe(false);
+
+    // Actively streaming scene (tagged opener, unclosed tail) never flags.
+    const streamingScene: AgentChatEventEnvelope[] = [
+      envelope("2026-12-07T12:00:01.000Z", "```scene\n<div>streaming"),
+    ];
+    expect(hasClippedLeadingAssistantMessage(streamingScene, { allowStreamingUnclosedTail: true })).toBe(false);
+
+    // Any turn preceded by user_message inside the window is not clipped at the head.
+    const afterUser: AgentChatEventEnvelope[] = [
+      toolEnvelope("2026-12-07T12:00:00.000Z", { type: "user_message", text: "go" }),
+      ...clippedScene,
+    ];
+    expect(hasClippedLeadingAssistantMessage(afterUser, { allowStreamingUnclosedTail: true })).toBe(false);
+
+    // Inline backtick code spans quoting HTML/scene tags or single-line backtick
+    // spans (` ```foo``` `) never false-positive as clipped scenes.
+    const inlineCodeProse: AgentChatEventEnvelope[] = [
+      envelope(
+        "2026-12-07T12:00:01.000Z",
+        "Fixed stray `</script>`, `</style>`, and `</div>` tags around `` `ade.ready()` `` and ```inline```.",
+      ),
+      toolEnvelope("2026-12-07T12:00:02.000Z", { type: "done", turnId: "t1", status: "completed" }),
+    ];
+    expect(hasClippedLeadingAssistantMessage(inlineCodeProse, { allowStreamingUnclosedTail: true })).toBe(false);
+  });
+
+  it("aligns backward across interleaved tool/reasoning/tokens and balances clipped anonymous fences", () => {
+    const events: AgentChatEventEnvelope[] = [
+      toolEnvelope("2026-12-07T12:00:00.000Z", { type: "user_message", text: "draw", turnId: "t1" }),
+      { sessionId: "session-1", timestamp: "2026-12-07T12:00:01.000Z", event: { type: "text", text: "```scene\n<div>part1", turnId: "t1" } },
+      toolEnvelope("2026-12-07T12:00:02.000Z", { type: "tool_call", tool: "read", args: {}, itemId: "tc-1", turnId: "t1" }),
+      toolEnvelope("2026-12-07T12:00:03.000Z", { type: "tokens", inputTokens: 10, outputTokens: 20, turnId: "t1" }),
+      { sessionId: "session-1", timestamp: "2026-12-07T12:00:04.000Z", event: { type: "text", text: "</div>\n<script>ade.ready();</script>\n```\nDone.", turnId: "t1" } },
+    ];
+    expect(messageAlignedSnapshotStart(events, 3, 64_000, () => 100)).toBe(1);
   });
 });

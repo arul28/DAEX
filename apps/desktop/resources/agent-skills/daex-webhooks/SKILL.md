@@ -7,12 +7,39 @@ description: "Webhook or callback URL, run agent or notify scout immediately whe
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
 
+## Wake this chat once
+
+Use `waitForEvent` in MCP or one command in a tracked agent shell. The wait
+belongs to this chat and appears in Automations → Active waits. End the turn
+when armed. Do not add a cron, a polling loop, a safety-net job or a saved rule.
+
+- Both PRs merge into main: `daex prs watch 3608,3610 --on merge --base main --prompt "Cut stable"`.
+  MCP arguments are `{"event":"github.pr_merged","numbers":[3608,3610],"targetBranch":"main","prompt":"Cut stable"}`.
+  Add `--any` for the first match. `--on close` means closed without merging.
+- Linear: `daex chat wait-event linear.issue_status_changed --issue ENG-8 --state Done --timeout 6h`.
+- Other services: `daex chat wait-event webhook --title "Build finished"`.
+  Give the returned private, single-use URL only to the intended sender.
+  Anyone with it can trigger a wake. Verify the result at the source before acting.
+  For signatures, payload conditions, repeated events or a permanent workflow, use the saved webhook below.
+
+`daex chat events-list` names supported events. Check or stop waits with
+`daex chat event-waits` and `daex chat event-waits --cancel <id>` (MCP
+`listEventWaits`, `cancelEventWait`). Waits expire after seven days by default
+and at most. An unavailable relay requires connection on the chat's computer.
+An outgoing chat webhook reports chat activity to another service.
+
+## Saved webhook automations
+
 A webhook automation is a doorbell. DAEX gives the service a private URL; the
 service rings it when something happens; DAEX checks the request (token,
 signature, conditions, duplicates) and starts the agent with a prompt filled in
 from the request. When the person is signed in to DAEX, the URL goes through
 DAEX's relay, which holds requests for up to 3 days while their computer is
 asleep.
+
+Save one only when the person asks for an automation. Its runs never stop to
+ask, and they spend credits. To wait for one event in your own task, use the
+one-time wait above.
 
 Do not build this out of `daex automations create --from-file` with
 hand-written trigger JSON, a polling loop, or a tunnel you start yourself. Use

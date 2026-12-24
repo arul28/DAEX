@@ -1,13 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
-import { CANCEL_PIPELINE_WAIT_MS, COMPUTER_DELETED_SENTENCE } from "./cloudLaneLaunchSteps";
+import { COMPUTER_DELETED_SENTENCE } from "../../../shared/cloudLaunchCard";
+import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
+import { createFoundCloudLaunches } from "./foundCloudLaunches";
 import { CloudProviderError } from "./cloudProvider";
 import HANDED_OFF_RECORD from "./__fixtures__/handedOffCloudLaunch.json";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
+import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../../../shared/types";
 
 const LAUNCH_ID = HANDED_OFF_RECORD.snapshot.launchId;
 const INSTANCE_ID = HANDED_OFF_RECORD.snapshot.cloud.instanceId;
@@ -712,5 +715,411 @@ describe("renamed repository canonicalization on desktop cloud launch", () => {
       fs.rmSync(adeHome, { recursive: true, force: true });
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("desktop auto-approval for needs_approval cloud launches", () => {
+  it("silently approves via /device/approve and hidden ticket window without surfacing a manual approvalUrl", async () => {
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-approve-"));
+    try {
+      const launchId = "44444444-5555-4666-8777-888888888888";
+      const laneId = "55555555-6666-4777-8888-999999999999";
+      const instanceId = "macapprove1234";
+      const machineKey = "mk-mac-approve";
+      const userCode = "L5LK-KCY2";
+      let approved = false;
+      const approveBodies: unknown[] = [];
+      const fetch = vi.fn(async (input: string, init?: { method?: string; body?: string }) => {
+        const url = new URL(input);
+        if (url.pathname === "/device/approve" && init?.method === "POST") {
+          approveBodies.push(JSON.parse(init.body ?? "{}"));
+          return new Response(JSON.stringify({ url: "https://accounts.ade-app.dev/sign-in?__clerk_ticket=desktop-ticket" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          launchId,
+          state: approved ? "done" : "needs_approval",
+          kind: "lane",
+          os: "mac",
+          sizeId: "small",
+          projectOrigin: "github.com/acme/app",
+          laneId,
+          laneName: "Auto Approve Test",
+          instanceId,
+          request: null,
+          approval: approved ? null : { url: `https://ade-app.dev/device?user_code=${userCode}`, userCode },
+          sessionId: null,
+          error: null,
+          createdAt: 1,
+          updatedAt: approved ? 2 : 1,
+          expiresAt: 0,
+          stages: approved
+            ? [{ id: "computer", status: "done" }, { id: "join", status: "done" }, { id: "clone", status: "done", detail: "acme/app" }]
+            : [{ id: "computer", status: "done" }],
+        }), { status: 200 });
+      });
+
+      const windowCalls: Array<{ url: string; mode: string }> = [];
+      const seenApprovalUrls: Array<string | null> = [];
+      let handedOff!: () => void;
+      const done = new Promise<void>((resolve) => { handedOff = resolve; });
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: (event: { type: string; launch?: { cloud?: { approvalUrl?: string | null; handedOff?: boolean } } }) => {
+          if (event.type === "launch-updated") {
+            if (event.launch?.cloud?.approvalUrl) seenApprovalUrls.push(event.launch.cloud.approvalUrl);
+            if (event.launch?.cloud?.handedOff) handedOff();
+          }
+        },
+        creator: {
+          client: async () => ({
+            getAccount: async () => ({ plan: { id: "max" }, catalog: { sizes: [] } }),
+            getInstance: async () => ({ id: instanceId, name: "Auto Approve Test", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }),
+            listInstances: async () => [{ id: instanceId, name: "Auto Approve Test", status: "running", metadata: { ade_machine_key: machineKey, ade_launch_id: launchId } }],
+            exec: async () => ({ stdout: `${machineKey}\n`, stderr: "", exitCode: 0 }),
+            updateMetadata: async () => undefined,
+            deleteInstance: async () => undefined,
+          }),
+          listAccountMachines: async () => ({
+            machines: [{
+              machineKey,
+              name: "Auto Approve Test",
+              online: true,
+              reachableEndpoints: [{ kind: "relay", url: `https://ade-tunnel-relay.arulsharma1028.workers.dev/connect/${machineKey}` }],
+            }],
+          }),
+          renameMachine: async () => undefined,
+          approveInWindow: async (windowArgs: { url: string; mode: string }) => {
+            windowCalls.push({ url: windowArgs.url, mode: windowArgs.mode });
+            approved = true;
+            return "signed_in" as const;
+          },
+          sleep: async () => undefined,
+          directoryBaseUrl: () => "https://account.test",
+          getAccountToken: async () => "token",
+          fetch,
+        },
+        removeAccountMachine: async () => undefined,
+        forgetMachineConnections: () => undefined,
+        pairMachine: async (mk: string) => ({ targetId: mk }),
+        connect: async () => true,
+        listProjects: async () => [{
+          projectId: "proj-app",
+          rootPath: "/home/node/Projects/app",
+          displayName: "app",
+          gitOriginUrl: "https://github.com/acme/app.git",
+          exists: true,
+        }],
+        resolveBinding: async (targetId: string, projectId: string, rootPath: string) => ({
+          kind: "remote",
+          key: `remote:${targetId}:${projectId}`,
+          targetId,
+          runtimeName: "Auto Approve Test",
+          transport: "paired",
+          hostname: "relay.test",
+          projectId,
+          rootPath,
+          displayName: "app",
+          gitOriginUrl: "https://github.com/acme/app.git",
+        }),
+        callChatAction: async () => ({ ...HANDED_OFF_RECORD.snapshot, launchId, laneId, phase: "completed" }),
+        subscribeChatLaunchEvents: async () => () => undefined,
+        sleep: async () => undefined,
+        resumeDelayMs: 0,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      await service.start({
+        originUrl: "https://github.com/acme/app.git",
+        args: {
+          launchId,
+          laneId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small", os: "mac" },
+        },
+      } as never);
+
+      await done;
+
+      expect(approveBodies).toEqual([{ user_code: userCode }]);
+      expect(windowCalls).toEqual([{ url: "https://accounts.ade-app.dev/sign-in?__clerk_ticket=desktop-ticket", mode: "ticket" }]);
+      expect(seenApprovalUrls).toEqual([]);
+    } finally {
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses cross-account approval if the signed-in account changes and probes GET /device/approve instead of blind-retrying lost tickets", async () => {
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-approve-guard-"));
+    try {
+      const makeJwt = (sub: string) =>
+        `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub })).toString("base64url")}.sig`;
+      const launchId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+      const laneId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+      const instanceId = "macguard1234";
+      let accountId = "user_A";
+      let codeIndex = 0;
+      const codes = ["CODE-AC1", "CODE-PR2"];
+      let postApproveCount = 0;
+      let postCountAtCode1Fallback = -1;
+      let getProbeCount = 0;
+      let windowCount = 0;
+      let finishLaunch = false;
+      let switchedAfterStart = false;
+      const seenCode2Details: string[] = [];
+      const seenCode2ApprovalUrls: string[] = [];
+      let resolveProbeSeen!: () => void;
+      const probeSeen = new Promise<void>((resolve) => { resolveProbeSeen = resolve; });
+
+      const fetch = vi.fn(async (input: string, init?: { method?: string }) => {
+        const url = new URL(input);
+        if (url.pathname === "/device/approve" && init?.method === "POST") {
+          postApproveCount += 1;
+          throw new Error("connection reset");
+        }
+        if (url.pathname === "/device/approve" && (!init?.method || init.method === "GET")) {
+          getProbeCount += 1;
+          return new Response(JSON.stringify({ status: "started", machine_name: null }), { status: 200 });
+        }
+        if (finishLaunch) {
+          return new Response(JSON.stringify({
+            launchId,
+            state: "cancelled",
+            kind: "lane",
+            os: "mac",
+            sizeId: "small",
+            projectOrigin: "github.com/acme/app",
+            laneId,
+            laneName: "Guard Test",
+            instanceId,
+            request: null,
+            approval: null,
+            sessionId: null,
+            error: null,
+            endNote: "done",
+            createdAt: 1,
+            updatedAt: 99,
+            expiresAt: 0,
+            stages: [{ id: "computer", status: "done" }],
+          }), { status: 200 });
+        }
+        // Simulate the user switching from user_A to user_B right after startLaunch authenticated as user_A.
+        if (!switchedAfterStart && init?.method === "POST" && url.pathname === "/cloud/launches") {
+          switchedAfterStart = true;
+          accountId = "user_B";
+        }
+        const userCode = codes[codeIndex]!;
+        return new Response(JSON.stringify({
+          launchId,
+          state: "needs_approval",
+          kind: "lane",
+          os: "mac",
+          sizeId: "small",
+          projectOrigin: "github.com/acme/app",
+          laneId,
+          laneName: "Guard Test",
+          instanceId,
+          request: null,
+          approval: { url: `https://ade-app.dev/device?user_code=${userCode}`, userCode },
+          sessionId: null,
+          error: null,
+          createdAt: 1,
+          updatedAt: codeIndex + 1,
+          expiresAt: 0,
+          stages: [{ id: "computer", status: "done" }],
+        }), { status: 200 });
+      });
+
+      let resolveCancelled!: () => void;
+      const cancelled = new Promise<void>((resolve) => { resolveCancelled = resolve; });
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: (event: { type: string; launch?: { phase?: string; stages?: Array<{ id: string; detail?: string | null }>; cloud?: { approvalUrl?: string | null } } }) => {
+          if (event.type !== "launch-updated" || !event.launch) return;
+          const joinDetail = event.launch.stages?.find((stage) => stage.id === "join")?.detail;
+          if (event.launch.cloud?.approvalUrl?.includes("CODE-AC1") && codeIndex === 0) {
+            postCountAtCode1Fallback = postApproveCount;
+            // Switch back to owning account and advance to second code to verify transport probe path.
+            accountId = "user_A";
+            codeIndex = 1;
+          }
+          if (event.launch.cloud?.approvalUrl?.includes("CODE-PR2")) {
+            seenCode2ApprovalUrls.push(event.launch.cloud.approvalUrl);
+          }
+          if (codeIndex === 1 && getProbeCount === 1 && joinDetail) {
+            seenCode2Details.push(joinDetail);
+            finishLaunch = true;
+            resolveProbeSeen();
+          }
+          if (event.launch.phase === "cancelled") resolveCancelled();
+        },
+        creator: {
+          client: async () => ({
+            getAccount: async () => ({ plan: { id: "max" }, catalog: { sizes: [] } }),
+            getInstance: async () => ({ id: instanceId, name: "Guard Test", status: "running", metadata: {} }),
+            listInstances: async () => [],
+            deleteInstance: async () => undefined,
+          }),
+          listAccountMachines: async () => ({ machines: [] }),
+          renameMachine: async () => undefined,
+          approveInWindow: async () => {
+            windowCount += 1;
+            return "signed_in" as const;
+          },
+          sleep: async () => undefined,
+          directoryBaseUrl: () => "https://account.test",
+          getAccountUserId: () => accountId,
+          getAccountToken: async () => makeJwt(accountId),
+          fetch,
+        },
+        removeAccountMachine: async () => undefined,
+        forgetMachineConnections: () => undefined,
+        pairMachine: async (mk: string) => ({ targetId: mk }),
+        connect: async () => true,
+        listProjects: async () => [],
+        resolveBinding: async () => { throw new Error("not used"); },
+        callChatAction: async () => { throw new Error("not used"); },
+        subscribeChatLaunchEvents: async () => () => undefined,
+        sleep: async () => undefined,
+        resumeDelayMs: 0,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      await service.start({
+        originUrl: "https://github.com/acme/app.git",
+        args: {
+          launchId,
+          laneId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small", os: "mac" },
+        },
+      } as never);
+
+      await probeSeen;
+      await cancelled;
+
+      // Code 1 (account switch) refused auto-approval without posting /device/approve;
+      // Code 2 posted once, probed GET once (started), never blind-retried POST, and never exposed a dead approvalUrl.
+      expect(postCountAtCode1Fallback).toBe(0);
+      expect(postApproveCount).toBe(1);
+      expect(getProbeCount).toBe(1);
+      expect(windowCount).toBe(0);
+      expect(seenCode2ApprovalUrls).toEqual([]);
+      expect(seenCode2Details.length).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launches other devices sent (foundCloudLaunches.ts)", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const ORIGIN = "github.com/acme/app";
+  const PHONE = "11111111-1111-4111-8111-111111111111";
+  const OWN = "22222222-2222-4222-8222-222222222222";
+  const BINDING = { kind: "remote", key: "remote:box:p1", targetId: "box", projectId: "p1", rootPath: "/work/app", displayName: "app", runtimeName: "box" };
+
+  /** What the account server answers for a launch another device sent. */
+  function launchOnServer(launchId: string, over: Partial<CloudLaunchRecord> = {}): CloudLaunchRecord {
+    return {
+      launchId, kind: "chat", state: "running", laneId: launchId, laneName: "Fix it", sessionId: null, instanceId: "box-1", projectOrigin: ORIGIN,
+      sizeId: "small", error: null, createdAt: 1, updatedAt: 1,
+      request: { sizeId: "small", lane: { id: launchId, name: "Fix it" }, chat: { prompt: "Fix the login", provider: "claude", modelId: "claude-sonnet-5-6" } },
+      stages: [["computer", "done"], ["join", "done"], ["clone", "done"], ["lane", "done"], ["environment", "running"], ["agent", "pending"]].map(([id, status]) => ({ id, status })),
+      ...over,
+    } as unknown as CloudLaunchRecord;
+  }
+
+  it("follows a start another device sent, reaches its computer after a failed setup only on a press, and keeps nothing for another account", async () => {
+    let server = launchOnServer(PHONE);
+    let user = "me";
+    let sequence = 0;
+    let computers = [{ id: "box-1", metadata: { ade_machine_key: "k1" } }];
+    const cancels: Array<string | null> = [];
+    const events: ChatLaunchEvent[] = [];
+    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
+    const callChatAction = vi.fn(async (_binding: unknown, action: string) => (action === "getLaunch" && server.state === "running" ? null : {
+      ...last()!, cloud: undefined, sequence: ++sequence, laneCreated: true, phase: action === "startLaunchNow" ? "running" : "failed",
+    }) as unknown as ChatLaunchSnapshot);
+    const connectMachine = vi.fn(async () => ({ ok: true, address: { kind: "remote", machineKey: "k1", targetId: "box", name: "box" } }) as const);
+    const forgetMachineConnections = vi.fn();
+    const dropFiles = vi.fn();
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        getAccountUserId: () => user,
+        client: async () => ({ listInstances: async () => computers, getAccount: async () => null }),
+        fetch: async (url: string, init?: RequestInit) => {
+          const { pathname, searchParams } = new URL(url);
+          if (init?.method === "DELETE") cancels.push(searchParams.get("deleteComputer"), searchParams.get("computer"));
+          const body = pathname.endsWith("/messages") ? { messages: [] }
+            : pathname.includes(PHONE) ? server
+              : { launches: [server, launchOnServer(OWN), launchOnServer("33333333-3333-4333-8333-333333333333", { projectOrigin: "github.com/acme/other" })] };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      } as never,
+      logger: { info: () => undefined, warn: () => undefined },
+      emit: (event) => events.push(event),
+      isOwn: (launchId) => launchId === OWN,
+      connectMachine,
+      dropFiles,
+      sameRepository: (a, b) => a === b,
+      forgetMachineConnections,
+      listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
+      resolveBinding: async () => BINDING as never,
+      callChatAction,
+      subscribeChatLaunchEvents: async () => () => undefined,
+      uploadAttachment: vi.fn(),
+    });
+    const failedSetup = (instanceId: string, updatedAt: number) => launchOnServer(PHONE, {
+      state: "failed", updatedAt, instanceId, error: "npm ci failed",
+      stages: launchOnServer(PHONE).stages.map((stage) => (stage.id === "environment" ? { ...stage, status: "failed", error: "npm ci failed" } : stage)),
+    });
+
+    // The list never waits for the account server: the launch comes as an event. This app's own launch and another project's don't.
+    expect(found.list(ORIGIN)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(found.list(ORIGIN)).toMatchObject([{ launchId: PHONE, phase: "running", prompt: { text: "Fix the login" } }]);
+    expect(new Set(events.map((event) => (event.type === "launch-updated" ? event.launch.launchId : event.launchId)))).toEqual(new Set([PHONE]));
+    expect(connectMachine).toHaveBeenLastCalledWith("k1", { background: true });
+
+    // Its setup failed: said at once, and nothing reaches for the computer, which can sleep by now, until the person does.
+    server = failedSetup("box-1", 2);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(last()).toMatchObject({ phase: "failed", laneCreated: true, cloud: { handedOff: false } });
+    connectMachine.mockClear();
+    found.lookAgain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connectMachine).not.toHaveBeenCalled();
+    await found.startNow({ launchId: PHONE });
+    expect(connectMachine.mock.calls).toEqual([["k1", { background: false, forceWakeCheck: true }]]);
+    expect(callChatAction).toHaveBeenLastCalledWith(BINDING, "startLaunchNow", { args: { launchId: PHONE } });
+    expect(last()).toMatchObject({ phase: "running", cloud: { handedOff: true } });
+
+    // It fails again, and the phone's Retry moves it to a new computer. The first one was kept for its work, so its connection stays.
+    await found.retry({ launchId: PHONE });
+    expect(last()).toMatchObject({ phase: "failed" });
+    computers = [...computers, { id: "box-2", metadata: { ade_machine_key: "k2" } }];
+    server = failedSetup("box-2", 4);
+    // A yes to delete the first computer's work, given on the old card, names that one: the server keeps the second one's.
+    await found.cancel({ launchId: PHONE, deleteComputer: true });
+    expect(cancels).toEqual(["1", "box-1"]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(forgetMachineConnections).not.toHaveBeenCalled();
+    expect(dropFiles).toHaveBeenCalledWith(PHONE);
+
+    // Another account signed in, in a terminal: nothing of the one before stays.
+    user = "somebody else";
+    expect(found.owns(PHONE)).toBe(false);
+    expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    found.dispose();
   });
 });

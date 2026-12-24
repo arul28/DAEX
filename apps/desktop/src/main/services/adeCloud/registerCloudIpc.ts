@@ -1,20 +1,16 @@
-import { randomUUID } from "node:crypto";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, ipcMain, powerMonitor } from "electron";
+import { app, BrowserWindow, ipcMain, Notification, powerMonitor } from "electron";
 import {
-  cloudKindLabel,
-  cloudMadeByMetadata,
   type CloudAccountState,
-  type CloudAgentLimits,
+  type CloudAlwaysAllow,
   type CloudComputerStatus,
-  type CloudShapeId,
   isCloudInstanceId,
   isPaidPlanId,
+  parseCloudAlwaysAllowRulesStrict,
   cloudMachineState,
-  type CloudCreateProgress,
   type CloudMachineActionArgs,
   type CloudMachineActionKind,
   type CloudMachineActionResult,
@@ -26,7 +22,11 @@ import {
 import { type CloudSignInStatus } from "../../../shared/cloudSignIns";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { IPC } from "../../../shared/ipc";
-import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
+import {
+  isCloudExternalApprovalChoice,
+  type CloudExternalApprovalRequest,
+} from "../../../shared/cloudExternalApproval";
+import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, type CloudFreeModelsState, type CloudAdProofAnswer, type CloudAdSentRequest, type CloudAdStartedRequest, type CloudSponsoredAdAnswer, type CloudSponsoredAdRequest, type CloudSponsoredHideRequest, type CloudSponsoredFeedbackRequest, type CloudSponsoredSeenRequest, type CloudSponsoredState, type CloudSponsoredRefusal } from "../../../shared/adeCloud";
 import type { CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, cloudSponsoredRefusalOf, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer } from "../../../shared/adeCloudMachine";
@@ -63,7 +63,7 @@ import {
   type CloudAccessDeps,
 } from "./cloudAccess";
 import { accountAppConnection, cloudGitPreflight } from "./cloudGitCredential";
-import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
+import type { CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { openCloudApprovalWindow } from "./cloudApprovalWindow";
 import { createCloudMachines } from "./cloudMachines";
 import { registerCloudLaneBackupIpc } from "./cloudLaneBackupIpc";
@@ -71,12 +71,11 @@ import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
-import { CLOUD_STOP_FOLLOWING, copyCloudMachine, moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
-import { reconnectCloudMachine } from "./cloudReconnect";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
+import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
+import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import {
-  CLOUD_AGENT_LIMITS_VAULT_KEY,
-  createCloudAgentLimitsStore,
   cloudInstanceForMachine,
   wakeCloudMachineForUse,
 } from "./cloudSleep";
@@ -88,6 +87,7 @@ import { createLaneFollower } from "./cloudLaneFollow";
 import { isCloudMacId } from "./cloudComputerRules";
 import type { MachineConnector, MachineWakeResult } from "../machines/machineConnector";
 import { BRAND } from "../../../shared/brand";
+import { liveProjectWindows } from "../../projectWindows";
 
 type Logger = {
   info(event: string, meta?: Record<string, unknown>): void;
@@ -105,6 +105,13 @@ type Logger = {
 
 /** Set while the app is up: re-asks ADE Cloud's access after a sign-in or sign-out. */
 let recheckCloudAccess: (() => void) | null = null;
+const accountListeners = new Set<() => void>();
+
+/** Runs `listener` each time the DAEX account on this computer changes. Returns the stop. */
+export function onCloudAccountChanged(listener: () => void): () => void {
+  accountListeners.add(listener);
+  return () => accountListeners.delete(listener);
+}
 
 /**
  * The ADE account on this computer changed: every window drops what it read
@@ -114,6 +121,7 @@ let recheckCloudAccess: (() => void) | null = null;
 export function cloudAccountChanged(): void {
   sendToAllWindows(IPC.cloudStatusChanged);
   recheckCloudAccess?.();
+  for (const listener of accountListeners) listener();
 }
 
 export function registerCloudIpc(args: {
@@ -137,6 +145,12 @@ export function registerCloudIpc(args: {
   recordMachineAction?: (action: CloudMachineActionKind | "copy" | "move" | "reconnect" | "push_all_work") => void;
   /** One coarse fact per plan decision (analytics; never an amount). */
   recordPlan?: (outcome: "plan_checkout" | "plan_portal" | "extra_on" | "extra_off" | "free_unlock_card") => void;
+  /**
+   * Whether this computer's local brain is currently connected. Used so
+   * read-only startup polls (`externalApprovals.list`) return cached state
+   * immediately instead of blocking behind a cold-start sync wait.
+   */
+  isBrainConnected?: () => boolean;
   /**
    * A `cloud` action on this computer's brain. Sign-ins for cloud machines
    * run there: a PTY can't start from this process in a packaged app.
@@ -176,7 +190,7 @@ export function registerCloudIpc(args: {
     account,
     directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => hostname(),
-    runningVersion: () => app.getVersion(),
+    runningVersion: () => effectiveAppVersion(app.getVersion()),
     logger,
     onDirectoryUnavailable: (error) => logger.warn("cloud.account_directory_unavailable", { error: getErrorMessage(error) }),
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
@@ -354,6 +368,17 @@ export function registerCloudIpc(args: {
       await accountApi().sponsoredHide({ chatId: arg.chatId, turnId: arg.turnId });
     } catch (error) {
       logger.info("cloud.sponsored_hide_failed", { error: getErrorMessage(error) });
+    }
+  });
+  // A thumbs up or down on a kept card: the account server reads the card itself and forwards it to Gravity.
+  ipcMain.handle(IPC.cloudSponsoredFeedback, async (event, arg: CloudSponsoredFeedbackRequest | undefined): Promise<void> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSponsoredFeedback)) return;
+    if (!arg || typeof arg.chatId !== "string" || typeof arg.turnId !== "string") return;
+    if (arg.sentiment !== "thumbs_up" && arg.sentiment !== "thumbs_down") return;
+    try {
+      await accountApi().sponsoredFeedback({ chatId: arg.chatId, turnId: arg.turnId, sentiment: arg.sentiment });
+    } catch (error) {
+      logger.info("cloud.sponsored_feedback_failed", { error: getErrorMessage(error) });
     }
   });
   ipcMain.handle(IPC.cloudSponsoredAd, async (event, arg: CloudSponsoredAdRequest | undefined): Promise<CloudSponsoredAdAnswer> => {
@@ -554,6 +579,7 @@ export function registerCloudIpc(args: {
   const machineCreatorDeps: CloudMachineCreatorDeps = {
     client: () => requireCloudProvider(credentials),
     getAccountToken,
+    getAccountUserId: () => account().getStatus().userId ?? null,
     directoryBaseUrl,
     listAccountMachines: args.listAccountMachines,
     renameMachine: args.renameMachine,
@@ -563,8 +589,8 @@ export function registerCloudIpc(args: {
     logger,
   };
 
-  const agentLimits = createCloudAgentLimitsStore({
-    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_AGENT_LIMITS_VAULT_KEY) : null),
+  const alwaysAllow = createCloudAlwaysAllowStore({
+    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
     machineStore: getMachineStore,
     accountApi: () => (credentials.signedIn() && directoryBaseUrl() ? accountApi() : null),
     logger,
@@ -638,7 +664,15 @@ export function registerCloudIpc(args: {
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
-    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, reason: use.reason, adProof: use.adProof ?? null, ...(use.cause ? { cause: use.cause } : {}), ...(use.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use.notConnected === true }).catch((error: unknown) => {
+    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      logger,
+      reason: use.reason,
+      adProof: use.adProof ?? null,
+      ...(use.cause ? { cause: use.cause } : {}),
+      ...(use.onStarting ? { onStarting: use.onStarting } : {}),
+      notConnected: use.notConnected === true,
+      listInstances: () => machines.readInstances({ client, timeoutMs: 5_000 }),
+    }).catch((error: unknown) => {
       logger.warn("cloud.wake_for_use_failed", { error: getErrorMessage(error) });
       return null;
     });
@@ -657,23 +691,19 @@ export function registerCloudIpc(args: {
   });
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
-  // open. One bounded read of the account's computers says whether that is why.
+  // open. One bounded, coalesced read of the account's computers says whether
+  // that is why, reusing recent snapshots and recording fresh reads so
+  // concurrent/subsequent checks do not stampede `/cloud/instances`.
   setCloudAsleepCheck((target) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey) return null;
     return (async () => {
       // Not a cloud computer: null, so the caller takes the normal failure path.
       if (!(await machines.knowsBox(machineKey))) return false;
-      // A read `knowsBox` just made is fresh enough: no second read in a row.
-      let instances = machines.recentInstances(5_000);
-      if (!instances) {
-        const client = await savedClient();
-        if (!client) return false;
-        instances = await Promise.race([
-          client.listInstances(),
-          new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
-        ]);
-      }
+      // Keep the snapshot window tight (1.5s) so a recently-slept computer is
+      // never masked by a stale "running" cache; conditional ETag turns
+      // unchanged provider checks into cheap 304s.
+      const instances = await machines.readInstances({ maxAgeMs: 1_500, timeoutMs: 5_000 });
       if (!instances) return null;
       const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
       if (!instance) return false;
@@ -761,28 +791,27 @@ export function registerCloudIpc(args: {
     return result;
   });
 
-  // Agent limits are the account's (`GET/PUT /cloud/limits`), so every
-  // computer and ADE Cloud read the same ones with no computer awake. This
-  // computer's vault copy stays: an older server (404) or no network reads it,
-  // and every write also goes there. Account level: no pin.
-  ipcMain.handle(IPC.cloudGetAgentLimits, async (event): Promise<CloudAgentLimits | null> => {
+  // The always-allow rules are the account's (`GET/PUT /cloud/limits`), so
+  // every computer and ADE Cloud read the same ones with no computer awake.
+  // This computer keeps a copy for when the account can't answer. Account
+  // level: no pin. The channel names date from when agent limits sat beside them.
+  ipcMain.handle(IPC.cloudGetAgentLimits, async (event): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudGetAgentLimits)) return null;
-    return await agentLimits.read();
+    return await alwaysAllow.read();
   });
 
-  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAgentLimits> }): Promise<CloudAgentLimits | null> => {
+  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSetAgentLimits)) return null;
-    const changes = { ...(arg?.limits ?? {}) };
-    const onServer = await agentLimits.save(changes).catch((error: unknown) => {
+    const rules = parseCloudAlwaysAllowRulesStrict(arg?.limits?.alwaysAllow);
+    if (!rules) throw new Error(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
+    const answer = await alwaysAllow.update(() => rules).catch((error: unknown) => {
       // IPC keeps only the message: a refusal carries a code, so the card shows it with no Report.
       if (error instanceof AdeExpectedError && error.adeExpected === "user") {
         throw new AdeExpectedError(encodeCodedErrorMessage("limits_refused", error.message), "user");
       }
       throw error;
     });
-    // Signed out or an older server: this computer's copy and the account vault item, as before.
-    const answer = onServer ?? await agentLimits.write({ ...(await agentLimits.read()), ...changes });
-    logger.info("cloud.agent_limits_set", { unattendedSpend: answer.unattendedSpend, machinesPerDay: answer.machinesPerDay, onServer: Boolean(onServer) });
+    logger.info("cloud.always_allow_set", { rules: answer.alwaysAllow.length });
     sendToAllWindows(IPC.cloudStatusChanged);
     return answer;
   });
@@ -996,8 +1025,6 @@ export function registerCloudIpc(args: {
   });
 
 
-  const creates = new Map<string, AbortController>();
-
   const copyDeps: CloudCopyDeps = {
     ...machineCreatorDeps,
     removeAccountMachine: args.removeAccountMachine,
@@ -1005,140 +1032,96 @@ export function registerCloudIpc(args: {
     // desktop bridge) forgets the deleted source's connection here.
     ...(args.forgetMachineConnections ? { forgetMachineConnections: args.forgetMachineConnections } : {}),
   };
-  // The CLI and agents make, copy and move machines through this app (the
-  // new machine signs in through its approval window), over the desktop bridge.
-  setCloudDesktopActions({
-    create: async (machine) => {
-      const { madeByChat, madeByAgent, ...shape } = machine;
-      const madeBy = cloudMadeByMetadata({ madeByChat, madeByAgent });
-      try {
-        const result = await createCloudMachine(machineCreatorDeps, randomUUID(), shape, () => undefined, {
-          ...(Object.keys(madeBy).length ? { metadata: madeBy } : {}),
+  let latestExternalApprovals: CloudExternalApprovalRequest[] = [];
+  let externalApprovalRevision = 0;
+  const seenExternalApprovalIds = new Set<string>();
+  const publishExternalApprovals = (next: CloudExternalApprovalRequest[]): void => {
+    externalApprovalRevision += 1;
+    latestExternalApprovals = next;
+    sendToAllWindows(IPC.cloudExternalApprovalsChanged, next);
+    const activeIds = new Set(next.map((item) => item.id));
+    for (const oldId of [...seenExternalApprovalIds]) {
+      if (!activeIds.has(oldId)) seenExternalApprovalIds.delete(oldId);
+    }
+    const fresh = next.filter((item) => !seenExternalApprovalIds.has(item.id));
+    for (const item of fresh) seenExternalApprovalIds.add(item.id);
+    if (fresh.length > 0 && Notification.isSupported()) {
+      const anyFocused = BrowserWindow.getAllWindows().some((win) => !win.isDestroyed() && win.isFocused());
+      if (!anyFocused) {
+        const first = fresh[0]!;
+        const notification = new Notification({
+          title: first.question,
+          body: first.body.slice(0, 160),
         });
-        args.recordMachineCreate?.(result.joined ? "completed" : "partial");
-        sendToAllWindows(IPC.cloudStatusChanged);
-        return result;
-      } catch (error) {
-        args.recordMachineCreate?.("failed");
-        throw error;
+        notification.on("click", () => {
+          const target = liveProjectWindows()[0];
+          if (target) {
+            if (target.isMinimized()) target.restore();
+            target.show();
+            target.focus();
+          }
+        });
+        notification.show();
       }
-    },
-    copy: async (input) => {
-      const result = await copyCloudMachine(copyDeps, input, () => undefined);
-      sendToAllWindows(IPC.cloudStatusChanged);
-      return result;
-    },
-    move: async (input) => {
-      const result = await moveCloudMachine(copyDeps, input, () => undefined);
-      sendToAllWindows(IPC.cloudStatusChanged);
-      return result;
-    },
-  });
-
-  /**
-   * A copy or move from the machine card: answers at once and reports like a
-   * create (`cloudCreateProgress`, ending in done or failed), since a fork
-   * or a move runs for minutes. When the window that asked goes away, one
-   * run here stops, and one ADE's server runs goes on there (only this app
-   * stops following it); only Cancel (`cloudCancelCreate`) cancels that.
-   */
-  const startLongAction = (
-    event: Electron.IpcMainInvokeEvent,
-    requestId: string,
-    run: (signal: AbortSignal, send: (progress: CloudCreateProgress) => void) => Promise<{ message: string; result?: CloudCreateProgress["result"] }>,
-  ) => {
-    if (creates.has(requestId)) return { started: true };
-    const sender = event.sender;
-    const controller = new AbortController();
-    creates.set(requestId, controller);
-    const onSenderGone = () => controller.abort(CLOUD_STOP_FOLLOWING);
-    sender.once("destroyed", onSenderGone);
-    const send = (progress: CloudCreateProgress) => {
-      if (sender.isDestroyed()) return;
-      try {
-        sender.send(IPC.cloudCreateProgress, { ...progress, requestId });
-      } catch {
-        // The window closed mid-action.
-      }
-    };
-    void run(controller.signal, send).then(
-      (done) => send({ requestId, stage: "done", message: done.message, ...(done.result ? { result: done.result } : {}) }),
-      (error: unknown) => {
-        const message = getErrorMessage(error);
-        logger.warn("cloud.long_action_failed", { error: message });
-        send({ requestId, stage: "failed", message, error: message });
-      },
-    ).finally(() => {
-      creates.delete(requestId);
-      if (!sender.isDestroyed()) sender.removeListener("destroyed", onSenderGone);
-      sendToAllWindows(IPC.cloudStatusChanged);
-    });
-    return { started: true };
+    }
   };
 
-  ipcMain.handle(IPC.cloudCopyMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown; name?: unknown; shape?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudCopyMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await copyCloudMachine(copyDeps, {
-        instanceId,
-        requestId,
-        name: typeof arg?.name === "string" ? arg.name : null,
-        shape: typeof arg?.shape === "string" ? arg.shape as CloudShapeId : null,
-      }, send, { signal });
-      args.recordMachineAction?.("copy");
-      return { message: `${result.name} is ready: a copy with the same files.`, result };
-    });
+  ipcMain.handle(IPC.cloudListExternalApprovals, async (event): Promise<CloudExternalApprovalRequest[]> => {
+    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudListExternalApprovals)) return [];
+    // If the local brain isn't connected yet (cold boot / restart), return
+    // cached approvals immediately; live pushes update `latestExternalApprovals`
+    // as soon as the brain connects.
+    if (args.isBrainConnected && !args.isBrainConnected()) {
+      return latestExternalApprovals;
+    }
+    const startRevision = externalApprovalRevision;
+    try {
+      const result = await args.brainAction("pending_approvals") as { approvals?: CloudExternalApprovalRequest[] } | null;
+      // Only adopt the polled snapshot if no live push arrived while in flight.
+      if (Array.isArray(result?.approvals) && externalApprovalRevision === startRevision) {
+        latestExternalApprovals = result.approvals;
+        for (const item of result.approvals) seenExternalApprovalIds.add(item.id);
+      }
+    } catch (error) {
+      logger.warn("cloud.external_approvals_list_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return latestExternalApprovals;
   });
 
-  ipcMain.handle(IPC.cloudMoveMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown; machineKey?: unknown; to?: unknown; shape?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudMoveMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    if (arg?.to !== "vm" && arg?.to !== "box") throw new Error("Move it to a standard or a full computer.");
-    const to = arg.to;
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await moveCloudMachine(copyDeps, {
-        instanceId,
-        requestId,
-        to,
-        machineKey: typeof arg?.machineKey === "string" ? arg.machineKey : null,
-        shape: typeof arg?.shape === "string" ? arg.shape as CloudShapeId : null,
-      }, send, { signal });
-      args.recordMachineAction?.("move");
-      return {
-        message: result.sourceDeleted
-          ? `${result.name} is now a ${cloudKindLabel(to)}, with all its files.`
-          : `${result.name} has all its files on the new ${cloudKindLabel(to)}. ${BRAND.NAME} couldn't delete the old one; delete it from its card.`,
-        result,
-      };
-    });
-  });
+  ipcMain.handle(
+    IPC.cloudRespondExternalApproval,
+    async (
+      event,
+      arg: { id?: unknown; decision?: unknown; choice?: unknown } | undefined,
+    ): Promise<{ resolved: boolean }> => {
+      if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudRespondExternalApproval)) return { resolved: false };
+      const id = typeof arg?.id === "string" ? arg.id.trim() : "";
+      const decision = arg?.decision;
+      if (!id || (decision !== "accept" && decision !== "decline" && decision !== "cancel")) {
+        return { resolved: false };
+      }
+      if (arg?.choice !== undefined && !isCloudExternalApprovalChoice(arg.choice)) {
+        logger.warn("cloud.external_approval_invalid_choice", { id, choice: String(arg.choice) });
+        return { resolved: false };
+      }
+      const choice = isCloudExternalApprovalChoice(arg?.choice) ? arg.choice : undefined;
+      const result = await args.brainAction("respond_approval", {
+        id,
+        decision,
+        ...(choice ? { choice } : {}),
+      }) as { resolved?: boolean } | null;
+      publishExternalApprovals(latestExternalApprovals.filter((item) => item.id !== id));
+      return { resolved: Boolean(result?.resolved) };
+    },
+  );
 
-  ipcMain.handle(IPC.cloudReconnectMachine, async (event, arg: { requestId?: unknown; instanceId?: unknown }) => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudReconnectMachine)) return { started: false };
-    const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
-    if (!isCloudInstanceId(instanceId)) throw new Error(`${BRAND.NAME} doesn't know that computer.`);
-    const requestId = typeof arg?.requestId === "string" && arg.requestId ? arg.requestId : randomUUID();
-    return startLongAction(event, requestId, async (signal, send) => {
-      const result = await reconnectCloudMachine(machineCreatorDeps, { instanceId, requestId }, send, { signal });
-      args.recordMachineAction?.("reconnect");
-      return {
-        message: result.joined ? `${result.name} is back in ${BRAND.NAME}.` : `${result.name} is signed in again. It shows up in a minute.`,
-        result,
-      };
-    });
-  });
-
-  ipcMain.handle(IPC.cloudCancelCreate, async (event, arg: { requestId?: unknown }): Promise<{ cancelled: boolean }> => {
-    if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudCancelCreate)) return { cancelled: false };
-    const controller = typeof arg?.requestId === "string" ? creates.get(arg.requestId) : undefined;
-    if (!controller) return { cancelled: false };
-    controller.abort();
-    return { cancelled: true };
+  // Forward pending out-of-chat approval cards from the runtime daemon to desktop windows.
+  setCloudDesktopActions({
+    notifyExternalApprovals: (approvals) => {
+      publishExternalApprovals(approvals);
+    },
   });
 
   // The ADE Cloud lane launch makes its computer with these same pieces.
@@ -1205,7 +1188,7 @@ function readPick(value: unknown): { push: boolean; instanceIds: string[] } | nu
 function releasedAdeVersion(): string | null {
   if (!app.isPackaged) return null;
   if (normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL) === "alpha") return null;
-  const version = app.getVersion().trim();
+  const version = effectiveAppVersion(app.getVersion()).trim();
   return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) ? version : null;
 }
 

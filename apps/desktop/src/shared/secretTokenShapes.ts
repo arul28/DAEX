@@ -33,6 +33,12 @@ export const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
   // the many `npm_config_*` variable names.
   /\b(?:npm|hf)_[A-Za-z0-9]{30,}\b/g,
   /\bya29\.[A-Za-z0-9._-]{20,}/g,
+  // Google Live Interactions ephemeral session auth tokens (`auth_tokens/<hex>`).
+  /\bauth_tokens\/[A-Za-z0-9._-]{16,}/g,
+  // Cloudflare Artifacts repo access tokens (`art_v1_<40hex>` and `art_v2_<route>_<40hex>`, optional `?expires=...`).
+  /\bart_v[12]_[A-Za-z0-9._~+/=-]+(?:\?expires=\d+)?/g,
+  // DAEX Git proxy scoped tokens (`daex_git_v1_<64hex>`).
+  /\bdaex_git_v\d+_[A-Za-z0-9_-]{24,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ];
 

@@ -375,7 +375,7 @@ export function createRemoteMcpMachineRouter(deps: {
     // only when the first try never left this computer, and goes out on a
     // connection of its own.
     const typed = findTypedTool(call.name);
-    const retryAfterSend = typed !== null && !typed.write;
+    const retryAfterSend = typed !== null && !typed.write && call.arguments.clone !== true;
     const url = `${relay}/m/${machine.endpointKey}/mcp`;
     // The same id on a retry, so a target that knows it runs the call once. It
     // is the request's JSON-RPC id too, so a cancel can name the call there.
@@ -398,7 +398,7 @@ export function createRemoteMcpMachineRouter(deps: {
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: callId, reason: "The app cancelled the call." } }),
         signal: AbortSignal.timeout(CANCEL_SEND_TIMEOUT_MS),
       }).then((answer) => answer.body?.cancel()).catch((error: unknown) => {
-        deps.logger?.warn?.("remote_mcp.forward_cancel_failed", { machine: machine.machineKey, error: getErrorMessage(error) });
+        deps.logger?.warn?.("remote_mcp.forward_cancel_failed", { machineKey: machine.machineKey, error: getErrorMessage(error) });
       });
     };
     signal?.addEventListener("abort", sendCancel, { once: true });
@@ -419,7 +419,7 @@ export function createRemoteMcpMachineRouter(deps: {
       if (isTimeoutError(error)) {
         return toolError(`${machine.name} didn't answer within ${Math.round(timeoutMs / 1000)}s. It may still be running the call.`);
       }
-      deps.logger?.warn?.("remote_mcp.forward_failed", { machine: machine.machineKey, error: getErrorMessage(error) });
+      deps.logger?.warn?.("remote_mcp.forward_failed", { machineKey: machine.machineKey, error: getErrorMessage(error) });
       return toolError(describeNetworkError(error, machine.name));
     } finally {
       // Answered (or failed) first: a later cancel has nothing left to stop there.

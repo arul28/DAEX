@@ -1,15 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
+import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { runGitPushOrThrow } from "./gitPushFailure";
-import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
+import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, parseNameStatusRecords, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
+export { mergeTreeCommit, type OffWorktreeMergeCommitResult } from "../lanes/laneFinishService";
 import { readHeadSymbolicRefAndCommonDirViaFs, readHeadSymbolicRefViaFs, resolveGitDirViaFs } from "./gitHeadFs";
 import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
 import { isGitWorktreeRoot } from "./gitWorktreeRoot";
 import { detectConflictKind } from "./gitConflictState";
-import { runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
+import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
 import { GIT_PULL_TIMEOUT_MS, GIT_REMOTE_FETCH_TIMEOUT_MS } from "./gitTimeouts";
 import type {
   GitActionResult,
@@ -62,6 +65,8 @@ import type { createOperationService } from "../history/operationService";
 import { isRecord, parseDiffNameOnly, parseDiffNameOnlySorted, safeJsonParse } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { writeFirstCommit } from "./firstCommit";
 
 type LaneInfo = {
   baseRef: string;
@@ -271,8 +276,10 @@ function parseForEachRefUpstreamOutput(stdout: string): Map<string, ForEachRefUp
 }
 
 function ensureRelativeRepoPath(relPath: string): string {
-  const raw = relPath.trim().replace(/\\/g, "/");
-  if (!raw.length) throw new Error("File path is required");
+  // A selected path is a filename, not a search pattern. Trimming it can
+  // stage or discard a different file. Git also treats [] as a glob after --.
+  const raw = process.platform === "win32" ? relPath.replace(/\\/g, "/") : relPath;
+  if (!raw.trim()) throw new Error("File path is required");
   if (raw.includes("\0")) throw new Error("Invalid file path");
   if (path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) throw new Error("Path must be repo-relative");
   if (raw.startsWith(":")) throw new Error("Pathspec magic is not allowed");
@@ -358,7 +365,7 @@ async function isWorktreeDirty(worktreePath: string): Promise<boolean> {
 }
 
 async function isUntrackedFile(worktreePath: string, relPath: string): Promise<boolean> {
-  const res = await runGit(["status", "--porcelain=v1", "--", relPath], { cwd: worktreePath, timeoutMs: 8_000 });
+  const res = await runGit(["--literal-pathspecs", "status", "--porcelain=v1", "--", relPath], { cwd: worktreePath, timeoutMs: 8_000 });
   if (res.exitCode !== 0) return false;
   const lines = res.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
   return lines.some((line) => line.startsWith("??"));
@@ -618,17 +625,8 @@ export function createGitOperationsService({
     const renames = new Map<string, string>();
     const res = await runGit(["diff", "--cached", "--name-status", "-M", "-z"], { cwd: worktreePath, timeoutMs: 15_000 });
     if (res.exitCode !== 0) return renames;
-    const fields = res.stdout.split("\0");
-    for (let index = 0; index < fields.length - 1;) {
-      const status = fields[index] ?? "";
-      if (status.startsWith("R")) {
-        const oldPath = fields[index + 1];
-        const newPath = fields[index + 2];
-        if (oldPath && newPath) renames.set(newPath, oldPath);
-        index += 3;
-      } else {
-        index += status.startsWith("C") ? 3 : 2;
-      }
+    for (const record of parseNameStatusRecords(res.stdout)) {
+      if (record.letter === "R" && record.oldPath) renames.set(record.path, record.oldPath);
     }
     return renames;
   }
@@ -759,7 +757,84 @@ export function createGitOperationsService({
     }
   };
 
-  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, baseRef: string): Promise<void> => {
+  /** The remote branch the lane's branch follows (`refs/remotes/origin/main`), once it was fetched. */
+  const upstreamOf = async (lane: LaneInfo): Promise<string | null> => {
+    const upstream = await runGit(["rev-parse", "--symbolic-full-name", "@{upstream}"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    return upstream.exitCode === 0 ? upstream.stdout.trim() : null;
+  };
+
+  // A project that had no commit starts on DAEX's empty first commit (`FIRST_COMMIT`), and its work can come online on
+  // another root. Git runs as in any project. Only when it refused is that commit looked for, so an ordinary project,
+  // which never has it, sees no difference.
+
+  /**
+   * How `own` (what the lane has checked out) and `ref` stand to each other in
+   * such a project: `apart` when they share no commit, `joined` when they do.
+   * Null for every other project, and when Git can't tell.
+   */
+  const emptyStartRelation = async (lane: LaneInfo, ref: string, own = "HEAD"): Promise<"apart" | "joined" | null> => {
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const shared = await git(["merge-base", own, ref]);
+    if (shared.timedOut || shared.exitCode > 1) return null;
+    for (const side of [own, ref]) {
+      if ((await git(["merge-base", "--is-ancestor", FIRST_COMMIT.oid, side])).exitCode === 0) return shared.exitCode === 0 ? "joined" : "apart";
+    }
+    return null;
+  };
+
+  /**
+   * What a Pull that Git refused needs in such a project: origin's branch of
+   * the same name when the lane's branch follows none, and Git's word that the
+   * two may be joined. Null when neither is the reason.
+   */
+  const pullArgsAfterEmptyStart = async (lane: LaneInfo, mode: GitPullMode): Promise<string[] | null> => {
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const branch = localBranchNameForConfig(lane.branchRef);
+    const followed = await upstreamOf(lane) !== null;
+    if (!branch || (!followed && (await git(["config", "--get", `branch.${branch}.merge`])).exitCode === 0)) return null;
+    const relation = await emptyStartRelation(lane, followed ? "@{upstream}" : `refs/remotes/origin/${branch}`);
+    if (!relation) return null;
+    const args = [...(relation === "apart" && mode === "merge" ? ["--allow-unrelated-histories"] : []), ...(followed ? [] : ["origin", branch])];
+    return args.length ? args : null;
+  };
+
+  /**
+   * For a branch whose first upload was refused because a cloud computer had
+   * put the empty first commit online meanwhile: uploads the lane's commits
+   * with that one behind them, as a merge with no change, and then moves the
+   * branch here. No file and no index entry is touched, and a push that is
+   * refused again leaves nothing here. False when that is not the reason. The
+   * server is only asked: a fetch would tell a later force push that the
+   * person has seen what is online.
+   */
+  const pushOverFirstCommit = async (lane: LaneInfo): Promise<boolean> => {
+    const branch = localBranchNameForConfig(lane.branchRef);
+    if (!branch) return false;
+    const ref = `refs/heads/${branch}`;
+    const online = await runGitWithGithubAuthFallback(["ls-remote", "origin", ref], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+    if (online.exitCode !== 0 || online.stdout.trim() !== `${FIRST_COMMIT.oid}\t${ref}` || !await writeFirstCommit(lane.worktreePath)) return false;
+    // The branch by its name, as the refused push had it: a terminal can have another one checked out by now.
+    if (await emptyStartRelation(lane, FIRST_COMMIT.oid, ref) !== "apart") return false;
+    // DAEX makes this commit, so it carries DAEX's name: a computer with no Git name set can make it too.
+    const [name, email] = [BRAND.NAME, "noreply@ade-app.dev"];
+    const env = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000, env });
+    // Once more when the branch got a commit during the upload: that one goes on top of what is online now.
+    for (let onlineSha: string = FIRST_COMMIT.oid, tries = 0; tries < 3; tries += 1) {
+      const head = (await git(["rev-parse", "--verify", ref])).stdout.trim();
+      const made = await git([
+        "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", onlineSha, "-m", "Join the project's first commit",
+      ]);
+      if (made.exitCode !== 0) return false;
+      const joined = made.stdout.trim();
+      await runGitPushOrThrow(["push", "origin", `${joined}:${ref}`], { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+      if ((await git(["update-ref", "-m", "join the first commit", ref, joined, head])).exitCode === 0) return true;
+      onlineSha = joined;
+    }
+    return false;
+  };
+
+  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
       throw new AdeExpectedError("Lane has uncommitted changes. Commit or stash before sync.", "user");
@@ -768,6 +843,28 @@ export function createGitOperationsService({
     // Sync runs on the default 30 s action budget, so its fetch keeps the
     // short Fetch-button bound.
     await runGitWithGithubAuthFallbackOrThrow(["fetch", "--prune"], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+
+    // Only fast-forward a stale local base. A stacked parent may have
+    // unpublished commits, and an explicit remote ref already names its tip.
+    let baseRef = requestedBase;
+    if (!requestedBase.startsWith("origin/") && !requestedBase.startsWith("refs/")) {
+      const [local, origins] = [`refs/heads/${requestedBase}`, `refs/remotes/origin/${requestedBase}`];
+      const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 5_000 });
+      const counts = await git(["rev-list", "--left-right", "--count", `${local}...${origins}`, "--"]);
+      if (counts.exitCode === 0 && !counts.timedOut) {
+        const [localOnly, remoteOnly] = counts.stdout.trim().split(/\s+/).map(Number);
+        // In a project that started empty, origin's branch is meant too when the base here is DAEX's empty first commit
+        // alone, and when it is the lane's own branch (Pull in the main folder, before it follows one).
+        const startedEmpty = async () => requestedBase === localBranchNameForConfig(lane.branchRef)
+          ? [null, origins].includes(await upstreamOf(lane)) && await emptyStartRelation(lane, origins) !== null
+          : localOnly === 1 && (await git(["rev-parse", "--verify", local])).stdout.trim() === FIRST_COMMIT.oid;
+        if (remoteOnly > 0 && (localOnly === 0 || await startedEmpty())) baseRef = origins;
+      } else if (!counts.timedOut && (await git(["rev-parse", "--verify", "--quiet", `${requestedBase}^{commit}`])).exitCode === 1
+        && (await git(["rev-parse", "--verify", "--quiet", `${origins}^{commit}`])).exitCode === 0) {
+        // Never checked out here: a copy that was made while the project had no commit.
+        baseRef = origins;
+      }
+    }
 
     const treatConflictAsSuccess = async (expected: Exclude<GitConflictState["kind"], null>): Promise<boolean> => {
       const gitDir = await getAbsoluteGitDir(lane.worktreePath);
@@ -797,7 +894,9 @@ export function createGitOperationsService({
       throw new Error((res.stderr || res.stdout).trim() || "Failed to rebase");
     }
 
-    const res = await runGit(["merge", "--no-edit", baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+    const merge = (...extra: string[]) => runGit(["merge", "--no-edit", ...extra, baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+    let res = await merge();
+    if (res.exitCode !== 0 && await emptyStartRelation(lane, baseRef) === "apart") res = await merge("--allow-unrelated-histories");
     if (res.exitCode === 0) return;
     if (await treatConflictAsSuccess("merge")) {
       logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef });
@@ -901,7 +1000,7 @@ export function createGitOperationsService({
         reason: "stage_file",
         metadata: { path: filePath },
         fn: async (lane) => {
-          await runGitOrThrow(["add", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "add", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -932,7 +1031,7 @@ export function createGitOperationsService({
         fn: async (lane) => {
           if (filePaths.length === 0) return;
           const renames = await stagedRenameSources(lane.worktreePath);
-          await runGitOrThrow(["restore", "--staged", "--", ...withStagedRenameSources(filePaths, renames)], { cwd: lane.worktreePath, timeoutMs: 30_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--", ...withStagedRenameSources(filePaths, renames)], { cwd: lane.worktreePath, timeoutMs: 30_000 });
         }
       });
       return action;
@@ -947,7 +1046,7 @@ export function createGitOperationsService({
         metadata: { path: filePath },
         fn: async (lane) => {
           const renames = await stagedRenameSources(lane.worktreePath);
-          await runGitOrThrow(["restore", "--staged", "--", ...withStagedRenameSources([filePath], renames)], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--", ...withStagedRenameSources([filePath], renames)], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -963,10 +1062,10 @@ export function createGitOperationsService({
         fn: async (lane) => {
           const untracked = await isUntrackedFile(lane.worktreePath, filePath);
           if (untracked) {
-            await runGitOrThrow(["clean", "-f", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+            await runGitOrThrow(["--literal-pathspecs", "clean", "-f", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
             return;
           }
-          await runGitOrThrow(["restore", "--worktree", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--worktree", "--", filePath], { cwd: lane.worktreePath, timeoutMs: 15_000 });
         }
       });
       return action;
@@ -980,7 +1079,7 @@ export function createGitOperationsService({
         reason: "restore_staged_file",
         metadata: { path: filePath },
         fn: async (lane) => {
-          await runGitOrThrow(["restore", "--staged", "--worktree", "--source=HEAD", "--", filePath], {
+          await runGitOrThrow(["--literal-pathspecs", "restore", "--staged", "--worktree", "--source=HEAD", "--", filePath], {
             cwd: lane.worktreePath,
             timeoutMs: 15_000
           });
@@ -1268,79 +1367,42 @@ export function createGitOperationsService({
         await assertLaneWorktreeRoot(lane);
         const out = await runGitOrThrow(
           [
-            "log",
+            "--literal-pathspecs", "log",
             "--follow",
             `-n${limit}`,
             "--date=iso-strict",
-            "--name-status",
-            "--format=%x1e%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+            "--name-status", "-z",
+            "--format=%x00%H%x1f%h%x1f%an%x1f%aI%x1f%s",
             "--",
             relPath,
           ],
           { cwd: lane.worktreePath, timeoutMs: 15_000 }
         );
 
-        return out
-          .split("\u001e")
-          .map((block) => block.trim())
-          .filter(Boolean)
-          .map((block): GitFileHistoryEntry | null => {
-            const lines = block.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-            const metadataLine = lines.shift();
-            if (!metadataLine) return null;
-            const [commitSha, shortSha, authorName, authoredAt, subject] = parseDelimited(metadataLine);
-            if (!commitSha || !shortSha) return null;
-
-            let path = relPath;
-            let previousPath: string | null = null;
-            let changeType: GitFileHistoryEntry["changeType"] = "unknown";
-
-            const statusLine = lines[0] ?? "";
-            if (statusLine.length) {
-              const parts = statusLine.split("\t");
-              const status = parts[0]?.trim() ?? "";
-              const code = status[0] ?? "";
-              switch (code) {
-                case "A":
-                  changeType = "added";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "M":
-                  changeType = "modified";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "D":
-                  changeType = "deleted";
-                  path = parts[1] ?? relPath;
-                  break;
-                case "R":
-                  changeType = "renamed";
-                  previousPath = parts[1] ?? null;
-                  path = parts[2] ?? relPath;
-                  break;
-                case "C":
-                  changeType = "copied";
-                  previousPath = parts[1] ?? null;
-                  path = parts[2] ?? relPath;
-                  break;
-                default:
-                  path = parts.at(-1) ?? relPath;
-                  break;
-              }
-            }
-
-            return {
-              commitSha,
-              shortSha,
-              authorName: authorName ?? "",
-              authoredAt: authoredAt ?? "",
-              subject: subject ?? "",
-              path,
-              previousPath,
-              changeType,
-            };
-          })
-          .filter((entry): entry is GitFileHistoryEntry => entry != null);
+        // -z leaves filenames unquoted. The extra NUL before the commit
+        // makes a double NUL between commits, which no filename can contain.
+        const kinds: Record<string, GitFileHistoryEntry["changeType"]> = {
+          A: "added", M: "modified", D: "deleted", R: "renamed", C: "copied",
+        };
+        const entries: GitFileHistoryEntry[] = [];
+        for (const block of out.slice(1).split("\0\0")) {
+          const end = block.indexOf("\0");
+          const metadata = end < 0 ? block : block.slice(0, end);
+          const [commitSha, shortSha, authorName, authoredAt, ...subject] = parseDelimited(metadata);
+          if (!commitSha || !shortSha) continue;
+          const file = end < 0 ? undefined : parseNameStatusRecords(block.slice(end + 1))[0];
+          entries.push({
+            commitSha,
+            shortSha,
+            authorName: authorName ?? "",
+            authoredAt: authoredAt ?? "",
+            subject: subject.join("\u001f"),
+            path: file?.path ?? relPath,
+            previousPath: file?.oldPath ?? null,
+            changeType: kinds[file?.letter ?? ""] ?? "unknown",
+          });
+        }
+        return entries;
       });
     },
 
@@ -1593,7 +1655,7 @@ export function createGitOperationsService({
       const message = res.trimEnd();
       const MAX = 8000;
       if (message.length > MAX) {
-        return `${message.slice(0, MAX)}\n\n...(truncated)...\n`;
+        return `${cutTextAtCodePoint(message, MAX)}\n\n...(truncated)...\n`;
       }
       return message;
     },
@@ -1606,7 +1668,16 @@ export function createGitOperationsService({
         reason: "revert_commit",
         metadata: { commitSha },
         fn: async (lane) => {
-          await runGitOrThrow(["revert", "--no-edit", commitSha], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+          const parentsRes = await runGit(["rev-list", "--parents", "-n", "1", commitSha], {
+            cwd: lane.worktreePath,
+            timeoutMs: 10_000,
+          });
+          const parentTokens = parentsRes.exitCode === 0 ? parentsRes.stdout.trim().split(/\s+/).filter(Boolean) : [];
+          // Merge commits have >1 parent (rev-list outputs `<commit> <p1> <p2> ...`).
+          const revertArgs = parentTokens.length > 2
+            ? ["revert", "-m", "1", "--no-edit", commitSha]
+            : ["revert", "--no-edit", commitSha];
+          await runGitOrThrow(revertArgs, { cwd: lane.worktreePath, timeoutMs: 60_000 });
         }
       });
       return action;
@@ -1878,7 +1949,15 @@ export function createGitOperationsService({
           reason: `pull_${mode.replace("-", "_")}`,
           metadata: { mode },
           fn: async (lane) => {
-            await runGitWithGithubAuthFallbackOrThrow(commandByMode[mode], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
+            const pull = (extra: string[]) => runGitWithGithubAuthFallbackOrThrow([...commandByMode[mode], ...extra], {
+              cwd: lane.worktreePath,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            });
+            await pull([]).catch(async (error: unknown) => {
+              const extra = await pullArgsAfterEmptyStart(lane, mode);
+              if (!extra) throw error;
+              await pull(extra);
+            });
           }
         });
         return action;
@@ -1940,25 +2019,51 @@ export function createGitOperationsService({
       return action;
     },
 
-    async push(args: GitPushArgs): Promise<GitActionResult> {
+    async push(args: GitPushArgs) {
       const forceWithLease = Boolean(args.forceWithLease);
-      const { action } = await runLaneOperation({
+      const { action, result: pushed } = await runLaneOperation({
         laneId: args.laneId,
         kind: forceWithLease ? "git_push_force_with_lease" : "git_push",
         reason: forceWithLease ? "push_force_with_lease" : "push",
         metadata: { forceWithLease },
         fn: async (lane) => {
-          const upstreamRes = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
-            cwd: lane.worktreePath,
-            timeoutMs: 10_000
-          });
-
-          const cmd = upstreamRes.exitCode === 0 ? ["push"] : ["push", "-u", "origin", lane.branchRef];
+          const uploaded = await upstreamOf(lane) !== null;
+          // Like the "to push" count beside the button, a first upload is about the branch that is checked out, which
+          // a terminal can change. With none checked out (a rebase, a commit) it is the lane's own.
+          const head = uploaded ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+          const branchRef = head?.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
+          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          await runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: branchRef });
+          const output = await push().catch(async (error: unknown) => {
+            if (uploaded || forceWithLease || !await pushOverFirstCommit({ ...lane, branchRef })) throw error;
+            // Nothing is left to send: this one sets what the branch follows, and says what is online.
+            return await push();
+          });
+          // Porcelain reports actual destinations (including pushRemote and refspecs).
+          // Never return the raw URL, which can carry credentials.
+          const updates = [];
+          let repo = null;
+          for (const line of output.split(/\r?\n/)) {
+            if (line.startsWith("To ")) {
+              const remote = line.slice(3);
+              const alias = await resolveGithubSshAliasUrl(remote).catch(() => null);
+              repo = githubRepoRefFromRemoteUrl(alias ?? remote);
+              continue;
+            }
+            const match = /^[ +*=]\t(HEAD|refs\/heads\/[^:]+):refs\/heads\/([^\t]+)\t(.+)$/.exec(line);
+            if (!match) continue;
+            const [, source, branch, summary] = match;
+            // An update names the accepted revision. New and up-to-date
+            // branches instead name only the source Git just pushed.
+            const revision = /^[a-f0-9]+\.{2,3}([a-f0-9]+)/i.exec(summary!)?.[1];
+            const sha = await resolveGitCommit(revision ?? source!, lane.worktreePath, { timeoutMs: 1500 }).catch(() => null);
+            updates.push({ repo, branch: branch!, sha });
+          }
+          return updates;
         }
       });
-      return action;
+      return { ...action, pushed };
     },
 
     async getConflictState(args: { laneId: string }): Promise<GitConflictState> {

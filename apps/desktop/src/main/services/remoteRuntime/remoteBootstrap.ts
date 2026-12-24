@@ -253,6 +253,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
       ...(capabilities.threadCommentClientDedupe === true ? { threadCommentClientDedupe: true } : {}),
       ...(capabilities.agentCliTypeNow === true ? { agentCliTypeNow: true } : {}),
       ...(capabilities.ptyDataFilter === true ? { ptyDataFilter: true } : {}),
+      ...(capabilities.chatEventFilter === true ? { chatEventFilter: true } : {}),
       ...(capabilities.chatAttachmentParts === true ? { chatAttachmentParts: true } : {}),
       ...(capabilities.backgroundActionJobs === true ? { backgroundActionJobs: true } : {}),
       ...(capabilities.chatCreateAndSend === true ? { chatCreateAndSend: true } : {}),
@@ -2709,7 +2710,6 @@ async function bootstrapWindowsRemoteRuntime(args: {
       runtimeErrorMessage(error),
       error,
       null,
-      false,
     );
   }
   const projects = coerceProjects(await opened.client.call("projects.list", {}, { timeoutMs: SSH_RUNTIME_HANDSHAKE_TIMEOUT_MS }));
@@ -3194,7 +3194,6 @@ export async function bootstrapRemoteRuntime(rawArgs: {
             detail,
             error,
             brainStart,
-            !runtimeLayoutFallbackReason && !serviceInstallDisabled,
           );
         }
         throw new RemoteRuntimeConnectError({

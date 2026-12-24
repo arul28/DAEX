@@ -8,9 +8,10 @@ import { logMachineEvent } from "../logging/machineLogger";
  */
 const ELECTRON_DEFAULT_LANGUAGE = "en-US";
 
-/** `en_GB.UTF-8@euro` -> `en-gb`. */
+/** Both `en_GB.UTF-8@euro` and `en-GB-u-hc-h23` use the `en-gb` dictionary. */
 function normalizeLanguageTag(tag: string): string {
-  return (tag.split(/[.@]/)[0] ?? "").trim().replace(/_/g, "-").toLowerCase();
+  const normalized = (tag.split(/[.@]/)[0] ?? "").trim().replace(/_/g, "-").toLowerCase();
+  return normalized.replace(/-[a-z0-9]-.+$/, "");
 }
 
 function baseLanguage(tag: string): string {

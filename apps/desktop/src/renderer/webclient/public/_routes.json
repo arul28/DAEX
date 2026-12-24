@@ -1,5 +1,5 @@
 {
   "version": 1,
-  "include": ["/assets/*", "/_t/*"],
+  "include": ["/assets/*", "/_t/*", "/_r"],
   "exclude": []
 }

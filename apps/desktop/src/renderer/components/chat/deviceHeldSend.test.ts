@@ -1,5 +1,8 @@
 /* @vitest-environment jsdom */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AgentChatApi } from "./agentChatApi";
@@ -9,7 +12,12 @@ import { holdAttachmentBytes, releaseHeldAttachments } from "./heldChatAttachmen
 import { SAVED_CHATS_MACHINE_PREFIX, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { replaceCloudConnectionTargets, replaceSavedChatLocations, withSavedChatReads } from "../../state/cloudSavedChats";
 import { deleteHeldThreadComment } from "./threadCommentsHeldOnDevice";
-import { holdThreadCommentOnDevice } from "./threadCommentsStore";
+import { createThreadCommentService } from "../../../main/services/chat/threadCommentService";
+import { addLocalThreadComment, countThreadCommentsReadyToSend, currentThreadComments, holdThreadCommentOnDevice } from "./threadCommentsStore";
+import { sendArrivedInEnvelopes } from "./chatUnconfirmedSends";
+import { buildOffChatNoticeToast, buildUnsentMessageToast, describeUnsentSendReason } from "./unsentMessageToast";
+import { formatThreadReviewBlock, threadReviewBatchSignature } from "../../../shared/threadComments";
+import type { AgentChatEventEnvelope } from "../../../shared/types";
 
 const PIN: OpenProjectBinding = { kind: "local", key: "machine-a", rootPath: "/work/widgets", displayName: "Studio" };
 
@@ -150,7 +158,7 @@ describe("prepareDeviceHeldForSend", () => {
     await expect(draftSend(true)).resolves.toMatchObject({ attachments: ready.attachments });
   });
 
-  it("routes held thread comments on a synthetic cloud-saved pin through chatSendReach and reuses the woken pin across comments", async () => {
+  it("uses the woken computer for held comments and reconciles a send before its live feed attaches", async () => {
     const sessionId = "chat-sleep-comments";
     const syntheticId = `${SAVED_CHATS_MACHINE_PREFIX}mk-synth-1`;
     const syntheticPin: OpenProjectBinding = {
@@ -190,21 +198,41 @@ describe("prepareDeviceHeldForSend", () => {
     const held2 = holdThreadCommentOnDevice(sessionId, { messageKey: "m1", messageExcerpt: "line", anchor, body: "Second comment" });
 
     const pinFor = vi.fn(async () => wokePin);
-    let seq = 0;
-    const create = vi.fn(async (args: { body: string; clientId?: string }, _pin?: OpenProjectBinding | null) => ({
-      id: `host-${++seq}`,
-      sessionId,
-      messageKey: "m1",
-      messageExcerpt: "line",
-      anchor,
-      body: args.body,
-      includeInNextSend: true,
-      clientId: args.clientId,
-      createdAt: "2026-12-03T00:00:00.000Z",
-      updatedAt: "2026-12-03T00:00:00.000Z",
-    }));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-wake-"));
+    // The pane is still on the saved copy and misses the live pending-list events.
+    const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
+    const create = vi.fn(async (args: Parameters<typeof host.create>[0], _pin: OpenProjectBinding) => host.create(args));
+    let saveDuringRead = true;
+    let queuedReview: ReturnType<typeof host.takeForSend> | undefined;
     const api = withSavedChatReads(
-      { threadComments: { create, update: vi.fn(), delete: vi.fn(), list: vi.fn() } } as unknown as AgentChatApi,
+      {
+        threadComments: {
+          create,
+          list: async (args: { sessionId: string }, pin: OpenProjectBinding) => {
+            if (pin !== wokePin) throw new Error("The saved copy has no live comment list.");
+            const snapshot = host.list(args);
+            if (saveDuringRead) {
+              saveDuringRead = false;
+              const fields = { messageKey: "m2", messageExcerpt: "line", anchor, body: "New comment" };
+              const settle = addLocalThreadComment(sessionId, fields);
+              settle(host.create({ sessionId, ...fields, clientId: settle.clientId }));
+            }
+            return snapshot;
+          },
+        },
+        send: async () => {
+          // A sidebar refresh started before wake can still report the computer offline.
+          replaceCloudConnectionTargets([]);
+          expect(host.takeForSend(sessionId).count).toBe(2);
+        },
+        steer: async () => {
+          queuedReview = host.takeForSend(sessionId);
+          return { steerId: "queued", queued: true };
+        },
+        cancelSteer: async () => {
+          queuedReview?.restore();
+        },
+      } as unknown as AgentChatApi,
       {} as never,
       (id) => id === wokePin.targetId,
       { pinFor, reached: vi.fn() },
@@ -225,11 +253,100 @@ describe("prepareDeviceHeldForSend", () => {
       expect(pinFor).toHaveBeenCalledTimes(1);
       expect(create).toHaveBeenCalledTimes(2);
       expect(create.mock.calls.every(([, callPin]) => callPin === wokePin)).toBe(true);
+
+      expect(countThreadCommentsReadyToSend(sessionId)).toBe(2);
+      await api.send({ sessionId, text: "", includeThreadComments: true }, syntheticPin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
+
+      await api.steer({ sessionId, text: "", includeThreadComments: true }, wokePin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId)).toEqual([]);
+      await api.cancelSteer({ sessionId, steerId: "queued" }, wokePin);
+      await vi.dynamicImportSettled();
+      expect(currentThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
       deleteHeldThreadComment(sessionId, held1.id);
       deleteHeldThreadComment(sessionId, held2.id);
       replaceCloudConnectionTargets([]);
       replaceSavedChatLocations([]);
     }
+  });
+
+  it("dedupes overlapping transcript tails for unconfirmed sends and masks replay-sensitive unsent toast text", () => {
+    const sentAt = "2026-12-23T03:00:00.000Z";
+    const priorCopy: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T02:59:00.000Z",
+      event: { type: "user_message", text: "retry me", turnId: "t-old" },
+    };
+    const otherComment = {
+      messageExcerpt: "Plan",
+      anchor: { kind: "text" as const, quote: "step one", prefix: "", suffix: "" },
+      body: "Other comment",
+    };
+    const sentComment = {
+      messageExcerpt: "Plan",
+      anchor: { kind: "text" as const, quote: "step two", prefix: "", suffix: "" },
+      body: "Fix step two",
+    };
+    const otherBatchEvent: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T03:00:05.000Z",
+      event: { type: "user_message", text: formatThreadReviewBlock([otherComment])!, turnId: "t-other" },
+    };
+    const sentBatchEvent: AgentChatEventEnvelope = {
+      sessionId: "chat-1",
+      timestamp: "2026-12-23T03:00:08.000Z",
+      event: { type: "user_message", text: formatThreadReviewBlock([sentComment])!, turnId: "t-sent" },
+    };
+
+    // Overlapping local + fetched host tails must not double-count a baseline copy as a new arrival.
+    expect(sendArrivedInEnvelopes([[priorCopy], [priorCopy]], {
+      texts: ["retry me"],
+      submittedAt: sentAt,
+      alreadyThere: 1,
+    })).toBe(false);
+
+    const expectedSig = threadReviewBatchSignature([sentComment]);
+    expect(sendArrivedInEnvelopes([[otherBatchEvent]], {
+      texts: [],
+      submittedAt: sentAt,
+      alreadyThere: 0,
+      threadReviewSignature: expectedSig,
+    })).toBe(false);
+    expect(sendArrivedInEnvelopes([[otherBatchEvent], [otherBatchEvent, sentBatchEvent]], {
+      texts: [],
+      submittedAt: sentAt,
+      alreadyThere: 0,
+      threadReviewSignature: expectedSig,
+    })).toBe(true);
+
+    // Privacy & action contract: mask interpolated machine/reason/user text in replay, never copy synthetic comment labels.
+    const reason = describeUnsentSendReason(new Error("RPC timeout after 25000ms"), "Mac Studio");
+    const commentToast = buildUnsentMessageToast({
+      context: {
+        sessionId: "chat-1",
+        chatTitle: "Release fix",
+        machineName: "Mac Studio",
+        openTarget: { kind: "work", sessionId: "chat-1", laneId: "lane-1" },
+      },
+      commentCount: 1,
+      unconfirmed: true,
+      reason,
+      technicalDetail: "RPC timeout after 25000ms",
+    });
+    expect(commentToast.replayMask).toEqual({ message: true });
+    expect(commentToast.actions?.map((a) => a.label)).toEqual(["Open chat"]);
+    expect(commentToast.report && typeof commentToast.report === "object" ? commentToast.report.technicalDetail : "").not.toContain("Release fix");
+
+    const offChatToast = buildOffChatNoticeToast({
+      context: { sessionId: "chat-1", chatTitle: "Secret chat", openTarget: { kind: "work", sessionId: "chat-1" } },
+      title: "Compact failed",
+      message: "Backend rejected on Mac Studio",
+    });
+    expect(offChatToast.replayMask).toEqual({ message: true });
+    expect(offChatToast.actions?.map((a) => a.label)).toEqual(["Open chat"]);
   });
 });

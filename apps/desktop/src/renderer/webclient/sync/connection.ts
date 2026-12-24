@@ -25,7 +25,7 @@ import {
   SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY,
 } from "../../../shared/types/sync";
 import { resolveAccountHelloPairing } from "../../../shared/accountDirectory";
-import { markExpected } from "../../../shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import {
   browserEndpointRequiresRelayAccess,
   browserDialCandidateRouteKind,
@@ -78,6 +78,13 @@ const DEFAULT_AUTHENTICATED_HELLO_TIMEOUT_MS = 12_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const INBOUND_STALE_MS = 75_000;
 const INBOUND_STALE_CHECK_INTERVAL_MS = 15_000;
+/**
+ * The page came back in front: a link with nothing heard for this long is
+ * tested. After a shorter absence, a computer that is away keeps its backoff.
+ */
+const RETURN_QUIET_MS = 10_000;
+/** How long a tested link has to answer. A computer answers a ping ahead of its other work. */
+const RETURN_PING_TIMEOUT_MS = 10_000;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 export const BACKOFF_STABLE_CONNECTED_MS = 10_000;
@@ -198,9 +205,9 @@ type RelayRefreshAttempt = {
   responseTimer: ReturnType<typeof setTimeout> | null;
 };
 
-class StaleSocketAttemptError extends Error {
+class StaleSocketAttemptError extends AdeExpectedError {
   constructor() {
-    super("Sync connection attempt was superseded.");
+    super("Sync connection attempt was superseded.", "network");
     this.name = "StaleSocketAttemptError";
   }
 }
@@ -328,68 +335,85 @@ function createInboundFrameQueue(options: {
   onEnvelope: (envelope: SyncEnvelope) => void | Promise<void>;
   onError: (error: Error) => void;
 }): (rawData: unknown) => void {
-  let queue: Promise<void> = Promise.resolve();
-  let pending = 0;
+  const backlog: unknown[] = [];
+  let backlogHead = 0;
+  let drainingAsync = false;
 
-  const trackAsync = (work: Promise<unknown>): void => {
-    pending += 1;
-    // Attach error handling synchronously to `work` (and keep `queue` chained)
-    // so an immediately-rejected Promise never triggers `unhandledRejection`.
-    const handled = work
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        if (!options.isActive()) return;
-        options.onError(error instanceof Error ? error : new Error(String(error)));
-      })
-      .finally(() => {
-        pending -= 1;
-      });
-    queue = handled;
+  const reportError = (error: unknown): void => {
+    if (!options.isActive()) return;
+    options.onError(error instanceof Error ? error : new Error(String(error)));
+  };
+
+  const processFrame = (rawData: unknown): Promise<unknown> | null => {
+    try {
+      const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
+      if (isPromiseLike(decoded)) {
+        return decoded.then((env) => {
+          if (!options.isActive()) return;
+          return options.onEnvelope(env);
+        });
+      }
+      const result = options.onEnvelope(decoded);
+      if (result && isPromiseLike(result)) {
+        return result;
+      }
+      return null;
+    } catch (error) {
+      reportError(error);
+      return null;
+    }
+  };
+
+  const drain = (): void => {
+    while (backlogHead < backlog.length) {
+      if (!options.isActive()) {
+        backlog.length = 0;
+        backlogHead = 0;
+        drainingAsync = false;
+        return;
+      }
+      const rawData = backlog[backlogHead];
+      backlog[backlogHead] = undefined;
+      backlogHead += 1;
+      if (backlogHead >= 64 && backlogHead * 2 >= backlog.length) {
+        backlog.splice(0, backlogHead);
+        backlogHead = 0;
+      }
+      const asyncWork = processFrame(rawData);
+      if (asyncWork) {
+        waitAsync(asyncWork);
+        return;
+      }
+    }
+    backlog.length = 0;
+    backlogHead = 0;
+    drainingAsync = false;
+  };
+
+  const waitAsync = (work: Promise<unknown>): void => {
+    drainingAsync = true;
+    // Attach rejection handling synchronously so an immediately-rejected
+    // Promise never surfaces as an unhandledRejection.
+    void work.then(
+      () => {
+        drain();
+      },
+      (error: unknown) => {
+        reportError(error);
+        drain();
+      },
+    );
   };
 
   return (rawData: unknown) => {
     if (!options.isActive()) return;
-    if (pending > 0) {
-      pending += 1;
-      queue = queue
-        .then(() => {
-          if (!options.isActive()) return;
-          const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-          if (isPromiseLike(decoded)) {
-            return decoded.then((env) => {
-              if (!options.isActive()) return;
-              return options.onEnvelope(env);
-            });
-          }
-          return options.onEnvelope(decoded);
-        })
-        .catch((error: unknown) => {
-          if (!options.isActive()) return;
-          options.onError(error instanceof Error ? error : new Error(String(error)));
-        })
-        .finally(() => {
-          pending -= 1;
-        });
+    if (drainingAsync) {
+      backlog.push(rawData);
       return;
     }
-    try {
-      const decoded = decodeEnvelopeTextSyncOrAsync(dataToText(rawData));
-      if (isPromiseLike(decoded)) {
-        trackAsync(
-          decoded.then((env) => {
-            if (!options.isActive()) return;
-            return options.onEnvelope(env);
-          }),
-        );
-        return;
-      }
-      const result = options.onEnvelope(decoded);
-      if (result && isPromiseLike(result)) {
-        trackAsync(result);
-      }
-    } catch (error) {
-      if (!options.isActive()) return;
-      options.onError(error instanceof Error ? error : new Error(String(error)));
+    const asyncWork = processFrame(rawData);
+    if (asyncWork) {
+      waitAsync(asyncWork);
     }
   };
 }
@@ -402,6 +426,9 @@ export class SyncConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private inboundStaleTimer: ReturnType<typeof setInterval> | null = null;
+  private returnPing: { heardAtMs: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  private networkChangedWhileHidden = false;
+  private hiddenAtMs = 0;
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS;
   private backoffMs = BACKOFF_MIN_MS;
   private backoffResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -413,6 +440,7 @@ export class SyncConnection {
   private lastConnectionAttemptStartedAtMs = 0;
   private lastInboundAtMs: number | null = null;
   private intentionalClose = false;
+  private backgroundReconnect = false;
   private latestHello: SyncHelloOkPayload | null = null;
   private relayAccountTokenProvider: (() => Promise<string>) | null = null;
   private connectionGeneration = 0;
@@ -456,6 +484,7 @@ export class SyncConnection {
   private readonly transportOpenTimeoutMs: number;
   private readonly authenticatedHelloTimeoutMs: number;
   private readonly documentRef: Document | null;
+  private readonly networkRef: EventTarget | null;
   private readonly relayReauthorizationSigner: typeof signRelayReauthorizationProof;
 
   constructor(options: {
@@ -463,6 +492,8 @@ export class SyncConnection {
     transportOpenTimeoutMs?: number;
     authenticatedHelloTimeoutMs?: number;
     document?: Document | null;
+    /** Where the browser's `online` event is heard. */
+    network?: EventTarget | null;
     relayReauthorizationSigner?: typeof signRelayReauthorizationProof;
   } = {}) {
     this.socketFactory = options.socketFactory ?? createDefaultSocket;
@@ -478,6 +509,8 @@ export class SyncConnection {
     this.relayReauthorizationSigner = options.relayReauthorizationSigner
       ?? signRelayReauthorizationProof;
     this.documentRef?.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.networkRef = options.network ?? (typeof window === "undefined" ? null : window);
+    this.networkRef?.addEventListener?.("online", this.handleOnline);
   }
 
   on<K extends keyof SyncConnectionEvents>(event: K, listener: (payload: SyncConnectionEvents[K]) => void): () => void {
@@ -569,7 +602,7 @@ export class SyncConnection {
 
   send(input: EncodeEnvelopeInput): void {
     if (!this.ws || this.ws.readyState !== SOCKET_OPEN) {
-      throw new Error("Sync socket is not connected.");
+      throw markExpected(new Error("Sync socket is not connected."), "network");
     }
     const socket = this.ws;
     const generation = this.connectionGeneration;
@@ -667,12 +700,15 @@ export class SyncConnection {
 
   /**
    * Drops the live socket immediately after a `host_health.goingAway` notice
-   * without disabling auto-reconnect or clearing the relay token provider, so
-   * the browser fails pending reads in 1 RTT and still reconnects after wake.
+   * without clearing the relay token provider, so the browser fails pending
+   * reads in 1 RTT. It dials again on its own, so it is back after the wake,
+   * unless `reconnect` is false: nothing answers at a resting cloud computer,
+   * and its wake is somebody else's to notice (`WebMachineSessionManager`).
    */
-  dropForHostGoingAway(displayReason: string): void {
+  dropForHostGoingAway(displayReason: string, options: { reconnect: boolean } = { reconnect: true }): void {
     const socket = this.ws;
     if (!socket) return;
+    if (!options.reconnect) this.shouldReconnect = false;
     socket.onopen = null;
     socket.onmessage = null;
     socket.onclose = null;
@@ -689,6 +725,7 @@ export class SyncConnection {
   dispose(): void {
     this.disconnect({ reconnect: false, code: 1000, reason: "Disposed" });
     this.documentRef?.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.networkRef?.removeEventListener?.("online", this.handleOnline);
     for (const listeners of Object.values(this.listeners)) listeners.clear();
   }
 
@@ -1221,7 +1258,7 @@ export class SyncConnection {
           return;
         }
         if (attemptSettled || cancelled) return;
-        failAttempt(this.errorForClose(event), undefined, true);
+        failAttempt(markExpected(this.errorForClose(event), "network"), undefined, true);
       };
     };
 
@@ -1436,7 +1473,7 @@ export class SyncConnection {
       socket.onclose = (event) => {
         if (!this.isCurrentSocket(socket, generation)) return;
         if (!settled) {
-          fail(this.errorForClose(event));
+          fail(markExpected(this.errorForClose(event), "network"));
           return;
         }
         this.handleClose(event, false, socket, generation);
@@ -2010,16 +2047,20 @@ export class SyncConnection {
         this.scheduleHeartbeatFallback(remainingMs);
         return;
       }
-      this.send({
-        type: "heartbeat",
-        payload: {
-          kind: "ping",
-          sentAt: nowIso(),
-          dbVersion: 0,
-        } satisfies SyncHeartbeatPayload,
-      });
+      this.sendPing();
       this.scheduleHeartbeatFallback(fallbackIntervalMs);
     }, delayMs);
+  }
+
+  private sendPing(): void {
+    this.send({
+      type: "heartbeat",
+      payload: {
+        kind: "ping",
+        sentAt: nowIso(),
+        dbVersion: 0,
+      } satisfies SyncHeartbeatPayload,
+    });
   }
 
   private startInboundStaleWatchdog(): void {
@@ -2034,6 +2075,32 @@ export class SyncConnection {
     const lastSeenAtMs = this.lastInboundAtMs
       ?? (this.status.lastSeenAt ? Date.parse(this.status.lastSeenAt) : Number.NaN);
     if (!Number.isFinite(lastSeenAtMs) || Date.now() - lastSeenAtMs < INBOUND_STALE_MS) return false;
+    return this.closeStaleSocket(bypassBackoff);
+  }
+
+  /**
+   * Asks a quiet link for an answer. A laptop that slept or changed networks
+   * keeps a socket that reads open and carries nothing, and the watchdog above
+   * takes over a minute to find it.
+   */
+  private testQuietLink(quietMs: number): void {
+    const heardAtMs = this.lastInboundAtMs;
+    if (heardAtMs === null || Date.now() - heardAtMs < quietMs) return;
+    // A test with no answer yet goes on. One that was answered says nothing
+    // about a network that changed since.
+    if (this.returnPing?.heardAtMs === heardAtMs) return;
+    if (this.returnPing) clearTimeout(this.returnPing.timer);
+    this.sendPing();
+    const timer = setTimeout(() => {
+      this.returnPing = null;
+      // Hidden again: a throttled page proves nothing. The next return asks again.
+      if (!this.isConnected() || !visible(this.documentRef) || this.lastInboundAtMs !== heardAtMs) return;
+      this.closeStaleSocket(true);
+    }, RETURN_PING_TIMEOUT_MS);
+    this.returnPing = { heardAtMs, timer };
+  }
+
+  private closeStaleSocket(bypassBackoff: boolean): boolean {
     const socket = this.ws;
     if (!socket) return false;
     socket.onopen = null;
@@ -2125,13 +2192,26 @@ export class SyncConnection {
     }
   }
 
+  /**
+   * Marks whether this connection belongs to a non-displayed background machine.
+   * Background machines stagger `visibilitychange` reconnects (0-250 ms) so
+   * returning to a tab with many machines does not stampede Relay dials + DPoP
+   * signing in a single frame, while the active machine stays at 0 ms.
+   */
+  setBackgroundReconnect(background: boolean): void {
+    this.backgroundReconnect = background;
+  }
+
   private scheduleReconnect(minimumDelayMs = 0, bypassBackoff = false): void {
     if (!this.environment || !visible(this.documentRef) || this.reconnectTimer) return;
     const generation = this.connectionGeneration;
     const socket = this.ws;
     const jitter = Math.floor(Math.random() * 350);
+    const visibilityStagger = bypassBackoff && this.backgroundReconnect
+      ? Math.floor(Math.random() * 250)
+      : 0;
     const delay = bypassBackoff
-      ? minimumDelayMs
+      ? minimumDelayMs + visibilityStagger
       : Math.max(minimumDelayMs, Math.min(BACKOFF_MAX_MS, this.backoffMs) + jitter);
     if (!bypassBackoff) this.backoffMs = Math.min(BACKOFF_MAX_MS, this.backoffMs * 2);
     this.setStatus({ state: "reconnecting" });
@@ -2174,9 +2254,28 @@ export class SyncConnection {
   }
 
   private readonly handleVisibilityChange = () => {
+    if (!visible(this.documentRef)) this.hiddenAtMs = Date.now();
+    else this.handleReturn(this.networkChangedWhileHidden ? 0 : RETURN_QUIET_MS);
+  };
+
+  /** The network changed under the socket, so a link that spoke a second ago is tested too. */
+  private readonly handleOnline = () => {
+    this.networkChangedWhileHidden = !visible(this.documentRef);
+    this.handleReturn(0);
+  };
+
+  /** The page is in front again, or the network is back: connect now, not when the backoff ends. */
+  private handleReturn(quietMs: number): void {
     if (!visible(this.documentRef)) return;
+    this.networkChangedWhileHidden = false;
+    // A look at another tab for a moment changes no wait. Otherwise the waits so far were for a computer nobody could
+    // reach from here: start over, also for the wait after an attempt that runs now, or a link that drops now.
+    // A new network (no quiet time) is never brief, also when the clock of the computer went back.
+    const brief = quietMs > 0 && Date.now() - this.hiddenAtMs < quietMs;
+    if (!brief) this.backoffMs = BACKOFF_MIN_MS;
     if (this.isConnected()) {
       if (this.closeIfInboundStale(true)) return;
+      this.testQuietLink(quietMs);
       const lease = this.latestHello?.relayAuthorization ?? null;
       if (lease) {
         this.beginRelayAuthorizationRefreshIfDue(this.connectionGeneration);
@@ -2184,16 +2283,13 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
-    if (
-      this.reconnectTimer
-      || this.pendingAttemptCancel !== null
-      || this.status.state === "connecting"
-      || this.status.state === "reconnecting"
-    ) {
-      return;
-    }
-    this.scheduleReconnect(this.visibilityReconnectDelayMs());
-  };
+    if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
+    // No timer: the wait ended while the page was hidden, so the dial is due.
+    if (brief && this.reconnectTimer) return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.scheduleReconnect(this.visibilityReconnectDelayMs(), true);
+  }
 
   private cleanupSocket(): void {
     this.connectionGeneration += 1;
@@ -2223,6 +2319,10 @@ export class SyncConnection {
     if (this.inboundStaleTimer) {
       clearInterval(this.inboundStaleTimer);
       this.inboundStaleTimer = null;
+    }
+    if (this.returnPing) {
+      clearTimeout(this.returnPing.timer);
+      this.returnPing = null;
     }
     if (this.backoffResetTimer) {
       clearTimeout(this.backoffResetTimer);

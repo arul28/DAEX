@@ -157,6 +157,22 @@ export function normalizeLaneBranchVarValues(
   return Object.keys(out).length ? out : null;
 }
 
+/** Most lane names one naming request may ask the AI to avoid. */
+export const MAX_AVOID_LANE_NAMES = 24;
+
+/**
+ * `avoidLaneNames` from any caller: trimmed non-empty names, capped in count
+ * and length. Null when nothing usable is left.
+ */
+export function normalizeAvoidLaneNames(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out = value
+    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    .slice(0, MAX_AVOID_LANE_NAMES)
+    .map((entry) => entry.trim().slice(0, LANE_BRANCH_VAR_INPUT_MAX_CHARS));
+  return out.length ? out : null;
+}
+
 /** The pattern split into text and `{tokens}`, or null when a brace or a token name is malformed. */
 export function laneBranchPatternTokens(pattern: string): LaneBranchPatternPart[] | null {
   return parseLaneBranchPattern(pattern);

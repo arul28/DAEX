@@ -185,10 +185,10 @@ export type WorkToolPanelProps = {
   onToolChange: (tool: WorkSidebarTab | null) => void;
   onClose: () => void;
   /**
-   * The desktop panes only, from a scout's Computer tab. `bot`: the screen is
+   * The desktop panes only, from a scout's Browser and Screen tabs. `bot`: the screen is
    * the scout's own (`laneId` is its id), not a lane's; `lane`: a CTO's lane screen.
-   * A scout's own screen says scout and offers no Start; either way
-   * `onDisplayChange` hears the display come or go. Absent everywhere else.
+   * A scout's own screen says scout; either way `onDisplayChange` hears the
+   * display come or go. Absent everywhere else.
    */
   desktopOwner?: { kind: "lane" | "bot"; onDisplayChange?: (present: boolean) => void };
 };
@@ -641,7 +641,7 @@ function WorkIosDevice({
     const api = window.ade?.iosSimulator;
     const read = () => {
       if (!api?.deviceList) return;
-      void api.deviceList({ laneId, installed: true }, pinRef.current)
+      void api.deviceList({ laneId, installed: false }, pinRef.current)
         .then((listed) => {
           if (cancelled) return;
           const lane = listed?.lane ?? null;
@@ -1045,6 +1045,7 @@ function WorkPrTool({
         branchName={activeLane?.branchRef ?? null}
         sessionTitle={activeSession?.title ?? null}
         sessionId={panelSessionId}
+        hostSessionId={activeSession?.id ?? null}
         runtimePin={runtimePin}
       />
     </div>

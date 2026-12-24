@@ -1,3 +1,6 @@
+import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
+import { isWorkToolShowSurface } from "../../../shared/types/workToolShow";
+import type { SyncWorkToolShowPayload } from "../../../shared/types/sync";
 import type {
   SyncBrainStatusPayload,
   SyncChatEventPayload,
@@ -52,6 +55,7 @@ import {
 } from "../../../shared/accountDirectory";
 import { isTailnetHostname } from "../../../shared/tailnet";
 import { exportPublicKeyX963Base64, generateDpopKeyPair, signDpopProof } from "./dpop";
+import { utf8ByteLength } from "./wireProtocol";
 import { deriveBrowserSyncEndpoints } from "./endpoints";
 import {
   filterEnvironmentEndpoints,
@@ -75,6 +79,8 @@ import {
   type WebClientStorage,
 } from "./envStore";
 import { randomHex, uuid } from "./ids";
+import { carryExpected, markExpected } from "../../../shared/expectedError";
+import { captureError } from "../../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { decodeChatLaunchEventPayload } from "./chatLaunchEvents";
 import {
@@ -89,6 +95,11 @@ export class AdeSyncError extends Error {
   constructor(message: string, readonly code: string, readonly details?: unknown) {
     super(message);
   }
+}
+
+/** Only locally detected transport losses. Host command errors retain their own classification. */
+function connectionLost(message: string, code: "disconnected" | "connection_lost_outcome_unknown" | "not_connected", details?: unknown): AdeSyncError {
+  return markExpected(new AdeSyncError(message, code, details), "network");
 }
 
 export type AdeSyncClientStatus = SyncConnectionStatus & {
@@ -229,11 +240,13 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   ["archive.delete", ARCHIVE_DELETE_TIMEOUT_MS],
   // A `needsTools` branch variable runs a read-only agent task (3 min on the machine).
   ["chat.resolveBranchVars", 200_000],
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // A model call, a provider fork, or a merge that polls GitHub.
   ...[
     "chat.generateAutoLaneIdentity",
     "chat.prepareCrossMachineHandoff",
     "chat.startSideChat",
+    "work.importExternalSession",
     "prs.land",
   ].map((action) => [action, 120_000] as const),
 ]);
@@ -278,6 +291,9 @@ function terminalUtf8Bytes(value: string): Uint8Array {
 }
 
 function trimTerminalUtf8Prefix(value: string, byteCount: number): { value: string; trimmedBytes: number } {
+  if (byteCount <= 0) {
+    return { value, trimmedBytes: 0 };
+  }
   const bytes = terminalUtf8Bytes(value);
   let start = Math.max(0, Math.min(bytes.byteLength, Math.floor(byteCount)));
   while (start < bytes.byteLength && (bytes[start]! & 0b1100_0000) === 0b1000_0000) start += 1;
@@ -293,7 +309,7 @@ function terminalPayloadRange(
   endOffset: number | null | undefined,
 ): { startOffset: number; endOffset: number } | null {
   if (!Number.isSafeInteger(endOffset) || (endOffset as number) < 0) return null;
-  const byteLength = terminalUtf8Bytes(data).byteLength;
+  const byteLength = utf8ByteLength(data);
   const inferredStart = (endOffset as number) - byteLength;
   if (inferredStart < 0) return null;
   if (Number.isSafeInteger(startOffset) && startOffset === inferredStart) {
@@ -387,6 +403,16 @@ export class AdeSyncClient {
   private readonly restorationTimeoutMs: number;
   private readonly terminalInputAckTimeoutMs: number;
   private readonly terminalInputMaxAttempts: number;
+  private readonly showListeners = new Map<string, {
+    projectId: string;
+    receive: (request: SyncWorkToolShowPayload["request"]) => void;
+  }>();
+
+  onShowRequest(projectId: string, id: string, receive: (request: SyncWorkToolShowPayload["request"]) => void): () => void {
+    this.showListeners.set(id, { projectId, receive });
+    return () => { this.showListeners.delete(id); };
+  }
+
   private readonly listeners: ListenerMap = {
     status: new Set(),
     brainStatus: new Set(),
@@ -477,11 +503,13 @@ export class AdeSyncClient {
       this.beginRestoration(payload);
     });
     this.connection.on("pairingRejected", ({ envId }) => {
-      void this.removeEnvironment(envId);
+      void this.removeEnvironment(envId).catch((error: unknown) => {
+        captureError(error, { fingerprint: ["web-sync", "remove-rejected-pairing"] });
+      });
     });
     this.connection.on("close", ({ code, reason }) => {
       this.ownProjectHeldAfterReassert = false;
-      this.invalidateGeneration(new AdeSyncError(
+      this.invalidateGeneration(connectionLost(
         "Connection lost — outcome unknown. Check the current state before retrying.",
         "connection_lost_outcome_unknown",
         { closeCode: code, reason },
@@ -771,6 +799,7 @@ export class AdeSyncClient {
     ownerUserId: string | null,
     relayBaseUrls: readonly string[] = [],
   ): Promise<void> {
+    if (machines.length === 0) return;
     const isTailnetWss = (url: string) => {
       try {
         const parsed = new URL(url);
@@ -779,21 +808,36 @@ export class AdeSyncClient {
         return false;
       }
     };
+    const environments = await this.envStore.listEnvironments();
+    const byHostDeviceId = new Map<string, WebClientEnvironmentRecord>();
+    for (const environment of environments) {
+      if (environment.hostDeviceId && !byHostDeviceId.has(environment.hostDeviceId)) {
+        byHostDeviceId.set(environment.hostDeviceId, environment);
+      }
+    }
+    const computeNextRoutes = (
+      current: WebClientEnvironmentRecord,
+      directoryRoutes: readonly string[],
+    ): string[] | null => {
+      const saved = current.explicitWssEndpoints ?? [];
+      const next = [...saved.filter((url) => !isTailnetWss(url)), ...directoryRoutes];
+      const unchanged = next.length === saved.length && next.every((url, index) => url === saved[index]);
+      return unchanged ? null : next;
+    };
     for (const machine of machines) {
       const hostDeviceId = machine.deviceId?.trim();
       if (!hostDeviceId) continue;
-      const environment = await this.envStore.findByHostDeviceId(hostDeviceId);
+      const environment = byHostDeviceId.get(hostDeviceId);
       // Same rule as account pairing: never touch another account's computer.
       if (!environment) continue;
       if (environment.accountOwnerUserId != null && environment.accountOwnerUserId !== ownerUserId) continue;
       const directoryRoutes = accountMachinePairedSyncEndpoints(machine, relayBaseUrls).filter(isTailnetWss);
+      if (computeNextRoutes(environment, directoryRoutes) === null) continue;
       // Through the persistence queue, reading the record inside it, so a
       // connect saving a new secret or last-good route at the same time wins.
       await this.persistCurrentEnvironment((current) => {
-        const saved = current.explicitWssEndpoints ?? [];
-        const next = [...saved.filter((url) => !isTailnetWss(url)), ...directoryRoutes];
-        const unchanged = next.length === saved.length && next.every((url, index) => url === saved[index]);
-        return unchanged ? current : { ...current, explicitWssEndpoints: next };
+        const next = computeNextRoutes(current, directoryRoutes);
+        return next === null ? current : { ...current, explicitWssEndpoints: next };
       }, environment.envId);
     }
   }
@@ -862,7 +906,7 @@ export class AdeSyncClient {
       this.setHostUpdateBlock(null);
       this.setHostGoingAway(null);
     }
-    this.invalidateGeneration(new AdeSyncError("Connection replaced.", "disconnected"), options);
+    this.invalidateGeneration(connectionLost("Connection replaced.", "disconnected"), options);
     await this.envStore.setSelectedEnvId(envId);
     await this.connection.connect(
       environment,
@@ -880,7 +924,7 @@ export class AdeSyncClient {
     this.hostUpdating = null;
     this.hostUpdateBlock = null;
     this.hostGoingAway = null;
-    this.invalidateGeneration(new AdeSyncError(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
+    this.invalidateGeneration(connectionLost(`Disconnected from ${BRAND.NAME} machine.`, "disconnected"));
     this.emitStatus();
   }
 
@@ -1011,16 +1055,26 @@ export class AdeSyncClient {
     return await promise;
   }
 
-  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> = {}, handlers: ChatHandlers = {}): () => void {
+  /**
+   * `firstMaxBytes`: the size of the snapshot this call asks for, when a history read right after it brings the rows.
+   * A subscribe that goes out later (after a reconnect) has no such read, so it asks for `maxBytes`.
+   * `fromStart`: ask for a snapshot, and do not continue after the last row that came in.
+   */
+  subscribeChat(
+    sessionId: string,
+    opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number; fromStart?: boolean } = {},
+    handlers: ChatHandlers = {},
+  ): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
+    const { firstMaxBytes, fromStart, ...payload } = opts;
     const subscription: ChatSubscription = {
-      payload: { ...opts, sessionId },
+      payload: { ...payload, sessionId },
       handlers,
-      sinceSeq: existing?.sinceSeq ?? null,
+      sinceSeq: fromStart ? null : existing?.sinceSeq ?? null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);
-    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription);
+    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription, false, firstMaxBytes);
     return () => this.unsubscribeChat(sessionId);
   }
 
@@ -1148,6 +1202,12 @@ export class AdeSyncClient {
 
   async getProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
     if (this.currentCatalog) return this.currentCatalog;
+    this.requireReadyGeneration();
+    return await this.requestProjectCatalog(timeoutMs);
+  }
+
+  /** The host's projects as they are now, for a project it made since its last catalog. */
+  async refreshProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
     this.requireReadyGeneration();
     return await this.requestProjectCatalog(timeoutMs);
   }
@@ -1290,7 +1350,7 @@ export class AdeSyncClient {
         // for that reconnect too, instead of failing.
         const sameProject = this.activeProjectId === previousProjectId;
         this.invalidateGeneration(
-          new AdeSyncError("Project connection changed.", "disconnected"),
+          connectionLost("Project connection changed.", "disconnected"),
           { preserveTerminalInputs: sameProject && envId != null },
         );
         if (!sameProject) this.retireActiveProjectStreams();
@@ -1351,8 +1411,8 @@ export class AdeSyncClient {
     this.setHostGoingAway(goingAway);
     if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
       const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
-      this.connection.dropForHostGoingAway(summary);
-      this.invalidateGeneration(new AdeSyncError(summary, "disconnected", { goingAway }));
+      this.connection.dropForHostGoingAway(summary, { reconnect: goingAway.reason !== "cloud_rest" });
+      this.invalidateGeneration(connectionLost(summary, "disconnected", { goingAway }));
       this.emitStatus();
     }
   }
@@ -1364,6 +1424,10 @@ export class AdeSyncClient {
 
   getCommandDescriptors(): SyncRemoteCommandDescriptor[] {
     return this.latestHello?.features.commandRouting.actions ?? [];
+  }
+
+  setBackgroundReconnect(background: boolean): void {
+    this.connection.setBackgroundReconnect(background);
   }
 
   onBrainStatus(listener: (payload: SyncBrainStatusPayload) => void): () => void {
@@ -1457,6 +1521,7 @@ export class AdeSyncClient {
     this.disconnect();
     if (this.ownProjectReassertTimer != null) clearTimeout(this.ownProjectReassertTimer);
     this.ownProjectReassertTimer = null;
+    this.showListeners.clear();
     this.connection.dispose();
     // A disposed client must not keep answering for the recovery store — but
     // only if it is the one bound. Disposing a background session must leave
@@ -1466,7 +1531,7 @@ export class AdeSyncClient {
   }
 
   private beginRestoration(payload: SyncHelloOkPayload): void {
-    this.rejectAllPending(new AdeSyncError(
+    this.rejectAllPending(connectionLost(
       "Connection changed before the request completed.",
       "connection_lost_outcome_unknown",
     ));
@@ -1520,14 +1585,14 @@ export class AdeSyncClient {
       }), this.connection.getStatus().envId).catch(() => undefined);
 
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
-        throw new AdeSyncError("Connection changed while restoring.", "disconnected");
+        throw connectionLost("Connection changed while restoring.", "disconnected");
       }
       // The host serializes inbound envelopes, so sending subscriptions before
       // marking the app ready guarantees a queued terminal_input cannot be
       // handled before its terminal_subscribe on this transport generation.
       this.resubscribeStreams();
       if (generation !== this.clientGeneration || !this.connection.isConnected()) {
-        throw new AdeSyncError("Connection changed while restoring.", "disconnected");
+        throw connectionLost("Connection changed while restoring.", "disconnected");
       }
       this.readiness = "ready";
       this.readinessError = null;
@@ -1603,6 +1668,22 @@ export class AdeSyncClient {
       case "terminal_input_ack":
         this.handleTerminalInputAck(envelope.payload as SyncTerminalInputAckPayload);
         break;
+      case "work_tool_show_request": {
+        const event = envelope.payload as SyncWorkToolShowPayload;
+        const listener = this.showListeners.get(event?.subscriptionId);
+        const req = event?.request;
+        if (!listener || event.projectId !== listener.projectId
+          || (envelope.projectId != null && envelope.projectId !== listener.projectId) || !req || req.byPerson !== undefined
+          || !isWorkToolShowSurface(req.surface) || typeof req.auto !== "boolean"
+          || typeof req.requestId !== "string" || !req.requestId.trim() || req.requestId.length > 128
+          || typeof req.chatSessionId !== "string" || !req.chatSessionId.trim()
+          || typeof req.requestedAt !== "string" || !Number.isFinite(Date.parse(req.requestedAt))
+          || (req.laneId !== null && typeof req.laneId !== "string")
+          || (req.targetClientId != null && typeof req.targetClientId !== "string")
+          || (req.terminalId !== undefined && typeof req.terminalId !== "string")) break;
+        listener.receive(req);
+        break;
+      }
       case "command_ack":
         this.handleCommandAck(envelope.payload as SyncCommandAckPayload);
         break;
@@ -1757,7 +1838,12 @@ export class AdeSyncClient {
       subscription.sinceSeq = Math.max(subscription.sinceSeq ?? 0, payload.seq);
     }
     subscription.handlers.event?.(payload);
-    this.emit("chatEvent", payload);
+    // Scope `chatEvent` emissions by `chatScope` so personal/bot chat events
+    // delivered through subscription handlers never leak into project
+    // `agentChat` listeners.
+    if ((subscription.payload.chatScope ?? "project") === "project") {
+      this.emit("chatEvent", payload);
+    }
   }
 
   private handleTerminalSnapshot(payload: SyncTerminalSnapshotPayload): void {
@@ -1834,7 +1920,15 @@ export class AdeSyncClient {
       return;
     }
 
-    const trimmed = trimTerminalUtf8Prefix(payload.data, watermark - range.startOffset);
+    const overlap = watermark - range.startOffset;
+    if (overlap <= 0) {
+      subscription.sinceOffset = range.endOffset;
+      if (!payload.data) return;
+      subscription.handlers.data?.(payload);
+      return;
+    }
+
+    const trimmed = trimTerminalUtf8Prefix(payload.data, overlap);
     subscription.sinceOffset = range.endOffset;
     if (!trimmed.value) return;
     subscription.handlers.data?.({
@@ -1920,7 +2014,7 @@ export class AdeSyncClient {
     else pending.reject(new AdeSyncError(payload.message ?? "Project switch failed.", "project_switch_failed", payload));
   }
 
-  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false): void {
+  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false, maxBytes = subscription.payload.maxBytes): void {
     if (!this.connection.isConnected()) return;
     try {
       this.connection.send({
@@ -1930,6 +2024,7 @@ export class AdeSyncClient {
           : subscription.payload.projectId ?? null,
         payload: {
           ...subscription.payload,
+          ...(maxBytes != null ? { maxBytes } : {}),
           ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : {}),
         },
       });
@@ -2242,7 +2337,7 @@ export class AdeSyncClient {
     for (const request of pending) {
       clearTimeout(request.timer);
       if (request.generation === generation) request.resolve(payload);
-      else request.reject(new AdeSyncError("Connection changed before the catalog arrived.", "disconnected"));
+      else request.reject(connectionLost("Connection changed before the catalog arrived.", "disconnected"));
     }
   }
 
@@ -2311,7 +2406,7 @@ export class AdeSyncClient {
 
   private requireReadyGeneration(): number {
     if (this.readiness !== "ready" || !this.connection.isConnected()) {
-      throw new AdeSyncError("Reconnecting to this computer. Try again when connected.", "not_connected");
+      throw connectionLost("Reconnecting to this computer. Try again when connected.", "not_connected");
     }
     return this.clientGeneration;
   }
@@ -2319,11 +2414,11 @@ export class AdeSyncClient {
   private connectionError(error: unknown): Error {
     return error instanceof AdeSyncError
       ? error
-      : new AdeSyncError(
+      : carryExpected(error, new AdeSyncError(
           error instanceof Error ? error.message : "Connection to this computer was lost.",
           "not_connected",
           error,
-        );
+        ));
   }
 
   private async persistCurrentEnvironment(
@@ -2336,7 +2431,9 @@ export class AdeSyncClient {
       .then(async () => {
         const current = await this.envStore.getEnvironment(envId);
         if (!current) return;
-        await this.envStore.saveEnvironment(update(current));
+        const next = update(current);
+        if (next === current) return;
+        await this.envStore.saveEnvironment(next);
       });
     this.environmentPersistenceTail = persistence;
     await persistence;

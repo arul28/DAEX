@@ -303,6 +303,13 @@ h6 {
   --tab-strip-fade-end: 0px;
 }
 
+/* Tab search sits outside the scrolling mask. It shows while the strip clips
+   tabs or another window has tabs. Keep it while open or focused so resizing
+   the window doesn't drop keyboard focus. */
+.ade-shell-project-tab-strip:not([data-overflow-start], [data-overflow-end]) + .ade-tab-search:not(:focus, [data-state="open"], [data-other-windows]) {
+  display: none;
+}
+
 .ade-shell-project-tab-strip[data-overflow-start] {
   --tab-strip-fade-start: 24px;
 }
@@ -2232,9 +2239,9 @@ body.ade-project-sidebar-resizing {
 }
 
 /* Global input focus ring (ensures all inputs get consistent treatment).
-   A field drawn inside its own focusable frame (the PR filter search) rings
-   the frame instead. */
-input:not([type="checkbox"]):not([type="radio"]):not(.xterm-helper-textarea):not(.ade-palette-search):not(.ade-prf-search-input):focus,
+   A field drawn inside its own focusable frame (the PR filter search, the
+   Settings → Voice picker search) rings the frame instead. */
+input:not([type="checkbox"]):not([type="radio"]):not(.xterm-helper-textarea):not(.ade-palette-search):not(.ade-prf-search-input):not(.ade-voice-picker-input):focus,
 textarea:focus,
 select:focus {
   border-color: var(--color-accent);

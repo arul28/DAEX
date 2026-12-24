@@ -14,7 +14,12 @@ import type {
   CreateLaneFromPrBranchPreflightResult,
   LaneSummary,
 } from "../../../shared/types";
-import type { DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { buildDeeplink, machineHintOfNavigationTarget, type DeeplinkEnvelope } from "../../../shared/deeplinks";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { useAccountMachines } from "../../lib/account";
+import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { openExternalUrl } from "../../lib/openExternal";
 import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueInSheet } from "../../lib/issueNavigation";
@@ -50,6 +55,8 @@ export type InboundDeeplinkTarget =
 export type InboundDeeplinkDispatchOptions = {
   suppressUnresolved?: boolean;
   forceLocal?: boolean;
+  /** Wall-clock ms when an inbound call link was opened, so late arrival skips dialing. */
+  callOpenedAtMs?: number;
 };
 
 export type InboundDeeplinkModalProps = {
@@ -117,6 +124,19 @@ function targetEnvelope(target: AppNavigationTarget): DeeplinkEnvelope | null {
   return null;
 }
 
+/** The link again, for the owner routing: it asks that computer which project holds the chat. */
+function chatLinkUrl(target: AppNavigationTarget, accountMachineKey: string): string | null {
+  if ((target.kind !== "work" && target.kind !== "chat") || !target.sessionId) return null;
+  return buildDeeplink({
+    kind: "session",
+    sessionId: target.sessionId,
+    ...(target.laneId ? { laneId: target.laneId } : {}),
+    ...(target.event != null ? { event: target.event } : {}),
+    ...(target.offset != null ? { offset: target.offset } : {}),
+    accountMachineKey,
+  });
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -134,12 +154,18 @@ export function InboundDeeplinkModal({
   const [loading, setLoading] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  /** A step the person takes on the chat's computer, when this one can't open it there. */
+  const [openThereStep, setOpenThereStep] = React.useState<string | null>(null);
   const branchTarget = currentTarget.kind === "branch" ? currentTarget : null;
   const isBranchOnly = branchTarget ? !branchTarget.prNumber : false;
   const laneImportAvailable = typeof window.ade?.lanes?.importBranch === "function";
   // The lane goes on the tab's copy: `lanes` and `onLaneOpened` are that machine's.
   const tabCopyPin = useTabCopyPin();
   const tabCopyPinKey = tabCopyPin?.key ?? null;
+  // A chat link that names its computer: the box says which one, and whether it is online.
+  const machineHint = currentTarget.kind === "foreign" ? machineHintOfNavigationTarget(currentTarget.original) : null;
+  const thisMachineKey = useThisMachineKey(machineHint != null);
+  const { machines: accountMachines } = useAccountMachines(machineHint != null);
 
   React.useEffect(() => {
     setCurrentTarget(normalizeInboundTarget(target));
@@ -311,19 +337,76 @@ export function InboundDeeplinkModal({
     }
 
     if (currentTarget.kind !== "foreign") return null;
+    const remoteHint = machineHint && !(thisMachineKey && sameMachineKey(machineHint, thisMachineKey)) ? machineHint : null;
+    const remoteMachine = remoteHint ? accountMachines.find((entry) => sameMachineKey(entry.machineKey, remoteHint)) ?? null : null;
+    const remoteName = (remoteMachine && accountMachineDisplayName(remoteMachine)) || "another computer";
+    const original = currentTarget.original;
+    // Its computer answered that it has no such chat.
+    const missingThere = (original.kind === "work" || original.kind === "chat") && Boolean(original.missingOnMachine);
+    if (remoteHint && !missingThere) {
+      const url = chatLinkUrl(original, remoteHint);
+      const openThere = async () => {
+        const handOff = window.ade?.app?.openOwnedDeeplink;
+        const step = `Open ${BRAND.NAME} on ${remoteName} to see this chat.`;
+        if (!url || !handOff) {
+          setOpenThereStep(step);
+          return;
+        }
+        setBusy(true);
+        setError(null);
+        try {
+          if (await handOff(url)) onClose();
+          else setOpenThereStep(step);
+        } catch (err) {
+          setError(formatActionError(err));
+        } finally {
+          setBusy(false);
+        }
+      };
+      // The web client can't ask a computer where its chat is, so it can't open it there.
+      const canOpenThere = Boolean(remoteMachine) && !isWebClientMode();
+      const detail = openThereStep ?? (!remoteMachine
+        ? `That computer isn't on your ${BRAND.NAME} account here. Sign it in, then try again.`
+        : !remoteMachine.online
+          ? `${remoteName} is offline. Open ${BRAND.NAME} on it, then try again.`
+          : canOpenThere
+            ? `${BRAND.NAME} couldn't open it from here yet.`
+            : `Open ${BRAND.NAME} on ${remoteName} to see this chat.`);
+      return renderFrame(
+        "Chat on another computer",
+        <>
+          <div style={{ fontFamily: SANS_FONT, fontSize: 13, color: COLORS.textPrimary, lineHeight: 1.5 }}>This chat is on {remoteName}.</div>
+          <div style={{ fontFamily: SANS_FONT, fontSize: 12, color: COLORS.textSecondary, lineHeight: 1.5 }}>{detail}</div>
+        </>,
+        [
+          { label: "Close", onClick: onClose, disabled: busy, variant: "secondary" },
+          ...(remoteMachine && canOpenThere
+            ? [{
+              label: busy ? "Opening..." : remoteMachine.online ? `Open on ${remoteName}` : "Try again",
+              onClick: () => void openThere(),
+              disabled: busy || !url,
+              variant: "solid" as const,
+            }]
+            : []),
+        ],
+      );
+    }
     const envelope = currentTarget.envelope;
     const repoLabel = envelope?.repoOwner && envelope.repoName ? `${envelope.repoOwner}/${envelope.repoName}` : null;
     // A link that names its machine and project was routed to that project, so
-    // what it points at is gone from it, not somewhere else.
-    const original = currentTarget.original;
-    const owned = (original.kind === "lane" || original.kind === "chat" || original.kind === "work")
-      && Boolean(original.ownership?.accountMachineKey && original.ownership.projectId);
-    const headline = owned
-      ? `This ${currentTarget.entity} is no longer in this project. It may have been archived or deleted.`
-      : repoLabel
-        ? `This ${currentTarget.entity} lives in ${repoLabel} on another machine.`
-        // No repo and no connected machine holds it: do not claim where it lives.
-        : `${BRAND.NAME} cannot find this ${currentTarget.entity} on this machine or on a connected machine.`;
+    // what it points at is gone from it, not somewhere else. So is a chat its
+    // computer says it doesn't have.
+    const owned = missingThere || ((original.kind === "lane" || original.kind === "chat" || original.kind === "work")
+      && Boolean(original.ownership?.accountMachineKey && original.ownership.projectId));
+    const missingOn = !remoteHint ? "This computer" : remoteMachine ? remoteName : "Its computer";
+    const headline = missingThere
+      ? `${missingOn} doesn't have this chat. It may have been archived or deleted.`
+      : owned
+        ? `This ${currentTarget.entity} is no longer in this project. It may have been archived or deleted.`
+        : repoLabel
+          ? `This ${currentTarget.entity} lives in ${repoLabel} on another machine.`
+          // No repo and no connected machine holds it: do not claim where it lives.
+          : `${BRAND.NAME} cannot find this ${currentTarget.entity} on this machine or on a connected machine.`;
     const hasRepo = Boolean(envelope?.repoOwner && envelope.repoName);
     const actions: React.ReactNode[] = [];
     if (hasRepo && envelope?.branch) {

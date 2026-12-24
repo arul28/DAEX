@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   CaretLeft,
@@ -27,9 +27,8 @@ import { isSettingsProviderId } from "./providers/providerLabels";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
+  MachineRouted,
   MachineUnavailableNotice,
-  routedPageFor,
-  machineRouteNeedsUpdate,
   machineSectionAvailable,
   type MachineSectionKind,
   type PickableSectionKind,
@@ -54,6 +53,7 @@ const AppearanceSection = React.lazy(() => import("./AppearanceSection").then((m
 const AppleDevicesSection = React.lazy(() => import("./AppleDevicesSection").then((m) => ({ default: m.AppleDevicesSection })));
 const AndroidDevicesSection = React.lazy(() => import("./AndroidDevicesSection").then((m) => ({ default: m.AndroidDevicesSection })));
 const ChatSection = React.lazy(() => import("./ChatSection").then((m) => ({ default: m.ChatSection })));
+const VoiceSettingsSection = React.lazy(() => import("./VoiceSettingsSection").then((m) => ({ default: m.VoiceSettingsSection })));
 const KeyboardPage = React.lazy(() => import("./keyboard/KeyboardPage").then((m) => ({ default: m.KeyboardPage })));
 const BudgetCapSettings = React.lazy(() => import("./BudgetCapEditor").then((m) => ({ default: m.BudgetCapSettings })));
 const AdeCliSection = React.lazy(() => import("./AdeCliSection").then((m) => ({ default: m.AdeCliSection })));
@@ -75,6 +75,7 @@ const BrowserSettingsSection = React.lazy(() => import("./BrowserSettingsSection
 const DiagnosticsSharingSection = React.lazy(() => import("./DiagnosticsSharingSection").then((m) => ({ default: m.DiagnosticsSharingSection })));
 const ResetAdeSection = React.lazy(() => import("./ResetAdeSection").then((m) => ({ default: m.ResetAdeSection })));
 const DatabaseCopiesSection = React.lazy(() => import("./DatabaseCopiesSection").then((m) => ({ default: m.DatabaseCopiesSection })));
+const ImportAppsSection = React.lazy(() => import("./ImportAppsSection").then((m) => ({ default: m.ImportAppsSection })));
 const ProvidersSection = React.lazy(() => import("./ProvidersSection").then((m) => ({ default: m.ProvidersSection })));
 const AccountCloudProvidersPanel = React.lazy(() => import("./providers/cloud/AccountCloudProvidersPanel").then((m) => ({ default: m.AccountCloudProvidersPanel })));
 const WebMcpServersCard = React.lazy(() => import("./WebAccountCloudCards").then((m) => ({ default: m.WebMcpServersCard })));
@@ -96,7 +97,7 @@ const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPag
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
 const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
-import { SettingsMachineScopeProvider, useProvidersPlace } from "./SettingsMachineScope";
+import { PROVIDER_COMPUTER_PARAM, openProviderOn, useProvidersPlace } from "./SettingsMachineScope";
 import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
 import {
   SETTINGS_ENTRIES,
@@ -217,9 +218,15 @@ function AgentsTabContent() {
     if (next) nextParams.set("provider", next);
     else nextParams.delete("provider");
     nextParams.delete("harnesses");
-    // Back from a tool picked in a computer's own list returns to that list.
-    if (next && place === "computer") nextParams.set("from", "tools");
-    else nextParams.delete("from");
+    // A tool picked in a computer's own list is the provider's one page with
+    // that computer picked; Back returns to the list.
+    const machine = nextParams.get("machine");
+    if (next && place === "computer" && machine) {
+      openProviderOn(nextParams, machine, "tools");
+    } else {
+      nextParams.delete("from");
+      if (!next) nextParams.delete(PROVIDER_COMPUTER_PARAM);
+    }
     navigate(
       {
         pathname: location.pathname,
@@ -559,7 +566,7 @@ const TAB_GROUPS = {
   },
   data: {
     title: "Your data",
-    description: `The copies ${BRAND.NAME} keeps before an update changes your databases.`,
+    description: `Bring work in from another app, and the copies ${BRAND.NAME} keeps before an update.`,
     icon: <Database size={15} weight="duotone" />,
     tone: "amber",
   },
@@ -677,6 +684,14 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
       title: `Send a report to ${BRAND.NAME}`,
       group: "privacy",
     },
+    // Reads the other app's files on this computer: plain IPC, no pin, so `local`.
+    {
+      entryIds: ["advanced.import-apps"],
+      render: () => <ImportAppsSection />,
+      machine: "local",
+      title: "Import from another app",
+      group: "data",
+    },
     // Files beside this computer's databases: plain IPC, no pin, so `local`.
     {
       entryIds: ["advanced.database-copies"],
@@ -728,6 +743,12 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     {
       entryIds: "tab",
       render: () => <ChatSection />,
+    },
+  ],
+  voice: [
+    {
+      entryIds: "tab",
+      render: () => <VoiceSettingsSection />,
     },
   ],
   keyboard: [
@@ -883,60 +904,6 @@ function ProjectCopyTabContent({ tab }: { tab: SettingsTabId }) {
       </div>
       <MachineTabContent tab={tab} machine={copy.page} standalone={false} />
     </ProjectCopyScopeProvider>
-  );
-}
-
-/**
- * A `machine` or `account` section: rendered under the machine's routed
- * scope (`routedPageFor`), so its pin is the copy of this repository there or
- * else the machine's own route. Keyed on that route: a machine that gains or
- * loses its copy remounts the section on the new route instead of keeping
- * closures and feeds bound to the old one. A machine whose brain is too old
- * for the machine route gets the sentence that says to update it.
- */
-function MachineRouted({
-  page,
-  domain,
-  titles,
-  holdWhileActiveSignIn = false,
-  children,
-}: {
-  page: SettingsMachinePage;
-  domain?: MachineScopeLaterDomain;
-  titles: string[];
-  holdWhileActiveSignIn?: boolean;
-  children: React.ReactNode;
-}) {
-  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
-  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
-  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
-  useEffect(() => {
-    if (holdingCurrentMachine) return;
-    if (computedRouted) lastRoutedRef.current = computedRouted;
-    else lastRoutedRef.current = null;
-  }, [computedRouted, holdingCurrentMachine]);
-  // While a sign-in sheet is actively running on this machine, keep the exact
-  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
-  // of `machineRoute` that falls back to `page.target` never remounts the
-  // Providers subtree and cancels the open sign-in.
-  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
-  if (!routed) {
-    return (
-      <MachineUnavailableNotice
-        machine={page}
-        unavailableTitles={titles}
-        needsUpdate={machineRouteNeedsUpdate(page, domain)}
-      />
-    );
-  }
-  // Keyed on both routes: a machine that gains or loses its copy of this
-  // repository remounts the section, so nothing stays bound to the old copy.
-  const projectTarget = routed.projectTarget;
-  const projectKey = projectTarget?.kind === "pinned" ? projectTarget.binding.key : projectTarget?.kind ?? "";
-  return (
-    <SettingsMachineScopeProvider key={`${routed.pin?.key ?? routed.machineId}|${projectKey}`} scope={routed}>
-      {children}
-    </SettingsMachineScopeProvider>
   );
 }
 

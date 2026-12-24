@@ -2,7 +2,7 @@ import type { OpenProjectBinding } from "../../shared/types";
 import type { WorkSidebarTab } from "../state/appStore";
 import type { WorkToolShowSurface } from "../../shared/types/workToolShow";
 import type { ToolHold, ToolHoldKind } from "../../shared/types/toolHolds";
-import { noteToolHold, noteToolHoldEnded } from "../state/toolHoldStore";
+import { noteToolHold, noteToolHoldEnded, noteToolHoldTakenHere } from "../state/toolHoldStore";
 import { showToast } from "../components/app/toast/toastStore";
 import { ipcErrorMessage } from "./format";
 import { showWorkToolSurfaceLocally } from "./workToolShowRequests";
@@ -63,6 +63,7 @@ export async function takeOverChatTool(args: {
       }, args.pin)
       : null;
     if (result?.hold) {
+      if (!args.quiet) noteToolHoldTakenHere(result.hold.holdId, args.pin);
       noteToolHold(result.hold);
       return result.hold;
     }

@@ -13,6 +13,9 @@ type OpenTarget =
   | { kind: "linear-issue"; issue: string; branch?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
+  | { kind: "bot"; botId: string }
+  | { kind: "call"; targetKind: "bot"; botId: string }
+  | { kind: "call"; targetKind: "session"; sessionId: string; laneId?: string }
   | { kind: "settings" }
   | { kind: "unknown" };
 
@@ -20,6 +23,7 @@ const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 const WEB_CLIENT_OPEN_ORIGIN = "https://app.ade-app.dev";
 
 const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
+const BOT_ID_RE = /^(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})$/;
 const ACCOUNT_PROJECT_ID_RE = /^ap_[0-9a-f]{32}$/;
 const LANE_SHARE_GRANT_ID_RE = /^ls_[0-9a-f]{32}$/;
 const LANE_SHARE_LINK_ID_RE = /^lk_[0-9a-f]{32}$/;
@@ -125,10 +129,11 @@ function hasValidAccountProjectId(query: URLSearchParams): boolean | null {
 
 function parseTarget(query: URLSearchParams): OpenTarget {
   const type = (query.get("type") ?? "").toLowerCase();
-  const sessionMachineHint = type === "session" && hasSessionMachineHint(query);
+  const isCallSession = type === "call" && Boolean((query.get("session") ?? "").trim()) && !(query.get("bot") ?? "").trim();
+  const sessionMachineHint = (type === "session" || isCallSession) && hasSessionMachineHint(query);
   const ownership = sessionMachineHint ? false : hasValidOwnership(query);
   const accountProject = hasValidAccountProjectId(query);
-  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run";
+  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run" || isCallSession;
   if ((ownership === null && type !== "automation-run" && owned) || (accountProject === null && owned)) {
     return { kind: "unknown" };
   }
@@ -208,6 +213,23 @@ function parseTarget(query: URLSearchParams): OpenTarget {
     const token = (query.get("id") ?? "").trim();
     if (LANE_SHARE_LINK_ID_RE.test(token) || LANE_SHARE_ONCE_TOKEN_RE.test(token)) {
       return { kind: "lane-share-link", token };
+    }
+  }
+  if (type === "bot") {
+    const botId = (query.get("id") ?? "").trim();
+    if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
+  }
+  if (type === "call") {
+    const botId = (query.get("bot") ?? "").trim();
+    const sessionId = (query.get("session") ?? "").trim();
+    if (botId && !sessionId && BOT_ID_RE.test(botId)) {
+      return { kind: "call", targetKind: "bot", botId };
+    }
+    if (sessionId && !botId && !CONTROL_CHAR_RE.test(sessionId) && sessionId.length <= 512) {
+      const laneId = sanitizeOgSegment((query.get("lane") ?? ""));
+      return laneId
+        ? { kind: "call", targetKind: "session", sessionId, laneId }
+        : { kind: "call", targetKind: "session", sessionId };
     }
   }
   if (type === "settings" && SETTINGS_ENTRY_ID_RE.test((query.get("id") ?? "").toLowerCase())) {
@@ -301,8 +323,20 @@ function describe(target: OpenTarget): { title: string; description: string } {
       };
     case "lane-share-link":
       return {
-        title: "Open a shared lane in DAEX",
-        description: "Someone shared a lane link with you. Open DAEX to request access or join.",
+        title: "Join a shared lane in DAEX",
+        description: "Open in DAEX to view or join this shared lane.",
+      };
+    case "bot":
+      return {
+        title: "Open your scout in DAEX",
+        description: "Opens its chat, where you can answer it.",
+      };
+    case "call":
+      return {
+        title: "Call in DAEX",
+        description: target.targetKind === "bot"
+          ? "Open DAEX to start a live voice call with this Scout."
+          : "Open DAEX to start a live voice call with this chat.",
       };
     case "settings":
       return {

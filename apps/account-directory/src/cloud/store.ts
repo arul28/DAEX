@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -13,6 +13,7 @@ import {
   usesHours,
   type CloudOffers,
   freePeriodFor,
+  monthlyPeriodFor,
   hoursMilliFor,
   isMeteredStatus,
   isRestingStatus,
@@ -21,7 +22,7 @@ import {
   type CloudComputerType,
   type CloudPaidPlanId,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 
@@ -31,7 +32,7 @@ import { machineCopiesGoneStatements } from "../accountProjects/store";
  * tick writes only when something changed.
  */
 
-export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
+export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerTokenEnv & CloudEmailEnv & {
   DB: D1Database;
   AGENT37_API_KEY?: string;
   /**
@@ -43,6 +44,20 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   CLOUD_ENVIRONMENT?: string;
   /** Secret. The provider's status webhook signing secret (`whsec_…`, `computerStatus.ts`). Unset: the webhook answers 503. */
   AGENT37_WEBHOOK_SECRET?: string;
+  /** Texting a scout from Messages (`scoutTexts.ts`): `all`, `off` (unset), or comma-separated user ids. */
+  SCOUT_TEXTS?: string;
+  /** How many people may text at once; unset: 25, Photon's free plan. */
+  SCOUT_TEXTS_SEATS?: string;
+  /** `on`: a texted contact card can also call the scout. Off (unset) until the iPhone app that opens call links is out. */
+  SCOUT_CALL_CARDS?: string;
+  /** Secret. Photon's project key (`pho_sk_…`, `photon.ts`). Unset: texting is hidden. */
+  PHOTON_API_KEY?: string;
+  /** Photon's project (`pho_prj_…`). */
+  PHOTON_PROJECT_ID?: string;
+  /** Secret. Signs Photon's events (`whsec_…`). Unset: its webhook answers 503. */
+  PHOTON_WEBHOOK_SECRET?: string;
+  /** The webhook relay, which carries a person's texts to their scout's home computer. */
+  WEBHOOK_RELAY?: { fetch: typeof fetch };
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
   /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
@@ -112,6 +127,12 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   STRIPE_PORTAL_CONFIG_ID?: string;
   /** A clean https origin on this Worker for Stripe's return pages (`https://account.ade-app.dev`). Unset: the request's own origin. */
   BILLING_RETURN_ORIGIN?: string;
+  /** Secret. DAEX's Gravity advertiser key: conversions to Gravity's Conversions API (`gravityAdvertiser.ts`). */
+  GRAVITY_ADVERTISER_API_KEY?: string;
+  /** `on` sends Gravity conversions (`gravityAdvertiser.ts`); anything else sends nothing. */
+  GRAVITY_ADVERTISER?: string;
+  /** Gravity Events Manager's CAPI test code: conversions go as tests while it is set. */
+  GRAVITY_ADVERTISER_TEST_CODE?: string;
   /** Server-side product analytics (`analytics.ts`); unset sends nothing. */
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
@@ -136,6 +157,16 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   GITHUB_APP_TOKEN_KEY?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
+  /**
+   * The "DAEX Upstream" GitHub OAuth app (`upstreamGithub.ts`). With both, the
+   * server's reads of public repositories count against the app (5,000 an
+   * hour); without the secret they count against a shared address (60 an hour).
+   */
+  UPSTREAM_GITHUB_CLIENT_ID?: string;
+  /** Secret. */
+  UPSTREAM_GITHUB_CLIENT_SECRET?: string;
+  /** The origin of the app's one callback URL at GitHub (`upstreamGithubAccount.ts`). Unset: the request's own. */
+  UPSTREAM_GITHUB_CALLBACK_ORIGIN?: string;
 };
 
 /** The deployed production Worker, where a missing secret or an email that can't be sent is a failure, not a setup. */
@@ -233,6 +264,24 @@ export type ComputerRow = {
   bot_id?: string | null;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  runner_chat_id?: string | null;
+  runner_project_origin?: string | null;
+  /**
+   * When it was found signed out of DAEX, null once it checked in after that (migration 0146, `computerSignIn.ts`).
+   * Kept in `cloud_computer_sign_ins`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  signed_out_at?: number | null;
+  /**
+   * True when this computer belongs to a DAEX Upstream task (`cloud_upstream_tasks`,
+   * matched by `lane_id` or `request_id`). Hydrated alongside `bot_id` by `withBotLinks`
+   * and `parseAccountSnapshot` so Upstream computers draw from the separate monthly
+   * Upstream credits before touching the account's regular monthly credits.
+   */
+  upstream?: boolean;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -319,6 +368,8 @@ export type AccountRow = {
   paid_plan_next: CloudPaidPlanId | null;
   included_milli: number;
   used_milli: number;
+  /** Settled Upstream free credits used this period (`cloud_upstream_credits`). Hydrated by `parseAccountSnapshot` / `settleAccounts`. */
+  upstream_used_milli?: number;
   period_start: number;
   period_end: number;
   stripe_customer_id: string | null;
@@ -372,6 +423,7 @@ export type AccountRow = {
   free_github_hold: string | null;
   /** 1: used ADE Cloud before the GitHub rules shipped, so they don't apply. */
   free_github_exempt: number;
+  unverified_admitted_at?: number | null;
   /** When a card saved with no charge unlocked the free hours for a GitHub account younger than 30 days. */
   free_card_unlocked_at: number | null;
   /** Unused since migration 0032 (the grace design's due time and warned list); always null. */
@@ -399,6 +451,14 @@ export type AccountRow = {
   test_hours_milli?: number | null;
   test_until?: number | null;
   test_note?: string | null;
+  /**
+   * Owner-gifted real paid plan (migration 0131, `ownerAccounts.ts`): acts
+   * like a real paying Plus/Pro/Max everywhere without touching Stripe billing.
+   */
+  comp_plan?: string | null;
+  comp_until?: number | null;
+  comp_note?: string | null;
+  comp_granted_at?: number | null;
   /** Pricing v3 (migration 0084): when a reply's ad request delivered the ads notice to an account that never answered it (`adPrice.ts` `adsOnHere`). */
   ad_notice_shown_at?: number | null;
   /** Pricing v3 (migration 0084): the account's first counted proof, not a Free Models one (`adPrice.ts` `UNANSWERED_PROOF_MS`). */
@@ -430,7 +490,7 @@ const REQUESTS_PER_MINUTE = {
    * never a real save.
    */
   uploads: 1_200,
-  /** Agent limits, event-wake topics, the account lane index and model favorites changes. */
+  /** Always-allow rules, event-wake topics, the account lane index and model favorites changes. */
   settings: 120,
   /** The spend cap (`spendCap/`): a machine's turn reports (one per finished pay-per-use turn, batched) and totals reads. */
   spend: 120,
@@ -462,6 +522,10 @@ const REQUESTS_PER_MINUTE = {
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
   agent_ledger_write: 30,
+  /** DAEX Upstream's page and its issues (`upstream.ts`), kept apart from the starts. */
+  upstream_reads: 90,
+  /** Issues one account starts in DAEX Upstream. */
+  upstream_starts: 20,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -474,14 +538,23 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
+  /** Projects that ask to join DAEX Upstream from the website, all callers together: each asks GitHub, on the budget the page lives on. */
+  upstream_joins: 1_000,
+  /** The same from one account, in the app: a flood on the website never closes this way in. */
+  upstream_joins_own: 30,
+  /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
+  scout_texts_setup: 10,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
 const REQUESTS_PER_DAY = {
   /** Bot asks queued for a cloud bot (`origin: "bot"`, `chatMessages.ts`), every bot of the account together. */
   bot_queue_asks: CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY,
-  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery; past it, listeners wake unfiltered. */
+  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery of a type its filters name; past it, listeners with filters stay asleep. */
   event_filter_checks: CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY,
+  /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
+  scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
+  scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -596,9 +669,104 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
     });
     return;
   }
-  // The event name, plus the closed codes that say which failure it was:
-  // `meta` also carries account and instance ids and free text, which stay in the log.
+  sendCloudFailure(event, meta, area, detail);
+}
+
+/**
+ * The Sentry event of a failure: its name, plus the closed codes that say
+ * which failure it was. `meta` also carries account and instance ids and free
+ * text, which stay in the log.
+ */
+function sendCloudFailure(event: string, meta: Record<string, unknown>, area = "cloud", detail?: Record<string, unknown>): void {
   Sentry.captureMessage(event, { level: "warning", fingerprint: [event], tags: { area, ...failureCodeTags(meta) }, ...(detail ? { extra: detail } : {}) });
+}
+
+/** Failures within the window that make an outage, and how often one is told. */
+const OUTAGE_FAILURES = 5;
+const OUTAGE_ALERT_EVERY_MS = 30 * 60_000;
+
+/**
+ * For a failure its caller logged and got past (another provider answered, a
+ * person was asked to wait): Sentry hears of the outage, not of each blip.
+ * `OUTAGE_FAILURES` within `windowMs` send one event, and then none for
+ * `OUTAGE_ALERT_EVERY_MS`, counted across isolates under `key`. Never throws.
+ */
+export async function reportOutage(
+  env: CloudDb,
+  event: string,
+  meta: Record<string, unknown>,
+  now: number,
+  how: { key: string; windowMs: number; area?: string },
+): Promise<void> {
+  try {
+    const failures = await recentFailures(env, `${how.key}_failures`, now, how.windowMs);
+    if (failures < OUTAGE_FAILURES || !(await claimEvery(env, `${how.key}_alert_at`, OUTAGE_ALERT_EVERY_MS, now))) return;
+    sendCloudFailure(event, meta, how.area, { failures, windowMinutes: how.windowMs / 60_000 });
+  } catch {
+    // A count that can't be saved must not hide the outage.
+    reportCloudFailure(event, meta, how.area);
+  }
+}
+
+/**
+ * Adds a failure to the times saved under `key`, in one atomic write, and
+ * returns how many of the last `OUTAGE_FAILURES` are within `windowMs`.
+ */
+async function recentFailures(env: CloudDb, key: string, now: number, windowMs: number): Promise<number> {
+  const row = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, json_array(?2), ?2)
+    on conflict (key) do update set updated_at = excluded.updated_at, value = (
+      select json_group_array(at) from (
+        select value as at from json_each(json_insert(cloud_settings.value, '$[#]', ?2)) where value > ?3 order by value desc limit ?4
+      )
+    )
+    returning json_array_length(value) as failures
+  `).bind(key, now, now - windowMs, OUTAGE_FAILURES).first<{ failures: number }>();
+  return Number(row?.failures ?? 1);
+}
+
+/** Failed ticks in a row before an outage the provider ends by itself reaches Sentry. */
+const TRANSIENT_FAILURE_ALERT_TICKS = 3;
+/** A streak whose last failed tick is older than this is over: the slowest of these checks runs every ten minutes. */
+const FAILURE_STREAK_GAP_MS = 60 * 60_000;
+
+/**
+ * One read of the provider in a cron tick, or null when it failed: the failure
+ * is reported here, as `event`. An outage (a 5xx, a 429, a timeout) mostly ends
+ * by the next tick, so it is only logged until it failed
+ * `TRANSIENT_FAILURE_ALERT_TICKS` ticks in a row. Any other failure (a key
+ * refused or missing, an answer DAEX can't read) reaches Sentry at once. The
+ * streak is a `cloud_settings` row, since each tick may run in a new isolate;
+ * a tick that works deletes it, and writes nothing when there is none. Never throws.
+ */
+export async function readForTick<T>(env: CloudDb, event: string, now: number, read: () => Promise<T>): Promise<T | null> {
+  const streakKey = `failure_streak:${event}`;
+  let answer: T;
+  try {
+    answer = await read();
+  } catch (error) {
+    // The provider's own answer or silence; anything else (a D1 read, a missing key) failed at DAEX.
+    const provider = error instanceof CloudProviderError && error.code !== "no_provider_key" ? { status: error.status, provider: "agent37" } : {};
+    const meta = {
+      code: error instanceof CloudProviderError ? error.code : "unknown",
+      ...provider,
+      message: error instanceof Error ? error.message.slice(0, 160) : "unknown",
+    };
+    if (!isTransientProviderError(error)) {
+      reportCloudFailure(event, meta);
+      return null;
+    }
+    // A count that can't be saved must not hide the outage.
+    const failedTicks = await countInSettings(env, streakKey, now, FAILURE_STREAK_GAP_MS)
+      .catch(() => TRANSIENT_FAILURE_ALERT_TICKS);
+    if (failedTicks < TRANSIENT_FAILURE_ALERT_TICKS) logCloud(event, { ...meta, failedTicks });
+    else reportCloudFailure(event, { ...meta, failedTicks });
+    return null;
+  }
+  await env.DB.prepare("delete from cloud_settings where key = ?").bind(streakKey).run().catch((error: unknown) => {
+    logCloud("cloud.failure_streak_end_failed", { failure: event, message: error instanceof Error ? error.message : "unknown" });
+  });
+  return answer;
 }
 
 /**
@@ -610,6 +778,7 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
 const FAILURE_CODE_TAGS: ReadonlyArray<readonly [string, string]> = [
   ["code", "failure_code"], ["kind", "failure_kind"], ["step", "failure_step"], ["reason", "failure_reason"],
   ["look", "failure_kind"], ["job", "failure_kind"], ["alert", "failure_kind"], ["signal", "failure_kind"], ["abuse", "failure_kind"], ["emailKind", "failure_kind"],
+  ["provider", "provider"], ["component", "component"], ["surface", "surface"],
 ];
 const FAILURE_CODE_VALUE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
 
@@ -628,10 +797,21 @@ function failureCodeTags(meta: Record<string, unknown>): Record<string, string> 
  * `cloud_abuse_events` row for the account. `detail` holds counts and closed
  * codes, never a secret. Never throws: a failed write is reported and the caller goes on.
  */
-export async function reportCloudAbuse(env: CloudDb, kind: string, userId: string | null, detail: Record<string, unknown> = {}, now = Date.now()): Promise<void> {
+export async function reportCloudAbuse(
+  env: CloudDb,
+  kind: string,
+  userId: string | null,
+  detail: Record<string, unknown> = {},
+  now = Date.now(),
+  extraTags?: Record<string, string>,
+): Promise<void> {
   logCloud(`cloud.abuse.${kind}`, { userId, ...detail });
   // Only the kind: the account id stays in the log line and the row.
-  Sentry.captureMessage(`cloud.abuse.${kind}`, { level: "error", fingerprint: ["cloud.abuse", kind], tags: { area: "cloud-abuse" } });
+  Sentry.captureMessage(`cloud.abuse.${kind}`, {
+    level: "error",
+    fingerprint: ["cloud.abuse", kind],
+    tags: { area: "cloud-abuse", ...extraTags },
+  });
   try {
     await env.DB.prepare("insert into cloud_abuse_events (user_id, kind, detail_json, created_at) values (?, ?, ?, ?)")
       .bind(userId, kind, JSON.stringify(detail), now).run();
@@ -673,36 +853,146 @@ export async function writeSetting(env: CloudEnv, key: string, value: string, no
   `).bind(key, value, now).run();
 }
 
+/**
+ * Counts one more under `key` in one atomic write, so counts from several
+ * isolates add up. Returns the count with this one: 1 again once
+ * `startOverAfterMs` passed since the last one.
+ */
+export async function countInSettings(env: CloudDb, key: string, now: number, startOverAfterMs: number): Promise<number> {
+  const row = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, '1', ?2)
+    on conflict (key) do update set
+      value = case when cloud_settings.updated_at <= ?3 then '1' else cast(cast(cloud_settings.value as integer) + 1 as text) end,
+      updated_at = ?2
+    returning value
+  `).bind(key, now, now - startOverAfterMs).first<{ value: string }>();
+  return Number(row?.value ?? 1);
+}
+
+/** Takes `key` for `everyMs`: true for one caller, across isolates, false until that long after it. */
+export async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
+  const claim = await env.DB.prepare(`
+    insert into cloud_settings (key, value, updated_at) values (?1, ?2, ?3)
+    on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.updated_at <= ?4
+  `).bind(key, String(now), now, now - everyMs).run();
+  return (claim.meta?.changes ?? 0) === 1;
+}
+
 /* ---- Computers ---- */
 
+/** SQL: when the computer `c` was found signed out (`computerSignIn.ts`); null once it checked in after that. */
+const SIGNED_OUT_AT_SQL = `(
+  select s.signed_out_at from cloud_computer_sign_ins s
+  where s.instance_id = c.instance_id and not exists (
+    select 1 from machines m where m.user_id = c.user_id and m.machine_key = c.machine_key and m.last_seen_at > s.signed_out_at
+  )
+)`;
+
+/** When each of these computers (a JSON list of ids) was found signed out. A failed read says none: it never fails its caller. */
+async function readSignedOutAt(env: CloudDb, idsJson: string): Promise<Map<string, number | null>> {
+  try {
+    const rows = await env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`)
+      .bind(idsJson).all<{ instance_id: string; signed_out_at: number | null }>();
+    return new Map((rows.results ?? []).map((row) => [row.instance_id, row.signed_out_at]));
+  } catch (error) {
+    reportCloudFailure("cloud.signed_out_read_failed", { message: error instanceof Error ? error.message : String(error) });
+    return new Map();
+  }
+}
+
 /**
- * Puts each computer's bot link (`cloud_bot_computers`, migration 0096, `botComputers.ts`) on its row as
- * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
+ * Whether the computer is known to be signed out, read now: a row read without `withBotLinks` doesn't say.
+ * A failed read throws: taken as signed in, it would wake the computer for nothing.
+ */
+export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`select ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id = ?`)
+    .bind(instanceId).first<{ signed_out_at: number | null }>();
+  return row?.signed_out_at != null;
+}
+
+/**
+ * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
+ * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
+ * `computerSignIn.ts`). One read each. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
-export async function withBotLinks<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLinks<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+>(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
-  const links = (await env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...new Set(rows.map((row) => row.instance_id))])).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>()).results ?? [];
-  const byId = new Map(links.map((link) => [link.instance_id, link]));
+  const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
+  // Skip querying `cloud_upstream_tasks` for rows already hydrated by `parseAccountSnapshot`.
+  const upstreamCandidateIds = [...new Set(
+    rows
+      .filter((row) => row.upstream === undefined)
+      .flatMap((row) => [row.lane_id, row.request_id])
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
+  )];
+  const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
+    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
+          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
+        }
+        reportCloudFailure("cloud.runner_links_read_failed", { message });
+        throw error;
+      }),
+    readSignedOutAt(env, idsJson),
+    upstreamCandidateIds.length > 0
+      ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))")
+          .bind(JSON.stringify(upstreamCandidateIds)).all<{ user_id: string; launch_id: string }>()
+          .catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) {
+              return { results: [] as Array<{ user_id: string; launch_id: string }> };
+            }
+            reportCloudFailure("cloud.upstream_links_read_failed", { message });
+            throw error;
+          })
+      : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
+  ]);
+  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
+  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
+  const upstreamByKey = new Set((upstreamRes.results ?? []).map((task) => `${task.user_id}:${task.launch_id}`));
   for (const row of rows) {
-    const link = byId.get(row.instance_id);
+    const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
     row.bot_project_origin = link?.bot_project_origin ?? null;
+    const runner = runnerById.get(row.instance_id);
+    row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_project_origin = runner?.project_origin ?? null;
+    row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
+    if (row.upstream === undefined && row.user_id) {
+      row.upstream = Boolean(
+        (row.lane_id && upstreamByKey.has(`${row.user_id}:${row.lane_id}`))
+        || (row.request_id && upstreamByKey.has(`${row.user_id}:${row.request_id}`)),
+      );
+    }
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
-export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLink<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+>(
   env: CloudDb,
   row: T | null,
 ): Promise<T | null> {
   if (row) await withBotLinks(env, [row]);
   return row;
+}
+
+/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
+export function namesFeature(list: string | null | undefined, feature: string): boolean {
+  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
 }
 
 export async function ownedComputer(env: CloudEnv, userId: string, instanceId: string): Promise<ComputerRow | null> {
@@ -783,6 +1073,11 @@ export function moveQueuedMessagesStatement(
     where user_id = ? and machine_key = ? and chat_id = ?${onlyIf}
   `).bind(toMachineKey, MOVED_TO_OWN_MACHINE_MESSAGE_ERROR, now, userId, fromMachineKey, chatId, ...onlyIfBinds);
 }
+
+/** A message still waiting on a computer that was deleted before it brought the chat back. */
+const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
+/** The same for one the computer had claimed: it may have reached the chat there (a chat a move brought, filed under its old address). */
+const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
 
 /** A message the old computer took before a move paused it: it may have reached the chat there, so it is never sent again. */
 export const MOVE_CUT_MESSAGE_ERROR = "The move to the new computer started while this message was being sent. Check the chat, and send it again if it isn't there.";
@@ -882,9 +1177,54 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
         free_cost_micros = free_cost_micros + excluded.free_cost_micros
     `).bind(computer.instance_id, day, computer.user_id, ms, milli, computer.multiplier_milli, costMicros, adMs, adDiscount, computer.user_id, costMicros, ...(guard?.binds ?? [])));
   }
+  statements.push(...spendStatements(env, computer.user_id, "compute", computeCostMicrosFor(upTo - start, shape),
+    upTo, computer.instance_id + ":" + start, guard));
   if (chargedMilli > 0) {
-    statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
-      .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
+    const canBeUpstream = computer.upstream !== false && (Boolean(computer.lane_id) || Boolean(computer.request_id));
+    if (canBeUpstream) {
+      const guardSql = guard ? ` and ${guard.sql}` : "";
+      const guardBinds = guard?.binds ?? [];
+      const laneId = computer.lane_id ?? "";
+      const requestId = computer.request_id ?? "";
+      // Monthly Upstream free credits: check `cloud_upstream_tasks` atomically in SQL so even
+      // callers that pass raw `cloud_computers` rows (ad-price transitions, sign-in waits, Macs)
+      // never mis-bill covered Upstream work to `used_milli`. When not an Upstream task,
+      // `upstreamPoolSql` evaluates to 0 so the full `chargedMilli` goes straight into `used_milli`
+      // and `cloud_upstream_credits` is untouched.
+      const isUpstreamSql = `exists (select 1 from cloud_upstream_tasks t where t.user_id = cloud_accounts.user_id and t.launch_id in (?, ?))`;
+      const poolSql = `case when plan = 'free' and comp_plan is null and (free_refused_at is not null or free_github_hold is not null) then 0 else ${UPSTREAM_INCLUDED_MILLI} end`;
+      const upstreamPoolSql = `case when ${isUpstreamSql} then (${poolSql}) else 0 end`;
+      statements.push(
+        env.DB.prepare(`
+          insert or ignore into cloud_upstream_credits (user_id, period_start, used_milli, updated_at)
+          select user_id, period_start, 0, ? from cloud_accounts
+          where user_id = ? and ${isUpstreamSql}${guardSql}
+        `).bind(upTo, computer.user_id, laneId, requestId, ...guardBinds),
+        env.DB.prepare(`
+          update cloud_accounts
+          set used_milli = used_milli + max(0, ? - max(0,
+            (${upstreamPoolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
+          )),
+          updated_at = ?
+          where user_id = ?${guardSql}
+        `).bind(chargedMilli, laneId, requestId, upTo, computer.user_id, ...guardBinds),
+        env.DB.prepare(`
+          update cloud_upstream_credits
+          set overflow_milli = overflow_milli + max(0, ? - max(0, coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0) - used_milli)),
+              used_milli = min(
+                coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+                used_milli + ?
+              ),
+              updated_at = ?
+          where user_id = ?
+            and period_start = (select period_start from cloud_accounts where user_id = ?)
+            and exists (select 1 from cloud_upstream_tasks t where t.user_id = ? and t.launch_id in (?, ?))${guardSql}
+        `).bind(chargedMilli, computer.user_id, computer.user_id, chargedMilli, upTo, computer.user_id, computer.user_id, computer.user_id, laneId, requestId, ...guardBinds),
+      );
+    } else {
+      statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
+        .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
+    }
   }
   return statements;
 }
@@ -1124,6 +1464,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
     where instance_id = ?
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
   // Its unfinished launch ends too, or the web and phone list it as running for good.
   // Not a Retry in flight ('retrying'): that launch is getting a new computer.
   statements.push(env.DB.prepare(`
@@ -1191,6 +1532,14 @@ export function closedComputerStatements(
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
+    // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
+    // or not: it can be sent again now.
+    env.DB.prepare(`
+      update cloud_chat_messages set state = 'failed', error = case when state = 'queued' then ? else ? end, updated_at = ?
+      where user_id = ? and instance_id = ? and via_launch = 0 and state in ('queued', 'sending', 'waiting_for_sign_in') and exists (
+        select 1 from cloud_chat_copies c where c.user_id = cloud_chat_messages.user_id and c.machine_key = cloud_chat_messages.machine_key
+          and c.chat_id = cloud_chat_messages.chat_id and c.instance_id is not cloud_chat_messages.instance_id)
+    `).bind(COMPUTER_DELETED_MESSAGE_ERROR, COMPUTER_DELETED_CLAIMED_ERROR, now, computer.user_id, computer.instance_id),
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
@@ -1201,6 +1550,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_instance_events where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
   ];
 }
 
@@ -1332,6 +1682,13 @@ export function adoptionStatements(
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_bot_computers where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
+    // Its borrowed chat-runner link follows it in the exact same way.
+    env.DB.prepare(`
+      update cloud_chat_runners set instance_id = ?
+      where instance_id = ? and exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_chat_runners where instance_id = ?)
+    `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made
     // later, and the tick only names on a key it hasn't seen).
@@ -1353,7 +1710,7 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now),
+    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
   ];
 }
 
@@ -1371,15 +1728,23 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number): D1PreparedStatement {
+function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case when state = 'making' then ? else join_expires_at end,
+      join_expires_at = case
+        when state = 'making' then case
+          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+          else ?
+        end
+        else join_expires_at
+      end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
-    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane')
+    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner', 'bot')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, now + CLOUD_LAUNCH_JOIN_TTL_MS, now, instanceId);
+  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {
@@ -1394,12 +1759,38 @@ export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<strin
 
 /* ---- Accounts ---- */
 
-/** {@link accountRules} is `paid`, as SQL on a `cloud_accounts` row. The two must say the same. */
-export const PAID_RULES_SQL = "(plan = 'paid' and coalesce(stripe_status, '') <> 'past_due')";
+/** SQL: the account holds an active owner-gifted plan (`comp_plan`). Always boolean (never SQL NULL). */
+export const COMP_PLAN_SQL = "(coalesce(comp_plan, '') in ('plus', 'pro', 'max'))";
 
-/** `past_due` puts a paid account on free-plan rules until a paid invoice. */
-export function accountRules(account: Pick<AccountRow, "plan" | "stripe_status">): "free" | "paid" {
+/** SQL: Stripe-only paid rules (`past_due` excluded). Matches {@link stripeRules}. */
+const STRIPE_PAID_RULES_SQL = "(plan = 'paid' and coalesce(stripe_status, '') <> 'past_due')";
+
+/** {@link accountRules} is `paid`, as SQL on a `cloud_accounts` row. Always boolean (never SQL NULL). The two must say the same. */
+export const PAID_RULES_SQL = `(${STRIPE_PAID_RULES_SQL} or ${COMP_PLAN_SQL})`;
+
+/** The owner-gifted paid plan in force (`ownerAccounts.ts`), or null. */
+export function compPlanOf(account: Partial<Pick<AccountRow, "comp_plan">>): CloudPaidPlanId | null {
+  const plan = account.comp_plan;
+  return isPaidPlanId(plan) ? plan : null;
+}
+
+/** Whether the account is currently on an owner-gifted paid plan. */
+export const isCompAccount = (account: Partial<Pick<AccountRow, "comp_plan">>): boolean => compPlanOf(account) != null;
+
+/** Stripe-only paid rules (`past_due` puts a Stripe-paid account on free rules until a paid invoice). Never includes gifted plans. */
+export function stripeRules(account: Pick<AccountRow, "plan" | "stripe_status">): "free" | "paid" {
   return account.plan === "paid" && account.stripe_status !== "past_due" ? "paid" : "free";
+}
+
+/** What the person pays Stripe for (`past_due` included). Never includes gifted plans. */
+export function stripePlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan">): CloudPlanId {
+  return account.plan === "paid" ? paidPlanOf(account) : "free";
+}
+
+/** `past_due` puts a Stripe-paid account on free-plan rules until a paid invoice; an active gift always uses paid rules. */
+export function accountRules(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan">): "free" | "paid" {
+  if (compPlanOf(account) != null) return "paid";
+  return stripeRules(account);
 }
 
 /** Which paid plan the row names (the column defaults to Plus). */
@@ -1423,31 +1814,37 @@ export function testPlanOf(account: Partial<TestFields>): CloudPlanId | null {
   return plan === "free" || isPaidPlanId(plan) ? plan : null;
 }
 
+/** When both an active gift and a paid Stripe plan exist, keep the higher-ranked tier so a lower gift never shrinks paid limits. */
+function higherPaidPlan(comp: CloudPaidPlanId | null, stripe: CloudPlanId): CloudPlanId {
+  if (!comp) return stripe;
+  if (stripe === "free") return comp;
+  return PAID_PLAN_RANK[comp] >= PAID_PLAN_RANK[stripe] ? comp : stripe;
+}
+
 /**
- * The plan whose limits are in force: `past_due` is the free plan until a
- * paid invoice. The real plan: billing reads this. The
- * account test tool's plan reaches only the paths that ask for it
- * (`limitsPlanIdOf`, `shownPlanIdOf`).
+ * The plan whose limits are in force: an active gifted plan, else Stripe's
+ * plan (`past_due` is Free until a paid invoice). The account test tool's plan
+ * reaches only the paths that ask for it (`limitsPlanIdOf`, `shownPlanIdOf`).
  */
-export function planIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan">): CloudPlanId {
-  return accountRules(account) === "free" ? "free" : paidPlanOf(account);
+export function planIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">): CloudPlanId {
+  return higherPaidPlan(compPlanOf(account), stripeRules(account) === "free" ? "free" : paidPlanOf(account));
 }
 
 /** `planIdOf`, or the account test tool's plan: for limits only (outside agents), never billing. */
-export function limitsPlanIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+export function limitsPlanIdOf(account: Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return testPlanOf(account) ?? planIdOf(account);
 }
 
 /**
  * The plan the person sees and its features follow (sponsored cards, the
- * catalog): the bought plan, `past_due` included, or the test plan.
+ * catalog): the real/gifted plan, `past_due` included, or the test plan.
  */
-export function shownPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+export function shownPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return testPlanOf(account) ?? boughtPlanIdOf(account);
 }
 
 /** Free or paid rules as the person sees them: a test plan's, else `accountRules`. Never for billing. */
-export function shownRulesOf(account: Pick<AccountRow, "plan" | "stripe_status"> & Partial<TestFields>): "free" | "paid" {
+export function shownRulesOf(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan"> & Partial<TestFields>): "free" | "paid" {
   const test = testPlanOf(account);
   return test ? (test === "free" ? "free" : "paid") : accountRules(account);
 }
@@ -1466,9 +1863,9 @@ export function includedMilliOf(account: Pick<AccountRow, "included_milli"> & Pa
   return test ? Math.max(CLOUD_PLANS[test].includedMilli, account.included_milli) : account.included_milli;
 }
 
-/** The plan the person pays for, `past_due` included. */
-export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan">): CloudPlanId {
-  return account.plan === "paid" ? paidPlanOf(account) : "free";
+/** The real plan in force (an owner-gifted plan, else what the person pays Stripe for, `past_due` included). */
+export function boughtPlanIdOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">): CloudPlanId {
+  return higherPaidPlan(compPlanOf(account), stripePlanIdOf(account));
 }
 
 /**
@@ -1489,13 +1886,13 @@ export function cloudOffers(env: Pick<CloudEnv, "STRIPE_PLAN_PRICE_ID" | "STRIPE
  * until then: the person paid for it. Going over the cheaper plan at the
  * switch is the downgrade's cleanup (`planCleanup.ts`).
  */
-export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): number {
+export function computerLimitOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): number {
   if (account.test_computers != null && account.test_computers >= 0) return account.test_computers;
   return CLOUD_PLANS[computerLimitPlanOf(account)].computerLimit;
 }
 
-/** The plan whose computer limit holds now (`computerLimitOf`): the bought plan, until the period ends, or the test plan. */
-export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan"> & Partial<TestFields>): CloudPlanId {
+/** The plan whose computer limit holds now (`computerLimitOf`): the bought/gifted plan, until the period ends, or the test plan. */
+export function computerLimitPlanOf(account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan"> & Partial<TestFields>): CloudPlanId {
   return shownPlanIdOf(account);
 }
 
@@ -1611,7 +2008,7 @@ export async function accountDiskGb(env: CloudDb, userId: string, except = ""): 
   return row?.gb ?? 0;
 }
 
-export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status">;
+export type DiskDayAccount = Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "comp_plan">;
 
 /**
  * Raises today's peak disk for the account to what its computers hold now.
@@ -1647,16 +2044,16 @@ export function diskDayStatement(env: CloudDb, account: DiskDayAccount, now: num
  * (`startFreshPeriod`). Earned hours never expire.
  */
 
-type EarnedAccount = Pick<AccountRow, "plan" | "stripe_status" | "included_milli" | "extra_reported_milli" | "extra_owed_milli" | "earned_granted_milli" | "earned_used_milli">;
+type EarnedAccount = Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "included_milli" | "extra_reported_milli" | "extra_owed_milli" | "earned_granted_milli" | "earned_used_milli">;
 
 /** Earned hours this period may draw from: every grant minus what ended periods drew. */
 export function earnedBalanceMilli(account: Pick<AccountRow, "earned_granted_milli" | "earned_used_milli">): number {
   return Math.max(0, account.earned_granted_milli - account.earned_used_milli);
 }
 
-/** Extra hours this period already billed or owes: never drawn from earned hours. Only paid rules bill them. */
+/** Extra hours this period already billed or owes: never drawn from earned hours. Only Stripe-paid rules bill them. */
 function billedExtraMilli(account: Pick<AccountRow, "plan" | "stripe_status" | "extra_reported_milli" | "extra_owed_milli">): number {
-  return accountRules(account) === "paid" ? Math.max(account.extra_reported_milli, account.extra_owed_milli, 0) : 0;
+  return stripeRules(account) === "paid" ? Math.max(account.extra_reported_milli, account.extra_owed_milli, 0) : 0;
 }
 
 /** What this period draws from earned hours with `liveUsed` used. */
@@ -1675,7 +2072,7 @@ export function earnedLeftMilli(account: EarnedAccount, liveUsed: number): numbe
  * `used_milli`, for the statement that ends a period.
  */
 const EARNED_DRAW_SQL = `min(max(0, earned_granted_milli - earned_used_milli), max(0, used_milli - included_milli - (case
-  when ${PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
+  when ${STRIPE_PAID_RULES_SQL} then max(extra_reported_milli, extra_owed_milli, 0) else 0 end)))`;
 
 /**
  * The account a grant just landed on: its balance recomputed, and its
@@ -1710,16 +2107,28 @@ export async function resolveAccountCreatedAt(
     reportCloudFailure(logScope.failureEvent, { message: error instanceof Error ? error.name : "unknown" }, logScope.fingerprint);
     return null;
   });
-  if (!facts) {
+  // An answer without the date is no date either: saving the fallback would pass an old account as new for good.
+  const createdAt = facts?.createdAt ?? null;
+  if (createdAt == null) {
     logCloud(logScope.fallbackEvent, { userId: account.user_id });
     if (clerkAccountCreatedRetryAt.size > 10_000) clerkAccountCreatedRetryAt.clear();
     clerkAccountCreatedRetryAt.set(account.user_id, now + CLERK_ACCOUNT_CREATED_RETRY_MS);
     return account.created_at;
   }
-  const createdAt = facts.createdAt ?? account.created_at;
   await env.DB.prepare("update cloud_accounts set account_created_at = ? where user_id = ?").bind(createdAt, account.user_id).run();
   account.account_created_at = createdAt;
   return createdAt;
+}
+
+/**
+ * The same date for a rule on the account's age, or null when Clerk can't be
+ * asked: the fallback can be today's date for an account years old, so a rule
+ * that only new accounts pass waits instead of taking it.
+ */
+export async function readableAccountCreatedAt(...args: Parameters<typeof resolveAccountCreatedAt>): Promise<number | null> {
+  const [env, account] = args;
+  const createdAt = await resolveAccountCreatedAt(...args);
+  return env.CLERK_SECRET_KEY?.trim() && account.account_created_at == null ? null : createdAt;
 }
 
 /** The hours past the plan's that extra hours bill: what earned hours don't cover. */
@@ -1733,7 +2142,7 @@ export function extraOwedMilli(account: AccountRow, liveUsed: number): number {
 }
 
 export function extraActive(account: AccountRow): boolean {
-  return accountRules(account) === "paid" && account.extra_enabled === 1;
+  return stripeRules(account) === "paid" && account.extra_enabled === 1;
 }
 
 /** `extraActive` as the limits see it: a test Free plan has no extra hours. Never for billing. */
@@ -1750,9 +2159,66 @@ export function earnedLeftForLimits(account: AccountRow, liveUsed: number): numb
   return earnedBalanceMilli(account) - Math.min(earnedBalanceMilli(account), Math.max(0, pastPlan - billedExtraMilli(account)));
 }
 
-/** Live hours used in thousandths: settled plus every running stretch. */
+/** Monthly free credits reserved for DAEX Upstream tasks (100 credits under Pricing v3). */
+export const UPSTREAM_INCLUDED_MILLI = CLOUD_UPSTREAM_INCLUDED_MILLI;
+
+/** Monthly Upstream free credit allowance for `account` (0 when the account has no free plan). */
+export function upstreamIncludedMilliOf(account: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">): number {
+  return hasNoFreePlan(account) ? 0 : UPSTREAM_INCLUDED_MILLI;
+}
+
+/** Running Upstream stretches in thousandths, plus settled Upstream usage split into pool vs regular overflow. */
+function splitLiveUsage(account: AccountRow, computers: ComputerRow[], now: number): {
+  regularLiveMilli: number;
+  upstreamIncludedMilli: number;
+  upstreamUsedMilli: number;
+  upstreamLeftMilli: number;
+} {
+  let regularRunning = 0;
+  let upstreamRunning = 0;
+  for (const computer of computers) {
+    const running = liveMilli(computer, now);
+    if (computer.upstream) upstreamRunning += running;
+    else regularRunning += running;
+  }
+  const upstreamIncluded = upstreamIncludedMilliOf(account);
+  const settledUpstream = Math.min(upstreamIncluded, Math.max(0, account.upstream_used_milli ?? 0));
+  const poolLeftBeforeRunning = Math.max(0, upstreamIncluded - settledUpstream);
+  const upstreamCovered = Math.min(poolLeftBeforeRunning, upstreamRunning);
+  const upstreamOverflow = Math.max(0, upstreamRunning - poolLeftBeforeRunning);
+  const upstreamUsed = settledUpstream + upstreamCovered;
+  return {
+    regularLiveMilli: account.used_milli + regularRunning + upstreamOverflow,
+    upstreamIncludedMilli: upstreamIncluded,
+    upstreamUsedMilli: upstreamUsed,
+    upstreamLeftMilli: Math.max(0, upstreamIncluded - upstreamUsed),
+  };
+}
+
+/** Live Upstream free credits used so far this period (capped at `upstreamIncludedMilliOf(account)`). */
+export function liveUpstreamUsedMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
+  return splitLiveUsage(account, computers, now).upstreamUsedMilli;
+}
+
+/** Live Upstream free credits remaining this period before Upstream tasks draw from regular plan credits. */
+export function liveUpstreamLeftMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
+  return splitLiveUsage(account, computers, now).upstreamLeftMilli;
+}
+
+/** Account-state view of monthly free Upstream cloud credits. */
+export function upstreamCreditsOf(account: AccountRow, computers: ComputerRow[], now: number): CloudUpstreamCredits {
+  const split = splitLiveUsage(account, computers, now);
+  return {
+    includedMilli: split.upstreamIncludedMilli,
+    usedMilli: split.upstreamUsedMilli,
+    leftMilli: split.upstreamLeftMilli,
+    resetsAt: account.period_end,
+  };
+}
+
+/** Live hours used in thousandths against the regular plan/earned/extra balance (Upstream tasks draw from their own monthly pool first). */
 export function liveUsedMilli(account: AccountRow, computers: ComputerRow[], now: number): number {
-  return computers.reduce((sum, computer) => sum + liveMilli(computer, now), account.used_milli);
+  return splitLiveUsage(account, computers, now).regularLiveMilli;
 }
 
 /** Out once the plan's hours and every earned hour are used, unless extra hours are on. */
@@ -1766,8 +2232,8 @@ export function isOutOfHours(account: AccountRow, liveUsed: number): boolean {
  * hours are 0, and once its earned hours are used it runs nothing, Small
  * computers included (`isOutOfHoursFor`).
  */
-export function hasNoFreePlan(account: Pick<AccountRow, "plan" | "free_refused_at" | "free_github_hold">): boolean {
-  return account.plan === "free" && (account.free_refused_at != null || account.free_github_hold != null);
+export function hasNoFreePlan(account: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">): boolean {
+  return account.plan === "free" && !isCompAccount(account) && (account.free_refused_at != null || account.free_github_hold != null);
 }
 
 /**
@@ -1807,16 +2273,46 @@ export function hoursState(account: AccountRow, liveUsed: number): CloudHoursSta
 }
 
 /** Gets the account, creating it (free) on first use and rolling a due period. */
+/** Hydrates `upstream_used_milli` for a batch of `cloud_accounts` rows from `cloud_upstream_credits`. */
+export async function hydrateUpstreamCredits<T extends Pick<AccountRow, "user_id" | "period_start" | "upstream_used_milli">>(
+  env: CloudDb,
+  accounts: T[],
+): Promise<T[]> {
+  if (accounts.length === 0) return accounts;
+  const userIdsJson = JSON.stringify([...new Set(accounts.map((account) => account.user_id))]);
+  const res = await env.DB.prepare(
+    "select user_id, period_start, used_milli from cloud_upstream_credits where user_id in (select value from json_each(?))",
+  ).bind(userIdsJson).all<{ user_id: string; period_start: number; used_milli: number }>();
+  const byUserPeriod = new Map((res.results ?? []).map((entry) => [`${entry.user_id}:${entry.period_start}`, entry.used_milli]));
+  for (const account of accounts) {
+    account.upstream_used_milli = byUserPeriod.get(`${account.user_id}:${account.period_start}`) ?? 0;
+  }
+  return accounts;
+}
+
 export async function loadAccount(env: CloudEnv, userId: string, now: number): Promise<AccountRow> {
-  let account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
-  if (!account) {
+  const [accountRes, upstreamRes] = await env.DB.batch([
+    env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+    env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+  ]);
+  let account = (accountRes?.results?.[0] as AccountRow | undefined) ?? null;
+  if (account) {
+    const upstreamRow = (upstreamRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+    account.upstream_used_milli = upstreamRow && upstreamRow.period_start === account.period_start ? upstreamRow.used_milli : 0;
+  } else {
     const period = freePeriodFor(now);
     await env.DB.prepare(`
       insert or ignore into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
       values (?, 'free', ?, ?, ?, ?, ?)
     `).bind(userId, FREE_INCLUDED_MILLI, period.start, period.end, now, now).run();
-    account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+    const [retryAccountRes, retryUpstreamRes] = await env.DB.batch([
+      env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
+      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)").bind(userId, userId),
+    ]);
+    account = (retryAccountRes?.results?.[0] as AccountRow | undefined) ?? null;
     if (!account) throw new Error("cloud account row missing after insert");
+    const retryUpstream = (retryUpstreamRes?.results?.[0] as { period_start: number; used_milli: number } | undefined) ?? null;
+    account.upstream_used_milli = retryUpstream && retryUpstream.period_start === account.period_start ? retryUpstream.used_milli : 0;
     // Only on the account's first appearance, and only while the owner has testers waiting.
     if (account.created_at === now) await claimTesterInvites(env, userId, now);
   }
@@ -1825,24 +2321,26 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
 
 /**
  * The owner's lists of testers by email: the ADE Cloud iPhone's beta
- * (`phoneBeta.ts`) and the DAEX Cloud Mac's (`macSwitch.ts`). Each is a pair
+ * (`phoneBeta.ts`), the DAEX Cloud Mac's (`macSwitch.ts`) and DAEX Upstream's
+ * (`upstream.ts`). Each is a pair
  * of tables of one shape: the accounts on it (`user_id`, the `email` the
  * owner typed, `added_at`) and the emails no account had yet
  * (`email`, `added_at`, `checked_at`). One mechanism adds, claims, retries
- * and removes for both (`handleOwnerTesterList` in `phoneBeta.ts`).
+ * and removes for all of them (`handleOwnerTesterList` in `phoneBeta.ts`).
  */
 export type TesterList = {
   /** The accounts on the list. A constant, never input: it is put in the SQL. */
-  table: "cloud_phone_beta" | "cloud_mac_testers";
+  table: "cloud_phone_beta" | "cloud_mac_testers" | "cloud_upstream_testers";
   /** The emails waiting for an account. */
-  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending";
+  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending" | "cloud_upstream_testers_pending";
   /** The log and Sentry name of its events (`cloud.<event>_claimed`). */
-  event: "phone_beta" | "mac_tester";
+  event: "phone_beta" | "mac_tester" | "upstream_tester";
 };
 
 export const PHONE_TESTERS: TesterList = { table: "cloud_phone_beta", pendingTable: "cloud_phone_beta_pending", event: "phone_beta" };
 export const MAC_TESTERS: TesterList = { table: "cloud_mac_testers", pendingTable: "cloud_mac_testers_pending", event: "mac_tester" };
-const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
+export const UPSTREAM_TESTERS: TesterList = { table: "cloud_upstream_testers", pendingTable: "cloud_upstream_testers_pending", event: "upstream_tester" };
+const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS, UPSTREAM_TESTERS];
 
 /**
  * Puts `userId` on a tester list, keeping `email` (the address the owner
@@ -1926,12 +2424,12 @@ async function claimTesterInvites(env: CloudEnv, userId: string, now: number): P
  * wins.
  */
 async function raiseFreeHours(env: CloudEnv, account: AccountRow, now: number): Promise<AccountRow> {
-  if (account.plan !== "free" || account.free_refused_at != null || account.free_github_hold != null) return account;
+  if (account.plan !== "free" || isCompAccount(account) || account.free_refused_at != null || account.free_github_hold != null) return account;
   if (account.included_milli <= 0 || account.included_milli >= FREE_INCLUDED_MILLI) return account;
   const raised = await env.DB.prepare(`
     update cloud_accounts set included_milli = ?,
       warned_80_at = null, warned_95_at = null, warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
-    where user_id = ? and plan = 'free' and free_refused_at is null and free_github_hold is null and included_milli = ? and period_start = ?
+    where user_id = ? and plan = 'free' and comp_plan is null and free_refused_at is null and free_github_hold is null and included_milli = ? and period_start = ?
   `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id, account.included_milli, account.period_start).run();
   if ((raised.meta?.changes ?? 0) !== 1) return account;
   logCloud("cloud.free_hours_raised", { userId: account.user_id, from: account.included_milli, to: FREE_INCLUDED_MILLI });
@@ -1966,8 +2464,58 @@ type FreshPeriodOptions = {
   planChangeGuard?: {
     extras: ReadonlyArray<[keyof AccountRow, unknown]>;
     restoreSamePeriodUsedMilli?: number;
+    expiredBy?: number;
+    requireNotBlocked?: boolean;
+    ownerLog?: CloudCompOwnerLog;
   };
 };
+
+/** Guarded `cloud_owner_log` insert that commits iff the enclosing CAS guard matches the live row. */
+function guardedOwnerLogStatement(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  ownerLog: CloudCompOwnerLog,
+  guard: { sql: string; binds: Array<string | number | null> },
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    insert into cloud_owner_log (at, action, user_id, detail)
+    select ?, ?, ?, ? where exists (select 1 from cloud_accounts where ${guard.sql})
+  `).bind(now, ownerLog.action, userId, JSON.stringify(ownerLog.detail), ...guard.binds);
+}
+
+/** Optimistic CAS guard shared by period resets, Stripe plan changes, and comp changes. */
+function planChangeCasGuard(
+  account: AccountRow,
+  options?: { expiredBy?: number; requireNotBlocked?: boolean },
+): { sql: string; binds: Array<string | number | null> } {
+  const parts = [
+    "user_id = ?",
+    "period_start = ?",
+    "plan = ?",
+    "paid_plan = ?",
+    "coalesce(stripe_status, '') = ?",
+    "coalesce(stripe_subscription_id, '') = ?",
+    "coalesce(comp_plan, '') = ?",
+  ];
+  const binds: Array<string | number | null> = [
+    account.user_id,
+    account.period_start,
+    account.plan,
+    account.paid_plan,
+    account.stripe_status ?? "",
+    account.stripe_subscription_id ?? "",
+    account.comp_plan ?? "",
+  ];
+  if (options?.expiredBy !== undefined) {
+    parts.push("comp_until is not null and comp_until <= ?");
+    binds.push(options.expiredBy);
+  }
+  if (options?.requireNotBlocked) {
+    parts.push("not exists (select 1 from cloud_blocks where user_id = cloud_accounts.user_id)");
+  }
+  return { sql: parts.join(" and "), binds };
+}
 
 async function startFreshPeriod(
   env: CloudEnv,
@@ -1981,14 +2529,13 @@ async function startFreshPeriod(
   const statements: D1PreparedStatement[] = [];
   const planGuard = options.planChangeGuard;
   // Every statement in this batch shares one optimistic CAS predicate so if
-  // another request changed `period_start`, `plan`, `stripe_status`, or
-  // `stripe_subscription_id`, zero settlements, earned draws, or resets commit.
-  const accountGuardSql = planGuard
-    ? "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ?"
-    : "user_id = ? and period_start = ?";
-  const accountGuardBinds: Array<string | number | null> = planGuard
-    ? [account.user_id, account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? ""]
-    : [account.user_id, account.period_start];
+  // another request changed `period_start`, `plan`, `stripe_status`,
+  // `stripe_subscription_id`, or `comp_plan`, zero settlements, earned draws, or resets commit.
+  const cas = planGuard
+    ? planChangeCasGuard(account, { expiredBy: planGuard.expiredBy, requireNotBlocked: planGuard.requireNotBlocked })
+    : { sql: "user_id = ? and period_start = ? and coalesce(comp_plan, '') = ?", binds: [account.user_id, account.period_start, account.comp_plan ?? ""] as Array<string | number | null> };
+  const accountGuardSql = cas.sql;
+  const accountGuardBinds = cas.binds;
   const accountExistsSql = `exists (select 1 from cloud_accounts where ${accountGuardSql})`;
   // Each held to the row as read: a stop or a price move that charged the stretch since (a request, the
   // Mac tick beside the minute tick) is never charged again, and its new stretch isn't restarted.
@@ -2054,6 +2601,9 @@ async function startFreshPeriod(
   const usedValue = planGuard?.restoreSamePeriodUsedMilli ?? 0;
   const resetWhereSql = planGuard || options.heldToPeriod ? accountGuardSql : "user_id = ?";
   const resetWhereBinds = planGuard || options.heldToPeriod ? accountGuardBinds : [account.user_id];
+  if (planGuard?.ownerLog) {
+    statements.push(guardedOwnerLogStatement(env, account.user_id, now, planGuard.ownerLog, cas));
+  }
   const startStmtIndex = statements.length;
   statements.push(env.DB.prepare(`
     update cloud_accounts set plan = ?, included_milli = ${included},
@@ -2076,8 +2626,15 @@ async function startFreshPeriod(
   const applied = (results[startStmtIndex]?.meta?.changes ?? 0) > 0;
   if (options.heldToPeriod || planGuard) {
     // This roll's start, or the one that started the next period first.
-    const current = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(account.user_id).first<AccountRow>();
+    const [accountRead, upstreamRead] = await env.DB.batch([
+      env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(account.user_id),
+      env.DB.prepare("select period_start, used_milli from cloud_upstream_credits where user_id = ? and period_start = (select period_start from cloud_accounts where user_id = ?)")
+        .bind(account.user_id, account.user_id),
+    ]);
+    const current = (accountRead?.results as AccountRow[] | undefined)?.[0];
     if (!current) throw new Error("cloud account row missing after a period start");
+    const upstreamRow = (upstreamRead?.results as Array<{ period_start: number; used_milli: number }> | undefined)?.[0];
+    current.upstream_used_milli = upstreamRow && upstreamRow.period_start === current.period_start ? upstreamRow.used_milli : 0;
     return { account: current, applied };
   }
   const after = await env.DB.prepare("select earned_used_milli, past_due_earned_milli, included_milli from cloud_accounts where user_id = ?")
@@ -2093,6 +2650,7 @@ async function startFreshPeriod(
       earned_used_milli: after.earned_used_milli,
       past_due_earned_milli: after.past_due_earned_milli,
       used_milli: 0,
+      upstream_used_milli: 0,
       period_start: next.start,
       period_end: next.end,
       old_plan_terms: 0,
@@ -2106,18 +2664,24 @@ async function startFreshPeriod(
 }
 
 /**
- * Free periods (and a paid plan cancelled at its end) roll here. A paid
- * renewal waits for the Stripe webhook so its dates come from Stripe.
+ * Free periods, gifted plans without a live Stripe renewal, and paid plans
+ * cancelled at period end roll here. A live Stripe-paid renewal waits for the
+ * Stripe webhook so its dates come from Stripe.
  */
 export async function rollPeriodIfDue(env: CloudEnv, account: AccountRow, now: number): Promise<AccountRow> {
   if (account.period_end > now) return account;
+  const comp = compPlanOf(account);
+  // An expired gift must never roll another gifted month; `expireAccountComps` ends it cleanly.
+  if (comp != null && account.comp_until != null && account.comp_until <= now) return account;
   const cancelled = account.plan === "paid" && account.cancel_at_period_end === 1;
-  if (accountRules(account) === "paid" && !cancelled) return account;
-  const period = freePeriodFor(now);
+  // A live Stripe subscription lets Stripe's renewal roll the period (including a gift stacked on top).
+  if (stripeRules(account) === "paid" && !cancelled) return account;
+  const period = comp != null ? monthlyPeriodFor(account.comp_granted_at ?? account.period_start, now) : freePeriodFor(now);
+  const included: number | "free" = comp != null ? CLOUD_PLANS[comp].includedMilli : "free";
   // `past_due` stays a paid account underneath: only a cancel ends the plan here.
   const nextPlan = cancelled ? "free" : account.plan === "paid" ? "paid" : "free";
-  // The cancel ends only with this roll's free period: a roll that lost to another, or to a new plan, changes nothing.
-  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included: "free" }, now, cancelled ? [
+  // The cancel ends only with this roll's period: a roll that lost to another, or to a new plan, changes nothing.
+  return (await startFreshPeriod(env, account, { plan: nextPlan, start: period.start, end: period.end, included }, now, cancelled ? [
     env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, extra_enabled = 0, stripe_status = null, updated_at = ? where user_id = ? and cancel_at_period_end = 1 and plan = 'free'")
       .bind(now, account.user_id),
   ] : [], { heldToPeriod: true })).account;
@@ -2134,6 +2698,8 @@ export type CloudPlanChange = {
   stripeStatus?: string | null;
   cancelAtPeriodEnd?: boolean;
   extraEnabled?: boolean;
+  /** Clear any active owner-gifted plan (when the user starts paying via Stripe). */
+  clearComp?: boolean;
 };
 
 type PlanTransition = {
@@ -2145,27 +2711,36 @@ type PlanTransition = {
 function planTransition(
   account: AccountRow,
   change: CloudPlanChange,
-  state: { nextPlan: "free" | "paid"; nextPaidPlan: CloudPaidPlanId; wasPastDue: boolean; isPastDue: boolean; now: number },
+  state: { nextPlan: "free" | "paid"; nextPaidPlan: CloudPaidPlanId; nextComp: CloudPaidPlanId | null; wasPastDue: boolean; isPastDue: boolean; now: number },
 ): PlanTransition | null {
-  const { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now } = state;
-  const paidIncluded = CLOUD_PLANS[nextPaidPlan].includedMilli;
+  const { nextPlan, nextPaidPlan, nextComp, wasPastDue, isPastDue, now } = state;
+  const effectivePaid: CloudPaidPlanId = nextComp && PAID_PLAN_RANK[nextComp] > PAID_PLAN_RANK[nextPaidPlan] ? nextComp : nextPaidPlan;
+  const paidIncluded = CLOUD_PLANS[effectivePaid].includedMilli;
   const free = freePeriodFor(now);
   if (!wasPastDue && isPastDue && account.plan === "paid") {
+    // An active gift keeps the account on its gifted credits even if an underlying Stripe subscription goes past due.
+    if (nextComp) return null;
     return { kind: "past_due", next: { plan: "paid", start: free.start, end: free.end, included: "free" } };
   }
   if (wasPastDue && !isPastDue && nextPlan === "paid") {
     const stashEnd = account.past_due_period_end;
+    // If a gift kept the period open through `past_due` (so no stash was written) and Stripe recovers the same period, keep its usage.
+    if (stashEnd == null && (change.periodStart === undefined || change.periodStart === account.period_start)) {
+      return null;
+    }
     const end = change.periodEnd ?? stashEnd ?? free.end;
     return stashEnd != null && stashEnd > now && end === stashEnd
       // The same period comes back with the hours it had when the payment failed (an upgrade
       // mid-period changed them); a stash from before that column falls back to the plan's.
-      ? { kind: "restored_same_period", next: { plan: "paid", start: change.periodStart ?? account.period_start, end, included: account.past_due_included_milli ?? CLOUD_PLANS[nextPaidPlan].includedMilli } }
+      ? { kind: "restored_same_period", next: { plan: "paid", start: change.periodStart ?? account.period_start, end, included: nextComp ? paidIncluded : account.past_due_included_milli ?? CLOUD_PLANS[nextPaidPlan].includedMilli } }
       : { kind: "restored_new_period", next: { plan: "paid", start: change.periodStart ?? now, end, included: paidIncluded } };
   }
   if (account.plan === "free" && nextPlan === "paid") {
     return { kind: "to_paid", next: { plan: "paid", start: change.periodStart ?? now, end: change.periodEnd ?? free.end, included: paidIncluded } };
   }
   if (account.plan === "paid" && nextPlan === "free") {
+    // An active gift keeps the account on its gifted plan and monthly period when an old Stripe subscription ends.
+    if (nextComp) return null;
     return { kind: "to_free", next: { plan: "free", start: free.start, end: free.end, included: "free" } };
   }
   if (nextPlan === "paid" && change.periodStart !== undefined && change.periodStart !== account.period_start && !isPastDue) {
@@ -2193,6 +2768,8 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     const isPastDue = nextStripeStatus === "past_due";
     const currentPaidPlan = paidPlanOf(account);
     const requestedPaidPlan = change.paidPlan ?? currentPaidPlan;
+    const clearingComp = change.clearComp === true && isCompAccount(account);
+    const nextComp = clearingComp ? null : compPlanOf(account);
     // A downgrade waits for the next period: the person paid for the higher plan's hours and disk until then.
     const newPeriod = change.periodStart !== undefined && change.periodStart !== account.period_start;
     const deferDowngrade = account.plan === "paid" && nextPlan === "paid" && !wasPastDue && !isPastDue
@@ -2207,6 +2784,9 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     if (change.stripeStatus !== undefined) extras.push(["stripe_status", change.stripeStatus]);
     if (change.cancelAtPeriodEnd !== undefined) extras.push(["cancel_at_period_end", change.cancelAtPeriodEnd ? 1 : 0]);
     if (nextPaidPlan !== account.paid_plan) extras.push(["paid_plan", nextPaidPlan]);
+    if (clearingComp) {
+      extras.push(["comp_plan", null], ["comp_until", null], ["comp_note", null], ["comp_granted_at", null]);
+    }
     if (deferDowngrade) {
       if (account.paid_plan_next !== requestedPaidPlan) extras.push(["paid_plan_next", requestedPaidPlan]);
     } else if ((change.paidPlan !== undefined || nextPlan === "free") && account.paid_plan_next != null) {
@@ -2214,7 +2794,16 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
       extras.push(["paid_plan_next", null]);
     }
 
-    const transition = planTransition(account, change, { nextPlan, nextPaidPlan, wasPastDue, isPastDue, now });
+    const transition = planTransition(account, change, { nextPlan, nextPaidPlan, nextComp, wasPastDue, isPastDue, now });
+    // When an underlying Stripe subscription ends or goes past due under an active gift, update `plan` / `extra_enabled`
+    // without touching the gifted period or credits.
+    if (!transition && nextPlan !== account.plan) {
+      extras.push(["plan", nextPlan]);
+      if (nextPlan === "free") extras.push(["extra_enabled", 0]);
+    }
+    if (!transition && !wasPastDue && isPastDue && account.plan === "paid") {
+      extras.push(["extra_enabled", 0]);
+    }
     if (transition?.kind === "past_due") {
       // Read before the fresh start replaces them: a later paid invoice restores these.
       // Include live unsettled Cloud iPhone credits so `startFreshPeriod` advancing
@@ -2242,11 +2831,12 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
         extras.push(["extra_enabled", 0]);
         break;
     }
-    // An upgrade, or back to the higher plan, inside a running period (no new period start): the
+    // An upgrade, back to the higher plan, or leaving a stacked gift inside a running period: the
     // hours used stay, and the plan's hours change now. An upgrade at 0 hours
     // gives hours back, so the warnings start over.
-    if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && nextPaidPlan !== account.paid_plan) {
-      const included = CLOUD_PLANS[nextPaidPlan].includedMilli;
+    if (!transition && nextPlan === "paid" && account.plan === "paid" && !isPastDue && (nextPaidPlan !== account.paid_plan || clearingComp)) {
+      const targetPlan = nextComp ?? nextPaidPlan;
+      const included = nextComp ? Math.max(CLOUD_PLANS[nextPaidPlan].includedMilli, CLOUD_PLANS[nextComp].includedMilli) : CLOUD_PLANS[targetPlan].includedMilli;
       extras.push(["included_milli", included]);
       if (included > account.included_milli) {
         extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
@@ -2261,23 +2851,190 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
         planChangeGuard: { extras, restoreSamePeriodUsedMilli },
       });
       if (!started.applied && attempt < 2) continue;
-      if (started.applied || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+      if (started.applied || nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status || clearingComp) {
         await diskDayStatement(env, started.account, now).run();
       }
       return started.account;
     }
     if (extras.length) {
       const sets = extras.map(([column]) => `${column} = ?`).join(", ");
-      await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where user_id = ?`)
-        .bind(...extras.map(([, value]) => value), now, userId).run();
+      const guard = planChangeCasGuard(account);
+      const updated = await env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds).run();
+      if ((updated.meta?.changes ?? 0) === 0 && attempt < 2) continue;
     }
     const after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
     // Today's disk-day follows the plan as it is now (its free-use mark, for the owner's cost report).
-    if (nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status) {
+    if (nextPaidPlan !== account.paid_plan || nextStripeStatus !== account.stripe_status || clearingComp) {
       await diskDayStatement(env, after, now).run();
     }
     return after;
   }
   return await loadAccount(env, userId, now);
+}
+
+export type CloudCompChange =
+  | { compPlan: CloudPaidPlanId; compUntil: number | null; compNote: string | null; force?: boolean }
+  | { compPlan: null; expiredBy?: number };
+
+export type CloudCompOwnerLog = { action: string; detail: Record<string, unknown> };
+
+/**
+ * Grants, updates, or revokes an owner-gifted plan (`ownerAccounts.ts`) through
+ * the same atomic period-roll and CAS guard as Stripe plan changes. Never
+ * modifies Stripe columns.
+ */
+export async function applyCloudCompChange(
+  env: CloudEnv,
+  userId: string,
+  change: CloudCompChange,
+  now = Date.now(),
+  ownerLog?: CloudCompOwnerLog,
+): Promise<{ before: AccountRow; after: AccountRow; applied: boolean; conflict?: string; retryExhausted?: boolean }> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const account = await loadAccount(env, userId, now);
+    const prevComp = compPlanOf(account);
+    const underlyingStripePaid = stripeRules(account) === "paid";
+    const extras: Array<[keyof AccountRow, unknown]> = [];
+    let freshPeriod: FreshPeriod | null = null;
+    let expiredBy: number | undefined;
+    let requireNotBlocked = false;
+
+    if (change.compPlan == null) {
+      if (prevComp == null) return { before: account, after: account, applied: false };
+      if (change.expiredBy !== undefined) {
+        if (account.comp_until == null || account.comp_until > change.expiredBy) {
+          return { before: account, after: account, applied: false };
+        }
+        expiredBy = change.expiredBy;
+      }
+      extras.push(["comp_plan", null], ["comp_until", null], ["comp_note", null], ["comp_granted_at", null]);
+      if (!underlyingStripePaid) {
+        const free = freePeriodFor(now);
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: free.start, end: free.end, included: "free" };
+      } else {
+        // Preserve gift-covered usage without double-counting extra hours already billed to Stripe before the gift.
+        const liveUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+        const alreadyBilled = Math.max(account.extra_reported_milli, account.extra_owed_milli, 0);
+        const stripeIncluded = CLOUD_PLANS[paidPlanOf(account)].includedMilli;
+        extras.push(["included_milli", Math.max(stripeIncluded, Math.min(account.included_milli, Math.max(0, liveUsed - alreadyBilled)))]);
+      }
+    } else {
+      const nextComp = change.compPlan;
+      requireNotBlocked = true;
+      if (await env.DB.prepare("select 1 as one from cloud_blocks where user_id = ? limit 1").bind(userId).first()) {
+        return { before: account, after: account, applied: false, conflict: "This account is blocked." };
+      }
+      // Re-checked inside the CAS loop (including retries) so a concurrent Checkout completion can never bypass the Stripe guard.
+      if (account.plan === "paid" && account.stripe_subscription_id != null) {
+        const stripePlan = paidPlanOf(account);
+        if (!change.force) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe (status: ${account.stripe_status ?? "active"}). Cancel their Stripe subscription first so they aren't still charged, or pass --force to stack a gift on top.`,
+          };
+        }
+        if (PAID_PLAN_RANK[nextComp] <= PAID_PLAN_RANK[stripePlan]) {
+          return {
+            before: account,
+            after: account,
+            applied: false,
+            conflict: `This account is already paying for ${stripePlan} on Stripe, which is equal to or higher than ${nextComp}. Cancel their Stripe subscription first instead of stacking a lower gift.`,
+          };
+        }
+      }
+      const included = CLOUD_PLANS[nextComp].includedMilli;
+      const grantedAt = prevComp != null ? (account.comp_granted_at ?? now) : now;
+      extras.push(
+        ["comp_plan", nextComp],
+        ["comp_until", change.compUntil],
+        ["comp_note", change.compNote],
+        ["comp_granted_at", grantedAt],
+        // Applying a real gift clears any older `act-as` test so nothing shadows the gift.
+        ["test_plan", null],
+        ["test_computers", null],
+        ["test_hours_milli", null],
+        ["test_until", null],
+        ["test_note", null],
+      );
+      // Coming from Free (or past_due) into a gifted plan starts a fresh monthly cycle anchored on now.
+      if (prevComp == null && !underlyingStripePaid) {
+        const period = monthlyPeriodFor(now, now);
+        extras.push(["extra_reported_milli", 0], ["extra_owed_milli", 0]);
+        freshPeriod = { plan: account.plan, start: period.start, end: period.end, included };
+      } else {
+        const targetIncluded = underlyingStripePaid ? Math.max(included, CLOUD_PLANS[paidPlanOf(account)].includedMilli) : included;
+        extras.push(["included_milli", targetIncluded]);
+        if (targetIncluded > account.included_milli) {
+          extras.push(["warned_80_at", null], ["warned_95_at", null], ["warned_zero_at", null]);
+          if (account.warned_zero_at != null) extras.push(["hours_restored_at", now]);
+        }
+      }
+    }
+
+    let applied = false;
+    let after = account;
+    if (freshPeriod) {
+      const started = await startFreshPeriod(env, account, freshPeriod, now, [], {
+        planChangeGuard: { extras, expiredBy, requireNotBlocked, ownerLog },
+      });
+      applied = started.applied;
+      after = started.account;
+    } else {
+      const sets = extras.map(([column]) => `${column} = ?`).join(", ");
+      const guard = planChangeCasGuard(account, { expiredBy, requireNotBlocked });
+      const updateStmt = env.DB.prepare(`update cloud_accounts set ${sets}, updated_at = ? where ${guard.sql}`)
+        .bind(...extras.map(([, value]) => value), now, ...guard.binds);
+      if (ownerLog) {
+        const results = await env.DB.batch([guardedOwnerLogStatement(env, userId, now, ownerLog, guard), updateStmt]);
+        applied = (results[1]?.meta?.changes ?? 0) > 0;
+      } else {
+        const updated = await updateStmt.run();
+        applied = (updated.meta?.changes ?? 0) > 0;
+      }
+      if (applied || attempt === 2) {
+        after = (await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>()) ?? account;
+      }
+    }
+    if (!applied && attempt < 2) continue;
+    if (applied) await diskDayStatement(env, after, now).run();
+    return { before: account, after, applied, ...(!applied ? { retryExhausted: true } : {}) };
+  }
+  const latest = await loadAccount(env, userId, now);
+  return { before: latest, after: latest, applied: false, retryExhausted: true };
+}
+
+
+export function unverifiedSql() {
+  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+    and stripe_subscription_id is null and free_github_exempt = 0
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
+}
+
+// Keep the rollups and the high-water mark in the same batch as the provider charge.
+// A stale tick, duplicate stop or already-settled hold contributes zero.
+export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl" | "nomac", micros: number, now: number,
+  source?: string, guard?: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
+  if (!Number.isSafeInteger(micros) || micros <= 0) return [];
+  const hour = Math.floor(now / 3_600_000);
+  const delta = source ? "(? - coalesce((select micros from cloud_unverified_meters where user_id = ? and kind = ? and source = ?), 0))" : "?";
+  const values = source ? [micros, userId, kind, source] : [micros];
+  const only = `exists (select 1 from cloud_accounts where user_id = ? and ${unverifiedSql()}
+    and not exists (select 1 from account_erasures e where e.user_id = cloud_accounts.user_id)) and (${guard?.sql ?? "1"})`;
+  const binds = [userId, ...(guard?.binds ?? [])];
+  const update = "on conflict do update set micros = micros + excluded.micros";
+  const statements = [
+    env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,max(0,${delta}),? where ${only} ${update}, updated_at = excluded.updated_at`)
+      .bind(hour, kind, ...values, now, ...binds),
+    env.DB.prepare(`insert into cloud_unverified_account_spend select ?,?,max(0,${delta}) where ${only} ${update}`)
+      .bind(hour, userId, ...values, ...binds),
+  ];
+  if (source) statements.push(env.DB.prepare(`insert into cloud_unverified_meters select ?,?,?,?,? where ${only}
+    on conflict do update set micros = max(micros,excluded.micros), updated_at = excluded.updated_at`)
+    .bind(userId, kind, source, micros, now, ...binds));
+  return statements;
 }
 

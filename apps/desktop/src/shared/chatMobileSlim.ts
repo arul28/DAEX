@@ -1,5 +1,6 @@
 import type { AgentChatEvent, ChatSourceRef } from "./types/chat";
 import type { AgentChatEventEnvelope } from "./types";
+import { sliceUtf8 } from "./utf8Text";
 import { compactChatEventForWire } from "./chatEventCompaction";
 
 /**
@@ -84,19 +85,6 @@ export const MOBILE_SOURCE_REFS_MAX_BYTES = 10 * 1024;
 
 const utf8Bytes = (value: string): number => Buffer.byteLength(value, "utf8");
 
-const sliceUtf8FromStart = (value: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (utf8Bytes(value) <= maxBytes) return value;
-  let low = 0;
-  let high = value.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (utf8Bytes(value.slice(0, mid)) <= maxBytes) low = mid;
-    else high = mid - 1;
-  }
-  return value.slice(0, low);
-};
-
 const stringifyResult = (value: unknown): { text: string; measurable: boolean } => {
   if (typeof value === "string") return { text: value, measurable: true };
   try {
@@ -135,7 +123,7 @@ export function compactToolResultForMobile(
   if (serialized.measurable && totalBytes <= MOBILE_TOOL_RESULT_MAX_BYTES) {
     return event;
   }
-  const preview = sliceUtf8FromStart(serialized.text, MOBILE_TOOL_RESULT_MAX_BYTES);
+  const preview = sliceUtf8(serialized.text, MOBILE_TOOL_RESULT_MAX_BYTES, "start");
   const previewBytes = utf8Bytes(preview);
   if (!serialized.measurable && previewBytes === utf8Bytes(serialized.text)) {
     // An unserializable payload degrades to a short `String(value)` fallback,
@@ -162,8 +150,8 @@ function compactSourceRefsForMobile(refs: readonly ChatSourceRef[]): {
   const sources: ChatSourceRef[] = [];
   for (const ref of refs) {
     if (sources.length >= MOBILE_SOURCE_REF_MAX_COUNT) break;
-    const title = ref.title ? sliceUtf8FromStart(ref.title, 160) : undefined;
-    const path = ref.path ? sliceUtf8FromStart(ref.path, 512) : undefined;
+    const title = ref.title ? sliceUtf8(ref.title, 160, "start") : undefined;
+    const path = ref.path ? sliceUtf8(ref.path, 512, "start") : undefined;
     const url = ref.url;
     // Keep usable URLs whole: clipping a URL can change its destination. The
     // shared source adapter already caps URL characters; this byte guard

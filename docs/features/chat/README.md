@@ -50,8 +50,9 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `main/services/chat/chatScheduledWorkScheduler.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
+| `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
+| `main/services/chat/chatStorageWait.ts`, `storageEventGate.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, a running agent's events that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -96,6 +97,16 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/ai/tools/` | DAEX tools ([tool system](tool-system.md)). |
 | `shared/chatStopModes.ts`, `shared/steerOrder.ts` | Stop modes; queue reordering. |
 | `shared/chatErrorPresentation.ts`, `shared/providerAccountRefusal.ts` | Failed-turn copy; provider account refusal verdict. |
+
+## Wait for an event
+
+A one-time GitHub, Linear or private callback wait resumes its own chat or
+tracked CLI through normal turn delivery. It appears under Active waits in
+[Automations](../automations/README.md#chat-event-waits). Use scheduled work
+for time, continuous PR Watch for ongoing changes, and `waitForEvent` for
+a single condition. Scout groups outcomes by turn. An intervening message
+stays in place, cancelled job names expand together, and a recovered tool
+failure remains inspectable in the work log.
 
 ## Gotchas / fragile areas
 
@@ -167,8 +178,44 @@ files are listed in the provider docs; renderer chat files in
   the person's choice. Plan cards, cancels and subagents' cards have their
   own outcomes ([agent cards](agent-cards.md)). A card nothing can act on
   gets "That request is no longer active.", recorded as `cancel`.
-- **An unanswered `approval_request` is never trimmed out of history**
-  (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
+- **An unanswered `approval_request` (or legacy `structured_question`) is never
+  trimmed out of history** (`shared/chatPendingInputRetention.ts`, applied in
+  main, renderer, cloud disk cache, and file-backed sync). When a byte-capped
+  initial tail misses an older unresolved card, the brain and sync tail readers
+  scan up to 64 MiB of pre-tail transcript bytes incrementally
+  (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
+  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
+  advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
+  open cards on open; paging older history in an attached pane also re-derives
+  pending inputs. A phone without that capability (app 1.1.23 and older) saves a
+  pinned card as its log's oldest row and never fills the gap behind it, so it
+  gets none (`peerKeepsPinnedEventsApart`): its snapshot starts at an open card
+  that is near enough, with every row after it.
+  One rule decides which cards are still open (`applyPendingInputEvent`). Every
+  non-silent turn start names the cards open as it begins, also when there are
+  none (`openPendingInputItemIds`), and closes the ones it leaves out. A start
+  without the field is from an older version and proves nothing: it closes only a
+  card the person had already sent a new message past. Clients hide such a card
+  unless the host's `pendingInputItemId` claims it.
+- **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
+  a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
+  only holds while an unresolved blocking card actually exists in the
+  transcript; once a complete, successful transcript read confirms none exists,
+  `awaitingInput` and stale `provider_structured` attention clear (a failed or
+  incomplete read, or a transcript that is not there yet, never clears a saved
+  wait).
+- **Only the person ends a question a restart left open**: their answer, or a new
+  message, whose turn start closes every remaining restart-preserved card with a
+  `pending_input_resolved` receipt. Whatever starts work without them asks
+  `hasOpenQuestion` first (a live waiter or a restart-preserved card). Only what is
+  kept and tried again waits for the answer: a timer, an event wait, a held
+  background completion, the automatic idle `/compact`; another agent's message
+  is refused with the reason. That agent can see and answer the card as if it
+  were live: `listPendingInputs` returns it with its request, kept from the read
+  that found it (`awaitingInputAtLoadRequests`). Every other wake still runs (a subagent's report, a
+  `chat send --after`, stamped `leavesQuestionsOpen` when it reads as the
+  person's; with a live card that message waits for the answer), and its turn start names the card, which stays open. So does the
+  automatic continue after a usage limit (`hostContinuation` `usage_limit_move`).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
   question.
@@ -362,9 +409,11 @@ tab. Agents drive it with `daex browser …`.
 Tabs stay on the machine that opened them. A pane pinned to another machine
 lists its lane tabs behind one button at the end of the strip, named for the
 machine with a count (`RemoteMachineTabsButton` in `RemoteBrowserTabs.tsx`),
-never as a second strip. Picking one streams frames
-(`work_tools.readBrowserTabFrame`, ~4 fps, 6 s watch) under "Watching a tab on
-<machine>", and **Take control** sends input as frame fractions
+never as a second strip. Picking one plays
+[live video](../computer-use/app-control.md#live-video-and-input) under
+"Watching a tab on <machine>", and **Take control** sends input on the same
+socket. An older machine streams frames (`work_tools.readBrowserTabFrame`,
+~4 fps, 6 s watch) and takes input as frame fractions
 (`work_tools.sendBrowserTabInput`). A machine that fails three list reads in a
 row lists nothing, and a watched tab that is gone, or a pane that lost its pin,
 stops being watched, because the viewer hides the local page under it. A
@@ -494,8 +543,12 @@ built by `apps/ade-cli/src/services/workTools/workToolsStateService.ts`:
 
 - `activeTool` / `openTools` from the desktop renderer
   (`work_tools.setActiveTool`, in memory only); unknown tool ids drop.
-- `browser` proxied from the desktop bridge (`built_in_browser.getStatus`,
-  scoped by `projectRoot`); without a desktop, `browserUnavailable` explains.
+- `browser` proxied from the desktop bridge
+  (`built_in_browser.getStatusForRuntime`, scoped by `projectRoot`); without a
+  desktop, `browserUnavailable` explains. Every open chat polls this state, and a
+  phone's later requests wait behind that poll. So the read stops after 3.5 s, and
+  a desktop that did not answer is not asked again for 15 s. A person's tap that
+  opens or closes a tab always asks (`askDesktopNow`).
 - `appControl` read in-process.
 - Frames never travel with state; clients fetch the newest observation through
   `workTools.readObservationPreview` (only inside the observation cache roots,
@@ -625,7 +678,7 @@ user's own MCP config. They merge with DAEX-managed servers.
 - Absent `strictMcpConfig` loads the user's MCP, except on the lightweight
   profile (SDK/personal chats), which is strict by default.
 - Create refuses invalid servers, reserved names (`computer_use`, `daex-cto`,
-  `ade-cto`), transports the provider cannot express (Codex has no SSE), more
+  `daex-apps`, `ade-cto`, and underscore/case variants), transports the provider cannot express (Codex has no SSE), more
   than `MAX_CALLER_MCP_SERVERS`, or any injected servers on Pi.
 - See [DAEX SDK](../sdk/README.md#strict-mcp-honesty).
 
@@ -725,6 +778,23 @@ does not run to the owner or the machine brain. A refused wake (signed out,
 blocked) completes as `Not delivered: <reason>`; disk pressure and ownership
 refusals release the claim.
 
+### A project copied to another computer
+
+A copied project folder brings its timers along. A timer runs on a computer only
+when it was set or resumed there: `timersStartedHere.ts` keeps one empty note
+for each in `<DAEX home>/project-data/<key>/timers/`. Without a note, the row
+shows Paused ("Made on another computer") and waits for Resume, for the chat or
+for that row. A message from the person does not start it, and an agent's Run now
+is refused. The agent is told once, ahead of its next turn.
+
+- The wait is in memory only (`waitingIds`). The stored row does not change, so
+  the first computer goes on as before.
+- A project that this computer had before there were notes gets a note for every
+  timer at the first start. `agent_chat.timers_loaded` logs how many wait.
+- A chat that moves makes its timers again on the other side, so they run there.
+  One that waits moves as paused.
+- A timer that an older DAEX sets after the update also waits at the next start.
+
 ### Unattended cap
 
 Runs in a row with nobody answering pause a chat's schedule
@@ -785,6 +855,35 @@ armed for restart.
   turn in the runner (ACP, Muse and Pi on DAEX's queue, Copilot on its own),
   or is refused back to its sender where an active chat refuses it (Copilot,
   Muse). It never runs alongside the first turn or loses its text.
+- **A Stop ends its own message, and the next message is answered once.** A
+  Stop turns a Codex start into a shown turn: before Codex has the message, the
+  turn ends and Codex gets no request; while Codex takes it, that turn is
+  interrupted, and the next message waits until it has ended. The same holds
+  for `/review` and a shell command (`!`). Codex answers a shell command with
+  no turn id, so DAEX waits up to 30 s for the `turn/started` that names it. After
+  a Stop, a message that waits for that start waits 10 s, and then gets a new process.
+  Codex accepts an interrupt a moment before the turn ends, so its Stop counts as
+  running until that end (`stopStillRuns`). If Codex does not end the turn in 10 s,
+  DAEX ends it (`endStoppedCodexTurn`), and the message runs in a new process.
+  With no Stop, a second message waits until Codex has the first one (for a `!`
+  command: until Codex names its turn; `pendingTurnStarts`), then goes the way of any message to a running turn: into
+  that turn with `dispatchMode: "inline"` (the composer's default), else on
+  Codex's queue for the next turn. If the first one fails, the second starts its
+  own turn. A sender that awaits its start (`awaitDispatch`,
+  `awaitBackendDispatch`) never waits here: it is refused before its message shows.
+  A Stop, a close or a delete ends this wait at once. A message that waits, for a
+  start or for a running Stop, never opens a chat that was closed or deleted
+  meanwhile (`chatEndCheck`); a message to a chat that had ended before opens it.
+  After a Stop, Claude still sends the rest of the stopped message and one
+  `result`, which names the message Claude worked on: the first one or a steer.
+  `claudeMessageOwner` keeps both out of the next turn. It holds text with no
+  name until Claude says whose it is, for 10 seconds at most. When Claude goes on
+  within a second of a `result` (to a steer that interrupted the turn, or by
+  itself), the same turn stays open and shows that whole answer. A new message
+  waits for a Stop that still runs (`waitForRunningStop`, 10 s at most). So do a
+  steer, a wake and a turn that DAEX starts (`runSessionTurn`).
+  A Stop while a cloud computer still fetches the provider's sign-in ends the
+  message for every agent (`endSendStoppedAtSignIn`).
 - Every unattended turn starts with a `Woke on schedule` divider.
 
 ### Auto-resume after a usage limit
@@ -822,6 +921,69 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
 - User activity cancels only this row (sweep at both dispatch commit points),
   never a user's cron. After two arms against distinct resets: `Paused after 2
   tries`.
+
+### A project drive that does not answer
+
+The brain marks a drive that stops answering, and every sync call under it then
+fails at once (see
+[storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt)).
+
+- **A message waits** up to `HELD_SEND_LIMIT_MS` (110 s, under every client's own
+  limit) before anything of it is written. Messages of a chat keep their order,
+  a retry with the same `clientSendId` joins the first copy, and the chat reads
+  Working (`turnAcceptedAt`). A Stop, an archive or a shutdown gives the message
+  back to its client. At the limit the message stays in the chat with one failed
+  turn; Retry sends it. The limit also ends the wait behind a slow message
+  before it, and a message sent later still waits for that one.
+- **The server waits too** where it reads the drive before the chat does: for an
+  agent's message (`adeRpcServer.ts`) and for the CLI's project lookup
+  (`projects.add` with `requireRegistered`).
+- **Queued messages stay queued**, and scheduled wakes and waits go back to
+  their scheduler until the drive answers. No idle agent is stopped meanwhile.
+- **Stop works at once**, and reads nothing from the drive first. A loaded chat
+  stops its turn; a tracked CLI gets its cancel key, and its queued texts are
+  cleared before anything is typed when the drive answers. The Stop's mode also
+  decides about waiting messages: a clearing Stop gives all of them back (its
+  child chats too), a keeping Stop gives back only the first one, and only when
+  no turn runs. A Stop for a turn that is over takes none. A message sent after
+  the Stop is not touched.
+- **A turn's `done` goes to clients at once.** Its side effects (the parent's
+  report, the row's verdict, the fallback chain) and the chat's saved state are
+  owed, and run once, in order, when the drive answers. A restart before that
+  drops them, and normal recovery closes the turn.
+  A Stop that comes before the owed work runs also counts: the chat does not
+  move to a fallback model, and the parent's report stays quiet.
+- **One failed turn, one `done`.** `chatTurnEndTrace` ties an error to the turn
+  its dispatch opened, so an error thrown while a turn's end was written
+  finishes that end and never adds a second failed turn.
+- **The automatic save** says nothing to the person when the drive failed it;
+  it runs once more when the drive answers.
+- **A running Claude or Codex agent goes on.** What it sends waits in one line
+  for the chat (`storageEventGate.ts`) and is handled once and in order when the
+  drive answers, before any waiting message. Codex's notifications, answers and
+  process end share the line, and a request gets its full time again after it.
+  Claude's reader takes its next message only after the held one, and its
+  callbacks wait too (a model-switch hook for 20 s, because Claude Code gives up
+  on it after 30 s). With no mark, each event passes in the same call.
+- **A Stop during that wait opens the line.** What is held runs at once against
+  the silent drive, and the Stop then works as it does without a line: one
+  interrupt, one end, and the queue is cleared. If an event was lost, the chat
+  says once that a part of the turn is missing. The next turn waits again.
+- **Nothing starts because of a Stop.** What the agent waits for before it acts
+  (an approval, a question, a DAEX tool) is refused at a Stop, a limit and a
+  teardown, and no card appears. For Claude `claudeStopWatch` decides after the
+  wait; a background agent that the Stop spared goes on unless its own request
+  was withdrawn. A DAEX tool call names no agent, so only a Stop in the same
+  silence refuses it, not an older one. Claude's other hooks only record, so they run.
+- **The line ends** after 2 minutes of a turn, also of one that Codex began by
+  itself, or at 100,000 events or 64 MB that wait at one time (the lines
+  of a child thread that no chat owns yet wait in the shared Codex process and
+  count too). Answers to
+  DAEX's own requests still run, so no request stays open. The events are
+  dropped, the agent stops, and the card's title says that a part of the turn is
+  missing. An agent that sends nothing, or that is at rest, is not stopped.
+- **Every other provider** can still fail a turn that is running when the drive
+  stops, with one card.
 
 ### Fallback chain per chat
 
@@ -1121,6 +1283,15 @@ decides for every restart kind.
   when it was not idle (`cliRestartMessage`): a continue when its turn or its
   background agents ran, a "what happened" note when it waited on the person
   or only its output looked like a turn. An idle CLI reopens silently.
+- The rows of the work a restart stopped close in the same step as the notice
+  that says so. When only an agent's process ends (idle cleanup, a crash, a
+  model switch), `createChatProcessRows` closes the rows that process had open,
+  for every provider (`chatProcessRows.ts`); a chat at rest then says what it
+  lost and tells the agent with its next turn. Nothing here closes a helper
+  chat on another machine (its own machine reports its end) or the helpers of a
+  Cursor Cloud or Devin Cloud chat (the provider says when they end). When
+  DAEX was away for that, a Cursor Cloud helper is closed as ended with its run
+  and no outcome is claimed: Cursor's record of a run names no helper.
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.
@@ -1160,7 +1331,7 @@ maximum context; the running thread's reported limit is authoritative. See
 
 ### Claude Agent SDK pipeline
 
-- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.346 in
+- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.354 in
   `apps/desktop/package.json` and `apps/ade-cli/package.json`). Each chat owns a
   `ClaudeQuery` fed by a `ClaudeInputPump` (`claudeInputPump.ts`) into
   `query.streamInput`; warmup uses `startup()`.
@@ -1212,7 +1383,11 @@ maximum context; the running thread's reported limit is authoritative. See
   (`session.list` and the phone and web `work.listSessions`) check each chat
   row by id (`chatRowsHiddenAfterFailedRead`). A row stays listed unless its
   check finds an identity session or a side chat; a row whose check fails
-  also stays.
+  also stays. A read by id (`sessions.get`, `work.getSession`) still answers
+  for both, so that row carries `identityKey`, `botId` or
+  `sideChatParentSessionId`. Code that builds a list from by-id reads must drop
+  such a row (`isHiddenFromWork`); Work opens the chat's own page instead
+  (`hiddenChatRedirect`).
 
 ### Audio, video and PDF attachments
 
@@ -1291,7 +1466,8 @@ modes per provider are in
   same session. Pi's abort drops Pi's own staged steers, as Stop does. Droid
   also has **Send during turn**: the worker's `steer` calls droid-sdk 0.11
   `addUserMessage({ queuePlacement: "end_of_turn" })`, which Droid's daemon
-  folds into the running loop; a refusal stages the message instead. Droid's
+  folds into the running loop; a refusal stages the message instead, and so
+  does a message with files or attached chips (that call takes words only). Droid's
   `/compact` (`compact()`) and file rewind (`getRewindInfo` / `rewind`, keyed by
   the turn prompt's Droid id in `rewindPointIds`) both move the chat to the new
   session Droid returns (`adoptDroidReplacementSession`), and Stop's background
@@ -1325,7 +1501,12 @@ modes per provider are in
   provider's first non-queue mode; the CTO runs only on
   `CTO_LIVE_REDIRECT_PROVIDERS` (`shared/types/chat.ts`).
 - `sendMessage({ routeActiveToSteer })` turns a phone's mid-turn `chat.send` into
-  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)).
+  a steer ([remote commands](../sync-and-multi-device/remote-commands.md)). Any
+  send of a person (`sentByUser`) goes the same way with no option, and so does a
+  message of the account's queue: the window may not know the turn, because the
+  phone or a second window began it. `/compact` is refused there, and the window
+  steers it. A sender that awaits its own turn is refused as before. A send of an
+  automation, a wake or a handoff keeps its own way.
 - `ade.agentChat.stopTask({ sessionId, taskId })` stops one task, and
   `messageSubagent` messages one helper; both are pinned to the chat's machine.
   The Subagents panel shows Stop where the profile's `stop.perTask` is offered
@@ -1402,8 +1583,19 @@ panes flush. A flush never overwrites a newer stored snapshot.
   import command. On Windows only Firefox and Helium import (Chrome App-Bound
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
-  `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
-  (`resolveLinkOpenTarget`, `openLinkFromUi`).
+  `local.yaml`); Mod+Click always external, Shift+Click always in DAEX
+  (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
+  sends a plain click on a pull request to the PR view and on an issue to the
+  issue viewer; use it for every web link in a transcript. A terminal's links
+  take the same route (`useTerminalLinkOpener`), read over wrapped rows.
+- **A clicked link opens in the pane's own tabs.** `openUrlInAdeBrowser` brings
+  the Work Browser pane on screen and holds the link
+  (`lib/pendingBrowserLinkOpens.ts`); the pane takes it when it shows, because
+  only the pane knows which project's tabs it draws. After 3 s with no pane, the
+  opener makes the tab in the tabs of the chat's project. A window with no pane
+  (a popped-out chat, the quick prompt) uses the system browser.
+- **Restored tabs never block a new one.** `restorePersistedTabs` resolves when
+  the saved tabs exist, not when their pages load.
 - **Per-tab capabilities** (renderer and `daex browser`, per-chat scoped):
   emulation presets (`shared/builtInBrowserEmulation.ts`), zoom (0.25–5), find,
   DevTools (excludes network logging), a 500-entry network log with auth headers
@@ -1527,8 +1719,8 @@ another machine's file. The phone does not show the card yet.
 
 **3D viewer** (`files/v2/viewers/Model3dViewer.tsx`, `model3dScene.ts`):
 viewer kind `model3d` for GLB, glTF, FBX, USDZ/USD/USDA/USDC, OBJ and STL,
-with three.js's own loaders. ViewerHost loads it with `React.lazy`, and each
-loader is a further dynamic import, so three.js reaches the window only when a
+with three.js's own loaders. ViewerHost loads it with `retryableLoad` (a
+failed load can be tried again), and each loader is a further dynamic import, so three.js reaches the window only when a
 3D file opens. Bytes come through the pinned Files API; a `.gltf`'s buffers
 and textures are read ahead the same way, because the renderer CSP allows no
 `fetch` of `blob:`/`data:` (textures load as `<img>`). It draws only on a drag,
@@ -1789,6 +1981,24 @@ The lane gets a deterministic name, then `generateAutoLaneIdentity` renames it.
 - Records persist under `.ade/cache/chat-launches/`; a brain restart turns a
   running launch into `failed` with Retry.
 
+#### A computer without the project
+
+A pick in **Run on** only selects the computer: nothing opens and nothing is
+copied. Send opens `CopyDestinationDialog`, which shows the folder
+(`useDraftMachineSetup`, `projects.planCopy`): "Copies to <path>" or "Uses
+<path>", and **Change**. When that computer has several folders of the project,
+the person picks one there. **Cancel** keeps the draft.
+
+- **Copy and send** (or **Use folder and send**) opens the chat at once. The
+  window runs the copy as the first step of
+  `LaneSetupCard` (`ChatLaunchLocalRecord.copyFirst`, stage `clone`). Then it
+  sends `chatLaunch.start` to that computer with the finished step in
+  `priorStages`.
+- The launch stays listed in the tab it started in. `chatLaunchHostKey` names
+  the computer that hosts it.
+- **Cancel** stops the copy. **Retry** asks for a new plan and copies again.
+- The copy needs this window: if it closes before the hand-off, the launch ends.
+
 ### DAEX Cloud lanes
 
 <a id="ade-cloud-lanes"></a>
@@ -1796,7 +2006,8 @@ The lane gets a deterministic name, then `generateAutoLaneIdentity` renames it.
 A launch with `cloud: { sizeId }` (`shared/cloudTiers.ts`) gets one new DAEX
 Cloud computer for its one lane, made by the account server's launcher
 (`/cloud/launches`; see [DAEX Cloud](../ade-cloud/README.md)). The owner (desktop
-main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch; the
+main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch
+(`foundCloudLaunches.ts` shows the ones other devices sent); the
 computer joins the account, clones the repo and starts the same launch on its
 brain (same `launchId` and `laneId`).
 
@@ -2030,9 +2241,18 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   provider. One card draws all of it; see
   [agent-cards.md](agent-cards.md#turn-health).
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
-  2 min to first event, 5 min mid-turn (Cursor first event 90 s). Explainable
-  silences (pending approval, open tool) are watched again; anything else posts
-  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**. It
+  2 min to first event, 6 min mid-turn (Cursor first event 90 s, Antigravity
+  6 min). Agents drop a silent model stream after 5 min and retry by themselves
+  within seconds, so 6 min lets that retry answer before a card goes up.
+  Explainable silences (pending approval, open tool, a helper at work: a
+  subagent of any turn, a chat this one started, or one only Antigravity's own
+  log shows) are watched again; anything else posts
+  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**.
+  A helper that parks does not clear the card; one that ends does, and the
+  card then says that background work ended.
+  With a record of the provider's own retry (`turn_health.providerRetry`) the
+  card says so instead. After Keep waiting, the next card counts the whole
+  silence. It
   never restarts or re-sends by itself; restart is the user's, sent with the
   chat's pin. Before a Codex card, DAEX reads the turn back
   (`thread/turns/list`); an item the live stream already showed in the same
@@ -2144,7 +2364,8 @@ Rules:
   restrictions, host policies and the ceiling still apply.
 - **Decisions** go to the parent in the closing summary. A child's own
   `daex chat ask` is reported with `daex chat ask --clear --session <child>`.
-- `parentIdentityKey` (`"cto"`) is host-stamped on summaries.
+- `parentIdentityKey` (`"cto"`), and `parentBotId` for a scout, are host-stamped
+  on summaries and rows. A link to such a parent opens its page, never its chat.
 - **Work list:** same-lane `subagent` chats and tracked CLI subagents are filed
   under their parent row; peers stay top-level. `daex chat list` stays flat. See
   [Session sidebar](../terminals-and-sessions/ui-surfaces.md#session-sidebar-sessionlistpanetsx).
@@ -2218,16 +2439,30 @@ written after, since the notice is the dedupe anchor.
 
 - **Takeover:** `spawnKind` is mutable. Taking over (`daex chat demote`, banner,
   menu) sets `peer` and posts `spawn_takeover`; promoting restores `subagent`.
+  The parent itself (the CTO or a scout, stamped as `actingAgentSessionId`)
+  stopping reports is a release instead: wakes are dropped the same way, but
+  no `spawn_takeover` note, `reportingTakenOver` stays false, and its next
+  dispatch may turn reports back on.
   Talking to a child leaves reporting on. After takeover, a later parent
   dispatch cannot turn reports back on. Local batches and the Scout hourly
   queue drop pending wakes for that child while preserving sibling reports.
   Subsequent turns close the existing card without copying the new reply.
   A question waiting on a machine-name lookup rechecks the reporting link.
-- **Parent gone:** a subagent reports to the nearest live ancestor, up to the
+- **Parent deleted:** deleting a chat deletes its subagents too, at every depth
+  and deepest first (`chatDeleteCascade.ts`). The delete waits up to 15 seconds
+  for them, then they finish in the background. Independent chats it started
+  (`peer`) stay, and so do all subagents of a CTO, a scout, or the copy a move
+  left behind. Subagents in another project go when it is open, and those on
+  another machine when it is awake. Undo and Recently
+  deleted bring back one chat, not its subagents.
+- **Parent gone:** a subagent that outlived its parent (its delete failed, or
+  its machine was asleep) reports to the nearest live ancestor, up to the
   project's CTO (`childAncestry.ts`; deleted links in
   `.ade/cache/chat-sessions/deleted-parent-links.json`, 90 days). It is relinked
   with a `spawn_parent_relinked` notice. With nothing above, it is demoted to
-  peer with one `spawn_parent_gone` notice.
+  peer with one `spawn_parent_gone` notice. One that already reported its last
+  turn and would fall to the CTO is settled instead, so the CTO is not woken
+  for it.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
 - **Through the account queue:** before a DAEX Cloud computer rests, reports
@@ -2560,14 +2795,32 @@ its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
 has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
-### Refusal fallback follows the model
+### The chat follows Claude's fallback model
 
 When Claude Code retries a refused turn on its fallback model with session scope
 (`system/model_refusal_fallback`), DAEX writes the fallback model to the session
-(`followClaudeRefusalFallbackModel`); the save sends the model notice
+(`followClaudeFallbackModel`); the save sends the model notice
 (`session_meta_updated`).
 `scope: "local"` changes nothing; presets and stored credentials keep their
 model.
+
+A query on a 5.6 model names the 5.5 model it replaced as its fallback model
+(`claudeReplacedModelFallback`), for accounts that can't run 5.6 (zero data
+retention without the 30-day setting). Chats and one-shot tasks
+(`providerTaskRunner`) pass it; presets, stored keys, `--bg` runs and terminal
+launches do not. Claude Code answers on 5.5 and sends `system/model_fallback`
+(read in the CLI, not in the SDK types). DAEX shows a warning and, for
+`trigger: "last_resort"`, follows the fallback the same way and moves the live
+query onto it, so later turns don't fail over again. A model switch starts a new
+Claude runtime, so its fallback always matches its model.
+
+Both follows also record the model as `fellBackToModelId` (saved, in the
+summary, and in `session_meta_updated` with the model group). While the chat is
+on that model, desktop and iPhone hide the "newer version" strip, which would
+offer back the model that just failed. The warning says in one sentence what
+changed and why, and stays in view when the turn folds (`classifySystemNotice`;
+iPhone `workTurnFoldNoticeRole`). For the data-retention error its detail says
+how to get the newer model back.
 
 ### Title refinement
 

@@ -575,6 +575,18 @@ enum CloudSponsoredTracking {
 }
 
 /// One message as an ad request sends it: the latest request and reply only.
+/// A person's reaction to a card (`POST /cloud/sponsored/feedback`).
+enum CloudSponsoredFeedback: String, Equatable {
+  case thumbsUp = "thumbs_up"
+  case thumbsDown = "thumbs_down"
+}
+
+/// A kept card as its hide names it: the chat it is kept under and the reply's turn (or the server's card key).
+struct CloudSponsoredFeedbackTarget: Equatable {
+  let chatId: String
+  let turnId: String
+}
+
 struct CloudSponsoredMessage: Encodable, Equatable {
   let role: String
   let content: String
@@ -601,6 +613,7 @@ extension CloudServerClient {
   private struct ConsentBody: Encodable { let consent: String; let confirmed: Bool?; let noticeSeen: Bool? }
   private struct SeenBody: Encodable { let instanceId: String; let device: CloudSponsoredDevice }
   private struct HideBody: Encodable { let chatId: String; let turnId: String }
+  private struct FeedbackBody: Encodable { let chatId: String; let turnId: String; let sentiment: String }
   /// `termsVersion` nil is left out: no sheet was shown with the answer.
   private struct FreeConsentBody: Encodable { let consent: String; let termsVersion: Int? }
   private struct FreeSeenBody: Encodable { let chatId: String; let device: CloudSponsoredDevice }
@@ -681,6 +694,13 @@ extension CloudServerClient {
   /// account call; counted once per reply for the formats' A/B test).
   func sponsoredHide(chatId: String, turnId: String) async throws {
     _ = try await send("POST", "cloud/sponsored/hide", body: try JSONEncoder().encode(HideBody(chatId: chatId, turnId: turnId)))
+  }
+
+  /// `POST /cloud/sponsored/feedback`: the person's thumbs up or down on a kept
+  /// card, named as a hide names it. The server reads the card from what it
+  /// kept and forwards the reaction to Gravity (the key never leaves it).
+  func sponsoredFeedback(chatId: String, turnId: String, sentiment: CloudSponsoredFeedback) async throws {
+    _ = try await send("POST", "cloud/sponsored/feedback", body: try JSONEncoder().encode(FeedbackBody(chatId: chatId, turnId: turnId, sentiment: sentiment.rawValue)))
   }
 
   /// `POST /cloud/sponsored/ad`: one card for a turn (at send, prefetch, reply end, timed, or routed).
@@ -887,6 +907,8 @@ final class CloudSponsoredStore: ObservableObject {
   @Published private(set) var askedFormats: [String: CloudSponsoredFormat] = [:]
   /// Turns whose card the person hid this run.
   @Published private(set) var hiddenTurns: Set<String> = []
+  /// Each card's thumbs up or down (by `turnKey`), one per card.
+  @Published private(set) var reactions: [String: CloudSponsoredFeedback] = [:]
   /// Sponsored picks (`sponsored_pick` cards, by card id) folded with Not now this run.
   @Published private(set) var foldedPicks: Set<String> = []
   /// Replies that showed the notice that cards are on, by `chatId:turnId`:
@@ -967,7 +989,7 @@ final class CloudSponsoredStore: ObservableObject {
     if appActive != active { appActive = active }
     if active {
       lastActiveAt = Date()
-      attachActivityMonitors()
+      LastTouch.watch()
       refreshTracking()
     }
   }
@@ -980,7 +1002,7 @@ final class CloudSponsoredStore: ObservableObject {
     refreshTracking()
   }
 
-  private func refreshTracking() {
+  func refreshTracking() {
     let now = CloudSponsoredTracking.status
     if tracking != now { tracking = now }
   }
@@ -988,27 +1010,11 @@ final class CloudSponsoredStore: ObservableObject {
   /// Notes user activity (chat open, touch/scroll, message send, foregrounding) for `activeMinutes` checks.
   func noteUserActive() {
     lastActiveAt = Date()
-    attachActivityMonitors()
-  }
-
-  /// Attaches a passive touch recognizer to each active window so scrolling and tapping refresh `lastActiveAt`
-  /// without ever intercepting or delaying any gesture.
-  private func attachActivityMonitors() {
-    for scene in UIApplication.shared.connectedScenes {
-      guard let windowScene = scene as? UIWindowScene else { continue }
-      for window in windowScene.windows {
-        let alreadyAttached = window.gestureRecognizers?.contains { $0 is CloudSponsoredActivityRecognizer } == true
-        guard !alreadyAttached else { continue }
-        let recognizer = CloudSponsoredActivityRecognizer { [weak self] in
-          self?.lastActiveAt = Date()
-        }
-        window.addGestureRecognizer(recognizer)
-      }
-    }
+    LastTouch.watch()
   }
 
   func personActiveWithin(seconds: TimeInterval) -> Bool {
-    appActive && Date().timeIntervalSince(lastActiveAt) <= seconds
+    appActive && Date().timeIntervalSince(max(lastActiveAt, LastTouch.at)) <= seconds
   }
 
   func noteRecentPhone(chatId: String, phoneId: String) {
@@ -1202,6 +1208,31 @@ final class CloudSponsoredStore: ObservableObject {
           return
         } catch {
           cloudSponsoredLog.notice("sponsored hide report failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        }
+      }
+    }
+  }
+
+  func reaction(chatId: String, turnId: String) -> CloudSponsoredFeedback? {
+    reactions[Self.turnKey(chatId: chatId, turnId: turnId)]
+  }
+
+  /// The person's thumbs up or down on a card, once per card: kept at once (a
+  /// thumbs down's card is hidden by its caller), then reported, retried a few
+  /// times as a hide is (the server takes a card's first reaction only).
+  func react(chatId: String, turnId: String, sentiment: CloudSponsoredFeedback) {
+    let key = Self.turnKey(chatId: chatId, turnId: turnId)
+    guard reactions[key] == nil else { return }
+    reactions[key] = sentiment
+    Task {
+      for delay in [0, 5, 30] as [UInt64] {
+        if delay > 0 { try? await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+        guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient() else { continue }
+        do {
+          try await client.sponsoredFeedback(chatId: chatId, turnId: turnId, sentiment: sentiment)
+          return
+        } catch {
+          cloudSponsoredLog.notice("sponsored feedback report failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         }
       }
     }
@@ -1441,6 +1472,7 @@ final class CloudSponsoredStore: ObservableObject {
     ads = [:]
     askedFormats = [:]
     hiddenTurns = []
+    reactions = [:]
     foldedPicks = []
     noticeTurns = [:]
     adsNoticeAnswered = false
@@ -1471,41 +1503,5 @@ private final class CloudSponsoredNoRedirects: NSObject, URLSessionTaskDelegate,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
     completionHandler(nil)
-  }
-}
-
-/// Passive window-level touch observer so scrolling and tapping refresh `CloudSponsoredStore.lastActiveAt`
-/// for `activeMinutes` checks without ever blocking or delaying UIKit/SwiftUI gestures.
-private final class CloudSponsoredActivityRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
-  private let onTouch: @MainActor () -> Void
-
-  init(onTouch: @escaping @MainActor () -> Void) {
-    self.onTouch = onTouch
-    super.init(target: nil, action: nil)
-    cancelsTouchesInView = false
-    delaysTouchesBegan = false
-    delaysTouchesEnded = false
-    delegate = self
-  }
-
-  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-    MainActor.assumeIsolated { onTouch() }
-    state = .failed
-  }
-
-  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-    MainActor.assumeIsolated { onTouch() }
-    state = .failed
-  }
-
-  func gestureRecognizer(
-    _ gestureRecognizer: UIGestureRecognizer,
-    shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-  ) -> Bool {
-    true
-  }
-
-  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-    true
   }
 }

@@ -6,7 +6,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import { isTurnInFlightError } from "../../../shared/codedError";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../app/toast/toastStore";
 import { ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE } from "../../../shared/adeFreeModels";
 import { confirmDialog, promptDialog } from "../ui/dialog";
 import {
@@ -22,12 +22,15 @@ import {
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { machineErrorText } from "../../lib/machineErrorText";
 import {
-  PartialSavedChatsSettleError,
-  savedChatsSettleMachineKey,
+  awakeSessionPin,
+  cloudMachineKeyAtRest,
   sendWithCloudWakeMark,
-  settleSavedCloudChats,
 } from "../../state/cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, editSavedCloudSessions, savedDeleteFamily, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
+import type { CloudSessionEdit } from "../../../shared/cloudSavedChats";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
+import { cancelCrossMachineOptimisticChatSession, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
 import {
   SupersededLifecycleWriteError,
   withOptimisticLifecycle,
@@ -58,8 +61,9 @@ const UNDO_TOAST_MS = 5_000;
 
 /**
  * Every lifecycle write below goes through here: the row shows the change at
- * once, the write still goes to the session's own machine by its pin, and a
- * failed write puts the row back before the caller reports it. Snooze, wake,
+ * once, the write goes to the session's own machine by its pin (to the account
+ * while that is a resting DAEX Cloud computer), and a failed write puts the row
+ * back before the caller reports it. Snooze, wake,
  * keep-active and the woke clear answer `false` when the machine changed
  * nothing (the row was already woken, say), which puts the row back too.
  */
@@ -76,13 +80,24 @@ function lifecycleWrite<T extends boolean | void>(
   });
 }
 
+/**
+ * The same write for a row whose DAEX Cloud computer is not awake: the account
+ * keeps it and the computer makes it at its next wake. Null when the row's
+ * machine takes the write itself; false when nothing changed.
+ */
+async function writeAtRest(target: OpenProjectBinding, sessionId: string, edit: CloudSessionEdit): Promise<boolean | null> {
+  const machineKey = cloudMachineKeyAtRest(target);
+  if (!machineKey) return null;
+  return (await editSavedCloudSessions(machineKey, [sessionId], edit, target)).includes(sessionId);
+}
+
 const settleWrite = (
   sessionId: string,
   options: { dismissPendingInput?: boolean } | undefined,
   pin?: OpenProjectBinding | null,
 ) =>
   lifecycleWrite("settle", sessionId, settleLifecyclePatch(options ?? {}), pin, async (target) => {
-    const savedMachineKey = savedChatsSettleMachineKey(target);
+    const savedMachineKey = cloudMachineKeyAtRest(target);
     if (savedMachineKey) {
       try {
         // `false` puts the row back: the server named no change, so it is not settled.
@@ -99,19 +114,19 @@ const settleWrite = (
   });
 
 const snoozeWrite = (sessionId: string, untilIso: string, pin?: OpenProjectBinding | null) =>
-  lifecycleWrite("snooze", sessionId, snoozeLifecyclePatch(untilIso), pin, (target) =>
-    window.ade.sessions.snoozeSession(sessionId, untilIso, target));
+  lifecycleWrite("snooze", sessionId, snoozeLifecyclePatch(untilIso), pin, async (target) =>
+    await writeAtRest(target, sessionId, { snoozedUntil: untilIso }) ?? await window.ade.sessions.snoozeSession(sessionId, untilIso, target));
 
 const wakeWrite = (sessionId: string, pin?: OpenProjectBinding | null) =>
-  lifecycleWrite("wake", sessionId, wakeLifecyclePatch("manual"), pin, (target) =>
-    window.ade.sessions.wakeSession(sessionId, "manual", target));
+  lifecycleWrite("wake", sessionId, wakeLifecyclePatch("manual"), pin, async (target) =>
+    await writeAtRest(target, sessionId, { snoozedUntil: null }) ?? await window.ade.sessions.wakeSession(sessionId, "manual", target));
 
 const unsettleWrite = (
   session: Pick<TerminalSessionSummary, "id" | "settleOverride">,
   pin?: OpenProjectBinding | null,
 ) =>
   lifecycleWrite("unsettle", session.id, unsettleLifecyclePatch(session.settleOverride), pin, async (target) => {
-    const savedMachineKey = savedChatsSettleMachineKey(target);
+    const savedMachineKey = cloudMachineKeyAtRest(target);
     if (savedMachineKey) {
       try {
         const changed = await settleSavedCloudChats(savedMachineKey, [session.id], false, target);
@@ -123,6 +138,37 @@ const unsettleWrite = (
     }
     await window.ade.sessions.unsettle(session.id, target);
   });
+
+export type AtRestDelete = {
+  /** False once the computer was deleted: its saved copy was all there was. */
+  recoverable: boolean;
+  /** Takes the delete back at the account. False when the computer woke and already deleted it. */
+  takeBack: () => Promise<boolean>;
+};
+
+/**
+ * Deletes a session whose DAEX Cloud computer is not awake: it leaves every
+ * list now, and the computer deletes its own at its next wake, into its
+ * Recently deleted. Null when the session's machine is awake to do it itself.
+ * `permanent`: the person confirmed a delete that can't be undone. Without it,
+ * a computer deleted while the question was open makes the account refuse.
+ */
+export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, permanent: boolean): Promise<AtRestDelete | null> {
+  const machineKey = cloudMachineKeyAtRest(pin);
+  if (!machineKey) return null;
+  await editSavedCloudSessions(machineKey, [sessionId], { deleted: true, ...(permanent ? { permanent } : {}) }, pin);
+  // Rows kept from an opened link or an older page would list again once the computer is back.
+  for (const id of savedDeleteFamily(sessionId)) cancelCrossMachineOptimisticChatSession(pin, id);
+  requestCloudSavedChatsRead();
+  return {
+    recoverable: !permanent,
+    takeBack: async () => {
+      const restored = await editSavedCloudSessions(machineKey, [sessionId], { deleted: false }, pin);
+      requestCloudSavedChatsRead();
+      return restored.includes(sessionId);
+    },
+  };
+}
 
 /** What pinning does, said where the user pins and where a pin shows. */
 export const SESSION_PIN_TOOLTIP = "Keep this chat at the top of its lane and of the Work list, on every machine";
@@ -139,11 +185,15 @@ export async function renameSession(
     throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
   }
   const input = { sessionId: session.id, title, manuallyNamed: true };
-  if (isChatToolType(session.toolType)) {
-    await withChatPin(pin, (target) => window.ade.agentChat.updateSession(input, target));
-    return;
-  }
-  await withChatPin(pin, (target) => window.ade.sessions.updateMeta(input, target));
+  await withChatPin(pin, async (target) => {
+    if (await writeAtRest(target, session.id, { title }) !== null) return;
+    // A T3 Code copy has no live chat behind it: its row holds the name.
+    if (isChatToolType(session.toolType) && session.toolType !== "t3-chat") {
+      await window.ade.agentChat.updateSession(input, target);
+      return;
+    }
+    await window.ade.sessions.updateMeta(input, target);
+  });
 }
 
 /**
@@ -294,7 +344,9 @@ export async function setSessionsPinned(
   targets: ReadonlyArray<BulkLifecycleTarget>,
   pinned: boolean,
 ): Promise<BulkLifecycleTarget[]> {
-  return runBulkLifecycle(pinned ? "Pin" : "Unpin", targets, ({ session, pin }) => withChatPin(pin, (target) => window.ade.sessions.updateMeta({ sessionId: session.id, pinned }, target)));
+  return runBulkLifecycle(pinned ? "Pin" : "Unpin", targets, ({ session, pin }) => withChatPin(pin, async (target) => {
+    if (await writeAtRest(target, session.id, { pinned }) === null) await window.ade.sessions.updateMeta({ sessionId: session.id, pinned }, target);
+  }));
 }
 
 /** Lift the settle on every settled row in a selection. */
@@ -554,26 +606,60 @@ export async function setChatSpawnKind(
   }
 }
 
+/** The pin of the session's computer once it is awake. Says so in the action's own toast while it wakes one. */
+async function wakeForAction(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  toastId: string,
+): Promise<OpenProjectBinding> {
+  const target = requireChatPin(pin);
+  if (!cloudMachineKeyAtRest(target)) return target;
+  showToast({ id: toastId, busy: true, title: `Waking the ${BRAND.CLOUD_NAME} computer…`, durationMs: 0 });
+  return awakeSessionPin(target, sessionId);
+}
+
+/** Wakes the session's cloud computer when it sleeps, then runs `run` with the pin it answers on. */
+export async function runOnAwakeComputer(
+  action: string,
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  run: (awakePin: OpenProjectBinding) => void,
+): Promise<void> {
+  const toastId = `session-wake:${sessionId}`;
+  try {
+    const awakePin = await wakeForAction(sessionId, pin, toastId);
+    dismissToast(toastId);
+    run(awakePin);
+  } catch (error) {
+    dismissToast(toastId);
+    reportFailure(action, sessionId, error);
+  }
+}
+
 /**
  * "Restart agent session": stop the chat's provider process and keep the
  * conversation, so the next message starts a fresh process that picks up new
  * skills, plugins, and MCP servers. A running turn is not stopped silently —
- * the user confirms first.
+ * the user confirms first. A sleeping cloud computer wakes for it.
  */
 export async function restartAgentSession(
   session: Pick<TerminalSessionSummary, "id">,
   pin?: OpenProjectBinding | null,
 ): Promise<void> {
-  const call = (stopFirst: boolean) => {
-    const args = { sessionId: session.id, ...(stopFirst ? { stopFirst: true } : {}) };
-    return withChatPin(pin, (target) => window.ade.agentChat.restartSession(args, target));
-  };
+  const toastId = `restart-agent-session:${session.id}`;
   try {
+    const awakePin = await wakeForAction(session.id, pin, toastId);
+    const call = (stopFirst: boolean) => {
+      const args = { sessionId: session.id, ...(stopFirst ? { stopFirst: true } : {}) };
+      return withChatPin(awakePin, (target) => window.ade.agentChat.restartSession(args, target));
+    };
     let result;
     try {
       result = await call(false);
     } catch (error) {
       if (!isTurnInFlightError(error)) throw error;
+      // Awake by now: the question, and a "no" to it, stand without the waking toast.
+      dismissToast(toastId);
       const confirmed = await confirmDialog({
         title: "Stop the turn and restart?",
         message: "The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.",
@@ -587,11 +673,12 @@ export async function restartAgentSession(
       ? ` ${result.backgroundJobsStopped === 1 ? "1 background job" : `${result.backgroundJobsStopped} background jobs`} stopped.`
       : "";
     showToast({
-      id: `restart-agent-session:${session.id}`,
+      id: toastId,
       title: "Agent session restarted",
       message: `Your next message starts a fresh process with the current skills, plugins, and MCP servers.${stopped}`,
     });
   } catch (error) {
+    dismissToast(toastId);
     reportFailure("Restart agent session", session.id, error);
   }
 }
@@ -632,6 +719,7 @@ export async function archiveAgentCliSession(
 ): Promise<boolean> {
   try {
     await window.ade.agentChat.archive({ sessionId: session.id }, requireChatPin(pin));
+    if (pin) cancelCrossMachineOptimisticChatSession(pin, session.id);
     showToast({
       id: `archive-cli:${session.id}`,
       title: "CLI session archived",
@@ -657,12 +745,14 @@ export async function handoffAgentCliSession(
 ): Promise<void> {
   const action = mode === "fork" ? "Fork into a chat" : "Hand off to a chat";
   const toastId = `cli-handoff:${session.id}`;
-  showToast({ id: toastId, title: mode === "fork" ? "Forking into a chat…" : "Handing off to a chat…" });
   try {
-    const args = { sourceSessionId: session.id, targetModelId: "", mode };
-    const result = await window.ade.agentChat.handoff(args, requireChatPin(pin));
+    const awakePin = await wakeForAction(session.id, pin, toastId);
+    showToast({ id: toastId, title: mode === "fork" ? "Forking into a chat…" : "Handing off to a chat…" });
+    // A sleeping computer's CLI row is a saved copy with an id of its own.
+    const args = { sourceSessionId: savedTerminalAddress(session.id)?.sessionId ?? session.id, targetModelId: "", mode };
+    const result = await window.ade.agentChat.handoff(args, awakePin);
     window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-      detail: { sessionId: result.session.id, laneId: result.session.laneId, ...(pin ? { binding: pin } : {}) },
+      detail: { sessionId: result.session.id, laneId: result.session.laneId, binding: awakePin },
     }));
     showToast({
       id: toastId,
@@ -673,6 +763,7 @@ export async function handoffAgentCliSession(
         : "The chat carries the CLI's conversation. The CLI is left as it was.",
     });
   } catch (error) {
+    dismissToast(toastId);
     reportFailure(action, session.id, error);
   }
 }

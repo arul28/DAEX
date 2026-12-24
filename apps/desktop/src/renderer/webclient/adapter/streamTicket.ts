@@ -1,4 +1,5 @@
 import { BRAND } from "../../../shared/brand";
+import type { SyncAppleStreamTicketResult } from "../../../shared/types/sync";
 /*
  * What both device adapters (`appleDevice.ts`, `androidDevice.ts`) share: the
  * relay ticket, the stream URL for this tab's route, and the error fallback
@@ -9,16 +10,9 @@ import { BRAND } from "../../../shared/brand";
 /** The relay pipe kind for a device stream (`syncTunnelClientService.ts`). */
 export const APPLE_STREAM_PIPE_KIND = "apple-stream";
 
-/** A relay ticket as `apple.streamTicket` and `android.streamTicket` answer it. */
-export type StreamTicket = {
-  url: string | null;
-  path: string;
-  token: string;
-  codec: string | null;
-  width: number | null;
-  height: number | null;
-  expiresAt: string;
-};
+/** A relay ticket as `apple.streamTicket` and `android.streamTicket` answer it. An older host leaves out the points. */
+export type StreamTicket = Omit<SyncAppleStreamTicketResult, "ticket" | "pointWidth" | "pointHeight">
+  & Partial<Pick<SyncAppleStreamTicketResult, "pointWidth" | "pointHeight">>;
 
 export function unavailable(message: string): () => never {
   return () => {
@@ -76,7 +70,7 @@ export function resolveAppleStreamUrl(
  */
 export function withStreamTicketToken(
   resolved: { url: string | null; forwarded: boolean; error: string | null },
-  ticket: StreamTicket | null,
+  ticket: Pick<StreamTicket, "path" | "token"> | null,
 ): { url: string | null; forwarded: boolean; error: string | null } {
   if (!resolved.url || !ticket) return resolved;
   const withToken = new URL(resolved.url);

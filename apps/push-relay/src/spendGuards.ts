@@ -12,14 +12,15 @@ export type SpendGuardEnv = {
 
 // Spend backstop. Cloudflare has no native hard billing cap, so we enforce one
 // in code. The guards themselves no longer write D1 per request (the IP gate is
-// in memory, the budget reserves requests in growing blocks), so a request at the
-// cap costs about its own fee plus CPU: ~$0.30/M requests over the account's
-// 10M included plus ~6 ms CPU ≈ $0.12/M. 750,000/day ≈ 22.5M/month, so a whole
-// month pinned at the cap adds about $7 — inside a ~$10 ceiling — while leaving
-// ~2x headroom over legitimate traffic at ~100 users (≈ 330K/day: one presence
-// beat per brain per 30 s plus phone and browser sessions). Raise it with the
-// user base, not past the ceiling. Tunable via `DAILY_REQUEST_BUDGET`.
-export const DEFAULT_DAILY_REQUEST_BUDGET = 750_000;
+// in memory, the budget reserves requests in growing blocks), but the routes
+// behind them do: about one row for each request. So a request at the cap costs
+// ~$0.30/M over the account's 10M included, ~6 ms CPU ≈ $0.12/M, and ~$1/M rows
+// written over the account's 50M included. 1,500,000/day ≈ 45M/month, so a whole
+// month pinned at the cap costs about $70 with nothing included left, while
+// leaving ~2x headroom over the busiest days (one presence beat per brain per 30 s
+// plus phone and browser sessions). Raise it with the user base, not past the
+// ceiling. Tunable via `DAILY_REQUEST_BUDGET`.
+export const DEFAULT_DAILY_REQUEST_BUDGET = 1_500_000;
 // General per-IP gate: a busy brain makes maybe 10–30 relay calls/min, so 120
 // tolerates several machines behind one NAT yet crushes a flood.
 export const DEFAULT_IP_RATE_LIMIT_PER_MIN = 120;

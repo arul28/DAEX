@@ -1,8 +1,8 @@
 import SwiftUI
 
 // The hub composer's destinations on machines other than the primary one: which
-// machines offer projects, how a pick on one reads, and the machine headers
-// that group the picker's project list.
+// machines offer projects, and the one flat project list the picker shows. A
+// computer is only ever a choice of where to start, never a group of projects.
 
 extension MachineFleet {
   /// Live machines other than the primary that have projects to offer.
@@ -11,30 +11,37 @@ extension MachineFleet {
   }
 }
 
-/// "ADE", or "ADE · windows" when the project is on another machine.
-func hubComposerDestinationTitle(projectName: String?, machineName: String?) -> String {
-  guard let projectName else { return "Select project" }
-  return machineName.map { "\(projectName) · \($0)" } ?? projectName
-}
+// MARK: - A new project from the first message
 
-/// One machine's header above its projects in the destination picker.
-struct HubComposerMachineHeader: View {
-  let name: String
+/// The destination of an account with no projects: the first message makes a
+/// private project and starts on DAEX Cloud. Stands in for a project id.
+let hubNewProjectId = "hub:new-project"
+let hubNewProjectTitle = "New project"
 
-  var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: machineSymbol(machineKey: nil, name: name))
-        .font(.system(size: 11, weight: .regular))
-      Text(name)
-        .font(.system(size: 12, weight: .semibold))
-        .lineLimit(1)
-      Spacer(minLength: 0)
-    }
-    .foregroundStyle(ADEColor.textSecondary)
-    .padding(.horizontal, 8)
-    .padding(.top, 8)
-    .padding(.bottom, 2)
+private let hubProjectNameStopWords: Set<String> = [
+  "a", "an", "and", "app", "application", "build", "can", "code", "create", "for",
+  "from", "help", "i", "in", "into", "is", "it", "let", "lets", "make", "me", "my",
+  "new", "of", "on", "or", "please", "project", "simple", "small", "some", "start",
+  "that", "the", "this", "to", "want", "we", "with", "would", "you",
+]
+
+/// Pure: a short project name from the first message, by the desktop's rule
+/// (`fallbackProjectNameFromPrompt`): up to four words that say something.
+func hubProjectName(fromPrompt prompt: String) -> String {
+  var text = WorkAttachmentTokenGrammar.stripTokens(in: prompt)
+  for pattern in [#"```[\s\S]*?```"#, #"(?i)https?://\S+"#, #"[^A-Za-z0-9\s-]"#] {
+    text = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
   }
+  let words = text.lowercased()
+    .split(whereSeparator: \.isWhitespace)
+    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
+    .filter { $0.count >= 2 && $0.contains(where: \.isLetter) }
+  let meaningful = words.filter { !hubProjectNameStopWords.contains($0) }
+  let slug = (meaningful.count >= 2 ? meaningful : words).prefix(4).joined(separator: "-")
+    .replacingOccurrences(of: #"-{2,}"#, with: "-", options: .regularExpression)
+    .prefix(48)
+    .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+  return ["", "untitled", "project", "new-project"].contains(slug) ? hubNewProjectTitle : slug
 }
 
 // MARK: - Project first, then the computer
@@ -57,7 +64,8 @@ struct HubComposerCopy: Equatable, Identifiable {
 }
 
 /// One row of the composer's project list: an account project once, with
-/// each live copy, or a folder that is not on the account.
+/// each live copy, or a folder that is not on the account (also once, with
+/// its copy on each computer).
 struct HubComposerProjectEntry: Identifiable, Equatable {
   let id: String
   let accountProjectId: String?
@@ -66,12 +74,14 @@ struct HubComposerProjectEntry: Identifiable, Equatable {
   var copies: [HubComposerCopy]
 }
 
-/// Pure: one entry per account project (named by the account), then one per
-/// folder that is not on the account, all by name. Copies keep their order
-/// (the primary first).
+/// Pure: one entry per account project (named by the account) and one per
+/// folder that is not on the account, all by name. Copies of a loose folder
+/// on other computers match as on the Hub: by repository, else by folder
+/// name. Copies keep their order (the primary first).
 func hubComposerProjectEntries(_ copies: [(copy: HubComposerCopy, accountProject: AccountProject?)]) -> [HubComposerProjectEntry] {
   var entries: [HubComposerProjectEntry] = []
   var indexByAccountId: [String: Int] = [:]
+  var indexByFolderKey: [String: Int] = [:]
   for (copy, accountProject) in copies {
     if let accountProject {
       if let index = indexByAccountId[accountProject.id] {
@@ -81,12 +91,21 @@ func hubComposerProjectEntries(_ copies: [(copy: HubComposerCopy, accountProject
         entries.append(HubComposerProjectEntry(
           id: accountProject.id,
           accountProjectId: accountProject.id,
-          name: accountProject.name,
-          iconDataUrl: copy.project.iconDataUrl,
+          name: accountProject.shownName,
+          iconDataUrl: accountProject.shownIcon(copy.project.iconDataUrl),
           copies: [copy]
         ))
       }
     } else {
+      let key = workRepoIdentity(owner: copy.project.repoOwner, name: copy.project.repoName).map { "repo:\($0)" }
+        ?? hubProjectFolderKey(copy.project.rootPath, displayName: copy.project.displayName).map { "folder:\($0)" }
+      // Two folders on one computer are two projects.
+      if let key, let index = indexByFolderKey[key],
+         !entries[index].copies.contains(where: { $0.machineKey == copy.machineKey }) {
+        entries[index].copies.append(copy)
+        continue
+      }
+      if let key, indexByFolderKey[key] == nil { indexByFolderKey[key] = entries.count }
       entries.append(HubComposerProjectEntry(
         id: "local|\(copy.machineKey ?? "")|\(copy.project.id)",
         accountProjectId: nil,
@@ -140,68 +159,124 @@ func hubComposerDestinationCopies(
   return others
 }
 
-/// The computers of the chosen project, as small chips under its row.
-struct HubComposerStartOnChips: View {
-  let copies: [HubComposerCopy]
-  let isSelected: (HubComposerCopy) -> Bool
-  let onPick: (HubComposerCopy) -> Void
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
-      Text("Start on")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(ADEColor.textMuted)
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(copies) { copy in
-            let selected = isSelected(copy)
-            Button {
-              onPick(copy)
-            } label: {
-              HStack(spacing: 5) {
-                Image(systemName: machineSymbol(machineKey: copy.machineKey, name: copy.machineName))
-                  .font(.system(size: 10.5))
-                Text(label(copy))
-                  .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                  .lineLimit(1)
-              }
-              .foregroundStyle(selected ? ADEColor.accent : ADEColor.textSecondary)
-              .padding(.horizontal, 9)
-              .padding(.vertical, 5)
-              .background(
-                selected ? ADEColor.accent.opacity(0.12) : ADEKit.pressed,
-                in: Capsule()
-              )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Start on \(label(copy))")
-            .accessibilityAddTraits(selected ? .isSelected : [])
-          }
-        }
-      }
-    }
-    .padding(.leading, 39)
-    .padding(.trailing, 8)
-    .padding(.bottom, 6)
-  }
-
-  /// The computer's name; with the folder too when that computer holds two
-  /// folders of the project (or two computers share a name).
-  private func label(_ copy: HubComposerCopy) -> String {
-    let others = copies.filter { $0.id != copy.id && $0.machineName == copy.machineName }
-    guard !others.isEmpty, let parts = Self.pathParts(copy) else { return copy.machineName }
-    // The shortest path ending none of the others share ("ADE", else "Projects/ADE").
-    let otherParts = others.compactMap(Self.pathParts)
-    var count = 1
-    while count < parts.count,
-          otherParts.contains(where: { Array($0.suffix(count)) == Array(parts.suffix(count)) }) {
-      count += 1
-    }
-    return "\(copy.machineName) · \(parts.suffix(count).joined(separator: "/"))"
-  }
-
-  private static func pathParts(_ copy: HubComposerCopy) -> [String]? {
+/// Pure: the folder of a copy whose computer offers another folder of the same
+/// project ("ADE", else "Projects/ADE": the shortest path ending the others do
+/// not share). Nil while the computer's name is enough.
+func hubComposerFolderLabel(_ copy: HubComposerCopy, among copies: [HubComposerCopy]) -> String? {
+  func pathParts(_ copy: HubComposerCopy) -> [String]? {
     let parts = (copy.project.rootPath ?? "").split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
     return parts.isEmpty ? nil : parts
   }
+  let others = copies.filter { $0.id != copy.id && $0.machineName == copy.machineName }
+  guard !others.isEmpty, let parts = pathParts(copy) else { return nil }
+  let otherParts = others.compactMap(pathParts)
+  var count = 1
+  while count < parts.count,
+        otherParts.contains(where: { Array($0.suffix(count)) == Array(parts.suffix(count)) }) {
+    count += 1
+  }
+  return parts.suffix(count).joined(separator: "/")
+}
+
+// MARK: - The project list of the Hub's composer and Work's new chat
+
+/// The account's projects that DAEX Cloud can run: a project kept only on a
+/// computer has no code there.
+@MainActor
+func hubComposerCloudProjects(_ store: AccountProjectStore) -> [AccountProject] {
+  store.liveProjects.filter { $0.storageKind != "local" }
+}
+
+/// Every project a new chat can start in: each account project once with its
+/// live copies (the primary's and every live computer's), and each folder
+/// that is not on the account. With no account list (signed out, an older
+/// server), every folder is its own project.
+@MainActor
+func hubComposerEntries(
+  syncService: SyncService,
+  fleet: MachineFleet,
+  isPicked: (HubComposerCopy) -> Bool
+) -> [HubComposerProjectEntry] {
+  let resolver = syncService.accountProjectResolver()
+  let account = AccountService.shared
+  let liveById = Dictionary(
+    AccountProjectStore.shared.liveProjects.map { ($0.id, $0) },
+    uniquingKeysWith: { first, _ in first }
+  )
+  var copies: [(copy: HubComposerCopy, accountProject: AccountProject?)] = []
+  func add(_ copy: HubComposerCopy) {
+    let id = resolver.flatMap { syncService.accountProjectId(forCheckout: copy.project, onMachine: copy.machineKey, resolver: $0) }
+    // A folder of a project removed from DAEX: the Hub hides its card, so
+    // the picker does not offer it either (`removedFromAccount`).
+    if let id, resolver?.removedIds.contains(id) == true { return }
+    // Nor a throwaway folder in a temp location, by the Hub's rule.
+    if resolver != nil, id == nil, hubIsSystemTempPath(copy.project.rootPath), !isPicked(copy) { return }
+    copies.append((copy, id.flatMap { liveById[$0] }))
+  }
+  let primaryName = syncService.focusedMachineDisplayName
+  let primaryAccountKey = account.machine(forFleetKey: syncService.focusedMachineKey)?.machineKey
+  let primaryIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
+  // An unreachable primary can't take a chat: only the other machines and
+  // DAEX Cloud are offered until it is back.
+  for project in syncService.presentedLink.showsLive ? syncService.projects : [] {
+    add(HubComposerCopy(
+      machineKey: nil, machineName: primaryName, accountMachineKey: primaryAccountKey,
+      project: project, isCloud: primaryIsCloud
+    ))
+  }
+  for machine in fleet.composerDestinationMachines {
+    let accountKey = account.machine(forFleetKey: machine.machineKey)?.machineKey
+    let isCloud = syncService.isCloudFleetKey(machine.machineKey)
+    for rosterProject in machine.projects {
+      add(HubComposerCopy(
+        machineKey: machine.machineKey,
+        machineName: isCloud ? ADECloudMachine.name : machine.name,
+        accountMachineKey: accountKey,
+        project: rosterProject.asRemoteMachineProjectSummary,
+        isCloud: isCloud
+      ))
+    }
+  }
+  // DAEX Cloud is in every "Run on" list: each project the account holds the
+  // code of can start there, linked computer or not.
+  if resolver != nil, account.showsSignedIn {
+    for project in hubComposerCloudProjects(AccountProjectStore.shared) {
+      copies.append((HubComposerCopy(
+        machineKey: ADECloudMachine.id,
+        machineName: ADECloudMachine.name,
+        accountMachineKey: nil,
+        project: hubAccountCloudSummary(project),
+        isCloud: true
+      ), project))
+    }
+  }
+  return hubComposerProjectEntries(copies)
+}
+
+/// The copy a pick of `entry` starts on (`hubComposerDefaultCopy`), with what
+/// this phone and the account remember of the project.
+@MainActor
+func hubComposerDefaultCopy(_ entry: HubComposerProjectEntry) -> HubComposerCopy? {
+  let last = entry.accountProjectId.flatMap { StartOnMemory.lastMachine(for: $0) }
+  let mains = entry.accountProjectId.flatMap { id in
+    AccountProjectStore.shared.liveProjects.first { $0.id == id }?.copies.filter(\.isMain)
+  } ?? []
+  return hubComposerDefaultCopy(entry, lastAccountMachineKey: last, mainCopies: mains)
+}
+
+/// The account project as the composer's project row for its DAEX Cloud copy.
+func hubAccountCloudSummary(_ project: AccountProject) -> MobileProjectSummary {
+  var summary = MobileProjectSummary(
+    id: project.id,
+    displayName: project.shownName,
+    repoOwner: project.isGitHub ? project.owner : nil,
+    repoName: project.isGitHub ? project.name : nil,
+    defaultBaseRef: project.defaultBranch,
+    iconDataUrl: project.iconDataUrl,
+    laneCount: 0,
+    isAvailable: true,
+    isCached: false
+  )
+  summary.accountProjectId = project.id
+  return summary
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { publishAccountStatus, SIGNED_OUT_ACCOUNT } from "./account";
+import { pendingInviteCode } from "./pendingInvite";
 import { isWebClientMode } from "./webClientMode";
 import type {
   AdeAccountDeviceLoginPoll,
@@ -118,11 +119,17 @@ export function useAccountLogin(options?: {
       const expiresAtMs = Date.parse(start.expiresAt);
       deadlineMs = (Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + FALLBACK_LOGIN_WAIT_MS)
         + LOGIN_DEADLINE_MARGIN_MS;
-      setAuthorizeUrl(start.authorizeUrl);
+      // A code in the sign-in card's box goes along, so a new account has it from the start.
+      const typedCode = isWebClientMode() ? null : pendingInviteCode();
+      const signInUrl = typedCode
+        ? (await import("../../shared/signInCode")).withSignInCode(start.authorizeUrl, typedCode)
+        : start.authorizeUrl;
+      if (attemptRef.current !== attemptId) return;
+      setAuthorizeUrl(signInUrl);
       // A refused handoff must not spin for the whole wait: the card offers
       // the link to copy straight away instead.
       const { tryOpenExternalUrl } = await import("./openExternal");
-      const opened = await tryOpenExternalUrl(start.authorizeUrl);
+      const opened = await tryOpenExternalUrl(signInUrl);
       if (attemptRef.current !== attemptId) return;
       setBrowserOpened(opened);
     } catch (err) {

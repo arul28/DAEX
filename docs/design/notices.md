@@ -54,7 +54,7 @@ open flag, so the dialog comes back as it was left.
 import { APP_BANNER_PRIORITY, Banner, useAppBanner } from "../ui/notice";
 
 // App-wide: register from wherever the state lives. The host decides order,
-// cap (2 docked + "N more"), placement, and dismissal.
+// cap (1 docked + "N more"), placement, and dismissal.
 useAppBanner(
   relayDown && {
     id: "relay-down",
@@ -278,6 +278,10 @@ swapped for a still frame while anything overlaps it). So the notice stack
   Browser tab): the stack is held, hidden and out of the occlusion pass, with
   every toast's timer paused, and shows again once a corner is free. A card that
   asks for a decision is never lost or timed out unseen.
+
+A page whose main button sits in the bottom-right corner (Upstream's Launch)
+calls `useKeepClearOfNotices` with the bar around it. The stack then slides to
+the bottom-left while that corner is free. A button never holds the stack.
 
 The stack stays mounted throughout, so a move between corners slides it without
 resetting any card. Browser panels publish their live page rects to

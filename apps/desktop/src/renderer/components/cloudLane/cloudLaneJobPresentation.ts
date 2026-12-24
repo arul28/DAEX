@@ -53,9 +53,15 @@ export function cloudLaneJobPresentation(job: CloudLaneJobSnapshot, account: Clo
       case "waiting":
         return { title: `${disk} grows to ${job.diskGb} GB when the agent is idle`, stepLine: liveStepLine(job), tone: "accent", note: `${BRAND.NAME} waits for the agent to finish its turn. Your files and chats stay.`, row: { state: "starting", label: "Grows when idle" } };
       case "running":
-        return { title: `Growing ${disk} to ${job.diskGb} GB`, stepLine: liveStepLine(job), tone: "accent", note: "The computer restarts for a moment. Your files and chats stay. You can close this window.", row: { state: "starting", label: "Growing disk" } };
+        return { title: `Growing ${disk} to ${job.diskGb} GB`, stepLine: liveStepLine(job), tone: "accent", note: "The computer restarts, usually for a few minutes. Your files stay, and chats that were working continue by themselves. You can close this window.", row: { state: "starting", label: "Growing disk" } };
       case "online":
-        return { title: `${disk} grew to ${job.diskGb} GB`, stepLine: null, tone: "success", note: `${BRAND.NAME} connected to the computer again.`, row: { state: "awake", label: "Disk grown" } };
+        return {
+          title: `${disk} grew to ${job.diskGb} GB`,
+          stepLine: job.requestResumePending ? "Resuming the agent…" : null,
+          tone: "success",
+          note: `${BRAND.NAME} connected to the computer again.`,
+          row: { state: "awake", label: job.requestResumePending ? "Resuming" : "Disk grown" },
+        };
       case "failed":
         return { title: "The disk grow stopped", stepLine: job.error ?? job.stages.find((stage) => stage.status === "failed")?.error ?? null, tone: "error", note: null, row: { state: "failed", label: "Disk grow stopped" } };
       case "cancelled":
@@ -85,12 +91,14 @@ export function cloudLaneJobPresentation(job: CloudLaneJobSnapshot, account: Clo
     case "online":
       return {
         title: move ? `Moved to ${withArticle(to)} computer · your chat follows` : `${job.laneName} is online at ${to}`,
-        stepLine: move ? `${job.laneName} is online. The old computer is gone.` : null,
+        stepLine: job.requestResumePending
+          ? (move ? `${job.laneName} is online · resuming the agent…` : "Resuming the agent…")
+          : (move ? `${job.laneName} is online. The old computer is gone.` : null),
         tone: "success",
         note: move
           ? `Same lane, same chats, on the new computer. ${BRAND.NAME} points this chat, its tools and Android there.`
           : `${BRAND.NAME} connected to the computer again.`,
-        row: { state: "awake", label: move ? "Moved" : "Resized" },
+        row: { state: "awake", label: job.requestResumePending ? "Resuming" : move ? "Moved" : "Resized" },
       };
     case "failed":
       return {

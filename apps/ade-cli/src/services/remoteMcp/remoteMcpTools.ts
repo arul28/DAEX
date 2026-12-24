@@ -9,6 +9,7 @@ import { spawnedChatAccess } from "../../../../desktop/src/shared/permissionLadd
 import type { RemoteMcpToolResult } from "./remoteMcpForward";
 import { MAX_OUTPUT_BYTES, MAX_STDIN_BYTES, type RemoteRunResult } from "./remoteMcpRunner";
 import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
+import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../../desktop/src/shared/laneShareDirectory";
 import {
   MAX_SEND_ATTACHMENTS,
   MAX_SEND_IMAGE_BYTES,
@@ -112,6 +113,21 @@ export type TypedTool = {
   attachments?: true;
 };
 
+const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
+const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
+/** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
+export const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
+
+export const CLOUD_START_INTERNAL_INPUT = "__adeCloudStart";
+
+function isCloudStartInput(input: TypedToolInput): boolean {
+  return input[CLOUD_START_INTERNAL_INPUT] === true;
+}
+
+function hasCloudOnlyField(input: TypedToolInput): boolean {
+  return nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null || nonEmptyString(input.launch_id) !== null;
+}
+
 const LANE = { type: "string", description: "Lane id." };
 const PR = { type: "string", description: "PR number, URL or id." };
 const SESSION = { type: "string" };
@@ -192,7 +208,10 @@ export function sweepsEveryProject(input: TypedToolInput): boolean {
 }
 
 function text(input: TypedToolInput, key: string): string | null {
-  return nonEmptyString(input[key]);
+  const value = input[key];
+  // File tools pass this on as a literal path, including any spaces at either end.
+  if (key === "path" && typeof value === "string" && value.trim()) return value;
+  return nonEmptyString(value);
 }
 
 function integer(input: TypedToolInput, key: string, fallback: number, max: number): number {
@@ -208,7 +227,7 @@ function integer(input: TypedToolInput, key: string, fallback: number, max: numb
 function word(input: TypedToolInput, key: string): { value: string } | { error: string } {
   const value = text(input, key);
   if (!value) return { error: `Pass \`${key}\`.` };
-  if (value.startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
+  if (value.trimStart().startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
   return { value };
 }
 
@@ -392,7 +411,7 @@ function attachFlags(input: TypedToolInput): { flags: string[] } | { error: stri
 export const MACHINES_TOOL_NAME = "machines_list";
 
 /** How long `projects_clone` lets the clone run: git's own five minutes, plus registering the project. */
-const CLONE_TIMEOUT_MS = 6 * 60_000;
+export const CLONE_TIMEOUT_MS = 6 * 60_000;
 
 export const TYPED_TOOLS: readonly TypedTool[] = [
   // result: { projects: [{ projectId, displayName, rootPath, lastOpenedAt, exists, gitOriginUrl }], hiddenMissing }
@@ -424,12 +443,12 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "projects_clone",
     title: "Clone a repository",
-    description: "Clones a GitHub repository here, with this machine's GitHub sign-in, as a new project.",
+    description: "Clones or reuses a GitHub or DAEX private project here.",
     machineWide: true,
     write: true,
     properties: {
-      repo: { type: "string", description: "GitHub URL or owner/name." },
-      path: { type: "string", description: "Parent folder. Default: beside other projects." },
+      repo: { type: "string", description: "GitHub owner/name, DAEX or GitHub URL, or account project." },
+      path: { type: "string", description: "Parent folder. Defaults to the Projects folder." },
       name: { type: "string", description: "Folder name." },
     },
     required: ["repo"],
@@ -437,7 +456,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const repo = word(input, "repo");
       if ("error" in repo) return repo;
       const argv = ["projects", "clone", repo.value];
-      const folder = text(input, "path");
+      if (input.path && input.cloneDir) return { error: "Choose either path or cloneDir." };
+      const folder = nonEmptyString(input.cloneDir) ?? nonEmptyString(input.path);
       if (folder) argv.push(freeText("--path", folder));
       const name = optionalWord(input, "name");
       if ("error" in name) return name;
@@ -470,8 +490,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "lanes_create",
     title: "Create a lane",
-    description: "Creates a lane (a git worktree on a new branch) on this machine, as `daex lanes create` does. "
-      + "A lane on DAEX Cloud: the `daex` tool with `lanes create --machine cloud`.",
+    description: "Creates a lane (git worktree on a new branch), or a DAEX Cloud lane with `machine: \"cloud\"`.",
     write: true,
     explicitTarget: true,
     properties: {
@@ -480,28 +499,46 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       on: { type: "string", enum: ["local", "remote"] },
       branch_name: { type: "string" },
       existing_branch: { type: "string", description: "Use this branch instead of making one." },
+      size: CLOUD_SIZE,
+      os: CLOUD_OS,
+      launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
     },
     required: ["name"],
     build: (input) => {
       const name = text(input, "name");
       if (!name) return { error: "Pass `name`." };
+      const cloud = isCloudStartInput(input);
+      if (!cloud && hasCloudOnlyField(input)) {
+        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+      }
       const argv = ["lanes", "create", freeText("--name", name)];
-      for (const [key, flag] of [["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"]] as const) {
+      if (cloud) argv.push("--machine", "cloud");
+      for (const [key, flag] of [
+        ["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"],
+        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+      ] as const) {
         const value = optionalWord(input, key);
         if ("error" in value) return value;
         if (value.value) argv.push(freeText(flag, value.value));
       }
       return { argv: [...argv, "--json"] };
     },
-    timeoutMs: () => 180_000,
-    shape: (value) => {
+    timeoutMs: (input) => (isCloudStartInput(input) ? CLOUD_LAUNCH_TIMEOUT_MS : 180_000),
+    shape: (value, input) => {
       const unwrapped = unwrap(value);
+      if (isCloudStartInput(input) && isRecord(unwrapped)) return unwrapped;
       const record = isRecord(unwrapped) && isRecord(unwrapped.lane) ? unwrapped.lane : unwrapped;
       return isRecord(record) ? compactLane(record) : record;
     },
     next: (result) => {
-      const id = isRecord(result) ? nonEmptyString(result.id) : null;
-      return id ? `Pass lane "${id}" to chat_start to start an agent in it.` : null;
+      const id = isRecord(result) ? nonEmptyString(result.id) ?? nonEmptyString(result.laneId) : null;
+      if (!id) return null;
+      const machineName = isRecord(result)
+        ? nonEmptyString(result.machineName) ?? (isRecord(result.machine) ? nonEmptyString(result.machine.name) : null)
+        : null;
+      return machineName
+        ? `Pass lane "${id}" and machine "${machineName}" to chat_start to start an agent in it.`
+        : `Pass lane "${id}" to chat_start to start an agent in it.`;
     },
   },
   // result: the CLI's lane detail
@@ -516,6 +553,59 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in lane) return lane;
       return { argv: ["lanes", "show", lane.value, "--json"] };
     },
+  },
+  // result: lane share list, new Watch share, or revoke outcome (plain text; full-access only)
+  {
+    name: "lane_share",
+    title: "Share a lane",
+    description: "List, start a Watch share, or revoke lane shares.",
+    write: true,
+    properties: {
+      action: { type: "string", enum: ["list", "create_watch", "revoke"] },
+      lane: LANE,
+      receiverEmail: { type: "string" },
+      grantId: { type: "string" },
+    },
+    required: ["action"],
+    build: (input) => {
+      const action = text(input, "action");
+      if (action !== "list" && action !== "create_watch" && action !== "revoke") {
+        return { error: 'Pass `action`: "list", "create_watch", or "revoke".' };
+      }
+      if (action === "list") {
+        const lane = optionalWord(input, "lane");
+        if ("error" in lane) return lane;
+        return {
+          argv: lane.value
+            ? ["lanes", "share", "--lane", lane.value, "--json"]
+            : ["actions", "run", "lane_share.list", "--json"],
+        };
+      }
+      if (action === "create_watch") {
+        const lane = word(input, "lane");
+        if ("error" in lane) return lane;
+        const email = word(input, "receiverEmail");
+        if ("error" in email) return email;
+        return { argv: ["lanes", "share", "--lane", lane.value, "--add", email.value, "--access", "watch", "--json"] };
+      }
+      const lane = optionalWord(input, "lane");
+      if ("error" in lane) return lane;
+      const grant = optionalWord(input, "grantId");
+      if ("error" in grant) return grant;
+      const email = optionalWord(input, "receiverEmail");
+      if ("error" in email) return email;
+      if (lane.value) {
+        const target = grant.value ?? email.value;
+        if (!target) return { error: "Pass `grantId` or `receiverEmail` to revoke." };
+        return { argv: ["lanes", "share", "--lane", lane.value, "--remove", target, "--json"] };
+      }
+      if (grant.value) {
+        if (!LANE_SHARE_GRANT_ID_PATTERN.test(grant.value)) return { error: "That lane share id is not valid." };
+        return { argv: ["actions", "run", "lane_share.revoke", "--arg", `grantId=${grant.value}`, "--json"] };
+      }
+      return { error: "Pass `grantId`, or `lane` and `receiverEmail` to revoke." };
+    },
+    shape: (value) => unwrap(value),
   },
   // result: the CLI's file tree
   {
@@ -1297,7 +1387,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "chat_start",
     title: "Start a chat",
-    description: "Starts an agent chat on a new lane (or `lane`). Permissions default to full-auto (bypass); the answer gives its real settings.",
+    description: "Starts an agent chat on a new lane, `lane`, or `machine: \"cloud\"`. Defaults to full-auto; returns real settings.",
     view: true,
     write: true,
     explicitTarget: true,
@@ -1315,6 +1405,9 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       lane: LANE,
       lane_name: { type: "string", description: "Name for a new lane." },
       base: { type: "string", description: "Branch a new lane starts from." },
+      size: CLOUD_SIZE,
+      os: CLOUD_OS,
+      launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
       title: { type: "string" },
       notify_url: { type: "string", description: "https URL to POST to when the chat goes idle, needs input or fails." },
       notify_token: { type: "string", description: "Sent to notify_url as a bearer token." },
@@ -1328,16 +1421,34 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if (!text(input, "model")) return { error: launchModelRequiredMessage(text(input, "provider") || null, "model") };
       const lane = optionalWord(input, "lane");
       if ("error" in lane) return lane;
+      const cloud = isCloudStartInput(input);
+      if (!cloud && hasCloudOnlyField(input)) {
+        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+      }
+      if (cloud && lane.value) {
+        return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
+      }
+      if (cloud && (
+        (Array.isArray(input.images) && input.images.length > 0)
+        || (Array.isArray(input.attach) && input.attach.length > 0)
+        || nonEmptyString(input.attach) !== null
+        || stagedPicturesOf(input).length > 0
+      )) {
+        return { error: "Cloud lane starts don't support image or file attachments yet. Start the cloud chat with text first, then send attachments once it's running." };
+      }
       if (lane.value && (text(input, "lane_name") || text(input, "base"))) {
         return { error: "`lane` runs in an existing lane; `lane_name` and `base` are for a new one." };
       }
-      const argv = lane.value
-        ? ["chat", "create", "--lane", lane.value, freeText("--prompt", prompt)]
-        : ["chat", "launch", freeText("--prompt", prompt)];
+      const argv = cloud
+        ? ["chat", "launch", "--machine", "cloud", freeText("--prompt", prompt)]
+        : lane.value
+          ? ["chat", "create", "--lane", lane.value, freeText("--prompt", prompt)]
+          : ["chat", "launch", freeText("--prompt", prompt)];
       // Words go where the CLI reads a word; names, titles and keys are free text.
       const wordFlags = [
         ["provider", "--provider"], ["model", "--model"], ["reasoning_effort", "--reasoning-effort"], ["instance", "--instance"],
         ["base", "--from"], ["notify_url", "--notify-url"],
+        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
       ] as const;
       for (const [key, flag] of wordFlags) {
         const value = optionalWord(input, key);
@@ -1357,15 +1468,37 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in attach) return attach;
       argv.push(...attach.flags);
       if (input.dry_run === true) return { argv: [...argv, "--print-config", "--json"] };
-      return { argv: lane.value ? [...argv, "--json"] : [...argv, "--wait", "--timeout-ms", String(START_WAIT_SECONDS * 1000), "--json"] };
+      return { argv: cloud || lane.value ? [...argv, "--json"] : [...argv, "--wait", "--timeout-ms", String(START_WAIT_SECONDS * 1000), "--json"] };
     },
     stdin: (input) => text(input, "notify_token"),
     // `--wait` exits 1 when the launch failed or is still setting up; the JSON says which.
     okExitCodes: [0, 1],
-    timeoutMs: () => START_WAIT_SECONDS * 1000 + WAIT_ANSWER_MS,
+    timeoutMs: (input) => (isCloudStartInput(input) ? CLOUD_LAUNCH_TIMEOUT_MS : START_WAIT_SECONDS * 1000 + WAIT_ANSWER_MS),
     shape: (value, input, context) => {
       if (input.dry_run === true) return { dryRun: true, launch: value };
       const record = isRecord(value) ? value : {};
+      if (isCloudStartInput(input) && (isRecord(record.machine) || nonEmptyString(record.machineName) || nonEmptyString(record.launchId))) {
+        const launch = isRecord(record.launch) ? record.launch : {};
+        const machine = isRecord(record.machine) ? record.machine : null;
+        const sessionId = nonEmptyString(record.sessionId) ?? nonEmptyString(launch.sessionId);
+        const laneId = nonEmptyString(record.laneId) ?? nonEmptyString(launch.laneId);
+        const rawPhase = nonEmptyString(record.phase) ?? nonEmptyString(launch.phase);
+        const phase = rawPhase ? chatPhaseOfLaunch(rawPhase) : (sessionId ? "running" : null);
+        const launchId = nonEmptyString(record.launchId) ?? nonEmptyString(launch.launchId);
+        const title = nonEmptyString(record.title) ?? nonEmptyString(launch.title);
+        const error = nonEmptyString(record.error) ?? nonEmptyString(launch.error);
+        const machineName = nonEmptyString(record.machineName) ?? (machine ? nonEmptyString(machine.name) : null);
+        return {
+          ...(sessionId ? { sessionId } : {}),
+          ...(launchId ? { launchId } : {}),
+          ...(laneId ? { laneId } : {}),
+          ...(title ? { title } : {}),
+          phase,
+          ...(error ? { error } : {}),
+          ...(machine ? { machine } : machineName ? { machineName } : {}),
+          link: nonEmptyString(record.link) ?? chatLink(sessionId, laneId, context),
+        };
+      }
       const launch = isRecord(record.launch) ? record.launch : record;
       const session = isRecord(record.session) ? record.session : {};
       const sessionId = nonEmptyString(launch.sessionId) ?? nonEmptyString(session.id) ?? nonEmptyString(session.sessionId) ?? nonEmptyString(record.launchId);

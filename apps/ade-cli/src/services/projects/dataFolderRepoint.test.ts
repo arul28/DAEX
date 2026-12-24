@@ -67,8 +67,6 @@ describe("repointMovedDataFolders", () => {
     const claudeProjects = path.join(home, ".claude", "projects");
     fs.mkdirSync(path.join(claudeProjects, slug(oldLane)), { recursive: true });
     fs.writeFileSync(path.join(claudeProjects, slug(oldLane), "session-1.jsonl"), `${JSON.stringify({ cwd: oldLane })}\n`);
-    const localYaml = path.join(projectRoot, ".daex", "local.yaml");
-    fs.writeFileSync(localYaml, "version: 1\nproject:\n  iconPath: .ade/project-icons/brand-0123456789ab.png\n# .ade/project-icons/ in a comment stays\n");
 
     const result = repointMovedDataFolders({ db: runner, projectRoot, homeDir: home });
 
@@ -83,12 +81,22 @@ describe("repointMovedDataFolders", () => {
     });
     expect(fs.existsSync(path.join(claudeProjects, slug(oldLane)))).toBe(false);
     expect(fs.readdirSync(path.join(claudeProjects, slug(newLane)))).toEqual(["session-1.jsonl"]);
-    expect(fs.readFileSync(localYaml, "utf8")).toBe("version: 1\nproject:\n  iconPath: .daex/project-icons/brand-0123456789ab.png\n# .ade/project-icons/ in a comment stays\n");
 
     // Done once: a row written under the old name later is not rescanned.
     db.prepare("insert into lanes values (?, ?, null)").run("late", oldLane);
     expect(repointMovedDataFolders({ db: runner, projectRoot, homeDir: home })).toBeNull();
     expect(runner.all("select worktree_path as p from lanes where id = 'late'")[0]!.p).toBe(oldLane);
+
+    // A pass that stopped before the history moved runs again, for this project's folder only.
+    const other = path.join(home, "other-project");
+    fs.renameSync(path.join(claudeProjects, slug(newLane)), path.join(claudeProjects, slug(oldLane)));
+    fs.mkdirSync(path.join(claudeProjects, slug(other)));
+    fs.writeFileSync(path.join(projectRoot, ".daex", "daex-repoint.json"), JSON.stringify({
+      movedPaths: [oldLane, other],
+      pairs: [{ from: [other], to: path.join(projectRoot, ".daex") }],
+    }));
+    expect(repointMovedDataFolders({ db: runner, projectRoot, homeDir: home })).toMatchObject({ historyMoved: 1, problems: [] });
+    expect(fs.readdirSync(claudeProjects).sort()).toEqual([slug(newLane), slug(other)].sort());
   });
 
   it("does nothing while the project's data folder has not moved", () => {

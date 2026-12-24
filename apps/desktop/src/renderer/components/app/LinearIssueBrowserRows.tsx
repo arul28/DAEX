@@ -31,6 +31,7 @@ import {
 } from "./linear/linearListModel";
 import { LinearIssueAdeStatusCell, type LinearIssueAdeStatus } from "./linear/adeStatus";
 import { LinearPrChips } from "./linear/LinearPrChips";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { intentTargetProps } from "../../hooks/useIntentTarget";
 
 export const ISSUE_ROW_HEIGHT = 40;
@@ -479,12 +480,12 @@ export const LinearBrowserIssueRow = React.memo(function LinearBrowserIssueRow({
         ) : null}
         {row.parentHint ? (
           <span className="mr-1.5 flex min-w-0 max-w-[38%] shrink items-center gap-1 text-[13px] text-muted-fg/75" title={`Sub-issue of ${row.parentHint.identifier}`}>
-            <span className="truncate">{row.parentHint.title}</span>
+            <span className="truncate"><IssueTitleText>{row.parentHint.title}</IssueTitleText></span>
             <CaretRight size={10} className="shrink-0 opacity-70" />
           </span>
         ) : null}
         <span className="min-w-0 truncate text-[13px] text-fg/[0.92]" dir="auto">
-          {issue.title}
+          <IssueTitleText>{issue.title}</IssueTitleText>
         </span>
         {progress ? (
           <button

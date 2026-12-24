@@ -12,6 +12,7 @@ import {
   type ChatThreadCommentSelection,
 } from "../../../shared/threadComments";
 import { withChatPin } from "./chatMachinePin";
+import { consumePendingOpenBundleThreadComments } from "./remoteChatOpenBundle";
 import {
   dropAppliedHeldChange,
   dropHeldComment,
@@ -53,8 +54,8 @@ const bySession = new Map<string, ChatThreadComment[]>();
 const localBySession = new Map<string, ChatThreadComment[]>();
 /** Host list plus local comments, rebuilt on every write so reads stay stable. */
 const visibleBySession = new Map<string, ChatThreadComment[]>();
-/** Bumped on every write, so a list that started before a live update cannot overwrite it. */
-const writeVersion = new Map<string, number>();
+/** Only the latest list may land, and only if no write overtook it. */
+const pendingReads = new Map<string, { changed: boolean }>();
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -119,8 +120,15 @@ export function holdThreadCommentDelete(sessionId: string, commentId: string): {
 }
 
 export function setThreadComments(sessionId: string, comments: ChatThreadComment[]): void {
+  // A full host snapshot supersedes any read that was already in flight.
+  pendingReads.delete(sessionId);
+  updateThreadComments(sessionId, comments);
+}
+
+function updateThreadComments(sessionId: string, comments: ChatThreadComment[]): void {
   bySession.set(sessionId, comments);
-  writeVersion.set(sessionId, (writeVersion.get(sessionId) ?? 0) + 1);
+  const pending = pendingReads.get(sessionId);
+  if (pending) pending.changed = true;
   if (comments.some((comment) => typeof comment.clientId === "string")) hostKeepsClientIds.add(sessionId);
   dropLocalCommentsTheHostHas(sessionId);
   publish(sessionId);
@@ -287,7 +295,7 @@ function settleLocal(sessionId: string, local: ChatThreadComment) {
     if (copy) claimHostId(copy.id);
     dropLocal(sessionId, local.id);
     if (saved && !host.some((comment) => comment.id === saved.id)) {
-      setThreadComments(sessionId, [...host, saved]);
+      updateThreadComments(sessionId, [...host, saved]);
       return;
     }
     publish(sessionId);
@@ -381,16 +389,22 @@ export async function waitForThreadCommentSaves(sessionId: string, timeoutMs: nu
 }
 
 /**
+ * The comments the host holds for the next send right now: excludes any
+ * comment that failed to save or is still saving.
+ */
+export function threadCommentsReadyToSend(sessionId: string): ChatThreadComment[] {
+  return getThreadComments(sessionId).filter(
+    (comment) => comment.includeInNextSend && !failedLocal.has(comment.id) && !savingLocalIds.has(comment.id),
+  );
+}
+
+/**
  * How many comments the host holds for the next send right now: like
  * `countCommentsForNextSend`, but a comment still saving is left out, since
  * the host does not have it yet.
  */
 export function countThreadCommentsReadyToSend(sessionId: string): number {
-  let count = 0;
-  for (const comment of getThreadComments(sessionId)) {
-    if (comment.includeInNextSend && !failedLocal.has(comment.id) && !savingLocalIds.has(comment.id)) count += 1;
-  }
-  return count;
+  return threadCommentsReadyToSend(sessionId).length;
 }
 
 /**
@@ -485,7 +499,7 @@ export async function retryFailedThreadComment(
 export function removeThreadCommentLocally(sessionId: string, commentId: string): void {
   const host = bySession.get(sessionId);
   if (!host?.some((comment) => comment.id === commentId)) return;
-  setThreadComments(sessionId, host.filter((comment) => comment.id !== commentId));
+  updateThreadComments(sessionId, host.filter((comment) => comment.id !== commentId));
 }
 
 /** Applies an edit at once; the host's next list confirms or replaces it. */
@@ -496,21 +510,72 @@ export function patchThreadComment(
 ): void {
   const host = bySession.get(sessionId);
   if (!host?.some((comment) => comment.id === commentId)) return;
-  setThreadComments(sessionId, host.map((comment) => (comment.id === commentId ? { ...comment, ...patch } : comment)));
+  updateThreadComments(sessionId, host.map((comment) => (comment.id === commentId ? { ...comment, ...patch } : comment)));
 }
 
-/** Loads the host's list, unless a live update lands while the call is out. */
-export function refreshThreadComments(sessionId: string, pin: OpenProjectBinding | null | undefined): Promise<void> {
+/** A send can consume comments and a cancellation can restore them while the feed is disconnected. */
+export async function reconcileThreadComments(sessionId: string, pin: OpenProjectBinding, api: ThreadCommentsApi): Promise<void> {
+  const read = { changed: false };
+  pendingReads.set(sessionId, read);
+  try {
+    // A concurrent save can append to a stale list. Ask once more instead
+    // of overwriting that save or keeping the old comments alongside it.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      read.changed = false;
+      const list = await api.list({ sessionId }, pin);
+      if (pendingReads.get(sessionId) !== read) return;
+      if (!read.changed) {
+        if (Array.isArray(list)) setThreadComments(sessionId, list);
+        return;
+      }
+      if (!bySession.get(sessionId)?.length) return;
+    }
+  } finally {
+    if (pendingReads.get(sessionId) === read) pendingReads.delete(sessionId);
+  }
+}
+
+export async function refreshThreadComments(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  options?: { preferOpenBundle?: boolean },
+): Promise<void> {
   const api = threadCommentsApi();
-  if (!api) return Promise.resolve();
-  const startedAt = writeVersion.get(sessionId) ?? 0;
-  return withChatPin(pin ?? null, (chatPin) => api.list({ sessionId }, chatPin))
-    .then((list) => {
-      if (Array.isArray(list) && (writeVersion.get(sessionId) ?? 0) === startedAt) setThreadComments(sessionId, list);
-    })
-    .catch(() => {
-      // An older host has no comment actions; the chat simply has none.
-    });
+  if (!api || !pin) return;
+  try {
+    if (options?.preferOpenBundle && pin.kind === "remote") {
+      // Register a pending-read sentinel BEFORE yielding/awaiting `openBundle`
+      // so any concurrent user edit/create/delete (`read.changed = true`) or
+      // live `session_meta_updated` snapshot (`pendingReads.delete`) supersedes
+      // the bundled snapshot instead of being overwritten by stale data.
+      const read = { changed: false };
+      pendingReads.set(sessionId, read);
+      let shouldFallbackToReconcile = false;
+      try {
+        // Yield one microtask so the sibling `loadHistory` effect in this commit
+        // starts `chat.openBundle` and registers its pending threadComments seed
+        // before we decide whether to send a standalone `listThreadComments` RPC.
+        await Promise.resolve();
+        if (pendingReads.get(sessionId) !== read) return;
+        const seeded = await consumePendingOpenBundleThreadComments(sessionId, pin);
+        if (pendingReads.get(sessionId) !== read) return;
+        if (seeded.hit) {
+          if (!read.changed) {
+            setThreadComments(sessionId, seeded.comments);
+            return;
+          }
+          if (!bySession.get(sessionId)?.length) return;
+        }
+        shouldFallbackToReconcile = true;
+      } finally {
+        if (pendingReads.get(sessionId) === read) pendingReads.delete(sessionId);
+      }
+      if (!shouldFallbackToReconcile) return;
+    }
+    await reconcileThreadComments(sessionId, pin, api);
+  } catch {
+    // An older or offline host may have no comment actions. Keep the last list.
+  }
 }
 
 function getThreadComments(sessionId: string | null | undefined): ChatThreadComment[] {
@@ -540,14 +605,27 @@ export function threadCommentsApi() {
 export function useThreadComments(
   sessionId: string | null | undefined,
   pin: OpenProjectBinding | null | undefined,
+  connectionMark: string,
+  turnActive: boolean,
 ): ChatThreadComment[] {
   const comments = useSyncExternalStore(subscribe, () => getThreadComments(sessionId), () => EMPTY);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
+  const previous = useRef<{ sessionId: typeof sessionId; pinKey: string | null; connectionMark: string; turnActive: boolean } | null>(null);
   useEffect(() => {
-    if (sessionId) void refreshThreadComments(sessionId, pinRef.current);
-  }, [pinKey, sessionId]);
+    const last = previous.current;
+    previous.current = { sessionId, pinKey, connectionMark, turnActive };
+    if (!sessionId || !pinRef.current) return;
+    // Re-open on a new connection, even if the machine has the same pin.
+    // A lost send acknowledgement can leave no live update or reply at all.
+    const reopened = !last || last.sessionId !== sessionId || last.pinKey !== pinKey;
+    const reconnected = connectionMark && last?.connectionMark !== connectionMark;
+    const finishedWithComments = last?.turnActive && !turnActive && pinRef.current.kind === "remote" && bySession.get(sessionId)?.length;
+    if (reopened || reconnected || finishedWithComments) {
+      void refreshThreadComments(sessionId, pinRef.current, { preferOpenBundle: Boolean(reopened || reconnected) });
+    }
+  }, [connectionMark, pinKey, sessionId, turnActive]);
   return comments;
 }
 
@@ -598,7 +676,7 @@ async function applyHeldChanges(
           await reach((callPin) => api.delete({ sessionId, commentId: change.commentId }, callPin));
           const host = bySession.get(sessionId) ?? EMPTY;
           if (host.some((comment) => comment.id === change.commentId)) {
-            setThreadComments(sessionId, host.filter((comment) => comment.id !== change.commentId));
+            updateThreadComments(sessionId, host.filter((comment) => comment.id !== change.commentId));
           }
         } else {
           const saved = await reach((callPin) => api.update({
@@ -609,7 +687,7 @@ async function applyHeldChanges(
           }, callPin));
           const host = bySession.get(sessionId) ?? EMPTY;
           if (saved?.id && host.some((comment) => comment.id === saved.id)) {
-            setThreadComments(sessionId, host.map((comment) => (comment.id === saved.id ? saved : comment)));
+            updateThreadComments(sessionId, host.map((comment) => (comment.id === saved.id ? saved : comment)));
           }
         }
       } catch (error) {
@@ -700,7 +778,7 @@ export async function handOverHeldThreadComments(
     }
     dropHeldComment(sessionId, held.id);
     const host = bySession.get(sessionId) ?? EMPTY;
-    if (saved && !host.some((comment) => comment.id === saved!.id)) setThreadComments(sessionId, [...host, saved]);
+    if (saved && !host.some((comment) => comment.id === saved!.id)) updateThreadComments(sessionId, [...host, saved]);
   }
   // Apply any host-comment edits or deletes made while held creates were in flight.
   await applyHeldChanges(sessionId, api, reach);

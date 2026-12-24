@@ -15,6 +15,7 @@ import { Dialog } from "../../ui/dialog";
 
 export type SponsoredWhyContext =
   | { kind: "cloud"; chatTitle?: string | null }
+  | { kind: "runner"; chatTitle?: string | null }
   | { kind: "phone"; chatTitle?: string | null }
   | { kind: "timed"; chatTitle?: string | null }
   | { kind: "routed"; laneName?: string | null; proved?: boolean }
@@ -81,12 +82,15 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
       const count = s.count ?? 1;
       if (s.kind === "computer") {
         const extra = count > 1 ? ` (+${count - 1} more running)` : "";
+        const label = s.runnerChatId
+          ? `${lane ?? `${BRAND.CLOUD_NAME} runner`}${extra}`
+          : `${lane ?? `${BRAND.CLOUD_NAME} computer`}${extra}`;
         return {
           kicker: "Bottom-left sidebar card",
           title: `Your background ${BRAND.CLOUD_NAME} work is on ad-supported pricing`,
           lead: `You have ads turned on so ${BRAND.CLOUD_NAME} stays super affordable. Even while you work elsewhere, you have cloud compute running in the background — showing one quiet card here keeps it at ${discount} without interrupting your open chat.`,
-          sectionLabel: "Background cloud work",
-          item: { name: `${lane ?? `${BRAND.CLOUD_NAME} computer`}${extra}`, meta: context.proved ? `Running · ${discount} active` : "Running · ad-supported pricing" },
+          sectionLabel: s.runnerChatId ? "Borrowed cloud runner" : "Background cloud work",
+          item: { name: label, meta: context.proved ? `Running · ${discount} active` : "Running · ad-supported pricing" },
           turnOff: localAndPlan,
         };
       }
@@ -110,6 +114,15 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
         turnOff: localAndPlan,
       };
     }
+    case "runner":
+      return {
+        kicker: `${BRAND.CLOUD_NAME} runner`,
+        title: `This chat is running tools on ${BRAND.CLOUD_NAME} at ad-supported pricing`,
+        lead: `Your chat stays local while its apps, screens, or builds run on a borrowed ${BRAND.CLOUD_NAME} computer. Because you have ads turned on, showing a card here keeps that cloud computer at ${discount} while you work in this chat.`,
+        sectionLabel: "Borrowed cloud computer",
+        item: { name: context.chatTitle?.trim() || "This chat", meta: `${BRAND.CLOUD_NAME} runner · ${discount}` },
+        turnOff: localAndPlan,
+      };
     case "phone":
       return {
         kicker: `${BRAND.CLOUD_NAME} iPhone`,

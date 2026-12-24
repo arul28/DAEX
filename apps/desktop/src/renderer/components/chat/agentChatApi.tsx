@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from "react";
-import type { ComputerUseArtifactView } from "../../../shared/types";
+import type { AppNavigationTarget, ComputerUseArtifactView, OpenProjectBinding } from "../../../shared/types";
 import type { AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 
 /**
@@ -19,9 +19,10 @@ export type AgentChatApi = Window["ade"]["agentChat"];
 
 /**
  * The personal chat adapter. It is bound to one machine when it is made, so
- * its event feed needs no pin (a pin passed to it is ignored).
+ * its event feed and its sends need no pin (a pin passed to it is ignored).
  */
 export type MachineBoundAgentChatApi = AgentChatApi & {
+  send(args: Parameters<AgentChatApi["send"]>[0]): ReturnType<AgentChatApi["send"]>;
   onEvent(listener: (event: Parameters<Parameters<AgentChatApi["onEvent"]>[0]>[0]) => void): () => void;
   slashCommands(args: Parameters<AgentChatApi["slashCommands"]>[0]): ReturnType<AgentChatApi["slashCommands"]>;
   getImageDataUrl(path: string): Promise<{ dataUrl: string }>;
@@ -42,10 +43,22 @@ export type MachineBoundAgentChatApi = AgentChatApi & {
   /**
    * True when a `send` with these files will be held for a computer that
    * rests (a scout's DAEX Cloud home, made or not yet): no turn starts from
-   * here, so the pane never shows "Thinking" or Stop for it, only "On its way".
+   * here, so the pane never shows "Thinking" or Stop for it, only what the
+   * message waits for.
    */
   holdsSend?(args: { attachments?: readonly unknown[]; contextAttachments?: readonly unknown[] }): boolean;
+  /**
+   * Takes back a first message that waits for a scout's new computer (Cancel
+   * under its bubble). Null: it is not one of those.
+   */
+  cancelHeldSend?(messageId: string): Promise<void> | null;
+  /** Sends the kept first messages again after the scout's computer did not start. */
+  retryHeldSends?(): Promise<void>;
+  /** Messages for a scout's cloud computer that will not be sent, with why: the pane shows them until the person drops them. */
+  refusedSends?: { get(): RefusedSend[]; subscribe(listener: () => void): () => void; drop(messageId: string): void };
 };
+
+export type RefusedSend = { messageId: string; text: string; error: string | null };
 
 export type ChatProofReader = {
   /** One cited record, or null when that place has none. */
@@ -78,8 +91,23 @@ export type ChatPaneScope = {
   machineName?: string | null;
   /** Identifying ref of the scope's machine so bare cloud computers (Scouts, projectless cloud chats) resolve their cloud instance id. */
   cloudMachine?: AdeCloudMachineRef | null;
+  /**
+   * A scout's home, as the pin of the runtime that runs its chat there: what
+   * its cards act on (`ChatRuntimeScope.homePin`). Null while it is not connected.
+   */
+  home?: OpenProjectBinding | null;
   /** A scout's name: its cards say who asks. */
   scoutName?: string;
+  /** Where an off-chat toast's "Open chat" button should navigate for a session in this scope. */
+  openChatTarget?: (sessionId: string) => AppNavigationTarget | null;
+  /**
+   * Opens the settings page that signs a provider in on the scope's own
+   * computer. The pane's sign-in card signs in on a pinned project's computer,
+   * which a scope does not have, so a scope that names a page gets the strip.
+   */
+  openProviderSignIn?: (provider: string) => void;
+  /** Opens where the scope's model is chosen: a scout's model is set in its settings, not in the composer. */
+  openModelSettings?: () => void;
   /**
    * Proof its messages cite, read from the place the chat lives. Null while
    * that place can't answer; absent where a project runtime serves it.
@@ -89,9 +117,11 @@ export type ChatPaneScope = {
    * The scope's computer rests (a scout's DAEX Cloud home that is not
    * connected): no turn runs there, whatever the saved copy ended on, so the
    * pane shows no "Thinking", Stop or steer box, and a send waits in the
-   * account's queue as "On its way" with the composer free for the next one.
+   * account's queue, as in any chat on a DAEX Cloud computer.
    */
   resting?: boolean;
+  /** While resting: the account says it works or waits for the person, so the open turn in the saved copy still runs. */
+  busy?: boolean;
 };
 
 const AgentChatApiContext = createContext<AgentChatApi | null>(null);

@@ -35,6 +35,237 @@ func errorPresentation(for category: String) -> WorkErrorPresentation {
   }
 }
 
+enum WorkTurnErrorAuthAction: Equatable {
+  case connectGitHub
+  case signIn
+}
+
+struct WorkFriendlyTurnErrorContent: Equatable {
+  let summary: String
+  let technicalDetails: String?
+}
+
+/// Concise 1-line title for the compact turn-error block header.
+func workTurnErrorDisplayTitle(
+  _ rawTitle: String,
+  authAction: WorkTurnErrorAuthAction? = nil,
+  body: String? = nil,
+  technicalDetail: String? = nil
+) -> String {
+  if authAction == .connectGitHub {
+    let combined = [rawTitle, body ?? "", technicalDetail ?? ""]
+      .joined(separator: " ")
+      .lowercased()
+    if combined.contains("expired") || combined.contains("revoked") || combined.contains("401") {
+      return "GitHub sign-in expired"
+    }
+    return "GitHub needs reconnecting"
+  }
+  let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty || trimmed == "This turn stopped" {
+    return "Turn stopped"
+  }
+  return trimmed
+}
+
+/// Compact right-aligned metadata caption folded from the failed turn's end
+/// marker, e.g. `"Grok 4.5 · 2.7s"`.
+func workTurnErrorHeaderMeta(modelLabel: String?, durationLabel: String?) -> String? {
+  let parts = [modelLabel, durationLabel]
+    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
+  return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// Returns true when a turn error message looks like raw CLI/flag/daemon/stack
+/// output rather than plain user-facing prose.
+func workIsRawTechnicalErrorText(_ text: String) -> Bool {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return false }
+  let lower = trimmed.lowercased()
+  let rawPrefixes = [
+    "error:",
+    "fatal:",
+    "unhandled",
+    "typeerror:",
+    "rangeerror:",
+    "syntaxerror:",
+    "referenceerror:",
+    "enoent",
+    "econn",
+    "err_",
+  ]
+  if rawPrefixes.contains(where: { lower.hasPrefix($0) }) {
+    return true
+  }
+  if trimmed.hasPrefix("{") && trimmed.hasSuffix("}") {
+    return true
+  }
+  // CLI flag pattern like `--permission-mode` or `--model` only when paired
+  // with a CLI rejection/diagnostic signal (so readable prose like "Run the
+  // agent with --verbose to see why startup failed" stays visible as-is).
+  if trimmed.range(of: #"(?:^|\s)--[a-zA-Z][a-zA-Z0-9-]+"#, options: .regularExpression) != nil {
+    let flagDiagnostics = [
+      "unknown option",
+      "invalid option",
+      "unrecognized option",
+      "is only supported",
+      "not supported",
+      "requires an argument",
+      "unexpected argument",
+      "usage:",
+    ]
+    if trimmed.hasPrefix("--") || flagDiagnostics.contains(where: { lower.contains($0) }) {
+      return true
+    }
+  }
+  let technicalMarkers = [
+    "\n    at ",
+    "runs on the daemon",
+    "exited with code",
+    "exit code ",
+    "json-rpc",
+    "rpc error",
+    "econnrefused",
+    "econnreset",
+    "etimedout",
+    "enotfound",
+    "epipe",
+    "sigkill",
+    "sigterm",
+    "traceback (most recent call last)",
+    ".ts:",
+    ".js:",
+    ".mjs:",
+    ".swift:",
+  ]
+  return technicalMarkers.contains { lower.contains($0) }
+}
+
+/// Maps a turn error's body + optional technical detail into a calm 1–2 line
+/// plain-English summary and an optional collapsible monospaced detail block.
+func workFriendlyTurnErrorContent(
+  body: String,
+  technicalDetail: String?,
+  category: String
+) -> WorkFriendlyTurnErrorContent {
+  let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmedDetail = technicalDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let nonEmptyDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
+
+  if trimmedBody.isEmpty {
+    return WorkFriendlyTurnErrorContent(
+      summary: workUnfinishedTurnFallbackBody,
+      technicalDetails: nonEmptyDetail
+    )
+  }
+
+  guard workIsRawTechnicalErrorText(trimmedBody) else {
+    let detail = (nonEmptyDetail != nil && nonEmptyDetail != trimmedBody) ? nonEmptyDetail : nil
+    return WorkFriendlyTurnErrorContent(summary: trimmedBody, technicalDetails: detail)
+  }
+
+  let lower = trimmedBody.lowercased()
+  let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  let summary: String
+  if normalizedCategory != "network"
+    && normalizedCategory != "rate_limit"
+    && workIsExplicitGitHubAuthError(trimmedBody) {
+    summary = "Your GitHub connection needs to be refreshed."
+  } else if lower.contains("permission-mode") || lower.contains("runs on the daemon") {
+    summary = "This permission mode isn't supported on this runtime."
+  } else if lower.contains("invalid option") || lower.contains("unknown option") || lower.contains("--") {
+    summary = "The agent rejected one of its launch options."
+  } else if lower.contains("not supported") || normalizedCategory == "configuration" {
+    summary = "This model couldn't start with the current settings."
+  } else if lower.contains("exited with code") || lower.contains("exit code ") {
+    summary = "The agent process exited unexpectedly."
+  } else if normalizedCategory == "auth"
+    || lower.contains("401")
+    || lower.contains("unauthorized")
+    || lower.contains("unauthenticated")
+    || lower.contains("invalid api key") {
+    summary = "Sign in again to continue this chat."
+  } else if normalizedCategory == "rate_limit"
+    || lower.contains("429")
+    || lower.contains("rate limit")
+    || lower.contains("quota") {
+    summary = "This model hit a temporary usage limit."
+  } else if normalizedCategory == "network"
+    || lower.contains("econn")
+    || lower.contains("etimedout")
+    || lower.contains("enotfound")
+    || lower.contains("fetch failed")
+    || lower.contains("socket") {
+    summary = "Lost connection while running this turn."
+  } else if normalizedCategory == "permission" {
+    summary = "This turn didn't have permission to run."
+  } else {
+    summary = "This turn ran into an unexpected error."
+  }
+
+  let combinedDetails: String
+  if let nonEmptyDetail, nonEmptyDetail != trimmedBody {
+    combinedDetails = "\(trimmedBody)\n\n\(nonEmptyDetail)"
+  } else {
+    combinedDetails = trimmedBody
+  }
+  return WorkFriendlyTurnErrorContent(summary: summary, technicalDetails: combinedDetails)
+}
+
+/// Requires explicit GitHub evidence in general turn errors so a generic
+/// provider 401 (e.g., Kimi `token refresh unauthorized (status 401)`) is
+/// never misclassified as a GitHub connection problem.
+func workIsExplicitGitHubAuthError(_ message: String) -> Bool {
+  let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  guard !lower.isEmpty else { return false }
+  let explicitGitHubContext = [
+    "github",
+    "gh auth",
+    "gh cli",
+    "gh_token",
+    "git_credential_missing",
+    "github_app_not_installed",
+  ]
+  guard explicitGitHubContext.contains(where: { lower.contains($0) }) else {
+    return false
+  }
+  return isGitHubAuthErrorMessage(message)
+}
+
+/// Detects whether a failed turn error should surface a direct primary
+/// `Connect GitHub` or `Sign in` button.
+func workTurnErrorAuthAction(
+  title: String,
+  body: String,
+  technicalDetail: String?,
+  category: String
+) -> WorkTurnErrorAuthAction? {
+  // The inline provider CLI sign-in card already takes over the composer below.
+  if body.trimmingCharacters(in: .whitespacesAndNewlines) == "Sign in below, and your message sends." {
+    return nil
+  }
+  let normalizedCategory = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if normalizedCategory == "network" || normalizedCategory == "rate_limit" {
+    return nil
+  }
+  let combined = [title, body, technicalDetail ?? ""].joined(separator: " ")
+  let lower = combined.lowercased()
+  if workIsExplicitGitHubAuthError(combined) {
+    return .connectGitHub
+  }
+  if normalizedCategory == "auth"
+    || title.lowercased().contains("authentication")
+    || lower.contains("unauthorized")
+    || lower.contains("not authenticated")
+    || lower.contains("session expired")
+    || lower.contains("sign in again")
+    || lower.contains("login required") {
+    return .signIn
+  }
+  return nil
+}
+
 func buildWorkChatMessages(from transcript: [WorkChatEnvelope]) -> [WorkChatMessage] {
   var fold = WorkChatMessageFold(hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript))
   for envelope in transcript {
@@ -317,7 +548,7 @@ struct WorkChatMessageFold {
       // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
-        || envelope.userMessageSentThroughMcp
+        || envelope.userMessageCarriesSenderNote
         || envelope.userMessageAdeReason == "chat_wait"
         || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
@@ -343,7 +574,9 @@ struct WorkChatMessageFold {
       if envelope.userMessageAdeReason == "cto_child_report"
           || envelope.userMessageAdeReason == "cto_review"
           || envelope.userMessageAdeReason == "cto_reaction_action"
-          || envelope.userMessageAdeReason == "cto_reaction_wake" { return }
+          || envelope.userMessageAdeReason == "cto_reaction_wake"
+          // A take over or hand back told to the running turn: the hold's card shows it.
+          || envelope.userMessageAdeReason == "tool_hold" { return }
       if let steerId {
         consumedSettledSteerIds.insert(steerId)
         if hiddenSteerIds.contains(steerId) { return }
@@ -1431,7 +1664,7 @@ func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvel
 /// the open card already waits and the chat says Needs you, so it is not drawn.
 func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
   switch event {
-  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _, _):
     return reason == "waiting_on_input" && supportedActions.isEmpty
   case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
     return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
@@ -1477,6 +1710,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     subagentSpawnDepth: entry.subagentSpawnDepth,
     subagentResourceLinks: entry.subagentResourceLinks ?? [],
     subagentResumed: entry.subagentResumed,
+    subagentStandby: entry.subagentStandby,
+    subagentChildMachineName: entry.subagentChildMachineName,
     subagentReadOnly: entry.subagentReadOnly,
     apiErrorStatus: entry.apiErrorStatus,
     isLegacySubagentCompletedFrame: entry.isLegacySubagentCompletedFrame,
@@ -1498,11 +1733,12 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
   envelope.statusSilentTurn = entry.statusSilentTurn
+  envelope.statusOpenPendingInputItemIds = entry.statusOpenPendingInputItemIds
   envelope.doneQuiet = entry.doneQuiet
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
-  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
+  envelope.userMessageCarriesSenderNote = entry.userMessageCarriesSenderNote
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageIsCardAnswer = entry.userMessageIsCardAnswer
@@ -2163,9 +2399,10 @@ func workPendingQuestionOption(from value: Any?) -> WorkPendingQuestionOption? {
     value: rawValue,
     description: optionalString(object["description"]),
     recommended: workBoolValue(object["recommended"]) ?? false,
-    preview: optionalString(object["preview"]),
+    // Untrimmed: a sketch's first line keeps its indent.
+    preview: optionalString(object["preview"]) == nil ? nil : stringValue(object["preview"]),
     previewFormat: optionalString(object["previewFormat"])
-  )
+  ).readingPickMark()
 }
 
 func workStringArrayValue(_ value: Any?) -> [String]? {
@@ -2216,7 +2453,8 @@ func workPendingQuestionEntry(
     defaultAssumption: defaultAssumption,
     impact: impact,
     multiSelect: multiSelect,
-    isSecret: isSecret
+    isSecret: isSecret,
+    placeholder: optionalString(object["placeholder"])
   )
 }
 
@@ -2327,7 +2565,8 @@ func pendingWorkQuestionFromApproval(
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
       cloudLaneApproval: workReadCloudLaneApproval(request),
-      applePlanCard: workReadApplePlanCard(request)
+      applePlanCard: workReadApplePlanCard(request),
+      scoutTextingCard: workReadScoutTextingCard(request)
     )
   }
 
@@ -2825,6 +3064,12 @@ final class WorkKeyedLastValueMemo<Key: Equatable, Value>: @unchecked Sendable {
     lock.unlock()
     return value
   }
+
+  func removeAll() {
+    lock.lock()
+    entries.removeAll()
+    lock.unlock()
+  }
 }
 
 private let normalizedWorkToolIdentityMemo = WorkPureStringMemo<String>(computeNormalizedWorkToolIdentity)
@@ -3084,9 +3329,67 @@ func pendingWorkInputItemIds(from transcript: [WorkChatEnvelope]) -> Set<String>
   workPendingInputSweepState(from: transcript).openItemIds
 }
 
+/// True when an approval/question card intentionally outlives a later parent
+/// turn start: non-blocking cards (Codex steering / async questions), subagent
+/// cards (scout-mirrored child cards with `turnId: nil` or background subagents),
+/// Apple plan cards (`applePlanChoice`), and purchase cards (`purchaseCard`).
+/// Mirrors `pendingInputRequestOutlivesTurnStart` in `chatPendingInputRetention.ts`.
+func workApprovalOutlivesTurnStart(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking || parsedQuestion.applePlanCard != nil {
+    return true
+  }
+  if workPendingSubagent(detail: detail) != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any]
+  else {
+    return false
+  }
+  if workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false {
+    return true
+  }
+  if let meta = request["providerMetadata"] as? [String: Any] {
+    if meta["applePlanChoice"] is [String: Any] { return true }
+    if workBoolValue(meta["purchaseCard"]) == true { return true }
+  }
+  return false
+}
+
+/// True when an approval/question card is a non-blocking device-pick card
+/// (`blocking: false` with `applePlanChoice.where`), which outlives stopped
+/// or failed turns on the host.
+func workApprovalIsDevicePickCard(detail: String?, parsedQuestion: WorkPendingQuestionModel?) -> Bool {
+  if let parsedQuestion, !parsedQuestion.blocking, parsedQuestion.applePlanCard?.asksWhere != nil {
+    return true
+  }
+  guard let detailObject = workJSONObject(from: detail),
+        let request = detailObject["request"] as? [String: Any],
+        workBoolValue(request["blocking"] ?? request["isBlocking"] ?? request["is_blocking"]) == false,
+        let meta = request["providerMetadata"] as? [String: Any],
+        let applePlan = meta["applePlanChoice"] as? [String: Any]
+  else {
+    return false
+  }
+  return applePlan["where"] is [String: Any]
+}
+
+/// True when a non-silent turn start (`status: started`) supersedes an earlier
+/// blocking card from a previous turn (different or missing `turnId`). Shared
+/// by `workPendingInputSweepState` and `ChatThreadTimelineFold.WorkPendingInputFold`.
+func workPendingInputSupersededByTurnStart(cardTurnId: String?, startedTurnId: String?) -> Bool {
+  let cardTrimmed = cardTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let startedTrimmed = startedTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let cardNonEmpty = (cardTrimmed?.isEmpty == false) ? cardTrimmed : nil
+  let startedNonEmpty = (startedTrimmed?.isEmpty == false) ? startedTrimmed : nil
+  return cardNonEmpty == nil || startedNonEmpty == nil || cardNonEmpty != startedNonEmpty
+}
+
 func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPendingInputSweepState {
   var approvals: [String: String?] = [:]
   var questions: [String: String?] = [:]
+  var outlivesTurnStartItemIds = Set<String>()
+  var devicePickItemIds = Set<String>()
   // Recorded, not applied. Cleared by a re-request under the same id (a fresh
   // ask is not a swept one) and by a receipt (which deletes outright).
   var swept = Set<String>()
@@ -3099,25 +3402,42 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
   for envelope in sortedWorkChatEnvelopes(transcript) {
     switch envelope.event {
     case .approvalRequest(let description, let detail, let itemId, let turnId):
-      if pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId) != nil {
+      let parsedQuestion = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
+      if parsedQuestion != nil {
         questions.updateValue(turnId, forKey: itemId)
       } else {
         approvals.updateValue(turnId, forKey: itemId)
       }
+      if workApprovalOutlivesTurnStart(detail: detail, parsedQuestion: parsedQuestion) {
+        outlivesTurnStartItemIds.insert(itemId)
+      } else {
+        outlivesTurnStartItemIds.remove(itemId)
+      }
+      if workApprovalIsDevicePickCard(detail: detail, parsedQuestion: parsedQuestion) {
+        devicePickItemIds.insert(itemId)
+      } else {
+        devicePickItemIds.remove(itemId)
+      }
       swept.remove(itemId)
     case .structuredQuestion(_, _, let itemId, let turnId):
       questions.updateValue(turnId, forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      devicePickItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolCall(let tool, let argsText, let itemId, _, let turnId):
       if isQuestionInputToolName(tool),
          pendingWorkQuestionFromAskUserToolCall(argsText: argsText, itemId: itemId) != nil {
         questions.updateValue(turnId, forKey: itemId)
+        outlivesTurnStartItemIds.remove(itemId)
+        devicePickItemIds.remove(itemId)
         swept.remove(itemId)
       }
     case .pendingInputResolved(let itemId, _, _):
       // A hard delete, not a sweep: this is an explicit receipt.
       approvals.removeValue(forKey: itemId)
       questions.removeValue(forKey: itemId)
+      outlivesTurnStartItemIds.remove(itemId)
+      devicePickItemIds.remove(itemId)
       swept.remove(itemId)
     case .toolResult(_, _, let itemId, _, _, _, _, _),
          .command(_, _, _, _, let itemId, _, _, _),
@@ -3125,6 +3445,25 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
       // A provider approval shares its tool call's itemId, so the tool resolving
       // moots it — but leaves no receipt, so this is evidence and not proof.
       sweep(itemId)
+    case .status(let turnStatus, _, let turnId):
+      // A later non-silent turn starting is evidence that any earlier turn's
+      // receiptless blocking card is over (older hosts could clear a
+      // restart-preserved wait without writing `pending_input_resolved`). Only
+      // a sweep — the host's `pendingInputItemId` still brings back any active
+      // card.
+      if turnStatus == "started", envelope.statusSilentTurn != true {
+        let openItemIds = Set(envelope.statusOpenPendingInputItemIds ?? [])
+        for (itemId, itemTurnId) in approvals where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+        for (itemId, itemTurnId) in questions where !outlivesTurnStartItemIds.contains(itemId) && !openItemIds.contains(itemId) {
+          if workPendingInputSupersededByTurnStart(cardTurnId: itemTurnId, startedTurnId: turnId) {
+            sweep(itemId)
+          }
+        }
+      }
     case .done(let status, _, _, let turnId, _, _, _):
       if status == "completed" {
         // Approvals only, and only this turn's; questions outlive their turn.
@@ -3142,8 +3481,8 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
           sweep(itemId)
         }
       } else {
-        for itemId in approvals.keys { sweep(itemId) }
-        for itemId in questions.keys { sweep(itemId) }
+        for itemId in approvals.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
+        for itemId in questions.keys where !devicePickItemIds.contains(itemId) { sweep(itemId) }
       }
     default:
       continue

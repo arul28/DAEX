@@ -1,0 +1,49 @@
+---
+title: "Desktop apps"
+description: "Let an agent run and click through your desktop app, such as an Electron app, while you watch, and capture proof of what it did."
+icon: "desktop"
+---
+
+If you build a desktop app, an agent can start it, click through it, read its logs and record a video. You watch in the **App Control** tool beside the chat. It works on Mac, Windows and Linux.
+
+App Control drives apps built with Electron, the toolkit behind apps like Slack and VS Code. It works in the background: it doesn't move your mouse or take over your keyboard.
+
+## Run your app and let the agent test it
+
+<Steps>
+  <Step title="Ask the agent to run it">
+    In a chat, write "run the app and check that saving a note works". The agent starts your app with its normal command, such as `npm run dev`, in a terminal it owns.
+  </Step>
+  <Step title="Watch it in App Control">
+    The app shows in the **App Control** tool. If you don't see it, click **Tools** at the top of the tools pane and pick **App Control**. The app plays as live video on desktop, web and iPhone. One device drives at a time.
+  </Step>
+  <Step title="Let it click and type">
+    The agent reads what's on screen, then clicks buttons, fills fields and waits for results. It checks that each step really worked before it says so.
+  </Step>
+  <Step title="Ask for proof">
+    Ask for a screenshot or "a short recording of the save flow". The file lands in the proof drawer under your chat ([Proof](/tools/proof)).
+  </Step>
+</Steps>
+
+![The App Control tool showing a demo Electron app, live, with its launch command](/media/current/app-control-live.jpg)
+
+## Use an app that's already running
+
+You can attach to an Electron app that's open with debugging switched on, or have the agent launch an installed one. Say which app and the agent works out the command. An app that is already open can't be taken over unless it was started for debugging, so close your own copy first when the agent asks.
+
+## Good to know
+
+- **One app per lane.** Each lane drives one app at a time, so two agents on two lanes don't fight over a window.
+- **Prompts and secrets are yours.** The agent answers ordinary prompts in the app's terminal. It never types passwords or answers personal prompts. If it needs you, it hands off and waits.
+- **Stopping.** Stopping closes an app the agent launched. For an app it only attached to, it lets go and leaves the app running.
+- **Other apps.** For apps that aren't Electron, the **Mac Desktop**, **Windows Desktop** or **Linux Desktop** tool shows the lane's own screen, and the agent can click through it.
+- **On the web.** In the DAEX web app, you can watch the app and take control of it. You still start the app from the desktop app or by asking an agent. A computer on an older version can only be watched.
+
+<CardGroup cols={2}>
+  <Card title="Proof" icon="camera" href="/tools/proof">
+    Screenshots and recordings of what the agent did.
+  </Card>
+  <Card title="Web apps" icon="globe" href="/build/web-apps">
+    The same flow for websites.
+  </Card>
+</CardGroup>

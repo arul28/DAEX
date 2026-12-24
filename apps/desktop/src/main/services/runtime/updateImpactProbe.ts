@@ -40,6 +40,8 @@ export type UpdateImpactProbeDeps = {
   getUnsavedEditorCount?: () => number;
   /** True while voice dictation is recording in a desktop window. */
   isVoiceDictationActive?: () => boolean;
+  /** True while a desktop window is on a voice call. */
+  isVoiceCallActive?: () => boolean;
 };
 
 export type UpdateImpactProbe = {
@@ -109,7 +111,7 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
     // when no chat was found; a terminal beside a listed chat goes unnamed.
     const projectsWithChats = new Set(chats.map((chat) => chat.projectRoot ?? chat.projectName)).size;
     const moreIsRunning = (activity.activeWorkSessions > 0 && chats.length === 0)
-      || activity.activeAgentTurns > projectsWithChats;
+      || (activity.activeAgentTurns + (activity.waitingOnPersonTurns ?? 0)) > projectsWithChats;
     return moreIsRunning ? { ...answer, busyWithoutDetail: true } : answer;
   };
 
@@ -178,10 +180,17 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       } catch {
         voiceDictationActive = false;
       }
+      let voiceCallActive = false;
+      try {
+        voiceCallActive = deps.isVoiceCallActive?.() === true;
+      } catch {
+        voiceCallActive = false;
+      }
       return {
         ...impact,
         ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
         ...(voiceDictationActive ? { voiceDictationActive: true } : {}),
+        ...(voiceCallActive ? { voiceCallActive: true } : {}),
         ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
         connectedPhones,
       };

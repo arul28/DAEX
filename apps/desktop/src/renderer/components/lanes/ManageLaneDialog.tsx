@@ -1,4 +1,5 @@
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
+import { captureError } from "../../../shared/sentry/capture";
 import React, { useEffect, useRef, useState } from "react";
 import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { requireLanePin } from "./laneMachines";
@@ -255,7 +256,7 @@ function ManageLaneRenameControls({
         </div>
       </div>
       {duplicateLane ? (
-        <div className="text-xs text-red-300">A lane named &quot;{duplicateLane.name}&quot; already exists.</div>
+        <div className="text-xs text-red-300">A lane named &quot;{laneDisplayName(duplicateLane)}&quot; already exists.</div>
       ) : null}
       {renameError ? (
         <Banner
@@ -683,6 +684,7 @@ export function ManageLaneDialog({
       const args = {
         laneId: singleLane.id,
         confirmation: "RECLAIM" as const,
+        ignoredFilesReview: reclaimRisk.ignoredFilesReview,
         ...(reclaimRisk.dirty && discardDirtyConfirmed ? { forceDirty: true } : {}),
       };
       await window.ade.lanes.archiveAndReclaim(args, requireLanePin(runtimePin));
@@ -859,7 +861,11 @@ export function ManageLaneDialog({
                       data-tour="lanes.manageDialog.archive"
                       disabled={laneActionBusy || reclaimBusy}
                       onClick={() => {
-                        void onArchive().then((archived) => (archived ? cancelLinkedIssueIfAsked() : undefined));
+                        void onArchive()
+                          .then((archived) => (archived ? cancelLinkedIssueIfAsked() : undefined))
+                          .catch((error) => {
+                            captureError(error, { fingerprint: ["lanes", "archive-dialog"] });
+                          });
                       }}
                     >
                       {isBatch ? `Archive ${lanes.length} lanes` : "Archive and keep files"}
@@ -883,7 +889,12 @@ export function ManageLaneDialog({
                     {reclaimRisk?.blockedReasons.map((reason) => (
                       <Banner
                         key={reason.code}
-                        model={{ id: `lane-reclaim-blocked-${reason.code}`, tone: "warning", title: reason.message }}
+                        model={{
+                          id: `lane-reclaim-blocked-${reason.code}`,
+                          tone: "warning",
+                          title: reason.message,
+                          detail: reason.detail && <span data-ph-mask="">{reason.detail}</span>,
+                        }}
                         layout="inline"
                         style={{ marginTop: 8 }}
                       />

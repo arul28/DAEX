@@ -10,23 +10,19 @@ struct WorkActiveProjectRosterProjection: Equatable {
   let lanes: [LaneSummary]
 }
 
-let workActiveProjectRosterSessionLimit = 200
-
 func overlayActiveProjectRoster(
   localSessions: [TerminalSessionSummary],
   localLanes: [LaneSummary],
   roster: RemoteRosterProject?,
   identitySessionIds: Set<String> = []
 ) -> WorkActiveProjectRosterProjection {
-  // Match `work.listSessions(limit: 200)` and include chat rows only. Roster
-  // terminal stubs deliberately lack PTY ids/offsets, so opening one as a
-  // terminal would produce an unusable screen until the real local row lands.
-  let rosterChats = Array(
-    (roster?.chats ?? [])
-      .lazy
-      .filter { $0.archived != true && $0.isChatTool && !$0.isIdentityChat }
-      .prefix(workActiveProjectRosterSessionLimit)
-  )
+  // Include eligible chat rows only (without truncating at 200 so explicitly
+  // paged sessions and full rosters stay reachable). Roster terminal stubs
+  // deliberately lack PTY ids/offsets, so opening one as a terminal would
+  // produce an unusable screen until the real local row lands.
+  let rosterChats = (roster?.chats ?? []).filter {
+    $0.archived != true && $0.isChatTool && !$0.isIdentityChat && !identitySessionIds.contains($0.id)
+  }
 
   var sessionIds = Set<String>()
   var sessions: [TerminalSessionSummary] = []
@@ -79,7 +75,7 @@ func overlayActiveProjectRoster(
 }
 
 /// Mirrors the desktop `WorkSessionListOrganization` union (byLane / byStatus / byTime) so users
-/// can reshape the Work session list the same way on mobile. Persisted via `@AppStorage`.
+/// can reshape the Work session list the same way on mobile. Persisted via `@SavedSetting`.
 enum WorkSessionOrganization: String, CaseIterable, Identifiable {
   case byLane
   case byStatus
@@ -140,6 +136,10 @@ struct WorkSessionGroup: Identifiable, Equatable {
   var shelfDetail: String? = nil
   /// What the header counts when it is not its own rows: the Working shelf counts its lanes' chats.
   var countOverride: Int? = nil
+  /// The section's identity in the list. A lane keeps it when its computer
+  /// becomes the focused one, which only drops the computer from the lane's id
+  /// (`workListSectionIds`).
+  var listId: String
 
   enum Icon: Equatable {
     case statusDot
@@ -178,6 +178,7 @@ struct WorkSessionGroup: Identifiable, Equatable {
     self.shelfDetail = shelfDetail
     self.countOverride = countOverride
     self.id = id
+    self.listId = id
     self.label = label
     self.icon = icon
     self.tint = tint
@@ -217,6 +218,7 @@ struct WorkSessionGroup: Identifiable, Equatable {
 
   static func == (lhs: WorkSessionGroup, rhs: WorkSessionGroup) -> Bool {
     lhs.id == rhs.id
+      && lhs.listId == rhs.listId
       && lhs.label == rhs.label
       && lhs.icon == rhs.icon
       && lhs.tint == rhs.tint
@@ -235,22 +237,42 @@ struct WorkSessionGroup: Identifiable, Equatable {
   }
 }
 
+/// Gives every lane section the id it keeps while its computer comes and goes
+/// as the focused one: the lane's own id, without the computer. Two computers'
+/// lanes with one id keep their full ids.
+func workListSectionIds(_ groups: [WorkSessionGroup]) -> [WorkSessionGroup] {
+  func plainId(_ group: WorkSessionGroup) -> String {
+    guard let laneId = group.laneId, let plain = workParseRemoteLaneId(laneId)?.laneId else { return group.id }
+    return "lane:\(plain)"
+  }
+  let uses = Dictionary(groups.map { (plainId($0), 1) }, uniquingKeysWith: +)
+  return groups.map { group in
+    var group = group
+    let plain = plainId(group)
+    group.listId = uses[plain] == 1 ? plain : group.id
+    return group
+  }
+}
+
 struct WorkRootSessionPresentation: Equatable {
   let mergedSessions: [TerminalSessionSummary]
-  let displaySessions: [TerminalSessionSummary]
-  let displaySessionIds: Set<String>
-  let topLevelDisplaySessionIds: Set<String>
+  /// The newest copy of every row. Rows draw from here, so what a row says
+  /// changes at once also while its place is held (`keepingPlaces`).
+  let rowById: [String: TerminalSessionSummary]
+  private(set) var displaySessions: [TerminalSessionSummary]
+  private(set) var displaySessionIds: Set<String>
+  private(set) var topLevelDisplaySessionIds: Set<String>
   let busySubagentParentIds: Set<String>
   /// A chat's attached-shell drawer, rendered under its row.
-  let shellDrawerByParentId: [String: WorkShellDrawer]
+  private(set) var shellDrawerByParentId: [String: WorkShellDrawer]
   /// A parent row's one mark for its nested subagents.
   let subagentMarkByParentId: [String: WorkNestedSubagentMark]
-  let sessionGroups: [WorkSessionGroup]
+  private(set) var sessionGroups: [WorkSessionGroup]
   /// Every Workstream Group in the roster, for the row menu's assignment list.
   let workGroupsForAssignment: [SessionWorkGroup]
   /// Workstream Groups above the lane folders (by-lane only). Their members are
   /// lifted out of `sessionGroups`, so no chat renders twice.
-  let workStreamGroups: [WorkStreamGroupBucket]
+  private(set) var workStreamGroups: [WorkStreamGroupBucket]
   let workOrderedLanes: [LaneSummary]
   let laneById: [String: LaneSummary]
   let lanePrTagsByLaneId: [String: LanePrTag]
@@ -261,7 +283,13 @@ struct WorkRootSessionPresentation: Equatable {
   /// The archived ids this build used. Rows read it here: worked out per row,
   /// it rebuilt the whole set once for every row of every list pass.
   let archivedSessionIds: Set<String>
-  private let renderSignature: Int
+  /// The model of each chat whose summary has not been read yet, from the saved
+  /// roster: a launch's first rows already say what they will say.
+  var savedModelById: [String: String] = [:]
+  private var renderSignature: Int
+  /// Which rows and sections there are, and in what order; nothing about what
+  /// they say.
+  private var placesSignature: Int
 
   init(
     mergedSessions: [TerminalSessionSummary],
@@ -284,6 +312,7 @@ struct WorkRootSessionPresentation: Equatable {
     self.laneReturnState = laneReturnState
     self.archivedSessionIds = archivedSessionIds
     self.mergedSessions = mergedSessions
+    self.rowById = Dictionary(mergedSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     self.displaySessions = displaySessions
     self.displaySessionIds = displaySessionIds
     self.topLevelDisplaySessionIds = topLevelDisplaySessionIds
@@ -297,6 +326,41 @@ struct WorkRootSessionPresentation: Equatable {
     self.laneById = laneById
     self.lanePrTagsByLaneId = lanePrTagsByLaneId
     self.renderSignature = renderSignature
+    self.placesSignature = workListPlacesSignature(
+      groups: sessionGroups,
+      buckets: workStreamGroups,
+      topLevelIds: topLevelDisplaySessionIds,
+      drawers: shellDrawerByParentId
+    )
+  }
+
+  func hasSamePlaces(as other: WorkRootSessionPresentation) -> Bool {
+    placesSignature == other.placesSignature
+  }
+
+  /// This build's rows, in the places `shown` has them: what the list draws
+  /// while it moves under a finger. A row that left stays until the list rests.
+  func keepingPlaces(of shown: WorkRootSessionPresentation) -> WorkRootSessionPresentation {
+    guard !hasSamePlaces(as: shown) else { return self }
+    var kept = self
+    let headers = Dictionary(sessionGroups.map { ($0.listId, $0) }, uniquingKeysWith: { first, _ in first })
+    kept.displaySessions = shown.displaySessions
+    kept.displaySessionIds = shown.displaySessionIds
+    kept.topLevelDisplaySessionIds = shown.topLevelDisplaySessionIds
+    kept.shellDrawerByParentId = shown.shellDrawerByParentId
+    kept.workStreamGroups = shown.workStreamGroups
+    kept.sessionGroups = shown.sessionGroups.map { group in
+      guard let fresh = headers[group.listId] else { return group }
+      var group = group
+      group.laneStatus = fresh.laneStatus
+      return group
+    }
+    kept.placesSignature = shown.placesSignature
+    var hasher = Hasher()
+    hasher.combine(renderSignature)
+    hasher.combine(shown.placesSignature)
+    kept.renderSignature = hasher.finalize()
+    return kept
   }
 
   static let empty = WorkRootSessionPresentation(
@@ -316,6 +380,59 @@ struct WorkRootSessionPresentation: Equatable {
 
   static func == (lhs: WorkRootSessionPresentation, rhs: WorkRootSessionPresentation) -> Bool {
     lhs.renderSignature == rhs.renderSignature && lhs.archivedSessionIds == rhs.archivedSessionIds
+  }
+}
+
+private func workListPlacesSignature(
+  groups: [WorkSessionGroup],
+  buckets: [WorkStreamGroupBucket],
+  topLevelIds: Set<String>,
+  drawers: [String: WorkShellDrawer]
+) -> Int {
+  var hasher = Hasher()
+  for group in groups {
+    hasher.combine(group.listId)
+    hasher.combine(group.isHeaderless)
+    hasher.combine(group.isQuiet)
+    hasher.combine(group.inWorkingShelf)
+    for session in group.sessions where topLevelIds.contains(session.id) {
+      hasher.combine(session.id)
+      hasher.combine(drawers[session.id]?.children.map(\.id))
+    }
+  }
+  for bucket in buckets {
+    hasher.combine(bucket.canonicalKey)
+    for cluster in bucket.laneClusters {
+      hasher.combine(cluster.laneId)
+      hasher.combine(cluster.sessions.map(\.id))
+    }
+    hasher.combine(bucket.snoozedMembers.map(\.id))
+    hasher.combine(bucket.settledMembers.map(\.id))
+    for member in bucket.members {
+      hasher.combine(drawers[member.id]?.children.map(\.id))
+    }
+  }
+  return hasher.finalize()
+}
+
+/// The list's order: `compareWorkSessionSortOrder`, except that chats in a turn
+/// go by when the turn started. Their last activity moves with every message,
+/// which made two busy chats trade places for as long as both ran.
+func workListSortedSessions(
+  _ sessions: [TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary]
+) -> [TerminalSessionSummary] {
+  var turnStarts: [String: String] = [:]
+  for session in sessions {
+    let summary = chatSummaries[session.id]
+    guard normalizedWorkChatSessionStatus(session: session, summary: summary) == "active" else { continue }
+    turnStarts[session.id] = session.currentTurnStartedAt ?? summary?.currentTurnStartedAt ?? session.startedAt
+  }
+  return sessions.sorted { lhs, rhs in
+    if lhs.pinned == rhs.pinned, let left = turnStarts[lhs.id], let right = turnStarts[rhs.id] {
+      return left == right ? lhs.id < rhs.id : left > right
+    }
+    return compareWorkSessionSortOrder(lhs, rhs, chatSummaries: chatSummaries)
   }
 }
 
@@ -360,8 +477,7 @@ func buildWorkRootSessionPresentation(
     lanes: orderedLanes,
     pullRequests: pullRequests
   )
-  let mergedSessions = (sessions + draftValues)
-    .sorted { compareWorkSessionSortOrder($0, $1, chatSummaries: chatSummaries) }
+  let mergedSessions = workListSortedSessions(sessions + draftValues, chatSummaries: chatSummaries)
   let busySubagentParentIds = workBusySubagentParentIds(
     sessions: mergedSessions,
     chatSummaries: chatSummaries,
@@ -400,6 +516,7 @@ func buildWorkRootSessionPresentation(
   )
   let subagentMarkByParentId = workNestedSubagentMarks(
     from: spawnIndex,
+    sessions: displaySessions,
     chatSummaries: chatSummaries,
     now: now
   )
@@ -487,7 +604,7 @@ func buildWorkRootSessionPresentation(
       now: now
     )
     : .empty
-  let sessionGroups = foldActive
+  let sessionGroups = workListSectionIds(foldActive
     ? workFloatReturnedLanes(
       groupedSessions,
       laneId: \.laneId,
@@ -497,7 +614,7 @@ func buildWorkRootSessionPresentation(
         return !pinnedLaneIds.contains(laneId) && laneById[laneId]?.laneType != "primary"
       }
     )
-    : groupedSessions
+    : groupedSessions)
 
   return WorkRootSessionPresentation(
     mergedSessions: mergedSessions,
@@ -565,6 +682,7 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.steeringInput)
     hasher.combine(session.chatSessionId)
     hasher.combine(session.orchestrationParentSessionId)
+    hasher.combine(session.settledSubagentCount)
     hasher.combine(session.launchedBySessionId)
     hasher.combine(session.spawnKind)
     hasher.combine(session.archivedAt)
@@ -609,6 +727,7 @@ private func workRootSessionPresentationRenderSignature(
   hasher.combine(topLevelDisplaySessionIds.sorted())
   for group in sessionGroups {
     hasher.combine(group.id)
+    hasher.combine(group.listId)
     hasher.combine(group.label)
     hasher.combine(group.isQuiet)
     // Gaining or losing a header reshapes the whole section; without this the
@@ -1409,7 +1528,7 @@ func workSessionGroupsByTime(sessions: [TerminalSessionSummary]) -> [WorkSession
   return groups
 }
 
-/// Persistence helper for the comma-separated collapsed-section-ids string stored in AppStorage.
+/// Persistence helper for the comma-separated collapsed-section-ids string in `UserDefaults`.
 func workParseCollapsedSectionIds(_ raw: String) -> Set<String> {
   Set(raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
 }
@@ -1495,6 +1614,32 @@ extension WorkProjectViewState {
   }
 }
 
+extension WorkProjectViewState {
+  /// The same view after `machineKey` became the focused computer: its lanes
+  /// lose the computer from their ids, and in the Machine filter it is the
+  /// primary one.
+  func rekeyed(forFocusedMachine machineKey: String) -> WorkProjectViewState {
+    func plain(_ laneId: String) -> String {
+      guard let lane = workParseRemoteLaneId(laneId), lane.machineKey == machineKey else { return laneId }
+      return lane.laneId
+    }
+    var next = self
+    next.laneFilter = plain(laneFilter)
+    next.collapsedSectionIds = workSerializeCollapsedSectionIds(Set(
+      workParseCollapsedSectionIds(collapsedSectionIds).map { marker in
+        for prefix in ["lane:", "lane-open:"] where marker.hasPrefix(prefix) {
+          return prefix + plain(String(marker.dropFirst(prefix.count)))
+        }
+        return marker
+      }
+    ))
+    next.machineFilter = workSerializeMachineFilter(Set(
+      workParseMachineFilter(machineFilter).map { $0 == machineKey ? workPrimaryMachineFilterId : $0 }
+    ))
+    return next
+  }
+}
+
 /// Returns the persisted base when a user takes control back from transient
 /// deeplink framing. Falling back to the current state keeps ordinary,
 /// non-deeplink edits unchanged.
@@ -1516,9 +1661,11 @@ enum WorkViewStateStore {
 
   /// `nil` when the project is unknown — callers then keep the in-memory state
   /// rather than writing it somewhere it could clobber a real project's record.
-  static func scopeKey(projectId: String?, hostIdentity: String?) -> String? {
+  /// `openScope`: `SyncService.openProjectScope`, for a project no computer's
+  /// copy shows.
+  static func scopeKey(projectId: String?, hostIdentity: String?, openScope: String? = nil) -> String? {
     let project = (projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !project.isEmpty else { return nil }
+    guard !project.isEmpty else { return openScope }
     let host = (hostIdentity ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     return host.isEmpty ? project : "\(host)::\(project)"
   }

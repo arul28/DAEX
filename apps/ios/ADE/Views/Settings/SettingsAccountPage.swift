@@ -11,6 +11,7 @@ private let settingsAccountLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// card. The desktop's "This computer" panel and its update-other-machines
 /// block have no phone counterpart and are left out.
 struct SettingsAccountPage: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var machineController: SettingsMachineController
@@ -29,7 +30,7 @@ struct SettingsAccountPage: View {
   @State private var githubRevokeURL: URL?
   @EnvironmentObject private var fleet: MachineFleet
   /// The desktop's "hide this suggestion" for the GitHub row, by the same key.
-  @AppStorage("ade.account.repoBridgeDismissed.v1") private var repoBridgeDismissed = false
+  @SavedSetting("ade.account.repoBridgeDismissed.v1") private var repoBridgeDismissed = false
   @State private var githubNotConnected = false
   @State private var showIntegrations = false
   @State private var confirmSignOut = false
@@ -37,74 +38,23 @@ struct SettingsAccountPage: View {
   @State private var copiedAccountId = false
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
-  @State private var referral: CloudPhoneReferral?
-  @State private var inviteExpanded = false
+  @State private var referral: CloudPhoneReferral? = SettingsAccountMemory.referral
   /// The latest referral read: an older read that answers late can't undo a newer one.
   @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
-  @State private var connectionRoutes: SettingsConnectionRoutes?
+  @State private var connectionRoutes: SettingsConnectionRoutes? = SettingsAccountMemory.routes(SyncService.shared?.focusedMachineKey)
+  @State private var routesMachineKey: String? = SyncService.shared?.focusedMachineKey
   @State private var refreshingRoutes = false
   @State private var routesError: String?
-
-  /// "Were you invited?" (desktop `AccountInviteFact`): for 30 days after the
-  /// account was made, while it has no referrer, and only with ADE Cloud.
-  @ViewBuilder
-  private var inviteSection: some View {
-    // A referral read (from the account server, or the computer) means DAEX Cloud is on for the account.
-    if let referral, referral.offersCodeBox {
-      let words = CloudBalanceWords(cloudStore.account)
-      DisclosureGroup(isExpanded: $inviteExpanded) {
-        VStack(alignment: .leading, spacing: 10) {
-          Text("You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-          CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
-        }
-        .padding(.top, 8)
-      } label: {
-        Label("Were you invited?", systemImage: "gift")
-          .font(.subheadline.weight(.medium))
-          .foregroundStyle(ADEColor.textPrimary)
-      }
-      .tint(ADEColor.accent)
-      .adeKitCard()
-      // A deep link still opens straight into the form, even if it arrived before the referral read.
-      .onChange(of: syncService.openedInviteCode, initial: true) { _, code in
-        if code != nil { inviteExpanded = true }
-      }
-    } else if let referral, let opened = syncService.openedInviteCode {
-      // An invite link opened on an account that can't take one: say why, not nothing.
-      ADESettingsSection("Invite", symbol: "gift", tint: .pink) {
-        Text(Self.inviteUnavailableText(referral))
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-          .adeKitCard()
-      }
-      .onDisappear {
-        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
-      }
-    }
-  }
 
   private func readReferral() async {
     referralRead += 1
     let read = referralRead
     let latest = await syncService.readCloudReferral()
-    if read == referralRead { referral = latest }
-  }
-
-  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
-  static func inviteUnavailableText(_ referral: CloudPhoneReferral) -> String {
-    if referral.hasReferrer {
-      switch referral.referredState {
-      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
-      case "refused": return "This account has an invite, but it can't give credits on this account."
-      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
-      }
-    }
-    return "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."
+    // Nil is no answer: the invite box read before stays.
+    guard read == referralRead, let latest else { return }
+    if referral != latest { referral = latest }
+    SettingsAccountMemory.note(latest)
   }
 
   var body: some View {
@@ -123,7 +73,9 @@ struct SettingsAccountPage: View {
         // the desktop keeps it. A second way in from here offered the same
         // page twice in one Settings.
         detailsSection(identity)
-        inviteSection
+        if let referral {
+          SettingsInviteSection(referral: referral, words: cloudStore.account.map { CloudBalanceWords($0) }, syncService: syncService) { Task { await readReferral() } }
+        }
         leavingSection
       } else {
         signedOutPanel
@@ -134,7 +86,7 @@ struct SettingsAccountPage: View {
     .task(id: account.phase == .signedIn) {
       if account.phase == .signedIn { await github.refreshStatus() }
     }
-    .confirmationDialog("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect, titleVisibility: .visible) {
+    .alert("Disconnect GitHub from \(Brand.name)?", isPresented: $confirmGitHubDisconnect) {
       Button("Disconnect", role: .destructive) {
         Task {
           githubDisconnecting = true
@@ -148,8 +100,14 @@ struct SettingsAccountPage: View {
     }
     // The invite box is part of DAEX Cloud: read from the account server when
     // signed in, else through the computer; no answer, no box.
-    .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
+    .task(id: "\(account.identity?.userId ?? "-"):\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
       await readReferral()
+    }
+    // Another account signed in on this page: the last one's invite box, and a
+    // read still out for it, are not this one's.
+    .onChange(of: account.identity?.userId) { _, _ in
+      referralRead += 1
+      referral = SettingsAccountMemory.referral
     }
     // The invite held at sign-in was just entered: the box this page offers is spent.
     .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
@@ -158,8 +116,13 @@ struct SettingsAccountPage: View {
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
       let machineKey = syncService.focusedMachineKey
-      guard syncService.connectionState == .connected,
-            syncService.supportsRemoteAction("account.getConnectionRoutes") else {
+      if routesMachineKey != machineKey {
+        connectionRoutes = SettingsAccountMemory.routes(machineKey)
+        routesMachineKey = machineKey
+        routesError = nil
+      }
+      guard syncService.connectionState == .connected else { return }
+      guard syncService.supportsRemoteAction("account.getConnectionRoutes") else {
         connectionRoutes = nil
         routesError = nil
         return
@@ -169,6 +132,7 @@ struct SettingsAccountPage: View {
         guard syncService.focusedMachineKey == machineKey else { return }
         connectionRoutes = fetched
         routesError = nil
+        SettingsAccountMemory.note(fetched, machineKey: machineKey)
       } catch {
         settingsAccountLog.notice("connection_routes.load_failed error=\(error.localizedDescription, privacy: .public)")
       }
@@ -176,7 +140,7 @@ struct SettingsAccountPage: View {
     .sheet(isPresented: $showDeleteAccount) {
       AccountDeleteSheet()
     }
-    .confirmationDialog("Sign out of \(Brand.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
+    .alert("Sign out of \(Brand.name)?", isPresented: $confirmSignOut) {
       Button("Sign out", role: .destructive) {
         Task {
           signingOut = true
@@ -186,7 +150,7 @@ struct SettingsAccountPage: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Signing out removes this \(UIDevice.current.model)'s access to your account and forgets every computer it connects to, including ones paired with a code. Sign in again to connect your account's computers.")
+      Text("This \(UIDevice.current.model) forgets every computer, including ones paired with a code.")
     }
   }
 
@@ -200,10 +164,10 @@ struct SettingsAccountPage: View {
         }
         .padding(.vertical, 6)
       VStack(spacing: 3) {
-        Text(identity.displayName)
+        Text(streamerMode ? "Your account" : identity.displayName)
           .font(.title2.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        if let email = identity.email, email != identity.displayName {
+        if !streamerMode, let email = identity.email, email != identity.displayName {
           Text(email)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
@@ -286,7 +250,7 @@ struct SettingsAccountPage: View {
 
   @ViewBuilder
   private var connectionRoutesSection: some View {
-    if let routes = connectionRoutes, syncService.connectionState == .connected {
+    if let routes = connectionRoutes, syncService.presentedLink.showsLive {
       ADESettingsSection(
         "Connections",
         hint: "How \(syncService.machineDisplayName) accepts connections from your devices.",
@@ -334,6 +298,7 @@ struct SettingsAccountPage: View {
                 let next = try await syncService.fetchConnectionRoutes(refresh: true)
                 guard syncService.focusedMachineKey == machineKey else { return }
                 connectionRoutes = next
+                SettingsAccountMemory.note(next, machineKey: machineKey)
               } catch {
                 guard syncService.focusedMachineKey == machineKey else { return }
                 settingsAccountLog.notice("connection_routes.refresh_failed error=\(error.localizedDescription, privacy: .public)")
@@ -356,7 +321,7 @@ struct SettingsAccountPage: View {
         if !identity.userId.isEmpty {
           ADESettingsRow(title: "Account ID", symbol: "person.text.rectangle", sizesControlFirst: false) {
             HStack(spacing: 8) {
-              Text(identity.userId)
+              Text(streamerMode ? StreamerMode.hidden : identity.userId)
                 .font(.adeMono(12))
                 .foregroundStyle(ADEColor.textSecondary)
                 .lineLimit(1)
@@ -491,7 +456,7 @@ struct SettingsAccountPage: View {
     case .unknown:
       ADESettingsLoadingRow(title: "Checking GitHub…")
     case .connected(let login):
-      ADESettingsRow(title: "Connected as @\(login)", symbol: "checkmark.seal", tint: .green) {
+      ADESettingsRow(title: streamerMode ? "GitHub connected" : "Connected as @\(login)", symbol: "checkmark.seal", tint: .green) {
         Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") { confirmGitHubDisconnect = true }
           .buttonStyle(ADEKitButtonStyle())
           .disabled(githubDisconnecting)
@@ -513,7 +478,7 @@ struct SettingsAccountPage: View {
       )
     default:
       githubConnectRow(
-        title: "See pull requests from this phone",
+        title: "GitHub repositories and pull requests",
         hint: nil,
         symbol: "link",
         tint: .slate
@@ -562,10 +527,12 @@ struct SettingsAccountPage: View {
   }
 
   private func loadGitHub() async {
-    githubNotConnected = false
-    guard account.phase == .signedIn,
-          !repoBridgeDismissed,
-          syncService.connectionState == .connected,
+    guard account.phase == .signedIn, !repoBridgeDismissed else {
+      githubNotConnected = false
+      return
+    }
+    // The row keeps its last answer while the link is down and being read.
+    guard syncService.connectionState == .connected,
           syncService.activeProject != nil,
           syncService.supportsRemoteAction("github.getStatus") else { return }
     do {
@@ -585,7 +552,7 @@ struct SettingsAccountPage: View {
   /// in that opens the same sign-in sheet. Not a second design of its own.
   private var signedOutPanel: some View {
     VStack(spacing: 0) {
-      SignInHero(invited: syncService.pendingInviteCode != nil && account.isConfigured, compact: true)
+      SignInHero(heldCode: account.isConfigured ? syncService.pendingInviteCode : nil, compact: true)
       if account.isConfigured {
         Button("Sign in", action: onSignIn)
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
@@ -663,6 +630,7 @@ private struct SettingsProfilePill: View {
 /// sidebar row, so on the Duo's two columns it fills the right column
 /// instead of pushing.
 struct SettingsAccountHeaderLink<Destination: View>: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let plan: String?
   @ViewBuilder var destination: () -> Destination
@@ -675,8 +643,9 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
 
   private func label(pushes: Bool) -> some View {
     let status = SettingsProfilePill(symbol: plan == nil ? "checkmark" : "cloud.fill", text: plan ?? "Signed in")
-    let email = identity.email == identity.displayName ? nil : identity.email
-    let name = Text(identity.displayName)
+    let email = streamerMode || identity.email == identity.displayName ? nil : identity.email
+    let displayName = streamerMode ? "Your account" : identity.displayName
+    let name = Text(displayName)
       .font(.headline)
       .foregroundStyle(ADEColor.textPrimary)
     return HStack(spacing: 12) {
@@ -712,8 +681,77 @@ struct SettingsAccountHeaderLink<Destination: View>: View {
         .clipShape(RoundedRectangle(cornerRadius: pushes ? ADEKit.radius : 9, style: .continuous))
     }
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel([identity.displayName, email].compactMap { $0 }.joined(separator: ", "))
+    .accessibilityLabel([displayName, email].compactMap { $0 }.joined(separator: ", "))
     .accessibilityValue(plan.map { "\($0) plan" } ?? "Signed in")
     .accessibilityHint("Opens Account.")
+  }
+}
+
+/// The account's code (desktop `AccountInviteFact`): a line to add one while the
+/// account can, then one still to pay.
+struct SettingsInviteSection: View {
+  let referral: CloudPhoneReferral
+  /// Nil until the account is read: a promo code's amount is then left out.
+  let words: CloudBalanceWords?
+  @ObservedObject var syncService: SyncService
+  var onDone: () -> Void = {}
+
+  var body: some View {
+    if let opened = syncService.openedInviteCode, !referral.offersCodeBox {
+      // A code opened on an account that can't take one: say why, not nothing.
+      ADESettingsSection(referral.promo == nil ? "Invite" : "Promo code", symbol: "gift", tint: .pink) {
+        if let promo = referral.promo, promo.state != "refused" {
+          CloudPromoState(promo: promo, words: words)
+        } else {
+          Text(referral.promo == nil ? Self.unavailableText(referral) : CloudPhonePromoUse.refusal)
+            .font(.system(size: 13))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .adeKitCard()
+        }
+      }
+      .onDisappear {
+        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
+      }
+    } else {
+      CloudAccountCode(referral: referral, syncService: syncService, words: words, onDone: onDone)
+    }
+  }
+
+  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
+  static func unavailableText(_ referral: CloudPhoneReferral) -> String {
+    if referral.hasReferrer {
+      switch referral.referredState {
+      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
+      case "refused": return "This account has an invite, but it can't give credits on this account."
+      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+      }
+    }
+    if referral.enterCodeUntil == nil { return "Couldn't check this code. Try again soon." }
+    return referral.pastCodeDeadline ? "Codes are for new accounts" : CloudPhonePromoUse.refusal
+  }
+}
+
+/// The two sections of the account page that another service answers, as they
+/// were last read, so they open in their place instead of pushing the page
+/// apart. Kept in `ScreenMemory` per account (and computer).
+@MainActor
+private enum SettingsAccountMemory {
+  private static var userId: String { AccountService.shared.identity?.userId ?? "-" }
+
+  static var referral: CloudPhoneReferral? {
+    ScreenMemory.shared.value("settings-account-referral", scope: userId)
+  }
+
+  static func note(_ referral: CloudPhoneReferral) {
+    ScreenMemory.shared.store(referral, "settings-account-referral", scope: userId)
+  }
+
+  static func routes(_ machineKey: String?) -> SettingsConnectionRoutes? {
+    ScreenMemory.shared.value("settings-account-routes", scope: "\(userId)|\(machineKey ?? "none")")
+  }
+
+  static func note(_ routes: SettingsConnectionRoutes, machineKey: String?) {
+    ScreenMemory.shared.store(routes, "settings-account-routes", scope: "\(userId)|\(machineKey ?? "none")")
   }
 }

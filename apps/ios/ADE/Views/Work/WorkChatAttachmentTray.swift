@@ -149,6 +149,12 @@ final class WorkPendingUploadPreviewStore {
   }
 }
 
+/// Folded big pastes carry `"user_prompt"` so hosts and DAEX Cloud expand
+/// them inline as prompt text rather than leaving them as plain file attachments.
+func workChatAttachmentIntent(_ attachment: WorkChatInputAttachment) -> String? {
+  (attachment.kind == .file && workComposerIsPastedTextFilename(attachment.filename)) ? "user_prompt" : nil
+}
+
 /// The refs a DAEX Cloud launch's first message shows its files with, from
 /// the phone's own attachments at Send: an image under a phone-only path
 /// whose thumbnail the pending-upload store holds (no machine has it yet),
@@ -159,7 +165,7 @@ func workCloudLaunchShownFiles(_ attachments: [WorkChatInputAttachment]) -> [Age
     if attachment.kind == .image, attachment.image != nil {
       return WorkPendingUploadPreviewStore.shared.register([attachment])[0]
     }
-    return AgentChatFileRef(path: attachment.filename, type: "file")
+    return AgentChatFileRef(path: attachment.filename, type: "file", intent: workChatAttachmentIntent(attachment))
   }
 }
 
@@ -411,6 +417,7 @@ func workChatInputCanSend(
 ) -> Bool {
   let readyAttachments = workChatInputReadyAttachments(attachments)
   return baseEnabled
+    && readyAttachments.count <= workChatInputAttachmentLimit
     && !workChatInputHasLoadingAttachments(attachments)
     && !workChatInputHasFailedAttachments(attachments)
     && (
@@ -445,12 +452,36 @@ func workChatInputAttachment(from image: UIImage, filename: String? = nil, id: U
   )
 }
 
+/// A list over the per-message limit (a failed message joined with files added
+/// meanwhile) with the tile that says how many to remove. A list within the
+/// limit has no such tile.
+func workChatInputMarkingLimit(_ attachments: [WorkChatInputAttachment]) -> [WorkChatInputAttachment] {
+  let files = attachments.filter { !workChatInputAttachmentIsLimitNotice($0) }
+  let extra = files.count - workChatInputAttachmentLimit
+  guard extra > 0 else { return files }
+  return files + [WorkChatInputAttachment(
+    filename: "attachment-limit",
+    state: .failed("A message takes up to \(workChatInputAttachmentLimit) attachments. Remove \(extra) to send it.")
+  )]
+}
+
+/// What the tile above says, for the composer's own error line.
+func workChatInputLimitMessage(_ attachments: [WorkChatInputAttachment]) -> String? {
+  attachments.first(where: workChatInputAttachmentIsLimitNotice)?.errorMessage
+}
+
+/// `reserved`: the files of a message that is being sent and is not accepted
+/// yet. It comes back here if its start fails, so its files hold their slots.
 @MainActor
-func workChatInputPasteImages(_ images: [UIImage], into attachments: Binding<[WorkChatInputAttachment]>) {
+func workChatInputPasteImages(
+  _ images: [UIImage],
+  into attachments: Binding<[WorkChatInputAttachment]>,
+  reserved: Int = 0
+) {
   guard !images.isEmpty else { return }
   var next = attachments.wrappedValue
   next.removeAll { $0.filename == "attachment-limit" }
-  let availableSlots = max(0, workChatInputAttachmentLimit - next.count)
+  let availableSlots = max(0, workChatInputAttachmentLimit - next.count - reserved)
   for image in images.prefix(availableSlots) {
     let id = UUID()
     if let attachment = workChatInputAttachment(from: image, filename: "pasted-\(id.uuidString.prefix(8)).jpg", id: id) {
@@ -466,7 +497,9 @@ func workChatInputPasteImages(_ images: [UIImage], into attachments: Binding<[Wo
   if images.count > availableSlots {
     next.append(WorkChatInputAttachment(
       filename: "attachment-limit",
-      state: .failed("You can attach up to \(workChatInputAttachmentLimit) images at a time.")
+      state: .failed(reserved > 0
+        ? "Wait until your last message starts, then add more images."
+        : "You can attach up to \(workChatInputAttachmentLimit) images at a time.")
     ))
   }
   attachments.wrappedValue = next
@@ -508,7 +541,7 @@ func workChatStageAttachmentOnHost(
     )
     // Lowercase: the host ref parser drops any `type` that is not exactly
     // `image` or `file`.
-    return AgentChatFileRef(path: saved.path, type: "file")
+    return AgentChatFileRef(path: saved.path, type: "file", intent: workChatAttachmentIntent(attachment))
   }
   guard let dataUrl = workChatInputAttachmentDataURL(attachment) else {
     throw NSError(
@@ -544,7 +577,12 @@ func workChatCloudQueuedFiles(_ attachments: [WorkChatInputAttachment]) throws -
       throw NSError(domain: "ADE", code: 47, userInfo: [NSLocalizedDescriptionKey: "\(attachment.filename) isn't on this phone anymore. Attach it again."])
     }
     let contentType = attachment.uploadData == nil ? "image/jpeg" : attachment.mimeType
-    return CloudQueuedFile(name: attachment.filename, contentType: contentType, data: data)
+    return CloudQueuedFile(
+      name: attachment.filename,
+      contentType: contentType,
+      data: data,
+      intent: workChatAttachmentIntent(attachment)
+    )
   }
 }
 
@@ -969,8 +1007,12 @@ struct WorkChatInputAttachmentTray: View {
       // An upload that failed while this chat was not on screen posted a
       // notification nobody heard, and the draft kept the tile `.ready`. The
       // tracker still holds that failure, so a restored tile shows it with Retry.
-      .onChange(of: attachments.map(\.id), initial: true) { _, _ in
+      .onChange(of: attachments.map(\.id), initial: true) { old, new in
         markStoredUploadFailures()
+        // A removed file can bring the message back within its limit.
+        if new.count < old.count, attachments.contains(where: workChatInputAttachmentIsLimitNotice) {
+          attachments = workChatInputMarkingLimit(attachments)
+        }
       }
       .onChange(of: openRequest?.wrappedValue) { _, requested in
         guard let requested else { return }

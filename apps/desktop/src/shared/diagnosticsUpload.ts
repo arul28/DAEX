@@ -1,6 +1,8 @@
 import {
   DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
+  parseTrustedAccountDirectoryBaseUrl,
   resolveTrustedAccountDirectoryBaseUrl,
+  shouldIgnoreDevelopmentAccountDirectoryUrl,
 } from "./accountDirectory";
 import type { DiagnosticsManualSendResult } from "./types/diagnostics";
 import { BRAND } from "./brand";
@@ -27,9 +29,11 @@ import { BRAND } from "./brand";
  * here would mean the thing that was sent is not the thing that was shown,
  * and the report dialog shows the person this exact text before it sends.
  *
- * Surface-specific concerns stay with their surface: the CLI reads an account
- * token out of the machine's credential store in `sendDiagnosticReport`, and
- * the desktop main process sends none, so desktop uploads are anonymous.
+ * Surface-specific concerns stay with their surface: both the CLI
+ * (`sendDiagnosticReport`) and the desktop main process attach the signed-in
+ * account token when one is available so reports file under `u-<userId>/`. If
+ * the server rejects a stale or revoked token with 401, the uploader retries
+ * once anonymously so broken auth never stops a person from reporting a bug.
  */
 
 export const DIAGNOSTICS_UPLOAD_PATH = "/diagnostics/upload";
@@ -152,13 +156,19 @@ function rejectedHttp(
  * silently posting a report somewhere else.
  *
  * The CLI does NOT go through this: it already resolves the directory origin
- * the way the brain does (project secret, machine override, else the official
- * URL for the issuer) and hands the result to `uploadDiagnosticReport`. Passing
+ * the way the brain does (the computer's environment, else the official URL
+ * for the issuer) and hands the result to `uploadDiagnosticReport`. Passing
  * it through here as well would silently redirect a self-hosted machine's
  * report — and its account token — to ADE's directory instead.
  */
-export function resolveDiagnosticsUploadBaseUrl(override?: string | null): string {
-  return resolveTrustedAccountDirectoryBaseUrl(override) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
+export function resolveDiagnosticsUploadBaseUrl(
+  override?: string | null,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const effectiveOverride = env && shouldIgnoreDevelopmentAccountDirectoryUrl(override, env)
+    ? null
+    : override;
+  return resolveTrustedAccountDirectoryBaseUrl(effectiveOverride) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
 }
 
 export function diagnosticsUploadUrl(baseUrl: string): string {
@@ -185,9 +195,10 @@ export type DiagnosticUploadRequest = {
    */
   machineId?: string | null;
   /**
-   * Clerk access token, when a caller has one. `ade report-issue --send` reads
-   * the machine's credential store and does send one; the desktop does not and
-   * uploads anonymously against the install id the report already carries.
+   * Clerk access token, when a caller is signed in. Both `ade report-issue
+   * --send` and desktop main attach one when available; if the server answers
+   * 401 (expired/revoked token), `uploadDiagnosticReport` retries once
+   * anonymously so broken sign-in never loses a bug report.
    */
   token?: string | null;
   /** Already resolved by the caller; see `resolveDiagnosticsUploadBaseUrl`. */
@@ -244,26 +255,36 @@ export async function uploadDiagnosticReport(
     return { ok: false, reason: "too_large" };
   }
 
+  const trustedBaseUrl = parseTrustedAccountDirectoryBaseUrl(request.baseUrl);
+  if (!trustedBaseUrl) return { ok: false, reason: "rejected" };
+
   const send = request.fetchImpl ?? fetch;
+  const url = diagnosticsUploadUrl(trustedBaseUrl);
+  const token = request.token?.trim() || null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS);
+  const postOnce = async (authToken: string | null): Promise<Response> =>
+    await send(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+      },
+      body,
+      signal: controller.signal,
+    });
   // Held through the body read too: an answer whose body stalls ends at the
   // same deadline instead of holding the caller's one upload slot forever.
   try {
     let response: Response;
     try {
-      response = await send(
-        diagnosticsUploadUrl(request.baseUrl),
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(request.token ? { authorization: `Bearer ${request.token}` } : {}),
-          },
-          body,
-          signal: controller.signal,
-        },
-      );
+      response = await postOnce(token);
+      // A stale or revoked Clerk token must never prevent filing a bug report:
+      // retry once anonymously inside the same upload deadline.
+      if (token && response.status === 401) {
+        await readBodyText(response);
+        response = await postOnce(null);
+      }
     } catch (error) {
       const errorDetail = error instanceof Error && error.name === "AbortError"
         ? "timeout"

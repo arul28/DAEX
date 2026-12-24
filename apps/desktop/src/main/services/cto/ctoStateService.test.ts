@@ -75,3 +75,79 @@ describe("CTO identity: the database copy decides", () => {
     db.close();
   });
 });
+
+describe("CTO modelPreferences normalization and Custom Provider persistence", () => {
+  it("preserves github-copilot preferences without modelId instead of wiping them on reload", async () => {
+    const { adeDir, db } = await openProject();
+    const state = createCtoStateService({ db, projectId: "p1", adeDir });
+    state.updateIdentity({
+      modelPreferences: { provider: "github-copilot", model: "gpt-5.4" },
+    });
+
+    const reopened = createCtoStateService({ db, projectId: "p1", adeDir });
+    expect(reopened.getIdentity().modelPreferences).toMatchObject({
+      provider: "github-copilot",
+      model: "gpt-5.4",
+    });
+    db.close();
+  });
+
+  it("persists presetId and credentialId across reloads and clears them when switching back to a native model", async () => {
+    const { adeDir, db } = await openProject();
+    const state = createCtoStateService({ db, projectId: "p1", adeDir });
+
+    // Foreign-family custom model running on an eligible harness (Claude Code).
+    state.updateIdentity({
+      modelPreferences: {
+        provider: "claude",
+        model: "deepseek-r1-custom",
+        modelId: "custom/deepseek-r1-custom",
+        presetId: "preset-deepseek-1",
+        reasoningEffort: "high",
+      },
+    });
+    expect(state.getIdentity().modelPreferences).toMatchObject({
+      provider: "claude",
+      model: "deepseek-r1-custom",
+      modelId: "custom/deepseek-r1-custom",
+      presetId: "preset-deepseek-1",
+      reasoningEffort: "high",
+    });
+
+    // Reasoning-only patch preserves presetId.
+    state.updateIdentity({
+      modelPreferences: { reasoningEffort: "medium" } as any,
+    });
+    expect(state.getIdentity().modelPreferences?.presetId).toBe("preset-deepseek-1");
+
+    // Reopening from SQLite preserves presetId.
+    const reopened = createCtoStateService({ db, projectId: "p1", adeDir });
+    expect(reopened.getIdentity().modelPreferences).toMatchObject({
+      provider: "claude",
+      presetId: "preset-deepseek-1",
+      reasoningEffort: "medium",
+    });
+
+    // Switching to a stored API key credential clears presetId and persists credentialId.
+    reopened.updateIdentity({
+      modelPreferences: {
+        provider: "claude",
+        model: "claude-opus-4-6",
+        modelId: "anthropic/claude-opus-4-6",
+        credentialId: "cred-anthropic-1",
+      },
+    });
+    expect(reopened.getIdentity().modelPreferences?.presetId).toBeUndefined();
+    expect(reopened.getIdentity().modelPreferences?.credentialId).toBe("cred-anthropic-1");
+
+    // Switching back to a native model clears credentialId cleanly.
+    reopened.updateIdentity({
+      modelPreferences: {
+        modelId: "anthropic/claude-opus-4-6",
+      } as any,
+    });
+    expect(reopened.getIdentity().modelPreferences?.presetId).toBeUndefined();
+    expect(reopened.getIdentity().modelPreferences?.credentialId).toBeUndefined();
+    db.close();
+  });
+});

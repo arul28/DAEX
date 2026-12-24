@@ -3,6 +3,9 @@ import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGua
 import type { AdapterInfra } from "./types";
 import { BRAND } from "../../../shared/brand";
 
+import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../shared/demoVideo/demoContract";
+
+type CloudPhoneRecordResult = Awaited<ReturnType<Window["ade"]["cloudPhone"]["record"]>>;
 type CloudPhoneBridge = Window["ade"]["cloudPhone"];
 
 /**
@@ -34,7 +37,10 @@ export function createWebCloudPhoneNamespace(infra: Pick<AdapterInfra, "client" 
 
   const write = async <T>(action: string, args: Record<string, unknown>, pin: RuntimePinArg): Promise<T> => {
     assertWebRuntimePinRoutable(`cloudPhone.${action}`, pin, infra);
-    return await commands.call<T>(`cloudPhone.${action}`, args, { idempotent: false });
+    return await commands.call<T>(`cloudPhone.${action}`, args, {
+      idempotent: false,
+      timeoutMs: action === "record" && args.action === "stop" ? DEMO_RECORDING_STOP_TIMEOUT_MS : undefined,
+    });
   };
 
   return {
@@ -44,10 +50,6 @@ export function createWebCloudPhoneNamespace(infra: Pick<AdapterInfra, "client" 
     stop: (pin) => write<{ stopped: boolean }>("stop", {}, pin),
     keepAlive: (pin) => write<{ ok: boolean }>("keepAlive", {}, pin),
     screenshot: (args, pin) => write<{ artifactId: string | null }>("screenshot", { ...args }, pin),
-    // Recording needs the desktop's offscreen view, which a browser has no
-    // main process to paint. Say so rather than leaving a calling pane stuck.
-    record: async () => {
-      throw new Error(`Record the ${BRAND.CLOUD_NAME} iPhone in the ${BRAND.NAME} desktop app on that computer.`);
-    },
+    record: (args, pin) => write<CloudPhoneRecordResult>("record", { ...args }, pin),
   };
 }

@@ -582,6 +582,13 @@ export type UpdateTrackSwitchResult =
 
 export type RuntimeActivityCounts = {
   activeAgentTurns: number;
+  /**
+   * Chats paused waiting on a human (open approval or question card) with no
+   * actively executing agent turn. Kept out of `activeAgentTurns` so OS
+   * keep-awake releases while waiting on a person, yet still prevents idle
+   * brain exit or auto-update restarts from interrupting open cards.
+   */
+  waitingOnPersonTurns?: number;
   activeWorkSessions: number;
   /** Tracked CLI sessions whose runtime reports active execution. */
   activeAgentCliSessions?: number;
@@ -655,6 +662,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   unsavedEditors?: number;
   /** Voice dictation is recording in a desktop window on this machine. */
   voiceDictationActive?: boolean;
+  /** A desktop window on this machine is on a voice call. */
+  voiceCallActive?: boolean;
 };
 
 /**
@@ -758,6 +767,16 @@ export type AppNavigationTarget =
        */
       accountMachineKey?: string | null;
       /**
+       * Set by main only: `accountMachineKey`'s computer answered that it has
+       * no such chat, so the "cannot find" box says so instead of offering it.
+       */
+      missingOnMachine?: boolean;
+      /**
+       * From a `type=call` deeplink: start a live DAEX Voice call as soon as
+       * this chat's composer mounts and is ready.
+       */
+      startVoiceCall?: boolean;
+      /**
        * From Activity: the chat's computer can't answer (deleted, asleep or
        * unreachable), so it opens from the account's saved copy, as the Work
        * list shows it. Never a pair or a wake.
@@ -769,6 +788,11 @@ export type AppNavigationTarget =
       path: string;
       line?: number | null;
       laneId?: string | null;
+      /** The machine that owns `laneId` / `path`, when the caller knows it. */
+      machineId?: string | null;
+      /** Direct machine binding when already known (avoids extra lookup). */
+      filesPin?: OpenProjectBinding | null;
+      envelope?: DeeplinkEnvelope | null;
     }
   | {
       kind: "commit";
@@ -898,11 +922,15 @@ export type AppNavigationTarget =
       projectKey?: string | null;
       /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
       accountMachineKey?: string | null;
+      /** From a call link: no call starts here, and the page says why. */
+      startVoiceCall?: boolean;
     }
   | {
       kind: "files-external";
       /** Absolute local path requested by Finder/Open With or a native OS drop. */
       path: string;
+      /** The file is inside a project, and main sent it to a window for that project. */
+      inProject?: true;
     };
 
 /**
@@ -921,6 +949,8 @@ export type AppNavigationFailure = {
 export type AppNavigationRequest = {
   target: AppNavigationTarget;
   source?: "desktop" | "cli" | string;
+  /** Set by the preload: how long this waited for the app to mount (sign-in, setup). */
+  heldMs?: number;
 };
 
 /**
@@ -1098,6 +1128,12 @@ export type CreateProjectInput = {
    * an older machine ever makes (it ignores the field).
    */
   template?: ProjectStarterTemplate;
+  /** When true (or when `daexRemoteUrl` is set), creates a clean initial commit on `main`. */
+  initialCommit?: boolean;
+  /** Optional DAEX-hosted remote URL (`https://git.ade-app.dev/p/<slug>.git`) to attach as `origin`. */
+  daexRemoteUrl?: string;
+  /** Only checks the folder name and the parent folder: nothing is created. */
+  validateOnly?: boolean;
 };
 
 export type CreateProjectResult = {
@@ -1147,7 +1183,36 @@ export type PublishProjectInput = {
   name: string;
   description?: string;
   isPrivate: boolean;
+  /** Publish into a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
 };
+
+/** A repository the browser makes on GitHub itself (`window.ade.githubDirect`, web client only). */
+export type WebCreateGithubRepoInput = {
+  owner?: string | null;
+  name: string;
+  description?: string;
+  isPrivate: boolean;
+  personalLogin?: string | null;
+  /** Use a repository the person already made on GitHub. It must be empty. */
+  existingEmptyRepo?: boolean;
+};
+
+export type WebCreateGithubRepoResult = {
+  owner: string;
+  name: string;
+  htmlUrl: string;
+  cloneUrl: string;
+  isPrivate: boolean;
+  defaultBranch: string | null;
+};
+
+/** Publish failures with an answer of their own in the Publish to GitHub form. */
+export type PublishProjectErrorCode =
+  /** The repository on GitHub has commits, a README, branches or tags. */
+  | "destination_not_empty"
+  /** Only a computer can scan the whole history for secrets before it goes public. */
+  | "public_publish_requires_desktop";
 
 export type PublishProjectResult = {
   state: "pushed" | "remote_added";
@@ -1155,8 +1220,14 @@ export type PublishProjectResult = {
   name: string;
   fullName: string;
   htmlUrl: string;
+  /** GitHub's immutable numeric repository id, when known. */
+  repoId?: number | null;
   /** The repository's real visibility. Optional for older runtimes. */
   isPrivate?: boolean;
+  /** Private autosave refs that stay with DAEX for recovery and did not go to GitHub. */
+  retainedPrivateSaves?: string[];
+  /** What stayed behind, in words (uncommitted changes, private autosaves). */
+  recoveryNote?: string;
 };
 
 export type ProjectIcon = {

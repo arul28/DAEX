@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   buildTrackedCliResumeCommand,
   buildTrackedCliResumeLaunchCommand,
@@ -13,12 +14,16 @@ import {
   type TrackedCliUserMcp,
 } from "../../../shared/cliLaunch";
 import type {
+  AgentChatDroidPermissionMode,
+  AgentChatSessionSummary,
   AgentChatImportExternalSessionArgs,
   AgentChatImportExternalSessionResult,
   ExternalSessionCapabilities,
   ExternalSessionDetail,
   ExternalSessionDetailArgs,
+  ExternalSessionHome,
   ExternalSessionImportArgs,
+  ExternalSessionHistoryLoss,
   ExternalSessionImportResult,
   ExternalSessionListArgs,
   ExternalSessionProvider,
@@ -36,16 +41,31 @@ import { liveClaudeSessionIds } from "./claudeLiveSessions";
 import { claudeConfigDir } from "./discoverClaude";
 import { codexHomeDir } from "./discoverCodex";
 import { EXTERNAL_SESSION_DISCOVERERS } from "./discoverers";
-import { validateExternalSessionId } from "./sessionIds";
+import { discoverRecoverableSessions } from "./discoverRecovery";
+import { parseClaudeChildSessionId, validateExternalSessionId, validateRecoverySessionId } from "./sessionIds";
 import { loadExternalSessionDetail } from "./externalSessionDetail";
+import { fillMissingPromptCounts } from "./promptCounts";
 import { createSessionHomeResolver, type SessionHomeLane, type SessionHomeResolver } from "./sessionHome";
+import {
+  comparableShellOutput,
+  SHELL_CLOCK_SLACK_MS,
+  SHELL_OUTPUT_MAX_BYTES,
+  shellSessionEvidence,
+  type ShellSessionEvidence,
+} from "./shellAgentSessions";
 import { importRejectionReason } from "../../../shared/externalSessionPolicy";
+import { clampCliNativePermissionModes, clampGenericPermissionMode, type PermissionLevel } from "../../../shared/permissionLadder";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import {
   EXTERNAL_SESSION_PROVIDER_CAPABILITIES,
   EXTERNAL_SESSION_PROVIDERS,
   EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE,
+  EXTERNAL_SESSION_RECOVERY_PROVIDERS,
+  type ExternalSessionRecovery,
 } from "../../../shared/types/externalSessions";
+import { BRAND } from "../../../shared/brand";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
 import { CLAUDE_SESSION_POINTER_MAX_LIMIT } from "../sessions/sessionService";
@@ -55,14 +75,16 @@ import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import { listApiCredentials } from "../ai/apiKeyStore";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
 import { isRoutePresetId } from "../../../shared/harnessRoutes";
-import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { createImportedSessionStore, type ImportedSessionStore } from "./importedSessionStore";
 import {
+  createBatchYielder,
   commandArrayToLine,
   cwdIsInScope,
   directShellLaunchForCommandLine,
   isAdeContinuityPrompt,
   isAdeProbeSession,
+  MAX_EXTERNAL_SESSION_LIMIT,
   normalizeExternalSessionLimit,
   pathContains,
   realishPath,
@@ -70,6 +92,7 @@ import {
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
+  type ExternalSessionDiscoveryStats,
 } from "./discoveryUtils";
 import { ADE_HARNESS_HOME_ENV_KEY, isAdeHarnessHomeProvider, isAdeLaunchConfigHome } from "./adeConfigHomes";
 import { pathsEqual } from "../shared/pathCompare";
@@ -90,7 +113,10 @@ import {
   type RunCommand,
 } from "./providerSessionHandles";
 
+import type { ImportedMessageRepair, repairImportedMessages } from "../chat/repairImportedMessages";
+
 export interface ExternalChatImporter {
+  repairRecoveredMessages?(request: ImportedMessageRepair): ReturnType<typeof repairImportedMessages>;
   /**
    * Any importer provider. A continue keeps the provider session; a fork is
    * a native fork (same family) or a full-transcript replay into `model`.
@@ -100,7 +126,32 @@ export interface ExternalChatImporter {
   importExternalChatSession(
     args: AgentChatImportExternalSessionArgs,
   ): Promise<AgentChatImportExternalSessionResult>;
+  /** Imports a session DAEX itself ran. Absent where recovery is not offered. */
+  recoverExternalChatSession?(
+    args: AgentChatImportExternalSessionArgs,
+    source: ExternalChatRecoverySource,
+  ): Promise<AgentChatImportExternalSessionResult & { historyPartial: ExternalSessionHistoryLoss | null }>;
+  getSessionSummary?(sessionId: string, options?: { readOnly?: boolean }): Promise<AgentChatSessionSummary | null>;
+  /** The provider sessions Recently deleted holds, `removed` ones the person took off that list. */
+  listDeletedChatSessionRefs?(): DeletedChatSessionRef[];
 }
+
+export type DeletedChatSessionRef = { provider: string; externalId: string; deletedChatId: string; removed: boolean };
+
+/** How a recovery import reads its source. Built by this service only, never from a caller's arguments. */
+export type ExternalChatRecoverySource = {
+  /** The session as discovery found it. Its log is read, whole, for the chat's history. */
+  record: ExternalSessionDiscoveryRecord;
+  /**
+   * Give that history to a new conversation: the way back for a subagent,
+   * whose provider session does not run again on its own, and for any copy the
+   * provider cannot make without a change to the original. False brings back
+   * the provider's session, or its own copy.
+   */
+  replay: boolean;
+  /** The DAEX chat to link the new chat to. */
+  parentChatSessionId: string | null;
+};
 
 export type { ImportedChatSessionRef } from "./liveChatProviderRefs";
 
@@ -132,6 +183,7 @@ type SessionServiceLike = {
 type PtyServiceLike = {
   create: (args: PtyCreateArgs) => Promise<PtyCreateResult>;
   listLiveTrackedCliPids?: () => number[];
+  readTranscriptTail?: (args: { sessionId: string; maxBytes: number; raw?: boolean }) => Promise<string>;
 };
 
 type ExternalSessionsServiceArgs = {
@@ -170,8 +222,11 @@ export type ExternalSessionImportOutcome = {
   outcome: "completed" | "failed";
 };
 
+/** What the runtime adds to an agent's import; a caller's own value never gets here. */
 type LaneScopedExternalSessionImportArgs = ExternalSessionImportArgs & {
   enforceLaneScopeCwd?: string | null;
+  /** The agent's own access: what it imports runs with no more. */
+  permissionCeiling?: PermissionLevel | null;
 };
 
 const PROVIDERS: ExternalSessionProvider[] = [...EXTERNAL_SESSION_PROVIDERS];
@@ -181,18 +236,9 @@ const MAX_RESCUED_COPY_ORIGINALS = 25;
 
 type ImportedSessionRef = NonNullable<ExternalSessionSummary["importedSessionRef"]>;
 
-const CHAT_SESSION_TOOL_TYPES = new Set<TerminalToolType>([
-  "codex-chat",
-  "claude-chat",
-  "opencode-chat",
-  "cursor",
-  "droid-chat",
-  "pi-chat",
-  "muse-chat",
-]);
-
-function isChatToolType(toolType: TerminalToolType | null | undefined): boolean {
-  return toolType != null && CHAT_SESSION_TOOL_TYPES.has(toolType);
+/** A recovery that DAEX refuses is an answer the caller can act on, not a fault to report. */
+function recoveryRefusal(message: string): AdeExpectedError {
+  return new AdeExpectedError(message, "user");
 }
 
 function providerSet(raw: ExternalSessionProvider[] | undefined): ExternalSessionProvider[] {
@@ -284,11 +330,16 @@ async function importedSessionRefs(
   importedStore: ImportedSessionStore,
   logger: LoggerLike,
   chatSessionsDir?: string | null,
+  /**
+   * A recovery must not make a second chat of any session a chat still holds:
+   * an archived chat and a copy count as holders too.
+   */
+  forRecovery = false,
 ): Promise<ImportedRefIndex> {
   const refs = new Map<string, ImportedSessionRef | null>();
   const liveAdeSessionIds = new Set<string>();
   for (const session of sessionService.list({ limit: null })) {
-    if (session.archivedAt) continue;
+    if (session.archivedAt && !forRecovery) continue;
     liveAdeSessionIds.add(session.id);
     const metadata = session.resumeMetadata as (TerminalResumeMetadata & {
       importedFrom?: { provider?: ExternalSessionProvider; targetId?: string | null; mode?: "resume" | "fork" };
@@ -306,11 +357,11 @@ async function importedSessionRefs(
       putImportedRef(
         refs,
         `${metadata.importedFrom.provider}:${metadata.importedFrom.targetId}`,
-        metadata.importedFrom.mode === "fork" ? null : ref,
+        metadata.importedFrom.mode === "fork" && !forRecovery ? null : ref,
       );
     }
     if (isChatToolType(session.toolType) && chatSessionsDir) {
-      for (const chatRef of await liveChatProviderRefsFromPersistedState(chatSessionsDir, session.id)) {
+      for (const chatRef of await liveChatProviderRefsFromPersistedState(chatSessionsDir, session.id, { includeCopied: forRecovery })) {
         putImportedRef(refs, `${chatRef.provider}:${chatRef.externalId}`, {
           kind: "chat",
           sessionId: session.id,
@@ -324,7 +375,7 @@ async function importedSessionRefs(
     const ref: ImportedSessionRef | null = liveAdeSessionIds.has(record.adeSessionId)
       ? { kind: record.kind, sessionId: record.adeSessionId }
       : null;
-    putImportedRef(refs, `${record.provider}:${record.externalId}`, record.mode === "fork" ? null : ref);
+    putImportedRef(refs, `${record.provider}:${record.externalId}`, record.mode === "fork" && !forRecovery ? null : ref);
     if (record.targetId) {
       putImportedRef(refs, `${record.provider}:${record.targetId}`, ref);
     }
@@ -421,6 +472,7 @@ type LaunchOverrides = {
   codexApprovalPolicy: TerminalResumeMetadata["launch"]["codexApprovalPolicy"];
   codexSandbox: TerminalResumeMetadata["launch"]["codexSandbox"];
   codexConfigSource: TerminalResumeMetadata["launch"]["codexConfigSource"];
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   /** The user's own MCP servers for this launch; never stored in the metadata. */
   userMcp?: TrackedCliUserMcp | null;
 };
@@ -455,6 +507,7 @@ function metadataForImport(args: {
     ...(overrides.codexApprovalPolicy ? { codexApprovalPolicy: overrides.codexApprovalPolicy } : {}),
     ...(overrides.codexSandbox ? { codexSandbox: overrides.codexSandbox } : {}),
     ...(overrides.codexConfigSource ? { codexConfigSource: overrides.codexConfigSource } : {}),
+    ...(overrides.droidPermissionCeiling ? { droidPermissionCeiling: overrides.droidPermissionCeiling } : {}),
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
@@ -508,16 +561,14 @@ async function forkCommandFor(args: {
     return withCodexNoAltScreen(resume.replace(/\bresume\b/u, "fork"));
   }
 
-  if (args.provider === "droid") {
-    return commandArrayToLine(["droid", "--fork", validateExternalSessionId("droid", args.targetId)]);
+  // Droid and Pi copy with `--fork` in place of their resume flag, so the copy
+  // starts with the same mode, model and effort as a resume.
+  if (args.provider === "droid" || args.provider === "pi") {
+    return buildTrackedCliResumeLaunchCommand(forkMetadata, args.overrides, { platform: "linux", fork: true }).startupCommand;
   }
 
   if (args.provider === "opencode") {
     return `${buildTrackedCliResumeCommand(forkMetadata, args.overrides)} --fork`;
-  }
-
-  if (args.provider === "pi") {
-    return commandArrayToLine(["pi", "--fork", validateExternalSessionId("pi", args.targetId)]);
   }
 
   // Qwen and Grok both copy with `--fork-session` on top of their resume
@@ -790,17 +841,220 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     listInputs = null;
   };
 
+  const recoveryRefs = (): Promise<ImportedRefIndex> => importedSessionRefs(
+    args.sessionService,
+    args.chatImportedRefsProvider,
+    importedStore,
+    args.logger,
+    args.chatSessionsDir ?? resolveAdeLayout(args.projectRoot).chatSessionsDir,
+    true,
+  );
+
+  /** A deleted chat goes back through Recently deleted, which keeps more of it than a recovery can. */
+  const deletedRefFor = (session: Pick<ExternalSessionDiscoveryRecord, "id" | "provider" | "lineageIds">): DeletedChatSessionRef | null => {
+    const ids = new Set([session.id, ...(session.lineageIds ?? [])]);
+    const found = (args.chatImporter?.listDeletedChatSessionRefs?.() ?? [])
+      .filter((ref) => ref.provider === session.provider && ids.has(ref.externalId));
+    return found.find((ref) => !ref.removed) ?? found[0] ?? null;
+  };
+
+  /**
+   * A Claude copy takes its subagents' files along under the new session id,
+   * so one subagent can be on disk under two parents. Claude's own agent ids
+   * are random, so the same id under another parent is the same subagent.
+   */
+  const withCopiedChildIds = (
+    session: ExternalSessionDiscoveryRecord,
+    imported: ImportedRefIndex,
+  ): ExternalSessionDiscoveryRecord => {
+    const agentId = session.provider === "claude" ? parseClaudeChildSessionId(session.id)?.agentId : null;
+    if (!agentId || !/^a[0-9a-f]{6,}$/u.test(agentId)) return session;
+    const lineageIds = [...imported.refs.keys()]
+      .filter((key) => key.startsWith("claude:") && key.endsWith(`:${agentId}`))
+      .map((key) => key.slice("claude:".length));
+    return lineageIds.length ? { ...session, lineageIds } : session;
+  };
+
+  const recoveryOf = (
+    session: ExternalSessionDiscoveryRecord,
+    imported: ImportedRefIndex,
+    home: ExternalSessionHome | null,
+  ): ExternalSessionRecovery => {
+    const parentSessionId = session.recoveryOrigin?.parentSessionId ?? null;
+    const deleted = deletedRefFor(session);
+    // Claude copies a session by writing a new file. Codex can copy one only
+    // after it moves an archived original back, and a subagent or an agy
+    // conversation has no copy of its own: those replay the log's history.
+    const fork = !session.sourcePath
+      ? null
+      : session.provider === "claude" && !parentSessionId ? "session" : "history";
+    const resume = fork != null && !parentSessionId && importRejectionReason(
+      { provider: session.provider, capabilities: capabilitiesFor(session.provider, session), home },
+      { target: "chat", mode: "resume", laneId: home?.laneId ?? "" },
+    ) === null;
+    return {
+      startedBy: session.recoveryOrigin?.startedBy ?? "unknown",
+      parentSessionId,
+      parentSessionRef: parentSessionId ? imported.refs.get(`${session.provider}:${parentSessionId}`) ?? null : null,
+      deletedChatId: deleted && !deleted.removed ? deleted.deletedChatId : null,
+      resume,
+      fork,
+    };
+  };
+
+  const recoverySummary = (
+    session: ExternalSessionDiscoveryRecord,
+    context: {
+      imported: ImportedRefIndex;
+      liveHandles: LiveProviderSessionIndex;
+      liveClaudeIds: Set<string> | null;
+      homeOf: SessionHomeResolver;
+      requestedCwd: string | null;
+    },
+  ): ExternalSessionSummary => {
+    const { imported, ref } = resolveImportedRef(context.imported, session);
+    const home = context.homeOf(session.cwd);
+    return {
+      provider: session.provider,
+      id: session.id,
+      cwd: session.cwd,
+      title: session.title,
+      preview: session.preview,
+      messages: session.messages,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      messageCount: session.messageCount,
+      launch: session.launch ?? null,
+      alreadyImported: ref != null,
+      importedBefore: imported && ref == null ? true : undefined,
+      importedSessionRef: ref,
+      possiblyActive: isSessionLiveNow(session, context.liveHandles, context.liveClaudeIds, context.liveHandles.availability),
+      cwdMatchesRequestedLane: cwdMatches(session.cwd, context.requestedCwd),
+      capabilities: capabilitiesFor(session.provider, session),
+      home,
+      sizeBytes: session.sizeBytes ?? null,
+      accountId: session.configHome?.instanceId ?? null,
+      recovery: recoveryOf(session, context.imported, home),
+    };
+  };
+
+  /**
+   * The Claude, Codex and Antigravity sessions DAEX ran in this project that
+   * no chat holds. Reads only; an import names one row by its id.
+   */
+  const listRecoverable = async (rawArgs: ExternalSessionListArgs): Promise<ExternalSessionSummary[]> => {
+    if (rawArgs.scope === "all") {
+      throw recoveryRefusal("A recovery reads this project's sessions only. Leave `scope` out.");
+    }
+    const providers = rawArgs.providers?.length
+      ? providerSet(rawArgs.providers)
+      : [...EXTERNAL_SESSION_RECOVERY_PROVIDERS];
+    if (!providers.length || providers.some((provider) => !EXTERNAL_SESSION_RECOVERY_PROVIDERS.has(provider))) {
+      throw recoveryRefusal(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
+    }
+    const parentSessionId = rawArgs.parentSessionId?.trim() || null;
+    const sessionId = rawArgs.sessionId?.trim() || null;
+    if ((parentSessionId || sessionId) && providers.length !== 1) {
+      throw recoveryRefusal("Name one provider with `sessionId` or `parentSessionId`.");
+    }
+    if (parentSessionId) validateExternalSessionId(providers[0]!, parentSessionId);
+    if (sessionId) validateRecoverySessionId(providers[0]!, sessionId);
+    const limit = sessionId ? 1 : normalizeExternalSessionLimit(rawArgs.limit);
+    const requestedCwd = rawArgs.cwd?.trim()
+      ? realishPath(rawArgs.cwd)
+      : rawArgs.laneId ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
+    const [scopeRoots, imported, { liveHandles, extraPids }] = await Promise.all([projectScopeRoots(), recoveryRefs(), sharedListInputs()]);
+    const adePids = new Set(extraPids);
+    const held = (session: Pick<ExternalSessionDiscoveryRecord, "id" | "provider" | "lineageIds">): boolean =>
+      resolveImportedRef(imported, session).ref != null
+      || handlesForSession(liveHandles, session.provider, session.id).some((handle) => handleIsOwnedByTrackedPty(handle, adePids));
+    // An exact lookup answers for the id it was asked. The children of one
+    // parent stay whole, so the caller sees which already have a chat.
+    const listed = (session: ExternalSessionDiscoveryRecord): boolean => sessionId != null || (
+      (parentSessionId ? true : !held(session) && session.messageCount !== 0)
+      && deletedRefFor(session)?.removed !== true
+      && !isAdeContinuityPrompt(session.preview)
+      && !isAdeContinuityPrompt(session.title)
+      && !isAdeProbeSession(session)
+    );
+    const settled = await Promise.all(providers.map(async (provider) => {
+      try {
+        // Most sessions found can be ones a chat holds, so ask for more until
+        // enough are left or the store has no more.
+        for (let ask = sessionId ? 1 : Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT); ; ask = Math.min(ask * 4, MAX_EXTERNAL_SESSION_LIMIT)) {
+          const found = await discoverRecoverableSessions(provider, {
+            homeDir: args.homeDir,
+            env: args.env,
+            projectRoot: args.projectRoot,
+            limit: ask,
+            sessionId,
+            scopeRoots,
+            recovery: {
+              parentSessionId,
+              ...(sessionId || parentSessionId ? {} : { isHeld: (id: string) => held({ provider, id }) }),
+            },
+            logger: args.logger,
+          });
+          const candidates = found.map((session) => withCopiedChildIds(session, imported)).filter(listed);
+          await fillMissingPromptCounts(candidates);
+          // A long session shows only now that it holds no prompt.
+          const rows = candidates.filter(listed);
+          if (rows.length >= limit || found.length < ask || sessionId || ask >= MAX_EXTERNAL_SESSION_LIMIT) return rows;
+        }
+      } catch (error) {
+        args.logger.warn("external_sessions.recovery_discovery_failed", {
+          provider,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        if (providers.length === 1) throw error;
+        return [];
+      }
+    }));
+    const context = {
+      imported,
+      liveHandles,
+      liveClaudeIds: providers.includes("claude") ? liveClaudeSessionIds({ homeDir: args.homeDir, env: args.env }) : null,
+      homeOf: await sharedHomeResolver(),
+      requestedCwd,
+    };
+    return settled.flat()
+      .map((session) => recoverySummary(session, context))
+      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+      .slice(0, limit);
+  };
+
+  /** A plain shell's lifetime, lane and output, for the sessions the person ran in it. Null for any other row. */
+  const loadShellRun = async (terminalId: string) => {
+    const session = args.sessionService.get?.(terminalId) ?? null;
+    const startedAt = Date.parse(session?.startedAt ?? "");
+    if (!session || !Number.isFinite(startedAt) || (session.toolType && session.toolType !== "shell")) return null;
+    const endedAt = Date.parse(session.endedAt ?? "");
+    const raw = await args.ptyService.readTranscriptTail?.({ sessionId: terminalId, maxBytes: SHELL_OUTPUT_MAX_BYTES, raw: true });
+    return {
+      run: { startedAt, endedAt: Number.isFinite(endedAt) ? endedAt : null },
+      laneId: session.laneId,
+      output: await comparableShellOutput(raw ?? ""),
+    };
+  };
+
   const list = async (rawArgs: ExternalSessionListArgs = {}): Promise<ExternalSessionSummary[]> => {
-    const hasRequestedSessionId = rawArgs.sessionId != null;
-    const requestedSessionId = rawArgs.sessionId?.trim() || null;
+    if (rawArgs.recover === true) return listRecoverable(rawArgs);
+    const shell = rawArgs.ranInTerminal === true ? await loadShellRun(rawArgs.sessionId?.trim() ?? "") : null;
+    if (rawArgs.ranInTerminal === true && !shell) return [];
+    if (rawArgs.parentSessionId) throw recoveryRefusal("`parentSessionId` needs `recover: true`.");
+    const hasRequestedSessionId = !shell && rawArgs.sessionId != null;
+    const requestedSessionId = hasRequestedSessionId ? rawArgs.sessionId?.trim() || null : null;
     if (hasRequestedSessionId && !requestedSessionId) return [];
     const limit = requestedSessionId ? 1 : normalizeExternalSessionLimit(rawArgs.limit);
     const projectScoped = rawArgs.scope !== "all";
     const discoveryLimit = requestedSessionId
       ? 1
-      : projectScoped
-        ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
-        : limit;
+      : shell
+        // An old shell's sessions are behind every newer one.
+        ? MAX_EXTERNAL_SESSION_LIMIT
+        : projectScoped
+          ? Math.max(limit, PROJECT_SCOPE_DISCOVERY_LIMIT)
+          : limit;
     const requestedProviders = providerSet(rawArgs.providers);
     const providers = requestedSessionId
       ? requestedProviders.filter((provider) => {
@@ -813,7 +1067,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         })
       : requestedProviders;
     if (providers.length === 0) return [];
-    const requestedLaneCwd = rawArgs.laneId ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
+    // A shell outlives its lane, and its output still names its sessions.
+    const requestedLaneCwd = rawArgs.laneId && !shell ? resolveLaneCwd(args.laneService, rawArgs.laneId) : null;
     const requestedCwd = rawArgs.cwd?.trim() ? realishPath(rawArgs.cwd) : requestedLaneCwd;
     const scopeRoots = projectScoped ? await projectScopeRoots() : [];
     const discoveryArgs: ExternalSessionDiscoveryArgs = {
@@ -825,37 +1080,60 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       sessionId: requestedSessionId,
       scopeRoots: projectScoped ? scopeRoots : null,
       logger: args.logger,
+      ...(shell ? { updatedSinceMs: shell.run.startedAt - SHELL_CLOCK_SLACK_MS } : {}),
     };
 
+    // The dialog scans each provider in its own call, and each call used to
+    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
+    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
+    // one in-flight load, begun beside the scan; an import drops it at once.
+    const listInputsLoad = sharedListInputs();
+    // Awaited below; a failed scan must not leave its rejection unhandled.
+    listInputsLoad.catch(() => {});
+    const scanScope = projectScoped ? "project" : "all";
+    let unreadableFiles = 0;
     const settled = await Promise.all(providers.map(async (provider) => {
+      const startedAt = performance.now();
+      const scanStats: ExternalSessionDiscoveryStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+      const scanFields = (rows: number) => ({
+        provider,
+        scope: scanScope,
+        ms: Math.round(performance.now() - startedAt),
+        rows,
+        filesRead: scanStats.filesRead,
+        unreadable: scanStats.unreadable,
+        longestBlockMs: Math.round(scanStats.longestBlockMs),
+      });
       try {
         // OpenCode is the one provider with two stores: the user's own and
         // ADE's managed server. Both hold sessions the person expects to see.
-        return await EXTERNAL_SESSION_DISCOVERERS[provider]({
+        const rows = await EXTERNAL_SESSION_DISCOVERERS[provider]({
           ...discoveryArgs,
+          scanStats,
           ...(EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE.has(provider) ? { includeAdeOwned: true } : {}),
         });
+        await fillMissingPromptCounts(rows);
+        unreadableFiles += scanStats.unreadable;
+        // Files that exist but give no session at all: the provider may have changed its format.
+        if (!rows.length && scanStats.unreadable > 0) args.logger.warn("external_sessions.scan", scanFields(0));
+        else args.logger.info?.("external_sessions.scan", scanFields(rows.length));
+        return rows;
       } catch (error) {
-        args.logger.warn("external_sessions.discovery_failed", {
-          provider,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        const message = error instanceof Error ? error.message : String(error);
+        args.logger.warn("external_sessions.scan", { ...scanFields(0), error: message });
         if (providers.length === 1) throw error;
         return [] as ExternalSessionDiscoveryRecord[];
       }
     }));
 
-    // The dialog scans each provider in its own call, and each call used to
-    // redo the same machine-wide work (every chat record, a `ps` + `lsof`
-    // sweep, the lane list): ten calls took ~11 s. Concurrent calls now share
-    // one in-flight load; an import drops it at once.
-    const { imported, extraPids, liveHandles } = await sharedListInputs();
+    const { imported, extraPids, liveHandles } = await listInputsLoad;
     const liveClaudeIds = providers.includes("claude")
       ? liveClaudeSessionIds({ homeDir: args.homeDir, env: args.env })
       : null;
     const cwdExistenceCache = new Map<string, boolean>();
     const homeOf = await sharedHomeResolver();
-    const discovered = sortDiscoveryRecords(settled.flat(), discoveryLimit * providers.length);
+    // Not cut here: some rows are empty, and only the filters below know which.
+    const discovered = sortDiscoveryRecords(settled.flat(), Number.POSITIVE_INFINITY);
     // `scopeRoots` is non-empty whenever `projectScoped`, so the util's
     // empty-roots-means-everything behaviour is never reached here.
     const inScope = projectScoped
@@ -884,13 +1162,33 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     ): boolean => session.messageCount === 0;
     // An exact lookup names the session the caller wants and must resolve even
     // when that session is ADE-tracked or empty.
+    const ranInShell = new Map<ExternalSessionDiscoveryRecord, ShellSessionEvidence>();
+    if (shell) {
+      // Each session is searched for in up to 16 MB of output.
+      const yielder = createBatchYielder();
+      for (const session of inScope) {
+        const y = yielder.maybeYield();
+        if (y) await y;
+        const evidence = shellSessionEvidence(session, {
+          run: shell.run,
+          output: shell.output,
+          // By the lane that owns the folder: the main checkout also holds every lane's worktree.
+          inShellLane: homeOf(session.cwd)?.laneId === shell.laneId,
+        });
+        // A session DAEX holds stays on its shell's list, and its row opens it.
+        // One DAEX started itself beside the shell only shares its time and folder.
+        if (!evidence || (evidence === "time" && isLiveAdeTracked(session))) continue;
+        ranInShell.set(session, evidence);
+      }
+    }
+    const candidates = shell ? [...ranInShell.keys()] : inScope;
     const scoped = requestedSessionId
-      ? inScope
-      : inScope.filter((session) => (
+      ? candidates
+      : candidates.filter((session) => (
         // OpenCode rows stay visible even when ADE already tracks them: the
         // import dialog marks them "Already in ADE" and opens the existing
         // chat/terminal. The other providers keep the duplicate guard.
-        (!isLiveAdeTracked(session) || session.provider === "opencode")
+        (shell !== null || !isLiveAdeTracked(session) || session.provider === "opencode")
         && !isEmptyOfUserPrompts(session)
         && !isAdeContinuitySession(session)
         && !isAdeProbeSession(session)
@@ -902,7 +1200,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // vanished from the list. An original with a copy receipt (a null ref: it
     // was imported as a copy, never continued) is looked up on its own again.
     // A folded ancestor the user *continued* has a live ref and stays folded.
-    if (!requestedSessionId) {
+    if (!requestedSessionId && !shell) {
       const listed = new Set(scoped.map((session) => `${session.provider}:${session.id}`));
       const rescued: Array<{ provider: ExternalSessionProvider; id: string }> = [];
       for (const session of inScope) {
@@ -922,8 +1220,9 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           return null;
         }
       }));
-      for (const record of found) {
-        if (!record) continue;
+      const originals = found.filter((record) => record !== null);
+      await fillMissingPromptCounts(originals);
+      for (const record of originals) {
         if (projectScoped && !cwdIsInScope(record.cwd, scopeRoots)) continue;
         if (isLiveAdeTracked(record) || isEmptyOfUserPrompts(record)) continue;
         scoped.push(record);
@@ -954,9 +1253,15 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           home: homeOf(session.cwd),
           sizeBytes: session.sizeBytes ?? null,
           accountId: session.configHome?.instanceId ?? null,
+          ...(shell ? { ranInTerminal: ranInShell.get(session) ?? null } : {}),
         };
       })
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    // The session the person wants can be in the file that gave no answer, so
+    // this is not "no sessions": the dialog tries again, then names the agent.
+    if (!summaries.length && unreadableFiles > 0 && providers.length === 1) {
+      throw new Error("Some session files could not be read, and no other session was found.");
+    }
     // Every provider discovers up to `discoveryLimit` of its own, so an unscoped
     // union would otherwise hand back `limit x providers` rows for a caller that
     // asked for `limit`.
@@ -1112,7 +1417,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
    * The CLI finds a session by id only inside the home it runs with, so using
    * another account means placing the transcript there first (`moveProviderThread`
    * copies; the source account keeps its copy). Call it only after every
-   * refusal check, so a rejected import mutates nothing.
+   * refusal check here. The chat service can still refuse; the copy then stays,
+   * and the next import uses it.
    */
   const placeTranscriptInAccount = async (
     provider: "claude" | "codex",
@@ -1247,21 +1553,271 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       }
     };
     try {
+      if (importArgs.repairClippedMessages !== undefined) {
+        if (importArgs.recover !== true || importArgs.provider !== "antigravity" || importArgs.target !== "chat"
+          || importArgs.mode !== "fork" || importArgs.enforceLaneScopeCwd !== undefined
+          || !importArgs.repairClippedMessages?.chatSessionId) {
+          throw recoveryRefusal("Use a project terminal and an existing Antigravity recovery chat to repair messages.");
+        }
+        // This action never creates a chat and should not count as a new import.
+        return await runImport(importArgs);
+      }
       const result = await runImport(importArgs);
       report("completed");
       markFeatureFound("import-chats");
       return result;
     } catch (error) {
-      report("failed");
+      if (importArgs.repairClippedMessages === undefined) report("failed");
       throw error;
     } finally {
       dropListSnapshot();
     }
   };
 
+  /**
+   * One recovery per provider session at a time. A second call waits and then
+   * runs in full: its own lane and scope checks decide whether it may have the
+   * chat the first one made, so it never gets another caller's result.
+   */
+  const recovering = new Map<string, Promise<unknown>>();
+
+  /**
+   * A Claude session can go on in a newer file with the same history. The id
+   * alone does not show that, so the folder's recoverable sessions are read
+   * once more to learn which ids are one conversation.
+   */
+  const claudeConversationIds = async (record: Pick<ExternalSessionDiscoveryRecord, "id" | "cwd">): Promise<string[]> => {
+    // Without a folder the read would have no scope, and cover every project.
+    if (!record.cwd) return [];
+    const rows = await discoverRecoverableSessions("claude", {
+      homeDir: args.homeDir,
+      env: args.env,
+      projectRoot: args.projectRoot,
+      // The holder can be any file of the folder, not only a recent one.
+      limit: MAX_EXTERNAL_SESSION_LIMIT,
+      scopeRoots: [record.cwd],
+      // Only the ids matter here, so no transcript is read whole.
+      recovery: { parentSessionId: null, isHeld: () => true },
+      logger: args.logger,
+    });
+    const row = rows.find((candidate) => candidate.id === record.id || candidate.lineageIds?.includes(record.id));
+    return row ? [row.id, ...(row.lineageIds ?? [])] : [];
+  };
+
+  /** The account whose folder `configHome` is, or null. */
+  const accountIdOfHome = (provider: "claude" | "codex", configHome: string): string | null =>
+    getMachineProviderInstanceStore().list(provider)
+      .find((instance) => pathsEqual(instance.configHome, configHome))?.id ?? null;
+
+  const runRecovery = async (
+    importArgs: LaneScopedExternalSessionImportArgs,
+    sessionId: string,
+  ): Promise<ExternalSessionImportResult> => {
+    const { provider, mode } = importArgs;
+    const laneId = importArgs.laneId.trim();
+    const laneCwd = resolveLaneCwd(args.laneService, laneId);
+    const importer = args.chatImporter;
+    if (!importer?.recoverExternalChatSession) {
+      throw new Error("Recovery unavailable: this runtime has no chat importer.");
+    }
+    const [found] = await discoverRecoverableSessions(provider, {
+      homeDir: args.homeDir,
+      env: args.env,
+      projectRoot: args.projectRoot,
+      limit: 1,
+      sessionId,
+      scopeRoots: await projectScopeRoots(),
+      recovery: { parentSessionId: null },
+      logger: args.logger,
+    });
+    if (!found || found.id !== sessionId) {
+      throw recoveryRefusal(`No ${provider} session '${sessionId}' that ${BRAND.NAME} started was found in this project.`);
+    }
+    const enforceLaneScopeCwd = importArgs.enforceLaneScopeCwd?.trim();
+    if (enforceLaneScopeCwd && (!found.cwd || !pathContains(realishPath(enforceLaneScopeCwd), realishPath(found.cwd)))) {
+      throw recoveryRefusal("External session import is not permitted for this lane.");
+    }
+    const parentSessionId = found.recoveryOrigin?.parentSessionId ?? null;
+    const lineageIds = provider === "claude" && !parentSessionId ? await claudeConversationIds(found) : found.lineageIds;
+    const imported = await recoveryRefs();
+    const record = withCopiedChildIds({ ...found, ...(lineageIds ? { lineageIds } : {}) }, imported);
+    const homeOf = await loadHomeResolver({
+      id: laneId, name: laneId, branchRef: "", color: null, laneType: "worktree", worktreePath: laneCwd,
+    });
+    const recovery = recoveryOf(record, imported, homeOf(record.cwd));
+    const { ref } = resolveImportedRef(imported, record);
+    const request = importArgs.repairClippedMessages;
+    if (request && (ref?.kind !== "chat" || ref.sessionId !== request.chatSessionId)) {
+      throw recoveryRefusal("The original session is no longer linked to the specified chat.");
+    }
+    if (ref) {
+      const chatSummary = ref.kind === "chat" ? await importer.getSessionSummary?.(ref.sessionId, { readOnly: !!request }) ?? null : null;
+      // A caller bound to one lane learns only that the session is taken.
+      if (enforceLaneScopeCwd && chatSummary?.laneId !== laneId) {
+        throw recoveryRefusal(`This session is already open in ${BRAND.NAME}, in another lane.`);
+      }
+      if (!chatSummary) {
+        throw recoveryRefusal(`This session is already open in ${BRAND.NAME} as ${ref.kind === "cli" ? "terminal" : "chat"} '${ref.sessionId}'.`);
+      }
+      let repair;
+      if (request) {
+        if (!importer.repairRecoveredMessages || !record.sourcePath || chatSummary.laneId !== laneId
+          || chatSummary.botId || chatSummary.identityKey === "cto") {
+          throw recoveryRefusal("This chat cannot be repaired from the selected source.");
+        }
+        repair = await importer.repairRecoveredMessages({
+          chatSessionId: ref.sessionId, laneId, sourceSessionId: sessionId,
+          sourcePath: record.sourcePath, digest: request.digest,
+        });
+      }
+      return {
+        kind: "chat",
+        chatSessionId: ref.sessionId,
+        laneId: chatSummary.laneId,
+        chatSummary,
+        recovery: {
+          created: false,
+          ...(repair ? { repair } : {}),
+          restored: null,
+          partial: null,
+          parentSessionId: chatSummary.orchestrationParentSessionId ?? null,
+          spawnKind: chatSummary.orchestrationParentSessionId ? chatSummary.spawnKind ?? null : null,
+        },
+      };
+    }
+    if (recovery.deletedChatId) {
+      throw recoveryRefusal(
+        `This chat is in Recently deleted. Reopen it from there: \`daex chat deleted reopen ${recovery.deletedChatId}\`.`,
+      );
+    }
+    if (!recovery.fork) {
+      throw recoveryRefusal(`The transcript of this ${provider} session cannot be read, so it cannot be recovered.`);
+    }
+
+    const { liveHandles } = await sharedListInputs();
+    const summary = recoverySummary(record, {
+      imported,
+      liveHandles,
+      liveClaudeIds: provider === "claude" ? liveClaudeSessionIds({ homeDir: args.homeDir, env: args.env }) : null,
+      homeOf,
+      requestedCwd: laneCwd,
+    });
+    const rejection = importRejectionReason(summary, { target: "chat", mode, laneId });
+    if (rejection) throw recoveryRefusal(rejection);
+    if (mode === "resume" && summary.possiblyActive) {
+      throw recoveryRefusal("This session is still open somewhere. Close it there first, or import it with mode \"fork\".");
+    }
+
+    let parentChatSessionId: string | null = null;
+    if (parentSessionId) {
+      if (mode !== "fork") {
+        throw recoveryRefusal("A subagent's session does not run again on its own. Import it with mode \"fork\" for a chat with its history.");
+      }
+      // The parent chat can hold a newer file of the same Claude conversation.
+      const parentRef = recovery.parentSessionRef ?? (provider === "claude"
+        ? resolveImportedRef(imported, {
+            provider,
+            id: parentSessionId,
+            lineageIds: await claudeConversationIds({ id: parentSessionId, cwd: record.cwd }),
+          }).ref
+        : null);
+      if (!parentRef) {
+        throw recoveryRefusal(`No ${BRAND.NAME} chat holds the parent session '${parentSessionId}'. Recover the parent first, then this child.`);
+      }
+      parentChatSessionId = parentRef.sessionId;
+      // The child belongs where it ran, or beside its parent. When the lane it
+      // ran in is gone, the person names the lane that replaced it.
+      const parentLaneId = args.sessionService.list({ limit: null })
+        .find((session) => session.id === parentChatSessionId)?.laneId ?? null;
+      if (enforceLaneScopeCwd && parentLaneId !== laneId) {
+        throw recoveryRefusal("The chat of this subagent's parent is in another lane, so this lane cannot link to it.");
+      }
+      // An agent may not give the CTO or a scout a child; `chat.setParent` refuses it too.
+      if (enforceLaneScopeCwd && (await importer.getSessionSummary?.(parentChatSessionId))?.identityKey) {
+        throw recoveryRefusal(`The parent of this subagent is a ${BRAND.NAME} scout. Recover it from your own terminal.`);
+      }
+      const homeLaneId = summary.home?.kind === "lane" ? summary.home.laneId : null;
+      if (homeLaneId && laneId !== homeLaneId && laneId !== parentLaneId) {
+        throw recoveryRefusal(`This subagent ran in lane '${homeLaneId}'. Import it there${
+          parentLaneId && homeLaneId !== parentLaneId ? `, or in its parent's lane '${parentLaneId}'` : ""}.`);
+      }
+    }
+
+    const accountPlan = resolveImportAccountPlan(provider, importArgs.accountId, { ...summary, configHome: record.configHome ?? null });
+    const replay = mode === "fork" && recovery.fork === "history";
+    // A copy into another account's folder; the original stays where it is.
+    if (accountPlan.accountProvider && !replay) {
+      await placeTranscriptInAccount(accountPlan.accountProvider, sessionId, { ...summary, sourcePath: record.sourcePath ?? null }, accountPlan);
+    }
+    // The account whose folder holds the session, so it goes on from there and
+    // not from the account new chats start on.
+    const instanceId = accountPlan.requestedAccount?.id
+      ?? record.configHome?.instanceId
+      ?? (accountPlan.accountProvider && accountPlan.targetConfigHome
+        ? accountIdOfHome(accountPlan.accountProvider, accountPlan.targetConfigHome)
+        : null);
+    const result = await importer.recoverExternalChatSession({
+      provider,
+      externalSessionId: sessionId,
+      laneId,
+      cwd: record.cwd,
+      fork: mode === "fork",
+      ...(record.title ? { title: record.title } : {}),
+      ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
+      sourceModel: record.launch?.model?.trim() || null,
+      sourceReasoningEffort: record.launch?.reasoningEffort?.trim() || null,
+      ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
+      ...(instanceId ? { instanceId } : {}),
+      ...(record.configHome?.dir ? { configHome: record.configHome.dir } : {}),
+    }, { record, replay, parentChatSessionId });
+    const targetId = result.providerTargetId?.trim() || null;
+    // A model of another provider also gets the history as a replay.
+    const history = replay || result.chatSummary.provider !== provider;
+    importedStore.record({
+      provider,
+      externalId: sessionId,
+      targetId: !history && targetId !== sessionId ? targetId : null,
+      kind: "chat",
+      adeSessionId: result.chatSessionId,
+      mode: mode === "fork" ? "fork" : "continue",
+    });
+    return {
+      kind: "chat",
+      chatSessionId: result.chatSessionId,
+      laneId,
+      chatSummary: result.chatSummary,
+      recovery: {
+        created: true,
+        restored: history ? "history" : "session",
+        partial: result.historyPartial,
+        parentSessionId: parentChatSessionId,
+        spawnKind: parentChatSessionId ? result.chatSummary.spawnKind ?? null : null,
+      },
+    };
+  };
+
   const runImport = async (
     importArgs: LaneScopedExternalSessionImportArgs,
   ): Promise<ExternalSessionImportResult> => {
+    if (importArgs.recover === true) {
+      if (!EXTERNAL_SESSION_RECOVERY_PROVIDERS.has(importArgs.provider)) {
+        throw recoveryRefusal(`Recovery works for ${[...EXTERNAL_SESSION_RECOVERY_PROVIDERS].join(", ")} sessions only.`);
+      }
+      if (importArgs.target !== "chat") throw recoveryRefusal("A recovery brings a session back as a chat: use target \"chat\".");
+      const sessionId = validateRecoverySessionId(importArgs.provider, importArgs.sessionId);
+      // One at a time for each provider: two ids can be one conversation (a
+      // Claude continuation, a copied subagent), and only the run itself finds out.
+      const key = importArgs.provider;
+      const previous = recovering.get(key) ?? Promise.resolve();
+      const run = previous.then(() => runRecovery(importArgs, sessionId));
+      const settled = run.catch(() => undefined);
+      recovering.set(key, settled);
+      try {
+        return await run;
+      } finally {
+        if (recovering.get(key) === settled) recovering.delete(key);
+      }
+    }
     const provider = importArgs.provider;
     if (!PROVIDERS.includes(provider)) throw new Error(`Unsupported external session provider '${provider}'.`);
     const sessionId = validateExternalSessionId(provider, importArgs.sessionId);
@@ -1354,6 +1910,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         ...(importArgs.model?.trim() ? { model: importArgs.model.trim() } : {}),
         sourceModel: summary.launch?.model?.trim() || null,
         sourceReasoningEffort: summary.launch?.reasoningEffort?.trim() || null,
+        ...(summary.launch?.permissionMode ? { sourcePermissionMode: summary.launch.permissionMode } : {}),
+        ...(importArgs.permissionCeiling ? { permissionCeiling: importArgs.permissionCeiling } : {}),
         // The chat resumes from its account's home, and the importer reads the
         // source transcript from the home it was discovered in. A session from
         // an account home defaults to that account, not ADE's own default.
@@ -1361,6 +1919,10 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
           ? { instanceId: requestedAccount?.id ?? sourceConfigHome?.instanceId }
           : {}),
         ...(sourceConfigHome?.dir ? { configHome: sourceConfigHome.dir } : {}),
+        ...(summary.createdAt != null ? { sourceCreatedAt: summary.createdAt } : {}),
+        // For Claude this is only when the file last changed, which a copy or a
+        // title written later moves: the importer reads the dates inside.
+        ...(summary.updatedAt != null && provider !== "claude" ? { sourceLastActivityAt: summary.updatedAt } : {}),
       });
       // A fork import binds the chat to a provider id that did not exist when
       // the user picked the row; both ids have to be marked, or the fork lists
@@ -1480,7 +2042,19 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // chose. Normalized once so a blank string arriving over IPC counts as "no
     // explicit mode" for both decisions rather than discarding the discovered
     // triple and then falling back to defaults anyway.
-    const requestedPermissionMode = importArgs.permissionMode?.trim() || null;
+    const askedPermissionMode = importArgs.permissionMode?.trim() || null;
+    // A CLI started with no mode uses its own settings, which DAEX does not see,
+    // so an agent with less than full access always names one.
+    const ceiling = importArgs.permissionCeiling;
+    const requestedPermissionMode = ceiling && ceiling !== "full-auto"
+      ? clampGenericPermissionMode(askedPermissionMode ?? summary.launch?.permissionMode?.trim() ?? "full-auto", ceiling)
+      : askedPermissionMode;
+    const droidPermissionCeiling = provider === "droid" && ceiling
+      ? clampCliNativePermissionModes({ droidPermissionMode: "auto-high" }, ceiling).droidPermissionMode ?? null
+      : null;
+    if (droidPermissionCeiling === "read-only") {
+      throw new Error("Droid opens a saved session in its own mode, so an agent with plan-only access can't open it in a terminal. Import it as a chat.");
+    }
     const preserveDiscoveredCodexPermissions = provider === "codex" && requestedPermissionMode == null;
     const overrides: LaunchOverrides = {
       model: importArgs.model?.trim() || summary.launch?.model?.trim() || null,
@@ -1490,9 +2064,11 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       fastMode: typeof importArgs.fastMode === "boolean"
         ? importArgs.fastMode
         : summary.launch?.fastMode ?? summary.launch?.codexFastMode ?? null,
+      // Pi records no mode, and its launch reads "none" as read-only. The
+      // person's own Pi settings are what the session ran with.
       permissionMode: (requestedPermissionMode
         || summary.launch?.permissionMode?.trim()
-        || null) as TerminalResumeMetadata["launch"]["permissionMode"],
+        || (provider === "pi" ? "config-toml" : null)) as TerminalResumeMetadata["launch"]["permissionMode"],
       codexApprovalPolicy: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexApprovalPolicy ?? null
         : null,
@@ -1502,6 +2078,7 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       codexConfigSource: preserveDiscoveredCodexPermissions
         ? summary.launch?.codexConfigSource ?? null
         : null,
+      ...(droidPermissionCeiling ? { droidPermissionCeiling } : {}),
     };
     const metadata = metadataForImport({
       provider,
@@ -1548,14 +2125,20 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
     // shape that is genuinely a shell script rather than a command, so take the
     // platform-aware structured launch when one exists and recover argv from the
     // canonical line otherwise.
-    const structuredResumeLaunch = resumeOverrides
+    const structuredLaunch = resumeOverrides
       ? buildTrackedCliResumeLaunchCommand(metadata, resumeOverrides, { platform: process.platform })
-      : null;
-    const launchFields = structuredResumeLaunch?.command
+      : provider === "droid"
+        ? buildTrackedCliResumeLaunchCommand(
+            { ...metadata, targetId: launchTargetId },
+            overrides,
+            { platform: process.platform, fork: true },
+          )
+        : null;
+    const launchFields = structuredLaunch?.command
       ? {
-          command: structuredResumeLaunch.command,
-          args: structuredResumeLaunch.args,
-          ...(structuredResumeLaunch.env ? { env: structuredResumeLaunch.env } : {}),
+          command: structuredLaunch.command,
+          args: structuredLaunch.args,
+          ...(structuredLaunch.env ? { env: structuredLaunch.env } : {}),
         }
       : directShellLaunchForCommandLine(startupCommand);
     // A preset or API-key home is only usable with the environment that goes
@@ -1599,9 +2182,8 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
       resumeMetadata: metadata,
       ...launchFields,
       ...(Object.keys(launchEnv).length ? { env: launchEnv } : {}),
-      // A resumed Droid's settings, as data: the PTY host adds DAEX's MCP
-      // servers to them. A copy (`droid --fork`) writes none.
-      ...(structuredResumeLaunch?.droidSettings ? { droidSettings: structuredResumeLaunch.droidSettings } : {}),
+      // Droid's settings, as data: the PTY host adds DAEX's MCP servers to them.
+      ...(structuredLaunch?.droidSettings ? { droidSettings: structuredLaunch.droidSettings } : {}),
     };
 
     const created = await args.ptyService.create(ptyArgs);

@@ -105,6 +105,7 @@ export type TerminalToolType =
   | "claude-orchestrated"
   | "codex-orchestrated"
   | "opencode-orchestrated"
+  | "t3-chat"
   | "codex-chat"
   | "claude-chat"
   | "opencode-chat"
@@ -258,6 +259,12 @@ export type TerminalResumeTargetKind = "session" | "thread";
 export type TerminalResumeLaunchConfig = {
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
+  /**
+   * The highest mode a Droid session that an agent imported may run in. Droid
+   * opens a saved session in the mode saved with it, so each start sends this.
+   * A mode picked later replaces it.
+   */
+  droidPermissionCeiling?: AgentChatDroidPermissionMode | null;
   musePermissionMode?: AgentChatMusePermissionMode | null;
 
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
@@ -562,6 +569,20 @@ export type TerminalSessionSummary = {
    */
   launchedBySessionId?: string;
   spawnKind?: AgentChatSpawnKind;
+  /**
+   * Host-computed count of settled same-lane nested subagents (including
+   * grandchildren flattened to this root parent) when a compact session list
+   * omits settled nested subagents (`excludeSettledSubagents: true`). Absent on
+   * older hosts or when 0.
+   */
+  settledSubagentCount?: number;
+  /**
+   * True when this settled parent row was pulled into a capped Work page only
+   * to keep an active/in-page subagent nested (`rescueTruncatedSubagentParents`).
+   * Excluded from keyset cursor calculation so "Show older settled" resumes
+   * from the true page boundary rather than skipping intermediate history.
+   */
+  rescuedSubagentParent?: boolean;
   /** The chat's side chat (`shared/sideChat.ts`), while it has one. Drives the session card's side-chat mark. */
   sideChatSessionId?: string;
   /** How far that side chat is behind the chat (`AgentChatSessionSummary.sideChatTurnsBehind`). */
@@ -595,6 +616,16 @@ export type TerminalSessionSummary = {
   parentIdentityKey?: string | null;
   /** The scout whose chat started this one (`parentIdentityKey` is then `cto`); absent for a project's CTO. */
   parentBotId?: string | null;
+  /**
+   * What the chat itself is, when it is not a Work chat: a CTO's or scout's
+   * chat (`identityKey`, and `botId` for a scout) or a side chat. A terminal
+   * such a chat opened carries its chat's. A session list leaves these rows
+   * out; a read by id still answers, so it carries this and the reader can tell
+   * (`isHiddenFromWork`). Absent on every Work row.
+   */
+  identityKey?: string | null;
+  botId?: string | null;
+  sideChatParentSessionId?: string | null;
   /** Cursor Cloud agent id when this chat is a live view of a cloud agent. */
   cursorCloudAgentId?: string | null;
   /**
@@ -683,6 +714,26 @@ export function isTerminalSessionDone(
 ): boolean {
   return Boolean(row.settledAt) || Boolean(row.archivedAt)
     || row.status === "completed" || row.status === "failed" || row.status === "disposed";
+}
+
+/** Whose a hidden row is; see the same fields on `TerminalSessionSummary`. */
+export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+
+/** The marker a chat gives its row (and its terminals' rows): null for a Work chat. */
+export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
+  if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
+  return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
+}
+
+/**
+ * A chat with a place of its own, never a Work row: a CTO's or scout's chat
+ * (its own page) or a side chat (inside its main chat). Also a terminal one of
+ * them opened, which may be an open tab but is never a row.
+ */
+export function isHiddenFromWork(
+  row: { identityKey?: string | null; sideChatParentSessionId?: string | null },
+): boolean {
+  return Boolean(row.identityKey || row.sideChatParentSessionId);
 }
 
 /**
@@ -1212,9 +1263,24 @@ export type ChatTerminalPreviewResult = {
   capturedAt: string;
 };
 
+/**
+ * The session id of a `TerminalSessionChangedEvent` that names no session: ADE
+ * Web hears only that a machine's sessions changed, not which. No session has
+ * it, so a listener reads the machine's list instead of that session.
+ */
+export const SESSIONS_INVALIDATED_SESSION_ID = "__ade_web_invalidation__";
+
 export type TerminalSessionChangedEvent = {
+  /** A session, or `SESSIONS_INVALIDATED_SESSION_ID`. */
   sessionId: string;
   reason: "meta-updated" | "deleted" | "created";
+};
+
+export type SettledSessionCursor = {
+  settledAt: string;
+  lastActivityAt?: string | null;
+  startedAt: string;
+  id: string;
 };
 
 export type ListSessionsArgs = {
@@ -1244,6 +1310,27 @@ export type ListSessionsArgs = {
    * were settled. Older brains ignore it and return the plain newest page.
    */
   settledLimit?: number;
+  /**
+   * Exclude settled same-lane nested subagents of non-archived parent chats
+   * from the settled slice (stamping `settledSubagentCount` on each returned
+   * root parent instead). Ignored when `laneId` or `chatSessionId` is set, and
+   * ignored by older brains.
+   */
+  excludeSettledSubagents?: boolean;
+  /**
+   * Return only settled rows (used for progressive "Load older settled" paging
+   * without re-reading unsettled rows).
+   */
+  settledOnly?: boolean;
+  /**
+   * Keyset cursor for older settled rows, strictly older in settled recency
+   * order `(settled_at desc, coalesce(last_output_at, started_at) desc, started_at desc, id desc)`.
+   */
+  settledBefore?: SettledSessionCursor;
+  /** Browse the whole Work roster independently of the activity-ranked first
+   * page. An empty object starts at the newest creation. The last wire row
+   * supplies the exclusive cursor, even if the client already has that row. */
+  workPage?: { before?: { startedAt: string; id: string } };
 };
 
 /**

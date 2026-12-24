@@ -4,16 +4,14 @@ import UIKit
 
 private let prDetailLog = Logger(subsystem: "com.ade.ios", category: "PrDetail")
 
+/// One PR's page. This outer view hears every sync publish and does no more
+/// than collect what the page draws (`PrDetailInputs`); the page itself is
+/// drawn again only when that, or the PR's own data, changed.
 struct PrDetailView: View {
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duoLayout
-  @Environment(\.scenePhase) private var scenePhase
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   let prId: String
   let transitionNamespace: Namespace.ID?
-  let requestedRepoOwner: String?
-  let requestedRepoName: String?
   let availableLanes: [LaneSummary]
   /// The lane another machine holds for this PR, when the focused machine has
   /// no PR row for it. Its namespaced lane id sends every lane call there.
@@ -26,10 +24,14 @@ struct PrDetailView: View {
   /// pane) rather than pushed: the phone layout at the pane's width, with no
   /// toolbar of its own (the pane sits in the chat's navigation stack, whose
   /// toolbar is the chat's). Its title and ⋯ go to the pane's header row.
-  var embedded = false
+  let embedded: Bool
   /// Embedded only: the host's own control beside the ⋯ in the pane header
   /// (the chat's PR watch).
-  var embeddedHeaderAccessory: AnyView?
+  let embeddedHeaderAccessory: AnyView?
+  let onTabChange: ((PrDetailTab) -> Void)?
+
+  @StateObject private var data: PrDetailData
+  @StateObject private var place: PrDetailPlace
 
   init(
     prId: String,
@@ -41,82 +43,114 @@ struct PrDetailView: View {
     remoteLaneLink: PrRemoteLaneLink? = nil,
     machineContext: PrMachineContext = .single,
     onRemoteLinksChanged: (@MainActor () async -> Void)? = nil,
+    surface: PrDetailPlace.Surface = .page,
     embedded: Bool = false,
-    embeddedHeaderAccessory: AnyView? = nil
+    embeddedHeaderAccessory: AnyView? = nil,
+    onTabChange: ((PrDetailTab) -> Void)? = nil
   ) {
     self.prId = prId
     self.transitionNamespace = transitionNamespace
-    self.requestedRepoOwner = requestedRepoOwner
-    self.requestedRepoName = requestedRepoName
     self.availableLanes = availableLanes
     self.remoteLaneLink = remoteLaneLink
     self.machineContext = machineContext
     self.onRemoteLinksChanged = onRemoteLinksChanged
     self.embedded = embedded
     self.embeddedHeaderAccessory = embeddedHeaderAccessory
-    _selectedTab = State(initialValue: initialTab)
+    self.onTabChange = onTabChange
+    _data = StateObject(wrappedValue: PrDetailData.opening(
+      prId: prId,
+      requestedRepoOwner: requestedRepoOwner,
+      requestedRepoName: requestedRepoName,
+      sync: SyncMenuSafePublisher.shared.service
+    ))
+    _place = StateObject(wrappedValue: PrDetailPlace.opening(
+      prId: prId,
+      surface: surface,
+      tab: initialTab,
+      scope: SyncMenuSafePublisher.shared.service.screenScope
+    ))
   }
 
-  @State private var pr: PullRequestListItem?
-  @State private var githubItem: GitHubPrListItem?
-  @State private var snapshot: PullRequestSnapshot?
-  @State private var reviewThreads: [PrReviewThread] = []
-  @State private var actionRuns: [PrActionRun] = []
-  @State private var activityEvents: [PrActivityEvent] = []
-  @State private var deployments: [PrDeployment] = []
-  @State private var capabilities: PrActionCapabilities?
-  @State private var unavailableDetailParts: [String] = []
-  @State private var selectedTab: PrDetailTab = .overview
+  @State private var steady = SteadyViewHolder<PrDetailPage>()
+
+  var body: some View {
+    steady(PrDetailPage(
+      inputs: PrDetailInputs(
+        sync: syncService,
+        data: data,
+        availableLanes: availableLanes,
+        remoteLaneLink: remoteLaneLink,
+        machineContext: machineContext,
+        embedded: embedded
+      ),
+      syncService: syncService,
+      data: data,
+      place: place,
+      onRemoteLinksChanged: onRemoteLinksChanged,
+      embeddedHeaderAccessory: embeddedHeaderAccessory
+    ))
+    .onChange(of: place.tab) { _, tab in onTabChange?(tab) }
+  }
+}
+
+private struct PrDetailPage: View, Equatable {
+  @Environment(\.duoLayout) private var duoLayout
+  let inputs: PrDetailInputs
+  /// Not observed: what `body` reads from it is in `inputs`.
+  let syncService: SyncService
+  @ObservedObject var data: PrDetailData
+  @ObservedObject var place: PrDetailPlace
+  let onRemoteLinksChanged: (@MainActor () async -> Void)?
+  let embeddedHeaderAccessory: AnyView?
+
+  nonisolated static func == (lhs: PrDetailPage, rhs: PrDetailPage) -> Bool {
+    // The accessory is another screen's view and cannot be compared.
+    lhs.inputs == rhs.inputs && lhs.embeddedHeaderAccessory == nil && rhs.embeddedHeaderAccessory == nil
+  }
+
+  private var prId: String { data.prId }
+  private var availableLanes: [LaneSummary] { inputs.availableLanes }
+  private var remoteLaneLink: PrRemoteLaneLink? { inputs.remoteLaneLink }
+  private var machineContext: PrMachineContext { inputs.machineContext }
+  private var embedded: Bool { inputs.embedded }
+
+  private var pr: PullRequestListItem? { data.pr }
+  private var githubItem: GitHubPrListItem? { data.githubItem }
+  private var snapshot: PullRequestSnapshot? { data.shownSnapshot }
+  private var reviewThreads: [PrReviewThread] { data.reviewThreads }
+  private var actionRuns: [PrActionRun] { data.actionRuns }
+  private var deployments: [PrDeployment] { data.deployments }
+  private var capabilities: PrActionCapabilities? { data.capabilities }
+  private var unavailableDetailParts: [String] { data.unavailableDetailParts }
+  private var errorMessage: String? { data.errorMessage }
+  private var cleanedDescription: String { data.cleanedDescription }
+  private var digest: PrConversationDigest { data.digest }
+  private var threadsById: [String: PrReviewThread] { data.threadsById }
+  private var hasLoadedLiveSidecars: Bool { data.hasLoadedLiveSidecars }
+  private var hasAttemptedInitialLoad: Bool { data.hasAttemptedInitialLoad }
+  private var isRefreshingSnapshot: Bool { data.isRefreshingSnapshot }
+  /// A `reload` is running (see `isAwaitingPrSnapshot`).
+  private var detailLoadInFlight: Bool { data.loadsInFlight > 0 }
+
   @State private var mergeMethod: PrMergeMethodOption = .squash
-  @State private var reviewerInput = ""
-  @State private var commentInput = ""
-  @State private var errorMessage: String?
   /// GitHub rate limited: the brain shows what it read last (`watchGitHubRateLimitNotice`).
   @State private var githubRateLimitNotice: String?
   @State private var cleanupChoice: PrCleanupChoice = .archive
   @State private var cleanupConfirmationPresented = false
-  @State private var filesWorkspaceId: String?
   @State private var laneLinkItem: GitHubPrListItem?
   @State private var autoMapRequest: PrAutoMapRequest?
-  @State private var editorSheet: PrDetailEditorSheet?
   /// Closing a PR from the actions sheet asks first, matching desktop. The
   /// inline merge rail has its own two-tap confirm; this covers the other entry
   /// point, which used to fire the moment the row was tapped.
   @State private var closeConfirmationPresented = false
-  /// Raised while the actions sheet is still dismissing. Presenting the dialog
-  /// in the same pass as the sheet teardown is the case SwiftUI drops on the
-  /// floor, which would leave this path with no way to close a PR at all.
-  @State private var hasLoadedLiveSidecars = false
-  @State private var hasAttemptedInitialLoad = false
-  @State private var hasSeededFromWarmCache = false
-  /// Fallback list item synthesized from the GitHub item + snapshot when the
-  /// PR has no lane-PR row. Cached so `currentPr` stops allocating per access.
-  @State private var synthesizedPr: PullRequestListItem?
-  /// The description with bot blocks and HTML comments removed.
-  @State private var cleanedDescription = ""
-  /// The Overview history (open threads, pushes, bot digests, people, events),
-  /// rebuilt once per data change, never inside `body`.
-  @State private var digest: PrConversationDigest = .empty
-  @State private var threadsById: [String: PrReviewThread] = [:]
   @State private var toast: ADEToastMessage?
-  /// Merged PRs on archived lanes are left out of the bounded snapshot
-  /// hydration; the host sends their snapshot on request, once per visit.
-  @State private var didRequestSnapshotOnDemand = false
-  @State private var isRefreshingSnapshot = false
   @State private var mergeAnywayConfirmationPresented = false
   @State private var stackMergeConfirmationPresented = false
   /// Field diagnostics: this screen's open-to-ready timings.
   @State private var openTiming = ScreenOpenTiming()
-  /// A `reload` is running (see `isAwaitingPrSnapshot`).
-  @State private var detailLoadInFlight = false
   /// On screen rather than covered by a pushed page: the live checks poll
   /// only runs while someone can see it.
   @State private var isOnScreen = false
-  /// Tracks the initial `prsRemoteRevision` seen when this view mounted and
-  /// the last revision successfully applied, so a `prs_updated` webhook even
-  /// during the first startup load forces a newer request (`minRemoteRevision`).
-  @State private var initialPrsRemoteRevision: Int?
-  @State private var lastObservedPrsRemoteRevision = -1
 
   /// How often checks are re-read while CI runs and the PR is on screen. A
   /// read is two GitHub calls on the host; CI that is still running after
@@ -124,11 +158,6 @@ struct PrDetailView: View {
   private static let liveChecksInterval: Duration = .seconds(15)
   private static let liveChecksSlowInterval: Duration = .seconds(60)
   private static let liveChecksSlowAfter: Duration = .seconds(600)
-
-  /// How long a warm detail cache entry is considered fresh. Within this window
-  /// a PR projection bump renders from cache without re-firing the cold sidecar
-  /// fan-out. The pull-to-refresh and explicit retry paths bypass this.
-  private static let detailFreshnessWindow: TimeInterval = 25
 
   // MARK: - Durable per-control busy keys
   //
@@ -146,16 +175,27 @@ struct PrDetailView: View {
   }
   private var isDetailBusy: Bool { detailBusyLabel != nil }
 
-  private var prsStatus: SyncDomainStatus {
-    syncService.status(for: .prs)
-  }
-
+  /// The computer can be asked now.
   private var isLive: Bool {
     syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
+  /// The computer as the page shows it: a re-dial on return to the app draws
+  /// and enables nothing differently.
+  private var showsLive: Bool { inputs.showsLive }
+
   private var canRunPrActions: Bool {
-    isLive && !isDetailBusy && hasActionablePrId
+    showsLive && !isDetailBusy && hasActionablePrId
+  }
+
+  /// The computer of the PR's lane while it is off. As on desktop, merging and
+  /// what runs on the lane then wait for it; the rest of GitHub does not.
+  private var offlineMachineName: String? {
+    currentPr.laneId.isEmpty ? nil : inputs.offlineMachineName
+  }
+
+  private var canRunLaneActions: Bool {
+    canRunPrActions && offlineMachineName == nil
   }
 
   private var canOpenCurrentPrInGitHub: Bool {
@@ -165,6 +205,7 @@ struct PrDetailView: View {
 
   private var canUpdateCurrentPrMetadata: Bool {
     canRunPrActions && (capabilities?.canUpdateDescription ?? true)
+      && (routedGitHubCoordinates == nil || snapshot?.detail != nil)
   }
 
   private var shouldShowCloseAction: Bool {
@@ -191,36 +232,44 @@ struct PrDetailView: View {
     canRunPrActions && shouldShowReopenAction
   }
 
-  private var routedPrNumber: Int? {
-    routedGitHubCoordinates?.githubPrNumber ?? Self.prNumber(fromRouteId: prId)
-  }
+  private var routedPrNumber: Int? { data.routedPrNumber }
 
   private var routedGitHubCoordinates: (repoOwner: String, repoName: String, githubPrNumber: Int)? {
-    prGitHubCoordinates(fromRouteId: prId)
+    data.routedGitHubCoordinates
   }
 
-  private var requestedRepoScope: PrDetailRouteScope? {
-    PrDetailRouteScope(
-      repoOwner: requestedRepoOwner ?? routedGitHubCoordinates?.repoOwner,
-      repoName: requestedRepoName ?? routedGitHubCoordinates?.repoName
-    )
+  private var requestedRepoScope: PrDetailRouteScope? { data.requestedRepoScope }
+
+  private var hasPrDetailData: Bool { data.hasPrDetailData }
+
+  private var hasRedirectedRepository: Bool { data.hasRedirectedRepository }
+
+  /// A link that is coming back after a return to the app counts as up: a PR
+  /// that is not verified yet must not be offered for a merge meanwhile.
+  private var waitingForRouteVerification: Bool {
+    data.isWaitingForRouteVerification(syncService, link: syncService.presentedConnectionState)
   }
 
-  private var hasPrDetailData: Bool {
-    pr != nil || githubItem != nil || snapshot != nil
+  private var routedRepository: String? {
+    guard let coords = routedGitHubCoordinates else { return nil }
+    if let githubItem, hasPrDetailData { return "\(githubItem.repoOwner)/\(githubItem.repoName)" }
+    return "\(coords.repoOwner)/\(coords.repoName)"
   }
 
   /// The id every PR mutation is sent with, or nil when this screen cannot name
   /// a PR to act on at all.
   ///
   /// A PR that ADE holds no local row for still has one: the host resolves the
-  /// synthetic `gh:owner/repo#number` form straight to the GitHub API. Merge,
+  /// synthetic `gh:owner/repo#number` form for the project's repository. Merge,
   /// close, reopen, comment, labels, reviewers and re-run are all plain GitHub
   /// calls, so a local lane link is not a precondition for any of them.
   private var actionablePrId: String? {
+    guard !waitingForRouteVerification, !hasRedirectedRepository else { return nil }
     if let pr { return pr.id }
+    if routedGitHubCoordinates != nil {
+      return hasPrDetailData && belongsToProject ? prId : nil
+    }
     if let linked = githubItem?.linkedPrId { return linked }
-    if routedGitHubCoordinates != nil { return prId }
     if let githubItem,
       !githubItem.repoOwner.isEmpty,
       !githubItem.repoName.isEmpty,
@@ -239,14 +288,21 @@ struct PrDetailView: View {
     actionablePrId != nil
   }
 
+  /// What is missing can still arrive: a read is running, or the computer is
+  /// being dialed (a launch), and the read starts when it answers.
+  private var isLoadingMissingParts: Bool {
+    !hasAttemptedInitialLoad || isRefreshingSnapshot || detailLoadInFlight
+      || inputs.isConnecting || (showsLive && !data.hasAttemptedLiveLoad)
+  }
+
   /// A load that can still bring this PR's detail/description is running.
   private var isAwaitingPrDetail: Bool {
-    snapshot?.detail == nil && (!hasAttemptedInitialLoad || isRefreshingSnapshot || detailLoadInFlight)
+    snapshot?.detail == nil && isLoadingMissingParts
   }
 
   /// A load that can still bring this PR's merge status is running.
   private var isAwaitingPrStatus: Bool {
-    snapshot?.status == nil && (!hasAttemptedInitialLoad || isRefreshingSnapshot || detailLoadInFlight)
+    snapshot?.status == nil && isLoadingMissingParts
   }
 
   /// The merge state comes from `snapshot?.status` only. A partial snapshot
@@ -262,19 +318,19 @@ struct PrDetailView: View {
       hasDetail: snapshot?.detail != nil,
       cleanedDescription: cleanedDescription,
       isLoading: isAwaitingPrDetail,
-      isLive: isLive,
+      isLive: showsLive,
       unavailableParts: unavailableDetailParts,
       errorMessage: errorMessage
     )
   }
 
   private var filesLoading: Bool {
-    (snapshot?.files.isEmpty ?? true) && (!hasAttemptedInitialLoad || isRefreshingSnapshot || detailLoadInFlight)
+    (snapshot?.files.isEmpty ?? true) && isLoadingMissingParts
   }
 
   private var filesUnavailableMessage: String? {
     guard (snapshot?.files.isEmpty ?? true), !filesLoading else { return nil }
-    if !isLive {
+    if !showsLive {
       return (snapshot?.detail == nil || currentPr.additions > 0 || currentPr.deletions > 0)
         ? "Connect to your computer to load changed files."
         : nil
@@ -289,12 +345,12 @@ struct PrDetailView: View {
   }
 
   private var checksLoading: Bool {
-    (snapshot?.checks.isEmpty ?? true) && (!hasAttemptedInitialLoad || isRefreshingSnapshot || detailLoadInFlight)
+    (snapshot?.checks.isEmpty ?? true) && isLoadingMissingParts
   }
 
   private var checksUnavailableMessage: String? {
     guard (snapshot?.checks.isEmpty ?? true), !checksLoading else { return nil }
-    if !isLive {
+    if !showsLive {
       return (snapshot == nil || (snapshot?.status == nil && snapshot?.detail == nil))
         ? "Connect to your computer to load checks."
         : nil
@@ -312,18 +368,19 @@ struct PrDetailView: View {
   }
 
   private var isLoadingActivity: Bool {
-    digest.items.isEmpty && digest.openThreads.isEmpty && (!hasAttemptedInitialLoad || detailLoadInFlight)
+    digest.items.isEmpty && digest.openThreads.isEmpty && isLoadingMissingParts
   }
 
   private var isAwaitingInitialPrDetail: Bool {
-    !hasAttemptedInitialLoad && !hasPrDetailData
+    isLoadingMissingParts && !hasPrDetailData
   }
 
   private var isPrDetailUnavailable: Bool {
-    hasAttemptedInitialLoad && !hasPrDetailData
+    !isLoadingMissingParts && !hasPrDetailData
   }
 
   private var unavailablePrLabel: String {
+    if let routedRepository, let routedPrNumber { return "\(routedRepository) #\(routedPrNumber)" }
     if let routedPrNumber {
       return "#\(routedPrNumber)"
     }
@@ -338,103 +395,9 @@ struct PrDetailView: View {
   }
 
   private var currentPr: PullRequestListItem {
-    if let pr { return pr }
-    // Cold path: the placeholder is only built before the first
-    // `recomputeDerivedModels()` runs.
-    var fallback = synthesizedPr ?? Self.synthesizePlaceholderPr(
-      prId: prId,
-      routedPrNumber: routedPrNumber,
-      requestedRepoOwner: requestedRepoScope?.repoOwner,
-      requestedRepoName: requestedRepoScope?.repoName,
-      githubItem: githubItem,
-      snapshot: snapshot
-    )
-    // No PR row here, but another machine holds this PR's lane: lane calls
-    // made with its namespaced id go to that machine.
-    if let remoteLaneLink, fallback.laneId.isEmpty {
-      fallback.laneId = remoteLaneLink.laneId
-      fallback.laneName = remoteLaneLink.laneName
-    }
-    return fallback
+    data.shownPr(remoteLaneLink: remoteLaneLink, waitingForRouteVerification: waitingForRouteVerification)
   }
 
-  private static func synthesizePlaceholderPr(
-    prId: String,
-    routedPrNumber: Int?,
-    requestedRepoOwner: String?,
-    requestedRepoName: String?,
-    githubItem: GitHubPrListItem?,
-    snapshot: PullRequestSnapshot?
-  ) -> PullRequestListItem {
-    let detail = snapshot?.detail
-    let status = snapshot?.status
-    let filesPopulated = snapshot?.hasPopulatedArrayPart("files") == true
-    let files = snapshot?.files ?? []
-    let additions = filesPopulated ? files.reduce(0) { $0 + $1.additions } : (githubItem?.additions ?? 0)
-    let deletions = filesPopulated ? files.reduce(0) { $0 + $1.deletions } : (githubItem?.deletions ?? 0)
-    return PullRequestListItem(
-      id: prId,
-      laneId: "",
-      laneName: nil,
-      projectId: "",
-      repoOwner: githubItem?.repoOwner ?? requestedRepoOwner ?? "",
-      repoName: githubItem?.repoName ?? requestedRepoName ?? "",
-      githubPrNumber: githubItem?.githubPrNumber ?? routedPrNumber ?? 0,
-      githubUrl: githubItem?.githubUrl ?? "",
-      title: githubItem?.title ?? routedPrNumber.map { "Pull request #\($0)" } ?? "Pull request",
-      state:
-        detail?.isDraft == true || githubItem?.isDraft == true
-          ? "draft"
-          : (githubItem?.state ?? status?.state ?? "open"),
-      baseBranch: githubItem?.baseBranch ?? "",
-      headBranch: githubItem?.headBranch ?? "",
-      checksStatus: status?.checksStatus ?? "none",
-      reviewStatus: status?.reviewStatus ?? "none",
-      additions: additions,
-      deletions: deletions,
-      lastSyncedAt: nil,
-      createdAt: githubItem?.createdAt ?? "",
-      updatedAt: githubItem?.updatedAt ?? "",
-      adeKind: githubItem?.adeKind,
-      linkedGroupId: githubItem?.linkedGroupId,
-      linkedGroupType: nil,
-      linkedGroupName: nil,
-      linkedGroupPosition: nil,
-      linkedGroupCount: 0,
-      workflowDisplayState: githubItem?.workflowDisplayState,
-      cleanupState: githubItem?.cleanupState,
-      stack: githubItem?.stack,
-      checksReason: status?.checksReason,
-      checksMissingRequired: status?.checksMissingRequired
-    )
-  }
-
-  /// Rebuilds every render-path-expensive derived model. Call after any
-  /// mutation of `pr` / `githubItem` / `snapshot` / `activityEvents`.
-  @MainActor
-  private func recomputeDerivedModels() {
-    synthesizedPr = pr == nil
-      ? Self.synthesizePlaceholderPr(
-          prId: prId,
-          routedPrNumber: routedPrNumber,
-          requestedRepoOwner: requestedRepoScope?.repoOwner,
-          requestedRepoName: requestedRepoScope?.repoName,
-          githubItem: githubItem,
-          snapshot: snapshot
-        )
-      : nil
-    let cleaned = prCleanBody(snapshot?.detail?.body)
-    cleanedDescription = cleaned.body
-    let inputs = prDigestInputs(
-      pr: currentPr,
-      snapshot: snapshot,
-      reviewThreads: reviewThreads,
-      activity: activityEvents,
-      bodySections: cleaned.sections
-    )
-    digest = buildPrConversationDigest(commits: inputs.commits, entries: inputs.entries, story: inputs.story)
-    threadsById = Dictionary(reviewThreads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-  }
   private var actionAvailability: PrActionAvailability {
     PrActionAvailability(prState: snapshot?.status?.state ?? currentPr.state)
   }
@@ -468,16 +431,25 @@ struct PrDetailView: View {
   }
 
 
+  // The coordinate endpoint returns a GitHub item even for other projects.
+  // Its default "repo" scope alone does not authorize mutations or lane links.
+  private var belongsToProject: Bool {
+    guard githubItem?.scope != "external" else { return false }
+    guard routedGitHubCoordinates != nil else { return true }
+    guard let repo = syncService.cachedGitHubPullRequestSnapshot()?.repo else { return false }
+    return requestedRepoScope?.matches(owner: repo.owner, name: repo.name) == true
+  }
+
   private var canAutoMapCurrentPr: Bool {
-    isLive && !isDetailBusy && syncService.supportsRemoteAction("prs.createLaneFromPrBranch")
-      && githubItem?.scope != "external"
+    showsLive && !isDetailBusy && syncService.supportsRemoteAction("prs.createLaneFromPrBranch")
+      && belongsToProject && hasActionablePrId
       && !currentPr.repoOwner.isEmpty && !currentPr.repoName.isEmpty
       && currentPr.githubPrNumber > 0
   }
 
   private var canMapCurrentPr: Bool {
-    isLive && !isDetailBusy && githubItem != nil
-      && githubItem?.scope != "external"
+    showsLive && !isDetailBusy && githubItem != nil
+      && belongsToProject && hasActionablePrId
       && syncService.supportsRemoteAction("prs.linkToLane")
   }
 
@@ -518,21 +490,21 @@ struct PrDetailView: View {
     .onDisappear { isOnScreen = false }
     // Live checks: re-read only the checks while some are still running. The
     // key goes nil (and the loop stops) when CI settles, the PR closes, the
-    // app leaves the foreground, the screen is covered, or the link drops.
-    .task(id: liveChecksPollKey) {
-      guard liveChecksPollKey != nil else { return }
+    // screen is covered, or the link drops.
+    .activeTabTask(id: liveChecksPollKey, inForegroundOnly: true) { _ in
       await pollChecksWhileRunning()
     }
-    .task(id: isLive && isOnScreen) {
-      guard isLive, isOnScreen else {
+    .activeTabTask(id: rateLimitWatchKey) { _ in
+      guard showsLive else {
         githubRateLimitNotice = nil
         return
       }
+      guard isOnScreen else { return }
       await watchGitHubRateLimitNotice(syncService) { githubRateLimitNotice = $0 }
     }
     // Reactions and comment edits need to know which account is "you". The
     // PRs list learns it; a PR opened straight from a link asks once.
-    .task(id: isLive) {
+    .activeTabTask(id: isLive) { isLive in
       guard isLive, syncService.githubWriteLogin == nil,
         syncService.supportsPullRequestReactions || syncService.supportsPullRequestCommentEdit
       else { return }
@@ -551,15 +523,13 @@ struct PrDetailView: View {
     }
     .adeAnalyticsScreen(.pullRequestDetail)
     .adeToast($toast)
-    // `isLive` is in the key so a reconnect reads the detail again.
-    .task(id: "\(syncService.prsProjectionRevision):\(syncService.prsRemoteRevision):\(isLive)") {
-      // Seed from the warm cache first so the first frame has content and, when
-      // the entry is fresh, the sidecar fan-out below is skipped.
-      seedFromWarmCacheIfNeeded()
+    // `isLive` is in the key so a reconnect reads the detail again. Behind
+    // another tab nothing is read; coming back is one more key.
+    .activeTabTask(id: "\(syncService.prsProjectionRevision):\(syncService.prsRemoteRevision):\(isLive)") { _ in
       #if DEBUG
       // `duo-work-pr` fixture: the seeded cache is all there is; no host to
       // reload from, and a reload would replace it with "unavailable".
-      if WorkRootPreviewFixture.active != nil, hasSeededFromWarmCache, hasPrDetailData { return }
+      if WorkRootPreviewFixture.active != nil, data.seededFromWarmCache, hasPrDetailData { return }
       #endif
       // A real `prs_updated` webhook while this detail is mounted bypasses the
       // 25s freshness window (after a brief 250ms burst coalesce) so check
@@ -569,12 +539,12 @@ struct PrDetailView: View {
       // applies, so a webhook during startup or an interrupted reload still
       // requires a newer request (`minRemoteRevision`).
       let currentRemoteRev = syncService.prsRemoteRevision
-      if initialPrsRemoteRevision == nil {
-        initialPrsRemoteRevision = currentRemoteRev
+      if data.initialPrsRemoteRevision == nil {
+        data.initialPrsRemoteRevision = currentRemoteRev
       }
-      let baselineRev = lastObservedPrsRemoteRevision >= 0
-        ? lastObservedPrsRemoteRevision
-        : (initialPrsRemoteRevision ?? currentRemoteRev)
+      let baselineRev = data.lastObservedPrsRemoteRevision >= 0
+        ? data.lastObservedPrsRemoteRevision
+        : (data.initialPrsRemoteRevision ?? currentRemoteRev)
       let remoteWebhookArrived = currentRemoteRev != baselineRev
       if remoteWebhookArrived {
         try? await Task.sleep(for: .milliseconds(250))
@@ -583,18 +553,20 @@ struct PrDetailView: View {
       let needLiveSidecars = remoteWebhookArrived
         || !hasLoadedLiveSidecars
         || snapshot?.detail == nil
-        || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
+        || !syncService.prDetailWarmEntryIsFresh(for: prId, within: PrDetailData.detailFreshnessWindow)
       let didApply = await reload(
         includeLiveSidecars: needLiveSidecars,
         minRemoteRevision: remoteWebhookArrived ? currentRemoteRev : nil
       )
       guard !Task.isCancelled else { return }
       if !remoteWebhookArrived || didApply {
-        lastObservedPrsRemoteRevision = currentRemoteRev
+        data.lastObservedPrsRemoteRevision = currentRemoteRev
       }
     }
     .modifier(PrDetailPresentations(view: self))
   }
+
+  private var rateLimitWatchKey: String { "\(showsLive):\(isOnScreen)" }
 
   /// The detail inside a pane: its title and ⋯ go to the pane's header row.
   private var embeddedDetail: some View {
@@ -625,7 +597,7 @@ struct PrDetailView: View {
   /// The sheets and confirmations both layouts present. A modifier so the
   /// body's type stays small enough to type-check quickly.
   fileprivate struct PrDetailPresentations: ViewModifier {
-    let view: PrDetailView
+    let view: PrDetailPage
 
     func body(content: Content) -> some View {
       view.presentations(content)
@@ -674,16 +646,15 @@ struct PrDetailView: View {
       .presentationDragIndicator(.hidden)
       .presentationBackground(.clear)
     }
-    .confirmationDialog(closeConfirmationTitle, isPresented: $closeConfirmationPresented, titleVisibility: .visible) {
+    .alert(closeConfirmationTitle, isPresented: $closeConfirmationPresented) {
       Button("Close pull request", role: .destructive) { closeCurrentPr() }
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(closeConfirmationMessage)
     }
-    .confirmationDialog(
+    .alert(
       cleanupChoice == .archive ? "Archive this lane?" : "Delete the lane and its branch?",
-      isPresented: $cleanupConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $cleanupConfirmationPresented
     ) {
       Button(cleanupChoice == .archive ? "Archive lane" : "Delete lane and branch", role: .destructive) {
         Task { await performCleanup() }
@@ -694,10 +665,9 @@ struct PrDetailView: View {
         ? "The lane leaves the Lanes list. Its chats stay in history."
         : "Deletes the lane's worktree, its local branch and \(currentPr.headBranch.isEmpty ? "the remote branch" : currentPr.headBranch) on GitHub.")
     }
-    .confirmationDialog(
+    .alert(
       stackMergeCount > 1 ? "Merge \(stackMergeCount) stacked PRs?" : "Merge this stacked PR?",
-      isPresented: $stackMergeConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $stackMergeConfirmationPresented
     ) {
       ForEach(PrMergeMethodOption.allCases) { method in
         Button(method.title) {
@@ -711,7 +681,7 @@ struct PrDetailView: View {
         ? "GitHub merges the \(stackMergeCount) open PRs up to #\(currentPr.githubPrNumber) together, or none of them. It checks the branch rules during the merge."
         : "This is the bottom open PR of the stack. GitHub checks the branch rules during the merge.")
     }
-    .confirmationDialog("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented, titleVisibility: .visible) {
+    .alert("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented) {
       ForEach(PrMergeMethodOption.allCases) { method in
         Button(nextStep.mergeAnyway.bypass ? "\(method.title), bypassing rules" : method.title, role: .destructive) {
           mergeMethod = method
@@ -726,63 +696,60 @@ struct PrDetailView: View {
         ? "\(skipText) GitHub bypasses rules only for the bottom PR, so \(Brand.name) merges the \(stackMergeCount) PRs one at a time from the bottom."
         : skipText)
     }
-    .sheet(item: $editorSheet) { sheet in
+    .sheet(item: $place.editor) { sheet in
       editorSheetView(sheet)
     }
   }
 
   @ViewBuilder
   private func editorSheetView(_ sheet: PrDetailEditorSheet) -> some View {
+    let draft = place.editorDraft
+    let error = place.editorError
     switch sheet {
     case .title(let title):
-      PrSingleLineEditSheet(title: "Edit title", fieldTitle: "Title", initialValue: title, submitTitle: "Save") { value in
-        runPrAction("Updating PR title", success: "Title updated") {
-          try await syncService.updatePullRequestTitle(prId: effectivePrId, title: value)
-        } onSuccess: { editorSheet = nil }
+      PrSingleLineEditSheet(title: "Edit title", fieldTitle: "Title", initialValue: draft ?? title, error: error, submitTitle: "Save") { value in
+        saveEdit(sheet, text: value, label: "Updating PR title", success: "Title updated", show: { $0.title = value }) {
+          try await syncService.updatePullRequestTitle(prId: $0, title: value)
+        }
       }
       .presentationDetents([.medium])
     case .body(let body):
-      PrMultilineEditSheet(title: "Edit description", sectionTitle: "Description", initialValue: body, submitTitle: "Save") { value in
-        runPrAction("Updating PR description", success: "Description updated") {
-          try await syncService.updatePullRequestBody(prId: effectivePrId, body: value)
-        } onSuccess: { editorSheet = nil }
+      PrMultilineEditSheet(title: "Edit description", sectionTitle: "Description", initialValue: draft ?? body, error: error, submitTitle: "Save") { value in
+        saveEdit(sheet, text: value, label: "Updating PR description", success: "Description updated", show: { $0.body = value }) {
+          try await syncService.updatePullRequestBody(prId: $0, body: value)
+        }
       }
     case .labels(let labels):
-      PrSingleLineEditSheet(title: "Labels", fieldTitle: "Comma-separated labels", initialValue: labels, submitTitle: "Save") { value in
+      PrSingleLineEditSheet(title: "Labels", fieldTitle: "Comma-separated labels", initialValue: draft ?? labels, error: error, submitTitle: "Save") { value in
         let labels = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        runPrAction("Updating labels", success: "Labels updated") {
-          try await syncService.setPullRequestLabels(prId: effectivePrId, labels: labels)
-        } onSuccess: { editorSheet = nil }
+        setLabels(labels, sheet: sheet, text: value)
       }
       .presentationDetents([.medium])
     case .reviewers:
-      PrSingleLineEditSheet(title: "Request review", fieldTitle: "GitHub logins, comma-separated", initialValue: "", submitTitle: "Request") { value in
-        reviewerInput = value
-        requestReviewers()
-        editorSheet = nil
+      PrSingleLineEditSheet(title: "Request review", fieldTitle: "GitHub logins, comma-separated", initialValue: draft ?? "", error: error, submitTitle: "Request") { value in
+        place.editor = nil
+        requestReviewers(value) { giveBack(sheet, text: value, error: $0) }
       }
       .presentationDetents([.medium])
     case .comment:
-      PrMultilineEditSheet(title: "Comment", sectionTitle: "Comment on the PR", initialValue: "", submitTitle: "Post") { value in
-        commentInput = value
-        submitComment()
-        editorSheet = nil
+      PrMultilineEditSheet(title: "Comment", sectionTitle: "Comment on the PR", initialValue: draft ?? "", error: error, submitTitle: "Post") { value in
+        place.editor = nil
+        submitComment(value) { giveBack(sheet, text: value, error: $0) }
       }
       .presentationDetents([.medium, .large])
     case .editComment(let githubId, let source, let body):
-      PrMultilineEditSheet(title: "Edit comment", sectionTitle: "Comment", initialValue: body, submitTitle: "Save") { value in
+      PrMultilineEditSheet(title: "Edit comment", sectionTitle: "Comment", initialValue: draft ?? body, error: error, submitTitle: "Save") { value in
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        runPrAction("Saving comment", success: "Comment updated") {
-          try await syncService.updatePullRequestComment(prId: effectivePrId, commentId: githubId, body: trimmed, source: source)
-        } onSuccess: { editorSheet = nil }
+        saveEdit(sheet, text: value, label: "Saving comment", success: "Comment updated", show: { $0.comments[githubId] = trimmed }) {
+          try await syncService.updatePullRequestComment(prId: $0, commentId: githubId, body: trimmed, source: source)
+        }
       }
       .presentationDetents([.medium, .large])
     case .review:
-      PrSubmitReviewSheet { event, body in
-        runPrAction("Submitting review", success: "Review submitted") {
-          try await syncService.submitPullRequestReview(prId: effectivePrId, event: event.rawValue, body: body)
-        } onSuccess: { editorSheet = nil }
+      PrSubmitReviewSheet(initialEvent: place.editorReviewEvent, initialBody: draft ?? "", error: error) { event, body in
+        place.editor = nil
+        submitReview(event, body) { giveBack(sheet, text: body ?? "", event: event, error: $0) }
       }
       .presentationDetents([.medium, .large])
     }
@@ -806,13 +773,16 @@ struct PrDetailView: View {
     let step = nextStep
     let canDraft = canRunPrActions && syncService.supportsRemoteAction("prs.setDraft")
     let canAutoMerge = canRunPrActions && syncService.supportsRemoteAction("prs.setAutoMerge")
+      if let offlineMachineName {
+        Section { Text(prMachineOfflineMessage(offlineMachineName)) }
+      }
       if isOpen {
         Section {
-          Button { editorSheet = .comment } label: { Label("Comment", systemImage: "text.bubble") }
+          Button { place.edit(.comment) } label: { Label("Comment", systemImage: "text.bubble") }
             .disabled(!canRunPrActions || !canAddComment)
-          Button { editorSheet = .review } label: { Label("Review…", systemImage: "checkmark.bubble") }
+          Button { place.edit(.review) } label: { Label("Review…", systemImage: "checkmark.bubble") }
             .disabled(!canRunPrActions)
-          Button { editorSheet = .reviewers } label: { Label("Request review…", systemImage: "person.badge.plus") }
+          Button { place.edit(.reviewers) } label: { Label("Request review…", systemImage: "person.badge.plus") }
             .disabled(!canRunPrActions)
         }
         Section {
@@ -841,7 +811,7 @@ struct PrDetailView: View {
             } label: {
               Label(step.mergeAnyway.bypass ? "Bypass rules and merge…" : "Merge anyway…", systemImage: "arrow.triangle.merge")
             }
-            .disabled(!canRunPrActions)
+            .disabled(!canRunLaneActions)
           }
           if canRerunChecks {
             Button { rerunChecks() } label: { Label("Re-run checks", systemImage: "arrow.clockwise") }
@@ -849,7 +819,7 @@ struct PrDetailView: View {
           }
           if !currentPr.laneId.isEmpty {
             Button { triggerRebase() } label: { Label("Rebase lane", systemImage: "arrow.triangle.2.circlepath") }
-              .disabled(!canRunPrActions)
+              .disabled(!canRunLaneActions)
           }
         }
       }
@@ -869,17 +839,17 @@ struct PrDetailView: View {
               cleanupChoice = .archive
               cleanupConfirmationPresented = true
             } label: { Label("Archive lane…", systemImage: "archivebox") }
-            .disabled(!canRunPrActions)
+            .disabled(!canRunLaneActions)
           }
         }
       }
       Section {
-        Button { editorSheet = .title(currentPr.title) } label: { Label("Edit title", systemImage: "pencil") }
+        Button { place.edit(.title(currentPr.title)) } label: { Label("Edit title", systemImage: "pencil") }
           .disabled(!canUpdateCurrentPrMetadata)
-        Button { editorSheet = .body(snapshot?.detail?.body ?? "") } label: { Label("Edit description", systemImage: "text.alignleft") }
+        Button { place.edit(.body(snapshot?.detail?.body ?? "")) } label: { Label("Edit description", systemImage: "text.alignleft") }
           .disabled(!canUpdateCurrentPrMetadata)
         Button {
-          editorSheet = .labels(snapshot?.detail?.labels.map(\.name).joined(separator: ", ") ?? "")
+          place.edit(.labels(snapshot?.detail?.labels.map(\.name).joined(separator: ", ") ?? ""))
         } label: { Label("Labels…", systemImage: "tag") }
           .disabled(!canUpdateCurrentPrMetadata)
       }
@@ -994,11 +964,12 @@ struct PrDetailView: View {
     switch action {
     case .readyForReview: return canRunPrActions && syncService.supportsRemoteAction("prs.setDraft")
     case .enableAutoMerge, .disableAutoMerge: return canRunPrActions && syncService.supportsRemoteAction("prs.setAutoMerge")
-    case .updateBranch: return canRunPrActions && !currentPr.laneId.isEmpty
+    case .updateBranch: return canRunLaneActions && !currentPr.laneId.isEmpty
+    case .resolveConflicts: return offlineMachineName == nil
     case .rerunChecks: return canRerunChecks
     case .merge: return canRunPrActions && (capabilities?.canMerge ?? actionAvailability.mergeEnabled)
     case .reopen: return canRunPrActions && shouldShowReopenAction
-    case .deleteBranch: return !currentPr.laneId.isEmpty
+    case .deleteBranch: return !currentPr.laneId.isEmpty && !waitingForRouteVerification && offlineMachineName == nil
     default: return true
     }
   }
@@ -1028,10 +999,10 @@ struct PrDetailView: View {
     case .updateBranch: triggerRebase()
     case .resolveConflicts:
       if currentPr.laneId.isEmpty { openGitHub(urlString: "\(currentPr.githubUrl)/conflicts") } else { triggerRebase() }
-    case .fixChecks: selectedTab = .checks
+    case .fixChecks: place.tab = .checks
     case .rerunChecks: rerunChecks()
-    case .addressFeedback, .fixThreads: selectedTab = .overview
-    case .requestReview: editorSheet = .reviewers
+    case .addressFeedback, .fixThreads: place.tab = .overview
+    case .requestReview: place.edit(.reviewers)
     }
   }
 
@@ -1047,12 +1018,6 @@ struct PrDetailView: View {
   }
 
   // MARK: - Data loading
-
-  private static func prNumber(fromRouteId routeId: String) -> Int? {
-    let prefix = "github-pr-number:"
-    guard routeId.hasPrefix(prefix) else { return nil }
-    return Int(routeId.dropFirst(prefix.count))
-  }
 
   private func resolvedGitHubCoordinates(
     pr: PullRequestListItem?,
@@ -1081,7 +1046,7 @@ struct PrDetailView: View {
   /// `unavailableDetailParts` instead of turning errors into silent empty lists.
   @MainActor
   private func loadLegacyRowBasedDetail(sidecarPrId: String, snapshotPrId: String?) async -> Bool {
-    let previous = snapshot
+    let previous = data.snapshot
     final class CancellationBox: @unchecked Sendable {
       private let lock = NSLock()
       private var handlers: [() -> Void] = []
@@ -1256,38 +1221,50 @@ struct PrDetailView: View {
         commits: nextCommits,
         populatedArrayParts: populatedParts
       )
-      if let nextReviewThreads { reviewThreads = nextReviewThreads }
-      if let nextActionRuns { actionRuns = nextActionRuns }
-      if let nextActivityEvents { activityEvents = nextActivityEvents }
-      if let nextDeployments { deployments = nextDeployments }
-      if let nextCapabilities { capabilities = nextCapabilities }
+      if let nextReviewThreads { data.reviewThreads = nextReviewThreads }
+      if let nextActionRuns { data.actionRuns = nextActionRuns }
+      if let nextActivityEvents { data.activityEvents = nextActivityEvents }
+      if let nextDeployments { data.deployments = nextDeployments }
+      if let nextCapabilities { data.capabilities = nextCapabilities }
       if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
-        snapshot = merged
+        data.snapshot = merged
+        data.derive()
         if let snapshotPrId {
           await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
           guard !Task.isCancelled else { return false }
         }
       }
-      unavailableDetailParts = unavailable
+      data.unavailableDetailParts = unavailable
       return succeededPrimaryParts > 0 || merged.detail != nil
     } onCancel: {
       cancelBox.cancelAll()
     }
   }
 
+  /// `afterChange`: something was just saved on GitHub, so an answer asked for
+  /// before now is too old and a new one is asked for.
   @MainActor
   @discardableResult
   private func reload(
     refreshRemote: Bool = false,
     includeLiveSidecars: Bool? = nil,
-    minRemoteRevision: Int? = nil
+    minRemoteRevision: Int? = nil,
+    afterChange: Bool = false
   ) async -> Bool {
-    detailLoadInFlight = true
-    defer { detailLoadInFlight = false }
+    data.loadsInFlight += 1
+    defer { data.loadsInFlight -= 1 }
+    let startedLive = isLive
     let requestedPrNumber = routedPrNumber
     let routeCoordinates = routedGitHubCoordinates
-    let shouldFetchLiveSidecars = isLive && (includeLiveSidecars ?? (refreshRemote || requestedPrNumber != nil))
+    // A refresh the person asked for waits for a link that is coming back.
+    let shouldFetchLiveSidecars = (refreshRemote ? showsLive : isLive)
+      && (includeLiveSidecars ?? (refreshRemote || requestedPrNumber != nil))
     var liveLoadSucceeded = false
+    var verifiedGitHubId: String?
+    let earlierReads = data.readsStarted
+    defer {
+      if afterChange, !liveLoadSucceeded { data.refuseReads(upTo: earlierReads) }
+    }
 
     do {
       var refreshError: Error?
@@ -1305,6 +1282,7 @@ struct PrDetailView: View {
         }
       }
       let listItems = try await syncService.fetchPullRequestListItems()
+      guard !Task.isCancelled else { return false }
       var fallbackGitHubItem: GitHubPrListItem? = githubItem
       if shouldFetchLiveSidecars && requestedPrNumber != nil && routeCoordinates == nil {
         if fallbackGitHubItem == nil {
@@ -1312,7 +1290,7 @@ struct PrDetailView: View {
         }
       }
 
-      pr = prDetailRouteListItem(
+      let linkedRow = prDetailRouteListItem(
         from: listItems,
         prId: prId,
         requestedPrNumber: requestedPrNumber,
@@ -1320,12 +1298,23 @@ struct PrDetailView: View {
         requestedRepoOwner: requestedRepoScope?.repoOwner,
         requestedRepoName: requestedRepoScope?.repoName
       )
-      let snapshotPrId = pr?.id ?? (requestedPrNumber == nil ? prId : nil)
+      // A row already drawn stays drawn while the route is verified: it can
+      // act on nothing until then (`actionablePrId`), and taking it away moved
+      // the page's lane line out and back on every connect.
+      let awaitsVerification = data.isWaitingForRouteVerification(syncService)
+      let shownRow = hasRedirectedRepository || (awaitsVerification && pr == nil) ? nil : linkedRow
+      let snapshotPrId = linkedRow?.id ?? (requestedPrNumber == nil ? prId : nil)
 
-      if let snapshotPrId {
+      if let snapshotPrId, shownRow != nil || routeCoordinates == nil {
         let localSnapshot = try await syncService.fetchPullRequestSnapshot(prId: snapshotPrId)
-        snapshot = prMergeLocalPullRequestSnapshot(local: localSnapshot, current: snapshot)
+        guard !Task.isCancelled else { return false }
+        let merged = prMergeLocalPullRequestSnapshot(local: localSnapshot, current: data.snapshot)
+        if data.snapshot != merged { data.snapshot = merged }
       }
+      if data.pr != shownRow { data.pr = shownRow }
+      if shownRow != nil, githubItem != nil { data.githubItem = nil }
+      // The saved copy is drawn now, not after the network's answer.
+      data.derive()
 
       // Fall back to the repo-scoped GitHub snapshot when the PR isn't in the
       // lane-PR list. This keeps the hero card from collapsing into
@@ -1335,9 +1324,8 @@ struct PrDetailView: View {
         if fallbackGitHubItem == nil {
           fallbackGitHubItem = await fetchGitHubFallbackItem(requestedPrNumber: requestedPrNumber)
         }
-        githubItem = fallbackGitHubItem
-      } else if pr != nil {
-        githubItem = nil
+        data.githubItem = fallbackGitHubItem
+        data.derive()
       }
 
       let coords = resolvedGitHubCoordinates(
@@ -1345,7 +1333,9 @@ struct PrDetailView: View {
         githubItem: githubItem ?? fallbackGitHubItem,
         routeCoordinates: routeCoordinates
       )
-      let sidecarPrId = snapshotPrId ?? githubItem?.linkedPrId ?? prId
+      // Only a row checked against the requested repository can replace a
+      // coordinate route. A cached link can belong to a different project.
+      let sidecarPrId = snapshotPrId ?? (routeCoordinates == nil ? githubItem?.linkedPrId : nil) ?? prId
 
       if shouldFetchLiveSidecars {
         if let coords, syncService.supportsRemoteAction("prs.getMobileGithubDetail") {
@@ -1353,13 +1343,13 @@ struct PrDetailView: View {
           // description, files, commits, status, checks, reviews, comments,
           // review threads, action runs, and activity even when the host's
           // `pull_request_snapshots` row is missing or only holds partial checks.
-          let deploymentsTask: Task<Result<[PrDeployment], Error>, Never>? = (pr != nil && syncService.supportsRemoteAction("prs.getDeployments"))
+          let deploymentsTask: Task<Result<[PrDeployment], Error>, Never>? = (linkedRow != nil && syncService.supportsRemoteAction("prs.getDeployments"))
             ? Task<Result<[PrDeployment], Error>, Never> {
               do { return .success(try await syncService.fetchPullRequestDeployments(prId: sidecarPrId)) }
               catch { return .failure(error) }
             }
             : nil
-          let capabilitiesTask: Task<Result<PrActionCapabilities?, Error>, Never>? = pr != nil
+          let capabilitiesTask: Task<Result<PrActionCapabilities?, Error>, Never>? = linkedRow != nil
             ? Task<Result<PrActionCapabilities?, Error>, Never> {
               do { return .success(try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId]) }
               catch { return .failure(error) }
@@ -1370,48 +1360,64 @@ struct PrDetailView: View {
             capabilitiesTask?.cancel()
           }
 
+          let read = data.startRead()
           let mobileDetail = try await syncService.fetchPrMobileGithubDetail(
             repoOwner: coords.repoOwner,
             repoName: coords.repoName,
             githubPrNumber: coords.githubPrNumber,
-            minRemoteRevision: minRemoteRevision
+            // No running request can have this revision, so none is joined.
+            minRemoteRevision: afterChange ? .max : minRemoteRevision
           )
           guard !Task.isCancelled else { return false }
+          guard data.isNewestAnswer(read) else { return data.showsAnswer(after: read) }
           let unavailable = Set(mobileDetail.unavailableParts)
           let merged = prMergeMobileGithubSnapshot(
             incoming: mobileDetail.snapshot,
-            previous: snapshot,
+            previous: data.snapshot,
             unavailableParts: mobileDetail.unavailableParts
           )
-          if pr == nil {
-            githubItem = mobileDetail.item
+          verifiedGitHubId = prSyntheticGitHubId(for: mobileDetail.item)
+          if routeCoordinates != nil {
+            data.pr = data.matchesRoute(mobileDetail.item) ? linkedRow : nil
           }
-          snapshot = merged
+          if pr == nil {
+            var item = mobileDetail.item
+            if githubItem?.scope == "external" { item.scope = "external" }
+            data.githubItem = item
+          } else {
+            data.githubItem = nil
+          }
+          data.snapshot = merged
           if !unavailable.contains("review_threads") {
-            reviewThreads = mobileDetail.reviewThreads
+            data.reviewThreads = mobileDetail.reviewThreads
           }
           if !unavailable.contains("action_runs") {
-            actionRuns = mobileDetail.actionRuns
+            data.actionRuns = mobileDetail.actionRuns
           }
           if !unavailable.contains("activity") {
-            activityEvents = mobileDetail.activity
+            data.activityEvents = mobileDetail.activity
           }
-          unavailableDetailParts = mobileDetail.unavailableParts
+          data.unavailableDetailParts = mobileDetail.unavailableParts
+          data.derive()
 
-          if let snapshotPrId {
+          if let snapshotPrId, !hasRedirectedRepository {
             await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
           }
-          if let deploymentsTask {
+          if hasRedirectedRepository {
+            data.deployments = []
+            data.capabilities = nil
+          }
+          if let deploymentsTask, pr != nil {
             switch await deploymentsTask.value {
-            case .success(let freshDeployments): deployments = freshDeployments
+            case .success(let freshDeployments): data.deployments = freshDeployments
             case .failure(let error):
               prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
             }
           }
-          if let capabilitiesTask {
+          if let capabilitiesTask, pr != nil {
             switch await capabilitiesTask.value {
             case .success(let freshCapabilities):
-              if let freshCapabilities { capabilities = freshCapabilities }
+              if let freshCapabilities { data.capabilities = freshCapabilities }
             case .failure(let error):
               prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -1420,41 +1426,45 @@ struct PrDetailView: View {
         } else {
           // Legacy host without `prs.getMobileGithubDetail`: fetch row-based
           // detail, files, status/checks/reviews/comments, commits and sidecars.
-          if let snapshotPrId, !refreshRemote, !didRequestSnapshotOnDemand,
+          if let snapshotPrId, !refreshRemote, !data.didRequestSnapshotOnDemand,
             snapshot == nil || snapshot?.detail == nil || snapshot?.files.isEmpty == true
           {
-            didRequestSnapshotOnDemand = true
-            isRefreshingSnapshot = true
-            defer { isRefreshingSnapshot = false }
+            data.didRequestSnapshotOnDemand = true
+            data.isRefreshingSnapshot = true
+            defer { data.isRefreshingSnapshot = false }
             if (try? await syncService.refreshPullRequestSnapshots(prId: snapshotPrId)) != nil,
               let fresh = try await syncService.fetchPullRequestSnapshot(prId: snapshotPrId)
             {
-              snapshot = prMergeLocalPullRequestSnapshot(local: fresh, current: snapshot)
+              data.snapshot = prMergeLocalPullRequestSnapshot(local: fresh, current: data.snapshot)
+              data.derive()
             }
           }
           liveLoadSucceeded = await loadLegacyRowBasedDetail(sidecarPrId: sidecarPrId, snapshotPrId: snapshotPrId)
         }
-      } else if !isLive {
-        unavailableDetailParts = []
+      } else if !showsLive {
+        if !data.unavailableDetailParts.isEmpty { data.unavailableDetailParts = [] }
       }
-      errorMessage = refreshError?.localizedDescription
+      let refreshFailure = refreshError?.localizedDescription
+      if data.errorMessage != refreshFailure { data.errorMessage = refreshFailure }
     } catch is CancellationError {
       return false
     } catch {
-      errorMessage = error.localizedDescription
+      guard !Task.isCancelled else { return false }
+      data.errorMessage = error.localizedDescription
     }
 
     guard !Task.isCancelled else { return false }
-    recomputeDerivedModels()
+    data.derive()
 
     if liveLoadSucceeded {
-      hasLoadedLiveSidecars = true
+      if !hasLoadedLiveSidecars { data.hasLoadedLiveSidecars = true }
       // Persist a warm entry once a live load settles so re-opening the PR
       // (or re-entering the tab) renders immediately while the freshness gate
       // decides whether to refetch.
-      storeWarmCache()
+      syncService.storePrDetailWarmEntry(data.warmEntry(verifiedGitHubId: verifiedGitHubId), for: prId)
     }
-    hasAttemptedInitialLoad = true
+    if startedLive, !data.hasAttemptedLiveLoad { data.hasAttemptedLiveLoad = true }
+    if !hasAttemptedInitialLoad { data.hasAttemptedInitialLoad = true }
     return liveLoadSucceeded
   }
 
@@ -1472,7 +1482,7 @@ struct PrDetailView: View {
   /// PR in the same view starts its own loop.
   private var liveChecksPollKey: String? {
     let state = displayedState
-    guard isLive, isOnScreen, scenePhase == .active,
+    guard isLive, isOnScreen,
       state == "open" || state == "draft",
       hasAttemptedInitialLoad, checksAreRunning,
       liveChecksTarget != nil
@@ -1530,11 +1540,12 @@ struct PrDetailView: View {
       // A slow or dropped read: keep what is shown and try on the next tick.
       return
     }
-    guard !Task.isCancelled, requestedPrId == effectivePrId, var current = snapshot else { return }
+    guard !Task.isCancelled, requestedPrId == effectivePrId, var current = data.snapshot else { return }
     guard current.checks != fresh else { return }
     let wasRunning = checksAreRunning
     current.checks = fresh
-    snapshot = current
+    data.snapshot = current
+    data.derive()
     if wasRunning && !checksAreRunning {
       // Settling clears the poll key, which cancels this task: the reload
       // runs on its own so it is not cancelled with it.
@@ -1542,79 +1553,10 @@ struct PrDetailView: View {
     }
   }
 
-  /// Seed local detail state from the service warm cache on first appearance so
-  /// the screen renders immediately instead of flashing the skeleton while the
-  /// `.task` reload runs. Only seeds once per view lifetime, before any fresh
-  /// load has populated state.
-  @MainActor
-  private func seedFromWarmCacheIfNeeded() {
-    guard !hasSeededFromWarmCache, !hasPrDetailData else { return }
-    hasSeededFromWarmCache = true
-    if let entry = syncService.prDetailWarmEntry(for: prId),
-       prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope) {
-      pr = entry.pr
-      githubItem = entry.githubItem
-      snapshot = entry.snapshot
-      reviewThreads = entry.reviewThreads
-      actionRuns = entry.actionRuns
-      activityEvents = entry.activityEvents
-      deployments = entry.deployments
-      capabilities = entry.capabilities
-      unavailableDetailParts = entry.unavailableParts
-      // Treat the cache as a successful prior load so the UI shows content (not
-      // the skeleton/unavailable states) while the background refresh runs.
-      hasAttemptedInitialLoad = true
-      // Only suppress the cold sidecar fan-out when the cached entry is still
-      // FRESH and complete (has a real detail and no unavailable parts). A stale
-      // or partial entry seeds the visuals for an instant render but leaves
-      // `hasLoadedLiveSidecars == false`, so `.task` performs a full refresh.
-      if entry.snapshot?.detail != nil,
-        entry.unavailableParts.isEmpty,
-        syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
-      {
-        hasLoadedLiveSidecars = true
-      }
-      recomputeDerivedModels()
-      return
-    }
-    // Cold open fallback: seed title, state, author, branches, and diff stats
-    // from the cached GitHub PR list so frame 0 renders real metadata instead
-    // of a blank skeleton while `prs.getMobileGithubDetail` is in flight.
-    if let cachedItem = syncService.cachedGitHubPrItem(
-      prId: prId,
-      repoOwner: requestedRepoScope?.repoOwner,
-      repoName: requestedRepoScope?.repoName,
-      prNumber: routedPrNumber
-    ) {
-      githubItem = cachedItem
-      recomputeDerivedModels()
-    }
-  }
-
-  /// Snapshot the current fully-loaded detail state into the service warm cache.
-  @MainActor
-  private func storeWarmCache() {
-    syncService.storePrDetailWarmEntry(
-      PrDetailWarmEntry(
-        pr: pr,
-        githubItem: githubItem,
-        snapshot: snapshot,
-        reviewThreads: reviewThreads,
-        actionRuns: actionRuns,
-        activityEvents: activityEvents,
-        deployments: deployments,
-        capabilities: capabilities,
-        unavailableParts: unavailableDetailParts,
-        loadedAt: Date()
-      ),
-      for: prId
-    )
-  }
-
   @MainActor
   private func retryPrDetailLoad() async {
-    hasAttemptedInitialLoad = false
-    errorMessage = nil
+    data.hasAttemptedInitialLoad = false
+    data.errorMessage = nil
     await reload(refreshRemote: true)
   }
 
@@ -1648,11 +1590,13 @@ struct PrDetailView: View {
     success: String? = nil,
     action: @escaping () async throws -> Void,
     successText: (@MainActor () -> String?)? = nil,
-    onSuccess: @escaping @MainActor () -> Void = {}
+    onSuccess: @escaping @MainActor () -> Void = {},
+    onRead: @escaping @MainActor (_ readBack: Bool) -> Void = { _ in },
+    onFailure: @escaping @MainActor (_ message: String) -> Void = { _ in }
   ) {
+    guard let actionablePrId else { return }
     let service = syncService
     let key = detailActionKey
-    let actionablePrId = effectivePrId
     service.runDurablePrAction(
       key: key,
       label: label,
@@ -1664,11 +1608,12 @@ struct PrDetailView: View {
       },
       onSuccess: {
         onSuccess()
-        Task { await reload(includeLiveSidecars: true) }
+        Task { onRead(await reload(includeLiveSidecars: true, afterChange: true)) }
         ADEHaptics.success()
         toast = ADEToastMessage(text: successText?() ?? success ?? "\(label) done")
       },
       onFailure: { error in
+        onFailure(error.localizedDescription)
         Task { await reload(includeLiveSidecars: true) }
         ADEHaptics.error()
         toast = ADEToastMessage(text: error.localizedDescription, kind: .failure)
@@ -1676,11 +1621,76 @@ struct PrDetailView: View {
     )
   }
 
+  /// Draws an edit and closes its sheet at once, then saves it. The edit stays
+  /// drawn until the read after the save has GitHub's copy. A save that fails
+  /// takes it back and opens the sheet again with what was typed.
+  private func saveEdit(
+    _ sheet: PrDetailEditorSheet,
+    text: String,
+    label: String,
+    success: String,
+    show: (inout PrDetailEdits) -> Void,
+    save: @escaping (_ prId: String) async throws -> Void
+  ) {
+    guard let actionablePrId else { return }
+    let data = data
+    place.editor = nil
+    let saved = data.show(show)
+    runPrAction(
+      label,
+      success: success,
+      action: { try await save(actionablePrId) },
+      onRead: { readBack in
+        guard data.settle(saved, readBack: readBack), let snapshot = data.snapshot, let row = data.pr?.id else { return }
+        Task { await syncService.savePullRequestSnapshotCache(prId: row, snapshot: snapshot) }
+      },
+      onFailure: { message in
+        data.drop(saved)
+        giveBack(sheet, text: text, error: message)
+      }
+    )
+  }
+
+  /// The place that is current when a save ends: the page can have been closed
+  /// and opened again since.
+  private func giveBack(_ sheet: PrDetailEditorSheet, text: String, event: PrReviewEventOption = .comment, error: String) {
+    PrDetailPlace.opening(prId: prId, surface: place.surface, tab: place.tab, scope: syncService.screenScope)
+      .giveBack(sheet, text: text, event: event, error: error)
+  }
+
+  /// The same for text typed on the page itself. It goes under anything typed
+  /// since.
+  private func giveBack(
+    _ text: String,
+    to draft: ReferenceWritableKeyPath<PrPagePlace, String>,
+    separator: String = "\n\n"
+  ) {
+    let page = PrDetailPlace.opening(prId: prId, surface: place.surface, tab: place.tab, scope: syncService.screenScope).page
+    let typed = page[keyPath: draft]
+    guard !typed.contains(text) else { return }
+    page[keyPath: draft] = typed.isEmpty ? text : typed + separator + text
+  }
+
+  private func setLabels(_ names: [String], sheet: PrDetailEditorSheet, text: String) {
+    let known = snapshot?.detail?.labels ?? []
+    let labels = names.map { name in
+      known.first { $0.name.caseInsensitiveCompare(name) == .orderedSame } ?? PrLabel(name: name, color: "ededed", description: nil)
+    }
+    saveEdit(sheet, text: text, label: "Updating labels", success: "Labels updated", show: { $0.labels = labels }) {
+      try await syncService.setPullRequestLabels(prId: $0, labels: names)
+    }
+  }
+
   private func mergeCurrentPr(
     bypassRules: Bool = false,
     commitTitle: String? = nil,
     commitBody: String? = nil
   ) {
+    // The computer can go off while a confirmation is open.
+    if let offlineMachineName {
+      toast = ADEToastMessage(text: "\(offlineMachineName) is offline", kind: .failure)
+      return
+    }
     // Stale-head guard: pass the SHA the status was computed against so GitHub
     // rejects (409) if the head advanced while the sheet was open.
     let expectedHeadSha = snapshot?.status?.headSha
@@ -1763,8 +1773,8 @@ struct PrDetailView: View {
     syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
   }
 
-  private func requestReviewers() {
-    let reviewers = reviewerInput
+  private func requestReviewers(_ logins: String, onFailure: @escaping @MainActor (String) -> Void) {
+    let reviewers = logins
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
@@ -1775,7 +1785,7 @@ struct PrDetailView: View {
       "Requesting reviewers",
       success: "Review requested",
       action: { try await syncService.requestReviewers(prId: effectivePrId, reviewers: reviewers) },
-      onSuccess: { reviewerInput = "" }
+      onFailure: onFailure
     )
   }
 
@@ -1783,15 +1793,24 @@ struct PrDetailView: View {
     runPrAction("Re-running checks", success: "Checks re-running") { try await syncService.rerunPullRequestChecks(prId: effectivePrId) }
   }
 
-  private func submitComment() {
-    let trimmed = commentInput.trimmingCharacters(in: .whitespacesAndNewlines)
+  private func submitComment(_ text: String, onFailure: @escaping @MainActor (String) -> Void) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
 
     runPrAction(
       "Posting comment",
       success: "Comment posted",
       action: { try await syncService.addPullRequestComment(prId: effectivePrId, body: trimmed) },
-      onSuccess: { commentInput = "" }
+      onFailure: onFailure
+    )
+  }
+
+  private func submitReview(_ event: PrReviewEventOption, _ body: String?, onFailure: @escaping @MainActor (String) -> Void) {
+    runPrAction(
+      "Submitting review",
+      success: "Review submitted",
+      action: { try await syncService.submitPullRequestReview(prId: effectivePrId, event: event.rawValue, body: body) },
+      onFailure: onFailure
     )
   }
 
@@ -1848,27 +1867,22 @@ struct PrDetailView: View {
     }
 
     do {
-      let workspaceId: String
-      if let filesWorkspaceId {
-        workspaceId = filesWorkspaceId
-      } else {
-        let workspaces = try await syncService.listWorkspaces()
-        guard let workspace = workspaces.first(where: { $0.laneId == laneId }) else {
-          toast = ADEToastMessage(text: "No Files workspace for this lane yet.", kind: .info)
-          return
-        }
-        filesWorkspaceId = workspace.id
-        workspaceId = workspace.id
+      // The database knows the lane's workspace, so Files opens at once and
+      // reads the file itself. Only an unknown lane asks the computer first.
+      var workspace = await syncService.cachedFilesWorkspaces().first { $0.laneId == laneId }
+      if workspace == nil {
+        workspace = try await syncService.listWorkspaces().first { $0.laneId == laneId }
       }
-
+      guard let workspace else {
+        toast = ADEToastMessage(text: "No Files workspace for this lane yet.", kind: .info)
+        return
+      }
       syncService.requestedFilesNavigation = FilesNavigationRequest(
-        workspaceId: workspaceId,
+        workspaceId: workspace.id,
         laneId: laneId,
         relativePath: file.filename
       )
-      toast = ADEToastMessage(text: "Opening \(prFileName(file.filename)) in Files", kind: .info)
     } catch {
-      filesWorkspaceId = nil
       ADEHaptics.error()
       toast = ADEToastMessage(text: error.localizedDescription, kind: .failure)
     }
@@ -1888,9 +1902,10 @@ struct PrDetailView: View {
     PrDuoDetail(
       model: duoModel,
       actions: duoActions,
-      tab: $selectedTab,
+      tab: $place.tab,
       mergeMethod: $mergeMethod,
       context: context,
+      place: place.page,
       header: {
         PrFlatDetailHeader(
           createdAt: githubItem?.createdAt ?? currentPr.createdAt,
@@ -1912,7 +1927,8 @@ struct PrDetailView: View {
           state: context == .pane ? displayedState : nil,
           additions: currentPr.additions,
           deletions: currentPr.deletions,
-          compact: context == .pane
+          compact: context == .pane,
+          machineIsOffline: offlineMachineName != nil
         )
       },
       overflow: { moreMenuItems }
@@ -1922,9 +1938,9 @@ struct PrDetailView: View {
   private var detailPhase: PrDuoPhase {
     if isAwaitingInitialPrDetail { return .loading }
     if isPrDetailUnavailable {
-      return .unavailable(isLive
-        ? "\(Brand.name) could not find \(unavailablePrLabel). Refresh the PR list and try again."
-        : "Reconnect to your computer to load \(unavailablePrLabel).")
+      guard showsLive else { return .unavailable("Reconnect to your computer to load \(unavailablePrLabel).") }
+      let failure = "\(Brand.name) could not load \(unavailablePrLabel)."
+      return .unavailable(errorMessage.map { "\(failure) \($0)" } ?? failure)
     }
     return .ready
   }
@@ -1933,10 +1949,10 @@ struct PrDetailView: View {
     let step = nextStep
     let state = displayedState
     var notices: [PrDuoNotice] = []
-    if let errorMessage, !syncService.connectionState.isHostUnreachable {
+    if let errorMessage, !inputs.isHostUnreachable {
       notices.append(PrDuoNotice(id: "error", message: errorMessage, isError: true))
     }
-    if isLive, let githubRateLimitNotice {
+    if showsLive, let githubRateLimitNotice {
       notices.append(PrDuoNotice(id: "github-rate-limited", message: githubRateLimitNotice, isError: false))
     }
     if !unavailableDetailParts.isEmpty {
@@ -1952,6 +1968,7 @@ struct PrDetailView: View {
     return PrDuoDetailModel(
       title: currentPr.title,
       number: displayedPrNumber ?? currentPr.githubPrNumber,
+      repository: routedRepository,
       state: state,
       author: snapshot?.detail?.author.login ?? githubItem?.author,
       description: cleanedDescription,
@@ -1988,12 +2005,13 @@ struct PrDetailView: View {
       stack: nativeStackMembership.map { PrDuoStackMerge(position: $0.position, size: $0.size, count: stackMergeCount) },
       isDraft: isCurrentPrDraft,
       mergedSummary: mergedSummary,
-      canArchiveLane: !currentPr.laneId.isEmpty && canRunPrActions && !laneRestsOnCloud(currentPr.laneId, sync: syncService),
+      canArchiveLane: !currentPr.laneId.isEmpty && canRunLaneActions && !laneRestsOnCloud(currentPr.laneId, sync: syncService),
       canMergeAnyway: canRunPrActions
         && (nativeStackMembership == nil || stackMergeCount == 1 || syncService.supportsStackLayeredBypass),
       canOpenGitHub: canOpenCurrentPrInGitHub,
       conversation: conversationControls,
-      phase: detailPhase
+      phase: detailPhase,
+      mergeBlockedReason: offlineMachineName.map { "\($0) is offline" }
     )
   }
 
@@ -2001,7 +2019,7 @@ struct PrDetailView: View {
   /// send, and the account they are made as (so "yours" is known).
   private var conversationControls: PrConversationControls {
     let login = syncService.githubWriteLogin
-    let live = isLive && hasActionablePrId
+    let live = showsLive && hasActionablePrId
     return PrConversationControls(
       viewerLogin: login,
       canReact: live && login != nil && syncService.supportsPullRequestReactions,
@@ -2032,22 +2050,19 @@ struct PrDetailView: View {
         cleanupConfirmationPresented = true
       },
       comment: { body in
-        commentInput = body
-        submitComment()
+        submitComment(body) { _ in giveBack(body, to: \.commentDraft) }
       },
       review: { event, body in
-        runPrAction("Submitting review", success: "Review submitted") {
-          try await syncService.submitPullRequestReview(prId: effectivePrId, event: event.rawValue, body: body)
+        submitReview(event, body) { _ in
+          if let body { giveBack(body, to: \.commentDraft) }
         }
       },
       requestReviewers: { logins in
-        reviewerInput = logins.joined(separator: ",")
-        requestReviewers()
+        let text = logins.joined(separator: ", ")
+        requestReviewers(text) { _ in giveBack(text, to: \.reviewerDraft, separator: ", ") }
       },
       setLabels: { labels in
-        runPrAction("Updating labels", success: "Labels updated") {
-          try await syncService.setPullRequestLabels(prId: effectivePrId, labels: labels)
-        }
+        setLabels(labels, sheet: .labels(""), text: labels.joined(separator: ", "))
       },
       openGitHub: { openGitHub(urlString: currentPr.githubUrl) },
       react: { subjectId, content in
@@ -2059,7 +2074,7 @@ struct PrDetailView: View {
       },
       editComment: { entry in
         guard let githubId = entry.commentGithubId else { return }
-        editorSheet = .editComment(githubId: githubId, source: entry.commentSource ?? "issue", body: entry.body ?? "")
+        place.edit(.editComment(githubId: githubId, source: entry.commentSource ?? "issue", body: entry.body ?? ""))
       }
     )
   }
@@ -2069,6 +2084,8 @@ private struct PrSingleLineEditSheet: View {
   @Environment(\.dismiss) private var dismiss
   let title: String
   let fieldTitle: String
+  /// Why the last save of this text failed.
+  let error: String?
   let submitTitle: String
   let onSubmit: (String) -> Void
   @State private var value: String
@@ -2077,11 +2094,13 @@ private struct PrSingleLineEditSheet: View {
     title: String,
     fieldTitle: String,
     initialValue: String,
+    error: String?,
     submitTitle: String,
     onSubmit: @escaping (String) -> Void
   ) {
     self.title = title
     self.fieldTitle = fieldTitle
+    self.error = error
     self.submitTitle = submitTitle
     self.onSubmit = onSubmit
     _value = State(initialValue: initialValue)
@@ -2090,9 +2109,13 @@ private struct PrSingleLineEditSheet: View {
   var body: some View {
     NavigationStack {
       Form {
-        Section(fieldTitle) {
+        Section {
           TextField(fieldTitle, text: $value, axis: .vertical)
             .lineLimit(1...4)
+        } header: {
+          Text(fieldTitle)
+        } footer: {
+          PrEditFailureText(message: error)
         }
       }
       .navigationTitle(title)
@@ -2117,13 +2140,16 @@ private struct PrMultilineEditSheet: View {
   @Environment(\.dismiss) private var dismiss
   let title: String
   let sectionTitle: String
+  /// Why the last save of this text failed.
+  let error: String?
   let submitTitle: String
   let onSubmit: (String) -> Void
   @State private var value: String
 
-  init(title: String, sectionTitle: String, initialValue: String, submitTitle: String, onSubmit: @escaping (String) -> Void) {
+  init(title: String, sectionTitle: String, initialValue: String, error: String?, submitTitle: String, onSubmit: @escaping (String) -> Void) {
     self.title = title
     self.sectionTitle = sectionTitle
+    self.error = error
     self.submitTitle = submitTitle
     self.onSubmit = onSubmit
     _value = State(initialValue: initialValue)
@@ -2132,9 +2158,13 @@ private struct PrMultilineEditSheet: View {
   var body: some View {
     NavigationStack {
       Form {
-        Section(sectionTitle) {
+        Section {
           TextEditor(text: $value)
             .frame(minHeight: 180)
+        } header: {
+          Text(sectionTitle)
+        } footer: {
+          PrEditFailureText(message: error)
         }
       }
       .navigationTitle(title)
@@ -2152,11 +2182,35 @@ private struct PrMultilineEditSheet: View {
   }
 }
 
+/// A failed save, said under the text it is about.
+private struct PrEditFailureText: View {
+  let message: String?
+
+  var body: some View {
+    if let message {
+      Text(message).foregroundStyle(ADEColor.dangerText)
+    }
+  }
+}
+
 private struct PrSubmitReviewSheet: View {
   @Environment(\.dismiss) private var dismiss
+  let error: String?
   let onSubmit: (PrReviewEventOption, String?) -> Void
-  @State private var event: PrReviewEventOption = .comment
-  @State private var reviewBody = ""
+  @State private var event: PrReviewEventOption
+  @State private var reviewBody: String
+
+  init(
+    initialEvent: PrReviewEventOption,
+    initialBody: String,
+    error: String?,
+    onSubmit: @escaping (PrReviewEventOption, String?) -> Void
+  ) {
+    self.error = error
+    self.onSubmit = onSubmit
+    _event = State(initialValue: initialEvent)
+    _reviewBody = State(initialValue: initialBody)
+  }
 
   private var submitDisabled: Bool {
     event != .approve && reviewBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2179,7 +2233,11 @@ private struct PrSubmitReviewSheet: View {
         } header: {
           Text("Review")
         } footer: {
-          Text("Approvals can go without a note; comments and requested changes need one.")
+          if error != nil {
+            PrEditFailureText(message: error)
+          } else {
+            Text("Approvals can go without a note; comments and requested changes need one.")
+          }
         }
       }
       .navigationTitle("Submit review")
@@ -2222,6 +2280,7 @@ private final class PrLandOutcomeBox {
 struct PrDuoDetailModel {
   var title: String
   var number: Int
+  var repository: String? = nil
   var state: String
   var author: String?
   var description: String
@@ -2264,10 +2323,13 @@ struct PrDuoDetailModel {
   /// Loading and unavailable draw inside the same view, so its chrome (the
   /// edge bar above all) is the same from the first frame.
   var phase: PrDuoPhase = .ready
+  /// Why no merge can start, whatever GitHub says of the PR.
+  var mergeBlockedReason: String? = nil
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
-    (["#\(number)"] + [author].compactMap { $0 }.filter { !$0.isEmpty })
+    let location = repository.map { "\($0) #\(number)" } ?? "#\(number)"
+    return ([location] + [author].compactMap { $0 }.filter { !$0.isEmpty })
       .joined(separator: " · ")
   }
 
@@ -2376,16 +2438,10 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @Environment(\.dismiss) private var dismiss
   @State private var dock: PrDuoDock?
-  @State private var commentDraft = ""
-  @State private var reviewerDraft = ""
-  @State private var labelDraft = ""
-  @State private var selectedFile: String?
-  @State private var selectedCheck: String?
   @State private var activePush: String?
   @State private var scrollRequest: PrTickScrollRequest?
   @State private var overviewSize: CGSize = .zero
-  /// The Duo's closed display, held upright: its rail runs beside the PR.
-  @State private var compactEdgeRail = false
+  @StateObject private var place: PrPagePlace
 
   init(
     model: PrDuoDetailModel,
@@ -2393,6 +2449,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     tab: Binding<PrDetailTab>,
     mergeMethod: Binding<PrMergeMethodOption>,
     context: PrDetailContext = .column,
+    place: PrPagePlace? = nil,
     initialDock: PrDuoDock? = nil,
     @ViewBuilder header: @escaping () -> Header,
     @ViewBuilder overflow: @escaping () -> Overflow
@@ -2405,6 +2462,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     self.header = header
     self.overflow = overflow
     self.initialDock = initialDock
+    _place = StateObject(wrappedValue: place ?? PrPagePlace())
   }
 
   /// A card to open once the column is on screen (fixtures). A popover asked
@@ -2442,7 +2500,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   /// The Duo's outer display, upright: the bar's trailing items are its edge
   /// rail, so the dock's bubbles stand there under ⋯ (as a chat's buttons do)
   /// instead of floating over the thread.
-  private var dockInRail: Bool { context != .pane && compactEdgeRail && !duo.hasEdgeBar }
+  private var dockInRail: Bool { context != .pane && duo.hasEdgeRail && !duo.hasEdgeBar }
 
   /// The dock as a row along the bottom: a phone, the Duo upright on an iPad.
   private var showsRowDock: Bool { isReady && !dockIsVertical && !dockInRail }
@@ -2481,11 +2539,6 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
         }
       }
       .background(ADEColor.pageBackground)
-      .onGeometryChange(for: Bool.self) { proxy in
-        workDisplayHasEdgeRail(proxy)
-      } action: { hasRail in
-        if compactEdgeRail != hasRail { compactEdgeRail = hasRail }
-      }
       // Files wants both pages for the list and the diff: the PR list folds
       // behind the sidebar toggle while it is open.
       .onChange(of: tab == .files && context == .column, initial: true) { _, files in
@@ -2574,11 +2627,13 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
             .accessibilityAddTraits(.isHeader)
         }
         HStack(spacing: 8) {
-          PrStatePill(state: model.state)
+          // A page opened by its address knows no state until the PR loads.
+          if isReady { PrStatePill(state: model.state) }
           Text(model.metaLine)
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
+            .lineLimit(model.repository == nil ? 1 : nil)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -2732,7 +2787,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   // MARK: Overview
 
   private var overview: some View {
-    ScrollViewReader { proxy in
+    ListPlaceKeeper(place: place.overview.list, rows: overviewRows) { proxy, onScreen in
       List {
         Section {
           switch model.phase {
@@ -2742,6 +2797,13 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           case .unavailable(let message):
             ADEFlatInlineNotice(message: message, retry: actions.retry)
               .adeFlatRow(separator: .hidden)
+            if model.canOpenGitHub {
+              Button(action: actions.openGitHub) {
+                Label("Open on GitHub", systemImage: "arrow.up.right.square")
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .adeFlatRow(separator: .hidden)
+            }
           case .ready:
             ForEach(model.notices) { notice in
               Group {
@@ -2770,7 +2832,9 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
             conversation: model.conversation,
             onReact: actions.react,
             onReactionError: actions.reactionFailed,
-            onEditComment: actions.editComment
+            onEditComment: actions.editComment,
+            place: place.overview,
+            onScreen: onScreen
           )
         }
       }
@@ -2787,7 +2851,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       .safeAreaInset(edge: .trailing, spacing: 0) { trailingStrip }
       .modifier(PrRowDockOverlay(
         enabled: showsRowDock,
-        compactEdgeRail: compactEdgeRail,
+        compactEdgeRail: duo.hasEdgeRail,
         hasEdgeBar: duo.hasEdgeBar
       ) { rowDock })
       .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
@@ -2800,6 +2864,11 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
         }
       }
     }
+  }
+
+  /// The Overview's rows, top to bottom, by the ids they have in the list.
+  private func overviewRows() -> [String] {
+    [PrOverviewSections.descriptionRowId] + model.digest.openThreads.map(\.id) + model.digest.items.map(\.id)
   }
 
   @ViewBuilder
@@ -3087,28 +3156,23 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       DuoLocalFoldReader { fold, size, landscape in
         // A phone held landscape has the width and not the height: side by
         // side, like the wide column.
-        if family == .wide || (context == .phone && landscape) {
-          let listWidth: CGFloat = {
-            if case .sideBySide(let rect) = fold, rect.minX > 220 { return rect.minX }
-            return min(300, size.width * 0.4)
-          }()
-          HStack(spacing: 0) {
-            filesList(selecting: true).frame(width: listWidth)
-            DuoSeam(axis: .vertical, foldRect: sideBySideRect(fold))
-            diffPane.frame(maxWidth: .infinity)
-          }
-        } else {
-          let top: CGFloat = {
-            if case .stacked(let rect) = fold, rect.minY > 160 { return rect.minY }
-            // A short list takes only its own height; a long one stops at
-            // 40% and scrolls, so the diff keeps the rest.
-            return min(size.height * 0.4, filesListHeight)
-          }()
-          VStack(spacing: 0) {
-            filesList(selecting: true).frame(height: top)
-            DuoSeam(axis: .horizontal, foldRect: stackedRect(fold))
-            diffPane.frame(maxHeight: .infinity)
-          }
+        let sideBySide = family == .wide || (context == .phone && landscape)
+        // One stack that turns, so the list and the diff stay the same views
+        // and keep their places when the device is turned.
+        let stack = sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        stack {
+          filesList(selecting: true)
+            .frame(
+              width: sideBySide ? filesListWidth(fold, size) : nil,
+              height: sideBySide ? nil : filesListTop(fold, size)
+            )
+          DuoPaneSeam(
+            sideBySide: sideBySide,
+            foldRect: sideBySide ? sideBySideRect(fold) : stackedRect(fold),
+            reachesEdges: false
+          )
+          diffPane
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
       }
       // The file list and the diff scroll to the screen's bottom edge, like
@@ -3121,25 +3185,41 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
   }
 
+  private func filesListWidth(_ fold: DuoFold, _ size: CGSize) -> CGFloat {
+    if case .sideBySide(let rect) = fold, rect.minX > 220 { return rect.minX }
+    return min(300, size.width * 0.4)
+  }
+
+  private func filesListTop(_ fold: DuoFold, _ size: CGSize) -> CGFloat {
+    if case .stacked(let rect) = fold, rect.minY > 160 { return rect.minY }
+    // A short list takes only its own height; a long one stops at 40% and
+    // scrolls, so the diff keeps the rest.
+    return min(size.height * 0.4, filesListHeight)
+  }
+
   private func filesList(selecting: Bool) -> some View {
-    List {
-      PrFilesSections(
-        files: model.files,
-        isLoading: model.filesLoading,
-        canOpenFiles: model.canOpenFiles,
-        onOpenFile: actions.openFile,
-        onCopyPath: actions.copyPath,
-        unavailableMessage: model.filesUnavailableMessage,
-        onRetry: actions.retry,
-        selection: selecting ? $selectedFile : nil
-      )
+    ListPlaceKeeper(place: place.files, rows: { prFileFolderGroups(model.files).flatMap { $0.files.map(\.file.filename) } }) { _, onScreen in
+      List {
+        PrFilesSections(
+          files: model.files,
+          isLoading: model.filesLoading,
+          canOpenFiles: model.canOpenFiles,
+          onOpenFile: actions.openFile,
+          onCopyPath: actions.copyPath,
+          unavailableMessage: model.filesUnavailableMessage,
+          onRetry: actions.retry,
+          selection: selecting ? $place.selectedFile : nil,
+          diffs: place.diffs,
+          onScreen: onScreen
+        )
+      }
+      .adeFlatList()
+      // Folder groups sit close together: the compact default left a gap
+      // taller than a row above each folder header.
+      .listSectionSpacing(4)
+      .contentMargins(.bottom, 24, for: .scrollContent)
+      .refreshable { await actions.refresh() }
     }
-    .adeFlatList()
-    // Folder groups sit close together: the compact default left a gap
-    // taller than a row above each folder header.
-    .listSectionSpacing(4)
-    .contentMargins(.bottom, 24, for: .scrollContent)
-    .refreshable { await actions.refresh() }
   }
 
   /// The file list's own height: the summary row, a header per folder and a
@@ -3150,17 +3230,14 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   }
 
   private var currentFile: PrFile? {
-    model.files.first { $0.filename == selectedFile } ?? model.files.first
+    model.files.first { $0.filename == place.selectedFile } ?? model.files.first
   }
 
   @ViewBuilder
   private var diffPane: some View {
     if let file = currentFile {
-      ScrollView(.vertical) {
-        PrFileDiffContent(file: file)
-          .padding(.bottom, 24)
-      }
-      .id(file.filename)
+      PrFileDiffScroll(file: file, places: place.diffs, bottomPadding: 24)
+        .id(file.filename)
       // Long diff lines scroll inside their own rows; clip them to the column
       // so none of them runs under the edge bar.
       .clipped()
@@ -3171,8 +3248,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   }
 
   private func selectFirstFileIfNeeded() {
-    if selectedFile == nil || !model.files.contains(where: { $0.filename == selectedFile }) {
-      selectedFile = model.files.first?.filename
+    if place.selectedFile == nil || !model.files.contains(where: { $0.filename == place.selectedFile }) {
+      place.selectedFile = model.files.first?.filename
     }
   }
 
@@ -3182,16 +3259,16 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   private var checks: some View {
     if context == .column {
       DuoLocalFoldReader { fold, size, _ in
-        // Beside the check only when both fit; a single page pushes it.
-        if family == .wide, size.width >= 460 {
-          let listWidth = min(300, size.width * 0.45)
-          HStack(spacing: 0) {
-            checksList(selecting: true).frame(width: listWidth)
+        // Beside the check only when both fit; a single page pushes it. The
+        // list keeps its slot either way, and with it its place.
+        let sideBySide = family == .wide && size.width >= 460
+        HStack(spacing: 0) {
+          checksList(selecting: sideBySide)
+            .frame(maxWidth: sideBySide ? min(300, size.width * 0.45) : .infinity)
+          if sideBySide {
             DuoSeam(axis: .vertical, foldRect: sideBySideRect(fold))
             checkPane.frame(maxWidth: .infinity)
           }
-        } else {
-          checksList(selecting: false)
         }
       }
       .ignoresSafeArea(.container, edges: .bottom)
@@ -3203,45 +3280,49 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   }
 
   private func checksList(selecting: Bool) -> some View {
-    List {
-      // Checks are what goes stale while GitHub is rate limited: say so here too.
-      ForEach(model.notices.filter { $0.id == "github-rate-limited" }) { notice in
-        Section {
-          ADEFlatInlineNotice(message: notice.message)
-            .adeFlatRow(separator: .hidden)
+    ListPlaceKeeper(place: place.checks.list, rows: { prChecksInListOrder(model.checks) }) { _, onScreen in
+      List {
+        // Checks are what goes stale while GitHub is rate limited: say so here too.
+        ForEach(model.notices.filter { $0.id == "github-rate-limited" }) { notice in
+          Section {
+            ADEFlatInlineNotice(message: notice.message)
+              .adeFlatRow(separator: .hidden)
+          }
         }
+        PrChecksSections(
+          checks: model.checks,
+          overallChecksStatus: model.overallChecksStatus,
+          checksReason: model.checksReason,
+          missingRequired: model.missingRequired,
+          actionRuns: model.actionRuns,
+          deployments: model.deployments,
+          canRerun: model.canRerun,
+          onRerun: actions.rerun,
+          isLoading: model.checksLoading,
+          unavailableMessage: model.checksUnavailableMessage,
+          onRetry: actions.retry,
+          selection: selecting ? $place.selectedCheck : nil,
+          place: place.checks,
+          onScreen: onScreen
+        )
       }
-      PrChecksSections(
-        checks: model.checks,
-        overallChecksStatus: model.overallChecksStatus,
-        checksReason: model.checksReason,
-        missingRequired: model.missingRequired,
-        actionRuns: model.actionRuns,
-        deployments: model.deployments,
-        canRerun: model.canRerun,
-        onRerun: actions.rerun,
-        isLoading: model.checksLoading,
-        unavailableMessage: model.checksUnavailableMessage,
-        onRetry: actions.retry,
-        selection: selecting ? $selectedCheck : nil
-      )
+      .adeFlatList()
+      .listSectionSpacing(.compact)
+      .refreshable { await actions.refresh() }
+      .modifier(PrRowDockOverlay(
+        // Checks has no vertical side-dock, so keep the row dock available in
+        // non-selecting Checks whenever the PR is ready (even if Overview already
+        // measured a wide pane for its own vertical dock).
+        enabled: (showsRowDock || (isReady && context == .pane)) && !selecting,
+        compactEdgeRail: duo.hasEdgeRail,
+        hasEdgeBar: duo.hasEdgeBar
+      ) { rowDock })
     }
-    .adeFlatList()
-    .listSectionSpacing(.compact)
-    .refreshable { await actions.refresh() }
-    .modifier(PrRowDockOverlay(
-      // Checks has no vertical side-dock, so keep the row dock available in
-      // non-selecting Checks whenever the PR is ready (even if Overview already
-      // measured a wide pane for its own vertical dock).
-      enabled: (showsRowDock || (isReady && context == .pane)) && !selecting,
-      compactEdgeRail: compactEdgeRail,
-      hasEdgeBar: duo.hasEdgeBar
-    ) { rowDock })
   }
 
   @ViewBuilder
   private var checkPane: some View {
-    if let check = model.checks.first(where: { $0.id == selectedCheck }) {
+    if let check = model.checks.first(where: { $0.id == place.selectedCheck }) {
       List {
         PrCheckDetailSections(check: check, match: prActionJob(for: check, in: model.actionRuns))
       }
@@ -3254,15 +3335,15 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
 
   /// The first failing check, else the first running one, else the first.
   private func selectFirstCheckIfNeeded() {
-    guard selectedCheck == nil || !model.checks.contains(where: { $0.id == selectedCheck }) else { return }
+    guard place.selectedCheck == nil || !model.checks.contains(where: { $0.id == place.selectedCheck }) else { return }
     let kinds: [PrCheckConclusionKind] = [.failure, .pending, .success, .neutral]
     for kind in kinds {
       if let check = model.checks.first(where: { prCheckConclusionKind($0) == kind }) {
-        selectedCheck = check.id
+        place.selectedCheck = check.id
         return
       }
     }
-    selectedCheck = nil
+    place.selectedCheck = nil
   }
 
   private func sideBySideRect(_ fold: DuoFold) -> CGRect? {
@@ -3340,17 +3421,18 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           default: break
           }
         },
-        cleanupLabel: actions.cleanupLabel
+        cleanupLabel: actions.cleanupLabel,
+        mergeBlockedReason: model.mergeBlockedReason
       )
     case .comment:
       PrDuoCommentCard(
         canReview: model.canReview,
         canComment: model.canComment,
         isBusy: model.busyLabel != nil,
-        draft: $commentDraft,
+        draft: $place.commentDraft,
         onComment: { body in
           actions.comment(body)
-          commentDraft = ""
+          place.commentDraft = ""
           dock = nil
         },
         onReview: { event, body in
@@ -3362,14 +3444,14 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       PrDuoReviewersCard(
         reviewers: reviewers,
         canRequest: model.canAct,
-        draft: $reviewerDraft,
+        draft: $place.reviewerDraft,
         onRequest: actions.requestReviewers
       )
     case .labels:
       PrDuoLabelsCard(
         labels: model.detail?.labels ?? [],
         canEdit: model.canEditMetadata,
-        draft: $labelDraft,
+        draft: $place.labelDraft,
         onSet: actions.setLabels
       )
     case .assignees:

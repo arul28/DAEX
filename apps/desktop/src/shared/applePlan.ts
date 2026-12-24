@@ -1,3 +1,4 @@
+import { readDevicePickCardInfo, type DevicePickCardInfo } from "./devicePicks";
 import type { PendingInputRequest } from "./types/chat";
 import type { MachineMemoryStressLevel } from "./types/machineStats";
 
@@ -26,9 +27,19 @@ export const APPLE_PLAN_PREF_SLOTS = [
   "phone_delivery",
   "share_channel",
   "release_host",
+  /** No longer read or written (the agent names the app). Kept so rows older builds saved stay valid. */
   "target_app",
   "physical_iphone_udid",
   "apple_team_id",
+  /**
+   * The simulator model this project's new lane devices start as: a
+   * CoreSimulator device type identifier, its label the model's name.
+   * Project scope only.
+   */
+  "sim_model",
+  /** Where Android and Mac app work runs (`shared/devicePicks.ts`), beside `sim_target`. */
+  "android_target",
+  "mac_target",
 ] as const;
 export type ApplePlanPrefSlot = (typeof APPLE_PLAN_PREF_SLOTS)[number];
 
@@ -44,8 +55,9 @@ export function isAppleSpendConsentResource(value: unknown): value is AppleSpend
 }
 
 export type ApplePlanPrefScope = "lane" | "project";
-export type ApplePlanPrefSource = "chat-override" | "lane-default" | "project-default" | "resolver-default";
-export type ApplePlanWriterKind = "plan-ask-card" | "question-card" | "device-picker";
+export type ApplePlanPrefSource = "chat-override" | "lane-default" | "project-default" | "account-default" | "resolver-default";
+/** Who saved a preference: always a person (a card, the device picker, or Settings). */
+export type ApplePlanWriterKind = "plan-ask-card" | "question-card" | "device-picker" | "settings";
 
 export type ApplePlanPreference = {
   projectId: string;
@@ -61,6 +73,18 @@ export type ApplePlanPreference = {
   price?: string | null;
   updatedAt: string;
   updatedBy: ApplePlanWriterKind;
+};
+
+/** Saved preferences by slot, for one scope (a lane or the project). */
+export type ApplePlanPrefDefaults = Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
+
+/** What `getPlanPreferences` answers (brain action and remote command). */
+export type ApplePlanPreferencesResult = {
+  laneDefaults: ApplePlanPrefDefaults;
+  projectDefaults: ApplePlanPrefDefaults;
+  resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>>;
+  /** The slots this brain knows. Absent from an older brain, which may not store a newer slot. */
+  slots?: ApplePlanPrefSlot[];
 };
 
 export type AppleSpendConsent = {
@@ -198,6 +222,8 @@ export type MobilePlanFacts = {
     humanHoldActive: boolean;
     reason: string | null;
   };
+  /** A cloud Mac this chat can borrow. Null where none can be: a cloud computer's own chat, or an account with none on offer. */
+  cloudMac?: { ratePerMin: number | null; rateLabel: string | null; outOfCredits: boolean; noRoom: boolean; ownRunning: boolean } | null;
   app: {
     root: string | null;
     stack: AppleAppStack;
@@ -214,6 +240,12 @@ export type MobilePlanFacts = {
       reason: string;
     };
     xcodeSource?: "project" | "xcodegen" | "package" | null;
+    xcodeProjectPath?: string | null;
+    xcodeScheme?: string | null;
+    /** A `project.yml` stands beside the Xcode project, so the project is generated and may not be in git. */
+    xcodeGenSpec?: boolean;
+    /** Every Xcode project here failed to read (a merge conflict, say): nothing can be launched from it. */
+    xcodeProjectUnreadable?: boolean;
     hasXCTestTarget?: boolean;
     jsTestRunners?: string[];
     dynamicConfigState: "none" | "introspected" | "unknown";
@@ -237,6 +269,8 @@ export type MobilePlanFacts = {
     release?: {
       exportComplianceDeclared: boolean | null;
       appIconPresent: boolean | null;
+      /** The Developer Team ID the project signs with; null when it names none, absent when the disk can't tell. */
+      developmentTeam?: string | null;
     };
   };
   asc: {
@@ -260,6 +294,15 @@ export type MobilePlanFacts = {
     appRecordTeamId?: string | null;
     /** Several teams: each team's record, so each ship row is checked for the team it signs with. */
     appRecordByTeam?: Record<string, "found" | "missing" | "unchecked" | "key-refused">;
+    /** Whether `daex asc web` may use this computer's own `asc` login. Only the person turns it on. */
+    allowLocalAscLogin?: boolean;
+    /**
+     * Read only when the project names no team: the Developer Team ID Apple
+     * has, by App Store Connect team. Asked each time, never saved.
+     */
+    developerTeams?: Record<string, { id: string; source: "certificate" | "app-id-prefix" }>;
+    /** Bundle IDs that use App Groups in the project while Apple has it off for them. A warning, never a stop. */
+    appGroupsOff?: string[];
   };
   preferences: {
     chatOverride: {
@@ -267,7 +310,8 @@ export type MobilePlanFacts = {
     };
     laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
     projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; price?: string | null }>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label?: string | null; price?: string | null }>>;
+    /** Why the person's pick can't be used as it is ("Mac Studio isn't available now (offline)."), or null. */
     offlineFallbackNotice: string | null;
   };
   physicalIphone: {
@@ -305,8 +349,10 @@ export type MobilePlanStep = {
   argv: string[];
 };
 
+/** One pickable thing on a card: its id and the name the person sees. */
+export type ApplePlanChoice = { id: string; label: string };
 /** An Apple team a ship row signs with: its id and the name the person sees. */
-export type ApplePlanTeam = { id: string; label: string };
+export type ApplePlanTeam = ApplePlanChoice;
 
 /**
  * An option's words for a card read on the iPhone it would install on (the
@@ -384,6 +430,13 @@ export type MobilePlanChosen = {
   recentPick?: boolean;
 };
 
+/**
+ * The repository holds several apps and the request named none. Never a
+ * question for the person: the agent knows its task, so it names the app with
+ * `--path`. The plan's options are the apps, each with the command to run.
+ */
+export const APPLE_PLAN_SEVERAL_APPS = "several_apps" as const;
+
 export type MobilePlanBlock = {
   code: string;
   message: string;
@@ -397,6 +450,8 @@ export type MobilePlanStaleNotice = {
 };
 
 export type MobilePlan = {
+  /** Acknowledges the one-run request so a newer CLI can reject a legacy planner's saved choice. */
+  targetPreference?: string;
   schemaVersion: typeof MOBILE_PLAN_SCHEMA_VERSION;
   planId: string;
   generatedAt: string;
@@ -425,6 +480,10 @@ export type MobilePlan = {
   answerWait?: MobilePlanAnswerWait | null;
   /** One plain sentence on what this is (the ship card: what TestFlight is). */
   explainer?: string | null;
+  /** The card's "Simulator: <model> · Change" line (see ApplePlanSimulatorModel). */
+  simulatorModel?: ApplePlanSimulatorModel;
+  /** The app's folder (`admin-ios`, `customer/ios`) when the agent chose the app: the card says it, so the person sees which app they approve. */
+  appName?: string;
   /**
    * A ship plan's release readiness, line by line. While any line is not ok,
    * nothing uploads: the card's Send stays off and an upload pick is refused.
@@ -434,7 +493,7 @@ export type MobilePlan = {
 
 /** One release readiness line ("Your app isn't in App Store Connect yet."). */
 export type MobilePlanCheck = {
-  id: "account" | "bundle-id" | "app-record" | "export-compliance" | "app-icon";
+  id: "account" | "bundle-id" | "signing-team" | "app-record" | "export-compliance" | "app-icon";
   label: string;
   ok: boolean;
   /** The option that fixes it, with the person's consent ("fix-bundle-id"). */
@@ -474,7 +533,11 @@ export type MobilePlanAnswerWait = {
   message: string;
 };
 
+export const ASC_WEB_SESSION_NOTE = "The .p8 API key covers App Store Connect API access. Commands under `asc web` use a separate local Apple Account web session.";
+
 export type ApplePlanRequestArgs = {
+  /** A one-run preview/test preference. Never authorizes cloud spend. */
+  targetPreference?: string;
   intent: MobilePlanIntent;
   ask?: boolean;
   path?: string | null;
@@ -485,6 +548,8 @@ export type ApplePlanRequestArgs = {
   timeoutMs?: number;
   /** The person asked to change a remembered choice: show the card even though one is saved. */
   change?: boolean;
+  /** What the agent wants it for, in its words: the card shows it. */
+  why?: string | null;
 };
 
 /* ───────────────────── Non-Technical Question Card Contract ───────────────────── */
@@ -504,6 +569,13 @@ export const APPLE_PLAN_SPEND_CAP_QUESTION_ID = "apple_plan_spend_cap" as const;
  */
 export const APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID = "apple_plan_spend_confirm" as const;
 export const APPLE_PLAN_SPEND_CONFIRM_VALUE = "confirm" as const;
+/**
+ * The simulator model a new lane device starts as (a CoreSimulator device type
+ * identifier). Sent with a pick whose id is in `simulatorModel.optionIds`.
+ */
+export const APPLE_PLAN_SIM_MODEL_QUESTION_ID = "apple_plan_sim_model" as const;
+/** At most this many models on the card's simulator line. */
+export const APPLE_PLAN_SIM_MODEL_CHOICES_MAX = 40;
 
 export const APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY = 60;
 
@@ -547,6 +619,24 @@ export type ApplePlanCardOption = {
   fix?: boolean;
   /** Others can open what it makes (a link, a build): "Use this next time" never starts ticked. */
   publishes?: boolean;
+  /** Where it runs, as a device pick names it (`shared/devicePicks.ts`), with the price a pick is kept at. */
+  place?: string;
+  priceKey?: string;
+  /** The computer's system ("win32", "linux"), for its icon. Absent: a Mac. */
+  platform?: string;
+};
+
+/**
+ * The card's "Simulator: <model> · Change" line: which model a NEW lane device
+ * would be. Present only for a preview or test whose lane has no device yet.
+ */
+export type ApplePlanSimulatorModel = {
+  /** The option ids the line belongs to: simulator routes that would make a NEW lane device. */
+  optionIds: string[];
+  /** The model a new device would be; null when this project has never had one chosen or used: the person picks first. */
+  current: ApplePlanChoice | null;
+  /** Models installed on the Mac that would run it, iPhones first then iPads, newest first; at most 40. */
+  choices: ApplePlanChoice[];
 };
 
 /** One "Before you can send it" line on a ship card. */
@@ -568,6 +658,8 @@ export type ApplePlanCardMetadata = {
    * one line at the smallest heading size. Wide cards use `question` as is.
    */
   questionNarrow?: string;
+  /** The app the agent chose, when the repository can hold more than one: a message the card sends names it. */
+  appName?: string;
   /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
   notice?: string | null;
   /** One plain sentence on what this is ("TestFlight is Apple's app for testing…"). */
@@ -583,6 +675,13 @@ export type ApplePlanCardMetadata = {
    * ("Opening on DAEX Cloud iPhone · 5 credits/min") with a Change button.
    */
   receipt?: string;
+  /** The "Simulator: <model> · Change" line. Absent from an older brain, and whenever it does not apply. */
+  simulatorModel?: ApplePlanSimulatorModel;
+  /**
+   * "Where should iPhone work run?": who asks, why, and how far a pick can
+   * reach. Absent from an older brain, and on cards about anything else.
+   */
+  where?: DevicePickCardInfo;
 };
 
 function cleanSteps(value: unknown): string[] | null {
@@ -591,12 +690,34 @@ function cleanSteps(value: unknown): string[] | null {
   return steps.length ? steps : null;
 }
 
-function readTeam(value: unknown): ApplePlanTeam | null {
-  if (!value || typeof value !== "object") return null;
+/** A team or a simulator model: `{ id, label }`, both non-empty, or null. */
+function readChoice(value: unknown): ApplePlanChoice | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const { id, label } = value as { id?: unknown; label?: unknown };
   return typeof id === "string" && id.trim() && typeof label === "string" && label.trim()
     ? { id: id.trim(), label: label.trim() }
     : null;
+}
+
+/** The simulator line, or null when it is missing, malformed or names no option or model. */
+export function readApplePlanSimulatorModel(value: unknown): ApplePlanSimulatorModel | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const optionIds = Array.isArray(raw.optionIds)
+    ? [...new Set(raw.optionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()))]
+    : [];
+  const seen = new Set<string>();
+  const choices: ApplePlanChoice[] = [];
+  for (const item of Array.isArray(raw.choices) ? raw.choices : []) {
+    const model = readChoice(item);
+    if (!model || seen.has(model.id)) continue;
+    seen.add(model.id);
+    choices.push(model);
+    if (choices.length >= APPLE_PLAN_SIM_MODEL_CHOICES_MAX) break;
+  }
+  const current = readChoice(raw.current);
+  if (!optionIds.length || !choices.length) return null;
+  return { optionIds, current: current && seen.has(current.id) ? current : null, choices };
 }
 
 function readOnPhone(value: unknown): ApplePlanOnPhone | null {
@@ -628,6 +749,7 @@ export function readApplePlanCard(
   const intent = isMobilePlanIntent(entry.intent) ? entry.intent : null;
   const question = typeof entry.question === "string" ? entry.question.trim() : "";
   const questionNarrow = typeof entry.questionNarrow === "string" ? entry.questionNarrow.trim() : "";
+  const appName = typeof entry.appName === "string" ? entry.appName.trim() : "";
   if (!planId || !intent || !question) return null;
 
   const rawOptions = Array.isArray(entry.options) ? entry.options : [];
@@ -644,6 +766,8 @@ export function readApplePlanCard(
       ? opt.needs.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 8)
       : [];
     if (!id || !label || !costKind) continue;
+    const onPhone = readOnPhone(opt.onPhone);
+    const team = readChoice(opt.team);
     options.push({
       id,
       label,
@@ -660,11 +784,14 @@ export function readApplePlanCard(
         ? { setup: opt.setup.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10) }
         : {}),
       ...(typeof opt.outsideReady === "boolean" ? { outsideReady: opt.outsideReady } : {}),
-      ...(readOnPhone(opt.onPhone) ? { onPhone: readOnPhone(opt.onPhone)! } : {}),
-      ...(readTeam(opt.team) ? { team: readTeam(opt.team)! } : {}),
+      ...(onPhone ? { onPhone } : {}),
+      ...(team ? { team } : {}),
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),
+      ...(typeof opt.place === "string" && opt.place.trim() ? { place: opt.place.trim() } : {}),
+      ...(typeof opt.priceKey === "string" && opt.priceKey.trim() ? { priceKey: opt.priceKey.trim() } : {}),
+      ...(typeof opt.platform === "string" && opt.platform.trim() ? { platform: opt.platform.trim() } : {}),
     });
   }
   if (options.length === 0) return null;
@@ -682,6 +809,8 @@ export function readApplePlanCard(
     checklist.push({ label, ok: check.ok === true, ...(fixOptionId ? { fixOptionId } : {}), ...(fixLabel ? { fixLabel } : {}) });
   }
   const receipt = typeof entry.receipt === "string" && entry.receipt.trim() ? entry.receipt.trim() : null;
+  const simulatorModel = readApplePlanSimulatorModel(entry.simulatorModel);
+  const where = readDevicePickCardInfo(entry.where);
   const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
     ? entry.rememberScopeLabel.trim()
     : "Use this next time";
@@ -695,6 +824,7 @@ export function readApplePlanCard(
     intent,
     question,
     ...(questionNarrow ? { questionNarrow } : {}),
+    ...(appName ? { appName } : {}),
     ...(notice ? { notice } : {}),
     ...(explainer ? { explainer } : {}),
     ...(checklist.length ? { checklist } : {}),
@@ -703,5 +833,7 @@ export function readApplePlanCard(
     rememberScopeLabel,
     defaultSpendCapMinutes,
     ...(receipt ? { receipt } : {}),
+    ...(simulatorModel ? { simulatorModel } : {}),
+    ...(where ? { where } : {}),
   };
 }

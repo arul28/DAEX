@@ -40,6 +40,7 @@ struct GitHubIssuesPaneSheet: View {
 
 struct GitHubIssueListScreen: View {
   @ObservedObject var store: GitHubIssuesPaneStore
+  @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   var onClose: () -> Void
   /// Pick mode: tapping an issue hands it back to a launch or chat composer
   /// instead of opening its detail. The GitHub twin of Linear's
@@ -48,20 +49,36 @@ struct GitHubIssueListScreen: View {
 
   private var picking: Bool { onPickIssue != nil }
 
+  /// A failed refresh for want of a GitHub sign-in offers the sign-in.
+  private var needsGitHubSignIn: Bool {
+    store.refreshError.map(isGitHubAuthErrorMessage) == true && !accountGitHub.state.isConnected
+  }
+
   var body: some View {
-    List {
-      content
+    ListPlaceKeeper(place: store.place, rows: { store.visibleIssues.map(\.listId) }) { _, onScreen in
+      List {
+        content(onScreen)
+      }
+      .listStyle(.plain)
+      .scrollContentBackground(.hidden)
+      .refreshable {
+        if store.repo == nil { await store.start() } else { await store.reload() }
+      }
     }
-    .listStyle(.plain)
-    .scrollContentBackground(.hidden)
+    .adeRefreshNotice(store.refreshError, actionTitle: needsGitHubSignIn ? "Connect GitHub" : "Retry") {
+      Task {
+        if needsGitHubSignIn {
+          await accountGitHub.connect()
+          guard accountGitHub.state.isConnected else { return }
+        }
+        await store.start()
+      }
+    }
     .safeAreaInset(edge: .top, spacing: 0) { stateBar }
     .frame(maxWidth: 800)
     .frame(maxWidth: .infinity)
     .adeAtmosphericBackground(.sheet)
     .searchable(text: $store.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Filter issues")
-    .refreshable {
-      if store.repo == nil { await store.start() } else { await store.reload() }
-    }
     .navigationTitle(picking ? "Attach issue" : (store.repo?.label ?? "GitHub issues"))
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }
@@ -106,7 +123,7 @@ struct GitHubIssueListScreen: View {
   }
 
   @ViewBuilder
-  private var content: some View {
+  private func content(_ onScreen: ListRowsOnScreen) -> some View {
     switch store.phase {
     case .idle, .loading:
       ForEach(0..<6, id: \.self) { _ in
@@ -124,17 +141,28 @@ struct GitHubIssueListScreen: View {
       )
     case let .failed(error):
       // A failed repository lookup leaves no repo for reload() to use.
+      let isGitHubAuth = isGitHubAuthErrorMessage(error)
       ADEEmptyStateView(
-        symbol: "exclamationmark.triangle.fill",
-        title: "Couldn’t load issues",
+        symbol: isGitHubAuth ? "person.badge.key" : "exclamationmark.triangle.fill",
+        title: isGitHubAuth ? "Connect GitHub" : "Couldn’t load issues",
         message: error,
         tint: ADEColor.warning,
         centered: true
       ) {
-        Button("Retry", systemImage: "arrow.clockwise") {
-          Task { await store.start() }
+        VStack(spacing: 10) {
+          if isGitHubAuth {
+            GitHubAuthRecoveryControls(
+              showHostCliHintWhenConnected: true,
+              onConnected: { await store.start() },
+              onRetry: { Task { await store.start() } }
+            )
+          } else {
+            Button("Retry", systemImage: "arrow.clockwise") {
+              Task { await store.start() }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+          }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
       .frame(maxWidth: 520)
       .frame(maxWidth: .infinity)
@@ -148,8 +176,9 @@ struct GitHubIssueListScreen: View {
           detail: store.query.isEmpty ? "Nothing to show here." : "No issue title, number or label matches \u{201C}\(store.query)\u{201D}."
         )
       } else {
-        ForEach(rows) { issue in
-          if let onPickIssue {
+        // The choice is around the loops, not in the rows: see `ListCell`.
+        if let onPickIssue {
+          ForEach(rows, id: \.listId) { issue in
             Button {
               onPickIssue(issue)
             } label: {
@@ -157,11 +186,15 @@ struct GitHubIssueListScreen: View {
             }
             .buttonStyle(.plain)
             .listRowBackground(Color.clear)
-          } else {
+            .listPlaceRow(issue.listId, in: onScreen)
+          }
+        } else {
+          ForEach(rows, id: \.listId) { issue in
             NavigationLink(value: GitHubIssuesRoute.issue(issue)) {
               GitHubIssueListRow(issue: issue)
             }
             .listRowBackground(Color.clear)
+            .listPlaceRow(issue.listId, in: onScreen)
           }
         }
       }
@@ -197,12 +230,12 @@ struct GitHubIssueListRow: View {
         .foregroundStyle(GitHubIssueBrand.color(state: issue.state, reason: issue.stateReason))
         .padding(.top, 1)
       VStack(alignment: .leading, spacing: 4) {
-        Text(issue.title)
+        issueTitleText(issue.title)
           .font(.subheadline.weight(.medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
         HStack(spacing: 6) {
-          Text("#\(issue.number)")
+          Text(verbatim: "#\(issue.number)")
             .font(.caption.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted)
           if let age = githubIssueRelativeAge(issue.updatedAt ?? issue.createdAt) {
@@ -258,19 +291,35 @@ struct GitHubIssueDetailScreen: View {
   let repo: GitHubRepoRefDTO
   /// Read live: the write-access check can finish after this screen opens.
   @ObservedObject var store: GitHubIssuesPaneStore
+  /// The caller read the issue for this screen, so only its comments load.
+  private let initialIsFresh: Bool
 
   @State private var issue: GitHubIssueRow
-  @State private var comments: [GitHubIssueCommentDTO] = []
-  @State private var commentsLoaded = false
+  @State private var comments: [GitHubIssueCommentDTO]
+  @State private var commentsLoaded: Bool
   @State private var commentsFailed = false
   @State private var draft = ""
   @State private var busy = false
+  /// Counts the starts and ends of Close and Reopen: an issue read that began
+  /// before one of them is older than what it changed.
+  @State private var stateWrites = 0
   @State private var errorMessage: String?
 
-  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore) {
+  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore, initialIsFresh: Bool = false) {
     self.repo = repo
     self.store = store
+    self.initialIsFresh = initialIsFresh
     _issue = State(initialValue: initial)
+    // An issue opened before shows the comments it had while they load again.
+    let known = store.comments(number: initial.number)
+    _comments = State(initialValue: known ?? [])
+    _commentsLoaded = State(initialValue: known != nil)
+  }
+
+  /// What a write-access answer depends on: the phone can move to another computer while this is open.
+  private struct WriteAccessInputs: Equatable {
+    let machineKey: String?
+    let connected: Bool
   }
 
   private var canWrite: Bool? { store.canWrite }
@@ -303,18 +352,43 @@ struct GitHubIssueDetailScreen: View {
     }
     .scrollContentBackground(.hidden)
     .adeAtmosphericBackground(.sheet)
-    .navigationTitle("#\(issue.number)")
+    .navigationTitle(Text(verbatim: "#\(issue.number)"))
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }
     .alert("Couldn\u{2019}t save", isPresented: Binding(
       get: { errorMessage != nil },
       set: { if !$0 { errorMessage = nil } }
     )) {
+      if let message = errorMessage, isGitHubAuthErrorMessage(message) {
+        Button("Connect GitHub") {
+          errorMessage = nil
+          Task { @MainActor in
+            let github = GitHubAccountConnection.shared
+            await github.connect()
+            if github.state.isConnected && github.problem == nil {
+              await store.start()
+              await load()
+            } else if let problem = github.problem {
+              errorMessage = problem
+            }
+          }
+        }
+      }
       Button("OK", role: .cancel) { errorMessage = nil }
     } message: {
-      Text(errorMessage ?? "")
+      if let message = errorMessage,
+         isGitHubAuthErrorMessage(message),
+         GitHubAccountConnection.shared.state.isConnected {
+        Text("\(message)\n\nIf this computer uses GitHub CLI only, run gh auth login on that computer and retry.")
+      } else {
+        Text(errorMessage ?? "")
+      }
     }
-    .task(id: issue.number) { await load() }
+    .task(id: issue.number) { await load(readsIssue: !initialIsFresh) }
+    .task(id: WriteAccessInputs(
+      machineKey: syncService.focusedMachineKey,
+      connected: syncService.connectionState == .connected
+    )) { await store.ensureWriteAccess() }
   }
 
   @ToolbarContentBuilder
@@ -357,7 +431,7 @@ struct GitHubIssueDetailScreen: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text(issue.title)
+      issueTitleText(issue.title)
         .font(.title3.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -445,31 +519,67 @@ struct GitHubIssueDetailScreen: View {
   }
 
   private var readOnlyNote: some View {
-    Text("This machine has no GitHub credential that can edit issues. Connect GitHub CLI or add a token in \(Brand.name) on the desktop.")
-      .font(.caption)
-      .foregroundStyle(ADEColor.textMuted)
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Connect \(Brand.name) for GitHub to comment on or update issues from this device.")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      GitHubAuthRecoveryControls(
+        showHostCliHintWhenConnected: true,
+        onConnected: {
+          await store.start()
+          await load()
+        },
+        onRetry: {
+          Task {
+            await store.start()
+            await load()
+          }
+        }
+      )
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .adeKitCard(padding: nil)
   }
 
   // MARK: Actions
 
-  private func load() async {
-    if let fresh = try? await syncService.fetchGitHubIssue(repo, number: issue.number) {
-      issue = fresh
-      onChange(fresh)
-    }
+  private func load(readsIssue: Bool = true) async {
+    let number = issue.number
+    async let issueRead: Void = readIssue(number, needed: readsIssue)
     do {
-      comments = try await syncService.fetchGitHubIssueComments(repo, number: issue.number)
+      let read = try await syncService.fetchGitHubIssueComments(repo, number: number)
+      if comments != read { comments = read }
+      store.remember(comments: read, number: number)
       commentsFailed = false
     } catch {
-      commentsFailed = true
+      // Comments of an earlier read stay.
+      commentsFailed = !commentsLoaded || commentsFailed
     }
     commentsLoaded = true
+    await issueRead
+  }
+
+  /// Shows the issue when its own read answers: the comments can take longer.
+  private func readIssue(_ number: Int, needed: Bool) async {
+    guard needed else { return }
+    let writes = stateWrites
+    guard let fresh = try? await syncService.fetchGitHubIssue(repo, number: number),
+          writes == stateWrites else { return }
+    issue = fresh
+    onChange(fresh)
   }
 
   private func setState(closed: Bool, reason: String) async {
     busy = true
-    defer { busy = false }
+    stateWrites += 1
+    defer {
+      busy = false
+      stateWrites += 1
+    }
     do {
+      try store.requireWriteAccess()
       let updated = try await syncService.updateGitHubIssue(
         repo,
         number: issue.number,
@@ -489,8 +599,10 @@ struct GitHubIssueDetailScreen: View {
     busy = true
     defer { busy = false }
     do {
+      try store.requireWriteAccess()
       let comment = try await syncService.commentOnGitHubIssue(repo, number: issue.number, body: body)
       comments.append(comment)
+      store.remember(comments: comments, number: issue.number)
       draft = ""
       ADEHaptics.success()
     } catch {

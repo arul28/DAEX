@@ -86,9 +86,8 @@ import {
   CARRY_OVER_IMPORTABLE_KEYS,
   collectSkippedConfigPaths,
   hasConfigKeyValue,
-  sanitizeCarryOverAiConfig,
+  sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
-import { initializeOrRepairAdeProject } from "../projects/adeProjectService";
 import { writeFileAtomic as durableWriteFileAtomic } from "../state/durableFile";
 import { codedError, encodeCodedErrorMessage } from "../../../shared/codedError";
 import { markExpected } from "../../../shared/expectedError";
@@ -955,6 +954,9 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
     originRaw === "user" || originRaw === "cto" || originRaw === "chat-menu" ? originRaw : undefined;
   const scope = coerceAutomationRuleScope(value.scope);
   const originRequest = asString(value.originRequest)?.trim();
+  const savedByRaw = asString(value.savedBy)?.trim();
+  const savedBy: "person" | "agent" | undefined =
+    savedByRaw === "person" || savedByRaw === "agent" ? savedByRaw : undefined;
   const oneShot = asBool(value.oneShot);
   const maxRunsRaw = asNumber(value.maxRuns);
   const maxRuns = maxRunsRaw != null && Number.isFinite(maxRunsRaw) && maxRunsRaw >= 1 ? Math.floor(maxRunsRaw) : undefined;
@@ -1015,6 +1017,7 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
   if (origin != null) out.origin = origin;
   if (scope != null) out.scope = scope;
   if (originRequest) out.originRequest = originRequest;
+  if (savedBy != null) out.savedBy = savedBy;
   if (oneShot != null) out.oneShot = oneShot;
   if (maxRuns != null) out.maxRuns = maxRuns;
   if (mode != null) out.mode = mode;
@@ -2551,6 +2554,7 @@ function resolveEffectiveConfig(shared: ProjectConfigFile, local: ProjectConfigF
       origin: entry.origin ?? "user",
       ...(entry.scope ? { scope: entry.scope } : {}),
       ...(entry.originRequest?.trim() ? { originRequest: entry.originRequest.trim() } : {}),
+      ...(entry.savedBy === "person" || entry.savedBy === "agent" ? { savedBy: entry.savedBy } : {}),
       ...(entry.oneShot === true ? { oneShot: true } : {}),
       ...(typeof entry.maxRuns === "number" && entry.maxRuns >= 1 ? { maxRuns: Math.floor(entry.maxRuns) } : {}),
       triggers: triggers.map((trigger) => ({
@@ -2930,17 +2934,13 @@ function validateEffectiveConfig(
     const overrideCwd = policy.overrides.cwd;
     if (overrideCwd) {
       const absCwd = path.isAbsolute(overrideCwd) ? overrideCwd : path.join(projectRoot, overrideCwd);
-      if (!isDirectory(absCwd)) {
-        issues.push({ path: `${p}.overrides.cwd`, message: `cwd override does not exist: ${overrideCwd}` });
-      } else if (!isPathWithinProjectRoot(projectRoot, absCwd)) {
+      if (!isPathWithinProjectRoot(projectRoot, absCwd, { allowMissing: true })) {
         issues.push({ path: `${p}.overrides.cwd`, message: `cwd override must stay within the project root: ${overrideCwd}` });
       }
     }
-    for (const suiteId of policy.overrides.testSuiteIds ?? []) {
-      if (!suiteIds.has(suiteId)) {
-        issues.push({ path: `${p}.overrides.testSuiteIds`, message: `Unknown test suite id '${suiteId}'` });
-      }
-    }
+    // Not checked: whether the folder and the `testSuiteIds` exist. The rule
+    // follows the account, and this checkout can lack what another computer
+    // has. A run looks for both in its own lane (`testService.ts`).
     const portRange = policy.overrides.portRange;
     if (portRange) {
       if (!Number.isInteger(portRange.start) || portRange.start <= 0) {
@@ -3264,16 +3264,24 @@ function invalidConfigError(validation: ProjectConfigValidationResult, options: 
   return first && options.onDisk ? markExpected(err, "user") : err;
 }
 
+/** Settings that keep account rows of their own and show their notices with the config's. */
+type NewLaneNotices = {
+  notices(): NonNullable<ProjectConfigSnapshot["accountNotices"]>;
+  /** False when the notice is not one of theirs. */
+  resolveNotice(key: string, choice: "use_local" | "keep"): boolean;
+};
+
 export function createProjectConfigService({
   projectRoot,
-  adeDir,
+  settingsDir,
   projectId,
   db,
   logger,
   storeOfferedApiKey
 }: {
   projectRoot: string;
-  adeDir: string;
+  /** Where `local.yaml` is: the project's folder in DAEX's home (`projectHome.ts`), never the project itself. */
+  settingsDir: string;
   projectId: string;
   db: AdeDb;
   logger: Logger;
@@ -3284,28 +3292,15 @@ export function createProjectConfigService({
    */
   storeOfferedApiKey?: (provider: string, key: string) => void;
 }) {
-  const sharedPath = path.join(adeDir, "ade.yaml");
-  const localPath = path.join(adeDir, "local.yaml");
+  const sharedPath = path.join(settingsDir, "ade.yaml");
+  const localPath = path.join(settingsDir, "local.yaml");
 
   let lastSeenSharedHash: string | null = null;
   let lastSeenLocalHash: string | null = null;
 
   /**
-   * Two content hashes, and no verdict.
-   *
-   * There used to be a trust gate here: a committed `.ade/ade.yaml` could
-   * introduce commands a teammate never approved, so execution refused until
-   * someone confirmed the file. That gate went with the file it guarded — ADE's
-   * configuration is now personal, scoped to an account or a machine, and
-   * nothing arrives from a repository that could run on your computer.
-   *
-   * It was also, by the end, a gate nobody could open. The only control that
-   * called `confirmTrust` was a banner in the Automations tab that renders only
-   * when the rule list contains a shared rule, so a repository with
-   * `automations: []` — ADE's own, among others — could reach a state where
-   * test runs refused and no UI existed to clear it.
-   *
-   * The hashes stay because change detection still needs them.
+   * Two content hashes, for change detection only: a save built on an older
+   * read of the files is refused.
    */
   const buildTrust = ({ sharedHash, localHash }: { sharedHash: string; localHash: string }): ProjectConfigTrust => ({
     sharedHash,
@@ -3380,10 +3375,7 @@ export function createProjectConfigService({
   /**
    * The empty `shared` layer.
    *
-   * `.ade/ade.yaml` is no longer configuration input. It was the one channel
-   * through which a repository could hand your machine a `command`, a
-   * `setupScript` or an agent prompt, and the trust gate that used to guard it
-   * is gone; ignoring the file is what makes that removal safe. The `shared`
+   * A repository's `ade.yaml` is no longer configuration input. The `shared`
    * key stays on the snapshot — dozens of callers round-trip it through
    * `save` — but it is always this empty object.
    */
@@ -3395,12 +3387,12 @@ export function createProjectConfigService({
   });
 
   /**
-   * One-time migration off the committed file.
+   * One-time migration of the older settings file.
    *
-   * If a legacy `.ade/ade.yaml` is still on disk, its non-executable keys move
-   * into `local.yaml` (local always wins on conflict — it is the scope the user
-   * actually edited), its executable keys are dropped, and the file is removed
-   * from the working tree. Deleting the file is what makes this idempotent.
+   * An `ade.yaml` of this computer came to the settings folder with the rest
+   * (`projectHome.ts`). Its non-executable keys move into `local.yaml` (local
+   * always wins on conflict: it is the scope the user actually edited), its
+   * executable keys are dropped, and this copy is deleted, so it runs once.
    */
   const carryOverLegacySharedConfig = (): void => {
     if (!fs.existsSync(sharedPath)) return;
@@ -3430,15 +3422,10 @@ export function createProjectConfigService({
     for (const key of CARRY_OVER_IMPORTABLE_KEYS) {
       if (!hasConfigKeyValue(legacy, key)) continue;
       if (hasConfigKeyValue(local, key)) continue;
-      if (key === "ai") {
-        const sanitized = sanitizeCarryOverAiConfig(legacy.ai);
-        skippedExecutableKeys.push(...sanitized.skipped);
-        if (!sanitized.value) continue;
-        (merged as Record<string, unknown>)[key] = sanitized.value;
-        importedKeys.push(key);
-        continue;
-      }
-      (merged as Record<string, unknown>)[key] = legacy[key];
+      const sanitized = sanitizeCarryOverKey(key, legacy[key]);
+      skippedExecutableKeys.push(...sanitized.skipped);
+      if (sanitized.value === undefined) continue;
+      (merged as Record<string, unknown>)[key] = sanitized.value;
       importedKeys.push(key);
     }
 
@@ -3511,6 +3498,7 @@ export function createProjectConfigService({
   // Settings that follow the account (`projectConfigAccountLayer.ts`). Null
   // until the brain attaches its account store, and on hosts without one.
   let accountLayer: ProjectConfigAccountLayer | null = null;
+  let newLaneSettings: NewLaneNotices | null = null;
 
   /**
    * The snapshot's `localHash`: the file, plus the account's values of the
@@ -3591,7 +3579,7 @@ export function createProjectConfigService({
     // changes the files again, so the next call misses and reads afresh.
     const key = `${fileIdentity(localPath)}|${fileIdentity(sharedPath)}`;
     if (cachedLocalFile?.key !== key) {
-      fs.mkdirSync(adeDir, { recursive: true });
+      fs.mkdirSync(settingsDir, { recursive: true });
       carryOverLegacySharedConfig();
       const localFile = readConfigFile(localPath);
       cachedLocalFile = { key, config: localFile.config, raw: localFile.raw };
@@ -3605,7 +3593,8 @@ export function createProjectConfigService({
     );
     if (snapshot.validation.ok) persistedKey = key;
     stampRunsHere(snapshot);
-    if (parts.notices.length > 0) snapshot.accountNotices = parts.notices;
+    const notices = [...parts.notices, ...(newLaneSettings?.notices() ?? [])];
+    if (notices.length > 0) snapshot.accountNotices = notices;
     return snapshot;
   };
 
@@ -3613,7 +3602,7 @@ export function createProjectConfigService({
   //
   // With a rule store attached (the brain, when it has the account settings
   // store), rules live in the account under the repository, and
-  // `.ade/local.yaml` keeps only what cannot follow it (chat rules, a project
+  // `local.yaml` keeps only what cannot follow it (chat rules, a project
   // with no remote, a rule too large, rules saved while signed out). The
   // account side is `automationRuleAccountSync.ts`; this service merges its
   // rules into `snapshot.local.automations` and routes every write through it.
@@ -3669,7 +3658,7 @@ export function createProjectConfigService({
   const readLocalFileConfig = (): ProjectConfigFile => normalizeConfigFilePaths(readConfigFile(localPath).config, projectRoot);
 
   /**
-   * `.ade/local.yaml` never gets a new provider key (account project plan,
+   * `local.yaml` never gets a new provider key (account project plan,
    * slice Y1). A write keeps an `ai.apiKeys` entry only when the file already
    * holds that exact value: a key still waiting to move to the key store
    * (`localYamlApiKeys.ts`). A new or changed key goes to the key store
@@ -3717,7 +3706,6 @@ export function createProjectConfigService({
 
   const writeLocalFile = (local: ProjectConfigFile): void => {
     const safeLocal = withoutNewPlaintextKeys(local);
-    initializeOrRepairAdeProject(projectRoot, { logger });
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     writeFileAtomicSync(localPath, toCanonicalYaml(safeLocal));
     cachedLocalFile = null;
@@ -3733,7 +3721,7 @@ export function createProjectConfigService({
   const saveCandidate = (candidate: ProjectConfigCandidate, options: { divert?: boolean; chosen?: readonly string[] } = {}): ProjectConfigSnapshot => {
     // `candidate.shared` is accepted and ignored. Callers round-trip the
     // snapshot's (always empty) shared layer; nothing is ever written back to
-    // `.ade/ade.yaml`, which this service no longer reads.
+    // an `ade.yaml`.
     const shared = emptySharedConfig();
     const candidateLocal = normalizeConfigFilePaths(coerceConfigFile(candidate.local), projectRoot);
     const validation = validateCandidate(shared, candidateLocal);
@@ -3745,7 +3733,9 @@ export function createProjectConfigService({
     // Read the file itself, not the cached parse: the cache is keyed on stat
     // identity, which a same-size edit inside the clock's resolution keeps.
     const baseLocalHash = typeof candidate.baseLocalHash === "string" ? candidate.baseLocalHash : null;
-    if (baseLocalHash && localHashOf(readLocalTextFromDisk(localPath)) !== baseLocalHash) {
+    // Also when it is empty: DAEX Web shows a config without settings, and with
+    // no hash, when a read fails. A save from it would remove every setting.
+    if (baseLocalHash !== null && localHashOf(readLocalTextFromDisk(localPath)) !== baseLocalHash) {
       cachedLocalFile = null;
       logger.info("projectConfig.save.changedOnDisk", { localPath });
       throw changedOnDiskError();
@@ -3755,8 +3745,8 @@ export function createProjectConfigService({
     // setting reaches the account (none of these keys is an account row).
     const keyed = withoutNewPlaintextKeys(candidateLocal);
     // A changed setting that follows the account goes there; the file keeps
-    // the account's values for older ADE processes on this computer.
-    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {} };
+    // the account's values, for when the person signs out.
+    const routing = accountLayer ? accountLayer.routeSave(keyed, readLocalFileConfig(), { fromFile: options.divert === false, chosen: options.chosen }) : { local: keyed, refused: [], commit: () => {}, undo: undefined };
     if (routing.refused.length > 0) {
       // Writing only the file would look saved, but the account's value
       // wins on the next read. Fail the save so the person can try again.
@@ -3770,9 +3760,13 @@ export function createProjectConfigService({
 
     const localYaml = toCanonicalYaml(local);
 
-    initializeOrRepairAdeProject(projectRoot, { logger });
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    writeFileAtomicSync(localPath, localYaml);
+    try {
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      writeFileAtomicSync(localPath, localYaml);
+    } catch (error) {
+      routing.undo?.();
+      throw error;
+    }
     cachedLocalFile = null;
     routing.commit();
 
@@ -3787,7 +3781,7 @@ export function createProjectConfigService({
     return snapshot;
   };
 
-  /** Write the account's values into the file for older ADE processes; never throws. */
+  /** Write the account's values into the file, for when the person signs out; never throws. */
   const mirrorAccountSettings = (): void => {
     try {
       const mirrored = accountLayer?.mirror(readLocalFileConfig());
@@ -3803,7 +3797,7 @@ export function createProjectConfigService({
   return {
     /**
      * Attach the account settings store (the brain does). Until then, and on
-     * hosts without one, every setting lives in `.ade/local.yaml` as before.
+     * hosts without one, every setting lives in `local.yaml` as before.
      */
     setAccountSettingsStore(args: {
       backend: () => ProjectConfigAccountBackend | null;
@@ -3812,7 +3806,10 @@ export function createProjectConfigService({
       computer?: () => string | null;
       noProject?: boolean;
       statePath: string;
+      /** The new-lane settings, which keep rows of their own (`projectNewLaneSettings.ts`) and show their notices with these. */
+      newLaneSettings?: NewLaneNotices | null;
     } | null): void {
+      newLaneSettings = args?.newLaneSettings ?? null;
       accountLayer = args
         ? createProjectConfigAccountLayer({ ...args, rules: { coerceFile: coerceConfigFile, validAlone: configValidAlone }, logger })
         : null;
@@ -3820,7 +3817,7 @@ export function createProjectConfigService({
     },
 
     /**
-     * Move the settings that follow the account out of `.ade/local.yaml`
+     * Move the settings that follow the account out of `local.yaml`
      * (write-if-absent), then mirror the account's values into the file. Call
      * after the account store has synced.
      */
@@ -3843,6 +3840,7 @@ export function createProjectConfigService({
      */
     resolveAccountSettingNotice(args: { key: string; choice: "use_local" | "keep" }): ProjectConfigSnapshot {
       const choice = args?.choice === "use_local" ? "use_local" : "keep";
+      if (newLaneSettings?.resolveNotice(args?.key, choice)) return readSnapshotFromDisk();
       const outcome = accountLayer && typeof args?.key === "string" ? accountLayer.resolve(args.key, choice, readLocalFileConfig()) : "missing";
       if (outcome === "refused") {
         // The notice stays; the person can try again.
@@ -3855,7 +3853,7 @@ export function createProjectConfigService({
     /**
      * Attach the account's rule store (the brain does, when it has the
      * account settings store). Until then, and on hosts without one, rules
-     * live in `.ade/local.yaml` as before.
+     * live in `local.yaml` as before.
      */
     setAutomationRuleStore(store: AutomationRuleAccountStore | null): void {
       automationRuleSync = store
@@ -3894,7 +3892,7 @@ export function createProjectConfigService({
       }
     },
 
-    /** Move rules from `.ade/local.yaml` into the account; see `AutomationRuleAccountSync.migrate`. */
+    /** Move rules from `local.yaml` into the account; see `AutomationRuleAccountSync.migrate`. */
     migrateAutomationRulesToAccount(): { moved: number; renamed: string[] } {
       try {
         return automationRuleSync?.migrate() ?? { moved: 0, renamed: [] };
@@ -3921,7 +3919,7 @@ export function createProjectConfigService({
     /**
      * Create or replace one rule. A rule that can follow the account is filed
      * there (with the requested home, else the saved rule's, else this
-     * computer); otherwise it is saved in `.ade/local.yaml`, and a rule saved
+     * computer); otherwise it is saved in `local.yaml`, and a rule saved
      * there while signed out moves on sign-in.
      */
     saveAutomationRule(
@@ -4016,7 +4014,7 @@ export function createProjectConfigService({
     },
 
     /**
-     * Merge a partial AI config into `.ade/local.yaml`. The shared layer is no
+     * Merge a partial AI config into `local.yaml`. The shared layer is no
      * longer written (see `saveCandidate`), so a merge into it would drop the
      * change without an error.
      */

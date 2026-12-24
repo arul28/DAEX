@@ -449,9 +449,10 @@ html[data-motion="reduced"] .ade-gate *::after {
 }
 
 .ade-clerk-provider {
-  justify-content: flex-start;
-  gap: 12px;
-  padding: 0 16px 0 18px;
+  height: 44px;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 16px;
 }
 
 .ade-clerk-provider:disabled {
@@ -459,9 +460,9 @@ html[data-motion="reduced"] .ade-gate *::after {
   cursor: not-allowed;
 }
 
-/* A quiet tag at the end of the recommended row, same height as the others. */
+/* A quiet tag beside a provider label (e.g. "Last used"). */
 .ade-clerk-recommended {
-  margin-left: auto;
+  margin-left: 2px;
   padding: 2px 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--gate-violet) 16%, transparent);
@@ -470,6 +471,11 @@ html[data-motion="reduced"] .ade-gate *::after {
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 16px;
+}
+
+.ade-glass-primary .ade-clerk-recommended {
+  background: rgb(255 255 255 / 18%);
+  color: white;
 }
 
 .ade-clerk-in-app-hint {
@@ -720,7 +726,11 @@ html[data-motion="reduced"] .ade-gate *::after {
 /* The optional invitation sits below all sign-in methods. */
 .ade-glass-invite {
   margin-top: 8px;
+  --reward-accent: var(--gate-accent-text);
+  --reward-text-2: var(--gate-text-2);
 }
+
+.ade-glass-invite:has(> .ade-reward) { margin-top: 16px; }
 
 .ade-glass-invite + .ade-glass-legal {
   margin-top: 12px;
@@ -821,25 +831,16 @@ html[data-motion="reduced"] .ade-gate *::after {
   .ade-glass-invite + .ade-glass-legal { margin-top: 6px; padding-top: 12px; }
 }
 
-/* ── Choose your projects: account pill and the GitHub row on top ── */
-
-/* Who is signed in, at the header's right. */
+/* Who is signed in, at the right of the "Choose your projects" header. */
 .ade-fr-account {
-  margin-left: auto;
   flex: 0 0 auto;
   min-width: 0;
-  max-width: 280px;
+  max-width: 220px;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 30px;
-  padding: 0 9px 0 4px;
-  border-radius: 999px;
-  border: 1px solid var(--gate-glass-edge);
-  background: var(--gate-chip-fill);
-  font-size: 12px;
-  color: var(--color-fg);
-  align-self: flex-start;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--gate-text-2);
 }
 
 .ade-fr-account-avatar {
@@ -847,11 +848,11 @@ html[data-motion="reduced"] .ade-gate *::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
   overflow: hidden;
-  background: color-mix(in srgb, var(--gate-violet) 30%, transparent);
+  background: var(--gate-chip-hover);
   color: var(--color-fg);
   font-size: 10px;
   font-weight: 600;
@@ -870,21 +871,6 @@ html[data-motion="reduced"] .ade-gate *::after {
   text-overflow: ellipsis;
 }
 
-.ade-fr-account-check {
-  flex: 0 0 auto;
-  color: var(--color-success, #22c55e);
-}
-
 @media (max-width: 560px) {
   .ade-fr-account { display: none; }
-}
-
-/* The footer's quiet exit while Connect GitHub is the card's primary. */
-.ade-glass-secondary.ade-fr-cta--quiet {
-  width: auto;
-  height: 36px;
-  margin-left: auto;
-  padding: 0 16px;
-  border-radius: 10px;
-  font-size: 13px;
 }

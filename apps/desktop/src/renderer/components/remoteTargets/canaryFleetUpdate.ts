@@ -79,6 +79,7 @@ function impactWeight(impact: UpdateImpact | null | undefined): number | null {
   return impact.chats.length * 100
     + (impact.unsavedEditors ?? 0) * 50
     + (impact.voiceDictationActive ? 50 : 0)
+    + (impact.voiceCallActive ? 50 : 0)
     + impact.cliSessions * 10
     + impact.terminals;
 }

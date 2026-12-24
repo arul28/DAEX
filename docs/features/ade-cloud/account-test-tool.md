@@ -5,11 +5,10 @@ server switches without a deploy. Every change takes effect on the account's
 next read (a few seconds in the apps). Nothing here touches Stripe.
 
 - Script: `scripts/cloud-owner.mjs`
-- Routes: `POST /cloud/owner/account`, `POST /cloud/owner/settings`
+- Routes: `POST /cloud/owner/account`, `POST /cloud/owner/comps`, `POST /cloud/owner/settings`
   (`apps/account-directory/src/cloud/ownerAccounts.ts`)
 - Switches: `apps/account-directory/src/cloud/settings.ts`
-- Storage: `cloud_accounts.test_*`, `cloud_settings`, `cloud_owner_log`
-  (migration 0056)
+- Storage: `cloud_accounts.test_*` (migration 0056), `cloud_accounts.comp_*` (migration 0131), `cloud_earned_hours` (`owner_bonus`), `cloud_settings`, `cloud_owner_log`
 
 ## Who can use it
 
@@ -55,13 +54,19 @@ Name an account by its verified email or its Clerk user id (`user_…`).
 
 | Command | What it does |
 |---|---|
-| `show <account>` | The real plan, the test, what is in force now, and the last changes |
-| `act-as <account> free\|plus\|pro\|max` | The account acts as that plan: computer limit, outside agents, sponsored cards and their notices. Its credits are that plan's, or its own when it has more |
+| `show <account>` | The real plan, active gift, never-expiring bonus credits, any test, what is in force now, and the last changes |
+| `comp <account> plus\|pro\|max\|off` | Gives the account a **real** paid plan everywhere (limits, monthly auto-renewing credits at $0, Revyl backup iPhone, signed App Store builds, 10-day idle cleanup, no ads, no GitHub lock, exempt from the free-use cap). No end date by default (optional `--days N` up to 3,650, `--note "why"`, `--force` to stack on an active Stripe subscription, `--no-email` to skip the welcome email). `off` takes it back like a normal downgrade. Subscribing via Stripe Checkout replaces the gift immediately. Clears any old `act-as` test |
+| `comp-list` | Lists every active gifted account (`comp_plan`) and every active `act-as` / `limits` test |
+| `bonus <account> <credits>` | Adds never-expiring bonus credits (`cloud_earned_hours`, reason `owner_bonus`) straight to the account's balance, in the account's shown credit scale (same bucket as promo codes and referrals; spent after monthly plan credits). Optional `--note "why"`, `--no-email` |
+| `act-as <account> free\|plus\|pro\|max` | Owner testing tool (max 90 days): the account acts as that plan for limits, hours and cards, while real-plan routes (Revyl, signed builds, idle cleanup) stay on the real plan |
 | `limits <account> --computers N --credits N` | Its own computer limit and monthly credits this period, on top of the plan (`limits <account>` with no options clears both). `--credits` counts what the account's DAEX app shows: under Pricing v3 that is 10 per Medium-hour, so Plus reads 1,000. `--hours N` still works and counts old units, one Medium-hour each (`--hours 50` is 500 credits under Pricing v3). `show` prints credits in the account's scale and names it. The DAEX Cloud iPhone draws from those credits: there is no separate iPhone limit |
 | `phone <account> on\|off` | On the DAEX Cloud iPhone's beta list, or off it. Not a test: it stays until changed. While `CLOUD_PHONE_ACCESS` is `beta`, `off` stops a running phone (under `all`, the list doesn't decide access). A tester picks their own phones' provider (`auto`, NoMac or Revyl) in a DAEX beta build or with `daex cloud phone-provider` |
 | `tester <account> on\|off` | On or off the sponsored testers list |
 | `mac <account> on\|off` | On or off the DAEX Cloud Mac's testers list (an email with no account yet waits for one). Not a test: it stays until changed. While `mac_computers` is `testers`, `off` stops the account's Macs and keeps their drives |
 | `mac-testers` | The Mac's testers, the emails still waiting, and the switch in force |
+| `upstream` | DAEX Upstream: the switch in force, its testers, the emails still waiting, and its projects with how many issues people started and merged |
+| `upstream-tester <account> on\|off` | On or off DAEX Upstream's testers list (an email with no account yet waits for one). It decides who sees the page while `upstream` is `testers` |
+| `upstream-project <owner/name> on\|off` | Approves a public GitHub project for DAEX Upstream, or takes it out. The server reads the project first and refuses one that is private, archived, or closed to issues or to pull requests from everyone |
 | `mac-template [stable\|beta] [--drive <name>] [--min-version <x.y.z>]` | A channel's Mac template drive (`<prefix>template:<channel>`, built with `infra/ade-cloud-mac/build-template.mjs`; refused until NoMac has it) and the DAEX release its Macs start on. `""` clears either; no channel reads both |
 | `ad-format <account> below_reply\|above_prompt\|inline\|switch` | Where this account's sponsored cards show: under the reply, docked above the prompt box, or one linked sentence at the end of the reply (`switch`: whatever `gravity_format` says). Not a test: it stays until changed |
 | `free-models-meter <account> slowed\|paused\|reset` | Puts the account's DAEX Free Models no-ads meter at that line (`freeModelsMeter.ts`), to see the slowed and paused notices and refusals. Not a test: the account's next ad request in one of those chats resets it. `show` prints the meter, the throttle and whether the GitHub rule locks them |
@@ -133,6 +138,7 @@ real one, so:
 | `free_models_gravity_weight_pct` | `10`, `0`, `5`, `20` | none | The percent of a Gravity call's would-be cost that comes off the bar |
 | `free_models_own_key` | `off`, `testers`, `all` | none (needs `free_models_fallback` on) | GPT-6.1 Terra and GPT-6.2 Sol, which only DAEX's own key runs: nobody, the testers list, or everyone DAEX Free Models reach |
 | `mac_computers` | `off`, `testers`, `all` | `MAC_COMPUTERS` | The DAEX Cloud Mac: nobody, the Mac's testers list, or every account. At `off` no answer says anything of the Mac; going back stops every running Mac and keeps its drive under the normal cleanup clock. Off too without `NOMAC_API_KEY` |
+| `upstream` | `off`, `testers`, `all` | | DAEX Upstream: nobody, its testers list, or every account. At `off` every route is a 404 and no app shows the page |
 | `mac_idle_stop_minutes` | `5`, `3`, `10`, `15` | none | How long a Mac waits with no work before it stops (its drive stays) |
 | `gravity_format` | `below_reply`, `above_prompt`, `inline`, `split` | none | Where cards show for every account; `split` holds each account to one of the three by its id (the same on every machine). An account set with `ad-format` keeps its own |
 | `gravity_format_split` | `70-20-10`, `80-15-5`, `60-25-15`, `50-30-20`, `34-33-33` | none | Under `split`, the share of new accounts for under the reply, inline and above the prompt box, in that order. An account keeps the format it was first given (`cloud_sponsored_formats`), so a change moves only accounts ads reach for the first time |
@@ -231,6 +237,14 @@ Small keeps working to an account whose Small uses hours.
 Route `POST /cloud/owner/lifecycle`
 (`apps/account-directory/src/lifecycleEmail/`, migration 0089). Every campaign
 starts off; `LIFECYCLE_EMAILS=0` (a Worker var) stops every send.
+
+Every customer email (these, the welcome, the DAEX Cloud and new-device
+notices, the lane invite) is drawn by one frame,
+`apps/account-directory/src/emailFrame.ts`. Its pictures are in
+`apps/web/public/images/email/` and load from daex.dev, which keeps each one
+for a year, a missing one included. Give a changed picture a new file name.
+`deploy-web.yml` deploys the website before the account directory, so a new
+picture is there before an email asks for it.
 
 | Command | What it does |
 |---|---|

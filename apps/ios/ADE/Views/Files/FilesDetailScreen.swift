@@ -1,50 +1,150 @@
 import SwiftUI
 import UIKit
 
+struct ExportedFileItem: Identifiable {
+  let id = UUID()
+  let url: URL
+}
+
+/// One open file. This outer view hears every sync publish and does no more
+/// than note what the page needs from it; the page itself is drawn again only
+/// when that, or the file's own content, changed.
 struct FilesDetailScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  var syncService: SyncService { syncPublishes.service }
+  private let workspace: FilesWorkspace
+  private let focusLine: Int?
+  private let transitionNamespace: Namespace.ID?
+  private let onBack: (() -> Void)?
+  private let navigateToDirectory: (String) -> Void
+  private let duoChrome: FilesDuoEditorChrome?
+  private let computerIsOff: Bool
+  @StateObject private var model: FilesDetailModel
+
+  /// `computerIsOff`: the file is on another computer, and that one is off.
+  init(
+    workspace: FilesWorkspace,
+    relativePath: String,
+    focusLine: Int?,
+    transitionNamespace: Namespace.ID?,
+    onBack: (() -> Void)? = nil,
+    navigateToDirectory: @escaping (String) -> Void,
+    duoChrome: FilesDuoEditorChrome? = nil,
+    slot: FilesEditorSlot = .main,
+    computerIsOff: Bool = false
+  ) {
+    self.workspace = workspace
+    self.focusLine = focusLine
+    self.transitionNamespace = transitionNamespace
+    self.onBack = onBack
+    self.navigateToDirectory = navigateToDirectory
+    self.duoChrome = duoChrome
+    self.computerIsOff = computerIsOff
+    _model = StateObject(wrappedValue: FilesDetailModel.opening(
+      relativePath,
+      in: workspace,
+      slot: duoChrome?.isSide == true ? .side : slot,
+      focusLine: focusLine,
+      sync: SyncMenuSafePublisher.shared.service
+    ))
+  }
+
+  private struct FileRead: Equatable {
+    let revision: Int
+    /// The workspace's computer: the file is read again when it is back.
+    let link: LaneComputerLink
+  }
+
+  private struct DiffRead: Equatable {
+    let mode: FilesDiffMode
+    let link: LaneComputerLink
+  }
+
+  @State private var steady = SteadyViewHolder<FilesDetailPage>()
+
+  var body: some View {
+    let syncService = syncPublishes.service
+    let link = syncService.laneComputerLink(workspace.id)
+    steady(FilesDetailPage(
+      syncService: syncService,
+      model: model,
+      workspace: workspace,
+      focusLine: focusLine,
+      transitionNamespace: transitionNamespace,
+      onBack: onBack,
+      navigateToDirectory: navigateToDirectory,
+      duoChrome: duoChrome,
+      computerIsOff: computerIsOff
+    ))
+    // What the file is read for is no part of the page, which draws none of it.
+    .activeTabTask(id: FileRead(revision: syncService.filesProjectionRevision, link: link)) { read in
+      await model.refresh(read.link)
+    }
+    // Only while a diff is on screen.
+    .activeTabTask(id: model.mode == .diff ? DiffRead(mode: model.diffMode, link: link) : nil) { read in
+      await model.refreshDiff(read.link)
+    }
+  }
+}
+
+struct FilesDetailPage: View, Equatable {
+  /// Not observed: the body draws nothing from it.
+  let syncService: SyncService
+  @ObservedObject var model: FilesDetailModel
   /// Held landscape on a phone (the Duo's closed display included) the
   /// rail has little height: Changes moves into ⋯ so the tabs keep room.
   @Environment(\.verticalSizeClass) var verticalSizeClass
-  @Environment(\.dismiss) var dismissViewer
+  @State var dismissViewer = SteadyDismiss()
 
   let workspace: FilesWorkspace
-  let relativePath: String
   let focusLine: Int?
   let transitionNamespace: Namespace.ID?
-  var onBack: (() -> Void)? = nil
+  let onBack: (() -> Void)?
   let navigateToDirectory: (String) -> Void
   /// Set by the Duo's Files window: the viewer's controls move into the system
   /// toolbar (the edge bar held landscape) and the breadcrumb becomes the
   /// subtitle. Nil keeps the phone's in-content strip.
-  var duoChrome: FilesDuoEditorChrome? = nil
+  let duoChrome: FilesDuoEditorChrome?
+  /// Says so above the file, and shows no load error under it.
+  let computerIsOff: Bool
 
-  @State var blob: SyncFileBlob?
-  @State var errorMessage: String?
-  @State var metadata: FilesFileMetadata?
-  @State var mode: FilesEditorMode = .preview
-  @State var markdownViewMode: FilesMarkdownViewMode = .preview
-  @State var diffMode: FilesDiffMode = .unstaged
-  @State var diffRenderState: FilesDiffRenderState?
-  @State var diffErrorMessage: String?
-  @State var historyEntries: [GitFileHistoryEntry] = []
-  @State var historyErrorMessage: String?
-  @State var hasLoadedHistory = false
-  @State var hasLoadedDiff = false
+  nonisolated static func == (lhs: FilesDetailPage, rhs: FilesDetailPage) -> Bool {
+    // The closures only act: they do the same thing for the same file.
+    lhs.workspace == rhs.workspace
+      && lhs.focusLine == rhs.focusLine
+      && lhs.transitionNamespace == rhs.transitionNamespace
+      && (lhs.onBack == nil) == (rhs.onBack == nil)
+      && lhs.duoChrome?.slots == rhs.duoChrome?.slots
+      && lhs.computerIsOff == rhs.computerIsOff
+  }
+
   @State var isDetailsSheetPresented = false
-  @State var codeLayoutMode: FilesCodeLayoutMode = .wrap
-  @State var lastHandledFilesProjectionRevision: Int?
-  @State var lastFilesDetailReload = Date.distantPast
+  @State var exportedFileItem: ExportedFileItem? = nil
+  @State var exportedFileCleanupURL: URL? = nil
+  @State var isExportingFile = false
+  @State var exportTask: Task<Void, Never>? = nil
   /// The trailing safe area the edge bar reserves (wide, held landscape).
   @State var railInset: CGFloat = 0
 
-  var language: FilesLanguage {
-    FilesLanguage.detect(languageId: blob?.languageId, filePath: relativePath)
+  var relativePath: String { model.path }
+  var blob: SyncFileBlob? { model.blob }
+  var mode: FilesEditorMode { model.mode }
+  var markdownViewMode: FilesMarkdownViewMode { model.markdownViewMode }
+  var diffMode: FilesDiffMode { model.diffMode }
+  var codeLayoutMode: FilesCodeLayoutMode { model.codeLayoutMode }
+
+  private var metadata: FilesFileMetadata? {
+    guard let blob, model.hasLoadedHistory else { return nil }
+    let latest = model.historyEntries.first
+    return FilesFileMetadata(
+      sizeText: formattedFileSize(blob.size),
+      languageLabel: fileKindLabel(for: blob),
+      lastCommitTitle: latest?.subject,
+      lastCommitDateText: relativeDateDescription(from: latest?.authoredAt)
+    )
   }
 
-  var imageCacheKey: String {
-    "files-preview::\(workspace.id)::\(relativePath)"
+  var language: FilesLanguage {
+    FilesLanguage.detect(languageId: blob?.languageId, filePath: relativePath)
   }
 
   var editorModes: [FilesEditorMode] {
@@ -52,7 +152,7 @@ struct FilesDetailScreen: View {
   }
 
   var historyFallback: FilesSectionFallback? {
-    filesHistoryFallback(laneId: workspace.laneId, entries: historyEntries, errorMessage: historyErrorMessage)
+    filesHistoryFallback(laneId: workspace.laneId, entries: model.historyEntries, errorMessage: model.historyErrorMessage)
   }
 
   var isMarkdownFile: Bool {
@@ -76,7 +176,7 @@ struct FilesDetailScreen: View {
       if let blob {
         filesContentHero(blob: blob)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-      } else if errorMessage == nil {
+      } else if model.errorMessage == nil, !computerIsOff {
         ADECardSkeleton(rows: 4)
           .padding(16)
         Spacer(minLength: 0)
@@ -84,6 +184,7 @@ struct FilesDetailScreen: View {
         Spacer(minLength: 0)
       }
     }
+    .fills(dismissViewer)
     .adeScreenBackground()
     .adeNavigationGlass()
     .adeRootTabBarHidden()
@@ -103,13 +204,19 @@ struct FilesDetailScreen: View {
         viewerHeader
           .padding(.horizontal, 12)
           .padding(.top, 6)
-        if let errorMessage {
+        if computerIsOff {
+          FilesMachineOfflineBanner()
+            .padding(.horizontal, 16)
+            .background(ADEColor.pageBackground.opacity(0.94))
+        }
+        // With a copy on screen it is a failed export, not the load.
+        if let errorMessage = model.errorMessage, !computerIsOff || blob != nil {
           FilesCompactBanner(
             symbol: "exclamationmark.triangle.fill",
             tint: ADEColor.danger,
             title: errorMessage,
             actionTitle: "Retry",
-            onAction: { Task { await load() } }
+            onAction: { Task { await model.load() } }
           )
           .padding(.horizontal, 16)
           .background(ADEColor.pageBackground.opacity(0.94))
@@ -132,27 +239,22 @@ struct FilesDetailScreen: View {
         blob: blob,
         metadata: metadata,
         language: language,
-        historyEntries: historyEntries,
+        historyEntries: model.historyEntries,
         historyFallback: historyFallback,
-        hasLoadedHistory: hasLoadedHistory,
+        hasLoadedHistory: model.hasLoadedHistory,
         isLaneBacked: workspace.laneId != nil
       )
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
       .environmentObject(syncService)
     }
-    .task(id: syncService.filesProjectionRevision) {
-      await refreshForFilesProjectionRevision(syncService.filesProjectionRevision)
+    .sheet(item: $exportedFileItem, onDismiss: cleanupExportedFile) { item in
+      WorkActivityViewController(items: [item.url])
     }
-    .task(id: mode) {
-      if mode == .diff {
-        await loadDiff()
-      }
-    }
-    .task(id: diffMode) {
-      if mode == .diff {
-        await loadDiff()
-      }
+    .onDisappear {
+      exportTask?.cancel()
+      exportTask = nil
+      cleanupExportedFile()
     }
   }
 
@@ -201,8 +303,7 @@ struct FilesDetailScreen: View {
       )
       .padding(16)
     } else if filesIsImagePreviewable(path: relativePath, blob: blob) {
-      FilesImagePreview(blob: blob, cacheKey: imageCacheKey)
-        .id(imageCacheKey)
+      FilesImagePreview(image: model.image, isDecoding: model.isDecodingImage)
     } else if blob.isBinary {
       let binaryKind = filesBinaryKind(path: relativePath, mimeType: blob.mimeType)
       FilesContentFallback(
@@ -238,6 +339,7 @@ struct FilesDetailScreen: View {
               text: filesPartialPreviewPrefix(blob.content),
               language: language,
               focusLine: focusLine,
+              place: model.place,
               layoutMode: codeLayoutMode,
               fillsContainer: true
             )
@@ -256,17 +358,19 @@ struct FilesDetailScreen: View {
             text: blob.content,
             language: .markdown,
             focusLine: focusLine,
+            place: model.place,
             layoutMode: codeLayoutMode,
             fillsContainer: true
           )
         } else {
-          FilesMarkdownPreview(text: filesStripYamlFrontmatter(blob.content), fillsContainer: true)
+          FilesMarkdownPreview(text: filesStripYamlFrontmatter(blob.content), place: model.place, fillsContainer: true)
         }
       } else {
         SyntaxHighlightedCodeView(
           text: blob.content,
           language: language,
           focusLine: focusLine,
+          place: model.place,
           layoutMode: codeLayoutMode,
           fillsContainer: true
         )
@@ -283,80 +387,72 @@ struct FilesDetailScreen: View {
         message: "Open this file from a lane-backed workspace to compare working tree or staged changes."
       )
       .padding(16)
-    } else if !hasLoadedDiff, diffErrorMessage == nil {
-      ADECardSkeleton(rows: 5)
-        .padding(16)
-    } else if let diffErrorMessage {
+    } else if computerIsOff, model.diff == nil {
+      Color.clear
+    } else if let diffErrorMessage = model.diffErrorMessage {
       FilesCompactBanner(
         symbol: "exclamationmark.triangle.fill",
         tint: ADEColor.danger,
         title: diffErrorMessage,
         actionTitle: "Retry",
-        onAction: { Task { await loadDiff() } }
+        onAction: { Task { await model.loadDiff() } }
       )
       .padding(16)
-    } else if let diffRenderState, diffRenderState.diff.isBinary == true {
+    } else if let diffRenderState = model.diff, diffRenderState.diff.isBinary == true {
       FilesContentFallback(
         symbol: "doc.badge.gearshape",
         title: "Binary diff",
         message: "The machine reported a binary diff that cannot be rendered inline."
       )
       .padding(16)
-    } else if let diffRenderState, !diffRenderState.hasVisibleChanges {
+    } else if let diffRenderState = model.diff, !diffRenderState.hasVisibleChanges {
       FilesContentFallback(
         symbol: "checkmark.circle",
         title: "No \(diffMode.title.lowercased()) changes",
         message: "This file matches the selected \(diffMode.title.lowercased()) diff scope."
       )
       .padding(16)
-    } else if let diffRenderState, let limit = diffRenderState.previewLimit {
+    } else if let diffRenderState = model.diff, let limit = diffRenderState.previewLimit {
       FilesContentFallback(
         symbol: "arrow.left.arrow.right",
         title: limit.title,
         message: limit.message
       )
       .padding(16)
-    } else if let diffRenderState {
+    } else if let diffRenderState = model.diff {
       FilesInlineDiffView(
+        diffMode: diffMode,
+        place: model.place,
         lines: diffRenderState.inlineLines,
         language: FilesLanguage.detect(languageId: diffRenderState.diff.language, filePath: relativePath),
         layoutMode: codeLayoutMode,
         fillsContainer: true
       )
+      .id(diffMode)
     } else {
-      FilesContentFallback(
-        symbol: "arrow.left.arrow.right",
-        title: "No diff available",
-        message: "Nothing cached for \(diffMode.title.lowercased()) diff. Reconnect or refresh to try again."
-      )
-      .padding(16)
+      ADECardSkeleton(rows: 5)
+        .padding(16)
     }
   }
 }
 
-/// The loader primes ADEImageCache for both cached and live file reads.
-/// A new revision can replace the bytes at the same workspace path.
 private struct FilesImagePreview: View {
-  let blob: SyncFileBlob
-  let cacheKey: String
-  @State private var image: UIImage?
+  let image: UIImage?
+  let isDecoding: Bool
 
   var body: some View {
-    Group {
-      if let image {
-        ZoomableImageView(image: image, fillsContainer: true)
-      } else {
-        FilesContentFallback(
-          symbol: "photo",
-          title: "Image preview pending",
-          message: "The machine returned metadata only. Reconnect to stream the full bytes."
-        )
-        .padding(16)
-      }
-    }
-    .onChange(of: blob, initial: true) { _, file in
-      let hasBytes = !file.content.isEmpty || file.dataUrl?.isEmpty == false
-      image = hasBytes ? ADEImageCache.shared.cachedImage(for: cacheKey) : nil
+    if let image {
+      ZoomableImageView(image: image, fillsContainer: true)
+    } else if isDecoding {
+      // A moment: the bytes are here.
+      Color.clear
+    } else {
+      FilesContentFallback(
+        symbol: "photo",
+        title: "Image preview pending",
+        message: "The machine returned metadata only. Reconnect to stream the full bytes."
+      )
+      .padding(16)
     }
   }
 }

@@ -12,7 +12,7 @@ import UIKit
 
 struct PhoneUpdateBlockedScreen: View {
   let requirement: PhoneUpdateRequirement
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
 
   var body: some View {
     HubCenteredPage(maxWidth: 424, spacing: 20) {
@@ -66,7 +66,7 @@ struct PhoneUpdateBlockedScreen: View {
 
 // MARK: - The machine the phone works on
 
-/// What blocks the focused machine, and what the phone can do about it.
+/// What blocks a machine, and what the phone can do about it.
 struct MachineVersionBlock: Equatable {
   enum Remedy: Equatable {
     /// `machine.updateAndRestart` from the phone, with its impact confirmation.
@@ -82,23 +82,32 @@ struct MachineVersionBlock: Equatable {
   let machineName: String
   let requirement: DesktopUpdateRequirement
   let remedy: Remedy
+  /// The screens show it connected.
+  var isLive = true
+  /// What it said about its last update.
+  var facts: HostUpdateFacts? = nil
 }
 
-/// The focused machine's block, or nil while it may keep working. A sleeping
-/// (or offline) ADE Cloud computer is never blocked: reading it never wakes
-/// it, and only doing does. A desktop stays blocked while its update is in
-/// flight, so the card follows the restart instead of vanishing under it.
+/// The block of the focused machine (or of `machineKey`), or nil while it may
+/// keep working. A sleeping (or offline) ADE Cloud computer is never blocked:
+/// reading it never wakes it, and only doing does. A desktop stays blocked
+/// while its update is in flight, so the card follows the restart instead of
+/// vanishing under it.
 @MainActor
 func focusedMachineVersionBlock(
   sync: SyncService,
   gate: ClientUpdateGateStore,
-  updates: MachineUpdateStore
+  updates: MachineUpdateStore,
+  machineKey: String? = nil
 ) -> MachineVersionBlock? {
-  guard let key = sync.focusedMachineKey,
-        let version = sync.hostAppVersionByMachineKey[key],
+  guard let key = machineKey ?? sync.focusedMachineKey else { return nil }
+  let isFocused = key == sync.focusedMachineKey
+  let machine = isFocused ? nil : sync.machineFleet?.machine(for: key)
+  guard let version = isFocused ? sync.hostAppVersionByMachineKey[key] : machine?.appVersion,
         let requirement = gate.desktopRequirement(forMachineVersion: version) else { return nil }
-  let connected = sync.connectionState == .connected
-  let name = sync.machineDisplayName
+  let connected = isFocused ? sync.presentedLink.showsLive : machine?.state == .live
+  let name = machine?.name ?? sync.machineDisplayName
+  let facts = isFocused ? sync.hostUpdateFactsByMachineKey[key] : machine?.updateFacts
   if sync.cloudMachineFleetKeys.contains(key) {
     guard connected else { return nil }
     if let instance = sync.cloudServerInstance(fleetKey: key), !instance.isAwake { return nil }
@@ -112,7 +121,7 @@ func focusedMachineVersionBlock(
   let updating = updates.updatingKeys.contains(key)
     || updates.checkingKeys.contains(key)
     || updates.attempts[key].map {
-      describeMachineUpdateAttempt($0, live: connected, version: version, facts: sync.hostUpdateFactsByMachineKey[key], now: Date()).inFlight
+      describeMachineUpdateAttempt($0, live: connected, version: version, facts: facts, now: Date()).inFlight
     } == true
   guard connected || updating else { return nil }
   let remedy: MachineVersionBlock.Remedy = updates.canAsk(machineKey: key) || updating
@@ -124,11 +133,16 @@ func focusedMachineVersionBlock(
       targetVersion: requirement.targetVersion
     ))
     : .updateOnMachine
-  return MachineVersionBlock(machineKey: key, machineName: name, requirement: requirement, remedy: remedy)
+  return MachineVersionBlock(
+    machineKey: key, machineName: name, requirement: requirement, remedy: remedy,
+    isLive: connected, facts: facts
+  )
 }
 
 /// Over the project tabs while the focused machine must update.
 struct FocusedMachineUpdateGate: View {
+  /// Over a chat of the Hub, which lies over the tabs and their gate.
+  var coversHubChat = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @ObservedObject private var gate = ClientUpdateGateStore.shared
@@ -138,8 +152,55 @@ struct FocusedMachineUpdateGate: View {
 
   var body: some View {
     if let block = focusedMachineVersionBlock(sync: syncService, gate: gate, updates: updates) {
-      MachineVersionBlockScreen(block: block, syncService: syncService)
-        .machineUpdateConfirmation(origin: Self.updateOrigin)
+      let origin = coversHubChat ? "\(Self.updateOrigin).hubChat" : Self.updateOrigin
+      MachineVersionBlockScreen(block: block, syncService: syncService, origin: origin, leavesPage: coversHubChat)
+        .machineUpdateConfirmation(origin: origin)
+        .id(block.machineKey)
+    }
+  }
+}
+
+extension View {
+  /// Covers a chat or lane page while the other computer it is on must update.
+  /// The tabs' `FocusedMachineUpdateGate` covers the focused computer's.
+  /// The page itself observes nothing for this.
+  /// `onLeave`: how Back leaves the page where nothing presents it (a column).
+  func machineVersionGate(laneId: String?, onLeave: (() -> Void)? = nil) -> some View {
+    machineVersionGate(machineKey: laneId.flatMap { workParseRemoteLaneId($0)?.machineKey }, onLeave: onLeave)
+  }
+
+  /// The same for a page that knows its computer.
+  func machineVersionGate(machineKey: String?, onLeave: (() -> Void)? = nil) -> some View {
+    overlay {
+      if let machineKey {
+        let syncService = SyncMenuSafePublisher.shared.service
+        if let fleet = syncService.machineFleet {
+          PageMachineUpdateGate(machineKey: machineKey, onLeave: onLeave, syncService: syncService, fleet: fleet)
+        }
+      }
+    }
+  }
+}
+
+private struct PageMachineUpdateGate: View {
+  let machineKey: String
+  let onLeave: (() -> Void)?
+  let syncService: SyncService
+  @ObservedObject var fleet: MachineFleet
+  @ObservedObject private var gate = ClientUpdateGateStore.shared
+  @ObservedObject private var updates = MachineUpdateStore.shared
+  /// Its own: two pages of one computer must not both ask to confirm.
+  @State private var origin = "\(FocusedMachineUpdateGate.updateOrigin).\(UUID().uuidString)"
+
+  private var block: MachineVersionBlock? {
+    guard machineKey != syncService.focusedMachineKey else { return nil }
+    return focusedMachineVersionBlock(sync: syncService, gate: gate, updates: updates, machineKey: machineKey)
+  }
+
+  var body: some View {
+    if let block {
+      MachineVersionBlockScreen(block: block, syncService: syncService, origin: origin, leavesPage: true, onLeave: onLeave)
+        .machineUpdateConfirmation(origin: origin)
         .id(block.machineKey)
     }
   }
@@ -148,6 +209,15 @@ struct FocusedMachineUpdateGate: View {
 struct MachineVersionBlockScreen: View {
   let block: MachineVersionBlock
   let syncService: SyncService
+  /// Whose confirmation this screen asks for.
+  var origin = FocusedMachineUpdateGate.updateOrigin
+  /// Over one page, not the project: Back leaves that page.
+  var leavesPage = false
+  /// Leaves a page that nothing presents, such as one in a column.
+  var onLeave: (() -> Void)?
+  @Environment(\.dismiss) private var dismiss
+  /// False in the detail column, where there is no page to leave.
+  @Environment(\.isPresented) private var isPresented
   @ObservedObject private var updates = MachineUpdateStore.shared
   @State private var cloudUpdating = false
   @State private var cloudResult: (ok: Bool, message: String)?
@@ -155,16 +225,18 @@ struct MachineVersionBlockScreen: View {
   var body: some View {
     HubCenteredPage(maxWidth: 516, spacing: 18) {
       VStack(alignment: .leading, spacing: 14) {
-        Button {
-          syncService.showProjectHub()
-        } label: {
-          Label("Machines", systemImage: "chevron.left")
-            .font(.subheadline.weight(.semibold))
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+        if !leavesPage || isPresented || onLeave != nil {
+          Button {
+            if let onLeave { onLeave() } else if leavesPage { dismiss() } else { syncService.showProjectHub() }
+          } label: {
+            Label(leavesPage ? "Back" : "Projects", systemImage: "chevron.left")
+              .font(.subheadline.weight(.semibold))
+              .frame(minHeight: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(ADEColor.accentText)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(ADEColor.accentText)
 
         Image(systemName: "arrow.triangle.2.circlepath")
           .font(.title.weight(.semibold))
@@ -205,9 +277,8 @@ struct MachineVersionBlockScreen: View {
   private func desktopUpdate(_ target: MachineUpdateTarget) -> some View {
     let key = block.machineKey
     let attempt = updates.attempts[key]
-    let live = syncService.connectionState == .connected
     let status = attempt.map {
-      describeMachineUpdateAttempt($0, live: live, version: target.version, facts: syncService.hostUpdateFactsByMachineKey[key], now: updates.clock)
+      describeMachineUpdateAttempt($0, live: block.isLive, version: target.version, facts: block.facts, now: updates.clock)
     }
     let sending = updates.updatingKeys.contains(key) || updates.checkingKeys.contains(key)
     if sending || status?.inFlight == true {
@@ -235,7 +306,7 @@ struct MachineVersionBlockScreen: View {
         .buttonStyle(ADEKitButtonStyle(wide: true))
     }
     if !sending, status?.inFlight != true {
-      Button("Update & restart") { updates.request([target], origin: FocusedMachineUpdateGate.updateOrigin) }
+      Button("Update & restart") { updates.request([target], origin: origin) }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
         .padding(.top, 4)
     }
@@ -256,7 +327,7 @@ struct MachineVersionBlockScreen: View {
       } label: {
         HStack(spacing: 6) {
           if cloudUpdating { ProgressView().controlSize(.mini).tint(.white) }
-          Text(cloudUpdating ? "Starting the update…" : "Update & restart")
+          Text(cloudUpdating ? "Starting the update…" : "Update computer")
         }
       }
       .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))

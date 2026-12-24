@@ -638,7 +638,6 @@ struct WorkSideChatPanel: View {
         initialOpeningPrompt: nil,
         initialSession: summary.map { workSideChatStubSession(summary: $0, mainSession: mainSession) },
         initialChatSummary: summary,
-        transitionNamespace: nil,
         isLive: isLive,
         navigationChrome: .embedded,
         showsLaneActions: false,
@@ -689,10 +688,9 @@ struct WorkSideChatPanel: View {
           Button("End") { endDialogPresented = true }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
-            .confirmationDialog(
+            .alert(
               "End the side chat?",
-              isPresented: $endDialogPresented,
-              titleVisibility: .visible
+              isPresented: $endDialogPresented
             ) {
               Button("End side chat", role: .destructive) {
                 Task { await end() }
@@ -752,7 +750,7 @@ struct WorkSideChatPanel: View {
 
 // MARK: - Main chat side
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   /// This destination is the side chat itself, inside its main chat's panel.
   var isSideChatSurface: Bool {
     sideChatParentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false

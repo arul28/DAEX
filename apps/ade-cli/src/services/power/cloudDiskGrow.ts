@@ -56,7 +56,6 @@ import {
   type DiskPressureState,
 } from "../../../../desktop/src/main/services/storage/diskPressure";
 import {
-  diskFullLine,
   isUrgentDiskPressure,
   LANE_SETUP_NO_ROOM_TO_SAVE_ERROR,
 } from "../../../../desktop/src/shared/types/storage";
@@ -67,6 +66,7 @@ import {
   type CloudDiskGrowOrigin,
   type CloudDiskGrowState,
 } from "./cloudDiskGuard";
+import { createCloudSetupDiskTracker } from "./cloudSetupDisk";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /**
@@ -92,49 +92,10 @@ const SETUP_GROW_POLL_MS = 5_000;
 const SETUP_GROW_RACE_RETRY_MS = [2_000, 6_000];
 /** The filesystem reads this much bigger once a grow landed (a step is whole GB; the filesystem keeps a little of it). */
 const GREW_MARGIN_BYTES = 512 * 1024 * 1024;
-
-/**
- * Really short, for a setup that said ENOSPC: under this much free, or under
- * the fraction, or past the guard's own warning. Above it the error came
- * from something else (a quota, a full inode table, a tool's own limit), and
- * a bigger disk wouldn't help.
- */
-const SETUP_SHORT_FREE_BYTES = 1024 * 1024 * 1024;
-const SETUP_SHORT_FREE_FRACTION = 0.1;
-/** Kept on the disk while a setup runs and freed just before the launch writes its grow mark, so a full disk can still take it. */
-const SETUP_RESERVE_BYTES = 4 * 1024 * 1024;
-/**
- * How often a running setup's free space is read (a local statfs). A failed
- * install often deletes what it wrote, so the disk reads roomy again right
- * after ENOSPC: the run's lowest reading says how short it really ran.
- */
-const SETUP_SAMPLE_MS = 2_000;
-/** One launch's setup grows at most this often, however much more each run used. */
-const SETUP_MAX_GROWS = 4;
-/** A launch's grow history goes after this long (no launch's setup waits a day). */
-const SETUP_HISTORY_TTL_MS = 24 * 60 * 60_000;
 /** The chats a grow told are told again after the restart only this long after the ask (a later boot is another story). */
 const AFTER_RESTART_NOTICE_MS = 30 * 60_000;
 
 type DiskSpace = { freeBytes: number; totalBytes: number };
-
-/**
- * One launch's setup grows so far, and its last grown run's peak use (the
- * disk's size less the lowest free space that run read). Peak, not what the
- * run itself added: an installer that leaves its files behind on failure
- * frees them in the next run, which then adds about as much as the last one
- * did while it fills a bigger disk.
- */
-type SetupGrowHistory = Record<string, { grows: number; peakBytes: number; at: number }>;
-
-/** A short line of command output for the log: token-like runs and home paths cut. */
-function safeExcerpt(text: string | null): string | null {
-  if (!text) return null;
-  return text
-    .replace(/[A-Za-z0-9_+/=-]{24,}/g, "…")
-    .replace(/\/(?:home|Users|root)\/[^\s/]+/g, "~")
-    .slice(0, 160);
-}
 
 const gb = (bytes: number): string => `${Math.max(0, bytes / 1024 ** 3).toFixed(1)} GB`;
 /** Bytes as GB with one decimal, for an answer's `freeGb`. */
@@ -183,11 +144,11 @@ export function createCloudDiskGrower(deps: {
 }) {
   const now = deps.now ?? (() => Date.now());
   const stateFile = cloudDiskGrowStatePath(deps.adeHome);
-  const historyFile = path.join(path.dirname(stateFile), "setup-disk-grows.json");
-  const reserveDir = path.join(path.dirname(stateFile), "setup-reserve");
-  const emergencyReserveFile = path.join(path.dirname(stateFile), "disk-grow-reserve.bin");
-  // No setup runs before the brain starts: a reserve left by the last boot goes.
-  try { fs.rmSync(reserveDir, { recursive: true, force: true }); } catch { /* nothing to free */ }
+  const stateDir = path.dirname(stateFile);
+  const emergencyReserveFile = path.join(stateDir, "disk-grow-reserve.bin");
+  // No setup runs before the brain starts: clear stale setup reserves BEFORE
+  // checking free space for the emergency reserve so recovered space funds it.
+  try { fs.rmSync(path.join(stateDir, "setup-reserve"), { recursive: true, force: true }); } catch { /* nothing to free */ }
   // Keep a small emergency reserve on disk so `writeState` can always persist
   // the grow mark even if the disk hits 100% full (breaks the ENOSPC Catch-22).
   const ensureEmergencyReserve = (): void => {
@@ -282,108 +243,42 @@ export function createCloudDiskGrower(deps: {
     }
   };
 
-  const readHistory = (): SetupGrowHistory => {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(historyFile, "utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const out: SetupGrowHistory = {};
-      for (const [launchId, entry] of Object.entries(parsed as Record<string, unknown>)) {
-        const e = entry as { grows?: unknown; peakBytes?: unknown; at?: unknown };
-        if (typeof e?.grows !== "number" || typeof e.peakBytes !== "number" || typeof e.at !== "number") continue;
-        if (now() - e.at > SETUP_HISTORY_TTL_MS) continue;
-        out[launchId] = { grows: e.grows, peakBytes: e.peakBytes, at: e.at };
-      }
-      return out;
-    } catch {
-      return {};
-    }
-  };
-
-  const writeHistory = (history: SetupGrowHistory): boolean => {
-    const tmp = `${historyFile}.${process.pid}.tmp`;
-    try {
-      fs.mkdirSync(path.dirname(historyFile), { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify(history), { mode: 0o600 });
-      fs.renameSync(tmp, historyFile);
-      return true;
-    } catch (error) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      deps.logger?.warn("cloud.disk_grow_history_write_failed", { error: error instanceof Error ? error.message : String(error) });
-      return false;
-    }
-  };
-
-  /**
-   * Grows taken back (they never started) whose rollback couldn't be saved yet:
-   * the disk that just filled may have no room for the rewrite. Read over the
-   * file, and saved with the next history write that succeeds. This boot only,
-   * which is enough: a grow that never started brings no restart.
-   */
-  const rollbacks = new Map<string, SetupGrowHistory[string] | null>();
-  const currentHistory = (): SetupGrowHistory => {
-    const history = readHistory();
-    for (const [launchId, entry] of rollbacks) {
-      if (entry) history[launchId] = entry;
-      else delete history[launchId];
-    }
-    return history;
-  };
-  const saveHistory = (history: SetupGrowHistory): boolean => {
-    if (!writeHistory(history)) return false;
-    rollbacks.clear();
-    return true;
-  };
-
-  /**
-   * Each running setup, by launch (this boot only: a resumed run starts
-   * again): the free space it started with, the lowest it read while it ran,
-   * and the sampler reading it (stopped once the run says ENOSPC or ends).
-   */
-  type SetupRun = { startFree: number | null; lowFree: number | null; sampler: ReturnType<typeof setInterval> | null };
-  const setupRuns = new Map<string, SetupRun>();
-  const noteLow = (run: SetupRun, freeBytes: number | null | undefined): void => {
-    if (freeBytes != null && (run.lowFree == null || freeBytes < run.lowFree)) run.lowFree = freeBytes;
-  };
-  const stopSampling = (run: SetupRun | undefined): void => {
-    if (run?.sampler) clearInterval(run.sampler);
-    if (run) run.sampler = null;
-  };
-  const reservePath = (launchId: string): string => path.join(reserveDir, `${launchId.replace(/[^A-Za-z0-9_-]/g, "_")}.bin`);
-  /** The launches whose reserve should be on disk; a write that finishes after its launch let go of it is removed. */
-  const reserved = new Set<string>();
-  let reserveZeros: Buffer | null = null;
-  const freeReserve = (launchId: string): void => {
-    reserved.delete(launchId);
-    try { fs.rmSync(reservePath(launchId), { force: true }); } catch { /* nothing to free */ }
-  };
-  /** Written off the event loop (one write on libuv's pool): a setup's start never waits on it. */
-  const keepReserve = (launchId: string): void => {
-    const target = reservePath(launchId);
-    const space = readDiskSpace(deps.path);
-    // Too little room to set any aside: the launch's mark may not land, and then it doesn't grow.
-    if (!space || space.freeBytes < SETUP_RESERVE_BYTES * 4) return;
-    reserved.add(launchId);
-    // Real blocks: a sparse file holds no room.
-    reserveZeros ??= Buffer.alloc(SETUP_RESERVE_BYTES);
-    void fs.promises.mkdir(reserveDir, { recursive: true })
-      .then(() => fs.promises.writeFile(target, reserveZeros!, { mode: 0o600 }))
-      .then(() => {
-        if (!reserved.has(launchId)) fs.rmSync(target, { force: true });
-      })
-      .catch((error: unknown) => {
-        deps.logger?.warn("cloud.setup_reserve_failed", { error: error instanceof Error ? error.message : String(error) });
-        try { fs.rmSync(target, { force: true }); } catch { /* nothing to free */ }
-      });
-  };
-
-  /** A setup that may grow, once its launch's mark is saved: the history entry `makeRoom` writes first. */
-  const pendingGrows = new Map<string, { grows: number; peakBytes: number }>();
-
   /** The disk as the grow sees it, or null when unreadable. */
   const measure = (): { space: DiskSpace; used: number; pressure: DiskPressureState } | null => {
     const space = readDiskSpace(deps.path);
     if (!space) return null;
     return { space, used: 1 - space.freeBytes / space.totalBytes, pressure: pressureOf(space) };
+  };
+
+  const newGrowCardId = (): string => `cloud-disk-grow:${deps.instanceId}:${now()}`;
+
+  /** An active grow already written to disk-grow.json whose filesystem hasn't grown yet. */
+  const activeGrowInCooldown = (disk: { space: DiskSpace }): (Extract<CloudDiskGrowState, { state: "growing" }> & { fromBytes: number }) | null => {
+    const asked = readCloudDiskGrowState(stateFile, deps.instanceId);
+    if (
+      asked?.state === "growing"
+      && asked.fromBytes != null
+      && disk.space.totalBytes <= asked.fromBytes + GREW_MARGIN_BYTES
+      && now() - asked.at < CLOUD_DISK_GROW_STARTED_COOLDOWN_MS
+    ) {
+      return asked as Extract<CloudDiskGrowState, { state: "growing" }> & { fromBytes: number };
+    }
+    return null;
+  };
+
+  /** Retries a grow step that lost a concurrent reservation race (`state === "changed"`). */
+  const retryOnDiskRace = async <T extends { state: string }>(
+    first: T,
+    signal: AbortSignal,
+    retry: () => Promise<T>,
+  ): Promise<T> => {
+    let step = first;
+    for (const waitMs of SETUP_GROW_RACE_RETRY_MS) {
+      if (step.state !== "changed" || signal.aborted) break;
+      await new Promise((resolve) => setTimeout(resolve, waitMs + Math.floor(Math.random() * 1_000)).unref?.());
+      step = await retry();
+    }
+    return step;
   };
 
   /** A refused grow, a started one, or a failed one still holds the next try back. */
@@ -401,8 +296,8 @@ export function createCloudDiskGrower(deps: {
     stillIdle: () => boolean | Promise<boolean>,
     disk: { space: DiskSpace; pressure: DiskPressureState },
     signal?: AbortSignal,
-    onAsking?: (toGb: number) => void | Promise<void>,
-    ask: { toGb?: number; note?: { origin?: CloudDiskGrowOrigin; reason?: string; askedToGb?: number; chats?: CloudDiskGrowChat[] } } = {},
+    onAsking?: (toGb: number, fromGb: number) => void | Promise<void>,
+    ask: { toGb?: number; note?: { origin?: CloudDiskGrowOrigin; reason?: string; askedToGb?: number; chats?: CloudDiskGrowChat[]; cardId?: string } } = {},
   ): Promise<GrowStep> => {
     const client = await deps.client();
     if (!client) return { state: "unavailable" };
@@ -425,7 +320,7 @@ export function createCloudDiskGrower(deps: {
     }
     try {
       // Waited on (a few seconds at most): a chat's card is saved before the restart takes the computer down.
-      const said = onAsking?.(toGb);
+      const said = onAsking?.(toGb, diskGb);
       if (said) await Promise.race([said, new Promise((resolve) => setTimeout(resolve, 5_000).unref?.())]);
     } catch (error) {
       // Only words on a card: never in the grow's way.
@@ -467,7 +362,11 @@ export function createCloudDiskGrower(deps: {
         const wayOut = cloudDiskGrowRefusedWayOut(null, reason) ?? "It can't grow right now.";
         writeState({ v: 1, state: "refused", reason, wayOut, at: now(), instanceId: deps.instanceId });
         // The card says "full" once the guard stops heavy work; the chat's refusal says it at once.
-        if (isUrgentDiskPressure(disk.pressure)) await setNotice(client, reason);
+        if (isUrgentDiskPressure(disk.pressure)) {
+          await setNotice(client, reason).catch((noticeError: unknown) => {
+            deps.logger?.warn("cloud.disk_notice_set_failed", { error: noticeError instanceof Error ? noticeError.message : String(noticeError) });
+          });
+        }
         deps.logger?.info("cloud.disk_grow_refused", { code: error.code, reason });
         return { state: "refused", reason, wayOut, diskGb };
       }
@@ -511,11 +410,59 @@ export function createCloudDiskGrower(deps: {
     }
   };
 
-  const grow = async (stillIdle: () => boolean | Promise<boolean>): Promise<boolean> => {
+  type AutoGrowNoticeOptions = {
+    /** Active chats interrupted by an automatic grow; read only when a grow is actually starting. */
+    activeChats?: () => Promise<CloudDiskGrowChat[]> | CloudDiskGrowChat[];
+    /** Posted before the restart so the user sees a live progress card instead of a silent disconnect. */
+    onGrowing?: (grow: { fromGb: number; toGb: number; cardId: string; chats: CloudDiskGrowChat[]; reason: string }) => void | Promise<void>;
+    /** Called if the grow failed/was refused after `onGrowing` posted a live card, to settle it in place. */
+    onOutcome?: (outcome: {
+      phase: "failed" | "limit";
+      cardId: string;
+      chats: CloudDiskGrowChat[];
+      fromGb: number;
+      toGb: number;
+      reason: string;
+      detail: string;
+      limitReason?: CloudDiskRefusalReason;
+    }) => void | Promise<void>;
+  };
+
+  const isSameGrowAsk = (askedAt: number): (() => boolean) => () => {
+    const current = readCloudDiskGrowState(stateFile, deps.instanceId);
+    return current?.state === "growing" && current.at === askedAt;
+  };
+
+  /** Settles an earlier live grow card left pending after a lost resize answer that never restarted the computer. */
+  const settleUnfinishedPreviousCard = async (
+    disk: { space: DiskSpace },
+    notice: AutoGrowNoticeOptions | undefined,
+    detail: string,
+  ): Promise<void> => {
+    if (!notice?.onOutcome) return;
+    const prior = readCloudDiskGrowState(stateFile, deps.instanceId);
+    if (prior?.state !== "growing" || !prior.cardId || !prior.chats?.length) return;
+    if (prior.fromBytes != null && disk.space.totalBytes > prior.fromBytes + GREW_MARGIN_BYTES) return;
+    const fallbackFromGb = prior.fromGb ?? Math.round(disk.space.totalBytes / 1024 ** 3);
+    await Promise.resolve(notice.onOutcome({
+      phase: "failed",
+      cardId: prior.cardId,
+      chats: prior.chats,
+      fromGb: fallbackFromGb,
+      toGb: prior.toGb,
+      reason: prior.reason ?? "Running low on disk space",
+      detail,
+    })).catch((outcomeError: unknown) => {
+      deps.logger?.warn("cloud.disk_grow_outcome_card_failed", { error: outcomeError instanceof Error ? outcomeError.message : String(outcomeError) });
+    });
+  };
+
+  const grow = async (stillIdle: () => boolean | Promise<boolean>, notice?: AutoGrowNoticeOptions): Promise<boolean> => {
     let disk = measure();
     if (!disk) return false;
+    if (disk.space.freeBytes >= 1024 * 1024) ensureEmergencyReserve();
     let nearFull = disk.used >= NEAR_FULL || disk.pressure !== "normal";
-    if (nearFull && deps.clearCaches) {
+    if (nearFull && deps.clearCaches && await stillIdle()) {
       // Clear safe package/build caches first (no restart); if that restores
       // headroom, avoid a disruptive restart-grow altogether.
       const cleared = await pruneCachesNow();
@@ -525,6 +472,11 @@ export function createCloudDiskGrower(deps: {
       }
     }
     if (!nearFull) {
+      await settleUnfinishedPreviousCard(
+        disk,
+        notice,
+        `${BRAND.NAME} didn't finish that disk grow, and space has since freed up.`,
+      );
       if (shown !== null) {
         // Never in the way of the idle sleep that follows: tried again at the next idle point.
         try {
@@ -541,8 +493,63 @@ export function createCloudDiskGrower(deps: {
       return false;
     }
     if (holding()) return false;
-    const step = await growOneStep(stillIdle, disk, undefined, undefined, { note: { origin: "auto" } });
+    await settleUnfinishedPreviousCard(
+      disk,
+      notice,
+      `The earlier disk grow didn't complete; ${BRAND.NAME} is trying again.`,
+    );
+    let chats: CloudDiskGrowChat[] = [];
+    if (notice?.activeChats) {
+      try {
+        chats = (await notice.activeChats()) ?? [];
+      } catch (error) {
+        deps.logger?.warn("cloud.disk_grow_active_chats_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const cardId = chats.length > 0 ? newGrowCardId() : undefined;
+    const reason = "Running low on disk space";
+    const posted: { card: { fromGb: number; toGb: number } | null } = { card: null };
+    const settlePostedCard = async (outcome: { phase: "failed" | "limit"; detail: string; limitReason?: CloudDiskRefusalReason }): Promise<void> => {
+      if (!cardId || !posted.card || !notice?.onOutcome) return;
+      await Promise.resolve(notice.onOutcome({
+        ...outcome,
+        cardId,
+        chats,
+        fromGb: posted.card.fromGb,
+        toGb: posted.card.toGb,
+        reason,
+      })).catch((outcomeError: unknown) => {
+        deps.logger?.warn("cloud.disk_grow_outcome_card_failed", { error: outcomeError instanceof Error ? outcomeError.message : String(outcomeError) });
+      });
+    };
+    const onAsking = cardId && notice?.onGrowing
+      ? (toGb: number, fromGb: number) => {
+        posted.card = { fromGb, toGb };
+        return notice.onGrowing!({ fromGb, toGb, cardId, chats, reason });
+      }
+      : undefined;
+    let step: GrowStep;
+    try {
+      step = await growOneStep(stillIdle, disk, undefined, onAsking, {
+        note: {
+          origin: "auto",
+          ...(cardId ? { reason, chats, cardId } : {}),
+        },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await settlePostedCard({
+        phase: "failed",
+        detail: `${BRAND.NAME} couldn't grow this computer's disk right now (${message.replace(/[.\s]+$/, "")}).`,
+      });
+      throw error;
+    }
     if (step.state === "unsaved") failedAt = now();
+    if (step.state !== "growing") {
+      await settlePostedCard(step.state === "refused"
+        ? { phase: "limit", detail: step.wayOut, limitReason: step.reason }
+        : { phase: "failed", detail: `${BRAND.NAME} didn't grow this computer's disk right now.` });
+    }
     return step.state === "growing";
   };
 
@@ -575,18 +582,18 @@ export function createCloudDiskGrower(deps: {
     : null;
 
   const growingDetail = (toGb: number): string =>
-    `The disk filled up during setup. ${BRAND.NAME} is growing it to ${toGb} GB: the computer restarts for a moment, then setup runs again.`;
+    `The disk filled up during setup. ${BRAND.NAME} is growing it to ${toGb} GB: the computer restarts, usually for a few minutes, then setup runs again.`;
 
   const grower = {
     /**
      * At the idle point: grows the disk if it's near full. True when a grow
      * started; the computer restarts and the idle sleep waits for that.
      */
-    async growIfNeeded(stillIdle: () => boolean | Promise<boolean>): Promise<boolean> {
+    async growIfNeeded(stillIdle: () => boolean | Promise<boolean>, notice?: AutoGrowNoticeOptions): Promise<boolean> {
       if (inFlight) return false;
       inFlight = true;
       try {
-        return await grow(stillIdle);
+        return await grow(stillIdle, notice);
       } catch (error) {
         // Out of hours, the server or the network: not asked again every minute while the disk stays full.
         failedAt = now();
@@ -608,26 +615,22 @@ export function createCloudDiskGrower(deps: {
       if (args.signal.aborted) return null;
       const disk = measure();
       if (!disk) return null;
-      const asked = readCloudDiskGrowState(stateFile, deps.instanceId);
-      if (
-        asked?.state === "growing"
-        && asked.fromBytes != null
-        && disk.space.totalBytes <= asked.fromBytes + GREW_MARGIN_BYTES
-        && now() - asked.at < CLOUD_DISK_GROW_STARTED_COOLDOWN_MS
-      ) {
-        return { state: "growing", detail: growingDetail(asked.toGb), ready: waitForGrowth(asked.fromBytes, args.signal) };
+      const asked = activeGrowInCooldown(disk);
+      if (asked) {
+        return {
+          state: "growing",
+          detail: growingDetail(asked.toGb),
+          ready: waitForGrowth(asked.fromBytes, args.signal, isSameGrowAsk(asked.at)),
+        };
       }
       if (inFlight) return { state: "refused", error: `Setup filled this computer's disk while ${BRAND.NAME} was already growing it. Retry in a minute or two.` };
       inFlight = true;
       try {
-        let step = await growOneStep(args.stillIdle, disk, args.signal, onAsking);
-        // Two of the account's computers growing at once: the one that lost the reservation asks again, twice at most.
-        for (const waitMs of SETUP_GROW_RACE_RETRY_MS) {
-          if (step.state !== "changed" || args.signal.aborted) break;
-          await new Promise((resolve) => setTimeout(resolve, waitMs + Math.floor(Math.random() * 1_000)).unref?.());
-          // Checked again before it asks: a Cancel during the wait grows nothing.
-          step = await growOneStep(args.stillIdle, disk, args.signal, onAsking);
-        }
+        const step = await retryOnDiskRace(
+          await growOneStep(args.stillIdle, disk, args.signal, onAsking),
+          args.signal,
+          () => growOneStep(args.stillIdle, disk, args.signal, onAsking),
+        );
         switch (step.state) {
           case "growing":
             return { state: "growing", detail: growingDetail(step.toGb), ready: waitForGrowth(disk.space.totalBytes, args.signal) };
@@ -691,17 +694,9 @@ export function createCloudDiskGrower(deps: {
           : { state: "growing", fromGb, toGb, message: `${BRAND.NAME} ${already ? "already " : ""}asked to grow this disk to ${toGb} GB, and the computer hasn't restarted yet. Try again in a few minutes.` };
       };
       // A grow already asked for whose disk hasn't grown yet: wait for it, never ask twice.
-      const asked = readCloudDiskGrowState(stateFile, deps.instanceId);
-      if (
-        asked?.state === "growing"
-        && asked.fromBytes != null
-        && disk.space.totalBytes <= asked.fromBytes + GREW_MARGIN_BYTES
-        && now() - asked.at < CLOUD_DISK_GROW_STARTED_COOLDOWN_MS
-      ) {
-        const sameAsk = () => {
-          const current = readCloudDiskGrowState(stateFile, deps.instanceId);
-          return current?.state === "growing" && current.at === asked.at;
-        };
+      const asked = activeGrowInCooldown(disk);
+      if (asked) {
+        const sameAsk = isSameGrowAsk(asked.at);
         const earlier = await awaitGrowth(asked.fromBytes, asked.fromGb ?? totalGb, asked.toGb, true, sameAsk);
         // The grow waited on was cancelled or refused before it resized: this ask goes on by itself.
         if (earlier.state !== "grown") return sameAsk() ? earlier : await grower.growToFit(ask);
@@ -745,7 +740,7 @@ export function createCloudDiskGrower(deps: {
         const first = await fitNow();
         if (typeof first !== "number") return first;
         let toGb = first;
-        const cardId = `cloud-disk-grow:${deps.instanceId}:${now()}`;
+        const cardId = newGrowCardId();
         const noteFor = (targetGb: number) => ({
           origin: ask.origin,
           reason: ask.reason.slice(0, 200),
@@ -754,16 +749,21 @@ export function createCloudDiskGrower(deps: {
         });
         const onAsking = (askedGb: number) => ask.onGrowing?.({ fromGb, toGb: askedGb, cardId });
         if (signal.aborted) return { state: "unavailable", message: "Cancelled before the disk grew." };
-        let step = await growOneStep(ask.stillIdle, disk, signal, onAsking, { toGb, note: noteFor(toGb) });
-        // Two of the account's computers growing at once: the one that lost the reservation asks again, on the fit read again.
-        for (const waitMs of SETUP_GROW_RACE_RETRY_MS) {
-          if (step.state !== "changed" || signal.aborted) break;
-          await new Promise((resolve) => setTimeout(resolve, waitMs + Math.floor(Math.random() * 1_000)).unref?.());
-          const again = await fitNow();
-          if (typeof again !== "number") return again;
-          toGb = again;
-          step = await growOneStep(ask.stillIdle, disk, signal, onAsking, { toGb, note: noteFor(toGb) });
-        }
+        const raceLimit: { answer: CloudDiskGrowAnswer | null } = { answer: null };
+        const step = await retryOnDiskRace(
+          await growOneStep(ask.stillIdle, disk, signal, onAsking, { toGb, note: noteFor(toGb) }),
+          signal,
+          async () => {
+            const again = await fitNow();
+            if (typeof again !== "number") {
+              raceLimit.answer = again;
+              return { state: "unavailable" as const };
+            }
+            toGb = again;
+            return await growOneStep(ask.stillIdle, disk, signal, onAsking, { toGb, note: noteFor(toGb) });
+          },
+        );
+        if (raceLimit.answer) return raceLimit.answer;
         deps.logger?.info("cloud.disk_grow_to_fit", { origin: ask.origin, step: step.state, fromGb, toGb });
         switch (step.state) {
           case "growing":
@@ -829,10 +829,14 @@ export function createCloudDiskGrower(deps: {
         freeGb: space ? gbOneDecimal(space.freeBytes) : null,
       };
     },
-    /** The after-restart notices went out: the state keeps its cooldown, without the chats. */
-    noticesSent(): void {
+    /** Records after-restart notice delivery, retaining any undelivered recipients for a later boot. */
+    noticesSent(remainingChats?: readonly CloudDiskGrowChat[]): void {
       const current = readCloudDiskGrowState(stateFile, deps.instanceId);
       if (current?.state !== "growing" || !toldBeforeRestart || current.at !== toldBeforeRestart.at) return;
+      if (remainingChats && remainingChats.length > 0) {
+        writeState({ ...current, chats: [...remainingChats] });
+        return;
+      }
       const { chats: _told, cardId: _card, ...rest } = current;
       writeState(rest);
     },
@@ -850,14 +854,6 @@ export function createCloudDiskGrower(deps: {
       return isUrgentDiskPressure(disk.pressure) ? "critical" : "none";
     },
     /**
-     * Whether the disk is close enough to the guard's stop line that the grow
-     * shouldn't wait for the idle point: a local `statfs`, no server call.
-     * False while a refused, started or failed grow still holds.
-     */
-    growDueNow(): boolean {
-      return grower.growUrgency() !== "none";
-    },
-    /**
      * Clears safe package/build caches proactively when disk crosses warning/near-full
      * pressure without restarting the computer. No-op during cooldown or when roomy.
      */
@@ -867,86 +863,19 @@ export function createCloudDiskGrower(deps: {
     },
     /**
      * The lane launches' side of a setup that fills the disk
-     * (`ChatLaunchEnvironmentDisk`). Each run keeps a small reserve on the
-     * disk, freed just before the launch writes its grow mark, so the mark
-     * lands even on a full disk. An ENOSPC grows only when this disk really
-     * ran short (by the lowest free space the run read), and a launch grows
-     * again only when its run's peak use passed the last grown run's (a grow
-     * that didn't help won't help twice), four times at most. A grow counts
-     * toward that only once the launch's mark is saved (`makeRoom`).
+     * (`ChatLaunchEnvironmentDisk`, implemented in `cloudSetupDisk.ts`).
      */
     setupDisk(stillIdle: () => boolean | Promise<boolean>): ChatLaunchEnvironmentDisk {
-      return {
-        setupStarting({ launchId }) {
-          stopSampling(setupRuns.get(launchId));
-          const startFree = readDiskSpace(deps.path)?.freeBytes ?? null;
-          const run: SetupRun = { startFree, lowFree: startFree, sampler: null };
-          run.sampler = setInterval(() => noteLow(run, readDiskSpace(deps.path)?.freeBytes), SETUP_SAMPLE_MS);
-          run.sampler.unref?.();
-          setupRuns.set(launchId, run);
-          keepReserve(launchId);
-        },
-        setupEnded({ launchId }) {
-          pendingGrows.delete(launchId);
-          stopSampling(setupRuns.get(launchId));
-          setupRuns.delete(launchId);
-          freeReserve(launchId);
-        },
-        diskFull({ launchId, error }) {
-          const space = readDiskSpace(deps.path);
-          const run = setupRuns.get(launchId);
-          stopSampling(run);
-          const startFree = run?.startFree ?? null;
-          const line = safeExcerpt(diskFullLine(error));
-          if (!space) return { grow: false, error };
-          // The lowest the disk read during the run: a failed install that cleaned up after itself reads roomy now.
-          if (run) noteLow(run, space.freeBytes);
-          const lowFree = Math.min(run?.lowFree ?? space.freeBytes, space.freeBytes);
-          const pressure = pressureOf({ freeBytes: lowFree, totalBytes: space.totalBytes });
-          const short = lowFree < SETUP_SHORT_FREE_BYTES
-            || lowFree / space.totalBytes < SETUP_SHORT_FREE_FRACTION
-            || pressure !== "normal";
-          const usedBytes = startFree == null ? null : Math.max(0, startFree - lowFree);
-          const peakBytes = space.totalBytes - lowFree;
-          if (rollbacks.size) saveHistory(currentHistory());
-          const history = currentHistory();
-          const before = history[launchId];
-          const log = { launchId, freeMb: Math.round(space.freeBytes / 2 ** 20), lowMb: Math.round(lowFree / 2 ** 20), totalMb: Math.round(space.totalBytes / 2 ** 20), pressure, usedMb: usedBytes == null ? null : Math.round(usedBytes / 2 ** 20), peakMb: Math.round(peakBytes / 2 ** 20), grows: before?.grows ?? 0, line };
-          if (!short) {
-            deps.logger?.info("cloud.setup_disk_full_not_short", log);
-            return { grow: false, error: `Setup said there's no space left on the device, but this computer's disk kept at least ${gb(lowFree)} free during setup, so ${BRAND.NAME} didn't grow it (a tool's own limit or a full inode table says the same).${line ? ` Last error: ${line}` : ""} Fix that, then retry.` };
-          }
-          if (before && (before.grows >= SETUP_MAX_GROWS || peakBytes <= before.peakBytes)) {
-            deps.logger?.info("cloud.setup_disk_full_no_regrow", log);
-            return { grow: false, error: `Setup filled this computer's disk again after it grew to ${gb(space.totalBytes)}, and another step wouldn't help. Free some space (or use Clear caches in Settings > ${BRAND.CLOUD_NAME}), or make the setup lighter, then retry.` };
-          }
-          // The reserve goes now, so the launch's mark (and the grow's own notes) have room on a full disk.
-          freeReserve(launchId);
-          pendingGrows.set(launchId, { grows: (before?.grows ?? 0) + 1, peakBytes });
-          deps.logger?.info("cloud.setup_disk_full_grow", log);
-          return { grow: true };
-        },
-        async makeRoom({ launchId, signal, onAsking }) {
-          // The launch's mark is saved: only now does this grow count toward the next one's rule.
-          const pending = pendingGrows.get(launchId);
-          pendingGrows.delete(launchId);
-          if (!pending) return null;
-          const history = currentHistory();
-          const before = history[launchId];
-          if (!saveHistory({ ...history, [launchId]: { ...pending, at: now() } })) {
-            return { state: "refused", error: LANE_SETUP_NO_ROOM_TO_SAVE_ERROR };
-          }
-          const room = await grower.makeRoomForSetup({ stillIdle, signal, ...(onAsking ? { onAsking } : {}) });
-          // A grow that never started (refused by the plan, busy, cancelled) isn't one:
-          // a Retry after the person makes room must grow again, not read "another step wouldn't help".
-          if (room?.state !== "growing") {
-            rollbacks.set(launchId, before ?? null);
-            saveHistory(currentHistory());
-          }
-          return room;
-        },
-      };
+      return setupDiskFor(stillIdle);
     },
   };
+  const setupDiskFor = createCloudSetupDiskTracker({
+    stateDir: path.dirname(stateFile),
+    readDiskSpace: () => readDiskSpace(deps.path),
+    pressureOf,
+    makeRoomForSetup: (args) => grower.makeRoomForSetup(args),
+    logger: deps.logger,
+    now,
+  });
   return grower;
 }

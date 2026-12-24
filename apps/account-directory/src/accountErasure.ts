@@ -1,3 +1,5 @@
+import { eraseHosted } from "./artifacts/cleanup";
+import { eraseSurveys } from "./surveys/store";
 import { closeLaneSharesForAccount } from "./laneShares/routes";
 import { deleteAccountProjects } from "./accountProjects/store";
 import { deleteAgentLedgerAccount } from "./agentLedger/routes";
@@ -10,6 +12,7 @@ import { presentsEventWakeSecret } from "./cloud/eventWakes";
 import { fail, json } from "./cloud/http";
 import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { deleteWelcomeEmailRows } from "./welcomeEmail";
+import { deleteGravityAdvertiserAccount } from "./cloud/gravityAdvertiser";
 import { deleteAccountUpdateState } from "./updates/rolloutRings";
 import type { SignupAnalyticsEnv } from "./signupAnalytics";
 
@@ -24,7 +27,7 @@ import type { SignupAnalyticsEnv } from "./signupAnalytics";
  * row on its next heartbeat, its projects, its lanes). So the webhook records
  * the account in `account_erasures`, and the minute cron runs the whole
  * deletion again 15 minutes, 75 minutes, 3 hours and 24 hours after it. Each
- * step is safe to repeat. After the last run the account ID is gone from the
+ * step is safe to repeat. After the last successful run the account ID is gone from the
  * list too. The webhook relay reads the list in that day to purge its own
  * rows (`handleDeletedAccountsList`).
  */
@@ -38,7 +41,7 @@ const ERASURE_LEASE_MS = 15 * 60_000;
 /** A failed run is tried again after this long, doubled for each failure in a row, up to `ERASURE_RETRY_MAX_MS`. */
 const ERASURE_RETRY_MS = 5 * 60_000;
 const ERASURE_RETRY_MAX_MS = 6 * 3_600_000;
-/** A deletion that still fails this long after it is given up, with one report: a failure that lasts is a setup to fix. */
+/** A deletion that still fails this long after it is given up, with one report: physical storage deletions keep retrying. */
 const ERASURE_GIVE_UP_MS = 7 * 24 * 3_600_000;
 /**
  * Accounts the cron runs in one tick. A run is about a hundred statements and
@@ -52,6 +55,7 @@ const DELETED_ACCOUNTS_LIST_MAX = 1_000;
 /** The first step that failed, as the webhook answers it, so Clerk delivers again; `failed` names every one. */
 export type AccountErasureFailure = { error: string; failed: string[] };
 
+const HOSTED_DELETE_FAILED = "daex_hosted_repos_delete_failed";
 const BILLING_CANCEL_FAILED = "cloud_billing_cancel_failed";
 
 type ErasureStep = {
@@ -72,6 +76,10 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "lane_share_close_failed", event: "lane_share.account_close_failed", namesUser: true, run: (env, userId) => closeLaneSharesForAccount({ DB: env.DB }, userId) },
   // The getting-started email's row and opt-out.
   { error: "welcome_email_delete_failed", event: "welcome_email.account_delete_failed", area: "signup", namesUser: false, run: (env, userId) => deleteWelcomeEmailRows(env.DB, userId) },
+  // The Gravity ad click the account arrived with, and its conversions (`cloud/gravityAdvertiser.ts`).
+  { error: "gravity_advertiser_delete_failed", event: "cloud.gravity_advertiser.account_delete_failed", namesUser: true, run: (env, userId) => deleteGravityAdvertiserAccount(env.DB, userId) },
+  { error: HOSTED_DELETE_FAILED, event: "artifacts.account_delete_failed", namesUser: false, run: eraseHosted },
+  { error: "account_surveys_delete_failed", event: "surveys.account_delete_failed", namesUser: false, run: (env, userId) => eraseSurveys(env.DB, userId) },
   // The project list, folder paths included.
   { error: "account_project_delete_failed", event: "account_project.account_delete_failed", area: "account_projects", namesUser: true, run: (env, userId) => deleteAccountProjects(env.DB, userId) },
   // Opt-in Agent Friction & Feedback Ledger entries and access row.
@@ -136,7 +144,8 @@ export async function runAccountErasureRepeats(env: AccountErasureEnv, now: numb
     if ((claimed.meta?.changes ?? 0) === 0) continue;
     const failure = await eraseAccountData(env, row.user_id);
     if (failure) {
-      if (now - row.deleted_at >= ERASURE_GIVE_UP_MS) {
+      // Keep a retry scheduled while physical repositories still need deletion.
+      if (now - row.deleted_at >= ERASURE_GIVE_UP_MS && !failure.failed.includes(HOSTED_DELETE_FAILED)) {
         reportCloudFailure("account.erasure_gave_up", { userId: row.user_id, error: failure.failed.join(","), failures: row.failures + 1 });
         // Still billed, maybe, with nothing left to try: the owner hears of it by email too, not only in Sentry.
         if (failure.failed.includes(BILLING_CANCEL_FAILED)) await alertDeletedAccountBillingGaveUp(env as unknown as CloudEnv, row.user_id);

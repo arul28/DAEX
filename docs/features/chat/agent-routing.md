@@ -126,7 +126,11 @@ running installs within minutes.
 - Catalog responses carry `modelManifest`; pickers adopt newer ones
   (`adoptHostModelManifest`).
 - Add a model to the manifest first, to `MODEL_REGISTRY` later if code depends on
-  it. Check the wire id against the real runtime.
+  it. Check the wire id against the real runtime. A default without a `models`
+  entry is not enough: a build that lacks the row can't run it (Claude builds up
+  to 1.2.151 ran an older Claude model instead). When a new model takes a short
+  name (`opus`), give the row that had it its new `shortId` and `aliases` in the
+  same change, and gate both to releases that have that row.
 
 ### Codex thread behavior
 
@@ -405,13 +409,14 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   `FAST_MODE_DISABLED_MESSAGE` (automations run Standard); a live chat loses
   Fast at its next turn start.
 - The chip shows when `modelSupportsFastMode(descriptor)`. A model switch keeps
-  Fast only if the new model has a tier (`sessionModelSupportsFastMode`).
+  Fast only if the new model has a tier (`sessionModelSupportsFastMode`); the
+  newer-version strip ends "without Fast" when switching would drop it.
 
 | Provider | How Fast is sent |
 |---|---|
 | Codex | `serviceTier: "fast"` / `"ultrafast"` on every turn and thread start; explicit `null` when off (beats `config.toml`). `/fast` handled inline. |
 | Cursor | `fastMode: false` whenever off (the catalog default can be Fast); CLI uses `*-fast` aliases. |
-| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`. |
+| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`; Opus 5.6 has none (Anthropic runs it fast only on Google Cloud, and Claude Code 2.1.354 sends it at standard speed). |
 | OpenCode | A models.dev fast mode becomes a `<id>-fast` sibling (`resolveOpenCodeFastEffortSelection`); if no route keeps both effort and Fast, effort wins and the chip says why. |
 | Droid | Factory's fast model ids; fast-capable Anthropic rows get the toggle. |
 
@@ -735,11 +740,12 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 
 ## Fork from an earlier turn
 
-`handoffSession({ mode: "fork", throughTurnId })` ("Fork from here";
+`handoffSession({ throughTurnId })`, fork or brief ("Fork from here";
 `daex chat fork --through-turn <id>`). `sliceTranscriptThroughTurn` refuses a
-turn without `done`. Native cuts: Codex → Codex (`beforeTurnId`), Copilot, Pi →
-Pi (`piForkCutBeforePrompt`). Elsewhere (Kimi included) the kept turns replay.
-The source chat never changes.
+turn without `done`; a brief summarizes only the kept turns. Native cuts in the
+source lane: Codex → Codex (`beforeTurnId`), Copilot, Pi → Pi
+(`piForkCutBeforePrompt`). Elsewhere (Kimi included), and always into another
+lane, the kept turns replay. The source chat never changes.
 
 ## Machine launch defaults
 
@@ -791,7 +797,11 @@ picker, `daex chat update --model`, a fallback chain move):
 ### Replay budget and the handoff notice
 
 `crossProviderReplayFork.ts`: 3 chars per token, hold back max(32k tokens, 15%
-of window), cap at 60%. Dropped turns produce a notice; the first user message
+of window), cap at 60%. Providers with their own input limit get less
+(`replayMaxCharsForProvider`): Codex 1,000,000 characters, Antigravity 120,000
+UTF-8 bytes, because agy keeps the first 192,000 bytes of a prompt and silently
+drops the end, where the new message is. A newest turn over that limit by
+itself keeps its message (or the start of one that is too long) and its last lines. Dropped turns produce a notice; the first user message
 always stays ahead of the newest turns. A streamed answer replays as one entry,
 a command as its settled row, and tool calls (a call's last row before its
 result), file changes and attachments as one line each. Every replay DAEX
@@ -837,7 +847,9 @@ vendor that provider serves may name the chat:
   the agent's own `daex chat note`; the automatic status line, the auto title,
   and CLI auto titles are skipped. A rename the user asks for still runs.
 - DAEX chats wait ~8 s for a native title, then name a still-default one. Cursor
-  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles.
+  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles. A CTO's
+  or scout's chat is never named from a message, its runtime or
+  `generate-names`; only a rename sets its title.
   `daex chat generate-names` regenerates.
 
 ## One-shot utility tasks

@@ -77,6 +77,10 @@
   margin-left: -6px;
 }
 .ade-onpc-account[data-row] .ade-onpc-chips { justify-content: flex-end; }
+/* A long subtitle wraps; the computers it is on keep their names. */
+.ade-onpc-account[data-row] .ade-onpc-head { flex: 0 1 auto; }
+/* Capped so a long title keeps room; the auto margin keeps them at the row's right edge. */
+.ade-onpc-account[data-row] .ade-onpc-chips { flex: 1 0 auto; max-width: 55%; margin-left: auto; }
 
 .ade-onpc-chip {
   display: inline-flex;
@@ -121,8 +125,6 @@ button.ade-onpc-chip:hover { background: var(--kit-hover); color: var(--color-fg
   cursor: pointer;
 }
 .ade-onpc-gap-link:hover { color: var(--color-fg); text-decoration: underline; }
-.ade-onpc-menu-title { padding: 4px 8px 6px; font-size: 11.5px; color: var(--kit-text-3); }
-.ade-onpc-menu-note { font-size: 11px; color: var(--kit-text-3); }
 .ade-onpc-chip-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -159,19 +161,45 @@ button.ade-onpc-chip:hover { background: var(--kit-hover); color: var(--color-fg
 @container onpc-rest (max-width: 480px) {
   .ade-onpc-account[data-row] .ade-onpc-line { flex-wrap: wrap; padding: 8px 0; row-gap: 2px; }
   .ade-onpc-account[data-row] .ade-onpc-title { flex: 1; }
-  .ade-onpc-account[data-row] .ade-onpc-chips { order: 1; flex-basis: 100%; justify-content: flex-start; }
+  .ade-onpc-account[data-row] .ade-onpc-chips { order: 1; flex-basis: 100%; max-width: none; margin-left: -6px; justify-content: flex-start; }
+  /* A row with a button ("Show account"): the computer and the button share the line under the words. */
+  .ade-onpc-account[data-row] .ade-onpc-line:has(> .kit-btn) .ade-onpc-head { flex-basis: 100%; }
+  .ade-onpc-account[data-row] .ade-onpc-line:has(> .kit-btn) .ade-onpc-chips { flex: 1 1 auto; }
+  .ade-onpc-account[data-row] .ade-onpc-line > .kit-btn { order: 2; }
 }
 .ade-onpc-rest > .ade-onpc-account + .ade-onpc-account { border-top: 1px solid var(--kit-rule); }
 
+/* The computers with no account: their own group under the accounts, set off
+   by a rule and a quiet tray, each reason a row with its computers as chips. */
 .ade-onpc-gaps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 16px;
-  margin: 8px 0 0;
-  font-size: 12px;
-  color: var(--kit-text-3);
+  display: grid;
+  /* Out into the card's padding, so its names and chips line up with the rows above. */
+  margin: 10px -10px 0;
+  padding: 2px 10px;
+  border-radius: var(--radius-md);
+  background: var(--kit-panel-bg);
 }
-.ade-onpc-gaps > span { display: inline-flex; align-items: center; gap: 4px; }
+.ade-onpc-gap + .ade-onpc-gap { border-top: 1px solid var(--kit-rule); }
+.ade-onpc-gap-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 0;
+}
+.ade-onpc-gap-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 450;
+  color: var(--kit-text-2);
+  white-space: nowrap;
+}
+.ade-onpc-gap[data-kind="ended"] .ade-onpc-gap-title { color: var(--color-warning); }
+.ade-onpc-gap .ade-onpc-chips { flex: 1 1 auto; justify-content: flex-end; margin-left: 0; }
+.ade-onpc-gap .ade-onpc-details { margin: 0 0 8px; padding: 2px 0 4px; background: transparent; }
 
 /* ── Machines › a computer › "On this computer" ── */
 

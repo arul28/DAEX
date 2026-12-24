@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ChatScheduledWorkCheckRun,
@@ -8,6 +11,7 @@ import {
   createChatScheduledWorkScheduler,
   decideScheduledWorkCheck,
 } from "./chatScheduledWorkScheduler";
+import { createTimersStartedHere, TIMER_NOTES_COMPLETE_FILE } from "./timersStartedHere";
 
 const START = Date.parse("2026-07-09T09:00:00.000Z");
 
@@ -413,6 +417,10 @@ describe("createChatScheduledWorkScheduler", () => {
       sessionState: () => "active",
       fire: createFireMock(),
     });
+    await first.start();
+    saveState.mockImplementationOnce(() => { throw new Error("database locked"); });
+    await expect(first.upsert(wakeup())).rejects.toThrow("database locked");
+    expect(first.list()).toEqual([]);
     await first.upsert(wakeup());
     expect(requireState(state).schedules).toEqual([expect.objectContaining({
       id: "wake-1",
@@ -1868,5 +1876,81 @@ describe("unattended scheduled-work runaway cap", () => {
     expect(scheduler.claimNativeFire("session-1", "turn-2", "native-1")).toBeNull();
     await vi.waitFor(() => expect(onNativeCronAutoPaused).toHaveBeenCalledTimes(2));
     scheduler.dispose();
+  });
+
+  it("runs a timer only on a computer where it was set or resumed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    const homes = fs.mkdtempSync(path.join(os.tmpdir(), "daex-timers-"));
+    const cron = (id: string, check?: string) =>
+      wakeup({ id, kind: "cron", cron: "*/5 * * * *", fireAt: START - 60_000, durable: true, ...(check ? { check } : {}) });
+    const computer = async (name: string, db: { state: ChatScheduledWorkState | null }) => {
+      const fire = createFireMock();
+      const scheduler = createChatScheduledWorkScheduler({
+        loadState: () => cloneState(db.state),
+        saveState: (next) => { db.state = structuredClone(next); },
+        startedHere: createTimersStartedHere(path.join(homes, name), { info: () => {}, warn: () => {} }),
+        isGlobalPaused: () => false,
+        sessionState: () => "active",
+        fire,
+      });
+      await scheduler.start();
+      const waiting = () => scheduler.waitingForResume("session-1").map(({ id }) => id).sort();
+      return { fire, scheduler, waiting };
+    };
+    try {
+      // The project is new on the second computer. The first had it before there were notes: nothing pauses there.
+      const complete = path.join(homes, "second", TIMER_NOTES_COMPLETE_FILE);
+      fs.mkdirSync(path.dirname(complete), { recursive: true });
+      fs.writeFileSync(complete, "");
+      const original = { state: storedState([wakeup(), cron("cron-1", "gh pr list"), cron("cron-2")]) as ChatScheduledWorkState | null };
+      let first = await computer("first", original);
+      expect(first.waiting()).toEqual([]);
+      await first.scheduler.upsert(wakeup({ id: "wake-2" }));
+      first.scheduler.dispose();
+      const copy = { state: cloneState(original.state) };
+      first = await computer("first", original);
+      expect(first.waiting()).toEqual([]);
+      first.scheduler.dispose();
+
+      // The copy on another computer: all of them wait, and only that computer knows it.
+      const asCopied = copy.state;
+      let second = await computer("second", copy);
+      expect(second.waiting()).toEqual(["cron-1", "cron-2", "wake-1", "wake-2"]);
+      expect(copy.state).toBe(asCopied); // The wait writes nothing.
+      expect((await second.scheduler.runNow("cron-1")).fired).toBe(false);
+      expect(second.scheduler.takeUntoldWaiting("session-1")).toHaveLength(4);
+      await second.scheduler.noteHumanActivity("session-1");
+      await second.scheduler.upsert(cron("cron-1"), { fromSnapshot: true });
+      await second.scheduler.setSchedulePaused("cron-1", false);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(second.fire).not.toHaveBeenCalled();
+      expect(second.scheduler.nextWakeAt("session-1")).toBeNull();
+      expect(requireState(copy.state).schedules.map(({ status, pausedFlag }) => ({ status, pausedFlag })))
+        .toEqual(Array(4).fill({ status: "scheduled", pausedFlag: false }));
+
+      // One is resumed and one is set again: both run here, also after a restart.
+      await second.scheduler.setSchedulePaused("cron-1", false, { resumeHere: true });
+      await second.scheduler.upsert(wakeup({ fireAt: Date.now() + 60_000 }));
+      second.scheduler.dispose();
+      second = await computer("second", copy);
+      expect(second.waiting()).toEqual(["cron-2", "wake-2"]);
+      expect(second.scheduler.takeUntoldWaiting("session-1")).toEqual([]);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(second.fire.mock.calls.map(([schedule]) => schedule.id).sort()).toEqual(["cron-1", "wake-1"]);
+      second.scheduler.dispose();
+
+      // Another command under a known id is another timer. Resume for the chat starts the rest.
+      const stored = requireState(copy.state);
+      stored.schedules = stored.schedules.map((row) => row.id === "cron-1" ? { ...row, check: "another command" } : row);
+      second = await computer("second", copy);
+      expect(second.waiting()).toEqual(["cron-1", "cron-2", "wake-2"]);
+      await second.scheduler.setSessionPaused("session-1", false);
+      expect(second.waiting()).toEqual([]);
+      expect(second.scheduler.nextWakeAt("session-1")).not.toBeNull();
+      second.scheduler.dispose();
+    } finally {
+      fs.rmSync(homes, { recursive: true, force: true });
+    }
   });
 });

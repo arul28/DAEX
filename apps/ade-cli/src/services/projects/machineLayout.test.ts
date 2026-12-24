@@ -4,12 +4,16 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  assertPosixSocketPathWithinLimit,
+  canonicalWindowsPath,
   isChannelRuntimePipeName,
   isMachineAdeHome,
   isMachineEndpointName,
   isSyncCapableAdeHome,
+  posixUnixSocketMaxBytes,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
+  resolveReachableMachineRuntimeSocketPath,
 } from "./machineLayout";
 import { isSameServeSocketPath } from "../../serviceManager/common";
 import { forgetResolvedAdeDirs } from "../../../../desktop/src/shared/adeDirNames";
@@ -321,5 +325,67 @@ describe("the machine home after a failed .ade → .daex move", () => {
       forgetResolvedAdeDirs();
       expect(resolveMachineAdeLayout({ ADE_HOME: legacy }).adeDir).toBe(path.join(home, ".daex"));
     });
+  });
+});
+
+describe("POSIX sun_path byte-length validation and canonicalWindowsPath memoization", () => {
+  it("enforces 103-byte macOS and 107-byte Linux sun_path limits with an actionable error", () => {
+    expect(posixUnixSocketMaxBytes("darwin")).toBe(103);
+    expect(posixUnixSocketMaxBytes("linux")).toBe(107);
+    expect(posixUnixSocketMaxBytes("win32")).toBeNull();
+
+    const exactDarwin = `/${"a".repeat(102)}`;
+    const overDarwin = `/${"a".repeat(103)}`;
+    const exactLinux = `/${"a".repeat(106)}`;
+    const overLinux = `/${"a".repeat(107)}`;
+
+    expect(() => assertPosixSocketPathWithinLimit(exactDarwin, "darwin")).not.toThrow();
+    expect(() => assertPosixSocketPathWithinLimit(overDarwin, "darwin")).toThrow(/sun_path.*103|--socket/i);
+    expect(() => assertPosixSocketPathWithinLimit(exactLinux, "linux")).not.toThrow();
+    expect(() => assertPosixSocketPathWithinLimit(overLinux, "linux")).toThrow(/sun_path.*107|--socket/i);
+    // Multi-byte UTF-8 counts UTF-8 bytes, not UTF-16 code units.
+    expect(() => assertPosixSocketPathWithinLimit(`/${"é".repeat(52)}`, "darwin")).toThrow(/105 bytes/);
+    // Windows named pipes and TCP endpoints are exempt.
+    expect(() => assertPosixSocketPathWithinLimit(`\\\\.\\pipe\\${"p".repeat(140)}`, "win32")).not.toThrow();
+    expect(() => assertPosixSocketPathWithinLimit(`tcp://127.0.0.1:9999/${"x".repeat(140)}`, "darwin")).not.toThrow();
+
+    // Long lane worktree ADE_HOME fails cleanly when resolving default POSIX runtime socket.
+    const longHome = `/Users/dev/Documents/ADE/.ade/worktrees/${"long-lane-name-".repeat(4)}/ade-home`;
+    expect(() => resolveReachableMachineRuntimeSocketPath({ ADE_HOME: longHome }, "darwin")).toThrow(/--socket.*ADE_HOME|ADE_HOME/i);
+  });
+
+  it.runIf(process.platform === "win32")("memoizes canonicalWindowsPath for existing paths only and clears on forgetResolvedAdeDirs", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-canon-memo-"));
+    const existingDir = path.join(tempRoot, "ExistingDir");
+    const missingDir = path.join(tempRoot, "NotYetCreated");
+    fs.mkdirSync(existingDir);
+    forgetResolvedAdeDirs();
+    const realpathSpy = vi.spyOn(fs.realpathSync, "native");
+    try {
+      const first = canonicalWindowsPath(existingDir);
+      const callsAfterFirst = realpathSpy.mock.calls.length;
+      const second = canonicalWindowsPath(existingDir);
+      expect(second).toBe(first);
+      expect(realpathSpy.mock.calls.length).toBe(callsAfterFirst);
+
+      // Missing paths are never cached, so creating the directory is picked up.
+      const beforeCreate = canonicalWindowsPath(missingDir);
+      const callsAfterMissing = realpathSpy.mock.calls.length;
+      expect(callsAfterMissing).toBeGreaterThan(callsAfterFirst);
+      fs.mkdirSync(missingDir);
+      const afterCreate = canonicalWindowsPath(missingDir);
+      expect(afterCreate.toLowerCase()).toBe(beforeCreate.toLowerCase());
+      expect(realpathSpy.mock.calls.length).toBeGreaterThan(callsAfterMissing);
+
+      // Clearing resolved dirs drops the memo.
+      forgetResolvedAdeDirs();
+      const callsBeforeClearHit = realpathSpy.mock.calls.length;
+      canonicalWindowsPath(existingDir);
+      expect(realpathSpy.mock.calls.length).toBeGreaterThan(callsBeforeClearHit);
+    } finally {
+      realpathSpy.mockRestore();
+      forgetResolvedAdeDirs();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

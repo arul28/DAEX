@@ -7,6 +7,7 @@ import {
 } from "@pierre/diffs/worker";
 import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { captureError } from "../../../shared/sentry/capture";
+import { attachWorkerErrorHandlers } from "../../lib/workerErrors";
 
 export const DIFF_THEMES = {
   dark: "pierre-dark",
@@ -91,15 +92,9 @@ function createDiffWorker(): Worker {
     disableWorkerPool(error);
     throw error;
   }
-  const onPreReadyError = (event: ErrorEvent) => {
-    if (activePoolReady) {
-      worker.removeEventListener("error", onPreReadyError);
-      return;
-    }
-    disableWorkerPool(event.error ?? new Error(event.message || "Diff highlighter worker failed to start"));
-  };
-  worker.addEventListener("error", onPreReadyError);
-  return worker;
+  return attachWorkerErrorHandlers(worker, "Diff highlighter worker", (error) => {
+    disableWorkerPool(error);
+  });
 }
 
 function acquireWorkerPool(): WorkerPoolManager | undefined {

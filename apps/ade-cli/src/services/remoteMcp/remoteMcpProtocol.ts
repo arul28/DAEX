@@ -11,15 +11,20 @@ import type { AccountProjectView } from "../../../../desktop/src/shared/accountP
 import { listAgentSkills, readAgentSkill } from "../skills/agentSkillCatalogService";
 import { adeWithheldAgentSkills, isAgentSkillNamed } from "../../../../desktop/src/shared/agentSkillRoots";
 import { remoteMcpAdeVersion } from "./remoteMcpAccount";
-import { createRemoteMcpProjects, type RemoteMcpProject, type ResolvedProject } from "./remoteMcpProjects";
+import { absoluteFolder } from "../projects/defaultProjectsFolder";
+import { createRemoteMcpProjects, mcpCloneUrl, type RemoteMcpProject, type ResolvedProject } from "./remoteMcpProjects";
+import { CLOUD_LANE_MACHINE } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { checkRemoteAdeCommand, redactedCommandForLog, splitCommandLine } from "./remoteMcpCommandPolicy";
 import {
   commandForLog,
   forwardedCall,
   hoistCliMachineFlag,
+  isProjectsCloneCall,
+  isCloudApprovalTimeoutDaexCall,
   isMachineAgnosticDaexCall,
   LEGACY_TOOL_NAME,
   TOOL_NAME,
+  withCloudMachineFlag,
 } from "./remoteMcpCliArgs";
 import { createRunSlots, mapWithLimit } from "./remoteMcpRunSlots";
 import { createCallCancels } from "./remoteMcpCallCancel";
@@ -32,6 +37,9 @@ import {
 } from "./remoteMcpRunner";
 import {
   buildTypedToolResult,
+  CLONE_TIMEOUT_MS,
+  CLOUD_LAUNCH_TIMEOUT_MS,
+  CLOUD_START_INTERNAL_INPUT,
   EVERY_PROJECT_INPUT,
   explicitTargetRefusal,
   findTypedTool,
@@ -243,7 +251,7 @@ export function createRemoteMcpProtocol(deps: {
    * (remoteMcpContextBudget.test.ts). Hints the MCP spec defaults are left out:
    * `destructiveHint` and `idempotentHint` mean nothing on a read-only tool.
    */
-  const typedToolDefinition = (tool: TypedTool) => ({
+  const typedToolDefinition = (tool: TypedTool, scope: RemoteMcpScope) => ({
     name: tool.name,
     title: tool.title,
     description: tool.description,
@@ -254,7 +262,7 @@ export function createRemoteMcpProtocol(deps: {
         ? { required: [...(tool.required ?? []), ...(tool.explicitTarget ? ["project"] : [])] }
         : {}),
     },
-    annotations: tool.write
+    annotations: tool.write || (scope === "write" && !tool.machineWide)
       ? { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
       : { readOnlyHint: true, openWorldHint: false },
   });
@@ -272,7 +280,7 @@ export function createRemoteMcpProtocol(deps: {
     "Read `daex-mcp-client` prompt (or `skill show daex-mcp-client`) for full workflow.",
     // Only for an account with ADE Cloud: the same answer that lists the `daex-cloud` prompt.
     ...(isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills()) ? [] : ["Before a DAEX Cloud lane, run `cloud status` and follow `daex-cloud`."]),
-    ...(scope === "read" ? ["Read-only."] : []),
+    ...(scope === "read" ? ["Read-only."] : ["Set clone=true to copy a missing GitHub or DAEX project. cloneDir picks its parent on the target (default Projects folder)."]),
   ].join(" ");
 
   const projectSummary = (resolved: ResolvedProject) => resolved.project
@@ -323,6 +331,15 @@ export function createRemoteMcpProtocol(deps: {
     return Math.min(MAX_TIMEOUT_MS / 1000, Math.max(MIN_TIMEOUT_SECONDS, Math.round(value)));
   };
 
+  const runTimeoutMs = (typed: TypedTool | null, input: Record<string, unknown>): number => {
+    if (typed?.timeoutMs) return typed.timeoutMs(input);
+    if (input.timeout_seconds === undefined) {
+      if (isProjectsCloneCall(input)) return CLONE_TIMEOUT_MS;
+      if (isCloudApprovalTimeoutDaexCall(input)) return CLOUD_LAUNCH_TIMEOUT_MS;
+    }
+    return clampTimeoutSeconds(input.timeout_seconds) * 1000;
+  };
+
   /**
    * Runs one call on this computer. Pictures saved for a call whose command
    * did not run, or failed, are deleted; a run that timed out may still have
@@ -347,12 +364,44 @@ export function createRemoteMcpProtocol(deps: {
       const names = [TOOL_NAME, ...typedToolsFor(connection.scope).map((tool) => tool.name)].join(", ");
       return toolError(`Unknown tool "${String(params.name)}". The tools are: ${names}.`);
     }
-    // A copy: the protocol adds the pictures it saved, and only it may.
+    // A copy: the protocol adds the pictures it saved (and cloud-start sentinel),
+    // and only it may.
     const input: Record<string, unknown> = { ...asRecord(params.arguments) };
     delete input[STAGED_PICTURES_INPUT];
     const logBase = logBaseFor(connection, typed?.name ?? TOOL_NAME);
-    const resolved = await resolveProject(input.project);
-    if ("error" in resolved) return refuse(logBase, resolved.error);
+    const catalog = () => deps.accountProjects?.() ?? null;
+    if (typeof input.cloneDir === "string") {
+      try {
+        input.cloneDir = absoluteFolder(input.cloneDir.trim());
+      } catch (error) {
+        return refuse(logBase, getErrorMessage(error));
+      }
+    }
+    if (typed?.name === "projects_clone" && typeof input.repo === "string") {
+      input.repo = mcpCloneUrl(input.repo, catalog()) ?? input.repo;
+    }
+    let resolved = await resolveProject(input.project);
+    if ("error" in resolved) {
+      if (!resolved.notHere || input.clone !== true || connection.scope !== "write") {
+        const hint = resolved.notHere && connection.scope === "write"
+          ? " Set clone=true to copy into the default Projects folder, or add cloneDir for another parent." : "";
+        return refuse(logBase, resolved.error + hint);
+      }
+      // Check both the requested command and the copy on this machine before writing.
+      const built = typed?.build(input);
+      if (built && "error" in built) return refuse(logBase, built.error);
+      const words = built?.argv ?? input.args ?? (typeof input.command === "string" ? splitCommandLine(input.command) : null);
+      const check = checkRemoteAdeCommand(words, connection.scope, { hasStdin: typeof input.stdin === "string" || Boolean(typed?.stdin) });
+      if (!check.ok) return refuse(logBase, check.reason);
+      const repo = mcpCloneUrl(String(input.project), catalog());
+      if (!repo) return refuse(logBase, resolved.error);
+      const copy = await callTool(connection, { name: "projects_clone", arguments: { repo, cloneDir: input.cloneDir } });
+      if (copy.isError) return copy;
+      const id = nonEmptyString(asRecord(copy.structuredContent?.result).projectId);
+      if (!id) return refuse(logBase, "The copy did not return a project id. Check projects_list.");
+      resolved = await resolveProject(id);
+      if ("error" in resolved) return refuse(logBase, resolved.error);
+    }
     const projectName = resolved.project?.displayName;
     // A refusal still names the project, like every other result.
     const refuseHere = (command: string, reason: string) =>
@@ -366,6 +415,14 @@ export function createRemoteMcpProtocol(deps: {
     let stdin: string | null = null;
     if (typed) {
       if (typed.attachments) {
+        // Reject unsupported cloud-launch attachments before staging local files or asking for approval.
+        if (typed.name === "chat_start" && input[CLOUD_START_INTERNAL_INPUT] === true && (
+          (Array.isArray(input.images) && input.images.length > 0)
+          || (Array.isArray(input.attach) && input.attach.length > 0)
+          || nonEmptyString(input.attach) !== null
+        )) {
+          return refuseHere("", "Cloud lane starts don't support image or file attachments yet. Start the cloud chat with text first, then send attachments once it's running.");
+        }
         // Pictures sent inline, saved where the desktop saves a pasted one (callTool deletes them when the call fails).
         const saved = await stagePictures(input, resolved.project?.rootPath ?? null);
         if ("error" in saved) return refuseHere("", saved.error);
@@ -385,6 +442,12 @@ export function createRemoteMcpProtocol(deps: {
         words = splitCommandLine(input.command);
         if (words === null) return refuseHere("", "The command has an unclosed quote.");
       }
+      if (Array.isArray(words) && input.cloneDir && isProjectsCloneCall(input)) {
+        if (words.some((arg) => /^--(?:path|parent|parent-dir|into|clone-dir|clone-path)(?:=|$)/.test(arg))) {
+          return refuseHere("", "Choose one parent folder for the clone.");
+        }
+        words = [...words, "--path=" + input.cloneDir];
+      }
       if (typeof input.stdin === "string") {
         if (Buffer.byteLength(input.stdin, "utf8") > MAX_STDIN_BYTES) {
           return refuseHere("", `\`stdin\` is larger than ${MAX_STDIN_BYTES / 1024} KB.`);
@@ -396,7 +459,7 @@ export function createRemoteMcpProtocol(deps: {
     const loggedCommand = Array.isArray(words) ? redactedCommandForLog(words.filter((w): w is string => typeof w === "string")) : "";
     if (!verdict.ok) return refuseHere(loggedCommand, verdict.reason);
     const logged = { ...logBase, ...(projectName ? { project: projectName } : {}), command: loggedCommand };
-    const timeoutMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
+    const timeoutMs = runTimeoutMs(typed, input);
     // Aborts when the app cancels this call (`notifications/cancelled`).
     const signal = cancels.signal();
     const runIn = (cwd: string, project: RemoteMcpProject | null) => runAdeForRemote({
@@ -474,6 +537,7 @@ export function createRemoteMcpProtocol(deps: {
     const shown = printsAgentOutput(verdict.args) ? { ...result, stdout: redactOutgoingChatText(result.stdout) } : result;
     return {
       content: [{ type: "text", text: `${headLine}\n${toolText(shown)}` }],
+      ...(input.clone === true ? { structuredContent: { project: projectSummary(resolved), stdout: shown.stdout } } : {}),
       isError: result.timedOut || result.exitCode !== 0,
     };
   };
@@ -575,7 +639,9 @@ export function createRemoteMcpProtocol(deps: {
   ): Promise<RemoteMcpToolResult> => {
     const router = deps.machines;
     const name = typeof params.name === "string" ? params.name : "";
-    const input = asRecord(params.arguments);
+    // Strip internal routing sentinels from untrusted caller arguments before routing.
+    const rawInput = asRecord(params.arguments);
+    const { [CLOUD_START_INTERNAL_INPUT]: _ignoredCloudStart, ...input } = rawInput;
     // `follow: true` on chat_start / chat_send: made here once the call worked; the call goes on without it.
     if ((name === "chat_start" || name === "chat_send") && "follow" in input) {
       const { follow, ...callInput } = input;
@@ -597,10 +663,34 @@ export function createRemoteMcpProtocol(deps: {
       return await deps.events.toolCall(connection, name, input, context);
     }
     const rawMachine = input.machine;
-    const rawNoSelector = rawMachine === undefined || rawMachine === null || rawMachine === "";
-    const hoisted = name === TOOL_NAME && rawNoSelector ? hoistCliMachineFlag(input) : null;
+    let hoisted;
+    try {
+      hoisted = name === TOOL_NAME ? hoistCliMachineFlag(input) : null;
+    } catch (error) {
+      return refuse(logBase, getErrorMessage(error));
+    }
     const selector = hoisted ? hoisted.machine : rawMachine;
     const { machine: _ignoredMachine, ...rest } = hoisted ? hoisted.rest : input;
+    if (rest.clone !== undefined && typeof rest.clone !== "boolean") return refuse(logBase, "clone must be a boolean.");
+    if (rest.cloneDir !== undefined && (!nonEmptyString(rest.cloneDir) || String(rest.cloneDir).includes("\0"))) {
+      return refuse(logBase, "cloneDir needs a folder on the target machine.");
+    }
+    const explicitCopy = name === "projects_clone" || (name === TOOL_NAME && isProjectsCloneCall(rest));
+    if (rest.cloneDir !== undefined && rest.clone !== true && !explicitCopy) {
+      return refuse(logBase, "cloneDir requires clone=true.");
+    }
+    if (rest.clone === true || rest.cloneDir !== undefined) {
+      if (!selector && !context.via && !only && context.accountMount) {
+        return refuse(logBase, "Name the machine for this copy.");
+      }
+      if (connection.scope !== "write") return refuse(logBase, "Copying a project requires full access.");
+      if (["all", CLOUD_LANE_MACHINE].includes(String(selector).trim().toLowerCase())) {
+        return refuse(logBase, "Choose one existing machine for the copy.");
+      }
+      if (!explicitCopy && (findTypedTool(name)?.machineWide || !nonEmptyString(rest.project))) {
+        return refuse(logBase, "Pass project with clone on a project tool.");
+      }
+    }
     const localParams = { ...params, arguments: rest };
     const noSelector = selector === undefined || selector === null || selector === "";
     const chatCall = (sessionId: string): ChatCall => ({
@@ -611,7 +701,7 @@ export function createRemoteMcpProtocol(deps: {
       return refuse(logBase, explicitTargetRefusal(name, await projectChoices()));
     }
     // A project this computer has no copy of goes to a computer that has one.
-    if (noSelector && !context.via && !only) {
+    if (noSelector && !context.via && !only && !rest.clone) {
       const routed = await routeToProjectHolder(connection, name, rest, context, logBase);
       if (routed) return routed;
     }
@@ -650,6 +740,66 @@ export function createRemoteMcpProtocol(deps: {
       return context.accountMount ? withMachineLabel(result, self) : result;
     }
     if (typeof selector !== "string") return refuse(logBase, "`machine` must be a machine's name or key from machines_list.");
+    if (selector.trim().toLowerCase() === CLOUD_LANE_MACHINE) {
+      if (name === "chat_start" || name === "lanes_create") {
+        // When `project` lives on another computer of the account, forward the
+        // cloud launch there (keeping `machine: "cloud"` on the wire, never the
+        // internal sentinel) so it starts from that computer's checkout.
+        if (!context.via && !only && nonEmptyString(rest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...rest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
+        const cloudParams = { ...params, arguments: { ...rest, [CLOUD_START_INTERNAL_INPUT]: true } };
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      if (name === TOOL_NAME) {
+        const cloudRest = withCloudMachineFlag(rest);
+        if (!context.via && !only && nonEmptyString(cloudRest.project)) {
+          const routed = await routeToProjectHolder(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            context,
+            logBase,
+          );
+          if (routed) return routed;
+        }
+        if (onlyElsewhere) {
+          return await forwardToOnlyMachine(
+            connection,
+            name,
+            { ...cloudRest, machine: CLOUD_LANE_MACHINE },
+            only,
+            context,
+            logBase,
+          );
+        }
+        const cloudParams = { ...params, arguments: cloudRest };
+        const result = await callTool(connection, cloudParams);
+        return context.accountMount ? withMachineLabel(result, self) : result;
+      }
+      return refuse(
+        logBase,
+        `machine "${CLOUD_LANE_MACHINE}" starts a new DAEX Cloud lane (use chat_start, lanes_create, or daex). For an existing cloud computer, pass its name from machines_list or daex cloud list.`,
+      );
+    }
     if (selector.trim().toLowerCase() === "all") {
       if (!findTypedTool(name)?.fanOut) {
         return refuse(logBase, `machine "all" works with ${FAN_OUT_TOOL_NAMES.join(", ")}. Name one machine for ${name}.`);
@@ -746,8 +896,10 @@ export function createRemoteMcpProtocol(deps: {
   /** The forwarded call's budget: the tool's own timeout plus room for the trip, at most 10 minutes. */
   const forwardTimeoutMs = (name: string, input: Record<string, unknown>): number => {
     const typed = name === TOOL_NAME ? null : findTypedTool(name);
-    const toolMs = typed?.timeoutMs ? typed.timeoutMs(input) : clampTimeoutSeconds(input.timeout_seconds) * 1000;
-    return Math.min(MAX_FORWARD_MS, toolMs + FORWARD_EXTRA_MS);
+    const isForwardedCloudStart = (name === "chat_start" || name === "lanes_create")
+      && nonEmptyString(input.machine)?.toLowerCase() === CLOUD_LANE_MACHINE;
+    const toolMs = isForwardedCloudStart ? CLOUD_LAUNCH_TIMEOUT_MS : runTimeoutMs(typed, input);
+    return Math.min(MAX_FORWARD_MS, toolMs + FORWARD_EXTRA_MS + (input.clone === true ? CLONE_TIMEOUT_MS : 0));
   };
 
   const firstText = (result: RemoteMcpToolResult): string =>
@@ -764,7 +916,14 @@ export function createRemoteMcpProtocol(deps: {
     const started = Date.now();
     // A cancel from the app stops the wait here and goes on to the other computer.
     const signal = cancels.signal();
-    const result = await deps.machines.forward(machine, forwardedCall(name, input), context, timeoutMs, signal);
+    // The destination may not have received its first account heartbeat yet.
+    const field = name === "projects_clone" ? "repo" : input.clone === true ? "project" : null;
+    let forwarded = input;
+    if (field && typeof input[field] === "string") {
+      const url = mcpCloneUrl(input[field], deps.accountProjects?.() ?? null);
+      if (url) forwarded = { ...input, [field]: url };
+    }
+    const result = await deps.machines.forward(machine, forwardedCall(name, forwarded), context, timeoutMs, signal);
     deps.record({
       ...logBaseFor(connection, name),
       command: commandForLog(name, input),
@@ -833,11 +992,15 @@ export function createRemoteMcpProtocol(deps: {
 
   /** Adds `machine` to every tool and lists machines_list. */
   const withMachineTools = <T extends { name: string; inputSchema: { properties?: Record<string, unknown> } }>(
-    tools: T[],
+    tools: T[], scope: RemoteMcpScope,
   ): Array<T | ReturnType<typeof machinesToolDefinition>> => [
     ...tools.map((tool) => ({
       ...tool,
-      inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, machine: machineInput(tool.name) } },
+      inputSchema: { ...tool.inputSchema, properties: {
+        ...tool.inputSchema.properties, machine: machineInput(tool.name),
+        ...(scope === "write" && (tool.inputSchema.properties?.project || tool.name === "projects_clone")
+          ? { clone: { type: "boolean" }, cloneDir: { type: "string" } } : {}),
+      } },
     })),
     machinesToolDefinition(),
     eventsPollToolDefinition(),
@@ -898,7 +1061,7 @@ export function createRemoteMcpProtocol(deps: {
       case "tools/list": {
         // MCP Apps: tools with a view carry `_meta.ui.resourceUri` (remoteMcpApps.ts),
         // except for an app that warns on every call to one it can't draw.
-        const tools = withMachineTools([toolDefinition(connection.scope), ...typedToolsFor(connection.scope).map(typedToolDefinition)]);
+        const tools = withMachineTools([toolDefinition(connection.scope), ...typedToolsFor(connection.scope).map((tool) => typedToolDefinition(tool, connection.scope))], connection.scope);
         return reply({ tools: appDrawsViews(connection.app) ? tools.map(withAppUi) : tools });
       }
       case "tools/call": {

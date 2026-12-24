@@ -53,6 +53,16 @@ so chats survive restarts.
   runtime death (`planApprovals: "preserve-cards"`).
 - **Claude idle turns close on the SDK's `session_state_changed` idle event,
   never a timer.** Do not add a time-based idle watchdog.
+- **Open a reply from its beginning.** Desktop and web ask for
+  `includeLeadingMessage`. When the event count cuts through a streamed
+  message, the host includes its earlier fragments in the bounded tail,
+  up to one extra byte budget. Older history still pages from the first
+  returned fragment. Raw requests keep their count limit by default.
+- A command can finish between fragments of one Codex item. Keep the
+  message ID across that command only for the same turn, item and phase.
+  Desktop and web also join older transcripts where the ID changed. A
+  fragment containing only whitespace can separate words or Markdown
+  rows. Preserve it when it continues an existing message.
 - **A failed history read is not a missing chat:** `unavailable: true`, never
   `sessionFound: false`.
 - **`tailStartOffset > 0` does not mean older history.** Gate on
@@ -98,8 +108,10 @@ fragments and canonical text (iOS, web) reconcile them, so:
 > Canonical text is byte-identical to what a renderer draws from the same
 > envelopes. DAEX never invents a character.
 
-- Entries group on `messageId` (else the turn), as every renderer keys. Never
-  split finer (e.g. on Codex's per-message `itemId`), or clients concatenate.
+- Entries group on `messageId`, falling back to item and then turn. In older
+  logs a command can change the local message ID mid-reply. Desktop, web and
+  transcript reads keep the text together when the same Codex turn, item and
+  phase continue across that command.
 - Identified fragments concatenate verbatim, whatever interleaves. Only
   fragments with no provider message fall back to inferring boundaries.
 - `isTranscriptContentEvent` is an allowlist of content types: ephemeral chrome
@@ -498,6 +510,14 @@ first on-screen row in place while scrolled up; leaving a chat saves the first
 visible row and offset; older history loads near the top (local chats
 background-fill after 1.5 s; remote chats only on demand).
 
+A window holds at most 32 MB (`MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES`). The
+background fill stops there. Any other older page makes room by dropping the
+newest rows, but only rows more than two viewports below the view
+(`olderPageMayDrop`, asked with the list's `roomFrom`); else the page is refused
+and the thread stays as it is. A turn of many megabytes folds to one row, so
+the top and the end of a full window can be on screen together. A jump to an
+older message passes no `roomFrom` and may leave the live tail.
+
 When a row resizes, the reader's place is held by an element at the top of
 the view, taken when scrolling settles (`captureReaderAnchor`): the view moves
 by exactly how far it moved, so growth above it (an image loading) keeps the
@@ -596,7 +616,10 @@ still names `.ade/transcripts/<sessionId>.chat.jsonl` (that column syncs);
   on an idle runtime) DAEX closes orphaned subagent/background rows first, then
   adds only the missing member of the latest turn's pair. Idempotent.
 - Codex delivers each `subAgentActivity` twice; only the first acts. Settled
-  agents stay settled (`subagentSnapshotsFromEvents`, stale-run sweep, renderer).
+  agents stay settled until a new start. `isUntrueSubagentEvent`
+  (`shared/chatSubagents.ts`) is the one rule for saved events that say
+  something untrue about a helper; the host, the cards and the Subagents panel
+  all skip them, so a chat saved with one opens right.
 - Control calls are bounded: `interrupt()` 2.5 s, `stopTask()` 2 s.
 - Stop modes: `stop_and_clear` (default; `cancel_queued` or per-message cancel)
   clears queues and emits `queue_recovery` (8 s Undo via

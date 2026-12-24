@@ -51,6 +51,7 @@ to the scout's machine or start work (`cto.ensureSession`, `cto.getState`, and
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | The session (`ensureIdentitySession`), `refreshCtoProviderThread()`, `onCtoTurnSettled()`, quick replies, quiet ends, `getCtoAttention()`, `readCtoHistory()`. |
 | `.../chat/ctoThreadSettle.ts` | Refresh triggers (`CTO_REFRESH_OCCUPANCY_PCT` = 55), the overflow resend and the account choice. Backups are the fallback chain. |
 | `.../chat/ctoQuietTurn.ts`, `ctoTurnContext.ts`, `providerThreadContinuity.ts`, `sessionTurnHealth.ts`, `agentSpawnGuard.ts` | Quiet-turn state, small pure helpers, which provider thread the next send lands on, turn health, and app-wide agent spawn/lane limits. |
+| `.../chat/antigravityCtoTools.ts`, `daexOwnMcpTool.ts`, `codexCtoToolDeferral.ts` | Antigravity per-tool `alwaysLoad` budget for `daex-cto`, shared DAEX-owned MCP tool-name matching across providers, and Codex `tool_search` vs. compact non-deferred CTO tool shaping. |
 | `.../chat/chatScheduledWorkScheduler.ts`, `scheduledWorkCheck.ts` | Routines (scheduled work), pause / run now, routine checks. |
 | `apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts`, `ctoToolPacks.ts`, `ctoExecutionLane.ts`, `ctoCrossMachine*.ts`, `universalTools.ts` | The CTO's tools, the pack list, where `spawnChat` runs, cross-machine tools, `recordDiscovery`. |
 | `apps/desktop/src/renderer/components/cto/` | The `/cto` page (`CtoPage.tsx`), header, side panel, library, routines, open work, Waiting on you, welcome, account-copy view, settings, memory panel, avatar (`avatar/`), hooks. |
@@ -438,7 +439,10 @@ A written reply, a reaction, or nothing:
 Both reach Claude in-process and other providers through the internal `daex-cto`
 MCP server, landing in `endCtoTurnQuietly()` / `reactToCtoMessage()`. After either,
 the turn's later text is dropped (👀 excepted: it promises an answer). Quiet ends at
-`done`, the next turn, or when the turn reads a new message. When a mid-task person
+`done`, the next turn, or when the turn reads a new message. It also ends when a
+command or helper that still ran at `noReply()` finishes in the same turn: an ACP
+agent keeps one turn open until its background work ends, so the text after that is
+the answer (`noteCtoRunningWork()`; the tool result tells the scout so). When a mid-task person
 message landed right as the previous turn ended and is handled in the immediately
 following turn, `noteCtoSteerStarted()` / `ctoPendingMidTaskReactTarget()` lets
 `react` target it; any other turn that read no person message may only swap a
@@ -526,8 +530,10 @@ for the line itself.
 
 ### Reports from a chat the CTO did not start
 
-A subagent whose parent is deleted reports to the nearest live chat above it,
-else to the project's CTO, and its relink line names that chat. When the CTO is
+Deleting a chat deletes its subagents with it. A subagent that is still there
+after its parent went reports to the nearest live chat above it, else to the
+project's CTO, and its relink line names that chat. One that had already
+reported its last turn is settled instead of going to the CTO. When the CTO is
 that chat, only a failed turn or a PR event wakes it: a PR opened, its checks
 failed (once per head commit), or it merged, each once per chat
 (`ctoOrphanReports.ts`, in memory, so a restart may repeat one). Every other
@@ -681,6 +687,15 @@ scheduled job in the CTO's own chat (its own wake-ups and watches, as
 secrets.
 
 ### Hidden from rosters, but never silent
+
+A CTO's or scout's chat shows on its own page and nowhere else: no Work, Hub or
+widget row, and no lane lists or counts it. `session_spawn_lineage.is_hidden`
+is the host's index of these chats and side chats; a lane's list reads it
+through `withoutHiddenChats`. The terminals such a chat opens go with it: its
+page lists them, and one opened from there is a Work tab without a row. Checks
+for running processes (closing, moving or switching a lane) still name those
+terminals. The phone saves the ids it has seen (`knownIdentitySessionIds`), so
+it hides the chat before its computer answers.
 
 The CTO is absent from every roster, so `getCtoAttention()` (read-only, never
 creates a session) drives the sidebar dot, dock badge and the phone's

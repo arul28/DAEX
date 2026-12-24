@@ -94,6 +94,14 @@ function displayName(...names: Array<string | null | undefined>): string {
 
 /** Between two pairing tries with a cloud computer that is coming up. */
 const WOKEN_PAIR_RETRY_MS = 4_000;
+/** Short bounded retries when a newly joined computer's relay route is still registering. */
+const TRANSIENT_PAIR_RETRY_DELAYS_MS = [1_500, 3_000] as const;
+
+function isTransientStartupPairError(error: unknown): boolean {
+  const message = getErrorMessage(error);
+  return /sync endpoint closed before the relay was ready/i.test(message)
+    || /no directory-verified (?:wss relay |sync )?route/i.test(message);
+}
 
 function failure(
   machineKey: string,
@@ -162,11 +170,13 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
         return failure(key, "unreachable", `${BRAND.NAME} couldn't wake ${name}: ${reasonText(error)}.`);
       }
     }
-    // A computer that is still starting answers within minutes.
+    // A computer that is still starting answers within minutes; a brand-new
+    // computer whose directory/relay route just appeared gets two short retries
+    // even in the background, while an asleep or gone computer fails at once.
     const deadline = now() + (woken ? WOKEN_MACHINE_CONNECT_WAIT_MS : 0);
     let lastError: unknown = null;
-    do {
-      if (lastError) await sleep(WOKEN_PAIR_RETRY_MS);
+    let transientRetries = 0;
+    for (;;) {
       try {
         const paired = await deps.pairMachine(key);
         deps.logger?.info?.("machines.connect_paired", { targetId: paired.targetId, woken });
@@ -174,7 +184,18 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
       } catch (error) {
         lastError = error;
       }
-    } while (now() < deadline);
+      if (woken) {
+        if (now() >= deadline) break;
+        await sleep(WOKEN_PAIR_RETRY_MS);
+        continue;
+      }
+      const retryDelayMs = isTransientStartupPairError(lastError)
+        ? TRANSIENT_PAIR_RETRY_DELAYS_MS[transientRetries]
+        : undefined;
+      if (retryDelayMs == null) break;
+      transientRetries += 1;
+      await sleep(retryDelayMs);
+    }
     deps.logger?.warn?.("machines.connect_pair_failed", { error: getErrorMessage(lastError), woken });
     return failure(key, "unreachable", woken ? `${name} hasn't answered yet. ${WOKEN_MACHINE_STILL_STARTING}` : unreachableText(name, lastError));
   };
@@ -182,10 +203,10 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
   /** `onPaired` hears the address (or the failure) as soon as it is known, before any connect. */
   const run = async (
     key: string,
-    mode: { wantConnected: boolean; background: boolean; forceWakeCheck: boolean },
+    mode: { wantConnected: boolean; background: boolean; forceWakeCheck: boolean; forceReconnect: boolean },
     onPaired: (result: MachineConnectResult) => void,
   ): Promise<MachineConnectResult> => {
-    const { wantConnected, background, forceWakeCheck } = mode;
+    const { wantConnected, background, forceWakeCheck, forceReconnect } = mode;
     const known = addressFor(key);
     if (known?.kind === "this") return { ok: true, address: known };
     if (background && known?.kind === "remote" && deps.declined?.(known.targetId)) {
@@ -210,9 +231,9 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
         return failure(key, "unreachable", `${BRAND.NAME} couldn't wake ${address.name}: ${reasonText(error)}.`);
       }
     }
-    if (!wantConnected || (!wokeExisting && deps.isConnected(address.targetId))) return { ok: true, address };
+    if (!wantConnected || (!wokeExisting && !forceReconnect && deps.isConnected(address.targetId))) return { ok: true, address };
     try {
-      await deps.connect(address.targetId, { background, ...(wokeExisting ? { forceReconnect: true } : {}) });
+      await deps.connect(address.targetId, { background, ...(wokeExisting || forceReconnect ? { forceReconnect: true } : {}) });
     } catch (error) {
       // A development ADE dials only machines the person connected in it: a
       // background connect it refuses left the machine alone on purpose.
@@ -233,6 +254,7 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
       const wantConnected = options?.connect !== false;
       const background = options?.background === true;
       const forceWakeCheck = !background && wantConnected && options?.forceWakeCheck === true;
+      const forceReconnect = !background && wantConnected && options?.forceReconnect === true;
       const flightKey = key.toLowerCase();
       const found = inFlight.get(flightKey);
       // A connect the person asked for never takes a background flight's
@@ -243,14 +265,14 @@ export function createMachineConnector(deps: MachineConnectorDeps): MachineConne
       // A save-only call that finds a connect running takes its pairing, not
       // its wake wait or connect.
       if (existing && existing.wantConnected && !wantConnected) return existing.paired;
-      if (existing && !forceWakeCheck && (existing.wantConnected || !wantConnected)) return existing.promise;
+      if (existing && !forceWakeCheck && !forceReconnect && (existing.wantConnected || !wantConnected)) return existing.promise;
       let settlePaired!: (result: MachineConnectResult) => void;
       const paired = new Promise<MachineConnectResult>((resolve) => { settlePaired = resolve; });
       const promise = (async (): Promise<MachineConnectResult> => {
         // Any flight still here is one this call waits for, then follows.
         if (found) await found.promise;
         try {
-          const result = await run(key, { wantConnected, background, forceWakeCheck }, settlePaired);
+          const result = await run(key, { wantConnected, background, forceWakeCheck, forceReconnect }, settlePaired);
           if (!result.ok) deps.logger?.warn?.("machines.connect_refused", { reason: result.reason, wantConnected, background });
           return result;
         } catch (error) {

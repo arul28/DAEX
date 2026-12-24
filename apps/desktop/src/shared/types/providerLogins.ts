@@ -219,6 +219,8 @@ export type ProviderLoginChange = {
   chats?: number;
   /** For `other_account`: the account that is there now. */
   otherAccount?: string | null;
+  /** For `other_account`: true when the existing login is an untracked local sign-in not saved in the account. */
+  otherAccountUntracked?: boolean;
   /** For `signOutEverywhere`: the provider ended the login itself, not only DAEX's copies. */
   ended?: boolean;
 };
@@ -277,6 +279,11 @@ export type ProviderLoginProviderStatus = {
     allowedAt: string | null;
     /** Plain words for the tile, such as "Your DAEX account has a copy of this sign-in, made on Nov 10, 2026. …" */
     message: string;
+    /**
+     * The Google address of the sign-in only the OS store has (`os_store`), as
+     * agy itself names it (`agy login --status`); absent when unknown.
+     */
+    account?: string;
   };
   /** Copilot only: the account has a GitHub login (Settings › Integrations › GitHub) that Copilot uses on ADE Cloud. Absent from an older ADE. */
   gitHubLogin?: boolean;

@@ -1,5 +1,6 @@
 import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
 import { fetchDevTestSessionToken } from "./devTestSession";
+import { createProjectChangeWatch } from "./projectChangeWatch";
 import {
   CLOUD_ACCESS_PATH,
   CLOUD_ACCOUNT_PATH,
@@ -12,7 +13,7 @@ import { parseLatestReleasesPayload } from "../../../shared/latestByTrack";
 import { captureError } from "../../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 // Loaded on the first read, so the signed-out page does not pay for it.
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../../../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata } from "../../../shared/accountProject";
 import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
@@ -431,6 +432,20 @@ function devTestSnapshotOf(dev: DevTestSession, previous: BrowserAccountSnapshot
 const LATEST_RELEASES_REUSE_MS = 10 * 60_000;
 
 export class BrowserAccountClient {
+  private readonly projectChangeWatch = createProjectChangeWatch({
+    fetchImpl: (input, init) => (this.options.fetchImpl ?? fetch)(input, init),
+    credentials: async (forceRefresh) => {
+      const cache = this.accountProjects;
+      if (!this.config || !cache || cache.userId !== this.snapshot.userId) return null;
+      return { baseUrl: this.config.directoryBaseUrl, accessToken: await this.getAccessToken({ forceRefresh }), cursor: cache.cursor };
+    },
+  });
+
+  /** Calls `notify` when the account's projects changed. Every caller shares one held request. */
+  watchProjects(notify: () => void): () => void {
+    return this.projectChangeWatch.watch(notify);
+  }
+
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
@@ -474,8 +489,10 @@ export class BrowserAccountClient {
   /** Every account state change passes here, so the marker cookie follows it. */
   private set snapshot(next: BrowserAccountSnapshot) {
     const wasSignedIn = browserAccountIsSignedIn(this.currentSnapshot.state);
+    const previousUserId = this.currentSnapshot.userId;
     this.currentSnapshot = next;
     const signedIn = browserAccountIsSignedIn(next.state);
+    if (signedIn !== wasSignedIn || next.userId !== previousUserId) this.projectChangeWatch.accountChanged();
     if (signedIn !== wasSignedIn || (!signedIn && next.state !== "loading")) {
       this.writeSignedInMarker(signedIn);
     }
@@ -786,6 +803,11 @@ export class BrowserAccountClient {
     return this.cloudWriteEpoch;
   }
 
+  /** Invalidates any startup cloud bootstrap seed after an out-of-band cloud mutation (e.g. wake via host RPC). */
+  noteCloudWrite(): void {
+    this.invalidateBootstrapCloudSeed();
+  }
+
   private clearSessionCaches(): void {
     this.machinesApplyEpoch += 1;
     this.invalidateBootstrapCloudSeed();
@@ -854,6 +876,11 @@ export class BrowserAccountClient {
   /** Fresh DAEX Cloud access answer seeded by startup `GET /cloud/bootstrap`, or null. */
   peekBootstrapCloudAccess() {
     return this.bootstrapSeedStore.peekAccess(this.bootstrapSeedContext());
+  }
+
+  /** Fresh DAEX Cloud instances list seeded by startup `GET /cloud/bootstrap`, or null. */
+  peekBootstrapCloudInstances() {
+    return this.bootstrapSeedStore.peekInstances(this.bootstrapSeedContext());
   }
 
   /** True when a fresh startup `GET /cloud/bootstrap` account/instances bundle is still available. */
@@ -1496,13 +1523,50 @@ export class BrowserAccountClient {
    * browser with its own account token: the web's Add project, which needs
    * no computer. The same answer shape as the desktop's `project.accountAdd`.
    */
+  async projectRequest(path: string, body: object): Promise<unknown> {
+    if (!["/account/projects/hosted", "/account/surveys/offer", "/account/surveys/event"].includes(path)) throw new Error("Unknown account request.");
+    // The server makes a new project's repository while this waits: on a slow connection that is more than a moment.
+    const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } },
+      path === "/account/projects/hosted" ? { timeoutMs: CLOUD_REQUEST_TIMEOUT_MS } : {});
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error((response.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+    }
+    return response.body;
+  }
+
+  async updateProjectMetadata(id: string, patch: AccountProjectMetadata) {
+    const { ACCOUNT_PROJECT_ID_PATTERN, coerceAccountProjectView } = await import("../../../shared/accountProject");
+    const owner = this.snapshot.userId;
+    if (!owner || !ACCOUNT_PROJECT_ID_PATTERN.test(id)) throw new Error("Project unavailable.");
+    const response = await this.allowedDirectoryRequest({
+      method: "POST", path: `/account/projects/${id}/metadata`, body: { ...patch },
+    });
+    const project = coerceAccountProjectView((response.body as { project?: unknown })?.project);
+    if (response.status !== 200 || !project || project.id !== id || this.snapshot.userId !== owner) {
+      throw new Error("Could not save this project. Try again.");
+    }
+    return project;
+  }
+
   async addAccountProject(origin: string): Promise<AccountProjectChangeResult> {
-    const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin, coerceAccountProjectView } = await import("../../../shared/accountProject");
+    const { ACCOUNT_PROJECT_PATHS, accountProjectAddRequestForOrigin } = await import("../../../shared/accountProject");
     const request = accountProjectAddRequestForOrigin(origin);
     if (!request) return { ok: false, code: "invalid_repository", message: "That is not a GitHub repository." };
+    return await this.changeAccountProject({ path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
+  }
+
+  /** Takes a project off the account's list, as the desktop's `project.accountRemove`. */
+  async removeAccountProject(projectId: string): Promise<AccountProjectChangeResult> {
+    const { ACCOUNT_PROJECT_ID_PATTERN, accountProjectRemovePath } = await import("../../../shared/accountProject");
+    if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) return { ok: false, code: "not_found", message: "That project is not on your account." };
+    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId) });
+  }
+
+  private async changeAccountProject(request: { path: string; body?: Record<string, unknown> }): Promise<AccountProjectChangeResult> {
+    const { coerceAccountProjectView } = await import("../../../shared/accountProject");
     let answer: { status: number; body: unknown };
     try {
-      answer = await this.allowedDirectoryRequest({ method: "POST", path: ACCOUNT_PROJECT_PATHS.root, body: { ...request } });
+      answer = await this.allowedDirectoryRequest({ method: "POST", ...request });
     } catch (error) {
       const code = parseCodedErrorMessage(error).code === "signed_out" ? "signed_out" : "unavailable";
       return { ok: false, code, message: code === "signed_out" ? `Sign in to ${BRAND.NAME} to change your projects.` : `${BRAND.NAME} couldn't reach your account. Try again.` };
@@ -1764,8 +1828,9 @@ export class BrowserAccountClient {
    * list once, then only the changes (`since` the last cursor), merged here.
    * Removed and merged rows are kept as `retired`, so a link that names one
    * is followed or told. One read per call; the caller decides when.
+   * A failed read answers with the last list; `requireFresh` throws instead.
    */
-  async readAccountProjects(): Promise<AccountProjectListResult> {
+  async readAccountProjects(options?: { requireFresh?: boolean }): Promise<AccountProjectListResult> {
     const config = this.config;
     const userId = this.snapshot.userId;
     if (!config || !userId || !browserAccountIsSignedIn(this.snapshot.state)) return { state: "signed_out", projects: [] };
@@ -1777,8 +1842,12 @@ export class BrowserAccountClient {
     }
     const { ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
     const cached = () => this.cachedAccountProjects(userId, coerceAccountProjectListResult);
+    const failed = () => {
+      if (options?.requireFresh) throw new Error("Could not read your projects.");
+      return cached();
+    };
     const cache = this.accountProjects?.userId === userId ? this.accountProjects : null;
-    const path = `${ACCOUNT_PROJECT_PATHS.root}${cache ? `?since=${cache.cursor}` : ""}`;
+    const path = `${ACCOUNT_PROJECT_PATHS.root}?hosted=1${cache ? `&since=${cache.cursor}` : ""}`;
     const send = async (accessToken: string): Promise<Response> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), DIRECTORY_MUTATION_TIMEOUT_MS);
@@ -1809,22 +1878,24 @@ export class BrowserAccountClient {
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return response.status === 401 ? { state: "signed_out", projects: [] } : cached();
+        return response.status === 401 ? { state: "signed_out", projects: [] } : failed();
       }
-      body = await readBoundedAccountDirectoryJson(response);
+      body = await readBoundedAccountDirectoryJson(response, 24 * 1024 * 1024);
     } catch {
-      return cached();
+      return failed();
     }
     if (this.snapshot.userId !== userId) return { state: "not_loaded", projects: [] };
     const answer = body && typeof body === "object" ? body as Record<string, unknown> : null;
-    if (!answer || typeof answer.cursor !== "number" || !Array.isArray(answer.projects)) return cached();
+    if (!answer || typeof answer.cursor !== "number" || !Array.isArray(answer.projects)) return failed();
     const rows = answer.reset === true || !cache ? new Map<string, Record<string, unknown>>() : new Map(cache.rows);
     for (const row of answer.projects) {
       if (row && typeof row === "object" && typeof (row as Record<string, unknown>).id === "string") {
         rows.set((row as Record<string, unknown>).id as string, row as Record<string, unknown>);
       }
     }
+    const cursorMoved = cache?.cursor !== answer.cursor;
     this.accountProjects = { userId, cursor: answer.cursor, rows };
+    if (cursorMoved) this.projectChangeWatch.listChanged();
     return cached();
   }
 

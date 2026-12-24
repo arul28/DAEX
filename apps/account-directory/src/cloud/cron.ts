@@ -1,3 +1,5 @@
+import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
+import { unverifiedFreeAccountCheck } from "./freePlanGithub";
 import { syncAdPricesInTick, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
@@ -8,13 +10,14 @@ import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
 import { enforcePhoneAllowance, runPhoneChecks, stopPhonesDue } from "./phones";
-import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead } from "./credits";
+import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead, upstreamCreditsRead, upstreamUsedMilliOfRead } from "./credits";
 import { sendCloudEmail } from "./email";
 import { hoursWarningDue, warnHours } from "./hoursWarnings";
 import { laneFactsStatement } from "./lanesWithoutComputer";
 import { botFactsStatement } from "./botComputers";
 import { markRestedWithBackups } from "./laneBackups";
 import { sweepLeftovers } from "./storageSweeps";
+import { finishOrphanedSessionEdits } from "./sessionEdits";
 import type { CloudInstance } from "./contract";
 import { refreshCostEstimate, runDailyCostReport } from "./costReport";
 import { REVYL_COST_DAYS_BACK, recordRevylDayCosts } from "./phoneRevyl";
@@ -27,6 +30,7 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
+import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
 import { runCloudAutoUpdates, updateBootStatements } from "./updates";
 import {
   withBotLinks,
@@ -40,21 +44,26 @@ import {
   groupByUser,
   hoursState,
   isOutOfHours,
+  isCompAccount,
   isOwnEnvironment,
   isPendingId,
   isProductionCloud,
   cloudEnvironmentOf,
   MOVE_GRACE_MS,
+  UPSTREAM_INCLUDED_MILLI,
+  liveUpstreamLeftMilli,
   liveUsedMilli,
   logCloud,
   nameMachineAfterComputerStatement,
   planIdOf,
   reportCloudFailure,
+  readForTick,
   readSetting,
   readTimeSetting,
   restartStretchStatements,
   rollPeriodIfDue,
   statusChangeStatements,
+  statusGuard,
   writeSetting,
   type AccountRow,
   type CloudEnv,
@@ -69,6 +78,13 @@ import {
  */
 
 const NO_CHECK_IN_MS = 10 * 60_000;
+/**
+ * A computer silent for `ASK_SIGN_IN_AFTER_MS` is asked whether it lost its sign-in, up to here: the provider
+ * sleeps an idle one after 4 to 5 quiet minutes, and nobody would know. The three minutes are three ticks.
+ */
+const ASK_SIGN_IN_UNTIL_MS = 5 * 60_000;
+/** Most of them asked in one tick: when the account server itself was away, every computer looks silent. */
+const ASK_SIGN_IN_PER_TICK = 8;
 /** A grow the provider hasn't reported yet is left alone this long, so the tick can't give its room away. */
 const DISK_GROW_SETTLE_MS = 10 * 60_000;
 /** Exec gets this long; the command gives itself 40 s. */
@@ -106,6 +122,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     sweepLeftovers(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.storage_sweeps_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
+    finishOrphanedSessionEdits(env, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.session_edits_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
+    }),
     runLinearRenewalCron(env, now).catch((error: unknown) => {
       reportCloudFailure("cloud.linear_renewal_cron_failed", { message: error instanceof Error ? error.message : "unknown" });
     }),
@@ -126,6 +145,7 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     await runComputerTick(env, now, options, waitUntil);
   } finally {
     await macTick;
+    await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   }
 }
 
@@ -150,11 +170,8 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     return;
   }
 
-  let instances: CloudInstance[];
-  try {
-    instances = await provider.listInstances();
-  } catch (error) {
-    reportCloudFailure("cloud.tick_list_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
+  const instances = await readForTick(env, "cloud.tick_list_failed", now, () => provider.listInstances());
+  if (!instances) {
     // The list only moves statuses and finds gone computers; the zero stop and the warnings read the rows. So an
     // unreadable list (Agent 37 down or its key missing, or the Mac's key missing) never lets a computer of either
     // kind run past 0 credits unwarned: each stop goes to its own provider, and one that fails is reported.
@@ -184,6 +201,7 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     await env.DB.batch(pendingDeletes.flatMap((id) => [
       env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(id),
       env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(id),
+      env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(id),
     ]));
   }
 
@@ -250,7 +268,7 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   } catch (error) {
     reportCloudFailure("cloud.auto_updates_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
-  await sleepUnseen(env, provider, live, now);
+  await Promise.all([sleepUnseen(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
   await runOwnerChecks(env, provider, instances, live, now);
   await runDaily(env, provider, live, now, waitUntil);
 }
@@ -336,9 +354,17 @@ async function confirmGone(env: CloudEnv, provider: CloudProvider, gone: TickCom
 }
 
 async function accountsOf(env: CloudEnv, byUser: Map<string, unknown>): Promise<AccountRow[]> {
-  const accounts = await env.DB.prepare("select * from cloud_accounts where user_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...byUser.keys()])).all<AccountRow>();
-  return accounts.results ?? [];
+  const userIdsJson = JSON.stringify([...byUser.keys()]);
+  const [accounts, upstreamCredits] = await env.DB.batch([
+    env.DB.prepare("select * from cloud_accounts where user_id in (select value from json_each(?))").bind(userIdsJson),
+    env.DB.prepare("select user_id, period_start, used_milli from cloud_upstream_credits where user_id in (select value from json_each(?))").bind(userIdsJson),
+  ]);
+  const rows = (accounts?.results ?? []) as AccountRow[];
+  const byUserPeriod = new Map(((upstreamCredits?.results ?? []) as Array<{ user_id: string; period_start: number; used_milli: number }>).map((entry) => [`${entry.user_id}:${entry.period_start}`, entry.used_milli]));
+  for (const account of rows) {
+    account.upstream_used_milli = byUserPeriod.get(`${account.user_id}:${account.period_start}`) ?? 0;
+  }
+  return rows;
 }
 
 /**
@@ -349,14 +375,16 @@ async function accountsOf(env: CloudEnv, byUser: Map<string, unknown>): Promise<
  */
 async function freshAccountAndComputers(env: CloudEnv, userId: string, owned: TickComputer[], now: number): Promise<{ account: AccountRow; phoneMilli: number } | null> {
   try {
-    const [accounts, rows, phones] = await env.DB.batch([
+    const [accounts, rows, phones, upstreamCredits] = await env.DB.batch([
       env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId),
       env.DB.prepare("select instance_id, status, status_changed_at, awake_since, multiplier_milli, ad_full_milli from cloud_computers where instance_id in (select value from json_each(?))")
         .bind(JSON.stringify(owned.map((computer) => computer.instance_id))),
       liveCreditPhonesRead(env.DB, userId),
+      upstreamCreditsRead(env.DB, userId),
     ]);
     const account = (accounts?.results as AccountRow[] | undefined)?.[0];
     if (!account) return null;
+    account.upstream_used_milli = upstreamUsedMilliOfRead(upstreamCredits, account);
     type Fresh = Pick<TickComputer, "instance_id" | "status" | "status_changed_at" | "awake_since" | "multiplier_milli" | "ad_full_milli">;
     const byId = new Map(((rows?.results ?? []) as Fresh[]).map((row) => [row.instance_id, row]));
     for (const computer of owned) {
@@ -389,6 +417,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
   const phones = await unsettledPhoneMilliByUser(env, accounts.filter((row) => row.deleted_at == null), now);
   let inJobsPromise: Promise<Set<string>> | null = null;
   const readInJobs = (): Promise<Set<string>> => (inJobsPromise ??= computersInJobs(env));
+  const isUnverifiedFree = unverifiedFreeAccountCheck(env, accounts.map((row) => row.user_id));
   await runWithConcurrency(accounts, 6, async (row) => {
     // Most accounts roll at once on the 1st: a tick does its share and leaves the rest due.
     if (row.deleted_at == null && row.period_end <= now && ++rolls > PERIOD_ROLLS_PER_TICK) return;
@@ -406,6 +435,12 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       // A roll restarted the open stretches at this instant (see startFreshPeriod).
       if (account !== row) {
         for (const computer of owned) if (computer.awake_since != null && computer.awake_since <= now) computer.awake_since = now;
+      }
+      if (await isUnverifiedFree(account)) {
+        const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
+          spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
+            { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));
+        if (charges.length) await env.DB.batch(charges);
       }
       let phoneMilli = account === row ? phones.get(account.user_id) ?? 0 : 0;
       let used = liveUsedMilli(account, owned, now) + phoneMilli;
@@ -425,7 +460,11 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       const runsNothing = hasNoFreePlan(account);
       await warnHours(env, account, state, used, now, runsNothing);
       if (state === "zero") {
-        const stopped = runsNothing ? owned : owned.filter((computer) => usesHours(computer.multiplier_milli));
+        const upstreamHasCredits = liveUpstreamLeftMilli(account, owned, now) > 0;
+        const stopped = owned.filter((computer) => {
+          if (computer.upstream && upstreamHasCredits) return false;
+          return runsNothing || usesHours(computer.multiplier_milli);
+        });
         blockedWhy.set(account.user_id, {
           reason: "out_of_hours",
           keep: owned.filter((computer) => !stopped.includes(computer)).map((computer) => computer.instance_id),
@@ -546,14 +585,48 @@ export function prepareStopBackupReportId(stdout: string): string | null {
  * while its launch is joining, up to the join window's end.
  */
 async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
-  const unseen = computers.filter((computer) => {
-    if (computer.status !== "running" || computer.awake_since == null) return false;
-    if (computer.free_wake_until != null && computer.free_wake_until > now) return false;
-    // Its wake, not its stretch: a rate move (Pricing v3) or the daily settle restarts the stretch, not the clock.
-    const lastSign = Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since);
-    return now - lastSign > NO_CHECK_IN_MS;
+  const unseen = computers.filter((computer) => (computer.free_wake_until == null || computer.free_wake_until <= now) && silentMs(computer, now) > NO_CHECK_IN_MS);
+  await runWithConcurrency(await unexpectedlySilent(env, unseen, now), 4, async (computer) => {
+    try {
+      // It may run and only be signed out: asked while it is awake, so its person reads that and not "offline".
+      await recordIfSignedOut(env, provider, computer, now);
+      // The answer can take a while: a sign-in asked for meanwhile keeps it awake.
+      if ((await computersSigningIn(env, now)).includes(computer.instance_id)) return;
+      const status = await provider.sleepInstance(computer.instance_id, "no_check_in");
+      const statements = statusChangeStatements(env, computer, status, now, "no_check_in");
+      if (statements.length) await env.DB.batch(statements);
+      logCloud("cloud.slept_no_check_in", { instanceId: computer.instance_id });
+    } catch (error) {
+      reportCloudFailure("cloud.backstop_sleep_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    }
   });
-  if (unseen.length === 0) return;
+}
+
+/** Finds the computers that lost their sign-in while they are still awake to say so (`ASK_SIGN_IN_AFTER_MS`). */
+async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
+  const silent = computers.filter((computer) => {
+    const ms = silentMs(computer, now);
+    return !foundSignedOut(computer) && ms > ASK_SIGN_IN_AFTER_MS && ms <= ASK_SIGN_IN_UNTIL_MS;
+  });
+  const due = await unexpectedlySilent(env, silent, now);
+  // Others each minute: the ones that give no answer stay in the list, and must not take every question.
+  const first = due.length > 0 ? (Math.floor(now / 60_000) * ASK_SIGN_IN_PER_TICK) % due.length : 0;
+  await runWithConcurrency([...due.slice(first), ...due.slice(0, first)].slice(0, ASK_SIGN_IN_PER_TICK), 4, async (computer) => {
+    await recordIfSignedOut(env, provider, computer, now);
+  });
+}
+
+/** How long an awake computer has said nothing; 0 for one at rest. */
+function silentMs(computer: TickComputer, now: number): number {
+  if (computer.status !== "running" || computer.awake_since == null) return 0;
+  // Its wake, not its stretch: a rate move (Pricing v3) or the daily settle restarts the stretch, not the clock.
+  // An update restarts it: its new image starts quiet.
+  return now - Math.max(computer.last_seen_at ?? 0, computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0);
+}
+
+/** Silent computers without those that are silent for a reason: one that joins its account, or one in a server job. */
+async function unexpectedlySilent(env: CloudEnv, silent: TickComputer[], now: number): Promise<TickComputer[]> {
+  if (silent.length === 0) return [];
   // Unread, any computer that never checked in may be a launch's still joining: those wait for a tick that reads.
   const joining = await computersJoiningLaunches(env, now).catch((error: unknown) => {
     reportCloudFailure("cloud.launch_joining_read_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -564,18 +637,8 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
     reportCloudFailure("cloud.jobs_read_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;
   });
-  const sleeps = (computer: TickComputer) => (inJobs ? !inJobs.has(computer.instance_id) : computer.last_seen_at != null)
-    && (joining ? !joining.has(computer.instance_id) : computer.last_seen_at != null);
-  await runWithConcurrency(unseen.filter(sleeps), 4, async (computer) => {
-    try {
-      const status = await provider.sleepInstance(computer.instance_id, "no_check_in");
-      const statements = statusChangeStatements(env, computer, status, now, "no_check_in");
-      if (statements.length) await env.DB.batch(statements);
-      logCloud("cloud.slept_no_check_in", { instanceId: computer.instance_id });
-    } catch (error) {
-      reportCloudFailure("cloud.backstop_sleep_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    }
-  });
+  return silent.filter((computer) => (inJobs ? !inJobs.has(computer.instance_id) : computer.last_seen_at != null)
+    && (joining ? !joining.has(computer.instance_id) : computer.last_seen_at != null));
 }
 
 async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances: CloudInstance[], computers: TickComputer[], now: number): Promise<void> {
@@ -617,13 +680,8 @@ async function runOwnerChecks(env: CloudEnv, provider: CloudProvider, instances:
   for (const computer of computers) if (isMeteredStatus(computer.status)) awakeByUser.set(computer.user_id, (awakeByUser.get(computer.user_id) ?? 0) + 1);
   const pastCap = [...awakeByUser].filter(([, count]) => count > AWAKE_COMPUTER_CAP);
   for (const [userId, count] of pastCap) reportCloudFailure("cloud.awake_cap_passed", { userId, awake: count, cap: AWAKE_COMPUTER_CAP });
-  let billing;
-  try {
-    billing = await provider.billing();
-  } catch (error) {
-    reportCloudFailure("cloud.billing_read_failed", { code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return;
-  }
+  const billing = await readForTick(env, "cloud.billing_read_failed", now, () => provider.billing());
+  if (!billing) return;
   const alerts: string[] = [];
   // The wallet is the provider key's, shared by any server that holds it: production alone tells the owner about it.
   if (isProductionCloud(env)) {
@@ -747,7 +805,7 @@ async function captureDailyAnalytics(env: CloudEnv, waitUntil: CloudWaitUntil, c
   for (const account of accounts) {
     const entry = counts.get(account.user_id);
     if (!entry) continue;
-    captureCloudDay(env, waitUntil, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 });
+    captureCloudDay(env, waitUntil, account.user_id, day, planIdOf(account), { ...entry, computers: owned.get(account.user_id)?.length ?? 0 }, isCompAccount(account));
   }
 }
 
@@ -806,6 +864,7 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
     const ids = usage.instances.map((entry) => entry.id);
     const rows = await env.DB.prepare(`
       select c.instance_id, c.user_id, c.multiplier_milli as computer_mult, c.type, c.cpu, c.memory_gb, c.disk_gb, c.mac_delete_after_save_at as delete_waits_at, c.deleted_at, c.awake_since,
+        exists (select 1 from cloud_upstream_tasks t where t.user_id = c.user_id and t.launch_id in (coalesce(c.lane_id, ''), coalesce(c.request_id, ''))) as is_upstream,
         (select peak_gb from cloud_disk_days dd where dd.user_id = c.user_id and dd.day = ?1) as day_disk_gb,
         d.metered_ms, d.metered_milli, d.multiplier_milli, d.free_ms, d.reconciled_at, d.cost_micros, a.period_start,
         (select count(*) from cloud_power_log p where p.instance_id = c.instance_id and p.action in ('start', 'wake') and p.created_at >= ?3 and p.created_at < ?3 + 86400000)
@@ -815,7 +874,7 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
       left join cloud_computer_days d on d.instance_id = c.instance_id and d.day = ?1
       left join cloud_accounts a on a.user_id = c.user_id
       where c.instance_id in (select value from json_each(?2))
-    `).bind(day, JSON.stringify(ids), Date.parse(`${day}T00:00:00Z`)).all<ReconcileRow & { computer_mult: number; type: string; cpu: number; memory_gb: number; disk_gb: number; day_disk_gb: number | null; cost_micros: number | null; delete_waits_at: number | null; deleted_at: number | null; awake_since: number | null }>();
+    `).bind(day, JSON.stringify(ids), Date.parse(`${day}T00:00:00Z`)).all<ReconcileRow & { computer_mult: number; type: string; cpu: number; memory_gb: number; disk_gb: number; day_disk_gb: number | null; cost_micros: number | null; delete_waits_at: number | null; deleted_at: number | null; awake_since: number | null; is_upstream: number }>();
     const known = new Map((rows.results ?? []).map((row) => [row.instance_id, row]));
     const statements: D1PreparedStatement[] = [];
     for (const entry of usage.instances) {
@@ -857,10 +916,62 @@ async function reconcileDays(env: CloudEnv, provider: CloudProvider, last: strin
       const inPeriod = row.period_start != null && Date.parse(`${day}T00:00:00Z`) + 86_400_000 > row.period_start;
       // First: it reads the mark the next statement sets, so a repeat of this day charges once.
       if (inPeriod && delta !== 0) {
-        statements.push(env.DB.prepare(`
-          update cloud_accounts set used_milli = max(0, used_milli + ?), updated_at = ?
-          where user_id = ? and not exists (select 1 from cloud_computer_days where instance_id = ? and day = ? and reconciled_at is not null)
-        `).bind(delta, now, row.user_id, entry.id, day));
+        const notReconciledSql = "not exists (select 1 from cloud_computer_days where instance_id = ? and day = ? and reconciled_at is not null)";
+        if (row.is_upstream && delta > 0) {
+          const poolSql = `case when plan = 'free' and comp_plan is null and (free_refused_at is not null or free_github_hold is not null) then 0 else ${UPSTREAM_INCLUDED_MILLI} end`;
+          statements.push(
+            env.DB.prepare(`
+              insert or ignore into cloud_upstream_credits (user_id, period_start, used_milli, updated_at)
+              select user_id, period_start, 0, ? from cloud_accounts
+              where user_id = ? and ${notReconciledSql}
+            `).bind(now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_accounts
+              set used_milli = used_milli + max(0, ? - max(0,
+                (${poolSql}) - coalesce((select c.used_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0)
+              )),
+              updated_at = ?
+              where user_id = ? and ${notReconciledSql}
+            `).bind(delta, now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_upstream_credits
+              set overflow_milli = overflow_milli + max(0, ? - max(0, coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0) - used_milli)),
+                  used_milli = min(
+                    coalesce((select ${poolSql} from cloud_accounts where user_id = ?), 0),
+                    used_milli + ?
+                  ),
+                  updated_at = ?
+              where user_id = ?
+                and period_start = (select period_start from cloud_accounts where user_id = ?)
+                and ${notReconciledSql}
+            `).bind(delta, row.user_id, row.user_id, delta, now, row.user_id, row.user_id, entry.id, day),
+          );
+        } else if (row.is_upstream && delta < 0) {
+          const refund = -delta;
+          // Refund any regular-balance overflow from Upstream first, then restore the free Upstream pool.
+          statements.push(
+            env.DB.prepare(`
+              update cloud_accounts
+              set used_milli = max(0, used_milli - min(?, coalesce((select c.overflow_milli from cloud_upstream_credits c where c.user_id = cloud_accounts.user_id and c.period_start = cloud_accounts.period_start), 0))),
+                updated_at = ?
+              where user_id = ? and ${notReconciledSql}
+            `).bind(refund, now, row.user_id, entry.id, day),
+            env.DB.prepare(`
+              update cloud_upstream_credits
+              set used_milli = max(0, used_milli - max(0, ? - overflow_milli)),
+                  overflow_milli = max(0, overflow_milli - ?),
+                  updated_at = ?
+              where user_id = ?
+                and period_start = (select period_start from cloud_accounts where user_id = ?)
+                and ${notReconciledSql}
+            `).bind(refund, refund, now, row.user_id, row.user_id, entry.id, day),
+          );
+        } else {
+          statements.push(env.DB.prepare(`
+            update cloud_accounts set used_milli = max(0, used_milli + ?), updated_at = ?
+            where user_id = ? and ${notReconciledSql}
+          `).bind(delta, now, row.user_id, entry.id, day));
+        }
       }
       // The free share of the day's cost follows the correction in proportion; a day with no metered cost takes the plan the account is on now.
       statements.push(env.DB.prepare(`

@@ -127,12 +127,24 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       keep.add(chat.id);
     }
   }
+  const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
+  // Quiet same-lane subagents of a chat parent collapse under their parent row
+  // on every client: skip them while filling the head cap so one lane with 40
+  // settled subagents cannot crowd other Done lanes out of the initial roster.
+  const isQuietNestedSubagent = (chat: SyncRosterChat): boolean => {
+    if (chat.spawnKind !== "subagent") return false;
+    const parentId = chat.orchestrationParentSessionId?.trim();
+    if (!parentId || parentId === chat.id) return false;
+    const parent = byId.get(parentId);
+    if (!parent || parent.laneId !== chat.laneId || parent.archived) return false;
+    return !keep.has(chat.id);
+  };
   const byRecency = [...project.chats].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
   for (const chat of byRecency) {
     if (keep.size >= cap) break;
+    if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }
-  const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
   for (const id of [...keep]) {
     let parentId = byId.get(id)?.chatSessionId ?? byId.get(id)?.orchestrationParentSessionId ?? null;
     let guard = 0;
@@ -294,10 +306,19 @@ function rosterProjectHead(project: SyncRosterProject): Omit<SyncRosterProject, 
   return head;
 }
 
-// A roster project object is never changed after it is built, and the builder
-// returns the same object for a project that did not change, so its digest
-// (and its paged copy) are computed once per object.
+// A roster project or chat object is never mutated after it is built. When the
+// builder reuses unchanged references across ticks, per-chat and per-project
+// digests hit O(1) without running `JSON.stringify` + SHA-1 over 500 resting rows.
 const rosterProjectDigests = new WeakMap<SyncRosterProject, RosterProjectDigest>();
+const rosterChatDigests = new WeakMap<SyncRosterChat, string>();
+
+function digestRosterChat(chat: SyncRosterChat): string {
+  const known = rosterChatDigests.get(chat);
+  if (known !== undefined) return known;
+  const digest = sha1(JSON.stringify(chat));
+  rosterChatDigests.set(chat, digest);
+  return digest;
+}
 
 function digestRosterProject(project: SyncRosterProject): RosterProjectDigest {
   const known = rosterProjectDigests.get(project);
@@ -311,7 +332,7 @@ function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDi
   const chats = new Map<string, string>();
   const chatActivityParts: string[] = [];
   for (const chat of project.chats) {
-    chats.set(chat.id, sha1(JSON.stringify(chat)));
+    chats.set(chat.id, digestRosterChat(chat));
     chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
   }
   chatActivityParts.sort();

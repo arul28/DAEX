@@ -28,6 +28,8 @@ function makeStore() {
   ensureLaneShareRightsSchema(db);
   sqlite.exec("create table lanes (id text primary key, name text, branch_ref text, lane_type text, archived_at text)");
   sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values (?, 'shared lane', 'refs/heads/ade/shared', 'worktree', null)").run(laneId as never);
+  sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values ('lane-primary', 'main checkout', 'refs/heads/main', 'primary', null)").run();
+  sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values ('lane-archived', 'old lane', 'refs/heads/ade/old', 'worktree', '2026-01-01T00:00:00Z')").run();
   return createLaneShareRightsStore({ db });
 }
 
@@ -119,6 +121,35 @@ describe("lane share host service", () => {
     const listed = await service.list();
     expect(listed.cliTyping).toEqual(available ? { available: true, reason: null } : { available: false, reason: "windows_host" });
     expect(listed.shares[0]).toMatchObject({ rights: { run: { typeInCliSessions: available } }, risk: { level: available ? "high" : "low" } });
+  });
+
+  it("allows sharing the primary lane while still refusing archived, missing, and unreadable lanes", async () => {
+    const { service, store, fetchImpl } = makeService(async () => invited());
+    const created = await service.create(
+      { laneId: "lane-primary", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    );
+    expect(created.grantId).toBe(grantId);
+    expect(store.get(grantId)?.laneId).toBe("lane-primary");
+
+    fetchImpl.mockClear();
+    await expect(service.create(
+      { laneId: "lane-archived", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "invalid_args" });
+    await expect(service.create(
+      { laneId: "lane-missing", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "invalid_args" });
+
+    // An active lane whose row cannot be read must still fail closed.
+    const spy = vi.spyOn(store, "laneInfo").mockReturnValueOnce(null);
+    await expect(service.create(
+      { laneId: "lane-primary", receiverEmail: "other@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "unavailable" });
+    spy.mockRestore();
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

@@ -29,6 +29,15 @@
  *      the light-theme placeholder rule in `foundation.css`. The rule names
  *      its classes because a `[class*=...]::placeholder` selector restyled
  *      the whole document on any root class change.
+ *  10. Every `ios_simulator` action whose domain method requires a human
+ *      `writer` (`requireValidHumanWriter` in `applePlanRuntime.ts`) lists
+ *      `writer` in its input contract's `publicKeys`.
+ *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
+ *      update it still answers the shell binary's version. Each read says which
+ *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
+ *  12. The account server's address and the sign-in service come from this
+ *      computer's environment, else DAEX's own, in one place
+ *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -703,16 +712,48 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const SETTINGS_FILES = String.raw`(?:local(?:\.secret)?\.yaml|ade\.yaml|new-lane-settings\.json|project-record\.json|automation-rules\.state\.json|(?:secrets(?:\/|"\s*,\s*"))?lane-template-secrets\.json)`;
+// `path.join(adeDir, "local.yaml")`, `".ade/local.yaml"` and `${root}/.daex/local.yaml`.
+const SETTINGS_IN_PROJECT_FOLDER = new RegExp(
+  String.raw`(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"${SETTINGS_FILES}"|(?:"[^"\n]*|\}\/)\.(?:ade|daex)\/${SETTINGS_FILES}["\x60]`, "g");
+
+/** A project's settings are in DAEX's home (`projectHome.ts`). A reader of the project folder would take them from a repository. */
+export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of ["apps/desktop/src/main", "apps/ade-cli/src"]) {
+    const srcDir = path.join(root, rel);
+    if (!fs.existsSync(srcDir)) continue;
+    for (const { file, text } of readSources(srcDir)) {
+      for (const match of text.matchAll(SETTINGS_IN_PROJECT_FOLDER)) {
+        const line = text.slice(0, match.index).split("\n").length;
+        errors.push(`${path.relative(root, file).split(path.sep).join("/")}:${line}: read a project's settings from \`openLocalProjectHome\` or \`findProjectHome\` (projectHome.ts), never from the project folder.`);
+      }
+    }
+  }
+  return errors;
+}
+
 const RENDERER_SRC_REL = "apps/desktop/src/renderer";
 const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
-function listRendererSources(dir, out = []) {
+/** Source texts of a folder, read once per run; several checks scan them. */
+const sourceCache = new Map();
+function readSources(srcDir) {
+  let sources = sourceCache.get(srcDir);
+  if (!sources) {
+    sources = listSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    sourceCache.set(srcDir, sources);
+  }
+  return sources;
+}
+
+function listSources(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) listRendererSources(full, out);
+    if (entry.isDirectory()) listSources(full, out);
     else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
   }
   return out;
@@ -726,14 +767,612 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const file of listRendererSources(srcDir)) {
-    for (const match of fs.readFileSync(file, "utf8").matchAll(PLACEHOLDER_UTILITY)) {
+  for (const { text } of readSources(srcDir)) {
+    // Every match contains this literal, so files without it cannot match.
+    if (!text.includes("placeholder:text-")) continue;
+    for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
       if (!listed.has(match[0])) missing.add(match[0]);
     }
   }
   return [...missing].sort().map(
     (cls) => `${FOUNDATION_CSS_REL}: add \`${cls}\` to the light-theme placeholder rule (both :is() lists).`,
   );
+}
+
+const DESKTOP_SRC_REL = "apps/desktop/src";
+/** The boot shim runs before `__daexBoot` exists; the other file defines the two wrappers. */
+const BARE_APP_VERSION_ALLOWED = new Set([
+  "apps/desktop/src/main/bootShimEntry.ts",
+  "apps/desktop/src/main/services/updates/effectiveAppVersion.ts",
+]);
+const APP_GET_VERSION = /\bapp\s*(?:\?\.|\.)\s*getVersion\b/g;
+// What may stand directly before a read: the wrapper's open paren, then
+// optionally a `typeof app?.getVersion === "function"` guard.
+const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\s*\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
+
+/**
+ * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
+ * layer update does not change it, so a bare read reports the old version.
+ */
+export function checkAppVersionReads(root = DEFAULT_ROOT) {
+  const srcDir = path.join(root, DESKTOP_SRC_REL);
+  if (!fs.existsSync(srcDir)) return [];
+  const errors = [];
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    for (const { file, text } of readSources(path.join(srcDir, entry.name))) {
+      if (text.search(APP_GET_VERSION) < 0) continue;
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
+      const code = withoutComments(text);
+      const withoutText = withoutComments(text, { blankText: true });
+      for (const match of code.matchAll(APP_GET_VERSION)) {
+        if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
+        const lineStart = code.lastIndexOf("\n", match.index) + 1;
+        // A mention in text is not a read. The walker can lose its place at a
+        // regex after `)`, so a quote must also open on this line.
+        if (withoutText[match.index] === " " && /["'`]/.test(code.slice(lineStart, match.index))) continue;
+        const line = code.slice(lineStart).split("\n", 1)[0].trim();
+        errors.push(
+          `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
+            "or shellAppVersion(app.getVersion()) for the installed shell binary.",
+        );
+      }
+    }
+  }
+  return errors;
+}
+
+const ACCOUNT_ADDRESS_REL = "apps/ade-cli/src/services/account/sharedAccountAuthService.ts";
+/** Each of these reads the environment itself and checks the address the same way. */
+const ACCOUNT_ADDRESS_READERS = new Set([
+  ACCOUNT_ADDRESS_REL,
+  "apps/ade-cli/src/services/account/accountAuthService.ts",
+  "apps/ade-cli/src/services/account/accountMachineDirectoryService.ts",
+  "apps/desktop/src/main/services/diagnostics/autoDiagnosticsService.ts",
+  "apps/desktop/src/main/services/usage/usageResearchUploader.ts",
+]);
+
+/** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
+export function checkAccountAddressSource(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const top of ["apps/ade-cli/src", "apps/desktop/src/main"]) {
+    if (!fs.existsSync(path.join(root, top))) continue;
+    for (const { file, text } of readSources(path.join(root, top))) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (rel === ACCOUNT_ADDRESS_REL && /project(?:Root|Secret)/i.test(withoutComments(text))) {
+        errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
+      }
+      if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
+      if (/\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/.test(withoutComments(text))) {
+        errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
+      }
+    }
+  }
+  return errors;
+}
+
+const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
+const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
+const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
+const PAPAPARSE_WORKER_RE = /["']?\bworker["']?\s*:\s*true\b/;
+const WORKER_ERRORS_HELPER_REL = "apps/desktop/src/renderer/lib/workerErrors.ts";
+const RENDERER_WORKER_CREATION_RE = /["'][^"'\n]+\?(?:shared)?worker(?:&[^"'\n]*)?["']|\bnew\s+(?:(?:window|globalThis)\.)?(?:Shared)?Worker\s*\(/;
+const WORKER_ERROR_HELPER_CALL_RE = /\battachWorkerErrorHandlers\s*\(/;
+const WORKER_ERROR_LISTENER_RE = /\.onerror\s*=|\.addEventListener\(\s*["']error["']/;
+const WORKER_MESSAGE_ERROR_LISTENER_RE = /\.onmessageerror\s*=|\.addEventListener\(\s*["']messageerror["']/;
+const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
+
+// The characters `withoutComments` stops a plain-code run at; `lastIndex` is
+// set immediately before each `exec`, so the nested walk never reads it stale.
+const CODE_DELIMITER = /["'`/{}]/g;
+// A `/` starts a regex literal, not a division, after one of these.
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{;+]|=>|\b(?:return|case|typeof))\s*$/;
+const REGEX_LITERAL = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/y;
+
+/**
+ * Source with its comments removed, so a commented-out setting never counts
+ * as set. String literals are kept whole: a `//` inside one is not a comment.
+ * A template's `${…}` is code again, so its comments go too. A regex literal
+ * is kept whole, except after a `)` or `}`, where a `/` counts as a division.
+ * Swift files go through it too: a quote nested in a Swift `\(…)` can misread
+ * the rest of that line, which no check here depends on. `blankText` writes
+ * spaces for the text of string, template and regex literals; every other
+ * position stays the same.
+ */
+function withoutComments(text, { blankText = false } = {}) {
+  const out = [];
+  const literal = (value) => (blankText ? value.replace(/[^\n]/g, " ") : value);
+  let i = 0;
+  const regexAt = (start) => {
+    if (!BEFORE_REGEX.test(text.slice(Math.max(0, start - 40), start))) return null;
+    REGEX_LITERAL.lastIndex = start;
+    return REGEX_LITERAL.exec(text)?.[0] ?? null;
+  };
+  // Code up to the `}` that closes a template's `${` (or the end).
+  const code = (inSubstitution) => {
+    let depth = 0;
+    let regex = null;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "}" && inSubstitution && depth === 0) return;
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        // A quote string ends at its line.
+        while (j < text.length && text[j] !== c && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
+        out.push(literal(text.slice(i, j + 1)));
+        i = j + 1;
+      } else if (c === "`") {
+        template();
+      } else if (c === "/" && text[i + 1] === "/") {
+        const end = text.indexOf("\n", i);
+        i = end < 0 ? text.length : end;
+      } else if (c === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        i = end < 0 ? text.length : end + 2;
+      } else if (c === "/" && (regex = regexAt(i))) {
+        out.push(literal(regex));
+        i += regex.length;
+      } else {
+        if (c === "{") depth += 1;
+        else if (c === "}") depth -= 1;
+        CODE_DELIMITER.lastIndex = i + 1;
+        const j = CODE_DELIMITER.exec(text)?.index ?? text.length;
+        out.push(text.slice(i, j));
+        i = j;
+      }
+    }
+  };
+  const template = () => {
+    out.push("`");
+    i += 1;
+    while (i < text.length && text[i] !== "`") {
+      if (text[i] === "\\") {
+        out.push(literal(text.slice(i, i + 2)));
+        i += 2;
+      } else if (text[i] === "$" && text[i + 1] === "{") {
+        out.push("${");
+        i += 2;
+        code(true);
+        if (i < text.length) {
+          out.push("}");
+          i += 1;
+        }
+      } else {
+        out.push(literal(text[i]));
+        i += 1;
+      }
+    }
+    if (i < text.length) {
+      out.push("`");
+      i += 1;
+    }
+  };
+  code(false);
+  return out.join("");
+}
+
+/**
+ * Worker bundles must be built strict (`vite.workerOptions.ts` says why), and
+ * papaparse's `worker: true` must not come back: both left the Files CSV
+ * table waiting forever in packaged builds.
+ */
+export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
+  const errors = [];
+  const configs = RENDERER_VITE_CONFIGS_REL.filter((rel) => fs.existsSync(path.join(root, rel)));
+  const optionsPath = path.join(root, WORKER_OPTIONS_REL);
+  if (configs.length > 0 && (!fs.existsSync(optionsPath) || !STRICT_WORKER_OUTPUT_RE.test(withoutComments(fs.readFileSync(optionsPath, "utf8"))))) {
+    errors.push(`${WORKER_OPTIONS_REL}: keep \`rolldownOptions: { output: { strict: true } }\` so worker bundles run in strict mode.`);
+  }
+  for (const rel of configs) {
+    const full = path.join(root, rel);
+    if (!/\bworker:\s*workerOptions\b/.test(withoutComments(fs.readFileSync(full, "utf8")))) {
+      errors.push(`${rel}: build workers with \`worker: workerOptions\` from ./vite.workerOptions.`);
+    }
+  }
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (fs.existsSync(srcDir)) {
+    for (const { file, text } of readSources(srcDir)) {
+      if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
+        errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
+      }
+    }
+  }
+  return errors;
+}
+
+/**
+ * Every renderer module that instantiates a Web Worker (`?worker` or `new Worker`)
+ * must wire it through `attachWorkerErrorHandlers` (`renderer/lib/workerErrors.ts`),
+ * which attaches `error` (with `event.preventDefault()`) and `messageerror`
+ * listeners so handled worker failures never bubble to `window.onerror` as
+ * opaque uncaught Sentry errors (ADE-DESKTOP-KJ).
+ */
+export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (!fs.existsSync(srcDir)) return [];
+  const errors = [];
+  const helperPath = path.join(root, WORKER_ERRORS_HELPER_REL);
+  if (!fs.existsSync(helperPath)) {
+    errors.push(`${WORKER_ERRORS_HELPER_REL}: missing canonical \`attachWorkerErrorHandlers\` helper.`);
+  } else {
+    const helperCode = withoutComments(fs.readFileSync(helperPath, "utf8"));
+    if (
+      !WORKER_ERROR_LISTENER_RE.test(helperCode)
+      || !WORKER_MESSAGE_ERROR_LISTENER_RE.test(helperCode)
+      || !WORKER_PREVENT_DEFAULT_RE.test(helperCode)
+    ) {
+      errors.push(`${WORKER_ERRORS_HELPER_REL}: \`attachWorkerErrorHandlers\` must wire \`error\` (with \`event.preventDefault()\`) and \`messageerror\`.`);
+    }
+  }
+  for (const { file, text } of readSources(srcDir)) {
+    if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
+    const rel = path.relative(root, file).replace(/\\/g, "/");
+    if (rel === WORKER_ERRORS_HELPER_REL) continue;
+    const code = withoutComments(text);
+    if (!RENDERER_WORKER_CREATION_RE.test(code)) continue;
+    if (!WORKER_ERROR_HELPER_CALL_RE.test(code)) {
+      errors.push(`${rel}: Web Worker creation must wire error handling through \`attachWorkerErrorHandlers\` from renderer/lib/workerErrors.ts.`);
+    }
+  }
+  return errors;
+}
+
+const SYNC_FILE_BLOB_ENDS = [
+  { rel: "apps/ade-cli/src/services/sync/syncFileRequests.ts", fn: "fileContentToBlob" },
+  { rel: "apps/desktop/src/renderer/webclient/adapter/infra/fileBlob.ts", fn: "fileContentFromBlob" },
+];
+// `textDecoding` keeps a non-UTF-8 file read-only (a save would rewrite its
+// bytes as UTF-8); `modifiedAtMs` lets a reload notice a same-size rewrite.
+const SYNC_FILE_BLOB_FIELDS = ["textDecoding", "modifiedAtMs"];
+
+/** A file read over sync must keep the fields that guard saves and reloads, at both ends. */
+export function checkSyncFileBlobFields(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const { rel, fn } of SYNC_FILE_BLOB_ENDS) {
+    const full = path.join(root, rel);
+    const text = fs.existsSync(full) ? withoutComments(fs.readFileSync(full, "utf8")) : "";
+    if (!new RegExp(`\\bfunction ${fn}\\(`).test(text)) {
+      errors.push(`${rel}: \`${fn}\` is missing; update SYNC_FILE_BLOB_ENDS in check-repo-invariants.mjs.`);
+      continue;
+    }
+    for (const field of SYNC_FILE_BLOB_FIELDS) {
+      if (!new RegExp(`\\b${field}\\b`).test(text)) errors.push(`${rel}: no longer mentions \`${field}\`; \`${fn}\` must carry it across sync.`);
+    }
+  }
+  return errors;
+}
+
+const DEVICE_KEY_REFUSAL_IOS_REL = "apps/ios/ADE/Services/SyncService.swift";
+const DEVICE_KEY_REFUSAL_HOST_REL = "apps/ade-cli/src/services/sync/syncDpop.ts";
+// Fixed here, not read from the app: installed phones keep matching this text.
+const DEVICE_KEY_REFUSAL_MARKER = "security key this machine has on record";
+
+/**
+ * The iPhone tells a security key mismatch from other refusals by the host's
+ * text (the code is the shared `auth_failed`), then takes a new device id. If
+ * the text drifts, a phone set up from another one can never connect again.
+ */
+export function checkDeviceKeyRefusalText(root = DEFAULT_ROOT) {
+  const read = (rel) => {
+    const full = path.join(root, rel);
+    return fs.existsSync(full) ? fs.readFileSync(full, "utf8") : "";
+  };
+  const errors = [];
+  if (!read(DEVICE_KEY_REFUSAL_IOS_REL).includes(`let syncDeviceKeyRefusalMarker = "${DEVICE_KEY_REFUSAL_MARKER}"`)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_IOS_REL}: \`syncDeviceKeyRefusalMarker\` is no longer "${DEVICE_KEY_REFUSAL_MARKER}", the text every host sends.`);
+  }
+  if (!read(DEVICE_KEY_REFUSAL_HOST_REL).split("function syncDpopFailureMessage(")[1]?.includes(DEVICE_KEY_REFUSAL_MARKER)) {
+    errors.push(`${DEVICE_KEY_REFUSAL_HOST_REL}: \`syncDpopFailureMessage\` no longer says "${DEVICE_KEY_REFUSAL_MARKER}". Installed phones match that text, so keep it.`);
+  }
+  return errors;
+}
+
+const CLAUDE_SDK_VERSION_FALLBACK_REL = "apps/desktop/src/main/services/chat/agentChatService.ts";
+
+/**
+ * `resolveClaudeAgentSdkVersion` falls back to a written-out version when the
+ * SDK's package.json can't be read. It names the SDK in telemetry, so it moves
+ * with the desktop pin (it once trailed it by 59 releases).
+ */
+export function checkClaudeSdkVersionFallback(root = DEFAULT_ROOT) {
+  const pkgPath = path.join(root, "apps/desktop/package.json");
+  const srcPath = path.join(root, CLAUDE_SDK_VERSION_FALLBACK_REL);
+  if (!fs.existsSync(pkgPath) || !fs.existsSync(srcPath)) return [];
+  const pin = JSON.parse(fs.readFileSync(pkgPath, "utf8")).dependencies?.["@anthropic-ai/claude-agent-sdk"];
+  const body = fs.readFileSync(srcPath, "utf8").split("function resolveClaudeAgentSdkVersion(")[1]?.split("\n}")[0] ?? "";
+  const fallback = body.match(/return "([^"]+)";/)?.[1];
+  if (!fallback) {
+    return [`${CLAUDE_SDK_VERSION_FALLBACK_REL}: \`resolveClaudeAgentSdkVersion\` no longer returns a written-out version; update \`checkClaudeSdkVersionFallback\`.`];
+  }
+  if (!pin || fallback === pin) return [];
+  return [`${CLAUDE_SDK_VERSION_FALLBACK_REL}: \`resolveClaudeAgentSdkVersion\` falls back to "${fallback}", but apps/desktop pins @anthropic-ai/claude-agent-sdk ${pin}.`];
+}
+
+const KV_DB_SCHEMA_FINGERPRINT_BUILD_REL = "scripts/build/kvDbSchemaFingerprint.ts";
+const KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL = "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts";
+const KV_DB_DDL_IMPORT_RE = /\b(?:create\s+(?:unique\s+|virtual\s+|temp(?:orary)?\s+)?(?:table|index|view|trigger)|alter\s+table|drop\s+(?:table|index|view|trigger))\b/i;
+
+/**
+ * Ensures the automatic kvDb warm-open schema fingerprint cannot silently drift:
+ * - Both desktop and ade-cli tsup configs must wire `kvDbSchemaFingerprintPlugin`.
+ * - The build plugin and runtime module must list the exact same source files.
+ * - Every relative non-type module imported by `kvDb.ts` that contains SQL DDL
+ *   must be included in `KV_DB_SCHEMA_FINGERPRINT_FILES`.
+ */
+export function checkKvDbSchemaFingerprintCoverage(root = DEFAULT_ROOT) {
+  const buildPath = path.join(root, KV_DB_SCHEMA_FINGERPRINT_BUILD_REL);
+  const runtimePath = path.join(root, KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL);
+  const kvDbPath = path.join(root, KV_DB_REL);
+  if (!fs.existsSync(buildPath) || !fs.existsSync(runtimePath) || !fs.existsSync(kvDbPath)) return [];
+
+  const errors = [];
+  const buildSrc = fs.readFileSync(buildPath, "utf8");
+  const runtimeSrc = fs.readFileSync(runtimePath, "utf8");
+
+  const buildFilesMatch = buildSrc.match(/KV_DB_SCHEMA_FINGERPRINT_FILES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/);
+  const buildFiles = buildFilesMatch
+    ? [...buildFilesMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1])
+    : [];
+  const runtimeFiles = [...runtimeSrc.matchAll(/repoPath:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+
+  if (buildFiles.length === 0) {
+    errors.push(`${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}: KV_DB_SCHEMA_FINGERPRINT_FILES is missing or empty.`);
+    return errors;
+  }
+  if (JSON.stringify(buildFiles) !== JSON.stringify(runtimeFiles)) {
+    errors.push(
+      `${KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL}: KV_DB_SCHEMA_FINGERPRINT_ENTRIES (${JSON.stringify(runtimeFiles)}) ` +
+      `must match KV_DB_SCHEMA_FINGERPRINT_FILES (${JSON.stringify(buildFiles)}) in ${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}.`,
+    );
+  }
+  for (const rel of buildFiles) {
+    if (!fs.existsSync(path.join(root, rel))) {
+      errors.push(`${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL}: listed file \`${rel}\` does not exist.`);
+    }
+  }
+  for (const tsupRel of ["apps/desktop/tsup.config.ts", "apps/ade-cli/tsup.config.ts"]) {
+    const tsupPath = path.join(root, tsupRel);
+    if (!fs.existsSync(tsupPath)) continue;
+    const tsupSrc = fs.readFileSync(tsupPath, "utf8");
+    if (!tsupSrc.includes("kvDbSchemaFingerprintPlugin(")) {
+      errors.push(`${tsupRel}: must wire kvDbSchemaFingerprintPlugin(...) so desktop and CLI share the exact kvDb fast-path stamp.`);
+    }
+  }
+
+  const covered = new Set(buildFiles);
+  const kvDbDir = path.dirname(kvDbPath);
+  const kvDbSrc = fs.readFileSync(kvDbPath, "utf8");
+  for (const match of kvDbSrc.matchAll(/^import\s+(?!type\b)[\s\S]*?\sfrom\s+["'](\.[^"']+)["']\s*;?/gm)) {
+    const specifier = match[1];
+    const resolvedBase = path.resolve(kvDbDir, specifier);
+    const candidate = [`${resolvedBase}.ts`, `${resolvedBase}.mts`, path.join(resolvedBase, "index.ts")].find((p) =>
+      fs.existsSync(p),
+    );
+    if (!candidate) continue;
+    const rel = path.relative(root, candidate).replace(/\\/g, "/");
+    if (rel === KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL || covered.has(rel)) continue;
+    const importedSrc = fs.readFileSync(candidate, "utf8");
+    if (KV_DB_DDL_IMPORT_RE.test(importedSrc)) {
+      errors.push(
+        `${KV_DB_REL} imports DDL-bearing module \`${rel}\`, which is missing from ` +
+        `KV_DB_SCHEMA_FINGERPRINT_FILES in ${KV_DB_SCHEMA_FINGERPRINT_BUILD_REL} (and ${KV_DB_SCHEMA_FINGERPRINT_RUNTIME_REL}).`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+const APPLE_PLAN_RUNTIME_REL = "apps/desktop/src/main/services/apple/applePlanRuntime.ts";
+const ACTION_INPUT_CONTRACTS_REL = "apps/desktop/src/main/services/adeActions/actionInputContracts.ts";
+
+/**
+ * The brain refuses any input key an action's contract does not list in
+ * `publicKeys`, so a user-only Apple plan action whose domain method requires
+ * `writer` but whose contract omits it fails for every caller.
+ */
+export function checkApplePlanWriterPublicKeys(root = DEFAULT_ROOT) {
+  const runtimePath = path.join(root, APPLE_PLAN_RUNTIME_REL);
+  const contractsPath = path.join(root, ACTION_INPUT_CONTRACTS_REL);
+  if (!fs.existsSync(runtimePath) || !fs.existsSync(contractsPath)) return [];
+  const runtime = withoutComments(fs.readFileSync(runtimePath, "utf8"));
+  const contracts = fs.readFileSync(contractsPath, "utf8");
+  // Domain methods are `    name: (rawArgs?: unknown)…`; each runs to the next one.
+  const heads = [...runtime.matchAll(/^ {4}(\w+): (?:async )?\(rawArgs\?: unknown\)/gm)];
+  const writerActions = heads
+    .filter((head, i) => runtime.slice(head.index, heads[i + 1]?.index ?? runtime.length).includes("requireValidHumanWriter("))
+    .map((head) => head[1]);
+  if (!writerActions.length) {
+    return [`${APPLE_PLAN_RUNTIME_REL}: no domain method calls \`requireValidHumanWriter\`; update checkApplePlanWriterPublicKeys.`];
+  }
+  const start = contracts.indexOf("\n  ios_simulator: {");
+  const next = start < 0 ? -1 : contracts.slice(start + 1).search(/\n {2}\w+: \{/);
+  const section = start < 0 ? "" : withoutComments(contracts.slice(start, next < 0 ? contracts.length : start + 1 + next));
+  const errors = [];
+  for (const action of writerActions) {
+    const at = section.search(new RegExp(`\\n {4}${action}: `));
+    if (at < 0) continue;
+    const rest = section.slice(at + 1);
+    const end = rest.slice(1).search(/\n {4}\w+: /);
+    const entry = end < 0 ? rest : rest.slice(0, end + 1);
+    // `appleInput({ … })` derives publicKeys from its fields; an object entry lists them.
+    const keys = entry.startsWith(`    ${action}: appleInput(`)
+      ? /appleInput\(\{([^}]*)\}/.exec(entry)?.[1] ?? ""
+      : /publicKeys:\s*\[([^\]]*)\]/.exec(entry)?.[1];
+    if (keys !== undefined && !/["']writer\??["']/.test(keys)) {
+      errors.push(`${ACTION_INPUT_CONTRACTS_REL}: ios_simulator.${action} must list "writer" in publicKeys (its domain method requires a human writer).`);
+    }
+  }
+  return errors;
+}
+
+const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEWidgets"];
+
+/**
+ * The iPhone app asks a question with `.alert` or a sheet, never
+ * `.confirmationDialog`: iOS 26 draws one as a narrow see-through popover
+ * pointing at nothing, with no Cancel, and long text in it is cut off.
+ */
+export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+    .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+}
+
+/**
+ * SwiftUI can't watch one key with a dot in its name, and ours all have one:
+ * every `UserDefaults` write then redraws every view with an `@AppStorage`,
+ * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
+ */
+export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+    .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
+}
+
+function iosSourcesUsing(root, word, pattern) {
+  const files = [];
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".swift")) {
+        const text = fs.readFileSync(full, "utf8");
+        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
+      }
+    }
+  };
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return files;
+}
+
+/**
+ * iOS draws part of an SVG wrong when three or more arcs share one command and
+ * a flag touches what follows it ("a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3").
+ * One or two arcs are read right, and so is every form with the flags apart.
+ * Browsers read them all, so nobody notices on desktop.
+ */
+export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
+  const errors = [];
+  const NUMBER = "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?";
+  const SEP = "[\\s,]*";
+  // One arc: radii, rotation, the two flags, the end point.
+  const arc = new RegExp(
+    `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
+  );
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".svg")) continue;
+      const text = fs.readFileSync(full, "utf8");
+      const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
+        [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
+          let arcs = 0;
+          let touching = false;
+          let rest = args;
+          for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+            arcs += 1;
+            // "0 1-3" is fine: the sign starts the next number.
+            touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
+            rest = rest.slice(hit[0].length);
+          }
+          return arcs > 2 && touching;
+        }));
+      if (squeezed) {
+        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
+      }
+    }
+  };
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return errors;
+}
+
+const MACHINE_WIPE_DESKTOP_REL = "apps/desktop/src/shared/machineWipe.ts";
+const MACHINE_WIPE_IOS_REL = "apps/ios/ADE/Views/Settings/SettingsMachinePage.swift";
+
+/**
+ * The "Sign out and wipe" question lists what goes and what stays. Desktop
+ * (`MACHINE_WIPE_REMOVES` / `MACHINE_WIPE_KEEPS`) and the iPhone sheet
+ * (`SettingsMachineWipeSheet.removes` / `.keeps`) must list the same lines in
+ * the same order, so neither promises something the other does not.
+ */
+export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
+  const desktopPath = path.join(root, MACHINE_WIPE_DESKTOP_REL);
+  const iosPath = path.join(root, MACHINE_WIPE_IOS_REL);
+  if (!fs.existsSync(desktopPath) || !fs.existsSync(iosPath)) return [];
+  const desktop = fs.readFileSync(desktopPath, "utf8");
+  const ios = fs.readFileSync(iosPath, "utf8");
+  const strings = (body) => [...body.matchAll(/"((?:[^"\\]|\\.)*)"|`([^`]*)`/g)].map((m) => m[1] ?? m[2]);
+  const errors = [];
+  for (const [tsName, swiftName] of [["MACHINE_WIPE_REMOVES", "removes"], ["MACHINE_WIPE_KEEPS", "keeps"]]) {
+    const tsBody = desktop.match(new RegExp(`export const ${tsName} = \\[([\\s\\S]*?)\\]`))?.[1];
+    const swiftBody = ios.match(new RegExp(`static let ${swiftName} = \\[([\\s\\S]*?)\\]`))?.[1];
+    if (tsBody == null || swiftBody == null) {
+      errors.push(`${MACHINE_WIPE_DESKTOP_REL} / ${MACHINE_WIPE_IOS_REL}: cannot find ${tsName} or SettingsMachineWipeSheet.${swiftName}.`);
+      continue;
+    }
+    const expected = strings(tsBody).map((line) => line.replaceAll("${BRAND.NAME}", "\\(Brand.name)"));
+    const actual = strings(swiftBody);
+    if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+      errors.push(`${MACHINE_WIPE_IOS_REL}: SettingsMachineWipeSheet.${swiftName} must match ${tsName} in ${MACHINE_WIPE_DESKTOP_REL} line for line.`);
+    }
+  }
+  return errors;
+}
+
+const SECRET_REDACTION_TOKEN_FILES = [
+  "apps/desktop/src/shared/secretTokenShapes.ts",
+  "apps/account-directory/src/sentryScrub.ts",
+  "apps/push-relay/src/sentryScrub.ts",
+  "apps/tunnel-relay/src/sentryScrub.ts",
+  "apps/webhook-relay/src/sentryScrub.ts",
+];
+
+/**
+ * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
+ * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
+ * and in every Cloudflare Worker's Sentry scrubber.
+ */
+export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of SECRET_REDACTION_TOKEN_FILES) {
+    const abs = path.join(root, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`${rel}: expected secret redaction file is missing.`);
+      continue;
+    }
+    const src = fs.readFileSync(abs, "utf8");
+    if (!/art_v\[12\]|art_v1_/.test(src)) {
+      errors.push(`${rel}: must redact Cloudflare Artifacts tokens (art_v[12]_).`);
+    }
+    if (!/daex_git_v/.test(src)) {
+      errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+    }
+  }
+  return errors;
+}
+
+/** Project surfaces must inherit the theme, including the light and named palettes. */
+export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const file of ["projectFlow.css", "PublishToGitHubDialog.css"]) {
+    const rel = `apps/desktop/src/renderer/components/projects/${file}`;
+    const lines = fs.readFileSync(path.join(root, rel), "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const hex = line.match(/#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b/i);
+      if (hex) errors.push(`${rel}:${index + 1}: replace ${hex[0]} with a theme or sky token.`);
+    });
+  }
+  return errors;
 }
 
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
@@ -745,9 +1384,25 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkPackagedAdeCliHelp(root),
     ...checkIosMinimumConsistency(root),
     ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
+    ...checkKvDbSchemaFingerprintCoverage(root),
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
+    ...checkNoSettingsFromProjectFolder(root),
     ...checkLightPlaceholderList(root),
+    ...checkAppVersionReads(root),
+    ...checkAccountAddressSource(root),
+    ...checkProjectFlowNoRawHex(root),
+    ...checkStrictWorkerBundles(root),
+    ...checkRendererWorkerErrorHandlers(root),
+    ...checkSyncFileBlobFields(root),
+    ...checkDeviceKeyRefusalText(root),
+    ...checkClaudeSdkVersionFallback(root),
+    ...checkApplePlanWriterPublicKeys(root),
+    ...checkIosNoConfirmationDialogs(root),
+    ...checkIosNoAppStorage(root),
+    ...checkIosSvgArcFlags(root),
+    ...checkMachineWipeListsMirror(root),
+    ...checkDaexSecretTokenRedaction(root),
   ];
 }
 

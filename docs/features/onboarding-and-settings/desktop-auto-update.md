@@ -355,10 +355,19 @@ Beta is an update track of the normal install, not a separate app: same
     and boots the built-in bundle.
   - **Wire contract** (shared with the Traffic Cop and CI layer builder):
     `GET /updates/manifest?appId&platform&track&currentVersion&shellVersion[&layerId]`
-    answers `{ version, layerOffer }` (ring-only: served only to explicitly
-    assigned non-default rings such as `founder` / `friends` on `darwin` or
-    `win32`; `default`, signed-out callers, halts, and revocations always get
-    `null`). `layerOffer` is UNSIGNED: `{ schema: 1,
+    answers `{ version, layerOffer }` (signed-in only, on `darwin` or
+    `win32`: a named ring's own pin such as `founder` / `friends`, or the
+    track's `default` pin, served only to the track's `layerRolloutPercent`
+    share of signed-in accounts (`update_rollout_policies.layer_rollout_percent`;
+    default 100 on beta, 0 on stable). An account's place is a stable SHA-256
+    bucket of `<appId>:<track>:layer-rollout:<userId>` (0..99, served when
+    `bucket < percent`), so raising Stable `10 -> 25 -> 50 -> 100` only adds
+    accounts and `0` turns default-ring fast layers off at once
+    (`rollout-rings.mjs policy --track stable --layer-percent N`). Publishing a
+    Stable release (undraft) runs `release-sync-rings.yml`
+    (`sync-auto-ring stable default <V>`, a no-op unless a pin is marked
+    auto). Signed-out callers, halts, and revocations always get `null`. A signed-out machine never asks: it cannot send the health
+    check-ins the auto-brake reads, so it keeps full updates). `layerOffer` is UNSIGNED: `{ schema: 1,
     kind: "renderer_only" | "desktop_and_brain" | "brain_only", version, seq,
     releaseUrl, signatureUrl, layerId?, downloadBytes? }`. The client fetches
     `layer-release.json` (≤ 256 KB) and its detached `.sig`, verifies the
@@ -844,6 +853,12 @@ as "Installed" once it is `ready` or `parked`.
 
 ## Applying an update is one transaction
 
+After three seconds on the desktop startup screen, a single line names the
+current step. Restoring several projects shows the current project number.
+Longer waits show elapsed time from eight seconds, without an estimated finish
+time. The splash subscribes to launch events only while waiting for the first
+window session. It never waits for a progress report to open the workspace.
+
 Replacing the app bundle does not restart the background service, so the
 relaunch after an update runs one transaction: `swap` → `service` → `restart`
 → `health` (`runUpdateTransaction`, `updateTransaction.ts`; pure, dependencies
@@ -868,7 +883,17 @@ next launch runs it again.
   an update…". The window expires after `LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS`
   (2 minutes).
 - **That launch waits for the transaction** (up to 30 s) before opening
-  projects, since the pool refuses them meanwhile.
+  projects, since the pool refuses them meanwhile. The splash ends after 20 s;
+  what is not open by then belongs to the windows. Each opens its own front tab
+  (a folder the launch was asked for goes in front of the saved tabs), shows
+  "Finishing the update" while the pool refuses it, and opens it when the
+  service answers. No other project stands in for the front tab, Home or a
+  remote project, and quitting meanwhile keeps the front tab saved. A file,
+  folder or project link that arrives meanwhile waits until the transaction is
+  done or the pool stops refusing (2 minutes from the last restart attempt). A
+  New Tab opened during the wait stays in front, and a tab closed during it
+  stays closed. Such a refused open is logged as
+  `project.open.refused_during_update`, not as a failure.
 - **A service that is starting gets time.** When the reinstall leaves the
   service `starting`, the restart step re-checks for up to 30 s while nothing
   answers, before it restarts anything.
@@ -932,6 +957,17 @@ unreadable or corrupt file counts as off.
   (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
   updates` hint), and Settings › General › `Every machine` (`Manual updates`
   tag).
+- **Which version a desktop call site reads**: `app.getVersion()` is the shell
+  binary on disk, and a fast layer never changes it. Desktop code wraps every
+  read (`effectiveAppVersion.ts`). `effectiveAppVersion(app.getVersion())` is
+  the version that runs: `app.getInfo`, the latest-release and track checks,
+  the version written to databases, chats, terminals, sync, DAEX Cloud and
+  issue reports. It also follows a renderer-only layer that was swapped in
+  without a relaunch. `shellAppVersion(app.getVersion())` is the installed
+  binary: `desktop-app.json`, `shell-compat.json`, the rescue archives, the
+  Windows and AppImage installers, the bundled runtime binaries and the bundle
+  ownership check. `check-repo-invariants.mjs` refuses a bare read outside
+  `bootShimEntry.ts`.
 - **Reported app version after a fast layer**: the brain reports the version
   the installed app runs, not only the shell binary's version
   (`readInstalledDesktopAppEffective` in `nativeHelperPaths.ts`). It is used
@@ -975,4 +1011,6 @@ scheduled wake, and Desktop window closed), keeping strictly one Brain running.
   tabs) while keeping `localRoots` / `activeLocalRoot` populated for legacy
   downgrade compatibility. `restoreUpdateWorkspaceOnLaunch` restores all
   windows and tabs identically on macOS and Windows, and falls back gracefully
-  on legacy `localRoots`-only snapshots.
+  on legacy `localRoots`-only snapshots. The tab that was in front stays in front,
+  also when its folder is missing or can't open: its window says why, and no
+  other project takes its place.

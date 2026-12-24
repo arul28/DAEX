@@ -93,10 +93,9 @@ extension View {
   /// Stop's question, shown while `loss` says what would be lost.
   func laneScreenStopQuestion(seat: String?, loss: Binding<String?>, onStop: @escaping () -> Void) -> some View {
     let label = laneScreenStopLabel(seat: seat ?? "mac")
-    return confirmationDialog(
+    return alert(
       "\(label)?",
       isPresented: Binding(get: { loss.wrappedValue != nil }, set: { if !$0 { loss.wrappedValue = nil } }),
-      titleVisibility: .visible,
       presenting: loss.wrappedValue
     ) { _ in
       Button(label, role: .destructive, action: onStop)
@@ -181,7 +180,11 @@ func macDesktopViewerOverlay(
       offersReconnect: false
     )
   case .waitingForKeyframe:
-    return MacDesktopViewerOverlay(message: "Starting the picture…", busy: true, offersReconnect: false)
+    return MacDesktopViewerOverlay(
+      message: hasFrame ? "Reconnecting…" : "Starting the picture…",
+      busy: true,
+      offersReconnect: false
+    )
   case .ended(let reason, let message):
     let fallback = reason == "display_destroyed" ? "This lane's desktop closed." : "The stream stopped."
     let text = hostMessage ?? macDesktopVisibleMessage(message) ?? fallback

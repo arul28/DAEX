@@ -25,6 +25,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Drafts and scheduled send ([drafts doc](drafts-and-scheduled-send.md)). |
 | `TurnFailureLine.tsx`, `UsageLimitChip.tsx`, `usageLimitResumePresentation.ts`, `chatTurnState.ts` | Failed turns, usage limits, turn state. |
 | `chatSendStarts.ts`, `useComposerSendStart.ts` | A send this window made that the transcript does not show started yet (a slow machine, a DAEX Cloud computer waking for it): the composer and transcript show it starting until its first turn mark, its own failure, a Stop or its time limit. |
+| `chatUnconfirmedSends.ts`, `unsentMessageToast.tsx` | Unconfirmed send tracking (deduped arrival check and exact comment-batch matching) and actionable unsent-message / off-chat toasts (chat/lane/machine chips, plain-English failure reason, `Open chat` across project surfaces, replay masking). |
 | `fallbackChain/` (`FallbackChainEditor.tsx`, `FallbackChainMark.tsx`, `fallbackChainPresentation.ts`) | A chat's fallback chain: the editor (session menu, usage-limit chip) and the composer mark ([chain doc](README.md#fallback-chain-per-chat)). |
 | `ChatCommandMenu.tsx`, `shared/composerTriggers.ts` | `/`, `@`, `#` menus and trigger detection (iOS mirrors). |
 | `shared/chips.ts`, `composerChipDom.ts`, `ChipText.tsx`, `chipStyles.css`, `ChipHoverCard.tsx`, `chipPreviewStore.ts`, `shared/composerClipboard.ts`, `shared/__fixtures__/chipCases.json` | The one chip model, DOM serialization, rendering, hover cards, clipboard, iOS parity fixture. |
@@ -40,7 +41,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
 | `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
-| `CodexVoice.tsx`, `VoiceSessionCard.tsx`, `main/services/chat/codexVoice*.ts`, `shared/codexVoice.ts` | Voice conversations. |
+| `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
 | `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud / Cursor Cloud panels and service. |
@@ -203,7 +204,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 - **Foreground chat:** the sidebar row, prompt bubble and setup card appear in
   the same frame. Sends during setup go to `chatLaunch.queueMessage` in typing
   order. Once the chat exists, stand-ins yield to real rows (the card becomes
-  the `ade_card` `lane_setup` row, `cardId` `lane-setup:<launchId>`).
+  the `ade_card` `lane_setup` row, `cardId` `lane-setup:<launchId>`). If two
+  post-launch Work reads omit the chat, DAEX checks its ID on the hosting
+  computer. Work shows the returned status until the chat appears on the page.
+  A failed lookup keeps the last known row. A confirmed deletion or archive
+  removes it. Rechecks are limited to one per 30 seconds.
 - **Setup card:** stages, Start now (during environment), Cancel; on failure
   Retry, Start anyway, Delete. Cancel/Delete confirm, delete the lane and chat,
   and put the prompt back in the composer. A cancel never applies to a launch
@@ -279,6 +284,11 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   **Remove**.
 - Clipboard images are fitted under the paste cap
   (`encodeClipboardImageWithinCap`). HEIC converts to JPEG on macOS only.
+- On macOS desktop, Cmd+V arms an 80 ms native clipboard-image read for a paste
+  event that carries nothing (an untranslated screenshot flavor). A paste
+  carrying text (plain, or HTML with words) disarms it in `handlePaste`. Left
+  armed, it parks an uploading token at the pre-paste caret and removes it,
+  leaving the caret left of the link or text just pasted.
 - **Staging mode** is asked of the chat's machine once per batch: `copy` (this
   machine), `upload` (streamed HTTP route on the host) or `base64`. Dropped or
   picked files with a path stage by path up to 50 MB; pastes and hosted-web
@@ -298,6 +308,13 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
   open-chat ref after an `await` there. Each chat has its own send lock
   (`setChatSending`). A failure after another chat opened puts the text in its
   own chat's draft and shows a toast with **Open chat**.
+- **A failed send never drops words.** Its text, files and context join what
+  was typed or attached since in the open composer (`putSendBackInComposer`);
+  if the message shows up after all, only its own part comes out. A chat that
+  is not open takes it in its saved draft, but it joins a newer draft there
+  only when it never left this device (`keepFailedSendElsewhere`). A send that
+  may still arrive never joins a newer draft. When no draft takes the words, a
+  toast offers **Copy message**.
 - **Stable draft IDs.** Each inline attachment chip carries its draft ID
   (`data-composer-attachment-id`; the path when no ID is known), so removing
   or reordering a file never re-points another chip. Draft snapshots save an
@@ -321,6 +338,13 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 ### Attachment handling
 
+- If an upload loses its connection, the desktop and web composer wait one
+  second and retry that file once. The draft stays unsent. Removing the image,
+  changing chats or switching the destination cancels the pending retry.
+  A second failure leaves the usual manual retry. The composer never repeats a
+  clipboard read, a conversion or a send. If a chunk is interrupted, a browser
+  upload starts over. If only the final reply is missing, the browser asks for
+  the same result without uploading the file again.
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -348,7 +372,23 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
 - **`clientSendId`:** an unconfirmed send keeps its id per chat and payload, so
   a retry never writes twice. The brain writes the id on the message
   (`user_message.clientSendId`); a pane that sees it treats the send as
-  delivered.
+  delivered. A steer's first row carries it too (`chat.steer` takes
+  `clientSendId`); its later rows name only the steer. A send through the
+  account's queue does the same: its retry goes under the same id, which the
+  account takes once, until the queue or the chat shows what became of it.
+- **A message to a busy chat** shows at Enter (`outgoingMessages.ts`), marked
+  "Sending…", where it will stay: in the conversation, or in the queue above the
+  box. It gives way to its row by send id or steer id. Several go out one after
+  another; one still waiting for its turn is saved to the chat's draft when the
+  window goes away. Stop with "clear" gives back every one the agent does not
+  have: the brain refuses one that came in before the Stop. An ordinary send
+  whose queue is full comes back too (`chatQueueFull.ts`). The same words count
+  as a repeat of an earlier send only when that one was in doubt at Enter.
+- **A row that does not come.** When a message has arrived and the chat does not
+  show it, the pane reads the chat's newest part again, up to four times
+  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last, and
+  for a message sent over a minute ago one that worked is enough. It also reads
+  once each time the live feed says it may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.
 
@@ -467,6 +507,9 @@ by itself.
 
 ### Voice
 
+- **Settings → Voice → Dictation** shows the size of the downloaded model.
+  Remove it here even when voice input is off. Finish recording or setup first.
+  Removal affects only this computer. Download it again to dictate offline.
 - **Dictation** opens the microphone on press. The dune rises immediately,
   then follows the first 16 kHz mono audio samples without restarting the
   animation. The timer starts with those samples. A warm local Parakeet Ultra worker
@@ -661,7 +704,7 @@ it.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
   composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US and Canada they are not listed.
+  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
@@ -721,21 +764,46 @@ it.
 
 ## Voice conversations
 
-Voice runs on the Codex app server's realtime API (`thread/realtime/*`,
-protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
+Desktop live voice calls support two engines behind one docked Bar D composer
+strip (`VoiceCallBar.tsx`, `useCodexVoice` in `CodexVoice.tsx`, and
+module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
+→ Voice** (`VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
+`DictationSection.tsx`):
 
-- Shown when "Voice conversations" is on, Codex is signed in on the chat's
-  machine, and the composer is not a grid tile or parallel launch.
-- The renderer (`useCodexVoice`) owns mic, peer connection and playback; only
-  the SDP offer goes to the brain (`chat.startCodexRealtime`). Do not trim the
-  offer (CRLF); always send `version: "v3"`.
-- `startCodexRealtime`, `stopCodexRealtime`, `getCodexRealtimeState` carry the
-  chat's pin for the whole call.
+1. **DAEX Voice (default, `gemini-live-1` over WebRTC):** Included on paid DAEX
+   plans (`plus`, `pro`, `max`) via `apps/account-directory/src/daexVoice.ts`
+   (with silent daily user/fleet safety caps and per-session settlement in
+   `voice_usage_days` / `voice_sessions`), or with a user's own Gemini API key
+   stored in the OS credential store (macOS Keychain, Windows DPAPI, Linux
+   keyring) via `daexVoiceMainService.ts`. Desktop Main exchanges the single
+   `:webrtc` SDP offer/answer so `rendererCsp.ts` stays locked down; audio and
+   events flow directly peer-to-peer between Chromium and Google via
+   `@google/genai/web` (`geminiVoiceTransport.ts`). The voice speaks in first
+   person as the active chat agent or Scout (with prior written thread history
+   embedded in `systemInstruction`), runs curated read-only workspace tools and
+   reversible UI/watch actions in-process on the chat's owning brain
+   (`geminiVoiceTools.ts`, `voiceLiveTrace.ts`), supports on-demand single-frame
+   surface looks (`look_at_surface`), and hands mutating work off to the
+   backing chat via `send_to_chat`.
+2. **Codex Voice (`thread/realtime/*`, protocol `v3`, WebRTC):** Uses the
+   user's ChatGPT Plus/Pro sign-in on the chat's machine. Automatic fallback
+   switches between engines when the preferred engine is unavailable.
+
+- Shown when "Voice button in chats" is on, either DAEX Voice or Codex is ready,
+  and the composer is not a grid tile or parallel launch. A grid tile does show
+  the call its chat is already on. The hosted web client also needs a computer
+  that supports calls. Calling a sleeping Cloud Scout wakes it first
+  (`scoutCallWake.ts`).
+- Voice chat actions (`startCodexRealtime`, `stopCodexRealtime`,
+  `getCodexRealtimeState`, `startGeminiVoice`, `executeGeminiVoiceTool`,
+  `syncGeminiVoiceState`, `stopGeminiVoice`) are `ADE_ACTION_USER_ONLY` and
+  carry the chat's pin for the whole call.
 
 | Mode | Chats | How a request reaches the chat |
 |---|---|---|
-| native | Codex | Codex runs each hand-off as a turn on the chat's thread; DAEX adopts it. |
-| host | every other provider | A private `codex app-server` (MCP off, `codexMcpOff.ts`) with a relay thread (`codexVoiceHost.ts`); DAEX sends the spoken text to the real chat and narrates its turn. |
+| DAEX Voice (`daex`) | any provider / Scout | Brain-side `geminiVoiceSession.ts` serves read-only lookups directly and delegates edits/writes/tests/orchestration via `send_to_chat` (`user_message` with `metadata.voiceInput`). |
+| Codex native | Codex | Codex runs each hand-off as a turn on the chat's thread; DAEX adopts it. |
+| Codex host | every other provider | A private `codex app-server` (MCP off, `codexMcpOff.ts`) with a relay thread (`codexVoiceHost.ts`); DAEX sends the spoken text to the real chat and narrates its turn. |
 
 - `clientManagedHandoffs: true`: DAEX alone decides what voice says. Spoken
   requests are `user_message` with `metadata.voiceInput`.
@@ -745,9 +813,40 @@ protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
   isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
+- Connection-owned loops (`voiceCallConnection.ts`) stay attached across
+  tab/pane switches (`retainedInWindowCalls`). A call ends:
+  - after 30 seconds of real silence. Quiet speech, the voice speaking, a
+    running lookup, a followed turn and a reconnect hold it off; a muted
+    microphone with nothing else running does not (unmuting resets it). One soft
+    tone marks the last 10 seconds.
+  - after 10 minutes, always (`VOICE_CALL_LIMIT_MS`). At 9 minutes the voice
+    says so, and the call bar counts "Ends in 42s" in place of the time. A brain
+    that sends `limitMs` warns and ends the call itself; the client only backs
+    it up 5 seconds later. For an older brain the client does both (on ChatGPT
+    the bar alone warns). It is a normal end (`ceiling_timeout`).
+  - when the chat's computer stays unreachable (20 seconds DAEX, 15 Codex) or
+    the microphone is unplugged. A shorter drop shows "Reconnecting", on the web
+    too: the audio does not go through that computer.
+  - on OS sleep, screen lock, sign-out or an account change
+    (`IPC.voiceSystemSuspend`; on the web only sign-out). Each call and each
+    start listens for itself, with the pin of the account that pays for it.
+- While the call bar is off screen (another page, tab or project, a chat hidden
+  behind another), the top bar and a pop-out's header show the call:
+  name, time, Mute, End (`VoiceCallPill.tsx`, fed by `useLiveVoiceCall`). The
+  bar reports its own visibility, so a mounted but hidden chat counts as off
+  screen. The name goes back to the chat or Scout.
+- `navigate_ui` runs in the chat's own project and beside the chat, which comes
+  on screen first (`executeVoiceUiAction`). What did not open goes back to the
+  voice as an error, never as "done". A Scout's call opens only web pages, a
+  call on the web opens none, and a pop-out opens files, pull requests and lanes
+  in the main window but no tools.
 - A finished session leaves a `system_notice` `status: "voice_session"`
-  (`VoiceSessionCard`).
-- One session per chat; switching chats or closing ends it.
+  (`VoiceSessionCard`) summarizing duration, lookups, handoffs, end reason, and
+  expandable transcript.
+- One live call at a time per window. A second one asks first ("You're on a call
+  with Ada. End it and call Bob?"), from a button or a link
+  (`confirmVoiceCallSwitch`). It ends the other one only once it is ready, so a
+  failed start costs nothing.
 
 ## Chips
 
@@ -760,8 +859,7 @@ web chips. A `Chip` carries a canonical `token` and a display `label`.
 - Sent messages render through `splitTextIntoChipParts` (`ChipText.tsx`).
 - `daex://` / `ade://` links go through `deeplinks.ts`.
 - Folders are chips (pointers), never attachments.
-- iOS ports the model and is held to `shared/__fixtures__/chipCases.json` (the
-  `test-ios` CI gate watches that folder).
+- iOS ports the model and is held to `shared/__fixtures__/chipCases.json`.
 
 ### How a chip looks
 
@@ -978,7 +1076,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
 `shared/pendingInputAnswers.ts` (iOS mirrors):
 
 1. Selection and note both travel; typing never deselects.
-2. The Send label is the payload receipt (`Send 1`, `Send 1 + note`, …).
+2. The Send label is the payload receipt (`Send`, `Send with note`, `Send 3 picks`, …).
 3. Multi-question Send needs every answer, except a lone typed reply
    (`isLoneTypedReply`), which marks the rest
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
@@ -999,8 +1097,43 @@ Select marks, `Next`/`Enter` advances, hover changes nothing, only the option
 list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 `←→`, `esc` declines. The first `esc` in an answer field only leaves the field
 (declining clears the draft); `esc` again declines. The free-text answer **is** the composer's editor (chips,
-paste and attachments work); secret answers use a masked input. Responses go
-through `ade.agentChat.respondToInput`.
+paste and attachments work); secret answers use a masked input. A message you had
+started is set aside until the question closes. Reopening a chat keeps both: the
+composer waits for the chat to load (`pendingInputLoading`) before it decides that
+no question is open. Responses go through `ade.agentChat.respondToInput`.
+
+### What an answer shows
+
+Providers differ in what they can say about a choice, so the card reads it from
+what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
+`WorkQuestionOptions.swift`, which bundles the same `toolLogos.json`). The
+`value` sent back is never changed.
+
+- **Layout** (`answerLayout`): up to three choices with a `preview` are pictures
+  side by side, with their words under them. Past that (past two in a narrow
+  desktop card) the choices fold into a list, a line each with a **View**
+  button, and one picture shows at a time: beside the list on a wide desktop
+  card, which keeps its size as you look around, else up close. A choice with a
+  description is a tile; short words alone are reply bubbles, on one row with
+  the field.
+- **Picture** (`readOptionPicture`): HTML (named by `previewFormat`, or sniffed,
+  since Claude names none) is a still page, scaled to its place; a fenced block
+  is code in its colors; box lines and `+--` are a sketch with its columns kept;
+  the rest is Markdown (most agents send that), told from a sketch by its
+  headings, lists and tables. **View** opens it up close, where its words can be
+  read out and, on desktop, selected. A preview keeps its own keys: Enter on a
+  link there never sends, Escape only leaves it, and the numbers still pick.
+- **A page is inert:** no script, no network (a policy ahead of the agent's own
+  markup), no link to follow. Desktop: a sandboxed frame without
+  `allow-scripts`. iPhone: a web view with page scripts off that refuses every
+  navigation after its own first load.
+- **The real thing it names:** a color code becomes a swatch, a model or its
+  maker that provider's logo, a known tool its own logo. Nothing is guessed.
+- **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
+  `recommended` and shown as "Claude's pick".
+
+An older iPhone shows an HTML `preview` as its source, behind the arrow that
+opens it.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
@@ -1080,12 +1213,12 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 
 | Runtime | Fields filled |
 |---|---|
-| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). |
-| Codex | Full (`requestUserInput`); `isBlocking: false` is non-blocking. |
+| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
+| Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
 | Cursor | Full via `normalizeCursorControlQuestions`. |
-| OpenCode | header, multiSelect, freeform, description. |
+| OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
-| Pi | DAEX `ask_user` (question, header, choices). |
+| Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
 | Droid | header and string options only. |
 
 ## Presentation profiles

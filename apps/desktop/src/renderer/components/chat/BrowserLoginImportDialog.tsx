@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
+import { Dialog as AdeDialog, DialogTitle } from "../ui/dialog";
+import { NoticeCloseButton } from "../ui/notice/NoticeParts";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Browser,
@@ -11,7 +13,6 @@ import {
   MagnifyingGlass,
   SignIn,
   SpinnerGap,
-  X,
   type Icon,
 } from "@phosphor-icons/react";
 import type {
@@ -27,7 +28,6 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { extractError } from "../../lib/format";
 import { BRAND } from "../../../shared/brand";
-import { Z_LAYERS } from "../ui/zLayers";
 
 /**
  * Import the logins you already have.
@@ -244,194 +244,170 @@ export function BrowserLoginImportDialog({
   }, [visibleDomains]);
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <AnimatePresence>
-        {open ? (
-          <Dialog.Portal forceMount>
-            {/* The dim-and-blur every other ADE modal uses, so this one reads
-                as the same kind of interruption rather than a stray panel. */}
-            <Dialog.Overlay asChild>
-              <motion.div
-                className="fixed inset-0 bg-black/70 backdrop-blur-2xl"
-                style={{ zIndex: Z_LAYERS.dialog }}
-                initial={reduceMotion ? false : { opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.15 }}
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild>
-              <motion.div
-                className={cn(
-                  "fixed left-1/2 top-[12%] flex max-h-[76vh] w-[560px] max-w-[94vw] -translate-x-1/2",
-                  "flex-col overflow-hidden rounded-[var(--radius-xl)]",
-                  "font-sans text-[12px] text-fg/80 focus:outline-none",
-                )}
-                style={{
-                  // The scrim's layer too: the panel comes after it, so it draws on top.
-                  zIndex: Z_LAYERS.dialog,
-                  background:
-                    "radial-gradient(120% 120% at 0% 0%, rgba(167,139,250,0.10), transparent 55%), "
-                    + "radial-gradient(100% 100% at 100% 100%, rgba(82,56,175,0.10), transparent 60%), "
-                    + "var(--color-popup-bg, var(--color-card))",
-                  border: "1px solid transparent",
-                  backgroundClip: "padding-box",
-                  boxShadow:
-                    "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), "
-                    + "0 18px 48px -24px rgba(167,139,250,0.28)",
-                }}
-                initial={reduceMotion ? false : { opacity: 0, scale: 0.97, y: 6 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.98, y: 4 }}
-                transition={{ duration: 0.2, ease: [0.34, 1.56, 0.64, 1] }}
-              >
-                <div className="flex shrink-0 items-center gap-2 border-b border-fg/[0.07] px-3.5 py-2.5">
-                  <SignIn size={15} weight="duotone" className="shrink-0 text-[var(--color-accent)]" />
-                  <Dialog.Title className="min-w-0 truncate text-[12.5px] font-medium text-fg">
-                    Import logins
-                  </Dialog.Title>
-                  <StepIndicator step={step} />
-                  <Dialog.Close asChild>
-                    <button
-                      type="button"
-                      aria-label="Close"
-                      className="ml-auto inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-muted-fg/70 transition-colors duration-[120ms] ease-out hover:bg-fg/[0.06] hover:text-fg focus-visible:outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--color-accent)]"
-                    >
-                      <X size={13} />
-                    </button>
-                  </Dialog.Close>
-                </div>
-                <Dialog.Description className="px-3.5 pt-2.5 text-[11px] leading-[16px] text-muted-fg">
-                  {step === "sources"
-                    ? `Copy cookies from a browser you are already signed in to, so ${BRAND.NAME}'s browser opens those sites signed in too. Passwords are never read.`
-                    : step === "domains"
-                      ? "Pick the sites worth carrying over. Everything else stays where it is."
-                      : `Here is what landed in ${BRAND.NAME}'s browser profile.`}
-                </Dialog.Description>
+    <AdeDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Import logins"
+      hideHeader
+      titleInBody
+      placement="top"
+      width={560}
+      maxHeight="76vh"
+      bodyPadding={false}
+      scrollBody={false}
+      bodyStyle={{ display: "flex", flexDirection: "column" }}
+      material="none"
+      panelClassName="flex flex-col overflow-hidden rounded-[var(--radius-xl)] font-sans text-[12px] text-fg/80"
+      panelStyle={{
+        background:
+          "radial-gradient(120% 120% at 0% 0%, rgba(167,139,250,0.10), transparent 55%), "
+          + "radial-gradient(100% 100% at 100% 100%, rgba(82,56,175,0.10), transparent 60%), "
+          + "var(--color-popup-bg, var(--color-card))",
+        border: "1px solid transparent",
+        backgroundClip: "padding-box",
+        boxShadow:
+          "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), "
+          + "0 18px 48px -24px rgba(167,139,250,0.28)",
+      }}
+    >
+      <div className="flex shrink-0 items-center gap-2 border-b border-fg/[0.07] px-3.5 py-2.5">
+        <SignIn size={15} weight="duotone" className="shrink-0 text-[var(--color-accent)]" />
+        <DialogTitle className="min-w-0 truncate text-[12.5px] font-medium text-fg">
+          Import logins
+        </DialogTitle>
+        <StepIndicator step={step} />
+        <span className="ml-auto inline-flex">
+          <NoticeCloseButton onClick={() => onOpenChange(false)} label="Close" title="Close" />
+        </span>
+      </div>
+      <Dialog.Description className="px-3.5 pt-2.5 text-[11px] leading-[16px] text-muted-fg">
+        {step === "sources"
+          ? `Copy cookies from a browser you are already signed in to, so ${BRAND.NAME}'s browser opens those sites signed in too. Passwords are never read.${
+            // Every Chromium browser locks its cookies with a Keychain item macOS asks about (`loginImportSources`).
+            isMacRuntimeTarget() ? " From Chrome or another Chromium browser (Edge, Brave, Arc, Vivaldi, Opera, Helium), macOS asks you to allow it on this Mac: only import if you're at it." : ""}`
+          : step === "domains"
+            ? "Pick the sites worth carrying over. Everything else stays where it is."
+            : `Here is what landed in ${BRAND.NAME}'s browser profile.`}
+      </Dialog.Description>
 
-                <AnimatePresence initial={false}>
-                  {error ? (
-                    <motion.div
-                      key="login-import-error"
-                      initial={reduceMotion ? false : { height: 0, opacity: 0 }}
-                      animate={{ height: "auto", opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={REVEAL}
-                      className="overflow-hidden px-3.5"
-                    >
-                      <Banner
-                        layout="inline"
-                        style={{ marginTop: 10 }}
-                        model={{
-                          id: "browser-login-import-error",
-                          tone: "error",
-                          title: error,
-                          report: { surface: "browser_login_import" },
-                          dismiss: { onDismiss: () => setError(null) },
-                        }}
-                      />
-                    </motion.div>
-                  ) : null}
-                </AnimatePresence>
-
-                <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
-                  {step === "sources" ? (
-                    <SourceList
-                      sources={sources}
-                      busy={busy}
-                      pendingSourceId={sourceId}
-                      onPick={(source) => void pickSource(source)}
-                      onOpenSettings={openSettingsPane}
-                    />
-                  ) : null}
-
-                  {step === "domains" ? (
-                    <DomainPicker
-                      domains={visibleDomains}
-                      totalCount={domains.length}
-                      search={search}
-                      onSearch={setSearch}
-                      selected={selected}
-                      allVisibleSelected={allVisibleSelected}
-                      onToggle={toggleDomain}
-                      onToggleAll={toggleAllVisible}
-                    />
-                  ) : null}
-
-                  {step === "done" && result ? <ImportSummary result={result} /> : null}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-2 border-t border-fg/[0.07] px-3.5 py-2.5">
-                  {step === "domains" ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setStep("sources");
-                          setSourceId(null);
-                        }}
-                        className="ade-shell-control inline-flex h-7 items-center px-2.5 text-[11px] font-medium"
-                        data-variant="ghost"
-                      >
-                        Back
-                      </button>
-                      <span className="ml-auto text-[10.5px] text-muted-fg">
-                        {selected.size === 0
-                          ? "No sites selected"
-                          : `${selected.size} ${selected.size === 1 ? "site" : "sites"} selected`}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={busy || selected.size === 0}
-                        onClick={() => void runImport()}
-                        className="ade-shell-control inline-flex h-7 items-center gap-1.5 px-3 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        {busy ? <SpinnerGap size={12} className="animate-spin" /> : null}
-                        Import
-                      </button>
-                    </>
-                  ) : null}
-                  {step === "sources" ? (
-                    <>
-                      {/* Ghost, not bare text: it is a real control, and a
-                          borderless label read as a caption in QA. */}
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void loadSources()}
-                        className="ade-shell-control inline-flex h-7 items-center gap-1.5 px-2.5 text-[11px] font-medium disabled:opacity-45"
-                        data-variant="ghost"
-                      >
-                        {busy ? <SpinnerGap size={11} className="animate-spin" /> : null}
-                        Check again
-                      </button>
-                      <Dialog.Close asChild>
-                        <button
-                          type="button"
-                          className="ade-shell-control ml-auto inline-flex h-7 items-center px-3 text-[11px] font-medium"
-                        >
-                          Cancel
-                        </button>
-                      </Dialog.Close>
-                    </>
-                  ) : null}
-                  {step === "done" ? (
-                    <Dialog.Close asChild>
-                      <button
-                        type="button"
-                        className="ade-shell-control ml-auto inline-flex h-7 items-center px-3 text-[11px] font-medium"
-                      >
-                        Done
-                      </button>
-                    </Dialog.Close>
-                  ) : null}
-                </div>
-              </motion.div>
-            </Dialog.Content>
-          </Dialog.Portal>
+      <AnimatePresence initial={false}>
+        {error ? (
+          <motion.div
+            key="login-import-error"
+            initial={reduceMotion ? false : { height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={REVEAL}
+            className="overflow-hidden px-3.5"
+          >
+            <Banner
+              layout="inline"
+              style={{ marginTop: 10 }}
+              model={{
+                id: "browser-login-import-error",
+                tone: "error",
+                title: error,
+                report: { surface: "browser_login_import" },
+                dismiss: { onDismiss: () => setError(null) },
+              }}
+            />
+          </motion.div>
         ) : null}
       </AnimatePresence>
-    </Dialog.Root>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
+        {step === "sources" ? (
+          <SourceList
+            sources={sources}
+            busy={busy}
+            pendingSourceId={sourceId}
+            onPick={(source) => void pickSource(source)}
+            onOpenSettings={openSettingsPane}
+          />
+        ) : null}
+
+        {step === "domains" ? (
+          <DomainPicker
+            domains={visibleDomains}
+            totalCount={domains.length}
+            search={search}
+            onSearch={setSearch}
+            selected={selected}
+            allVisibleSelected={allVisibleSelected}
+            onToggle={toggleDomain}
+            onToggleAll={toggleAllVisible}
+          />
+        ) : null}
+
+        {step === "done" && result ? <ImportSummary result={result} /> : null}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2 border-t border-fg/[0.07] px-3.5 py-2.5">
+        {step === "domains" ? (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setStep("sources");
+                setSourceId(null);
+              }}
+              className="ade-shell-control inline-flex h-7 items-center px-2.5 text-[11px] font-medium"
+              data-variant="ghost"
+            >
+              Back
+            </button>
+            <span className="ml-auto text-[10.5px] text-muted-fg">
+              {selected.size === 0
+                ? "No sites selected"
+                : `${selected.size} ${selected.size === 1 ? "site" : "sites"} selected`}
+            </span>
+            <button
+              type="button"
+              disabled={busy || selected.size === 0}
+              onClick={() => void runImport()}
+              className="ade-shell-control inline-flex h-7 items-center gap-1.5 px-3 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {busy ? <SpinnerGap size={12} className="animate-spin" /> : null}
+              Import
+            </button>
+          </>
+        ) : null}
+        {step === "sources" ? (
+          <>
+            {/* Ghost, not bare text: it is a real control, and a
+                borderless label read as a caption in QA. */}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void loadSources()}
+              className="ade-shell-control inline-flex h-7 items-center gap-1.5 px-2.5 text-[11px] font-medium disabled:opacity-45"
+              data-variant="ghost"
+            >
+              {busy ? <SpinnerGap size={11} className="animate-spin" /> : null}
+              Check again
+            </button>
+            <Dialog.Close asChild>
+              <button
+                type="button"
+                className="ade-shell-control ml-auto inline-flex h-7 items-center px-3 text-[11px] font-medium"
+              >
+                Cancel
+              </button>
+            </Dialog.Close>
+          </>
+        ) : null}
+        {step === "done" ? (
+          <Dialog.Close asChild>
+            <button
+              type="button"
+              className="ade-shell-control ml-auto inline-flex h-7 items-center px-3 text-[11px] font-medium"
+            >
+              Done
+            </button>
+          </Dialog.Close>
+        ) : null}
+      </div>
+    </AdeDialog>
   );
 }
 

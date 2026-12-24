@@ -6,6 +6,7 @@ import {
   cloudComputerLimitDetailOf,
   cloudComputerLimitTitle,
   cloudComputerLimitUpgradeLabel,
+  cloudHasStripeSubscription,
   cloudSmallUsesHours,
   formatCloudHours,
   type CloudAccountState,
@@ -137,7 +138,8 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [keepChats, setKeepChats] = useState(false);
   const canChange = cloudLaneChangesAvailable();
-  const onPaidPlan = (detail?.planId ?? "free") !== "free";
+  // Only Stripe-backed paid plans switch in place with proration; gifted paid plans open fresh Checkout.
+  const onPaidPlan = account ? cloudHasStripeSubscription(account) : (detail?.planId ?? "free") !== "free";
   const lanes = detail?.lanes ?? [];
   const withLane = lanes.filter((lane) => lane.hasLane !== false);
   const next = detail?.nextPlan ?? null;
@@ -211,7 +213,7 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
           <li>{plural(next.computerLimit, "cloud computer")}{detail ? `, ${next.computerLimit - detail.limit} more than now` : ""}</li>
           {nextHours != null ? <li>{formatCloudHours(nextHours, cloudUnitWords(account).scale)} credits a month</li> : null}
           {/* A paid plan's Small never uses credits; a Free account's may now (sponsored cards off). */}
-          <li>{account && cloudSmallUsesHours(cloudCatalogOf(account)) ? "Unlimited Small computers" : "Small computers stay unlimited"}</li>
+          <li>{account && cloudSmallUsesHours(cloudCatalogOf(account)) ? "Unlimited Small Linux hours" : "Small Linux hours stay unlimited"}</li>
         </ul>
         <p className="adecl-limit-what">
           <b>What happens:</b>{" "}

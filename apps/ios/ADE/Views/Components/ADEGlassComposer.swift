@@ -83,17 +83,24 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
             .frame(maxWidth: .infinity, alignment: .leading)
         }
 
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 0) {
           if !isDictating {
-            menu()
-            controls()
-            // Below every control: a control that gives way first (priority
-            // -1) still gets the free room before the gap does.
-            Spacer(minLength: 0)
-              .layoutPriority(-2)
+            // On their own, so a control that gives way first (priority -1)
+            // still gets the free room before the gap does.
+            HStack(alignment: .center, spacing: 8) {
+              menu()
+              controls()
+            }
+            Spacer(minLength: 8)
+              .layoutPriority(-1)
           }
-          trailing()
+          HStack(alignment: .center, spacing: 8) {
+            trailing()
+          }
         }
+        // As wide as its place, whatever stands in it: a row wider than the
+        // screen pushed the whole chat out to both sides while the box was open.
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
         .transition(.opacity)
       }
     }
@@ -125,15 +132,16 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
 }
 
 /// `ADEGlassComposerCard` around a plain text field, for the start-a-chat
-/// surfaces (New Chat, Hub, new personal chat). Owns the fold, the field's
-/// measured height, and dictation; the caller owns the draft, focus,
-/// attachments, and what send does.
+/// surfaces (New Chat, Hub, new personal chat). Owns the fold and dictation;
+/// the caller owns the draft, focus, attachments, and what send does.
 struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   @Binding var text: String
   @Binding var isFocused: Bool
   @Binding var attachments: [WorkChatInputAttachment]
   let placeholder: String
   var acceptsPastedImages = true
+  /// Slots a message that is being sent still holds (`workChatInputPasteImages`).
+  var reservedAttachmentCount = 0
   let sendEnabled: Bool
   let sending: Bool
   var sendAccessibilityLabel = "Send"
@@ -146,16 +154,11 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   @ViewBuilder let controls: () -> Controls
 
   @State private var collapsed = true
-  @State private var measuredHeight: CGFloat = 24
   @EnvironmentObject private var dictationController: DictationController
   private var isDictating: Bool {
     dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
   }
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
-
-  private var foldedHeight: CGFloat {
-    workComposerFoldedFieldHeight(lineHeight: workComposerBodyFont().lineHeight)
-  }
 
   var body: some View {
     ADEGlassComposerCard(
@@ -173,20 +176,19 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
         }
       },
       field: {
-        WorkPlainComposerTextView(
-          text: $text,
-          isFocused: $isFocused,
-          measuredHeight: $measuredHeight,
-          placeholder: placeholder,
-          acceptsPastedImages: acceptsPastedImages,
-          onPasteImages: { images in
-            workChatInputPasteImages(images, into: $attachments)
-          }
-        )
-        // Measured height, clipped to one whole line while folded, so folding
-        // a long draft animates one frame instead of re-laying the text out.
-        .frame(height: measuredHeight)
-        .frame(height: collapsed ? min(measuredHeight, foldedHeight) : measuredHeight, alignment: .top)
+        // Its own height, cut to one whole line while folded, so folding a long
+        // draft does not lay the text out again.
+        WorkComposerFoldedFieldLayout(collapsed: collapsed) {
+          WorkPlainComposerTextView(
+            text: $text,
+            isFocused: $isFocused,
+            placeholder: placeholder,
+            acceptsPastedImages: acceptsPastedImages,
+            onPasteImages: { images in
+              workChatInputPasteImages(images, into: $attachments, reserved: reservedAttachmentCount)
+            }
+          )
+        }
         .clipped()
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(minHeight: 44)

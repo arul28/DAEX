@@ -5,30 +5,25 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
-  cwdIsInScope,
   normalizeExternalSessionLimit,
-  normalizeProviderCwd,
-  readFilePrefix,
+  readSmallJson,
   resolveHomeDir,
-  safeParseJson,
   safeReadDir,
   sessionFileCandidate,
   slugMatchesScopeRoots,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
-  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   expandHomePath,
   neutralRecord,
-  readJsonlWindow,
   safeLookupId,
   startsWithAdeGuidance,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
+  type SessionHistoryFile,
 } from "./discoverAcpShared";
 
 /**
@@ -78,7 +73,7 @@ export function isQwenPromptRecord(record: Record<string, unknown>): boolean {
   return provenance == null || provenance === "real_user";
 }
 
-function neutralQwenRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
+export function neutralQwenRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
   const message = asRecord(record.message);
   if (isQwenPromptRecord(record)) return neutralRecord("user", qwenPartsText(message), asString(record.timestamp));
   if (record.type === "assistant") return neutralRecord("assistant", qwenPartsText(message), asString(record.timestamp));
@@ -89,14 +84,12 @@ function systemSubtype(record: Record<string, unknown>): string | null {
   return record.type === "system" ? asString(record.subtype) : null;
 }
 
-type QwenCandidate = ExternalSessionFileCandidate<{ id: string }>;
-
 function listQwenCandidates(
   projectsDir: string,
   scopeRoots: readonly string[] | null | undefined,
   lookupId: string | null,
-): QwenCandidate[] {
-  const candidates: QwenCandidate[] = [];
+): SessionHistoryFile[] {
+  const candidates: SessionHistoryFile[] = [];
   for (const projectEntry of safeReadDir(projectsDir)) {
     if (!projectEntry.isDirectory()) continue;
     // The folder is Qwen's lossy slug of the project root. It cannot be turned
@@ -119,74 +112,38 @@ function listQwenCandidates(
   return candidates;
 }
 
-function runtimeWorkDir(sessionFile: string): string | null {
-  const sidecar = sessionFile.replace(/\.jsonl$/u, ".runtime.json");
-  const text = readFilePrefix(sidecar, 64 * 1024);
-  return text ? asString(asRecord(safeParseJson(text))?.work_dir) : null;
+function runtimeSidecar(sessionFile: string): string {
+  return sessionFile.replace(/\.jsonl$/u, ".runtime.json");
 }
 
-function qwenRecordFromCandidate(
-  candidate: QwenCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
-  const window = readJsonlWindow(candidate.filePath, candidate.size);
-  const head = window.head;
-  const tail = window.tail;
-  const everything = window.all ?? [...head, ...tail];
-
-  // The folder slug is not reversible, so the records' own `cwd` is the truth.
-  const recordCwd = [...tail].reverse().map((record) => asString(record.cwd)).find(Boolean)
-    ?? head.map((record) => asString(record.cwd)).find(Boolean)
-    ?? runtimeWorkDir(candidate.filePath);
-  const cwd = normalizeProviderCwd(recordCwd);
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
-
-  // ADE's own ACP chats never write `attribution_snapshot` (the interactive TUI
-  // always does) and open with the ADE guidance block. Those belong to ADE's
-  // chat list, not to the importer.
-  const hasAttribution = head.some((record) => systemSubtype(record) === "attribution_snapshot");
-  const firstPrompt = head.find(isQwenPromptRecord);
-  if (!includeAdeOwned && !hasAttribution && startsWithAdeGuidance(qwenPartsText(asRecord(firstPrompt?.message)))) return null;
-
-  const summary = summarizeNeutralRecords("qwen", {
-    head: compact(head.map(neutralQwenRecord)),
-    tail: compact(tail.map(neutralQwenRecord)),
-    all: window.all ? compact(window.all.map(neutralQwenRecord)) : null,
-  });
-  if (!summary.hasPrompt) return null;
-
-  const customTitle = everything
-    .filter((record) => systemSubtype(record) === "custom_title")
-    .map((record) => asString(asRecord(record.systemPayload)?.customTitle))
-    .filter(Boolean)
-    .at(-1);
-  const model = everything
-    .map((record) => (
+const readQwenSession = createSessionReader({
+  provider: "qwen",
+  turns: (records) => compact(records.map(neutralQwenRecord)),
+  sidecars: (file) => [runtimeSidecar(file.filePath)],
+  describe: (file, { head, tail, records, openingPrompt }) => {
+    const lastOf = (read: (record: Record<string, unknown>) => string | null) => compact(records.map(read)).at(-1) ?? null;
+    const recordCwd = (record: Record<string, unknown>) => asString(record.cwd);
+    const model = lastOf((record) => (
       systemSubtype(record) === "session_model"
         ? asString(asRecord(record.systemPayload)?.modelId)
         : record.type === "assistant" ? asString(record.model) : null
-    ))
-    .filter((value): value is string => Boolean(value))
-    .at(-1);
-  const lastAt = [...tail].reverse().map((record) => asEpochMs(record.timestamp)).find((value) => value != null);
-
-  return acpDiscoveryRecord({
-    provider: "qwen",
-    id: asString(head[0]?.sessionId) ?? candidate.id,
-    cwd,
-    title: cleanSessionTitle(customTitle),
-    preview: summary.preview,
-    messages: summary.messages,
-    createdAt: head.map((record) => asEpochMs(record.timestamp)).find((value) => value != null) ?? null,
-    updatedAt: Math.max(lastAt ?? 0, candidate.mtimeMs) || null,
-    messageCount: summary.messageCount,
-    launch: model ? { model } : null,
-    filePath: candidate.filePath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-}
+    ));
+    return {
+      id: asString(head[0]?.sessionId),
+      cwd: compact(tail.map(recordCwd)).at(-1)
+        ?? compact(head.map(recordCwd))[0]
+        ?? asString(readSmallJson(runtimeSidecar(file.filePath))?.work_dir),
+      title: cleanSessionTitle(lastOf((record) => (
+        systemSubtype(record) === "custom_title" ? asString(asRecord(record.systemPayload)?.customTitle) : null
+      ))),
+      createdAt: compact(head.map((record) => asEpochMs(record.timestamp)))[0],
+      updatedAt: compact(tail.map((record) => asEpochMs(record.timestamp))).at(-1),
+      launch: model ? { model } : null,
+      ownChat: startsWithAdeGuidance(openingPrompt)
+        && !head.some((record) => systemSubtype(record) === "attribution_snapshot"),
+    };
+  },
+});
 
 /** Lists Qwen sessions from the provider's own on-disk store. */
 export async function discoverQwenSessions(
@@ -199,6 +156,7 @@ export async function discoverQwenSessions(
     candidates: listQwenCandidates(projectsDir, args.scopeRoots, lookupId),
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
-    read: (candidate) => qwenRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true),
+    scanStats: args.scanStats,
+    read: (candidate) => readQwenSession(candidate, args),
   });
 }

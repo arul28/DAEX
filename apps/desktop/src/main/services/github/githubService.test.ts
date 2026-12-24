@@ -1139,6 +1139,22 @@ describe("githubService.apiRequest", () => {
       .toBe("Bearer gho_cli_token");
   });
 
+  it("retries an unanswered GitHub GET once under the same deadline and never retries a write or TLS failure", async () => {
+    const service = makeService();
+    const request = (method: "GET" | "PUT") => service.apiRequest({ method, path: "/repos/example/project/pulls/1", token: "test" });
+    const reset = new TypeError("fetch failed", { cause: Object.assign(new Error(), { code: "ECONNRESET" }) });
+    mockFetch.mockRejectedValueOnce(reset).mockResolvedValueOnce(jsonResponse(200, { number: 1 }));
+    await expect(request("GET")).resolves.toMatchObject({ data: { number: 1 } });
+    expect(mockFetch.mock.calls[1]?.[1]?.signal).toBe(mockFetch.mock.calls[0]?.[1]?.signal);
+    mockFetch.mockRejectedValueOnce(reset);
+    await expect(request("PUT")).rejects.toThrow();
+    mockFetch.mockRejectedValueOnce(Object.assign(new Error("TLS failure"), { code: "CERT_HAS_EXPIRED" }));
+    await expect(request("GET")).rejects.toThrow();
+    mockFetch.mockRejectedValue(reset);
+    await expect(request("GET")).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(6);
+  });
+
   it("keeps conditional response data isolated by credential", async () => {
     // A credential with no ETag of its own may send another's: GitHub answers
     // 304 only when this credential's own body would be the same. Any other
@@ -2785,16 +2801,29 @@ describe("githubService.publishCurrentProject", () => {
     process.env.GITHUB_TOKEN = "ghp_env_token";
   });
 
-  it("returns state=pushed when HEAD exists, after creating the repo and pushing", async () => {
-    runGitMock
-      // get-url origin: no remote yet
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "fatal: No such remote 'origin'" })
-      // remote add origin: ok
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
-      // rev-parse HEAD: ok (commit exists)
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "abc123\n", stderr: "" })
-      // push -u origin HEAD: ok
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+  function localPublishGit(options: { nonempty?: boolean; empty?: boolean; pushError?: string; addError?: string } = {}) {
+    let pushed = false;
+    const refs = options.empty ? "" : ["heads/main", "heads/topic", "tags/v1"]
+      .map((ref, index) => `${String(index + 1).repeat(40)} refs/${ref}\n`).join("");
+    runGitMock.mockImplementation(async (args: string[]) => {
+      const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+      const fail = (stderr: string) => ({ exitCode: 1, stdout: "", stderr });
+      if (args[0] === "remote" && args[1] === "get-url") return fail("No such remote");
+      if (args[0] === "remote" && args[1] === "add") return options.addError ? fail(options.addError) : ok();
+      if (args[0] === "for-each-ref") return ok(args.includes("refs/heads") ? refs : "");
+      if (args[0] === "update-ref") return ok();
+      if (args[0] === "push") {
+        pushed = !options.pushError;
+        return options.pushError ? fail(options.pushError) : ok();
+      }
+      if (args[0] === "status" || args[0] === "rev-list") return ok();
+      if (args[0] === "ls-remote") return ok(pushed || options.nonempty ? refs : "");
+      throw new Error(`Unexpected git command: ${args.join(" ")}`);
+    });
+  }
+
+  it("publishes branches and tags and verifies them before adding origin", async () => {
+    localPublishGit();
 
 	    mockFetch.mockResolvedValueOnce(
 	      jsonResponse(201, {
@@ -2822,10 +2851,13 @@ describe("githubService.publishCurrentProject", () => {
 	      isPrivate: true,
 	    });
 	    const gitCalls = runGitMock.mock.calls.map((c) => c[0]);
-	    expect(gitCalls[0]).toEqual(["remote", "get-url", "origin"]);
-	    expect(gitCalls[1]).toEqual(["remote", "add", "origin", "https://github.com/alice/proj.git"]);
-	    expect(gitCalls[2]).toEqual(["rev-parse", "--verify", "HEAD"]);
-	    expect(gitCalls[3]).toEqual(["push", "-u", "origin", "HEAD"]);
+    const push = gitCalls.find((args) => args[0] === "push");
+    expect(push).toContainEqual(expect.stringMatching(/:refs\/heads\/main$/));
+    expect(push).toContainEqual(expect.stringMatching(/:refs\/tags\/v1$/));
+    expect(push.join(" ")).not.toContain("refs/daex/save");
+    const verify = gitCalls.findIndex((args, index) => index > gitCalls.indexOf(push) && args[0] === "ls-remote");
+    expect(verify).toBeGreaterThan(-1);
+    expect(gitCalls.findIndex((args) => args[0] === "remote" && args[1] === "add")).toBeGreaterThan(verify);
 	  });
 
   // `/user/repos` creates under the token's own account, so a wrong route
@@ -2836,11 +2868,8 @@ describe("githubService.publishCurrentProject", () => {
     { label: "the signed-in login", owner: "Alice", login: "alice", accountType: null, route: "/user/repos" },
     { label: "an org owner, login lookup failed", owner: "acme-inc", login: null, accountType: "Organization", route: "/orgs/acme-inc/repos" },
   ])("publishes $label through $route", async ({ owner, login, accountType, route }) => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "fatal: No such remote 'origin'" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "abc123\n", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+    localPublishGit();
+
     const repoOwner = owner.toLowerCase();
     mockFetch.mockImplementation((rawUrl: string) => {
       const url = new URL(rawUrl);
@@ -2893,7 +2922,7 @@ describe("githubService.publishCurrentProject", () => {
     { label: "the owner is a user", users: () => Promise.resolve(jsonResponse(200, { login: "bob", type: "User" })) },
     { label: "the owner lookup fails too", users: () => Promise.reject(new TypeError("fetch failed")) },
   ])("creates nothing and asks for a retry when the login can't be read and $label", async ({ users }) => {
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     mockFetch.mockImplementation((rawUrl: string) => {
       const url = new URL(rawUrl);
       if (url.pathname === "/user") return Promise.reject(new TypeError("fetch failed"));
@@ -2934,7 +2963,7 @@ describe("githubService.publishCurrentProject", () => {
         private: true,
       }));
     });
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     const service = makeService({
       ghAuthTokenProvider: () => ({ token: "gho_cli_token", ghCliPath: "/opt/homebrew/bin/gh", ghAuthError: null }),
     });
@@ -2950,10 +2979,7 @@ describe("githubService.publishCurrentProject", () => {
   });
 
   it("returns state=remote_added when the project has no commits yet", async () => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }) // get-url origin
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }) // remote add
-      .mockResolvedValueOnce({ exitCode: 128, stdout: "", stderr: "fatal: Needed a single revision" }); // rev-parse HEAD fails
+    localPublishGit({ empty: true });
 
 	    mockFetch.mockResolvedValueOnce(
 	      jsonResponse(201, {
@@ -3021,14 +3047,7 @@ describe("githubService.publishCurrentProject", () => {
   });
 
   it("surfaces a clear error when the push step fails", async () => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "abc\n", stderr: "" })
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "Authentication failed" })
-      // git's own sign-in failed, so the push is retried with ADE's token; that fails too
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "Authentication failed" })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // best-effort remote remove
+    localPublishGit({ pushError: "Authentication failed" });
 
     mockFetch.mockResolvedValueOnce(
       jsonResponse(201, {
@@ -3044,13 +3063,8 @@ describe("githubService.publishCurrentProject", () => {
     ).rejects.toThrow(/authentication failed/i);
   });
 
-  it("removes the local origin when push fails so retry isn't blocked by remote_already_exists", async () => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }) // get-url origin
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }) // remote add origin
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "abc\n", stderr: "" }) // rev-parse HEAD
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "fatal: auth" }) // push fails
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // remote remove origin
+  it("leaves origin unset when push fails", async () => {
+    localPublishGit({ pushError: "fatal: auth" });
 
     mockFetch.mockResolvedValueOnce(
       jsonResponse(201, {
@@ -3065,15 +3079,11 @@ describe("githubService.publishCurrentProject", () => {
       makeService().publishCurrentProject({ name: "proj", isPrivate: true }),
     ).rejects.toThrow();
 
-    const gitCalls = runGitMock.mock.calls.map((c) => c[0]);
-    expect(gitCalls).toContainEqual(["remote", "remove", "origin"]);
+    expect(runGitMock.mock.calls.some(([args]) => args[0] === "remote" && args[1] === "add")).toBe(false);
   });
 
-  it("removes the local origin when remote add fails after createRepository succeeded", async () => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }) // get-url origin
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "fatal: cannot lock" }) // remote add fails
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // remote remove origin
+  it("does not remove a concurrent origin when remote add fails", async () => {
+    localPublishGit({ addError: "fatal: cannot lock" });
 
     mockFetch.mockResolvedValueOnce(
       jsonResponse(201, {
@@ -3086,18 +3096,14 @@ describe("githubService.publishCurrentProject", () => {
 
     await expect(
       makeService().publishCurrentProject({ name: "proj", isPrivate: true }),
-    ).rejects.toThrow(/Failed to add origin remote/);
+    ).rejects.toThrow(/Could not update origin/);
 
     const gitCalls = runGitMock.mock.calls.map((c) => c[0]);
-    expect(gitCalls).toContainEqual(["remote", "remove", "origin"]);
+    expect(gitCalls).not.toContainEqual(["remote", "remove", "origin"]);
   });
 
   it("recovers from 'name already exists' by reusing an empty existing repo", async () => {
-    runGitMock
-      .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }) // get-url origin
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }) // remote add origin
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "abc\n", stderr: "" }) // rev-parse HEAD
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" }); // push
+    localPublishGit();
 
     // 1) createRepository → 422 already exists
     mockFetch.mockResolvedValueOnce(
@@ -3142,10 +3148,10 @@ describe("githubService.publishCurrentProject", () => {
   // with commits isn't a leftover, and pushing a private project into a public
   // one publishes it.
   it.each([
-    { label: "the existing repo has commits", size: 1234, existingPrivate: true },
+    { label: "the existing repo has commits despite a rounded size of zero", size: 0, existingPrivate: true },
     { label: "the empty existing repo is public and the request is private", size: 0, existingPrivate: false },
   ])("throws repo_name_taken without touching origin when $label", async ({ size, existingPrivate }) => {
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    localPublishGit({ nonempty: existingPrivate });
 
     mockFetch.mockResolvedValueOnce(
       jsonResponse(422, {
@@ -3172,7 +3178,7 @@ describe("githubService.publishCurrentProject", () => {
     }
     expect(caught).toBeInstanceOf(Error);
     expect(caught.code).toBe("repo_name_taken");
-    expect(runGitMock.mock.calls.map((c) => c[0])).toEqual([["remote", "get-url", "origin"]]);
+    expect(runGitMock.mock.calls.some(([args]) => args[0] === "push" || args[1] === "add")).toBe(false);
   });
 });
 
@@ -3332,7 +3338,7 @@ describe("githubService.getAppInstallationStatus", () => {
       credentialStore,
       getAccountAccessToken: async () => "clerk-account-token",
       getAccountUserId: () => "user_1",
-      getAccountDirectoryBaseUrl: () => null,
+      getAccountDirectoryBaseUrl: () => "https://directory.example",
     });
     const relayBearers = () => mockFetch.mock.calls
       .filter(([input]) => String(input).endsWith("/status"))
@@ -3352,6 +3358,7 @@ describe("githubService.getAppInstallationStatus", () => {
 
   it("keeps supporting legacy project-token relay installation checks", async () => {
     process.env.ADE_GITHUB_TOKEN = "ghp_user_token";
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: true,
       state: "configured",
@@ -3362,7 +3369,8 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
+        // Only the environment names the relay.
+        if (ref === "automations.githubRelay.apiBaseUrl") return "https://project.example/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;
@@ -3392,6 +3400,7 @@ describe("githubService.getAppInstallationStatus", () => {
   });
 
   it("asks the legacy relay for a live GitHub App status refresh when forced", async () => {
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: false,
       state: "not_installed",
@@ -3399,7 +3408,6 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;

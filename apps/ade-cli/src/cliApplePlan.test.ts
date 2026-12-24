@@ -27,8 +27,19 @@ describe("cliApplePlan", () => {
       "apple",
       "plan",
       "preview",
+      "--target",
+      "cloud",
       "--ask",
     ]);
+    const command = ["apple", "plan", "test", "--machine", "Mac Studio"];
+    expect(isApplePlanCommand(command)).toBe(true);
+    const local = extractMachineTargeting(parseCliArgs(stripApplePlanMachineFlags(command)));
+    expect(local.options.machine).toBeFalsy();
+    const plan = buildCliPlan(local.command, local.options);
+    if (plan.kind !== "execute") throw new Error("Expected a local plan action");
+    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
+    expect(() => plan.exitCodeFromResult?.({ result: { planId: "legacy", mode: "auto" } })).toThrow(/did not confirm/);
+    expect(plan.exitCodeFromResult?.({ result: { planId: "current", targetPreference: "Mac Studio" } })).toBe(0);
     expect(extractApplePlanSubArgs(["--lane", "lane-1", "plan", "test", "--ask"])).toEqual([
       "--lane",
       "lane-1",
@@ -46,9 +57,10 @@ describe("cliApplePlan", () => {
       planId: "ap_1234",
       timeoutMs: null,
       change: false,
+      why: null,
       help: false,
     });
-    expect(parseApplePlanArgs(["preview", "--ask", "--change"]).change).toBe(true);
+    expect(parseApplePlanArgs(["preview", "--ask", "--change", "--why", "Check sign-in"])).toMatchObject({ change: true, why: "Check sign-in" });
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
   });
@@ -61,7 +73,12 @@ describe("Apple plan execution contracts", () => {
     try {
       const native = path.join(dir, "native", "Demo.xcodeproj");
       fs.mkdirSync(native, { recursive: true });
-      fs.writeFileSync(path.join(native, "project.pbxproj"), 'productType = "com.apple.product-type.bundle.ui-testing"; SDKROOT = iphoneos;');
+      fs.writeFileSync(path.join(native, "project.pbxproj"), `{ objects = {
+        APP = { isa = PBXNativeTarget; name = Demo; productType = "com.apple.product-type.application"; buildConfigurationList = LIST; };
+        TESTS = { isa = PBXNativeTarget; name = DemoUITests; productType = "com.apple.product-type.bundle.ui-testing"; buildConfigurationList = LIST; };
+        LIST = { isa = XCConfigurationList; buildConfigurations = (RELEASE); };
+        RELEASE = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; }; };
+      }; }`);
       fs.mkdirSync(path.join(dir, "mobile"));
       fs.writeFileSync(path.join(dir, "mobile", "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
       const seen = new Set<string>();

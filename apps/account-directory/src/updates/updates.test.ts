@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { eraseAccountData } from "../accountErasure";
 import { handleClientMinimumRequest } from "../clientMinimum";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../directory";
@@ -14,15 +14,16 @@ import {
   startCloudUpdate,
   UPDATE_BOOT_REPORT_MS,
 } from "../cloud/updates";
+import { CloudProviderError } from "../cloud/provider";
 import { closedComputerStatements, type CloudEnv, type ComputerRow } from "../cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwks";
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
-import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
+import { handleUpdatesRequest, type UpdatesEnv, type UpdatesRequestOptions } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
-import { setAccountUpdateTrack } from "./rolloutRings";
+import { promoteRing, setAccountUpdateTrack } from "./rolloutRings";
 import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
@@ -81,12 +82,12 @@ function makeHarness() {
   async function anon(
     method: "GET",
     path: string,
-    options: { fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null>; upstreamCache?: UpstreamFeedCache } = {},
+    options: Pick<UpdatesRequestOptions, "fetchUpstream" | "upstreamCache" | "onFailure"> = {},
   ) {
     return handleUpdatesRequest(
       new Request(`https://account.ade-app.dev${path}`, { method }),
       env,
-      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream, upstreamCache: options.upstreamCache }),
+      daexUpdatesOptions(env, { now: NOW, ...options }),
     );
   }
 
@@ -375,7 +376,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
   it("keeps the public GitHub feed through a 429 without ever serving a revoked build from it", async () => {
     const h = makeHarness();
     let clock = NOW;
-    const upstreamCache = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const upstreamCache = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     const answers: Array<UpstreamFetchResult | null> = [
       { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip\n" },
       { status: 429, body: "rate limited", retryAfterS: 120 },
@@ -403,7 +404,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await manifest.json()).toMatchObject({ revoked: true, targetVersion: null, manifestYml: null });
 
     // No copy at all: a 429 is busy with a Retry-After, never a 502, and the rest skips GitHub.
-    const empty = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const empty = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     let limitedAsks = 0;
     const limited = async () => {
       limitedAsks += 1;
@@ -418,9 +419,51 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     }
     expect(limitedAsks).toBe(1);
 
+    // GitHub 403 rate-limit responses (x-ratelimit-remaining: 0 / retry-after) also emit 503 busy, not 502.
+    const empty403 = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
+    let rateLimited403Asks = 0;
+    const rateLimited403 = async () => {
+      rateLimited403Asks += 1;
+      return { status: 403, body: "API rate limit exceeded", retryAfterS: 90, rateLimited: true };
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const busy = await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+        fetchUpstream: rateLimited403,
+        upstreamCache: empty403,
+      });
+      expect(busy.status).toBe(503);
+      expect(busy.headers.get("retry-after")).toBe("90");
+      expect(((await busy.json()) as { error: { code: string } }).error.code).toBe("upstream_busy");
+    }
+    expect(rateLimited403Asks).toBe(1);
+
+    // A new isolate in the same colo honors that 429's rest without asking GitHub, and a
+    // 429 after it is reported once an hour for the colo, not once per isolate.
+    const kept = new Map<string, Response>();
+    const colo = {
+      match: async (key: string) => kept.get(key)?.clone(),
+      put: async (key: string, response: Response) => { kept.set(key, response); },
+    } as unknown as Cache;
+    const reported: string[] = [];
+    limitedAsks = 0;
+    const feedFromNewIsolate = async () => (await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+      fetchUpstream: limited,
+      upstreamCache: createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => colo, db: null }),
+      onFailure: (event) => { reported.push(event); },
+    })).status;
+    expect([await feedFromNewIsolate(), await feedFromNewIsolate()]).toEqual([503, 503]);
+    expect(limitedAsks).toBe(1);
+    clock += 120_001;
+    expect(await feedFromNewIsolate()).toBe(503);
+    expect(limitedAsks).toBe(2);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
+    clock += 60 * 60_000;
+    expect(await feedFromNewIsolate()).toBe(503);
+    expect(reported).toHaveLength(2);
+
     // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
     // later 429 still answers with the good copy, never the 404.
-    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: null });
     const missingAnswers: UpstreamFetchResult[] = [
       { status: 200, body: "version: 1.2.143-beta.1\npath: DAEX-1.2.143-beta.1.zip\n" },
       { status: 404, body: "not found" },
@@ -441,6 +484,129 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(afterMiss.status).toBe(200);
     expect(afterMiss.headers.get("x-daex-update-version")).toBe("1.2.143-beta.1");
     expect(missingAsks).toBe(3);
+  });
+
+  it("persists public upstream copies, 429 rest, 1h report dedupe, and refresh lease in D1 across fresh isolates without Cache API", async () => {
+    const h = makeHarness();
+    let clock = NOW;
+    const newIsolate = () => createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+
+    let asks = 0;
+    let releaseSlowRefresh: (() => void) | null = null;
+    let slowRefreshStarted!: () => void;
+    const waitSlowStarted = new Promise<void>((resolve) => { slowRefreshStarted = resolve; });
+    const answers: Array<() => Promise<UpstreamFetchResult>> = [
+      async () => ({ status: 200, body: "version: 1.2.160-beta.1\npath: DAEX-1.2.160-beta.1.zip\n" }),
+      // Slow refresh holding the D1 lease: a concurrent isolate must serve the stale good copy without asking GitHub.
+      () => new Promise<UpstreamFetchResult>((resolve) => {
+        slowRefreshStarted();
+        releaseSlowRefresh = () => resolve({ status: 429, body: "rate limited", retryAfterS: 120 });
+      }),
+    ];
+    const fetchUpstream = async () => {
+      asks += 1;
+      return (answers.shift() ?? (async () => ({ status: 429, body: "", retryAfterS: 120 })))();
+    };
+
+    // Isolate 1 fetches 200 and writes to D1; fresh Isolate 2 serves from D1 with zero GitHub calls.
+    const first = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([first.status, first.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 1]);
+    const second = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([second.status, second.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 1]);
+
+    // After fresh TTL expires: Isolate 3 acquires the D1 refresh lease; concurrent Isolate 4 serves stale without hitting GitHub.
+    clock += UPSTREAM_FRESH_MS + 1;
+    const slow = h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    await waitSlowStarted;
+    const concurrent = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([concurrent.status, concurrent.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 2]);
+
+    // Slow refresh receives 429: serves stale good copy and persists global 429 rest in D1.
+    releaseSlowRefresh!();
+    const after429 = await slow;
+    expect([after429.status, after429.headers.get("x-daex-update-version")]).toEqual([200, "1.2.160-beta.1"]);
+
+    // Fresh Isolate 5 honors the D1 rest window and serves stale with zero GitHub calls.
+    clock += 10_000;
+    const resting = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() });
+    expect([resting.status, resting.headers.get("x-daex-update-version"), asks]).toEqual([200, "1.2.160-beta.1", 2]);
+
+    // Overlapping refresh race: two isolates read the same stale row; the first hits 429 and releases its lease,
+    // and the second must see rest_until_ms in the guarded lease update and never hit GitHub during Retry-After.
+    clock += 130_000;
+    let releaseSecondLease!: () => void;
+    const secondLeaseGate = new Promise<void>((resolve) => { releaseSecondLease = resolve; });
+    let secondReachedLease!: () => void;
+    const waitSecondAtLease = new Promise<void>((resolve) => { secondReachedLease = resolve; });
+    const delayedLeaseDb = new Proxy(h.DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!sql.includes("set refresh_lease_until_ms = ?")) return stmt;
+            return new Proxy(stmt, {
+              get(sTarget, sProp, sReceiver) {
+                if (sProp === "bind") {
+                  return (...args: unknown[]) => {
+                    const bound = sTarget.bind(...args);
+                    return new Proxy(bound, {
+                      get(bTarget, bProp, bReceiver) {
+                        if (bProp === "run") {
+                          return async () => {
+                            secondReachedLease();
+                            await secondLeaseGate;
+                            return bTarget.run();
+                          };
+                        }
+                        return Reflect.get(bTarget, bProp, bReceiver);
+                      },
+                    });
+                  };
+                }
+                return Reflect.get(sTarget, sProp, sReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const cachedUrl = String(h.rows("select url from upstream_feed_cache limit 1")[0]?.url ?? "");
+    expect(cachedUrl).toContain("latest-mac.yml");
+    const secondIso = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null, db: delayedLeaseDb });
+    const secondRead = secondIso.read(cachedUrl, fetchUpstream);
+    await waitSecondAtLease;
+    // Isolate A runs to completion, gets 429, saves rest_until_ms, and releases its lease before Isolate B runs the lease UPDATE.
+    const firstIso = newIsolate();
+    const first429 = await firstIso.read(cachedUrl, fetchUpstream, undefined, h.DB);
+    expect([first429?.kind, asks]).toEqual(["answer", 3]);
+    releaseSecondLease();
+    const secondRes = await secondRead;
+    expect([secondRes?.kind, asks]).toEqual(["answer", 3]);
+
+    // Instant kill switch revokes the D1-cached version immediately.
+    expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.160-beta.1", reason: "bad build" })).status).toBe(200);
+    expect((await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache: newIsolate() })).status).toBe(410);
+
+    // Cold-start 429 (no good copy): D1 enforces rest and 1-hour Sentry dedupe across fresh isolates without Cache API.
+    let coldAsks = 0;
+    const reported: string[] = [];
+    const coldFeed = async () => (await h.anon("GET", "/updates/feed/stable/latest-mac.yml", {
+      fetchUpstream: async () => { coldAsks += 1; return { status: 429, body: "", retryAfterS: 120 }; },
+      upstreamCache: newIsolate(),
+      onFailure: (event) => { reported.push(event); },
+    })).status;
+    expect([await coldFeed(), await coldFeed()]).toEqual([503, 503]);
+    expect(coldAsks).toBe(1);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
+    clock += 120_001;
+    expect(await coldFeed()).toBe(503);
+    expect(coldAsks).toBe(2);
+    expect(reported).toEqual(["updates.upstream_feed_status"]);
+    clock += 60 * 60_000;
+    expect(await coldFeed()).toBe(503);
+    expect(coldAsks).toBe(3);
+    expect(reported).toHaveLength(2);
   });
 
   it("keeps only settled public releases: overlapping reads never share one, and a late failure never wipes a newer answer", async () => {
@@ -593,7 +759,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await daexApp.text()).toContain("version: 1.2.148");
   });
 
-  it("sync-auto-ring moves only auto-marked non-default rings forward, pins and offer together, keeping the marks", async () => {
+  it("sync-auto-ring moves only auto-marked rings forward, pins and offer together, keeping the marks", async () => {
     const h = makeHarness();
     const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
     const offer = (version: string, seq: number) => ({
@@ -629,8 +795,11 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     })).status).toBe(200);
     const before = { default: rows("default"), friends: rows("friends") };
 
-    // default is refused outright; friends has no auto mark, so nothing moves.
-    expect((await sync("default", "1.2.145-beta.1", 1002145001)).status).toBe(400);
+    // Stable's default has no pin, beta's default and friends have no auto mark: nothing moves.
+    expect(await (await h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "stable", ringName: "default", targetVersion: "1.2.145", platforms: platforms("1.2.145"), layerOffer: offer("1.2.145", 1002145000),
+    })).json()).toMatchObject({ pinned: [], changed: [] });
+    expect(await (await sync("default", "1.2.145-beta.1", 1002145001)).json()).toMatchObject({ pinned: [], changed: [] });
     const friends = (await (await sync("friends", "1.2.145-beta.1", 1002145001)).json()) as { pinned: unknown[]; changed: unknown[] };
     expect(friends).toMatchObject({ pinned: [], changed: [] });
 
@@ -678,7 +847,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect({ default: rows("default"), friends: rows("friends") }).toEqual(before);
   });
 
-  it("promote-ring carries founder's layer offer onto friends only when friends opts in, and never onto default", async () => {
+  it("promote-ring carries founder's layer offer onto friends only when friends opts in", async () => {
     const h = makeHarness();
     const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
     const offer = (version: string, seq: number) => ({
@@ -733,15 +902,33 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const managed = (await (await h.authed(FRIEND, "GET", "/updates/manifest?track=beta&platform=darwin")).json()) as { layerOffer: { version: string } | null };
     expect(managed.layerOffer?.version).toBe("1.2.172-beta.1");
 
-    // friends -> default never copies an offer or a mark, and asking for one is refused.
-    expect((await promote("friends", "default", { includeLayerOffers: true })).status).toBe(400);
+    // Beta's default not opted in: the full update only, no offer or mark.
     expect((await promote("friends", "default")).status).toBe(200);
-    expect(h.rows("select target_version, json_extract(layer_offer_json, '$.version') as offer, auto_layer_offer from update_rings where track = 'beta' and ring_name = 'default'")
-      .map((row) => [row.target_version, row.offer, row.auto_layer_offer]))
-      .toEqual([["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+    const defaultRows = () => h.rows("select target_version, json_extract(layer_offer_json, '$.version') as offer, auto_layer_offer from update_rings where track = 'beta' and ring_name = 'default' order by platform")
+      .map((row) => [row.target_version, row.offer, row.auto_layer_offer]);
+    expect(defaultRows()).toEqual([["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+    // Opted in (--include-layers --auto): beta's default takes the offer like any ring.
+    expect((await promote("friends", "default", { includeLayerOffers: true, autoLayerOffer: true, platforms: ["darwin"] })).status).toBe(200);
+    expect(defaultRows()).toEqual([["1.2.172-beta.1", "1.2.172-beta.1", 1], ["1.2.172-beta.1", null, 0], ["1.2.172-beta.1", null, 0]]);
+
+    // An automatic promotion never moves a pin back that the release pipeline
+    // moved between its read and its write: the pin keeps the newer build.
+    expect((await pinWithOffer("founder", "1.2.173-beta.1", 1002173001)).status).toBe(200);
+    const racingDb = {
+      prepare: (sql: string) => h.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        h.exec("update update_rings set target_version = '1.2.174-beta.1' where track = 'beta' and ring_name = 'default' and platform = 'darwin'");
+        return h.DB.batch(statements);
+      },
+    } as unknown as D1Database;
+    const raced = await promoteRing(racingDb, {
+      track: "beta", fromRing: "founder", toRing: "default", expectedVersion: "1.2.173-beta.1", refuseIfHalted: true, now: NOW,
+    });
+    expect(raced.ok).toBe(true);
+    expect(defaultRows()).toEqual([["1.2.174-beta.1", "1.2.172-beta.1", 1], ["1.2.173-beta.1", null, 0], ["1.2.173-beta.1", null, 0]]);
   });
 
-  it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {
+  it("offers a signed layer only to an explicitly pinned ring, and halts, revocations and an unoffered default never get one", async () => {
     const h = makeHarness();
     const offer = (version: string, seq: number) => ({
       releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json`,
@@ -771,14 +958,15 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect((await shellPin("founder")).status).toBe(200);
     expect((await shellPin("default")).status).toBe(200);
 
-    // default never gets a layer offer, through either admin route; a ring with no pin is refused too.
+    // A ring with no pin is refused an offer; stable default takes one but serves nobody at its default 0%.
     expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
-      track: "beta", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+      track: "stable", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
     })).status).toBe(400);
     expect((await h.admin("POST", "/updates/admin/pin-release", {
-      track: "beta", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
+      track: "stable", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
       manifestYml: "version: 1.2.144-beta.5\n", layerOffer: offer("1.2.145-beta.1", 1002145001),
-    })).status).toBe(400);
+    })).status).toBe(200);
+    expect(((await (await h.authed(REGULAR, "GET", "/updates/manifest?track=stable&platform=darwin")).json()) as { layerOffer: unknown }).layerOffer).toBeNull();
     expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
       track: "beta", ringName: "friends", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
     })).status).toBe(400);
@@ -1197,6 +1385,50 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
     ]);
     expect(computer2.update_error).toBe(ROLLBACK_BLOCKED_DB_COMPAT);
   });
+
+  it("skips in-flight or fresh wake-updates and reconciles invalid_request/524 via getInstance without firing failure", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    h.exec("insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at) values (?, 'paid', 100000, ?, ?, ?, ?)", FOUNDER, NOW - 86_400_000, NOW + 86_400_000, NOW - 86_400_000, NOW);
+    const base = { user_id: FOUNDER, status: "sleeping", awake_since: null, update_state: "updating", update_reason: "wake" } as const;
+    const inFlight = seedCloudComputer(h, { ...base, instance_id: "inst-inflight", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+    h.exec("insert into cloud_computer_update_meta (instance_id, in_flight_started_at, updated_at) values (?, ?, ?)", inFlight.instance_id, NOW - 90_000, NOW - 90_000);
+    const abandoned = seedCloudComputer(h, { ...base, instance_id: "inst-abandoned", status_changed_at: NOW - 5 * 60_000, update_started_at: NOW - 5 * 60_000 });
+    h.exec("insert into cloud_computer_update_meta (instance_id, in_flight_started_at, updated_at) values (?, ?, ?)", abandoned.instance_id, NOW - 5 * 60_000, NOW - 5 * 60_000);
+    const inGrace = seedCloudComputer(h, { ...base, instance_id: "inst-grace", status_changed_at: NOW - 30_000, update_started_at: NOW - 90_000 });
+    const raced = seedCloudComputer(h, { ...base, instance_id: "inst-raced", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+    const timedOut524 = seedCloudComputer(h, { ...base, instance_id: "inst-524", status_changed_at: NOW - 90_000, update_started_at: NOW - 90_000 });
+
+    const starts: string[] = [];
+    const gets: string[] = [];
+    const provider = {
+      updateInstance: async () => "running",
+      startInstance: async (id: string) => {
+        starts.push(id);
+        if (id === abandoned.instance_id) return "waking";
+        if (id === raced.instance_id) throw new CloudProviderError("Instance is already running", "invalid_request", 400);
+        throw new CloudProviderError("Origin timeout", "http_524", 524);
+      },
+      getInstance: async (id: string) => {
+        gets.push(id);
+        const status = id === abandoned.instance_id ? "sleeping" : id === raced.instance_id ? "running" : "waking";
+        return { id, status } as Awaited<ReturnType<NonNullable<Parameters<typeof runCloudAutoUpdates>[1]["getInstance"]>>>;
+      },
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await runCloudAutoUpdates(cloudEnv, provider, [inFlight, abandoned, inGrace, raced, timedOut524], NOW);
+    } finally {
+      const failedLogs = errors.mock.calls.map((args) => args.join(" ")).filter((line) => line.includes("cloud.wake_update_cron_start_failed"));
+      errors.mockRestore();
+      expect(failedLogs).toEqual([]);
+    }
+    expect(starts).toEqual([abandoned.instance_id, raced.instance_id, timedOut524.instance_id]);
+    expect(gets).toEqual([abandoned.instance_id, raced.instance_id, timedOut524.instance_id]);
+    expect(h.rows("select in_flight_started_at from cloud_computer_update_meta where instance_id = ?", abandoned.instance_id)).toEqual([{ in_flight_started_at: null }]);
+    const rows = Object.fromEntries(h.rows("select instance_id, status from cloud_computers").map((r) => [r.instance_id, r.status]));
+    expect(rows).toMatchObject({ "inst-inflight": "sleeping", "inst-abandoned": "waking", "inst-grace": "sleeping", "inst-raced": "running", "inst-524": "waking" });
+  });
 });
 
 describe("Machine heartbeat runningVersion and account erasure", () => {
@@ -1397,7 +1629,184 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect(h.rows("select * from update_health_reports")).toEqual([]);
   });
 
-  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards and never with a layer offer", async () => {
+  it("serves beta's default ring fast layers end to end (fallback, sync, health, auto-brake, halt, clear) while stable default serves none at 0%", async () => {
+    const h = makeHarness();
+    const base = (version: string) => `https://github.com/arul28/DAEX/releases/download/v${version}/`;
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `${base(version)}layer-release.json`,
+      signatureUrl: `${base(version)}layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: "1.2.180-beta.1", shellNativeHash: "c".repeat(64), abiHash: "d".repeat(64) },
+      kind: "desktop_and_brain",
+    });
+    const platforms = (version: string) => ["darwin", "win32"].map((platform) => ({
+      platform, manifestYml: `version: ${version}\npath: ${base(version)}DAEX.bin\n`,
+    }));
+    const manifest = async (userId: string | null, track = "beta") => {
+      const path = `/updates/manifest?track=${track}&platform=darwin`;
+      return (await (await (userId ? h.authed(userId, "GET", path) : h.anon("GET", path))).json()) as {
+        resolvedRing: string; revoked: boolean; layerOffer: { version: string } | null;
+      };
+    };
+    const policy = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/policy?platform=darwin")).json()) as {
+      effectiveTargets: Record<"stable" | "beta", { layerOffer: { version: string } | null }>;
+    };
+    const V1 = "1.2.180-beta.1";
+    const V2 = "1.2.180-beta.2";
+    for (const track of ["beta", "stable"]) {
+      expect((await h.admin("POST", "/updates/admin/pin-release", { track, ringName: "default", targetVersion: V1, platforms: platforms(V1) })).status).toBe(200);
+    }
+    // friends is assigned but pins nothing: it falls back to default. founder pins its own build with no offer.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect((await h.admin("POST", "/updates/admin/pin-release", { track: "beta", ringName: "founder", targetVersion: V1, platforms: platforms(V1) })).status).toBe(200);
+
+    // Stable default holds an offer too, but its layer rollout starts at 0%; beta default's is 100%.
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "stable", ringName: "default", layerOffer: offer(V1, 1002180001),
+    })).status).toBe(200);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "default", layerOffer: offer(V1, 1002180001), auto: true,
+    })).status).toBe(200);
+
+    // Unassigned and falling-back Beta accounts get it on /manifest and /policy; a ring's own
+    // offer-less pin, signed-out callers and stable never do.
+    for (const userId of [REGULAR, FRIEND]) {
+      expect((await manifest(userId)).layerOffer?.version).toBe(V1);
+      expect((await policy(userId)).effectiveTargets).toMatchObject({ beta: { layerOffer: { version: V1 } }, stable: { layerOffer: null } });
+    }
+    expect((await manifest(FOUNDER)).layerOffer).toBeNull();
+    expect((await manifest(null)).layerOffer).toBeNull();
+    expect((await manifest(REGULAR, "stable")).layerOffer).toBeNull();
+
+    // The beta pipeline moves beta default (pins and offer) and leaves stable default alone.
+    const synced = (await (await h.admin("POST", "/updates/admin/sync-auto-ring", {
+      track: "beta", ringName: "default", targetVersion: V2, platforms: platforms(V2), layerOffer: offer(V2, 1002180002),
+    })).json()) as { pinned: Array<{ platform: string }>; changed: Array<{ platform: string }> };
+    expect(synced.pinned.map((p) => p.platform).sort()).toEqual(["darwin", "win32"]);
+    expect(synced.changed.map((c) => c.platform).sort()).toEqual(["darwin", "win32"]);
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+    expect(h.rows("select distinct target_version, json_extract(layer_offer_json, '$.version') as offer from update_rings where track = 'stable'")).toEqual([{ target_version: V1, offer: V1 }]);
+
+    // Default-ring machines' check-ins count in the audience, and two failing accounts brake the
+    // release: the revocation ends the full update and the fast layer together.
+    await h.admin("POST", "/updates/admin/policy", { track: "beta", autoBrakeEnabled: true });
+    registerMachines(h, REGULAR, ["k"]);
+    registerMachines(h, FRIEND, ["k"]);
+    expect((await checkIn(h, REGULAR, "k", {
+      track: "beta", version: V2, platform: "darwin", outcome: "rolled_back", updateKind: "layer_fast", failureReason: "crash_loop", shellVersion: V1,
+    })).status).toBe(200);
+    expect(h.rows("select ring_name, in_audience, update_kind, shell_version from update_health_reports")).toEqual([
+      { ring_name: "default", in_audience: 1, update_kind: "layer_fast", shell_version: V1 },
+    ]);
+    expect(await revocations(h)).toEqual([]);
+    await checkIn(h, FRIEND, "k", { track: "beta", version: V2, platform: "darwin", outcome: "failed", updateKind: "layer_fast" });
+    expect(await revocations(h)).toEqual([expect.objectContaining({ version: V2, platform: "darwin" })]);
+    expect(await manifest(REGULAR)).toMatchObject({ revoked: true, layerOffer: null });
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V2, platform: "darwin" });
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+
+    // One-command kill switches: a beta halt, then clearing the offer (and its auto mark).
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "default", reason: "layer crash" });
+    expect((await manifest(REGULAR)).layerOffer).toBeNull();
+    expect((await policy(FRIEND)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "default" });
+    expect((await manifest(REGULAR)).layerOffer?.version).toBe(V2);
+    await h.admin("POST", "/updates/admin/clear-layer-offer", { track: "beta", ringName: "default", auto: false });
+    expect((await manifest(REGULAR)).layerOffer).toBeNull();
+    expect(h.rows("select max(auto_layer_offer) as auto from update_rings where ring_name = 'default'")).toEqual([{ auto: 0 }]);
+  });
+
+  it("rolls stable default fast layers out by a stable per-account percentage, with 0%, halts and revocations as instant stops", async () => {
+    const h = makeHarness();
+    const V = "1.2.181";
+    const base = `https://github.com/arul28/DAEX/releases/download/v${V}/`;
+    const layerOffer = {
+      releaseUrl: `${base}layer-release.json`, signatureUrl: `${base}layer-release.json.sig`, version: V, tag: `v${V}`, seq: 1002181999,
+      shellCompat: { minShellVersion: "1.2.180", shellNativeHash: "c".repeat(64), abiHash: "d".repeat(64) }, kind: "desktop_and_brain",
+    };
+    const pin = (ringName: string) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "stable", ringName, targetVersion: V, platform: "darwin", manifestYml: `version: ${V}\npath: ${base}DAEX.zip\n`, layerOffer,
+    });
+    const offered = async (userId: string | null) => {
+      const path = "/updates/manifest?track=stable&platform=darwin";
+      const body = (await (await (userId ? h.authed(userId, "GET", path) : h.anon("GET", path))).json()) as { layerOffer: { version: string } | null };
+      return body.layerOffer?.version === V;
+    };
+    const setPercent = (layerRolloutPercent: unknown) => h.admin("POST", "/updates/admin/policy", { track: "stable", layerRolloutPercent });
+    const users = Array.from({ length: 40 }, (_, i) => `user_rollout_${i}`);
+    const servedAt = async (percent: number) => {
+      expect((await setPercent(percent)).status).toBe(200);
+      const served = new Set<string>();
+      for (const userId of users) if (await offered(userId)) served.add(userId);
+      return served;
+    };
+
+    expect((await pin("default")).status).toBe(200);
+    // Defaults: stable 0%, beta 100%; out-of-range values are refused.
+    const policies = (await (await h.admin("GET", "/updates/admin/policy")).json()) as { policies: Array<{ track: string; layerRolloutPercent: number }> };
+    expect(Object.fromEntries(policies.policies.map((p) => [p.track, p.layerRolloutPercent]))).toEqual({ beta: 100, stable: 0 });
+    for (const bad of [101, -1, 12.5, "10"]) expect((await setPercent(bad)).status).toBe(400);
+    for (const userId of users) expect(await offered(userId)).toBe(false);
+
+    // Each step only adds accounts; a repeated read gives the same answer; signed-out callers never get one.
+    const steps = [10, 25, 50, 100];
+    const served: Set<string>[] = [];
+    for (const percent of steps) served.push(await servedAt(percent));
+    for (let i = 1; i < served.length; i += 1) for (const userId of served[i - 1]!) expect(served[i]!.has(userId)).toBe(true);
+    expect(served[3]!.size).toBe(users.length);
+    expect(served[2]!.size).toBeGreaterThan(users.length * 0.25);
+    expect(served[2]!.size).toBeLessThan(users.length * 0.75);
+    expect(await servedAt(50)).toEqual(served[2]);
+    expect(await offered(null)).toBe(false);
+    const inside = [...served[2]!][0]!;
+    const outside = users.find((userId) => !served[2]!.has(userId))!;
+    const stableOffer = async (userId: string) => ((await (await h.authed(userId, "GET", "/updates/policy?platform=darwin")).json()) as {
+      effectiveTargets: { stable: { layerOffer: { version: string } | null } };
+    }).effectiveTargets.stable.layerOffer?.version ?? null;
+    expect(await stableOffer(inside)).toBe(V);
+    expect(await stableOffer(outside)).toBeNull();
+
+    // A named ring falling back to default is gated; one with its own pin is not.
+    await h.admin("POST", "/updates/admin/assign-account", { userId: outside, ringName: "friends" });
+    expect(await offered(outside)).toBe(false);
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect((await pin("founder")).status).toBe(200);
+    expect((await setPercent(0)).status).toBe(200);
+    expect(await offered(FOUNDER)).toBe(true);
+    expect(await offered(inside)).toBe(false);
+
+    // At 100%, a halt or a revocation still ends the offer at once.
+    expect((await setPercent(100)).status).toBe(200);
+    await h.admin("POST", "/updates/admin/halt", { track: "stable", ringName: "default", reason: "hold" });
+    expect(await offered(inside)).toBe(false);
+    await h.admin("POST", "/updates/admin/resume", { track: "stable", ringName: "default" });
+    await h.admin("POST", "/updates/admin/revoke", { version: V, platform: "darwin", reason: "bad layer" });
+    expect(await offered(inside)).toBe(false);
+    await h.admin("POST", "/updates/admin/unrevoke", { version: V, platform: "darwin" });
+    expect(await offered(inside)).toBe(true);
+
+    // Stable default fast-layer check-ins count in the audience and trip the auto-brake like beta's,
+    // even when healthy full updates of the same release (accounts outside the rollout) outnumber them.
+    await h.admin("POST", "/updates/admin/policy", { track: "stable", autoBrakeEnabled: true });
+    const [first, second, ...rest] = users;
+    for (const userId of users) registerMachines(h, userId, ["k"]);
+    for (const userId of rest.slice(0, 20)) {
+      await checkIn(h, userId, "k", { track: "stable", version: V, platform: "darwin", outcome: "healthy", updateKind: "full" });
+    }
+    const fail = { track: "stable", version: V, platform: "darwin", outcome: "rolled_back", updateKind: "layer_fast", failureReason: "crash_loop" };
+    expect((await checkIn(h, first!, "k", fail)).status).toBe(200);
+    expect(h.rows("select ring_name, in_audience from update_health_reports where update_kind = 'layer_fast'")).toEqual([{ ring_name: "default", in_audience: 1 }]);
+    expect(await revocations(h)).toEqual([]);
+    // A full update that later works on that machine keeps its layer failure counted.
+    await checkIn(h, first!, "k", { track: "stable", version: V, platform: "darwin", outcome: "healthy", updateKind: "full" });
+    expect((await checkIn(h, second!, "k", fail)).status).toBe(200);
+    expect(await revocations(h)).toEqual([expect.objectContaining({ version: V, platform: "darwin" })]);
+  });
+
+  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards, and an unmarked default pin gets no layer offer", async () => {
     const h = makeHarness();
     const OLD = "1.2.170-beta.1";
     const NEW = "1.2.171-beta.1";
@@ -1461,7 +1870,7 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
       { target_version: NEW, layer_offer_json: null },
     ]);
 
-    // friends -> default once five friends machines are healthy and six hours have passed; default never gets a layer offer.
+    // friends -> default once five friends machines are healthy and six hours have passed; an unmarked default pin gets no layer offer.
     for (const key of ["fr1", "fr2", "fr3", "fr4", "fr5"]) await checkIn(h, FRIEND, key, { track: "beta", version: NEW, platform: "win32", outcome: "healthy" });
     const second = await runUpdateRolloutCron(h.DB, NOW + 10 * HOUR + 3 * 60_000);
     expect(second.evaluated).toBe(1);

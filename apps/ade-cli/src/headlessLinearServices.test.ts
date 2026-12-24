@@ -4,11 +4,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { ghAuthTokenMock, gitRemoteUrlMock } = vi.hoisted(() => ({
-  ghAuthTokenMock: vi.fn(),
-  /** How `git remote get-url origin` exits: `{ code, stdout?, stderr? }`. Unset runs real git. */
-  gitRemoteUrlMock: vi.fn(),
-}));
+const ghAuthTokenMock = vi.hoisted(() => vi.fn());
 
 // `gh auth token` runs as a spawned child (reaped with its helpers). The
 // mock answers through an execFile-style callback, so a test decides when and
@@ -26,7 +22,7 @@ vi.mock("node:child_process", async (importOriginal) => {
         && commandArgs[1] === "token"
         && ghAuthTokenMock.getMockImplementation()
       ) {
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), {
           stdout: stream(),
           stderr: stream(),
@@ -45,27 +41,6 @@ vi.mock("node:child_process", async (importOriginal) => {
         });
         return child as unknown as ReturnType<typeof actual.spawn>;
       }
-      // `mockReset` leaves an implementation that answers undefined: no answer runs real git.
-      const answer = Array.isArray(commandArgs) && commandArgs.slice(-3).join(" ") === "remote get-url origin"
-        ? gitRemoteUrlMock() as { code: number; stdout?: string; stderr?: string } | undefined
-        : undefined;
-      if (answer) {
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, end: () => undefined });
-        const child = Object.assign(new EventEmitter(), {
-          stdout: stream(),
-          stderr: stream(),
-          stdin: stream(),
-          pid: undefined,
-          kill: () => true,
-        });
-        queueMicrotask(() => {
-          if (answer.stdout) child.stdout.emit("data", Buffer.from(answer.stdout, "utf8"));
-          if (answer.stderr) child.stderr.emit("data", Buffer.from(answer.stderr, "utf8"));
-          child.emit("exit", answer.code);
-          child.emit("close", answer.code);
-        });
-        return child as unknown as ReturnType<typeof actual.spawn>;
-      }
       return actual.spawn(...args);
     },
   };
@@ -81,6 +56,7 @@ afterAll(() => {
   }
 });
 
+import { GIT_PROJECT_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
@@ -97,6 +73,7 @@ import {
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
 
 const HEADLESS_GITHUB_ENV_KEYS = [
+  ...Object.keys(GIT_PROJECT_ENV),
   "ADE_HOME",
   "ADE_GITHUB_TOKEN",
   "GITHUB_TOKEN",
@@ -112,6 +89,7 @@ function isolateHeadlessGithubAuth(prefix: string, options: { emptyGhConfig?: bo
   const previousEnvironment = new Map(
     HEADLESS_GITHUB_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
+  for (const key of Object.keys(GIT_PROJECT_ENV)) delete process.env[key];
   const previousFetch = globalThis.fetch;
   const temporaryDirectories = [fs.mkdtempSync(path.join(os.tmpdir(), prefix))];
   process.env.ADE_HOME = temporaryDirectories[0];
@@ -156,6 +134,7 @@ function createDeps(overrides: Record<string, any> = {}) {
   return {
     projectRoot,
     adeDir,
+    settingsDir: adeDir,
     paths: {
       adeDir,
       logsDir: path.join(adeDir, "logs"),
@@ -414,6 +393,34 @@ describe("headlessLinearServices", () => {
       } else {
         process.env.ADE_HOME = previousAdeHome;
       }
+    }
+  });
+
+  it("rechecks an included Git rewrite before a write and refuses an unreadable target", async () => {
+    const environment = isolateHeadlessGithubAuth("ade-github-origin-", { emptyGhConfig: true });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-origin-"));
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: root });
+      const rules = path.join(root, ".git", "rules");
+      fs.appendFileSync(path.join(root, ".git", "config"), `
+[remote "origin"]
+  url = https://github.com/original/shop.git
+[include]
+  path = rules
+`);
+      process.env.GIT_DIR = path.join(root, "unrelated.git");
+      const service = createHeadlessGitHubService(root, createDeps().logger);
+      expect((await service.getRemoteStatus()).repo?.owner).toBe("original");
+      fs.writeFileSync(rules, '[url "https://github.com/fork/"]\n  insteadOf = https://github.com/original/\n');
+      expect(await service.getRepoOrThrow()).toEqual({ owner: "fork", name: "shop" });
+      fs.writeFileSync(rules, "[invalid");
+      await expect(service.getRepoOrThrow()).rejects.toThrow();
+      expect(await service.getRemoteStatus()).toMatchObject({ repo: null, originUnknown: true });
+      fs.writeFileSync(rules, "");
+      expect((await service.getRepoOrThrow()).owner).toBe("original");
+    } finally {
+      environment.restore();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

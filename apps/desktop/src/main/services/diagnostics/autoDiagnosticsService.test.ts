@@ -526,4 +526,21 @@ describe("createAutoDiagnosticsService.prepareManual and sendPrepared", () => {
       },
     });
   });
+
+  it("attaches getAccessToken on manual and auto sends, and falls back to anonymous if reading the token throws", async () => {
+    const authed = harness({ getAccessToken: async () => "test-token" });
+    await expect(prepareAndSend(authed.service)).resolves.toMatchObject({ result: { ok: true } });
+    await expect(authed.service.report({ failureCode: "disk_full", surface: "project_recovery" }))
+      .resolves.toBe("completed");
+    expect(authed.upload.mock.calls[0]?.[0]).toMatchObject({ token: "test-token", auto: false });
+    expect(authed.upload.mock.calls[1]?.[0]).toMatchObject({ token: "test-token", auto: true });
+
+    const brokenAuth = harness({
+      getAccessToken: async () => {
+        throw new Error("keychain locked");
+      },
+    });
+    await expect(prepareAndSend(brokenAuth.service)).resolves.toMatchObject({ result: { ok: true } });
+    expect(brokenAuth.upload.mock.calls[0]?.[0]).not.toHaveProperty("token");
+  });
 });

@@ -1,3 +1,8 @@
+/** Only the current operation is sent to the splash. No project names or paths. */
+export type DesktopStartupStep =
+  | { kind: "service" | "restart" | "verify" | "databases" | "project" }
+  | { kind: "restore"; current: number; total: number };
+
 export const IPC = {
   appPing: "ade.app.ping",
   appSetDockBadgeCount: "ade.app.setDockBadgeCount",
@@ -43,8 +48,11 @@ export const IPC = {
   appGetLatestRelease: "ade.app.getLatestRelease",
   appGetProject: "ade.app.getProject",
   appGetWindowSession: "ade.app.getWindowSession",
+  appStartupStep: "ade.app.startupStep",
   appGetWelcomeVideoState: "ade.app.getWelcomeVideoState",
   appMarkWelcomeVideoSeen: "ade.app.markWelcomeVideoSeen",
+  appT3Import: "ade.app.t3Import",
+  appT3Fork: "ade.app.t3Fork",
   appDiscoverOnboardingProjects: "ade.app.discoverOnboardingProjects",
   appAddOnboardingProjects: "ade.app.addOnboardingProjects",
   appListOnboardingProjectChats: "ade.app.listOnboardingProjectChats",
@@ -54,6 +62,16 @@ export const IPC = {
   appSetWindowProjectTabs: "ade.app.setWindowProjectTabs",
   appSetWindowRepositoryTabs: "ade.app.setWindowRepositoryTabs",
   appNewWindow: "ade.app.newWindow",
+  appListOtherWindowTabs: "ade.app.listOtherWindowTabs",
+  appFocusWindowTab: "ade.app.focusWindowTab",
+  appActivateProjectTab: "ade.app.activateProjectTab",
+  appOpenTabInNewWindow: "ade.app.openTabInNewWindow",
+  appListSearchPins: "ade.app.listSearchPins",
+  appQueryLocalSearch: "ade.app.queryLocalSearch",
+  appOpenSearchResult: "ade.app.openSearchResult",
+  appClaimWindowNavigation: "ade.app.claimWindowNavigation",
+  appRetireWindowNavigation: "ade.app.retireWindowNavigation",
+  appAnswerWindowNavigation: "ade.app.answerWindowNavigation",
   appOpenProjectInNewWindow: "ade.app.openProjectInNewWindow",
   appProjectTabDragStart: "ade.app.projectTabDragStart",
   appProjectTabDragMove: "ade.app.projectTabDragMove",
@@ -121,6 +139,7 @@ export const IPC = {
   appReportRendererMemory: "ade.app.reportRendererMemory",
   appReportDirtyBufferCount: "ade.app.reportDirtyBufferCount",
   appReportVoiceDictationActive: "ade.app.reportVoiceDictationActive",
+  appReportVoiceCallActive: "ade.app.reportVoiceCallActive",
   captureGestureUpdateSettings: "ade.captureGesture.updateSettings",
   captureGestureGetHealth: "ade.captureGesture.getHealth",
   captureGestureRetry: "ade.captureGesture.retry",
@@ -203,11 +222,19 @@ export const IPC = {
   projectClearLocalData: "ade.project.clearLocalData",
   projectListRecent: "ade.project.listRecent",
   projectListThisComputer: "ade.project.listThisComputer",
+  projectAccountListChanged: "ade.project.accountListChanged",
   projectAccountList: "ade.project.accountList",
+  projectAccountMetadata: "ade.project.accountMetadata",
   projectAccountAdd: "ade.project.accountAdd",
   projectAccountRemove: "ade.project.accountRemove",
   projectFindForRepo: "ade.project.findForRepo",
   projectCreateLocal: "ade.project.createLocal",
+  projectsCopyOperation: "ade.projects.copyOperation",
+  projectsCreateHosted: "ade.projects.createHosted",
+  projectsReadHosted: "ade.projects.readHosted",
+  projectsNameFromPrompt: "ade.projects.nameFromPrompt",
+  lanesFinish: "ade.lanes.finish",
+  lanesUndoFinish: "ade.lanes.undoFinish",
   projectClone: "ade.project.clone",
   projectGetDefaultParentDir: "ade.project.getDefaultParentDir",
   projectCloseCurrent: "ade.project.closeCurrent",
@@ -383,6 +410,8 @@ export const IPC = {
   botsChatUnsubscribe: "ade.bots.chat.unsubscribe",
   botsChatEvent: "ade.bots.chat.event",
   runtimeEvent: "ade.runtime.event",
+  /** Main to window: coalesced array of `RemoteRuntimeEventNotificationPayload` for streaming bursts. */
+  runtimeEventBatch: "ade.runtime.event.batch",
   /** Main to window: a runtime event stream ended by itself; `{ bindingKey }`. The pump re-subscribes at once. */
   runtimeEventStreamEnded: "ade.runtime.event.streamEnded",
   runtimeEventsRelease: "ade.runtime.events.release",
@@ -602,8 +631,15 @@ export const IPC = {
   agentChatArchive: "ade.agentChat.archive",
   agentChatUnarchive: "ade.agentChat.unarchive",
   agentChatEvent: "ade.agentChat.event",
+  /** Main to window: coalesced array of `AgentChatEventEnvelope` for local streaming bursts. */
+  agentChatEventBatch: "ade.agentChat.event.batch",
+  /** Window to main: per-window chat event stream filter (`{ wildcard, sessionIds }`), fail-open until set. */
+  chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
+  agentChatCreateEventWait: "ade.agentChat.eventWait.create",
+  agentChatListEventWaits: "ade.agentChat.eventWait.list",
+  agentChatCancelEventWait: "ade.agentChat.eventWait.cancel",
   agentChatCreateScheduledWork: "ade.agentChat.scheduledWork.create",
   agentChatListScheduledWork: "ade.agentChat.scheduledWork.list",
   agentChatCancelScheduledWork: "ade.agentChat.scheduledWork.cancel",
@@ -653,6 +689,25 @@ export const IPC = {
   agentChatCodexListVoices: "ade.agentChat.codex.listVoices",
   agentChatCodexRealtimeStop: "ade.agentChat.codex.realtime.stop",
   agentChatCodexRealtimeState: "ade.agentChat.codex.realtime.state",
+  agentChatGeminiVoiceStart: "ade.agentChat.gemini.voice.start",
+  agentChatGeminiVoiceTool: "ade.agentChat.gemini.voice.tool",
+  agentChatGeminiVoiceSync: "ade.agentChat.gemini.voice.sync",
+  agentChatGeminiVoiceStop: "ade.agentChat.gemini.voice.stop",
+  // Desktop-main DAEX Voice service (`daexVoiceMainService.ts`): plan status,
+  // ephemeral WebRTC token minting, BYO Gemini key, voice sample preview, usage
+  // reporting, and OS sleep/lock auto-hangup broadcast.
+  voiceStatus: "ade.voice.status",
+  voiceSaveByoKey: "ade.voice.saveByoKey",
+  voiceRemoveByoKey: "ade.voice.removeByoKey",
+  voiceVerifyByoKey: "ade.voice.verifyByoKey",
+  voiceMintSession: "ade.voice.mintSession",
+  voiceExchangeWebRtcSdp: "ade.voice.exchangeWebRtcSdp",
+  voiceRevokeToken: "ade.voice.revokeToken",
+  voiceReportUsage: "ade.voice.reportUsage",
+  voiceSample: "ade.voice.sample",
+  voiceSystemSuspend: "ade.voice.systemSuspend",
+  voiceCallInOtherWindow: "ade.voice.callInOtherWindow",
+  voiceEndCallsInOtherWindows: "ade.voice.endCallsInOtherWindows",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",
   agentChatCodexTerminateBackgroundTerminal: "ade.agentChat.codex.backgroundTerminals.terminate",
   // Scenes — agent-authored HTML rendered in a sandboxed frame. `prepare` mints
@@ -738,6 +793,7 @@ export const IPC = {
   iosSimulatorScroll: "ade.iosSimulator.scroll",
   iosSimulatorTypeText: "ade.iosSimulator.typeText",
   iosSimulatorDrag: "ade.iosSimulator.drag",
+  iosSimulatorTouch: "ade.iosSimulator.touch",
   iosSimulatorSwipe: "ade.iosSimulator.swipe",
   iosSimulatorSelectPoint: "ade.iosSimulator.selectPoint",
   iosSimulatorOpenDevice: "ade.iosSimulator.openDevice",
@@ -1022,6 +1078,11 @@ export const IPC = {
   filesListTreeChildren: "ade.files.listTreeChildren",
   filesRefreshGitDecorations: "ade.files.refreshGitDecorations",
   filesOpenExternalPath: "ade.files.openExternalPath",
+  filesBeginLocalSave: "ade.files.beginLocalSave",
+  filesWriteLocalSaveChunk: "ade.files.writeLocalSaveChunk",
+  filesFinishLocalSave: "ade.files.finishLocalSave",
+  filesAbortLocalSave: "ade.files.abortLocalSave",
+  filesRevealLocalPath: "ade.files.revealLocalPath",
   filesReadFile: "ade.files.readFile",
   filesReadFileRange: "ade.files.readFileRange",
   filesReadHarnessArtifact: "ade.files.readHarnessArtifact",
@@ -1300,6 +1361,7 @@ export const IPC = {
   accountStartDeviceLogin: "ade.account.startDeviceLogin",
   accountPollDeviceLogin: "ade.account.pollDeviceLogin",
   accountCancelDeviceLogin: "ade.account.cancelDeviceLogin",
+  accountPromoOffer: "ade.account.promoOffer",
   accountSignOut: "ade.account.signOut",
   /** Deletes the signed-in ADE account (`POST /account/delete`), then signs out. Account level: no pin. */
   accountDelete: "ade.account.delete",
@@ -1345,9 +1407,11 @@ export const IPC = {
   /** the provider: the account-wide key, and new machines made on it. */
   cloudGetAccess: "ade.cloud.getAccess",
   cloudGetStatus: "ade.cloud.getStatus",
-  cloudCreateProgress: "cloud:createProgress",
-  cloudCancelCreate: "ade.cloud.cancelCreate",
   cloudStatusChanged: "cloud:statusChanged",
+  /** Native out-of-chat approval cards (terminal CLI and DAEX MCP). */
+  cloudListExternalApprovals: "ade.cloud.externalApprovals.list",
+  cloudRespondExternalApproval: "ade.cloud.externalApprovals.respond",
+  cloudExternalApprovalsChanged: "cloud:externalApprovalsChanged",
   /**
    * ADE Cloud lane launches: one call for every `chatLaunch` method, answered
    * by this app while it owns the launch (`cloudLaneLaunchService.ts`), and
@@ -1363,6 +1427,7 @@ export const IPC = {
   cloudSavedChatsDelete: "ade.cloud.savedChats.delete",
   cloudSavedChatsDeleteLane: "ade.cloud.savedChats.deleteLane",
   cloudSavedChatsSettle: "ade.cloud.savedChats.settle",
+  cloudSavedChatsEdit: "ade.cloud.savedChats.edit",
   cloudSavedChatsReadProof: "ade.cloud.savedChats.readProof",
   /**
    * ADE with no computer (`main/services/adeCloud/adeCloudReadIpc.ts`): a
@@ -1387,6 +1452,7 @@ export const IPC = {
   cloudPhoneAccountState: "ade.cloud.phoneAccountState",
   cloudPhoneAccountStop: "ade.cloud.phoneAccountStop",
   cloudSponsoredHide: "ade.cloud.sponsoredHide",
+  cloudSponsoredFeedback: "ade.cloud.sponsoredFeedback",
   cloudSponsoredAd: "ade.cloud.sponsoredAd",
   cloudSponsoredSent: "ade.cloud.sponsoredSent",
   /** A person pressed Start, Wake or Try again on a cloud computer (renderer only: no runtime action, CLI verb or MCP tool reaches it). */
@@ -1433,9 +1499,6 @@ export const IPC = {
   cloudFollowLane: "ade.cloud.followLane",
   /** A lane's computer changed (`LaneMovedEvent`), to every window. */
   cloudLaneMoved: "cloud:laneMoved",
-  cloudCopyMachine: "ade.cloud.copyMachine",
-  cloudMoveMachine: "ade.cloud.moveMachine",
-  cloudReconnectMachine: "ade.cloud.reconnectMachine",
   /** C4: can a new cloud computer clone this repository with the account's GitHub sign-in? Account-level, no pin. The launch runs the same check itself; no renderer surface calls this yet. */
   cloudGitPreflight: "ade.cloud.gitPreflight",
   cloudLaunchSignInCode: "ade.cloud.launchSignInCode",
@@ -1749,6 +1812,8 @@ export const IPC = {
   transcriptionStatus: "ade.transcription.status",
   transcriptionRequestMicAccess: "ade.transcription.requestMicAccess",
   transcriptionDownloadModel: "ade.transcription.downloadModel",
+  transcriptionRemoveModel: "ade.transcription.removeModel",
+  transcriptionModelChanged: "ade.transcription.modelChanged",
   transcriptionModelDownloadProgress: "ade.transcription.modelDownloadProgress",
   /** Renderer → main (invoke): acquire single-desktop dictation ownership for `id`. */
   transcriptionCaptureClaim: "ade.transcription.capture.claim",

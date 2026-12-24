@@ -21,6 +21,10 @@ struct SettingsMachinesPreviewHost: View {
   var canaryVerdict: MachineCanaryVerdict? = .healthy
   @State private var query = ""
   @State private var confirmRemove = false
+  /// `-adePreviewOpenWipe` (with `settings-machine-page`): the offline
+  /// Windows computer's page with the "Sign out and wipe" ask open.
+  private static let opensWipe = ProcessInfo.processInfo.arguments.contains("-adePreviewOpenWipe")
+  @State private var confirmWipe = SettingsMachinesPreviewHost.opensWipe
   @State private var removed = false
 
   static let updateOrigin = "settings.machines.fixture"
@@ -160,6 +164,7 @@ struct SettingsMachinesPreviewHost: View {
       actions: SettingsMachinePageActions(
         rename: {},
         removeFromAccount: { confirmRemove = true },
+        wipeFromAccount: { confirmWipe = true },
         forgetOnAccount: {}
       )
     ) {
@@ -174,6 +179,7 @@ struct SettingsMachinesPreviewHost: View {
     }
     .navigationTitle(machine.title)
     .navigationBarTitleDisplayMode(.large)
+    .sheet(isPresented: $confirmWipe) { SettingsMachineWipeSheet(machine: machine) {} }
   }
 
   private func row(_ machine: SettingsMachine) -> some View {
@@ -216,6 +222,8 @@ struct SettingsMachinesPreviewHost: View {
       )
       .navigationTitle(failing.title)
       .navigationBarTitleDisplayMode(.large)
+    } else if showsPage, Self.opensWipe, let offline = machines.first(where: { $0.id == "windows" }) {
+      detailPage(for: offline)
     } else if showsPage {
       let machine = showsUpdates ? machines[0] : machines[1]
       if removed {
@@ -224,17 +232,16 @@ struct SettingsMachinesPreviewHost: View {
           .navigationBarTitleDisplayMode(.inline)
       } else {
         detailPage(for: machine)
-          .confirmationDialog(
-            AccountMachineActionCopy.removeConfirmTitle(machine.name),
-            isPresented: $confirmRemove,
-            titleVisibility: .visible
+          .alert(
+            AccountMachineActionCopy.removeConfirmTitle(machine.spokenName),
+            isPresented: $confirmRemove
           ) {
             Button(AccountMachineActionCopy.removeConfirmLabel, role: .destructive) {
               removed = true
             }
             Button("Cancel", role: .cancel) {}
           } message: {
-            Text(AccountMachineActionCopy.removeConfirmBody(machine.name, online: machine.online))
+            Text(AccountMachineActionCopy.removeConfirmBody)
           }
       }
     } else {
@@ -297,8 +304,7 @@ struct SettingsMachinesPreviewHost: View {
 struct WorkLoadNoticePreviewHost: View {
   private let notice = SyncDomainStatus(
     phase: .failed,
-    lastError: "Request list_sessions timed out after 15s (relay 4501: host sync listener unavailable)",
-    lastHydratedAt: nil
+    lastError: "Request list_sessions timed out after 15s (relay 4501: host sync listener unavailable)"
   ).inlineHydrationFailureNotice(for: .work)
 
   var body: some View {

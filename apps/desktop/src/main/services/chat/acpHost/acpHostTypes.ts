@@ -47,6 +47,7 @@ import type {
   AgentChatWorkflowProgress,
 } from "../../../../shared/types";
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
+import type { QuietEvidence } from "../chatQuietWatchdog";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
 
 /** Media kinds an ACP agent reads from an embedded `resource` blob. Audio has its own block. */
@@ -447,6 +448,7 @@ export type AcpBackgroundEvent =
     agentType?: string | null;
     model?: string | null;
     summary: string;
+    standby?: boolean;
     lastToolName: string | null;
     usage?: AgentChatSubagentUsage;
     taskType?: AcpBackgroundTaskType;
@@ -485,6 +487,8 @@ export type AcpBackgroundItem =
   | { kind: "waiting"; toolCallId: string; name: string; title: string };
 
 export type AcpBackgroundWork = {
+  /** When this agent process opened the conversation (ms). What was written before is history. */
+  openedAt: number;
   /** A prompt is about to start: report what was written while idle. */
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
@@ -499,6 +503,14 @@ export type AcpBackgroundWork = {
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */
   runningCount(): number;
+  /** What it says of one swarm worker, for the Team panel; null for one it does not watch. */
+  swarmWorkerState?(conversationId: string): "working" | "parked" | "stopped" | null;
+  /**
+   * What the agent's own records say about a turn that has shown nothing since
+   * `sinceMs`. Read when the quiet watch fires, and while its card is up.
+   * Never throws.
+   */
+  quietEvidence(sinceMs: number): QuietEvidence;
   /** The runtime is going away. Open work is reported stopped. */
   dispose(): void;
 };
@@ -512,6 +524,16 @@ export type AcpAsyncQuestion = {
 
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
+
+/** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */
+export type AcpAutoEditAllowOption = (
+  pending: {
+    toolCall: AcpToolCallUpdate;
+    options: readonly { optionId: string }[];
+    meta?: Readonly<Record<string, unknown>>;
+  },
+  context: { cwd: string },
+) => string | null;
 
 /**
  * Read one usage payload. The host calls it with a `usage_update` as each one
@@ -898,6 +920,15 @@ export type AcpDialectBase = {
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
+   * Accept edits done by DAEX, for an agent whose own accept-edits spawn flag
+   * cannot be used: the option id DAEX selects on this request in an `auto-edit`
+   * chat, or null to show the card. Only an allow that is limited to edits
+   * inside `cwd`, and never one for a request the agent marked for the person
+   * (a protected file), may be returned.
+   */
+  readonly autoEditAllowOption?: AcpAutoEditAllowOption;
+
+  /**
    * How this agent loads extra skill folders for one session, for DAEX's
    * bundled skills (`nativeSkillDirs` on the session). `meta` rides every
    * entry call's `_meta` (merged with `systemPromptMeta`); `params` are
@@ -1179,6 +1210,13 @@ export type AcpDialectBase = {
    * it has not got (-32002) opens a new one for every dialect.
    */
   readonly loadFailureOpensNewSession?: boolean;
+
+  /**
+   * How long each try to open a session (new, resume or load) may take, for an
+   * agent that can hang there while a fresh process answers at once. Each try
+   * after the first is a new process. Absent: one try, with the usual time.
+   */
+  readonly sessionOpenTriesMs?: readonly number[];
 
   /**
    * True when the agent keeps every session it opens, even an empty one after

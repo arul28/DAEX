@@ -65,10 +65,10 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Resolve version and target commit
         id: resolve

@@ -35,7 +35,7 @@ export const INTEGRATION_CONNECT_METADATA_KEY = "integrationConnectRequest" as c
 /** Which way of connecting the person used. Always asked, so any client can answer. */
 export const CONNECT_METHOD_QUESTION_ID = "connect_method" as const;
 
-export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key";
+export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key" | "local_asc";
 
 export type ConnectFieldKind = "secret" | "text" | "url" | "email";
 
@@ -74,8 +74,10 @@ export type ConnectMethod = {
    *   from any computer.
    * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's
    *   brain, mints a team API key, verifies it, and saves it to the vault.
+   * - `local_asc` opts this local computer into reusing its local `asc` login,
+   *   Keychain, and Apple web session via the user-only, this-desktop-only IPC action.
    */
-  signIn?: "browser" | "device" | "apple_id";
+  signIn?: "browser" | "device" | "apple_id" | "local_asc";
 };
 
 /** Whether the card runs this method itself and answers with the method alone. */
@@ -184,6 +186,13 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
         ],
         help: { label: "Get a key", url: APP_STORE_CONNECT_KEYS_URL },
       },
+      {
+        id: "local_asc",
+        label: "Use local asc login",
+        hint: "Opt in on this computer so daex asc can use your local asc login, Keychain, and Apple web session (off by default).",
+        fields: [],
+        signIn: "local_asc",
+      },
     ],
   },
   github: {
@@ -204,12 +213,9 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
         },
       },
       {
-        // ADE's GitHub app reads and edits issues, but cannot push or open
-        // PRs, so the token stays first. The host offers it only while reads
-        // do not work yet.
         id: "app",
         label: `${BRAND.NAME} app`,
-        hint: `Sign in with ${BRAND.NAME}'s GitHub app. It reads and edits issues, but cannot push or open PRs.`,
+        hint: `Sign in with ${BRAND.NAME}'s GitHub app. It reads repositories and supports pushes, pull requests, and issues once write permissions are approved.`,
         fields: [],
         signIn: "device",
       },

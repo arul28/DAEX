@@ -16,6 +16,15 @@
  *      or use fake timers instead.
  *   5. `no-skipped-test`: tests must not commit unconditional `.skip(`,
  *      `.todo(`, or `.only(` blocks (`skipIf`/`runIf` are allowed).
+ *   6. `no-tsx-test-file`: tests must not add new `.test.tsx` component render
+ *      suites (verify UI visually in the running app instead).
+ *   7. `no-splinter-test-file`: tests must not create tiny 1-2 test splinter
+ *      files; extend an existing owner suite or `it.each` table instead.
+ *   8. `no-kitchen-sink-test`: tests must not exceed 1,500 lines (or grow an
+ *      already-large suite by another 500-line band).
+ *   9. `no-ios-ui-or-sleep-test`: Swift tests under `apps/ios/ADETests` must
+ *      not add `UIHostingController`, `Task.sleep`, `Thread.sleep`, or
+ *      `XCTSkipUnless` dormant suites.
  *
  * Existing counts are recorded in `scripts/test-hygiene-baseline.json` and may
  * only stay flat or decrease. Run `--update` to rewrite the baseline.
@@ -27,8 +36,23 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_ROOT = process.cwd();
 const DEFAULT_BASELINE = path.join(DEFAULT_ROOT, "scripts", "test-hygiene-baseline.json");
 
-const TEST_ROOTS = ["apps/desktop/src", "apps/ade-cli/src"];
-const TEST_FILE_RE = /\.test\.tsx?$/;
+const TEST_ROOTS = [
+  "apps/desktop/src",
+  "apps/ade-cli/src",
+  "apps/account-directory/test",
+  "apps/account-directory/src",
+  "apps/push-relay/test",
+  "apps/tunnel-relay/test",
+  "apps/webhook-relay/test",
+  "apps/password-key-service/test",
+  "packages/sdk/test",
+  "packages/chat-ui/test",
+  "apps/ios/ADETests",
+];
+const TS_TEST_FILE_RE = /\.test\.tsx?$/;
+const SWIFT_TEST_FILE_RE = /\.swift$/;
+const KITCHEN_SINK_LINE_LIMIT = 1500;
+const KITCHEN_SINK_BAND_LINES = 500;
 
 // Matches readFileSync/readFile targeting repository source/style/workflow files
 // (avoids flagging temp test YAML data like `local.yaml` by restricting YAML to `.github/`).
@@ -56,6 +80,8 @@ const INLINE_AFTER_REAL_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?\([^)
  * and per-test `vi.useFakeTimers()` / `vi.useRealTimers()` transitions.
  */
 function countWallClockSleeps(source) {
+  // Every counted wait contains this literal, so the scan would return 0 anyway.
+  if (!source.includes("setTimeout")) return 0;
   let depth = 0;
   const blockStack = [];
   const suiteFakeTimerDepths = new Set();
@@ -198,7 +224,45 @@ function countWallClockSleeps(source) {
   return count;
 }
 
-export function analyzeTestSource(source) {
+const TS_TEST_CASE_RE = /\b(?:it|test)(?:\.(?:concurrent|sequential|fails|skipIf|runIf|each\s*\([^)\n]*\)))*\s*(?:\(|`)/g;
+const SWIFT_TEST_CASE_RE = /\bfunc\s+test\w+\s*\(/g;
+const SWIFT_UI_OR_SLEEP_RE = /\b(?:UIHostingController|Task\.sleep|Thread\.sleep|XCTSkipUnless)\b/g;
+
+function countLines(source) {
+  if (!source) return 0;
+  let lines = 1;
+  for (let i = 0; i < source.length; i += 1) {
+    if (source.charCodeAt(i) === 10) lines += 1;
+  }
+  return source.endsWith("\n") ? lines - 1 : lines;
+}
+
+function kitchenSinkBands(lines) {
+  if (lines <= KITCHEN_SINK_LINE_LIMIT) return 0;
+  return Math.floor((lines - KITCHEN_SINK_LINE_LIMIT - 1) / KITCHEN_SINK_BAND_LINES) + 1;
+}
+
+export function analyzeSwiftTestSource(source) {
+  const counts = {};
+  const uiOrSleeps = source.match(SWIFT_UI_OR_SLEEP_RE)?.length ?? 0;
+  if (uiOrSleeps > 0) {
+    counts["no-ios-ui-or-sleep-test"] = uiOrSleeps;
+  }
+  const bands = kitchenSinkBands(countLines(source));
+  if (bands > 0) {
+    counts["no-kitchen-sink-test"] = bands;
+  }
+  const testCases = source.match(SWIFT_TEST_CASE_RE)?.length ?? 0;
+  if (testCases > 0 && testCases <= 2) {
+    counts["no-splinter-test-file"] = 1;
+  }
+  return counts;
+}
+
+export function analyzeTestSource(source, filePath = "") {
+  if (filePath.endsWith(".swift")) {
+    return analyzeSwiftTestSource(source);
+  }
   const counts = {};
   const sourceReads = source.match(SOURCE_READ_RE)?.length ?? 0;
   if (sourceReads > 0) {
@@ -225,25 +289,41 @@ export function analyzeTestSource(source) {
     counts["no-skipped-test"] = skipped;
   }
 
+  if (filePath.endsWith(".test.tsx")) {
+    counts["no-tsx-test-file"] = 1;
+  }
+
+  const bands = kitchenSinkBands(countLines(source));
+  if (bands > 0) {
+    counts["no-kitchen-sink-test"] = bands;
+  }
+
+  if (filePath) {
+    const testCases = source.match(TS_TEST_CASE_RE)?.length ?? 0;
+    if (testCases > 0 && testCases <= 2) {
+      counts["no-splinter-test-file"] = 1;
+    }
+  }
+
   return counts;
 }
 
 function listTestFiles(root) {
   const found = [];
-  const walk = (relDir) => {
+  const walk = (relDir, isSwiftRoot) => {
     const abs = path.join(root, relDir);
     if (!fs.existsSync(abs)) return;
     for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
       const rel = `${relDir}/${entry.name}`;
       if (entry.isDirectory()) {
         if (entry.name === "node_modules" || entry.name === "dist" || entry.name === "generated") continue;
-        walk(rel);
-      } else if (entry.isFile() && TEST_FILE_RE.test(entry.name)) {
+        walk(rel, isSwiftRoot);
+      } else if (entry.isFile() && (isSwiftRoot ? SWIFT_TEST_FILE_RE : TS_TEST_FILE_RE).test(entry.name)) {
         found.push(rel);
       }
     }
   };
-  for (const dir of TEST_ROOTS) walk(dir);
+  for (const dir of TEST_ROOTS) walk(dir, dir.startsWith("apps/ios/"));
   return found.sort();
 }
 
@@ -251,7 +331,7 @@ export function scanTestHygiene(root = DEFAULT_ROOT) {
   const counts = {};
   for (const rel of listTestFiles(root)) {
     const src = fs.readFileSync(path.join(root, rel), "utf8");
-    const fileCounts = analyzeTestSource(src);
+    const fileCounts = analyzeTestSource(src, rel);
     if (Object.keys(fileCounts).length > 0) {
       counts[rel] = fileCounts;
     }
@@ -294,7 +374,7 @@ if (isDirectRun) {
   const baseline = JSON.parse(fs.readFileSync(DEFAULT_BASELINE, "utf8")).files ?? {};
   const { grown, dropped } = compareHygieneCounts(baseline, current);
   if (grown.length > 0) {
-    console.error("Test hygiene ratchet failed (new change-detector or over-mocked tests):");
+    console.error("Test hygiene ratchet failed (see .agents/skills/test/SKILL.md — default is zero new tests):");
     for (const g of grown) {
       console.error(`- ${g.file} [${g.rule}]: ${g.before} -> ${g.after}`);
     }

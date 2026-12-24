@@ -219,6 +219,18 @@ function cardView(descriptor: ProviderDescriptor, ctx: ProvidersViewContext, eve
   return { status, where: null };
 }
 
+/** "12 coding agents · 3 ready, 2 need you", or "Checking…" before the first answer. */
+export function providerSummary(descriptors: ProviderDescriptor[], ctx: ProvidersViewContext): string {
+  if (ctx.status == null) return `${descriptors.length} coding agents · checking…`;
+  const states = descriptors.map((descriptor) => providerStatusFor(descriptor, ctx).state);
+  const ready = states.filter((state) => state === "connected").length;
+  const asking = states.filter((state) => state === "sign-in" || state === "unknown" || state === "attention").length;
+  return [
+    `${descriptors.length} coding agents`,
+    [`${ready} ready`, asking > 0 ? `${asking} need${asking === 1 ? "s" : ""} you` : null].filter(Boolean).join(", "),
+  ].join(" · ");
+}
+
 /** The list for every computer: one read per reachable computer when it opens. */
 export function EverywhereGrid(props: Omit<Parameters<typeof ProviderGrid>[0], "everywhere">) {
   const { descriptors, ctx } = props;

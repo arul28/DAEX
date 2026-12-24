@@ -182,11 +182,21 @@ export function StageLine({
 }
 
 /** The full error a failed or warned stage shows under its row (live card and payload fallback). */
-export function StageErrorCallout({ error, className }: { error: string; className?: string }) {
+export function StageErrorCallout({
+  error,
+  compact = false,
+  className,
+}: {
+  error: string;
+  /** Compact panels (corner slide-outs) keep the callout full-width instead of indenting past the stage tile. */
+  compact?: boolean;
+  className?: string;
+}) {
   return (
     <p
       className={cn(
-        "mb-1.5 ml-[30px] rounded-md border border-amber-400/15 bg-amber-400/[0.06] px-2 py-1 leading-snug text-amber-200/85",
+        "mb-1.5 rounded-md border border-amber-400/15 bg-amber-400/[0.06] px-2 py-1.5 leading-snug text-amber-200/85 break-words [overflow-wrap:anywhere]",
+        compact ? "ml-0" : "ml-[30px]",
         className,
       )}
     >

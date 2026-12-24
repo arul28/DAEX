@@ -27,8 +27,20 @@ export type CtoQuietTurnState = {
   /**
    * Set by `noReply` or `react` (not 👀): this turn's later text is dropped.
    * `review`: ADE's hidden review turn, whose reasoning is dropped too.
+   * `reaction`: the reaction is the whole answer, so nothing reopens the turn.
    */
-  quiet: { turnId: string | null; review?: true } | null;
+  quiet: { turnId: string | null; review?: true; reaction?: true } | null;
+  /**
+   * Commands and helpers this turn started that still run. Some providers keep
+   * one turn open until they end, so a result can arrive after `noReply`: it
+   * is news the CTO may answer, and it reopens the turn.
+   */
+  runningWork: Set<string>;
+  /**
+   * Such a result reopened the turn. A lone "." (what a harness that refuses
+   * an empty final message makes the CTO write) still never becomes a bubble.
+   */
+  reopenedByResult: boolean;
   /**
    * The `userMessageReactionKey` of the person's newest message the running
    * turn has read, for `react`. In memory only: after a brain restart `react`
@@ -54,6 +66,14 @@ export type CtoQuietTurnState = {
   replyTarget: AgentChatReplyTo | null;
   /** Explicitly chosen by the scout via `replyTo` tool for its next reply; cleared once attached. */
   explicitReplyTo: AgentChatReplyTo | null;
+  /**
+   * The person wrote again since the model's last step began, as far as the
+   * events tell: no tool result has come after it. A reaction the model was
+   * already making can't be its answer to that message (`reactToCtoMessage`).
+   */
+  personWroteSinceStep: boolean;
+  /** The running turn already read a message: the person's, or the report or wake that started it. */
+  readInTurn: boolean;
   /** Mid-task person messages received during the running turn (used by `replyNow` to auto-link). */
   midTaskTargets: AgentChatReplyTo[];
   /** Mid-task target keys already answered via `replyNow` in this turn. */
@@ -64,11 +84,15 @@ export type CtoQuietTurnState = {
   personRespondedInTurn: boolean;
   /** True when the turn spawned or messaged a child/helper so silent fallback can choose 👀 vs 👍. */
   delegatedInTurn: boolean;
+  /** Target CTO tool name dispatched via `callCtoTool` keyed by tool `itemId` / `logicalItemId` for matching `tool_result` checks. */
+  dispatchedCtoTools: Map<string, string>;
 };
 
 export function newCtoQuietTurnState(): CtoQuietTurnState {
   return {
     quiet: null,
+    runningWork: new Set(),
+    reopenedByResult: false,
     reactTarget: null,
     correction: null,
     reviewPending: false,
@@ -76,11 +100,14 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     silentWakePending: false,
     replyTarget: null,
     explicitReplyTo: null,
+    personWroteSinceStep: false,
+    readInTurn: false,
     midTaskTargets: [],
     answeredMidTaskKeys: new Set(),
     personWroteInTurn: false,
     personRespondedInTurn: false,
     delegatedInTurn: false,
+    dispatchedCtoTools: new Map(),
   };
 }
 
@@ -100,6 +127,12 @@ export function resolveCtoFinalReplyTarget(state: CtoQuietTurnState): AgentChatR
     }
   }
   return state.replyTarget;
+}
+
+/** What the person wrote to the running turn that no quick reply answered yet, oldest first. */
+export function ctoUnansweredPreviews(state: CtoQuietTurnState): string[] {
+  return [state.replyTarget, ...state.midTaskTargets].flatMap((target) =>
+    target && !state.answeredMidTaskKeys.has(target.targetKey) ? [target.preview] : []);
 }
 
 /** The host-continuation reason of the hidden review turn after a correction. */
@@ -213,13 +246,77 @@ export function noteCtoSteerStarted(
   }
 }
 
-const NO_REPLY_TOOL_RE = /(?:^|__|[./:])noReply$/;
+const DAEX_CTO_SERVER_RE = /^(?:daex|ade)[-_]cto$/i;
+const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_]cto(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
+const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
+const DAEX_CTO_TOOL_PREFIX_RE = /^(?:mcp__|mcp:|mcp_)?(?:daex|ade)[-_]cto(?:__|[:./_])/i;
+const NAMESPACE_TOOL_PREFIX_RE = /^(?:[\w.-]+(?:__|[:./]))+/;
 
-function isNoReplyToolName(tool: string | null | undefined): boolean {
-  return typeof tool === "string" && NO_REPLY_TOOL_RE.test(tool.trim());
+const DELEGATION_BARE_TOOL_RE = /^(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+
+type CtoQuietToolMcpSource = { server?: string | null; tool?: string | null } | null | undefined;
+
+function ctoQuietBareToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): string | null {
+  const mcpTool = mcp?.tool?.trim();
+  if (mcpTool) {
+    const mcpServer = mcp?.server?.trim();
+    if (mcpServer && !DAEX_CTO_SERVER_RE.test(mcpServer)) return null;
+    return mcpTool;
+  }
+  if (typeof tool !== "string") return null;
+  const normalized = tool
+    .trim()
+    .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
+    .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
+    .trim();
+  if (!normalized) return null;
+  if (DAEX_CTO_TOOL_PREFIX_RE.test(normalized)) {
+    return normalized.replace(DAEX_CTO_TOOL_PREFIX_RE, "");
+  }
+  return normalized.replace(NAMESPACE_TOOL_PREFIX_RE, "");
 }
 
-const DELEGATION_TOOL_RE = /(?:^|__|:)(?:spawnChat|messageChat|sendToChat|respondToChat|Agent|subagent)$/i;
+function extractCallCtoToolTargetName(args: unknown): string | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const raw = (args as Record<string, unknown>).name;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function resolveQuietTurnEffectiveTool(
+  state: CtoQuietTurnState,
+  event: Extract<AgentChatEvent, { type: "tool_call" | "tool_result" }>,
+): { tool: string | null | undefined; mcp: CtoQuietToolMcpSource } {
+  const bare = ctoQuietBareToolName(event.tool, event.mcp);
+  if (bare !== "callCtoTool") return { tool: event.tool, mcp: event.mcp };
+  const keys = [event.itemId, event.logicalItemId].filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (event.type === "tool_call") {
+    const dispatched = extractCallCtoToolTargetName(event.args);
+    if (dispatched) {
+      for (const key of keys) state.dispatchedCtoTools.set(key, dispatched);
+      return { tool: dispatched, mcp: null };
+    }
+  } else {
+    for (const key of keys) {
+      const dispatched = state.dispatchedCtoTools.get(key);
+      if (dispatched) {
+        if (event.status !== "running") {
+          for (const k of keys) state.dispatchedCtoTools.delete(k);
+        }
+        return { tool: dispatched, mcp: null };
+      }
+    }
+  }
+  return { tool: event.tool, mcp: event.mcp };
+}
+
+export function isNoReplyToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  return ctoQuietBareToolName(tool, mcp) === "noReply";
+}
+
+export function isDelegationToolName(tool: string | null | undefined, mcp?: CtoQuietToolMcpSource): boolean {
+  const bare = ctoQuietBareToolName(tool, mcp);
+  return bare !== null && DELEGATION_BARE_TOOL_RE.test(bare);
+}
 
 /**
  * Refusal note when the scout tries to call `noReply` on a turn the person
@@ -231,6 +328,31 @@ export function ctoNoReplyRefusal(state: CtoQuietTurnState | undefined): string 
     return "Not done: the person wrote in this turn, so you cannot end silently with noReply. Reply briefly in words or call react (for example 👀 while a helper works, or 👍 to acknowledge).";
   }
   return null;
+}
+
+/** What `noReply` answers while work of this turn still runs; null when nothing does. */
+export function ctoNoReplyRunningNote(state: CtoQuietTurnState | undefined): string | null {
+  if (!state || state.quiet?.review || state.runningWork.size === 0) return null;
+  return "Quiet for now: write nothing yet. Something you started in this turn still runs. When it ends, tell the person what came of it if they wait for it; if your harness refuses an empty final message, write only \".\"; it is not shown.";
+}
+
+/** A command or a helper starts or ends; its end reopens a turn `noReply` closed. */
+function noteCtoRunningWork(state: CtoQuietTurnState, event: AgentChatEvent): void {
+  const key = event.type === "command"
+    ? event.logicalItemId ?? event.itemId
+    : event.type === "subagent_started" || event.type === "subagent_result"
+      ? event.taskId
+      : null;
+  if (!key) return;
+  if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
+    state.runningWork.add(key);
+    return;
+  }
+  if (!state.runningWork.delete(key)) return;
+  if (state.quiet && !state.quiet.review && !state.quiet.reaction) {
+    state.quiet = null;
+    state.reopenedByResult = true;
+  }
 }
 
 export type CtoSilentPersonTurnFallback =
@@ -274,7 +396,7 @@ export function ctoSilentPersonTurnFallback(
  * the same match it clears on.
  */
 export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: string): boolean {
-  if (state?.silentWake) return true;
+  if (state?.silentWake || state?.reopenedByResult) return true;
   const quiet = state?.quiet;
   return Boolean(quiet && (!quiet.turnId || quiet.turnId === turnId));
 }
@@ -285,6 +407,11 @@ export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: s
  * anything it wrote or thought in the hidden review turn.
  */
 export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent, provider: AgentChatProvider): boolean {
+  noteCtoRunningWork(state, event);
+  // The model reads what waited together with a tool's result.
+  if ((event.type === "tool_result" && !event.parentItemId) || (event.type === "command" && event.status !== "running")) {
+    state.personWroteSinceStep = false;
+  }
   if (event.type === "done") {
     state.reactTarget = null;
     state.reviewPending = false;
@@ -294,11 +421,16 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // a person writing, or a failed steer) clears the staged flag.
     state.replyTarget = null;
     state.explicitReplyTo = null;
+    state.personWroteSinceStep = false;
+    state.readInTurn = false;
     state.midTaskTargets = [];
     state.answeredMidTaskKeys.clear();
     state.personWroteInTurn = false;
     state.personRespondedInTurn = false;
     state.delegatedInTurn = false;
+    state.dispatchedCtoTools.clear();
+    state.runningWork.clear();
+    state.reopenedByResult = false;
     // A turn the person stopped starts no hidden review.
     if (event.status === "interrupted") state.correction = null;
     if (state.quiet && (!state.quiet.turnId || event.turnId === state.quiet.turnId)) state.quiet = null;
@@ -307,6 +439,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if (event.type === "user_message") {
     const key = userMessageReactionKey(event);
     if (ctoTurnReadsPersonMessage(event, provider)) {
+      // What starts a turn is what the model reads first. A message can also be reported twice.
+      if (key !== state.reactTarget) state.personWroteSinceStep = state.readInTurn;
       state.reactTarget = key;
       state.reviewPending = false;
       state.silentWake = false;
@@ -340,6 +474,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // The turn read something new (the person, or a child reporting with its
     // proof mid-turn): what comes next may answer it.
     if (ctoTurnReadsNewMessage(event, provider)) {
+      state.readInTurn = true;
       // A non-person wake (child report, schedule, follow, stall nudge) arriving
       // after the previous person message was already answered — or on a fresh
       // wake turn after a turn that ended without `done` — must not inherit an
@@ -373,12 +508,13 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     return false;
   }
   if (event.type === "tool_call" || event.type === "tool_result") {
+    const effective = resolveQuietTurnEffectiveTool(state, event);
     if (state.silentWake) {
-      if (isNoReplyToolName(event.tool)) return true;
+      if (isNoReplyToolName(effective.tool, effective.mcp)) return true;
       state.silentWake = false;
       state.silentWakePending = false;
     }
-    if (event.type === "tool_call" && DELEGATION_TOOL_RE.test(event.tool)) {
+    if (event.type === "tool_call" && isDelegationToolName(effective.tool, effective.mcp)) {
       state.delegatedInTurn = true;
     }
     return false;
@@ -404,6 +540,10 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if ((event.type === "text" || (event.type === "reasoning" && state.quiet?.review)) && state.quiet) {
     const eventTurnId = event.turnId?.trim() || null;
     if (!state.quiet.turnId || !eventTurnId || eventTurnId === state.quiet.turnId) return true;
+  }
+  if (event.type === "text" && state.reopenedByResult) {
+    if (/^[\s.]*$/.test(event.text)) return true;
+    state.reopenedByResult = false;
   }
   if (event.type === "text" && event.text.trim().length > 0) {
     state.silentWake = false;

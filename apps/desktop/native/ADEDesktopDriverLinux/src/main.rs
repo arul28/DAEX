@@ -174,6 +174,15 @@ impl Driver {
         }
     }
 
+    /// Marks a lane as stopping so an in-flight drag or wait aborts on its
+    /// next check and releases held mouse buttons before teardown acquires the
+    /// lane gate.
+    fn mark_stopping(&self, lane_id: &str) {
+        if let Some(lane) = self.lanes.lock().unwrap().get(lane_id) {
+            lane.stopping.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// The gate a teardown off the lane's worker must hold: it waits for the
     /// request in flight to finish and keeps the next one from starting.
     fn lane_gate(&self, lane_id: &str) -> Option<Arc<Mutex<()>>> {
@@ -203,17 +212,19 @@ impl Driver {
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                     .unwrap_or_default();
+                let stale: Vec<String> = self.lane_ids().into_iter().filter(|id| !live.contains(id)).collect();
+                for id in &stale {
+                    self.mark_stopping(id);
+                }
                 let mut destroyed = Vec::new();
-                for id in self.lane_ids() {
-                    if !live.contains(&id) {
-                        // Off the lane's worker, so hold the lane's gate: no
-                        // request of that lane may run while its screen is
-                        // being destroyed.
-                        let gate = self.lane_gate(&id);
-                        let _held = gate.as_ref().map(|gate| gate.lock().unwrap());
-                        self.destroy(&id, "reconciled");
-                        destroyed.push(id);
-                    }
+                for id in stale {
+                    // Off the lane's worker, so hold the lane's gate: no
+                    // request of that lane may run while its screen is
+                    // being destroyed.
+                    let gate = self.lane_gate(&id);
+                    let _held = gate.as_ref().map(|gate| gate.lock().unwrap());
+                    self.destroy(&id, "reconciled");
+                    destroyed.push(id);
                 }
                 Ok(json!({"destroyed": destroyed}))
             }
@@ -261,7 +272,11 @@ impl Driver {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        for id in self.lane_ids() {
+        let ids = self.lane_ids();
+        for id in &ids {
+            self.mark_stopping(id);
+        }
+        for id in ids {
             // The worker is not the caller here, so wait out its request and
             // keep the next one from starting (it answers `LANE_STOPPING`).
             let gate = self.lane_gate(&id);
@@ -502,6 +517,11 @@ fn main() {
         // a destroy) joins no worker, so it runs on its own thread instead of
         // stranding one. The lookup and the send are one operation: nothing
         // re-creates an entry that the worker removed.
+        if op == "display.destroy" {
+            if let Some(ref id) = lane_id {
+                driver.mark_stopping(id);
+            }
+        }
         let tx = match lane_id {
             Some(lane_id) if !global && !is_wait => {
                 let mut queues = driver.queues.lock().unwrap();

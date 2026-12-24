@@ -3,20 +3,11 @@ import { ProviderLogo } from "../../shared/ProviderLogos";
 import "./whatsNewScenes.css";
 
 /**
- * Drawn scenes for "What's new" pages whose feature is a number, a process
- * or a handful of small things, or lives outside the window (the MacBook's
- * notch). Each one is built from the real
- * measurements or the real copy, never a mock-up of the app.
+ * Drawn scenes for "What's new" pages whose feature is a number, a handful
+ * of small things, or lives outside the window (the MacBook's notch). Each
+ * one is built from real measurements or the real copy, never a mock-up of
+ * the app.
  */
-
-/** One measured thing, before and after (lower is better): `after` is drawn against `before`. */
-type Measure = {
-  label: string;
-  before: number;
-  after: number;
-  /** Appended to each number as written (" ms", " s", "%", " MB"). */
-  unit: string;
-};
 
 /** Whole numbers and anything from 100 up: no decimals; from 10, one; below, two. */
 function fractionDigits(value: number): number {
@@ -29,48 +20,67 @@ function formatValue(value: number, unit: string): string {
   return `${value.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: 0 })}${unit}`;
 }
 
+/** An app in a comparison: its name and its maker's own mark. */
+type ComparedApp = { name: string; logo: ReactNode };
+
+/** One benchmark measure (lower is better): DAEX first, then the apps it is set against. */
+type Comparison = {
+  label: string;
+  /** Where DAEX stands ("#1 of 14 apps"), or how far ahead. */
+  standing: string;
+  /** Appended to each number as written (" ms", " MB"). */
+  unit: string;
+  ours: number;
+  others: readonly (ComparedApp & { value: number })[];
+};
+
 /**
- * Before and after as two bars per measure: the old one a dim ghost at full
- * length, the new one lit, drawn to scale over it. The headline number (how
- * many times faster, or how much less) sits above, large.
+ * DAEX against other apps on the same benchmark: one glass panel per measure,
+ * a bar per app drawn to scale against the slowest, DAEX's lit and first.
+ * Only published numbers, with where they come from in the footnote.
  */
-export function MeasureScene({
-  badge,
-  badgeLabel,
-  measures,
+export function CompareScene({
+  ours,
+  comparisons,
   footnote,
 }: {
-  /** The one number to remember ("30×", "−89%"). */
-  badge: string;
-  badgeLabel: string;
-  measures: readonly Measure[];
-  /** Where the numbers come from. */
+  ours: ComparedApp;
+  comparisons: readonly Comparison[];
   footnote: string;
 }) {
   return (
-    <div className="wns-measure">
-      <div className="wns-measure-badge">
-        <span className="wns-measure-badge-value">{badge}</span>
-        <span className="wns-measure-badge-label">{badgeLabel}</span>
-      </div>
-      <ol className="wns-measure-rows">
-        {measures.map((measure, index) => {
-          const share = Math.max(0.025, measure.after / measure.before);
-          return (
-            <li key={measure.label} className="wns-measure-row" style={{ "--wns-order": index } as CSSProperties}>
-              <span className="wns-measure-label">{measure.label}</span>
-              <span className="wns-measure-track" aria-hidden>
-                <span className="wns-measure-before" />
-                <span className="wns-measure-after" style={{ "--wns-share": share } as CSSProperties} />
-              </span>
-              <span className="wns-measure-values">
-                <s>{formatValue(measure.before, measure.unit)}</s>
-                <b>{formatValue(measure.after, measure.unit)}</b>
-              </span>
-            </li>
-          );
-        })}
-      </ol>
+    <div className="wns-compare">
+      {comparisons.map((comparison, panel) => {
+        const rows = [{ ...ours, value: comparison.ours, ours: true }, ...comparison.others.map((other) => ({ ...other, ours: false }))];
+        const most = Math.max(...rows.map((row) => row.value));
+        return (
+          <section key={comparison.label} className="wns-compare-panel">
+            <p className="wns-compare-head">
+              <b>{comparison.label}</b>
+              <em>{comparison.standing}</em>
+            </p>
+            <ol className="wns-compare-rows">
+              {rows.map((row, index) => (
+                <li
+                  key={row.name}
+                  className="wns-compare-row"
+                  data-ours={row.ours ? "true" : undefined}
+                  style={{ "--wns-order": panel * 4 + index } as CSSProperties}
+                >
+                  <span className="wns-compare-name">
+                    <span className="wns-compare-logo" aria-hidden>{row.logo}</span>
+                    {row.name}
+                  </span>
+                  <span className="wns-compare-track" aria-hidden>
+                    <span className="wns-compare-bar" style={{ "--wns-share": Math.max(0.03, row.value / most) } as CSSProperties} />
+                  </span>
+                  <span className="wns-compare-value">{formatValue(row.value, comparison.unit)}</span>
+                </li>
+              ))}
+            </ol>
+          </section>
+        );
+      })}
       <p className="wns-foot">{footnote}</p>
     </div>
   );
@@ -142,65 +152,6 @@ export function NotchScene() {
   );
 }
 
-/** One computer in an update rollout: the one that goes first, or one waiting on it. */
-type RolloutMachine = { name: string; icon: ReactNode; status: string; first?: true };
-
-/**
- * "Update all", caught mid-way: the first computer is checking its health
- * while the rest wait on it. The statuses are the app's own words
- * (`canaryFleetUpdate.ts`); `notes` sit under the panel as small facts.
- */
-export function RolloutScene({
-  title,
-  count,
-  machines,
-  notes,
-}: {
-  title: string;
-  count: string;
-  machines: readonly RolloutMachine[];
-  notes: readonly { icon: ReactNode; text: string }[];
-}) {
-  return (
-    <div className="wns-rollout">
-      <div className="wns-rollout-panel">
-        <p className="wns-rollout-head">
-          <b>{title}</b>
-          <span>{count}</span>
-        </p>
-        <ol className="wns-rollout-rows">
-          {machines.map((machine, index) => (
-            <li
-              key={machine.name}
-              className="wns-rollout-row"
-              data-first={machine.first ? "true" : undefined}
-              style={{ "--wns-order": index } as CSSProperties}
-            >
-              <span className="wns-rollout-icon" aria-hidden>{machine.icon}</span>
-              <span className="wns-rollout-name">
-                {machine.name}
-                {machine.first ? <em>First</em> : null}
-              </span>
-              <span className="wns-rollout-status">
-                <i aria-hidden />
-                {machine.status}
-              </span>
-            </li>
-          ))}
-        </ol>
-      </div>
-      <ul className="wns-rollout-notes">
-        {notes.map((note, index) => (
-          <li key={note.text} style={{ "--wns-order": index } as CSSProperties}>
-            <span aria-hidden>{note.icon}</span>
-            {note.text}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 /**
  * A handful of small features as a grid of tiles, each its icon, name and one
  * line. The words are the features' own (their DAEX Tips and the landing page).
@@ -216,5 +167,136 @@ export function FeatureGridScene({ items }: { items: readonly { icon: ReactNode;
         </li>
       ))}
     </ul>
+  );
+}
+
+/** A computer, a destination or an app: its mark, its name and one line. */
+type SceneItem = { icon: ReactNode; name: string; detail: string; tint?: string };
+
+/**
+ * Building an iPhone app from any computer: the computers it can start on,
+ * the app running on an iPhone in the middle, and the ways onto a real phone,
+ * each with its time from the plan card (`daex apple plan`).
+ */
+export function ShipScene({ from, to, phoneLabel }: { from: readonly SceneItem[]; to: readonly SceneItem[]; phoneLabel: string }) {
+  return (
+    <div className="wns-ship">
+      <ul className="wns-ship-col" aria-label="Build from">
+        {from.map((item, index) => (
+          <SceneRow key={item.name} item={item} order={index} />
+        ))}
+      </ul>
+      <span className="wns-ship-arrow" aria-hidden />
+      <figure className="wns-ship-phone">
+        <div className="wns-ship-screen" aria-hidden>
+          <span className="wns-ship-island" />
+          <span className="wns-ship-status">9:41</span>
+          <span className="wns-ship-title">Acme Shop</span>
+          <span className="wns-ship-item"><i data-tone="a" /><b>Trail shoes</b><em>$89</em></span>
+          <span className="wns-ship-item"><i data-tone="b" /><b>Wool socks</b><em>$14</em></span>
+          <span className="wns-ship-item" data-extra><i data-tone="c" /><b>Water bottle</b><em>$22</em></span>
+          <span className="wns-ship-total"><b>Total</b><em>$125</em></span>
+          <span className="wns-ship-pay">Pay</span>
+        </div>
+        <figcaption className="wns-ship-label">{phoneLabel}</figcaption>
+      </figure>
+      <span className="wns-ship-arrow" aria-hidden />
+      <ul className="wns-ship-col" aria-label="Put it on">
+        {to.map((item, index) => (
+          <SceneRow key={item.name} item={item} order={index + 3} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function SceneRow({ item, order }: { item: SceneItem; order: number }) {
+  return (
+    <li className="wns-row" style={{ "--wns-order": order, "--wns-tint": item.tint } as CSSProperties}>
+      <span className="wns-row-icon" aria-hidden>{item.icon}</span>
+      <span className="wns-row-name">{item.name}</span>
+      <span className="wns-row-detail">{item.detail}</span>
+    </li>
+  );
+}
+
+/** One computer in a chat's run: where it is, what ran there, and how it went. */
+type MachineRun = SceneItem & { ran: string; passed: number; total: number };
+
+/**
+ * One chat's work across the person's computers, as a chart: a row per
+ * computer with what ran there and its result, and a file on its way between
+ * two of them.
+ */
+export function MachinesScene({
+  ask,
+  machines,
+  copy,
+}: {
+  ask: string;
+  machines: readonly MachineRun[];
+  copy: { icon: ReactNode; name: string; route: string; size: string; share: number };
+}) {
+  return (
+    <div className="wns-machines">
+      <p className="wns-machines-ask">{ask}</p>
+      <ol className="wns-machines-list">
+        {machines.map((machine, index) => (
+          <li key={machine.name} className="wns-machine" style={{ "--wns-order": index, "--wns-tint": machine.tint } as CSSProperties}>
+            <span className="wns-row-icon" aria-hidden>{machine.icon}</span>
+            <span className="wns-who">
+              <b>{machine.name}</b>
+              <span>{machine.detail}</span>
+            </span>
+            <span className="wns-machine-ran">{machine.ran}</span>
+            <span className="wns-machine-result">
+              <span className="wns-machine-track" aria-hidden>
+                <span className="wns-machine-bar" style={{ "--wns-share": machine.passed / machine.total } as CSSProperties} />
+              </span>
+              <b>{machine.passed} passed</b>
+            </span>
+          </li>
+        ))}
+      </ol>
+      <div className="wns-machines-copy" style={{ "--wns-order": machines.length } as CSSProperties}>
+        <span className="wns-row-icon" aria-hidden>{copy.icon}</span>
+        <span className="wns-who">
+          <b>{copy.name}</b>
+          <span>{copy.route}</span>
+        </span>
+        <span className="wns-machines-copy-track" aria-hidden>
+          <span className="wns-machines-copy-bar" style={{ "--wns-share": copy.share } as CSSProperties} />
+        </span>
+        <span className="wns-machines-copy-size">{copy.size}</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The AI apps that can use DAEX, with their makers' own marks, under the one
+ * address they all sign in to.
+ */
+export function AppsScene({ hub, apps }: { hub: SceneItem & { chip: string }; apps: readonly SceneItem[] }) {
+  return (
+    <div className="wns-apps">
+      <div className="wns-apps-hub">
+        <span className="wns-row-icon" aria-hidden>{hub.icon}</span>
+        <span className="wns-who">
+          <b>{hub.name}</b>
+          <span>{hub.detail}</span>
+        </span>
+        <em>{hub.chip}</em>
+      </div>
+      <ul className="wns-apps-grid">
+        {apps.map((app, index) => (
+          <li key={app.name} className="wns-app" style={{ "--wns-order": index } as CSSProperties}>
+            <span className="wns-app-logo" aria-hidden>{app.icon}</span>
+            <span className="wns-app-name">{app.name}</span>
+            <span className="wns-app-detail">{app.detail}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

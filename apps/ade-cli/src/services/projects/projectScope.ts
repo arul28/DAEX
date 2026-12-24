@@ -1,4 +1,5 @@
 import type { CrossMachineHandoffTransport } from "../../../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
+import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import type { ChatLaunchServiceDeps } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { AdeRuntime, AdeRuntimeSyncOptions } from "../../bootstrap";
 import type { SyncCommandPayload, SyncFileRequest } from "../../../../desktop/src/shared/types";
@@ -285,6 +286,8 @@ export class ProjectScopeRegistry {
        * the bridge is built after this registry.
        */
       crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
+      /** Every project's lanes and whether GitHub has their work (the brain owns the list of projects). */
+      readComputerWork?: CrossMachineComputerWorkRead;
       /** Lets go of the devices a chat drove on other machines when its turn ends (the brain owns the bridge). */
       releaseRemoteWorkDevices?: (event: RemoteWorkTurnRelease) => void;
       /** Removes what an archived or deleted chat added on other machines (the brain owns the bridge). */
@@ -301,7 +304,7 @@ export class ProjectScopeRegistry {
       terminalInputDedupeLedger?: TerminalInputDedupeLedger;
       onDisposeProject?: (projectId: ProjectId) => void;
       /** A project's scope opened (its first open, or a re-open after a dispose). Never awaited; must not throw. */
-      onProjectOpened?: (projectRoot: string) => void;
+      onProjectOpened?: (projectRoot: string, runtime: AdeRuntime) => void;
       /**
        * Stops the devices a removed project's earlier teardown handed off:
        * one that a removal joined while it ran, or a brain exit's, when the
@@ -675,6 +678,9 @@ export class ProjectScopeRegistry {
         ...(this.options.crossMachineHandoffTransport
           ? { crossMachineHandoffTransport: this.options.crossMachineHandoffTransport }
           : {}),
+        ...(this.options.readComputerWork
+          ? { readComputerWork: this.options.readComputerWork }
+          : {}),
         ...(this.options.releaseRemoteWorkDevices
           ? { releaseRemoteWorkDevices: this.options.releaseRemoteWorkDevices }
           : {}),
@@ -730,7 +736,7 @@ export class ProjectScopeRegistry {
         this.options.openStrikes?.clear(projectId, "opened");
         this.notifySyncScopeReady();
         try {
-          this.options.onProjectOpened?.(record.rootPath);
+          this.options.onProjectOpened?.(record.rootPath, scope.runtime);
         } catch (hookError) {
           // A hook never fails an open.
           this.options.logger?.warn("project_scope.open_hook_failed", {

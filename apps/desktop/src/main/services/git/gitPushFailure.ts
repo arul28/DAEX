@@ -21,6 +21,7 @@ export type GitPushFailureKind =
   | "repository_rule"
   | "stale_lease"
   | "non_fast_forward"
+  | "unborn_branch"
   | "hook_declined"
   | "remote_rejected"
   | "permission_denied"
@@ -88,6 +89,19 @@ export function classifyGitPushFailure(
     return {
       kind: "non_fast_forward",
       message: `The remote branch ${branch} has commits this lane does not have. Pull or rebase this lane, then push again.`,
+    };
+  }
+  const missingRefspec = text.match(/src refspec (\S+) does not match any/i)?.[1]?.replace(/^refs\/heads\//, "") ?? null;
+  if (missingRefspec) {
+    const normalizedBranch = (options.branch ?? "").replace(/^refs\/heads\//, "").trim();
+    const mismatchedCustomRef = Boolean(
+      normalizedBranch && missingRefspec !== "HEAD" && missingRefspec !== normalizedBranch,
+    );
+    return {
+      kind: "unborn_branch",
+      message: mismatchedCustomRef
+        ? `The local ref "${missingRefspec}" does not exist or has no commits yet. Check the branch or push refspec, then push again.`
+        : "This branch has no commits yet. Commit first, then push.",
     };
   }
   if (remoteRejectedLower.includes("hook declined")) {
@@ -161,6 +175,7 @@ const USER_FIXABLE_PUSH_FAILURES: ReadonlySet<GitPushFailureKind> = new Set([
   "repository_rule",
   "stale_lease",
   "non_fast_forward",
+  "unborn_branch",
   "hook_declined",
   "permission_denied",
   "auth_failed",
@@ -179,7 +194,7 @@ function isUserFixablePushFailure(failure: GitPushFailure, detail: string): bool
 export async function runGitPushOrThrow(
   args: string[],
   opts: GitRunOptions & { branch?: string | null },
-): Promise<void> {
+): Promise<string> {
   const { branch, ...runOpts } = opts;
   const res = await runGitWithGithubAuthFallback(args, runOpts);
   // Same as runGitOrThrow: a stop or a timeout is not a refusal by the remote.
@@ -190,6 +205,6 @@ export async function runGitPushOrThrow(
       res.stalled === true,
     );
   }
-  if (res.exitCode === 0) return;
+  if (res.exitCode === 0) return res.stdout;
   throw gitPushError(res.stderr.trim() || res.stdout.trim() || `git ${args.join(" ")} failed`, { branch });
 }

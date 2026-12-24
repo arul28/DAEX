@@ -1,0 +1,88 @@
+import { describe, expect, it } from "vitest";
+import { classifyRemoteUpdateTransportFailure } from "./fetchTransportFailure";
+
+describe("classifyRemoteUpdateTransportFailure", () => {
+  it("classifies remote network resets and timeouts as transient_network", () => {
+    const reset = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    });
+    expect(classifyRemoteUpdateTransportFailure(reset, "https://api.daex.dev/updates/policy")).toBe("transient_network");
+
+    const undiciSocket = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+    });
+    expect(classifyRemoteUpdateTransportFailure(undiciSocket, "https://api.daex.dev/updates/policy")).toBe("transient_network");
+
+    const chromium = new Error("net::ERR_NETWORK_CHANGED");
+    expect(classifyRemoteUpdateTransportFailure(chromium, "https://github.com/releases/latest")).toBe("transient_network");
+
+    expect(classifyRemoteUpdateTransportFailure(new Error("net::ERR_CONNECTION_TIMED_OUT"), "https://github.com/releases/latest")).toBe("transient_network");
+    expect(classifyRemoteUpdateTransportFailure(new Error("net::ERR_NETWORK_IO_SUSPENDED"), "https://github.com/releases/latest")).toBe("transient_network");
+    expect(classifyRemoteUpdateTransportFailure(new Error("net::ERR_SSL_PROTOCOL_ERROR"), "https://github.com/releases/latest")).toBe("transient_network");
+    expect(classifyRemoteUpdateTransportFailure(
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("write EPROTO ... SSL routines:ssl3_get_record:wrong version number"), {
+          code: "ERR_SSL_WRONG_VERSION_NUMBER",
+        }),
+      }),
+      "https://api.daex.dev/updates/policy",
+    )).toBe("transient_network");
+    expect(classifyRemoteUpdateTransportFailure(new Error("Request timed out"), "https://github.com/releases/latest")).toBe("transient_network");
+    expect(classifyRemoteUpdateTransportFailure(
+      new Error("Timed out downloading https://github.com/releases/latest/download/daex.zip"),
+      "https://github.com/releases/latest",
+    )).toBe("transient_network");
+  });
+
+  it("classifies client-side TLS cert verification failures as tls_verification", () => {
+    const altname = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("Hostname/IP does not match certificate's altnames"), {
+        code: "ERR_TLS_CERT_ALTNAME_INVALID",
+      }),
+    });
+    expect(classifyRemoteUpdateTransportFailure(altname, "https://api.daex.dev/updates/policy")).toBe("tls_verification");
+
+    const selfSigned = Object.assign(new Error("self-signed certificate"), {
+      code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+    });
+    expect(classifyRemoteUpdateTransportFailure(selfSigned, "https://api.daex.dev/updates/policy")).toBe("tls_verification");
+  });
+
+  it("returns null for loopback URLs, HTTP 5xx, and non-transport bugs", () => {
+    const reset = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    });
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://127.0.0.1:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://127.0.0.2:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://localhost:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://localhost.:4321/updates/policy")).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(reset, "http://[::1]:4321/updates/policy")).toBeNull();
+
+    const loopbackTlsCause = Object.assign(new Error("self-signed certificate"), {
+      code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+      cause: new Error("connect 127.0.0.1:8443"),
+    });
+    expect(classifyRemoteUpdateTransportFailure(loopbackTlsCause)).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED (127.0.0.1:8787)"))).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED 0.0.0.0:8787."))).toBeNull();
+    expect(classifyRemoteUpdateTransportFailure(new Error("connect ECONNREFUSED app.localhost:8787"))).toBeNull();
+
+    const http500 = new Error("HTTP 502 Bad Gateway");
+    expect(classifyRemoteUpdateTransportFailure(http500, "https://api.daex.dev/updates/policy")).toBeNull();
+
+    const http504Timeout = Object.assign(new Error("HTTP 504: Request timed out"), { statusCode: 504 });
+    expect(classifyRemoteUpdateTransportFailure(http504Timeout, "https://api.daex.dev/updates/policy")).toBeNull();
+
+    const httpErrorTimeout = Object.assign(new Error("Request timed out"), { name: "HttpError", statusCode: 504 });
+    expect(classifyRemoteUpdateTransportFailure(httpErrorTimeout, "https://api.daex.dev/updates/policy")).toBeNull();
+
+    const jsonError = new SyntaxError('Unexpected token "ECONNRESET" is not valid JSON');
+    expect(classifyRemoteUpdateTransportFailure(jsonError, "https://api.daex.dev/updates/policy")).toBeNull();
+
+    const malformedFeed = Object.assign(
+      new Error("Cannot parse update info from latest.yml: Request timed out"),
+      { code: "ERR_UPDATER_INVALID_UPDATE_INFO" },
+    );
+    expect(classifyRemoteUpdateTransportFailure(malformedFeed, "https://github.com/releases/latest")).toBeNull();
+  });
+});

@@ -223,7 +223,7 @@ let disableDiskCacheForTest = false;
  * snapshot date, and Claude Code's `[1m]` context-window tag (left on, a prefix
  * match would price `claude-opus-4-8[1m]` as `claude-opus-4`).
  */
-function normalizeModelVersion(model: string): string {
+export function normalizeModelVersion(model: string): string {
   return model.trim().replace(/@.*$/, "").replace(/\[1m\]$/i, "").replace(/-\d{8}$/, "");
 }
 

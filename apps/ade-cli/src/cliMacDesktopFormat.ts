@@ -107,7 +107,7 @@ const MAC_DESKTOP_ERROR_HINTS: ReadonlyArray<readonly [code: string, hint: strin
   ],
   [
     MAC_DESKTOP_DISPLAY_UNAVAILABLE_CODE,
-    "No lane screen could be created. `daex screen status --text` reports the mode it fell back to.",
+    "There is no picture or no screen now, for the reason above. `daex screen status --text` shows this lane's screen.",
   ],
   [MAC_DESKTOP_NO_DISPLAY_CODE, "There is no screen yet. Start it first (daex screen start --text), then open, observe or act on it."],
   [
@@ -308,25 +308,26 @@ function desktopGeometry(value: JsonObject): [string, unknown][] {
  */
 function macDesktopObservationSections(
   observation: JsonObject,
-  options: { windowCapture?: boolean } = {},
+  options: { windowCapture?: boolean; compact?: boolean } = {},
 ): string[] {
   const elements = firstArray(observation, ["elements"]);
   const windows = firstArray(observation, ["windows"]);
   const display = firstRecord(observation, ["display"]);
   const sizeLabel = options.windowCapture === true ? "capture" : "display";
+  const compact = options.compact === true;
   const header = renderKeyValues(screenTitle(observation, "observation"), [
     ["observation", observation.id],
-    [screenOwnerNoun(observation.laneId), observation.laneId],
-    ["seat", asString(observation.seatMode)],
-    ["captured", observation.capturedAt],
+    [screenOwnerNoun(observation.laneId), compact ? null : observation.laneId],
+    ["seat", compact ? null : asString(observation.seatMode)],
+    ["captured", compact ? null : observation.capturedAt],
     ["image", observation.screenshotPath],
     ["element map", observation.mapPath],
     [
       sizeLabel,
-      display?.width && display?.height ? `${display.width}x${display.height}` : null,
+      !compact && display?.width && display?.height ? `${display.width}x${display.height}` : null,
     ],
-    ...desktopGeometry(observation),
-    ["points", macDesktopDisplayPointsLine(display, options.windowCapture === true)],
+    ...(compact ? [] : desktopGeometry(observation)),
+    ["points", compact ? null : macDesktopDisplayPointsLine(display, options.windowCapture === true)],
     ["caption", observation.caption],
     ["elements", `${elements.length}/${observation.elementCount ?? elements.length}`],
     // The bracketed number on each line below is an index, not a handle. Say
@@ -363,6 +364,10 @@ function macDesktopObservationSections(
     .filter((line): line is string => typeof line === "string" && line.length > 0);
   if (warnings.length) {
     sections.push("", ...warnings.map((line) => `Warning: ${line}`));
+  }
+  // A window with nothing to click by name can still be clicked by place.
+  if ((!elements.length && windows.length) || warnings.some((line) => line.startsWith("Couldn't read window"))) {
+    sections.push("", `next: find it in a picture, then click by point (--x <x> --y <y> --local) — run: ${BRAND.CLI} screen screenshot`);
   }
   sections.push(...macDesktopWindowsFooter(windows));
   return sections;
@@ -791,7 +796,7 @@ export function formatMacDesktopAction(value: unknown): string {
     ...macDesktopAnswerLines(result, resolved),
     "",
     renderKeyValues(screenTitle(result, "action"), [
-      ["ok", result.ok ?? true],
+      ["ok", result.ok === false ? false : null],
       ["action", result.action],
       ["mode", result.mode],
       // A bare Escape or Return on a dialog presses its button rather than
@@ -801,7 +806,7 @@ export function formatMacDesktopAction(value: unknown): string {
     ]),
   ].join("\n");
   if (!observation) return header;
-  return [header, "", ...macDesktopObservationSections(observation)].join("\n");
+  return [header, "", ...macDesktopObservationSections(observation, { compact: true })].join("\n");
 }
 
 /**

@@ -1,4 +1,8 @@
-import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { readHostedProject } from "../../../shared/adeCloud/accountReader";
+import { copyOperations } from "../../../shared/projectCopyPlan";
+import { webSurveys } from "./surveys";
+import { readAccountProjectList, sameRepositoryNow, subscribeAccountProjectList } from "../../state/accountProjectListStore";
+import { canonicalAccountProjectOrigin, publishedOriginOf } from "../../state/publishedOrigin";
 import type {
   AdeAccountMachine,
   AdeAccountMachinePairResult,
@@ -12,9 +16,11 @@ import type {
   RemoteRuntimeDoctorResult,
   RemoteRuntimeProjectRecord,
   RemoteRuntimeUpdateAndRestartResult,
+  SyncMobileProjectSummary,
   SyncRemoteCommandAction,
   UpdateImpact,
   CloneProjectInput,
+  WebCreateGithubRepoInput,
 } from "../../../shared/types";
 import { markExpected } from "../../../shared/expectedError";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
@@ -35,24 +41,34 @@ import { resolveMachinePresence } from "../../../shared/types/power";
 import { wakeWebCloudMachine } from "../workspace/webCloudMachines";
 import { adeCloudLaneIndexKnown, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { accountProjectOrigins } from "../../../shared/accountProject";
+import { accountProjectOrigins, type AccountProjectMetadata } from "../../../shared/accountProject";
 import { ADE_CLOUD_NAME, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
-import { createAdeCloudAccountReader } from "../../../shared/adeCloud/accountReader";
+import { createAdeCloudAccountReader, type AdeCloudReadScope } from "../../../shared/adeCloud/accountReader";
 import { SAVED_CHATS_MACHINE_PREFIX, savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { runAdeCloudAccountCall, type AdeCloudAccountCallFn } from "../../../shared/adeCloud/accountCalls";
 import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
 import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer, type CloudChatSendRequest } from "../../../shared/adeCloudMachine";
 import { isCloudTierId } from "../../../shared/cloudTiers";
-import { CloudApiError } from "../../../shared/cloudApiClient";
-import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
+import { CloudApiError, bumpSharedCloudWriteEpoch, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
+import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { WOKEN_MACHINE_STILL_STARTING, cloudComputerComingUp, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { createAccountSettingsNamespace } from "./accountSettings";
 import { createWebBots } from "./bots";
+import { createCloudChatLaunches } from "./cloudChatLaunches";
+import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
+import { captureWebPreConnectStep } from "../preConnectAnalytics";
+import { bytesToBase64 } from "../../../shared/base64";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import {
+  getWebHostCapabilities,
+  remotePinMachineName,
+  WEB_HOST_CAPABILITIES,
+  type WebHostCapabilities,
+} from "./hostCapabilities";
 
 /** Between two dials of a cloud computer that is coming up. */
 const WOKEN_CONNECT_RETRY_MS = 5_000;
@@ -74,7 +90,7 @@ const ACCOUNT_WIDE_MEMBERS: ReadonlySet<string> = new Set([
 /**
  * Namespaces that only reach the account's ADE Cloud through whichever
  * computer answers: cloud access, the cloud computers, their sleep and wake,
- * and the account's agent limits (`webclient/adapter/cloud.ts`). The
+ * and the account's always-allow rules (`webclient/adapter/cloud.ts`). The
  * Connections panel reads them, and its Wake must work while the displayed
  * computer is the one that dropped.
  */
@@ -247,6 +263,8 @@ export function createFederatedWebAdapter({
     adapter: AdeWebAdapter;
     /** The account answers this binding (`isAccountAnsweredPin`): no machine client to follow. */
     accountAnswered?: boolean;
+    /** What the account reader reads for this binding. Its origin follows a publish to GitHub. */
+    readScope?: AdeCloudReadScope;
   }>();
   const adapters = new Set<AdeWebAdapter>([fallbackAdapter]);
   let currentAdapter = fallbackAdapter;
@@ -491,10 +509,45 @@ export function createFederatedWebAdapter({
   // resting cloud computer, reads with no computer awake. Its GitHub reads use
   // the fallback adapter's GitHub client, which follows the account's grant.
   const adeCloudReader = createAdeCloudAccountReader({
+    hosted: async (input) => readHostedProject(input, await accountClient.readAccountProjects(),
+      accountClient.getDirectoryBaseUrl(), await accountClient.getAccessToken()),
     cloud: () => webAccountCloudApi(accountClient),
     github: () => fallbackAdapter.ade.githubDirect?.request ?? null,
     accountCall: () => ((call) => runAdeCloudAccountCall(webAccountCloudApi(accountClient), call)) as AdeCloudAccountCallFn,
   });
+
+  /** A binding's origin, or the GitHub one when its project was published since the binding was made. */
+  const currentOriginOf = (binding: RemoteBinding): string | null => {
+    const list = readAccountProjectList();
+    return (list.state === "ready" ? publishedOriginOf(binding, list.projects) : null) ?? binding.gitOriginUrl ?? null;
+  };
+
+  /**
+   * Publish to GitHub (here or on another device) changed a project's origin:
+   * the open tabs and their readers leave the DAEX repository. The adapters
+   * stay, so chats and subscriptions go on.
+   */
+  const followPublishedOrigins = (): void => {
+    const list = readAccountProjectList();
+    if (list.state !== "ready") return;
+    for (const { readScope } of adaptersByBinding.values()) {
+      const origin = readScope ? publishedOriginOf({ gitOriginUrl: readScope.origin }, list.projects) : null;
+      if (readScope && origin) readScope.origin = origin;
+    }
+    const moved = (binding: RemoteBinding): RemoteBinding => {
+      const origin = isAdeCloudBinding(binding) ? publishedOriginOf(binding, list.projects) : null;
+      if (!origin) return binding;
+      const readScope = adaptersByBinding.get(binding.key)?.readScope;
+      if (readScope) readScope.origin = origin;
+      return { ...binding, gitOriginUrl: origin };
+    };
+    const openBindings = workspace.openBindings.map(moved);
+    if (activeBinding) activeBinding = moved(activeBinding);
+    if (openBindings.every((entry, index) => entry === workspace.openBindings[index])) return;
+    workspace = { ...workspace, openBindings };
+    persist();
+  };
+  const stopFollowingPublishedOrigins = subscribeAccountProjectList(followPublishedOrigins);
 
   /** One adapter per binding the account answers, over a stand-in client that never dials. */
   const accountAnsweredAdapterFor = (
@@ -502,21 +555,22 @@ export function createFederatedWebAdapter({
     options?: { inheritActiveOrigin?: boolean },
   ): AdeWebAdapter => {
     const existing = adaptersByBinding.get(binding.key);
-    if (existing?.accountAnswered) return existing.adapter;
+    if (existing?.accountAnswered) {
+      // The project moved to GitHub, or its address is known now: read there from here.
+      if (existing.readScope && binding.gitOriginUrl) existing.readScope.origin = currentOriginOf(binding);
+      return existing.adapter;
+    }
     const inheritActiveOrigin = options?.inheritActiveOrigin !== false;
-    const client = createAdeCloudSyncClient({
-      binding,
-      reader: adeCloudReader,
-      scope: {
-        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
-        // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
-        origin: binding.gitOriginUrl ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
-        machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
-      },
-    });
+    const readScope: AdeCloudReadScope = {
+      // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
+      // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
+      origin: currentOriginOf(binding) ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
+      machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
+    };
+    const client = createAdeCloudSyncClient({ binding, reader: adeCloudReader, scope: readScope });
     const adapter = createAdeWebAdapter(client, [], accountClient);
     adapter.bindProject(projectInfo(binding), binding.projectId);
-    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true });
+    adaptersByBinding.set(binding.key, { kind: "project", targetId: binding.targetId, client, adapter, accountAnswered: true, readScope });
     adapters.add(adapter);
     return adapter;
   };
@@ -703,13 +757,18 @@ export function createFederatedWebAdapter({
     if (!origin) return null;
     const open = workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && sameRepositoryNow(normalizeGitRemoteIdentity(entry.gitOriginUrl ?? null), origin));
     if (open) return open;
-    let accountProjectId = `repo:${origin}`;
+    const accountProjectId = `repo:${origin}`;
     try {
       const list = await accountClient.readAccountProjects();
       const project = list.state === "ready"
         ? list.projects.find((entry) => accountProjectOrigins(entry).includes(origin))
         : undefined;
-      if (project) accountProjectId = project.id;
+      if (project) return adeCloudBinding({
+        accountProjectId: project.id,
+        displayName: project.displayName ?? project.name,
+        gitOriginUrl: copy?.gitOriginUrl ?? null,
+        iconDataUrl: project.iconSource ? project.iconDataUrl ?? null : copy?.iconDataUrl ?? null,
+      });
     } catch (error) {
       // The repository's address names the tab until the account answers.
       console.warn("[ade-web] account projects read failed; the ADE Cloud tab is named by the repository address", error);
@@ -739,11 +798,12 @@ export function createFederatedWebAdapter({
    */
   const openAdeCloudProject = (projectId: string, given: OpenProjectBinding | null | undefined): RemoteBinding => {
     const known = isAdeCloudBinding(given) ? given : workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && entry.projectId === projectId);
+    const row = readAccountProjectList().projects.find((entry) => entry.id === projectId);
     const binding = adeCloudBinding({
       accountProjectId: projectId,
-      displayName: known?.displayName ?? projectId,
-      gitOriginUrl: known?.gitOriginUrl ?? null,
-      iconDataUrl: known?.iconDataUrl ?? null,
+      displayName: row?.displayName ?? row?.name ?? known?.displayName ?? projectId,
+      gitOriginUrl: (known ? currentOriginOf(known) : null) ?? (row ? canonicalAccountProjectOrigin(row) : null),
+      iconDataUrl: row?.iconSource ? row.iconDataUrl ?? null : known?.iconDataUrl ?? null,
     });
     return commitRestingBinding(binding);
   };
@@ -773,6 +833,24 @@ export function createFederatedWebAdapter({
       iconDataUrl: null,
     };
     return commitRestingBinding(binding);
+  };
+
+  /** A connected computer's project, as the pin of every call to it. */
+  const bindingOfProject = (targetId: string, project: SyncMobileProjectSummary): RemoteBinding => {
+    const environment = manager.getSession(targetId)?.environment;
+    const info = projectInfo(project);
+    return {
+      kind: "remote",
+      key: bindingKey(targetId, project.id),
+      targetId,
+      runtimeName: environment?.machineName ?? "Machine",
+      hostname: environment?.hostIdentity?.name,
+      projectId: project.id,
+      rootPath: info.rootPath,
+      displayName: info.displayName,
+      gitOriginUrl: gitOriginUrl(project),
+      iconDataUrl: project.iconDataUrl ?? null,
+    };
   };
 
   const openProject = async (
@@ -821,19 +899,7 @@ export function createFederatedWebAdapter({
       }
       const { project } = await manager.openProject(targetId, projectId);
       const info = projectInfo(project);
-      const environment = manager.getSession(targetId)?.environment;
-      const binding: RemoteBinding = {
-        kind: "remote",
-        key: bindingKey(targetId, project.id),
-        targetId,
-        runtimeName: environment?.machineName ?? "Machine",
-        hostname: environment?.hostIdentity?.name,
-        projectId: project.id,
-        rootPath: info.rootPath,
-        displayName: info.displayName,
-        gitOriginUrl: gitOriginUrl(project),
-        iconDataUrl: project.iconDataUrl ?? null,
-      };
+      const binding = bindingOfProject(targetId, project);
       if (seq !== openSeq) return binding;
       // The guard has to span the commit, not just the await: binding the new
       // adapter can drive the client and the manager synchronously, and until
@@ -958,12 +1024,18 @@ export function createFederatedWebAdapter({
     // Add project on the web puts a GitHub repository on the account, with
     // this browser's own account token: no computer needed (S13).
     // The caller records the added row (`noteAccountProjectChange`).
+    accountMetadata: (id: string, patch: AccountProjectMetadata) => accountClient.updateProjectMetadata(id, patch),
     async accountAdd(origin: string) {
       return await accountClient.addAccountProject(origin);
     },
+    async accountRemove(projectId: string) {
+      return await accountClient.removeAccountProject(projectId);
+    },
     // A connected machine read a changed list from the account: read it too.
     onAccountListChanged(cb: () => void) {
-      return manager.subscribeAccountProjectsChanged(cb);
+      const stopHost = manager.subscribeAccountProjectsChanged(cb);
+      const stopDirectory = accountClient.watchProjects?.(cb);
+      return () => { stopHost(); stopDirectory?.(); };
     },
     async setRecentPinned() {
       return await listRecent();
@@ -1224,11 +1296,94 @@ export function createFederatedWebAdapter({
   // through the account, the same path Connect takes. It never moves the
   // machine on screen; `background` (a repository tab opening) also skips a
   // machine the person disconnected and never parks another one for room.
-  /** The account server's ADE Cloud computer with this machine key, or null (none, or no answer). */
-  const serverComputerOf = async (machineKey: string) => {
+  const SERVER_COMPUTERS_CACHE_TTL_MS = 5_000;
+  let cachedServerComputers: {
+    computers: CloudInstance[];
+    fetchedAtMs: number;
+    writeEpoch: number;
+    userId: string | null;
+  } | null = null;
+  let inFlightServerComputers: {
+    promise: Promise<CloudInstance[] | null>;
+    writeEpoch: number;
+    userId: string | null;
+  } | null = null;
+  let bootstrapSeedConsumedKey: string | null = null;
+  const serverComputersEpoch = (): number =>
+    (accountClient.cloudWriteEpochValue?.() ?? 0) + getSharedCloudWriteEpoch();
+  const invalidateServerComputers = (): void => {
+    cachedServerComputers = null;
+    bumpSharedCloudWriteEpoch();
+    accountClient.noteCloudWrite?.();
+    bootstrapSeedConsumedKey = `${accountClient.getSnapshot().userId ?? ""}:${serverComputersEpoch()}`;
+  };
+  const listServerComputers = async (options?: { forceRefresh?: boolean }): Promise<CloudInstance[] | null> => {
+    const userId = accountClient.getSnapshot().userId ?? null;
+    const writeEpoch = serverComputersEpoch();
+    const seedKey = `${userId ?? ""}:${writeEpoch}`;
+    if (!options?.forceRefresh) {
+      if (
+        cachedServerComputers
+        && cachedServerComputers.writeEpoch === writeEpoch
+        && cachedServerComputers.userId === userId
+        && Date.now() - cachedServerComputers.fetchedAtMs < SERVER_COMPUTERS_CACHE_TTL_MS
+      ) {
+        return cachedServerComputers.computers;
+      }
+      if (bootstrapSeedConsumedKey !== seedKey) {
+        bootstrapSeedConsumedKey = seedKey;
+        const seeded = accountClient.peekBootstrapCloudInstances?.() ?? null;
+        if (seeded && Date.now() - seeded.atMs < SERVER_COMPUTERS_CACHE_TTL_MS) {
+          cachedServerComputers = {
+            computers: seeded.instances,
+            fetchedAtMs: seeded.atMs,
+            writeEpoch,
+            userId,
+          };
+          return seeded.instances;
+        }
+      }
+      if (
+        inFlightServerComputers
+        && inFlightServerComputers.writeEpoch === writeEpoch
+        && inFlightServerComputers.userId === userId
+      ) {
+        return await inFlightServerComputers.promise;
+      }
+    }
+    // Once a live server query starts (including `forceRefresh`), never fall
+    // back to the startup bootstrap snapshot for this `(userId, writeEpoch)`.
+    bootstrapSeedConsumedKey = seedKey;
     const api = webAccountCloudApi(accountClient);
     if (!api) return null;
-    const computers = await api.listComputers().catch(() => null);
+    const request = api.listComputers().then((computers) => {
+      if (
+        serverComputersEpoch() === writeEpoch
+        && (accountClient.getSnapshot().userId ?? null) === userId
+      ) {
+        cachedServerComputers = {
+          computers,
+          fetchedAtMs: Date.now(),
+          writeEpoch,
+          userId,
+        };
+      }
+      return computers;
+    }).catch((error: unknown) => {
+      console.warn("[ade-web] cloud computers list failed", error);
+      return null;
+    });
+    const flight = { promise: request, writeEpoch, userId };
+    if (!options?.forceRefresh) inFlightServerComputers = flight;
+    try {
+      return await request;
+    } finally {
+      if (inFlightServerComputers === flight) inFlightServerComputers = null;
+    }
+  };
+  /** The account server's ADE Cloud computer with this machine key, or null (none, or no answer). */
+  const serverComputerOf = async (machineKey: string, options?: { forceRefresh?: boolean }) => {
+    const computers = await listServerComputers(options);
     return computers?.find((entry) => sameMachineKey(entry.metadata?.ade_machine_key ?? "", machineKey)) ?? null;
   };
   const isSleepingServerComputer = (computer: { status: string }) => /^(sleeping|stopped|asleep)$/i.test(computer.status);
@@ -1293,7 +1448,7 @@ export function createFederatedWebAdapter({
         || (presence === "online" && !liveHere
           && (isAdeCloudComputer({ machineKey: key }) || (!background && !adeCloudLaneIndexKnown())))
       ));
-      const askedComputer = askServer ? await serverComputerOf(key) : null;
+      const askedComputer = askServer ? await serverComputerOf(key, { forceRefresh: forceWakeCheck }) : null;
       const serverComputer = askedComputer && isSleepingServerComputer(askedComputer) ? askedComputer : null;
       // A background connect never wakes one: it stops here instead of dialing.
       if (background && serverComputer) {
@@ -1329,10 +1484,12 @@ export function createFederatedWebAdapter({
               return true;
             },
           });
+          invalidateServerComputers();
           woke = true;
         } catch (error) {
           // The start's answer can be lost while the computer comes up all the same.
-          const after = await serverComputerOf(key);
+          invalidateServerComputers();
+          const after = await serverComputerOf(key, { forceRefresh: true });
           woke = after != null && cloudComputerComingUp(after);
           if (!woke) wakeFailure = error instanceof Error ? error.message : String(error);
         }
@@ -1528,7 +1685,7 @@ export function createFederatedWebAdapter({
         const result = await machinesOverrides.connect(machineKey);
         if (!result.ok) throw markExpected(new Error(result.message), "network");
       },
-      callRemote: async (targetId, params) => {
+      callRemote: async (targetId, params, options) => {
         // A saved machine this tab has not dialed yet: a background dial, never
         // undoing the person's Disconnect. One that does not answer is off.
         if (manager.getClient(targetId)?.getStatus().state !== "connected") {
@@ -1540,17 +1697,23 @@ export function createFederatedWebAdapter({
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old for ${BRAND.BOTS_NAME}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand("bots.call", params, { projectId: null });
+        return await client.sendCommand("bots.call", params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       // `bots.adoptChat`: only a machine this tab already reaches (the chat is on it); an older one says so.
-      callRemoteMethod: async (targetId, method, params) => {
+      callRemoteMethod: async (targetId, method, params, options) => {
         const client = manager.getClient(targetId);
         if (!client || client.getStatus().state !== "connected") throw markExpected(new Error("The machine is not connected."), "network");
         if (method !== "bots.adoptChat" || !clientSupportsAction(client, method)) {
           const name = getConnectionSnapshot().connections.find((entry) => entry.target.id === targetId)?.target.name?.trim() || "that computer";
           throw new AdeExpectedError(`${BRAND.NAME} on ${name} is too old to make a chat a ${BRAND.BOT_NOUN}. Update it, then try again.`, "environment");
         }
-        return await client.sendCommand(method, params, { projectId: null });
+        return await client.sendCommand(method, params, {
+          projectId: null,
+          ...(typeof options?.timeoutMs === "number" ? { timeoutMs: options.timeoutMs } : {}),
+        });
       },
       pairMachineKey: async (machineKey) => {
         const result = await machinesOverrides.connect(machineKey);
@@ -1574,7 +1737,47 @@ export function createFederatedWebAdapter({
   );
   const botsOverrides = webBots.namespace;
 
+  /** A member of the adapter a call is pinned to, past this file's own answer for it. */
+  const machineMember = <T>(namespace: string, member: string): T => dynamicMember([namespace, member], { machine: true }) as T;
+  const machineNamespace = <T extends object>(namespace: string): T => new Proxy({} as T, {
+    get: (_target, member) => typeof member === "string" ? machineMember(namespace, member) : undefined,
+  });
+  const cloudChatLaunches = createCloudChatLaunches({
+    cloud: () => (browserAccountIsSignedIn(accountClient.getSnapshot().state) ? webAccountCloudApi(accountClient) : null),
+    computers: () => listServerComputers({ forceRefresh: true }),
+    connect: async (machineKey, options) => {
+      // A computer that just joined isn't in the list this page read yet.
+      if (!accountMachineFor(machineKey)) await accountClient.loadMachines().catch(() => undefined);
+      const result = await machinesOverrides.connect(machineKey, options);
+      return result.ok && result.address.kind === "remote" ? result.address.targetId : null;
+    },
+    projectOn: async (targetId, projectOrigin) => {
+      const find = (projects: readonly SyncMobileProjectSummary[] | undefined) => projects?.find((project) =>
+        project.isAvailable && sameRepositoryNow(normalizeGitRemoteIdentity(gitOriginUrl(project)), projectOrigin));
+      const project = find(manager.getSession(targetId)?.projects)
+        ?? find((await manager.getClient(targetId)?.refreshProjectCatalog())?.projects);
+      return project ? bindingOfProject(targetId, project) : null;
+    },
+    brain: machineNamespace<Window["ade"]["chatLaunch"]>("chatLaunch"),
+    readImage: (path, pin) => machineMember<Window["ade"]["agentChat"]["getImageDataUrl"]>("agentChat", "getImageDataUrl")(path, pin),
+    stageFile: async ({ bytes, filename, contentType }, pin) => {
+      const chat = machineNamespace<Window["ade"]["agentChat"]>("agentChat");
+      const { mode } = await chat.getAttachmentStagingMode(pin);
+      return mode === "chunked" && chat.stageBrowserAttachment
+        ? await chat.stageBrowserAttachment({ file: new File([bytes], filename, { type: contentType }), filename }, pin)
+        : await chat.saveTempAttachment({ data: bytesToBase64(bytes), filename }, pin);
+    },
+    onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null),
+    onChatOpened: captureCloudChatAutoOpened,
+    onComputersChanged: () => {
+      invalidateServerComputers();
+      void import("../../components/remoteTargets/useCloudMachines").then((module) => module.refreshCloudMachines());
+    },
+  });
+  const cloudLaunchesAccountDispose = accountClient.onSessionCleared?.(() => cloudChatLaunches.reset());
+
   const OVERRIDES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+    chatLaunch: cloudChatLaunches.chatLaunch as unknown as Readonly<Record<string, unknown>>,
     bots: botsOverrides as unknown as Readonly<Record<string, unknown>>,
     adeCloud: adeCloudOverrides,
     cloud: cloudQueueOverrides,
@@ -1582,6 +1785,25 @@ export function createFederatedWebAdapter({
     machines: machinesOverrides,
     app: appOverrides,
     personalChats: personalChatsOverrides,
+    analytics: { surveys: webSurveys(accountClient) },
+    githubDirect: {
+      createProjectRepository: (input: WebCreateGithubRepoInput) => {
+        const direct = fallbackAdapter.ade.githubDirect;
+        if (typeof direct?.createProjectRepository !== "function") {
+          return Promise.reject(new Error("Creating a GitHub repository requires updating DAEX."));
+        }
+        return direct.createProjectRepository(input);
+      },
+    },
+    accountProjects: { list: () => accountClient.readAccountProjects() },
+    projects: {
+      ...copyOperations(async <T>(method: string, args: object, id?: string | null) => {
+        const target = id || activeBinding?.targetId;
+        const client = target && manager.getClient(target);
+        if (!client) throw new Error("Connect to this computer and try again.");
+        return await client.sendCommand(method, { ...args }, { projectId: null }) as T;
+      }),
+    },
     project: projectOverrides,
     remoteRuntime: remoteRuntimeOverrides,
   };
@@ -1604,10 +1826,10 @@ export function createFederatedWebAdapter({
   };
 
   const namespaceProxyCache = new Map<string, unknown>();
-  const dynamicMember = (path: PropertyKey[]): unknown => {
+  const dynamicMember = (path: PropertyKey[], options?: { machine?: boolean }): unknown => {
     // Overrides win over the displayed adapter, and are never cached as proxies
     // — they are already the final value.
-    if (path.length === 2) {
+    if (path.length === 2 && options?.machine !== true) {
       const overrides = OVERRIDES[String(path[0])];
       if (overrides && Object.prototype.hasOwnProperty.call(overrides, path[1] as string)) {
         return overrides[path[1] as string];
@@ -1726,8 +1948,31 @@ export function createFederatedWebAdapter({
     return current;
   };
 
+  const hostCapabilities: WebHostCapabilities = {
+    checkAction: (action, pin) => {
+      if (pin && isAccountAnsweredPin(pin)) {
+        return { supported: null, machineName: remotePinMachineName(pin) };
+      }
+      if (pin?.kind === "remote") {
+        const client = manager.getClient(pin.targetId);
+        const machineName = remotePinMachineName(pin) || client?.getStatus().hostName?.trim() || null;
+        if (!client) return { supported: null, machineName };
+        const descriptors = client.getCommandDescriptors();
+        if (descriptors.length === 0) return { supported: null, machineName };
+        return { supported: descriptors.some((descriptor) => descriptor.action === action), machineName };
+      }
+      const activeCapabilities = getWebHostCapabilities(currentAdapter.ade);
+      return activeCapabilities
+        ? activeCapabilities.checkAction(action, pin)
+        : { supported: null, machineName: null };
+    },
+  };
+
   const surface = new Proxy({} as Window["ade"], {
-    get: (_target, property) => dynamicMember([property]),
+    get: (_target, property) => {
+      if (property === WEB_HOST_CAPABILITIES) return hostCapabilities;
+      return dynamicMember([property]);
+    },
   });
 
   /**
@@ -1903,7 +2148,10 @@ export function createFederatedWebAdapter({
       return () => activeAdapterListeners.delete(listener);
     },
     dispose() {
+      stopFollowingPublishedOrigins();
       webBots.dispose();
+      cloudLaunchesAccountDispose?.();
+      cloudChatLaunches.dispose();
       invalidationDispose();
       managerDispose();
       accountMachinesDispose();

@@ -20,16 +20,24 @@ import { ROTATING_OWNER_RELEASED } from "../account/rotatingCredentialOwner";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { isProviderOffHere } from "../ai/providerOffHere";
 import { isRecord } from "../shared/utils";
-import { entryOfLocalLogin, readBackLoginHashes, removeWholeLogin, writeAppliedState, type AppliedStateFile } from "./providerLoginApply";
+import {
+  appliedEntryState,
+  entryOfLocalLogin,
+  hasAppliedTargets,
+  readBackLoginHashes,
+  removeWholeLogin,
+  type AppliedStateFile,
+} from "./providerLoginApply";
 import type { ParsedLogin } from "./providerLoginCarry";
 import { keyringLogin } from "./providerLoginAllow";
 import { antigravityKeychainAccount, decodeKeychainSecret, isKeyringPlatform, readKeychainSecret, type AntigravityKeychainSlot } from "./providerLoginKeychain";
 import { REWRITE_MS } from "./providerLoginCodexAccounts";
-import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
+import { notifyProviderLoginsChanged } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, providerLoginKey, shortHash, spareOriginIds, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { OffHereMark, ProviderLoginStateFile } from "./providerLoginState";
 import {
   accountHash,
+  isAppliedShadowedByOsStore,
   isOffHere,
   type LeaveHereArgs,
   type LoginMemo,
@@ -237,7 +245,9 @@ export function createWhere(s: SyncShared) {
     if (!full) return "waiting";
     if (own && !own.deleted) {
       const otherOwner = memo.class === "renewing" && own.refreshOwner && own.refreshOwner !== machine.deviceId && own.refreshOwner !== ROTATING_OWNER_RELEASED;
-      const inAccount = metaFor(vault, own)?.contentHash === memo.contentHash || state.pushed[memo.key]?.pushedHash === memo.contentHash;
+      const inAccount = metaFor(vault, own)?.contentHash === memo.contentHash
+        || state.pushed[memo.key]?.pushedHash === memo.contentHash
+        || state.offHere?.[memo.key]?.contentHash === memo.contentHash;
       if (!inAccount && !otherOwner) {
         leaving.add(memo.key);
         try {
@@ -275,15 +285,30 @@ export function createWhere(s: SyncShared) {
     if (own && !own.deleted) release(vault, memo.key);
     delete state.pushed[memo.key];
     if (state.writtenBack?.[memo.key]) delete state.writtenBack[memo.key];
-    // It stays out: no other account takes its place by itself.
+    // It stays out: no other account takes its place by itself, unless another
+    // active account is already selected/applied here (a switch in progress, or
+    // a dying process from the old account rewriting its file after a switch).
     const applied = s.appliedCache;
     if (applied) {
-      applied.declined = { ...(applied.declined ?? {}), [cloudChoiceKey(provider, memo.slot)]: now() };
-      saveApplied(applied);
+      const place = cloudChoiceKey(provider, memo.slot);
+      const isLiveAllowed = (candidate: string | undefined): boolean => {
+        const candidateRow = candidate ? rows.get(candidate) : undefined;
+        return Boolean(candidateRow && !candidateRow.deleted && !candidateRow.withheld);
+      };
+      const active = applied.applied[place];
+      const chosen = applied.chosen?.[place];
+      if (active && active.source !== memo.key && isLiveAllowed(active.source)) {
+        applied.chosen = { ...(applied.chosen ?? {}), [place]: active.source };
+        if (applied.declined?.[place] != null) delete applied.declined[place];
+      } else if (chosen && chosen !== memo.key && isLiveAllowed(chosen)) {
+        if (applied.declined?.[place] != null) delete applied.declined[place];
+      } else {
+        applied.declined = { ...(applied.declined ?? {}), [place]: now() };
+      }
+      s.saveApplied(applied);
     }
     deps.logger.info("provider_login.removed", { provider, slot: memo.slot, reason: own?.deleted ? "signed_out_everywhere" : "turned_off_here" });
     noteProviderLoginChanged(provider);
-    restartProviderRuntimesWhenIdle(provider);
     notifyProviderLoginsChanged();
     return "left";
   }
@@ -317,16 +342,7 @@ export function createWhere(s: SyncShared) {
     delete state.keychain!.antigravity;
     delete state.pushed[key];
     noteProviderLoginChanged("antigravity");
-    restartProviderRuntimesWhenIdle("antigravity");
     notifyProviderLoginsChanged();
-  }
-
-  function saveApplied(state: AppliedStateFile): void {
-    try {
-      writeAppliedState(deps.adeDir, state);
-    } catch (error) {
-      deps.logger.warn("provider_login.applied_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
-    }
   }
 
   // ── between capture and apply ────────────────────────────────────────
@@ -375,23 +391,56 @@ export function createWhere(s: SyncShared) {
     if (JSON.stringify(state) !== before) saveState(state);
   }
 
+  /** The base Codex login here is an account that stays: one the account still has, for this computer too. */
+  function hasBaseCodexLogin(state: ProviderLoginStateFile): boolean {
+    const vault = deps.vault();
+    if (!vault) return false;
+    const rows = loginRows(vault);
+    return baseCodexKeys(state).some((key) => {
+      const row = rows.get(key);
+      return row !== undefined && !row.deleted && !row.withheld;
+    });
+  }
+
   /** The next apply brings `key` here: into its place when that is free, else (Codex) as an account of its own. */
   function turnOnHere(key: string, state: ProviderLoginStateFile, applied: AppliedStateFile): void {
     const parsed = parseProviderLoginKey(key);
-    if (parsed) {
+    // Chosen for the base place, it would replace the account the chats there use.
+    if (parsed && !(parsed.provider === "codex" && hasBaseCodexLogin(state))) {
       applied.chosen = { ...(applied.chosen ?? {}), [cloudChoiceKey(parsed.provider, parsed.slot)]: key };
-      saveApplied(applied);
+      s.saveApplied(applied);
     }
     if (key.startsWith("codex/")) {
       state.codexWanted = [...new Set([...(state.codexWanted ?? []), key])];
     }
   }
 
+  /** The vault keys of the logins in the providers' own places here now: not the extra Codex homes. */
+  function placeKeys(state: ProviderLoginStateFile): string[] {
+    const appliedPresent = Object.values(s.appliedCache?.applied ?? {})
+      .filter((entry) => {
+        if (!hasAppliedTargets(entry)) return false;
+        const diskState = appliedEntryState(entry);
+        const recognizedFromAccount = diskState === "changed"
+          && [...(s.localStates.get(entry.provider)?.values() ?? [])].some((local) =>
+            local.state === "from_account" && local.key === entry.source);
+        if (diskState !== "present" && diskState !== "unreadable" && !recognizedFromAccount) return false;
+        return !isAppliedShadowedByOsStore(entry, state, ctx);
+      })
+      .map((entry) => entry.source);
+    return [
+      ...Object.entries(state.pushed).filter(([, pushed]) => pushed.absentSince == null).map(([key]) => key),
+      ...appliedPresent,
+    ];
+  }
+
+  /** An extra home can hold a copy of another computer's base login, so a key's form does not say where it is. */
+  const baseCodexKeys = (state: ProviderLoginStateFile): string[] => placeKeys(state).filter((key) => key.startsWith("codex/"));
+
   /** The vault keys of the logins on this computer now. */
   function presentKeys(state: ProviderLoginStateFile): Set<string> {
     return new Set([
-      ...Object.entries(state.pushed).filter(([, pushed]) => pushed.absentSince == null).map(([key]) => key),
-      ...Object.values(s.appliedCache?.applied ?? {}).filter((entry) => entry.files.length || entry.pi || entry.qwen || entry.openCode).map((entry) => entry.source),
+      ...placeKeys(state),
       ...Object.values(state.codexAccounts ?? {}).filter((mark) => !mark.off).map((mark) => mark.key),
     ]);
   }
@@ -417,9 +466,9 @@ export function createWhere(s: SyncShared) {
   }
 
   return {
-    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus },
+    jobs: { matchCloudSwitch, whereForPush, newSignInWhere, ownKeyOf, leaveHere, release, noteOffHere, settleWhere, offHereStatus, baseCodexKeys },
     /** For the person's actions (`providerLoginWhereActions.ts`). */
-    parts: { stuck, presentKeys, accountOf, turnOnHere, saveApplied },
+    parts: { stuck, presentKeys, accountOf, turnOnHere },
   };
 }
 

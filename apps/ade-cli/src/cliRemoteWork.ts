@@ -18,6 +18,7 @@ import {
   type RemoteWorkFileOp,
 } from "../../desktop/src/shared/types/remoteWork";
 import { GIT_CONFIG_OVERRIDE_ARGS, GIT_HEADLESS_PROMPT_ENV, GIT_READ_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
+import { copyGitIndex } from "../../desktop/src/main/services/git/privateIndex";
 import { CliUsageError, asString, isRecord, type JsonObject } from "./cli";
 import { fileSha256 } from "./services/tools/download";
 
@@ -76,7 +77,7 @@ export function withRemoteShellArgs(params: JsonObject, cwd: string, workCopy: M
           ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
         }
         : {
-          ...remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync),
+          ...remoteWorkPayload(workCopy.sync === "none" ? "head" : "build", cwd, workCopy.sync, { allowNoCode: true }),
           ...(workCopy.argv?.length ? { argv: workCopy.argv } : {}),
           // A command there ends its shell, so the next command can sync.
           ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
@@ -115,9 +116,14 @@ export function withRemoteAppleArgs(params: JsonObject, cwd: string, workCopy: M
  * `workCopy.copyHead`), so the caller can say when it is not this one
  * ({@link asIsCodeReport}). An older machine ignores the ask.
  */
-function remoteWorkPayload(kind: "machine" | "build" | "head", cwd: string, sync: MachineWorkCopySync = null): JsonObject {
+function remoteWorkPayload(
+  kind: "machine" | "build" | "head",
+  cwd: string,
+  sync: MachineWorkCopySync = null,
+  options: { allowNoCode?: boolean } = {},
+): JsonObject {
   if (kind === "machine") return { sync: "none" };
-  if (kind === "build") return { ...readLocalWorkSource(cwd), ...(sync ? { sync } : {}) };
+  if (kind === "build") return { ...readLocalWorkSource(cwd, options), ...(sync ? { sync } : {}) };
   return { ...readLocalHead(cwd), sync: "none", ...(sync === "none" ? { reportHead: true } : {}) };
 }
 
@@ -390,13 +396,17 @@ function remoteApkPath(apkPath: string, cwd: string): string {
   return relative.split(path.sep).join("/");
 }
 
-function patchTooLargeError(): CliUsageError {
+function patchTooLargeError(allowNoCode = false): CliUsageError {
+  const hint = allowNoCode
+    ? "Pass --no-code if the command does not need repo files, or --code as-is to reuse the remote copy without syncing."
+    : "Pass --code as-is to reuse the remote copy without syncing.";
   return new CliUsageError(
-    `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again.`,
+    `The uncommitted changes are over ${REMOTE_WORK_MAX_PATCH_BYTES / (1024 * 1024)} MiB. Commit and push them, then run the command again. ${hint} `
+    + "Or carry them over yourself: check out the same commit there, tar the changed files, copy the bundle with daex files push --machine <name> (up to 256 MiB per file), then unpack it and delete the files you deleted, with --code as-is.",
   );
 }
 
-function gitHere(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
+function gitHere(cwd: string, args: string[], env?: NodeJS.ProcessEnv, allowNoCode = false): Buffer {
   const result = spawnSync("git", args, {
     cwd,
     maxBuffer: REMOTE_WORK_MAX_PATCH_BYTES * 2,
@@ -404,7 +414,7 @@ function gitHere(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
     windowsHide: true,
   });
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") {
-    throw patchTooLargeError();
+    throw patchTooLargeError(allowNoCode);
   }
   if (result.error || result.status !== 0) {
     const detail = (result.stderr?.toString("utf8") || result.error?.message || "").trim().split("\n").slice(-2).join(" ");
@@ -451,7 +461,8 @@ export function readLocalHead(cwd: string): JsonObject {
  * The checkout's own index is never touched: the patch is staged in a copy of
  * it, and the diff ignores the user's diff settings so it always applies.
  */
-function readLocalWorkSource(cwd: string): JsonObject {
+function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {}): JsonObject {
+  const allowNoCode = options.allowNoCode === true;
   const { top, head, branch } = localCheckout(cwd);
   // `head` read once, not `HEAD` again: the patch and its declared base stay one commit.
   const originRefsWithHead = (): string[] => gitText(top, ["branch", "-r", "--contains", head, "--format=%(refname:short)"])
@@ -484,7 +495,8 @@ function readLocalWorkSource(cwd: string): JsonObject {
   if (!remoteRefs.length) {
     throw new CliUsageError(
       `Commit ${head.slice(0, 12)} is not on origin as far as this checkout knows, so the other machine cannot check it out. `
-      + "Push it (git push), or fetch if it was pushed from elsewhere (git fetch origin); uncommitted changes travel by themselves.",
+      + "Shells, devices and builds there belong to a copy of your code at that commit. "
+      + `Run git push ${branch ? "-u origin HEAD" : "origin HEAD:refs/heads/<new-branch>"} (or git fetch origin if it was pushed from elsewhere), then run the same command again; uncommitted changes travel by themselves.`,
     );
   }
   const fetchRef = (remoteRefs.find((ref) => ref === `origin/${branch}`) ?? remoteRefs[0]!).slice("origin/".length);
@@ -493,21 +505,21 @@ function readLocalWorkSource(cwd: string): JsonObject {
   let patch: Buffer;
   try {
     try {
-      fs.copyFileSync(indexPath, tempIndex);
+      copyGitIndex(indexPath, tempIndex);
     } catch {
       // No index yet; git builds one.
     }
     const env = { GIT_INDEX_FILE: tempIndex };
-    gitHere(top, ["add", "-A"], env);
+    gitHere(top, ["add", "-A"], env, allowNoCode);
     patch = gitHere(top, [
       "diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "--no-textconv",
       "--src-prefix=a/", "--dst-prefix=b/", head,
-    ], env);
+    ], env, allowNoCode);
   } finally {
     fs.rmSync(tempIndex, { force: true });
   }
   if (patch.length > REMOTE_WORK_MAX_PATCH_BYTES) {
-    throw patchTooLargeError();
+    throw patchTooLargeError(allowNoCode);
   }
   return { head, fetchRef, branch, ...(patch.length ? { patchBase64: patch.toString("base64") } : {}) };
 }

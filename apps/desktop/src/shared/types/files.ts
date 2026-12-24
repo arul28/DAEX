@@ -110,6 +110,14 @@ export type FilesGitStatusEvent = {
 
 export type FilePreviewKind = "text" | "image" | "binary";
 
+/**
+ * How `FileContent.content` was decoded when the file is not UTF-8: UTF-16 by
+ * its byte-order mark, legacy single-byte text as Windows-1252, or mostly-UTF-8
+ * bytes with a few damaged ones. Writing such content back as UTF-8 would
+ * change bytes nobody edited, so editors keep it read-only.
+ */
+export type FileTextDecoding = "utf-16le" | "utf-16be" | "windows-1252" | "utf-8-lossy";
+
 export type FileContent = {
   content: string;
   encoding: "utf-8" | "base64";
@@ -129,6 +137,14 @@ export type FileContent = {
   rangeStart?: number;
   rangeEnd?: number;
   nextOffset?: number | null;
+  /** Set when the file is not UTF-8 text; see `FileTextDecoding`. */
+  textDecoding?: FileTextDecoding;
+  /**
+   * When the file was last written (ms since epoch), so a re-read can tell an
+   * unchanged file from one rewritten at the same size even when `content`
+   * does not hold the whole file.
+   */
+  modifiedAtMs?: number;
 };
 
 export type FilesReadFileRangeArgs = {
@@ -143,6 +159,8 @@ export type FilesReadFileRangeArgs = {
   offset: number;
   /** Bytes to read, clamped to [1, 512KB]. Defaults to 256KB. */
   length?: number;
+  /** Return exact raw bytes as base64 even for text extensions (lossless transfers). */
+  raw?: boolean;
 };
 
 export type FilesReadFileRangeResult = {
@@ -182,6 +200,8 @@ export type FilesGitBlameResult = {
 };
 
 export type FilesReadFileArgs = {
+  /** Supersede an interrupted save before inspecting its outcome. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
   /**
@@ -209,15 +229,60 @@ export type FilesOpenExternalPathResult = {
   pathType: "file" | "directory";
 };
 
+export type FilesBeginLocalSaveArgs = {
+  defaultFileName: string;
+  title?: string;
+};
+
+export type FilesBeginLocalSaveResult =
+  | { canceled: true }
+  | { canceled: false; saveId: string; filePath: string };
+
+export type FilesWriteLocalSaveChunkArgs = {
+  saveId: string;
+  /** Base64-encoded bytes to append to the staged local save. */
+  chunkBase64: string;
+};
+
+export type FilesFinishLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesFinishLocalSaveResult = {
+  path: string;
+  bytesWritten: number;
+};
+
+export type FilesAbortLocalSaveArgs = {
+  saveId: string;
+};
+
+export type FilesRevealLocalPathArgs = {
+  path: string;
+};
+
+export type EditorSaveOrder = { id: string; sequence: number };
+
 export type FilesWriteTextArgs = {
+  /** Same id across one interrupted save and its retries. */
+  editorSave?: EditorSaveOrder;
   workspaceId: string;
   path: string; // relative to workspace root
+} & ({
   text: string;
+  retry?: never;
   /** `base64`: `text` holds the file's bytes. Default utf8. */
   encoding?: "utf8" | "base64";
   /** Write this chunk at this byte. It must equal the file's current size, so a chunk sent twice can't corrupt it. Default 0: replace the file. */
   offset?: number;
-};
+} | {
+  /** A reconnect must fail closed on an older host. No top-level text for
+   * it to accidentally interpret as an unconditional save. */
+  retry: { expectedText: string; text: string };
+  text?: never;
+  offset?: never;
+  encoding?: never;
+});
 
 export type FilesWriteReceipt = { path: string; bytes: number; sha256: string };
 

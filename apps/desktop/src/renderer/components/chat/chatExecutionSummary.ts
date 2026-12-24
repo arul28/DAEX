@@ -8,6 +8,8 @@ import type {
 import {
   isAgentChatWorkflowProgress,
   isGenericSubagentName,
+  isSubagentStandbyProgress,
+  isUntrueSubagentEvent,
   normalizeSubagentLifecycleEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
@@ -33,6 +35,10 @@ export type ChatSubagentSnapshot = {
   parentAgentId?: string | null;
   description: string;
   status: "running" | "completed" | "failed" | "stopped";
+  /** True when a persistent swarm/team worker is parked idle waiting for messages. */
+  standby?: boolean;
+  /** The other machine a spawned chat runs on; absent when it runs on this chat's machine. */
+  childMachineName?: string;
   turnId?: string;
   startedAt: string;
   /** Current run's clock for elapsed labels; null when a legacy row resumed without a start event. */
@@ -227,13 +233,21 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
   for (const envelope of events) {
     const event = normalizeSubagentLifecycleEvent(envelope.event);
     if (!event) continue;
+    const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
+    if (existing && isUntrueSubagentEvent(event, {
+      settled: existing.status !== "running",
+      agentType: existing.agentType,
+      childMachineName: existing.childMachineName,
+    })) {
+      snapshots.set(key, existing);
+      continue;
+    }
     if (event.type === "subagent_started") {
-      const { key, existing } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, true);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = event.spawnKind ?? existing?.spawnKind;
-      // A settled spawned child that starts again is a new run of the same row.
-      const resumed = event.resumed === true;
+      // A settled helper that starts again is a new run of the same row.
+      const resumed = event.resumed === true || (existing != null && existing.status !== "running");
       const workflowProgress = workflowProgressForSnapshot(event, resumed ? undefined : existing);
       snapshots.set(key, {
         taskId,
@@ -262,6 +276,9 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         // Only the underscore event carries spawnKind; the dot twin does not, so
         // fall back to the existing snapshot to survive the twin's overwrite.
         spawnKind,
+        ...(event.childMachineName?.trim() || existing?.childMachineName
+          ? { childMachineName: event.childMachineName?.trim() || existing?.childMachineName }
+          : {}),
         workflowName: resumed ? event.workflowName : event.workflowName ?? existing?.workflowName,
         ...(workflowProgress ? { workflowProgress } : {}),
         spawnDepth: event.spawnDepth ?? existing?.spawnDepth,
@@ -272,11 +289,11 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
     }
 
     if (event.type === "subagent_progress") {
-      const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, adoptedPlaceholder);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = existing?.spawnKind;
       const workflowProgress = workflowProgressForSnapshot(event, existing);
+      const isStandby = isSubagentStandbyProgress(event);
       snapshots.set(key, {
         taskId,
         childSessionId: mergeSubagentChildSessionId({ existing, taskId, agentId, spawnKind }),
@@ -295,6 +312,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
           ? existing.description
           : event.description?.trim()) || existing?.description || "Subagent task",
         status: "running",
+        ...(isStandby ? { standby: true } : {}),
         turnId: event.turnId ?? existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
         elapsedStartAt: existing?.elapsedStartAt ?? existing?.startedAt ?? envelope.timestamp,
@@ -305,6 +323,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         background: existing?.background ?? false,
         taskType: event.taskType ?? existing?.taskType,
         spawnKind,
+        ...(existing?.childMachineName ? { childMachineName: existing.childMachineName } : {}),
         workflowName: event.workflowName ?? existing?.workflowName,
         ...(workflowProgress ? { workflowProgress } : {}),
         spawnDepth: event.spawnDepth ?? existing?.spawnDepth,
@@ -315,7 +334,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
     }
 
     if (event.type === "subagent_result") {
-      const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, adoptedPlaceholder);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = existing?.spawnKind;
@@ -343,6 +361,7 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
         background: existing?.background ?? false,
         taskType: event.taskType ?? existing?.taskType,
         spawnKind,
+        ...(existing?.childMachineName ? { childMachineName: existing.childMachineName } : {}),
         workflowName: event.workflowName ?? existing?.workflowName,
         ...(workflowProgress ? { workflowProgress } : {}),
         spawnDepth: event.spawnDepth ?? existing?.spawnDepth,

@@ -42,14 +42,20 @@ export function sceneThreePlugin(): Plugin {
         }, next);
       });
     },
-    resolveId(id) {
-      return id === SCENE_THREE_MODULE_ID ? RESOLVED_ID : null;
+    resolveId: {
+      filter: { id: /^virtual:ade-scene-three$/ },
+      handler(id) {
+        return id === SCENE_THREE_MODULE_ID ? RESOLVED_ID : null;
+      },
     },
-    async load(id) {
-      if (id !== RESOLVED_ID) return null;
-      if (serving) return `export default ${JSON.stringify(`/${SCENE_THREE_ASSET}`)};`;
-      const ref = this.emitFile({ type: "asset", fileName: SCENE_THREE_ASSET, source: await bundle() });
-      return `export default import.meta.ROLLUP_FILE_URL_${ref};`;
+    load: {
+      filter: { id: /^\0virtual:ade-scene-three$/ },
+      async handler(id) {
+        if (id !== RESOLVED_ID) return null;
+        if (serving) return `export default ${JSON.stringify(`/${SCENE_THREE_ASSET}`)};`;
+        const ref = this.emitFile({ type: "asset", fileName: SCENE_THREE_ASSET, source: await bundle() });
+        return `export default import.meta.ROLLUP_FILE_URL_${ref};`;
+      },
     },
   };
 }

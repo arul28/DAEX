@@ -40,25 +40,29 @@ import { readAllowedHarnessArtifact } from "./harnessArtifactAccess";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { parseGitOwnershipError, runGit } from "../git/git";
 import {
+  gitStatusRecordsZ,
   hasNullByte,
   isPathEscapeError,
-  normalizeRelative,
+  normalizeNativeRelative,
   resolvePathWithinRoot,
   secureMkdirWithinRoot,
   secureRenameWithinRoot,
   secureWriteFileWithinRoot,
   readFileWithinRootSecure,
   secureWriteAtomicWithinRoot,
+  assertSaveReconciled,
   withUserPath,
 } from "../shared/utils";
 import { createFileWatcherService } from "./fileWatcherService";
+import { decodeEditorText, utf16ByteOrder } from "./editorTextDecoding";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { createFileSearchIndexService } from "./fileSearchIndexService";
 import { nonAsarFs } from "../shared/nonAsarFs";
+import { pathKey } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { LEGACY_ADE_DIR_NAME, isAdeDirName, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 import { isVolatileAdeRuntimePath } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { MAX_INLINE_PICTURE_BYTES, sniffWebPictureType } from "../../../shared/imageSniff";
@@ -375,6 +379,7 @@ async function readFilePrefix(absPath: string, maxBytes: number): Promise<Buffer
 function omittedFileContent(args: {
   relPath: string;
   size: number;
+  modifiedAtMs: number;
   encoding: "utf-8" | "base64";
   mimeType?: string | null;
   reason: FileContent["omittedReason"];
@@ -383,6 +388,7 @@ function omittedFileContent(args: {
     content: "",
     encoding: args.encoding,
     size: args.size,
+    modifiedAtMs: args.modifiedAtMs,
     languageId: languageIdFromPath(args.relPath),
     isBinary: true,
     previewKind: "binary",
@@ -420,7 +426,7 @@ async function runGitCheckIgnoreBatch(args: {
   const ignored = new Set(
     result.stdout
       .split("\0")
-      .map((entry) => normalizeRelative(entry))
+      .map((entry) => normalizeNativeRelative(entry))
       .filter(Boolean)
   );
   // check-ignore exits 1 when nothing matched.
@@ -503,7 +509,14 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
   if (!stat.isFile()) refuse("That chat attachment is not a file.");
   const relPath = path.basename(real);
   if (stat.size > limit) {
-    return omittedFileContent({ relPath, size: stat.size, encoding: "base64", mimeType: inferImageMimeType(relPath), reason: "too_large" });
+    return omittedFileContent({
+      relPath,
+      size: stat.size,
+      modifiedAtMs: stat.mtimeMs,
+      encoding: "base64",
+      mimeType: inferImageMimeType(relPath),
+      reason: "too_large",
+    });
   }
   const bytes = await nonAsarFs.promises.readFile(real);
   const mimeType = sniffWebPictureType(bytes);
@@ -512,6 +525,7 @@ async function readChatAttachmentPicture(projectRoot: string, filePath: string, 
     content: bytes.toString("base64"),
     encoding: "base64",
     size: stat.size,
+    modifiedAtMs: stat.mtimeMs,
     languageId: languageIdFromPath(relPath),
     isBinary: true,
     previewKind: "image",
@@ -524,7 +538,7 @@ function ensureSafePath(
   relPath: string,
   opts: { allowMissing?: boolean } = {},
 ): { absPath: string; normalizedRel: string } {
-  const normalizedRel = normalizeRelative(relPath);
+  const normalizedRel = normalizeNativeRelative(relPath);
   const joinedPath = path.normalize(path.join(rootPath, normalizedRel));
   if (isVolatileAdeRuntimePath(normalizedRel) || resolvesIntoVolatileAdePath(rootPath, joinedPath)) {
     throw markExpected(new Error(`Refusing to access ${BRAND.NAME} runtime paths`), "user");
@@ -588,11 +602,51 @@ function readExistingWithinRoot(rootPath: string, relPath: string, offset: numbe
   }
 }
 
+/**
+ * Refuses a text write over UTF-16 text. A client that knows `textDecoding`
+ * keeps such a file read-only, but an earlier DAEX build connected to this
+ * host sees decoded text it can edit, and its save would rewrite the file as
+ * UTF-8. A base64 write is a deliberate byte-for-byte replace and stays allowed.
+ */
+function refuseTextOverUtf16(rootPath: string, relPath: string): void {
+  let absPath: string;
+  try {
+    ({ absPath } = ensureSafePath(rootPath, relPath, { allowMissing: true }));
+  } catch {
+    // A link to outside the workspace may not be read; the write replaces
+    // the link itself, not its target, under its own rules.
+    return;
+  }
+  let fd: number;
+  try {
+    // Only a regular file: a folder or a pipe is the write's to refuse (a
+    // pipe would block the open).
+    if (!nonAsarFs.statSync(absPath).isFile()) return;
+    fd = nonAsarFs.openSync(absPath, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    // Unreadable (a write-only file) is not proof it is not UTF-16, and the
+    // atomic write could still replace it.
+    throw markExpected(error instanceof Error ? error : new Error(String(error)), "environment");
+  }
+  const head = Buffer.alloc(2);
+  try {
+    nonAsarFs.readSync(fd, head, 0, 2, 0);
+  } finally {
+    nonAsarFs.closeSync(fd);
+  }
+  if (utf16ByteOrder(head) === null) return;
+  throw markExpected(
+    new Error(`${relPath} is UTF-16 text, so it stays read-only: saving text over it would turn the whole file into UTF-8. To replace it anyway, write its bytes base64-encoded (\`daex files write --base64\`).`),
+    "user",
+  );
+}
+
 function assertMutablePathAllowed(rootPath: string, relPath: string): string {
   // Actions arrive from agents and the CLI as untyped JSON (ADE-BRAIN-8W: a
   // write with no `relPath` threw a TypeError here).
   if (typeof relPath !== "string") throw new AdeExpectedError("Name the file: a path relative to the lane is required.", "user");
-  const normalizedRel = normalizeRelative(relPath);
+  const normalizedRel = normalizeNativeRelative(relPath);
   const candidatePath = path.join(rootPath, normalizedRel);
   if (isVolatileAdeRuntimePath(normalizedRel) || resolvesIntoVolatileAdePath(rootPath, path.normalize(candidatePath))) {
     throw new Error(`Refusing to mutate ${BRAND.NAME} runtime paths`);
@@ -629,9 +683,10 @@ function buildGitStatusSnapshot(fileStatus: Map<string, FileTreeChangeStatus>): 
   const changedDirectories = new Set<string>();
   for (const [filePath, status] of fileStatus) {
     if (!status) continue;
-    const segments = normalizeRelative(filePath).split("/").filter(Boolean);
-    for (let i = 1; i < segments.length; i++) {
-      changedDirectories.add(segments.slice(0, i).join("/"));
+    // Git paths are already normalized. A trailing slash on an untracked
+    // directory is not an extra ancestor.
+    for (let end = filePath.indexOf("/"); end > 0 && end < filePath.length - 1; end = filePath.indexOf("/", end + 1)) {
+      changedDirectories.add(filePath.slice(0, end));
     }
   }
   return { fileStatus, changedDirectories };
@@ -674,18 +729,22 @@ function capGitDecorationEntries(
   // budget runs out before 20,000 entries do — and truncating an unsorted list
   // drops whatever git happened to report last, not the deep tail. So order by
   // depth whenever either budget is in play, not just the entry one.
-  let totalBytes = 0;
-  for (const entry of entries) totalBytes += sizeOf(entry);
-  const ordered = entries.length <= MAX_GIT_DECORATION_ENTRIES && totalBytes <= byteBudget
-    ? entries
-    : entries
-      .slice()
-      .sort((left, right) => depthOf(left) - depthOf(right) || left.path.localeCompare(right.path));
+  if (entries.length <= MAX_GIT_DECORATION_ENTRIES) {
+    let totalBytes = 0;
+    for (const entry of entries) {
+      totalBytes += sizeOf(entry);
+      if (totalBytes > byteBudget) break;
+    }
+    if (totalBytes <= byteBudget) return { entries, bytesUsed: totalBytes };
+  }
+  const ordered = entries
+    .map((entry) => ({ entry, depth: depthOf(entry) }))
+    .sort((left, right) => left.depth - right.depth || left.entry.path.localeCompare(right.entry.path));
   const limit = Math.min(ordered.length, MAX_GIT_DECORATION_ENTRIES);
   const out: FileTreeStatusEntry[] = [];
   let bytesUsed = 0;
   for (let i = 0; i < limit; i++) {
-    const entry = ordered[i];
+    const { entry } = ordered[i];
     const entryBytes = sizeOf(entry);
     // Skip rather than stop: one very long path near the budget edge must not
     // forfeit the room that every shorter path after it would still fit in.
@@ -697,7 +756,7 @@ function capGitDecorationEntries(
 }
 
 function inferDirectoryStatus(statusSnapshot: GitStatusSnapshot, relPath: string): FileTreeChangeStatus {
-  return statusSnapshot.changedDirectories.has(normalizeRelative(relPath)) ? "modified" : null;
+  return statusSnapshot.changedDirectories.has(normalizeNativeRelative(relPath)) ? "modified" : null;
 }
 
 function parseFileTreeStatus(code: string): FileTreeChangeStatus {
@@ -721,29 +780,59 @@ export function createFileService({
   laneService: FileServiceLaneAdapter;
   onLaneWorktreeMutation?: (args: { laneId: string; reason: string }) => void;
   externalWorkspaces?: ExternalFilesWorkspaceRegistry;
-  /** The project whose chat pictures `readFile` may return (`.ade/attachments`). */
+  /** The project owning chat attachments and the host’s temporary cache. */
   projectRoot?: string;
 }) {
   const watcherService = createFileWatcherService();
   const indexService = createFileSearchIndexService();
-  const ignoreCache = new Map<string, boolean>();
-  const ignoredPrefixCache = new Set<string>();
+  // Record the order on the recovery read, even if a conflict or a lost
+  // acknowledgement means there won't be another write on this connection.
+  const recoveredSaves = new Map<string, Map<string, number>>();
+  function checkSaveOrder(
+    workspace: FilesWorkspace, relative: string, order: FilesWriteTextArgs["editorSave"], phase: "read" | "write" | "retry",
+  ): void {
+    if (order === undefined) return;
+    if (typeof order?.id !== "string" || !order.id || order.id.length > 128
+      || !Number.isSafeInteger(order.sequence) || order.sequence <= 0) throw new Error("Invalid editor save order.");
+    const orders = recoveredSaves.get(workspace.id);
+    const key = createHash("sha256").update(pathKey(relative)).update("\0").update(order.id).digest("hex");
+    const last = orders?.get(key) ?? 0;
+    // A transport may replay a lost read with identical arguments.
+    if (order.sequence < last || (phase !== "read" && order.sequence === last)) {
+      throw new Error("A newer save has already been checked. Your edits are still open.");
+    }
+    // Never evict a live fence to accept another request. Even when full,
+    // existing saves can finish and another workspace is unaffected.
+    if (!last && orders && orders.size >= 65_536) {
+      throw new Error("This workspace has reached its save recovery limit. Your edits are still open.");
+    }
+    if (phase !== "write") {
+      if (orders) orders.set(key, order.sequence);
+      else recoveredSaves.set(workspace.id, new Map([[key, order.sequence]]));
+    }
+  }
+
+  // Drop a root's entire map on a rule change. A check-ignore already in
+  // flight can finish into its old map without repopulating the new one.
+  const ignoreCaches = new Map<string, Map<string, boolean>>();
   const emptyGitStatusSnapshot = buildGitStatusSnapshot(new Map());
   const gitStatusCache = new Map<string, GitStatusCacheEntry>();
   const pagedDirectoryEntriesCache = new Map<string, VisibleChildEntriesCacheEntry>();
 
-  const clearIgnoreCacheForRoot = (rootPath: string): void => {
-    const prefix = `${rootPath}::`;
-    for (const key of ignoreCache.keys()) {
-      if (key.startsWith(prefix)) {
-        ignoreCache.delete(key);
-      }
+  const ignoreCacheForRoot = (rootPath: string): Map<string, boolean> => {
+    let cache = ignoreCaches.get(rootPath);
+    if (!cache) {
+      cache = new Map();
+      ignoreCaches.set(rootPath, cache);
     }
-    for (const key of ignoredPrefixCache) {
-      if (key.startsWith(prefix)) {
-        ignoredPrefixCache.delete(key);
-      }
+    return cache;
+  };
+
+  const hasIgnoredPrefix = (cache: Map<string, boolean>, relPath: string): boolean => {
+    for (let end = relPath.length; end > 0; end = relPath.lastIndexOf("/", end - 1)) {
+      if (cache.get(relPath.slice(0, end))) return true;
     }
+    return false;
   };
 
   const invalidateGitStatusCache = (rootPath: string): void => {
@@ -779,30 +868,18 @@ export function createFileService({
 
   const primeIgnoreCache = async (rootPath: string, relPaths: string[], includeIgnored: boolean): Promise<void> => {
     if (includeIgnored || relPaths.length === 0) return;
-    const keyPrefix = `${rootPath}::`;
+    const cache = ignoreCacheForRoot(rootPath);
     const unresolved: string[] = [];
     const seen = new Set<string>();
 
     for (const relPath of relPaths) {
-      const normalized = normalizeRelative(relPath);
+      const normalized = normalizeNativeRelative(relPath);
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
       if (isVolatileAdeRuntimePath(normalized)) continue;
       if (isAlwaysIgnoredPath(normalized)) continue;
 
-      const segments = normalized.split("/");
-      let coveredByParentIgnore = false;
-      for (let i = segments.length; i > 0; i--) {
-        const probe = segments.slice(0, i).join("/");
-        if (ignoredPrefixCache.has(`${keyPrefix}${probe}`)) {
-          coveredByParentIgnore = true;
-          break;
-        }
-      }
-      if (coveredByParentIgnore) continue;
-
-      const cacheKey = `${rootPath}::${normalized}`;
-      if (ignoreCache.has(cacheKey)) continue;
+      if (cache.has(normalized) || hasIgnoredPrefix(cache, normalized)) continue;
       unresolved.push(normalized);
     }
 
@@ -827,12 +904,7 @@ export function createFileService({
     const ignoredSet = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: candidates });
     if (!ignoredSet) return;
     for (const normalized of unresolved) {
-      const cacheKey = `${rootPath}::${normalized}`;
-      const ignored = ignoredSet.has(normalized);
-      ignoreCache.set(cacheKey, ignored);
-      if (ignored) {
-        ignoredPrefixCache.add(cacheKey);
-      }
+      cache.set(normalized, ignoredSet.has(normalized));
     }
   };
 
@@ -840,6 +912,27 @@ export function createFileService({
     (relPath: string, includeIgnored: boolean) => isIgnoredPath(rootPath, relPath, includeIgnored);
   const primeIgnoreCacheForRoot = (rootPath: string) =>
     (relPaths: string[], includeIgnored: boolean) => primeIgnoreCache(rootPath, relPaths, includeIgnored);
+
+  // A remote editor can save without a host watcher. Keep both write routes
+  // and watcher updates in sync, including files affected by new ignore rules.
+  // The request can spell the same rules file differently on a case-insensitive
+  // volume. Only fold the basename for invalidation, never the saved path.
+  const changesIgnoreRules = (name?: string) => !!name && path.basename(name).toLowerCase() === ".gitignore";
+  const recordFileChange = (
+    rootPath: string,
+    change: Pick<FileChangeEvent, "workspaceId" | "type" | "path" | "oldPath">,
+    source: "write" | "watcher" = "write",
+  ): void => {
+    invalidateGitStatusCache(rootPath);
+    clearPagedDirectoryEntriesCacheForRoot(rootPath);
+    if ((!change.path && !change.oldPath) || changesIgnoreRules(change.path) || changesIgnoreRules(change.oldPath)) {
+      ignoreCaches.delete(rootPath);
+      indexService.invalidateWorkspace(change.workspaceId);
+      return;
+    }
+    indexService.onFileChanged({ ...change, source, rootPath, shouldIgnore: shouldIgnoreForRoot(rootPath) });
+  };
+
   /**
    * Git's list of every file that is not ignored, for the search index. Null
    * (walk the tree instead) outside a git repo, when git refuses, and when the
@@ -898,17 +991,9 @@ export function createFileService({
     };
 
     if (useGitStatus) {
-      const records = statusResult.stdout.split("\0");
-      for (let i = 0; i < records.length; i += 1) {
-        const record = records[i]!;
-        if (record.length < 4 || record[2] !== " ") continue;
-        const x = record[0];
-        const y = record[1];
-        const relPath = record.slice(3);
-        // Defensive: `--no-renames` suppresses R/C records, but skip the extra
-        // NUL-terminated source path if git config ever emits one.
-        if (x === "R" || x === "C") i += 1;
-        if (!relPath) continue;
+      for (const { code, path: relPath } of gitStatusRecordsZ(statusResult.stdout)) {
+        const x = code[0];
+        const y = code[1];
         // Unmerged codes (`UD`, `DD`, etc.) may still exist on disk (e.g. `UD`
         // modify/delete conflict keeps our working-tree file) and stay verified
         // through `ls-files --stage` (`stage !== "0"` -> `addUnverified`).
@@ -968,8 +1053,7 @@ export function createFileService({
 
   const releaseIdleCaches = (): void => {
     indexService.dispose();
-    ignoreCache.clear();
-    ignoredPrefixCache.clear();
+    ignoreCaches.clear();
   };
 
   const emitLaneMutation = (workspaceId: string, reason: string) => {
@@ -1007,18 +1091,17 @@ export function createFileService({
   };
 
   const resolveKnownWorkspaceOpenPath = async (requestedPath: string): Promise<FilesOpenExternalPathResult | null> => {
-    const trimmedPath = requestedPath.trim();
-    if (!trimmedPath || trimmedPath.includes("\0")) {
+    if (!requestedPath.trim() || requestedPath.includes("\0")) {
       throw new Error("Invalid external path.");
     }
-    if (!path.isAbsolute(trimmedPath)) {
+    if (!path.isAbsolute(requestedPath)) {
       throw new Error("External path must be absolute.");
     }
 
     let realPath: string;
     let stat: fs.Stats;
     try {
-      realPath = await nonAsarFs.promises.realpath(trimmedPath);
+      realPath = await nonAsarFs.promises.realpath(requestedPath);
       stat = await nonAsarFs.promises.stat(realPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
@@ -1036,7 +1119,7 @@ export function createFileService({
           const realRootPath = await nonAsarFs.promises.realpath(workspace.rootPath);
           const relativePath = path.relative(realRootPath, realPath);
           if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) return null;
-          return { workspace, relativePath: normalizeRelative(relativePath), realRootPath };
+          return { workspace, relativePath: normalizeNativeRelative(relativePath), realRootPath };
         } catch {
           return null;
         }
@@ -1056,20 +1139,11 @@ export function createFileService({
   };
 
   const readGitStatusSnapshot = async (rootPath: string, timeoutMs: number): Promise<GitStatusSnapshot> => {
-    const res = await runGit(["status", "--porcelain=v1"], { cwd: rootPath, timeoutMs });
+    const res = await runGit(["status", "--porcelain=v1", "-z"], { cwd: rootPath, timeoutMs });
     const out = new Map<string, FileTreeChangeStatus>();
     if (res.exitCode !== 0) return buildGitStatusSnapshot(out);
-    const lines = res.stdout.split("\n").map((line) => line.trimEnd()).filter(Boolean);
-    for (const line of lines) {
-      const code = line.slice(0, 2);
-      let rel = line.slice(3).trim();
-      if (!rel) continue;
-      if (rel.includes("->")) {
-        rel = rel.split("->")[1]?.trim() ?? rel;
-      }
-
-      const normalized = normalizeRelative(rel);
-      out.set(normalized, parseFileTreeStatus(code));
+    for (const { code, path: rel } of gitStatusRecordsZ(res.stdout)) {
+      out.set(normalizeNativeRelative(rel), parseFileTreeStatus(code));
     }
     return buildGitStatusSnapshot(out);
   };
@@ -1128,11 +1202,16 @@ export function createFileService({
     return cached?.snapshot ?? emptyGitStatusSnapshot;
   };
 
+  const isUnsharedLanePath = (rel: string): boolean => {
+    const segments = rel.replace(/\\/g, "/").split("/");
+    return isAdeDirName(segments[0] ?? "") || segments.some((seg) => seg.toLowerCase() === ".git");
+  };
+
   /**
    * A lane-sharing guest's read (`refuseIgnored`): refuses a file under
-   * `.ade/` (ADE's own state), a file git ignores (`.env`, keys, build
-   * output), and a link that resolves to either. Git answers fresh, not from
-   * the tree's cache; when git cannot answer, the read is refused.
+   * `.ade/` / `.daex/` (ADE's own state), `.git/`, a file git ignores (`.env`,
+   * keys, build output), and a link that resolves to any of them. Git answers
+   * fresh, not from the tree's cache; when git cannot answer, the read is refused.
    */
   const assertSharedReadable = async (rootPath: string, normalizedRel: string, absPath: string): Promise<void> => {
     const refuse = (): never => {
@@ -1147,22 +1226,23 @@ export function createFileService({
       refuse();
     }
     for (const rel of candidates) {
-      if (isAdeDirName(rel.split("/")[0] ?? "")) refuse();
+      if (isUnsharedLanePath(rel)) refuse();
     }
     const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: [...candidates], noIndex: true });
-    if (!ignored || [...candidates].some((rel) => ignored.has(normalizeRelative(rel)))) refuse();
+    if (!ignored || [...candidates].some((rel) => ignored.has(normalizeNativeRelative(rel)))) refuse();
   };
 
   /**
    * Filters search/quick-open results for a lane-sharing guest (`refuseIgnored`):
-   * drops `.ade/` paths and asks git fresh so tracked-but-gitignored files
-   * (returned by `git grep`) never leak. Fails closed if git cannot answer.
+   * drops `.ade/` / `.daex/` and `.git/` paths and asks git fresh so
+   * tracked-but-gitignored files (returned by `git grep`) never leak. Fails
+   * closed if git cannot answer.
    */
   const filterSharedVisibleItems = async <T extends { path: string }>(rootPath: string, items: T[]): Promise<T[]> => {
     const normalized: Array<{ item: T; rel: string }> = [];
     for (const item of items) {
-      const rel = normalizeRelative(item.path);
-      if (rel && !isAdeDirName(rel.split("/")[0] ?? "")) normalized.push({ item, rel });
+      const rel = normalizeNativeRelative(item.path);
+      if (rel && !isUnsharedLanePath(rel)) normalized.push({ item, rel });
     }
     if (normalized.length === 0) return [];
     const uniquePaths = [...new Set(normalized.map((entry) => entry.rel))];
@@ -1172,27 +1252,18 @@ export function createFileService({
   };
 
   const isIgnoredPath = async (rootPath: string, relPath: string, includeIgnored: boolean): Promise<boolean> => {
-    const normalized = normalizeRelative(relPath);
+    const normalized = normalizeNativeRelative(relPath);
     if (!normalized) return false;
     if (isVolatileAdeRuntimePath(normalized)) return true;
     if (includeIgnored) return false;
     if (isAlwaysIgnoredPath(normalized)) return true;
 
-    const keyPrefix = `${rootPath}::`;
-    const segments = normalized.split("/");
-    for (let i = segments.length; i > 0; i--) {
-      const probe = segments.slice(0, i).join("/");
-      if (ignoredPrefixCache.has(`${keyPrefix}${probe}`)) {
-        return true;
-      }
-    }
-
-    const cacheKey = `${rootPath}::${normalized}`;
-    if (!ignoreCache.has(cacheKey)) {
+    const cache = ignoreCacheForRoot(rootPath);
+    if (hasIgnoredPrefix(cache, normalized)) return true;
+    if (!cache.has(normalized)) {
       await primeIgnoreCache(rootPath, [normalized], includeIgnored);
     }
-    if (ignoreCache.has(cacheKey)) return ignoreCache.get(cacheKey) ?? false;
-    return false;
+    return cache.get(normalized) ?? false;
   };
 
   // Read, filter (volatile/ignored/.git) and deterministically sort a single
@@ -1205,7 +1276,7 @@ export function createFileService({
   ): Promise<VisibleChildEntries> => {
     const { absPath: dirPath } = ensureSafePath(rootPath, parentPath);
     const entries = await nonAsarFs.promises.readdir(dirPath, { withFileTypes: true });
-    const entryPaths = entries.map((entry) => normalizeRelative(path.join(parentPath, entry.name)));
+    const entryPaths = entries.map((entry) => normalizeNativeRelative(path.join(parentPath, entry.name)));
     await primeIgnoreCache(rootPath, entryPaths, includeIgnored);
     entries.sort((a, b) => {
       if (a.isDirectory() && !b.isDirectory()) return -1;
@@ -1215,9 +1286,13 @@ export function createFileService({
 
     const visible: { entry: fs.Dirent; rel: string }[] = [];
     for (const entry of entries) {
-      const rel = normalizeRelative(path.join(parentPath, entry.name));
+      const rel = normalizeNativeRelative(path.join(parentPath, entry.name));
       if (isVolatileAdeRuntimePath(rel)) continue;
       if (entry.name === ".git") continue;
+      // DAEX's own `.ade` → `.daex` compatibility link (`adeDirMigration.ts`):
+      // a link's Dirent is not a directory, so it would list as a file that
+      // cannot open, beside the real folder it mirrors.
+      if (rel === LEGACY_ADE_DIR_NAME && entry.isSymbolicLink()) continue;
       if (await isIgnoredPath(rootPath, rel, includeIgnored)) continue;
       visible.push({ entry, rel });
     }
@@ -1313,10 +1388,9 @@ export function createFileService({
   return {
     writeTextAtomic({ laneId, relPath, text }: { laneId: string; relPath: string; text: string }): void {
       const { worktreePath } = laneService.getLaneBaseAndBranch(laneId);
-      assertMutablePathAllowed(worktreePath, relPath);
+      const normalizedRel = assertMutablePathAllowed(worktreePath, relPath);
       withUserPath(() => secureWriteAtomicWithinRoot(worktreePath, relPath, text));
-      invalidateGitStatusCache(worktreePath);
-      clearPagedDirectoryEntriesCacheForRoot(worktreePath);
+      recordFileChange(worktreePath, { workspaceId: laneId, path: normalizedRel, type: "modified" });
       if (onLaneWorktreeMutation) {
         onLaneWorktreeMutation({
           laneId,
@@ -1360,7 +1434,7 @@ export function createFileService({
     async listTree(args: FilesListTreeArgs): Promise<FileTreeNode[]> {
       const workspace = resolveWorkspace(args.workspaceId);
       const depth = Number.isFinite(args.depth) ? Math.max(1, Math.min(8, Math.floor(args.depth ?? 1))) : 1;
-      const parentPath = normalizeRelative(args.parentPath ?? "");
+      const parentPath = normalizeNativeRelative(args.parentPath ?? "");
       const statusSnapshot = await getGitStatusSnapshot(workspace.rootPath, {
         forceFresh: args.forceFreshStatus === true,
       });
@@ -1419,7 +1493,7 @@ export function createFileService({
      */
     async listTreeChildren(args: FilesListTreeChildrenArgs): Promise<FilesListTreeChildrenResult> {
       const workspace = resolveWorkspace(args.workspaceId);
-      const parentPath = normalizeRelative(args.parentPath ?? "");
+      const parentPath = normalizeNativeRelative(args.parentPath ?? "");
       const offset = Number.isFinite(args.offset) ? Math.max(0, Math.floor(args.offset ?? 0)) : 0;
       const limit = Number.isFinite(args.limit)
         ? Math.max(1, Math.min(2_000, Math.floor(args.limit ?? 500)))
@@ -1447,12 +1521,18 @@ export function createFileService({
         const picture = await readChatAttachmentPicture(projectRoot, args.path, imageLimitFor(args));
         if (picture) return picture;
       }
-      const { absPath, normalizedRel } = ensureSafePath(workspace.rootPath, args.path);
+      const recovery = args.editorSave !== undefined && !args.refuseIgnored;
+      const { absPath, normalizedRel } = ensureSafePath(workspace.rootPath, args.path, { allowMissing: recovery });
       if (args.refuseIgnored) await assertSharedReadable(workspace.rootPath, normalizedRel, absPath);
+      if (recovery) {
+        checkSaveOrder(workspace, assertMutablePathAllowed(workspace.rootPath, args.path), args.editorSave, "read");
+        assertSaveReconciled(absPath);
+      }
       const stat = await nonAsarFs.promises.stat(absPath);
       if (!stat.isFile()) {
         throw new Error("Path is not a file.");
       }
+      const modifiedAtMs = stat.mtimeMs;
       const imageMimeType = inferImageMimeType(normalizedRel);
       if (imageMimeType) {
         const imageLimit = imageLimitFor(args);
@@ -1460,6 +1540,7 @@ export function createFileService({
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType: imageMimeType,
             reason: "too_large",
@@ -1471,6 +1552,7 @@ export function createFileService({
           content: base64,
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "image",
@@ -1492,13 +1574,17 @@ export function createFileService({
         : sniffBeforeFullRead
           ? await readFilePrefix(absPath, 8192)
           : await nonAsarFs.promises.readFile(absPath);
-      const isBinary = looksLikeBinary(head.subarray(0, 8192), normalizedRel);
+      // UTF-16 text (a byte-order mark) is text, though its NUL bytes sniff
+      // as binary. Within the editor cap it is decoded below, read-only.
+      const utf16Text = withinTextCap && utf16ByteOrder(head) !== null;
+      const isBinary = !utf16Text && looksLikeBinary(head.subarray(0, 8192), normalizedRel);
       if (isBinary) {
         const mimeType = inferBinaryMimeType(normalizedRel);
         if (stat.size > MAX_INLINE_BINARY_BYTES) {
           return omittedFileContent({
             relPath: normalizedRel,
             size: stat.size,
+            modifiedAtMs,
             encoding: "base64",
             mimeType,
             reason: "unsupported_binary",
@@ -1509,6 +1595,7 @@ export function createFileService({
           content: head.toString("base64"),
           encoding: "base64",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: true,
           previewKind: "binary",
@@ -1525,6 +1612,7 @@ export function createFileService({
           content: head.subarray(0, keep).toString("utf8"),
           encoding: "utf-8",
           size: stat.size,
+          modifiedAtMs,
           languageId: languageIdFromPath(normalizedRel),
           isBinary: false,
           previewKind: "text",
@@ -1537,16 +1625,19 @@ export function createFileService({
         };
       }
       const body = sniffBeforeFullRead ? await nonAsarFs.promises.readFile(absPath) : head;
+      const decoded = decodeEditorText(body);
       return {
-        content: body.toString("utf8"),
+        content: decoded.text,
         encoding: "utf-8",
         size: stat.size,
+        modifiedAtMs,
         languageId: languageIdFromPath(normalizedRel),
         isBinary: false,
         previewKind: "text",
         mimeType: null,
         totalSize: stat.size,
         isPartial: false,
+        ...(decoded.textDecoding ? { textDecoding: decoded.textDecoding } : {}),
       };
     },
 
@@ -1587,7 +1678,8 @@ export function createFileService({
         const buf = Buffer.alloc(Math.min(length, totalSize - offset));
         const { bytesRead } = await fd.read(buf, 0, buf.length, offset);
         const slice = buf.subarray(0, bytesRead);
-        const treatAsBinary = shouldReturnRangeAsBase64(normalizedRel)
+        const treatAsBinary = args.raw === true
+          || shouldReturnRangeAsBase64(normalizedRel)
           || looksLikeBinary(slice, normalizedRel);
 
         if (treatAsBinary) {
@@ -1668,7 +1760,14 @@ export function createFileService({
     writeWorkspaceText(args: FilesWriteTextArgs): FilesWriteReceipt {
       const workspace = resolveWorkspace(args.workspaceId);
       const normalizedRel = assertMutablePathAllowed(workspace.rootPath, args.path);
-      const chunk = args.encoding === "base64" ? decodeBase64Strict(args.text) : Buffer.from(args.text, "utf8");
+      const { retry } = args;
+      if (retry !== undefined && (typeof retry?.text !== "string" || typeof retry.expectedText !== "string"
+        || args.offset !== undefined || args.encoding !== undefined || args.text !== undefined
+        || Buffer.byteLength(retry.expectedText) > CHUNKED_WRITE_MAX_BYTES)) {
+        throw new Error("A save retry requires the complete original file and the edited text.");
+      }
+      const chunk = retry ? Buffer.from(retry.text, "utf8")
+        : args.encoding === "base64" ? decodeBase64Strict(args.text) : Buffer.from(args.text, "utf8");
       const offset = args.offset ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("`offset` is the number of bytes already written: a whole number, 0 or more.");
       // Each chunk rewrites the whole file, so a chunked write stops at a size where that stays cheap.
@@ -1683,24 +1782,19 @@ export function createFileService({
         }
         content = Buffer.concat([existing, chunk]);
       }
-      withUserPath(() => secureWriteAtomicWithinRoot(workspace.rootPath, args.path, content));
+      if (offset === 0 && (retry !== undefined || args.encoding !== "base64")) refuseTextOverUtf16(workspace.rootPath, normalizedRel);
+      checkSaveOrder(workspace, normalizedRel, args.editorSave, retry ? "retry" : "write");
+      withUserPath(() => secureWriteAtomicWithinRoot(
+        workspace.rootPath, args.path, content,
+        retry || args.editorSave ? { projectRoot, expected: retry ? Buffer.from(retry.expectedText, "utf8") : undefined } : undefined,
+      ));
       const receipt: FilesWriteReceipt = {
         path: normalizedRel,
         bytes: content.length,
         sha256: createHash("sha256").update(content).digest("hex"),
       };
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (normalizedRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "modified",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      if (retry && retry.expectedText === retry.text) return receipt;
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "modified" });
       emitLaneMutation(args.workspaceId, "file_write");
       markFeatureFound("files");
       return receipt;
@@ -1714,15 +1808,7 @@ export function createFileService({
       if (created) {
         withUserPath(() => secureWriteFileWithinRoot(workspace.rootPath, args.path, args.content ?? "", "utf8"));
       }
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "created",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "created" });
       emitLaneMutation(args.workspaceId, "file_create");
       if (created) markFeatureFound("files");
     },
@@ -1738,6 +1824,7 @@ export function createFileService({
       const segments = normalizedRel.split("/").filter((segment) => segment && segment !== ".");
       for (let depth = 1; depth <= segments.length; depth += 1) {
         indexService.onFileChanged({
+          source: "write",
           workspaceId: args.workspaceId,
           rootPath: workspace.rootPath,
           path: segments.slice(0, depth).join("/"),
@@ -1753,19 +1840,7 @@ export function createFileService({
       const oldRel = assertMutablePathAllowed(workspace.rootPath, args.oldPath);
       const newRel = assertMutablePathAllowed(workspace.rootPath, args.newPath);
       withUserPath(() => secureRenameWithinRoot(workspace.rootPath, args.oldPath, args.newPath));
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (oldRel === ".gitignore" || newRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        type: "renamed",
-        oldPath: oldRel,
-        path: newRel,
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, type: "renamed", oldPath: oldRel, path: newRel });
       emitLaneMutation(args.workspaceId, "file_rename");
     },
 
@@ -1778,18 +1853,7 @@ export function createFileService({
       // A folder such as node_modules holds enough files that removing it here
       // would stop this process for minutes; see removeTreeOffProcess.
       await removeTreeOffProcess(absPath);
-      invalidateGitStatusCache(workspace.rootPath);
-      clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-      if (normalizedRel === ".gitignore") {
-        clearIgnoreCacheForRoot(workspace.rootPath);
-      }
-      indexService.onFileChanged({
-        workspaceId: args.workspaceId,
-        rootPath: workspace.rootPath,
-        path: normalizedRel,
-        type: "deleted",
-        shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-      });
+      recordFileChange(workspace.rootPath, { workspaceId: args.workspaceId, path: normalizedRel, type: "deleted" });
       emitLaneMutation(args.workspaceId, "file_delete");
     },
 
@@ -1811,24 +1875,7 @@ export function createFileService({
           includeIgnored: Boolean(args.includeIgnored)
         },
         (ev) => {
-          invalidateGitStatusCache(workspace.rootPath);
-          clearPagedDirectoryEntriesCacheForRoot(workspace.rootPath);
-          if (!ev.path && !ev.oldPath) {
-            clearIgnoreCacheForRoot(workspace.rootPath);
-            indexService.invalidateWorkspace(ev.workspaceId);
-          } else {
-            if (ev.path === ".gitignore") {
-              clearIgnoreCacheForRoot(workspace.rootPath);
-            }
-            indexService.onFileChanged({
-              workspaceId: ev.workspaceId,
-              rootPath: workspace.rootPath,
-              type: ev.type,
-              path: ev.path,
-              oldPath: ev.oldPath,
-              shouldIgnore: shouldIgnoreForRoot(workspace.rootPath)
-            });
-          }
+          recordFileChange(workspace.rootPath, ev, "watcher");
           callback(ev);
         }
       );
@@ -1929,6 +1976,7 @@ export function createFileService({
 
     dispose(): void {
       watcherService.disposeAll();
+      recoveredSaves.clear();
       releaseIdleCaches();
     }
   };

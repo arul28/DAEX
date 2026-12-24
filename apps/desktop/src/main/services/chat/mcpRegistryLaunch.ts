@@ -8,23 +8,28 @@
 
 import path from "node:path";
 
-import { registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
+import { DAEX_APPS_MCP_SERVER_NAME, registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
 import { BRAND } from "../../../shared/brand";
 import {
   isValidMcpRegistryName,
+  mcpOAuthTokenRenewable,
+  mcpOAuthVaultKey,
   mcpOwnAuthHeaderHeld,
+  mcpRegistryState,
   mcpRegistryToCallerServers,
+  parseMcpOAuthToken,
   type McpLaunchScope,
   type McpRegistryWithheld,
 } from "../../../shared/mcpRegistry";
+import type { BotId } from "../../../shared/types/bots";
 import type { AgentChatProvider } from "../../../shared/types/chat";
-import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
+import { readCachedMcpRegistry, readScoutProjectScope } from "../mcp/mcpRegistryCache";
 import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { shouldUseWindowsCmdWrapper } from "../shared/processExecution";
 
-/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
-export const DAEX_APPS_MCP_SERVER_NAME = "daex-apps" as const;
+/** Re-exported canonical name of the secret-free stdio MCP bridge for Composio-connected apps. */
+export { DAEX_APPS_MCP_SERVER_NAME };
 
 /** Non-secret runtime context env keys safe to pass into DAEX's own stdio bridge. */
 export const NON_SECRET_MCP_BRIDGE_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -321,10 +326,14 @@ export function daexAppsScope(server: CallerMcpServers[string]) {
 
 export function daexAppsBridgeServer(
   cliCommand?: string | null,
-  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean },
+  scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean; adeHome?: string | null },
 ): CallerMcpServers[string] {
-  const cli = resolveDaexCliCommand(cliCommand);
-  const env: Record<string, string> = {};
+  const spawn = resolveDaexCliSpawn(cliCommand);
+  const env: Record<string, string> = {
+    ...(spawn.extraEnv ?? {}),
+  };
+  const adeHome = scope?.adeHome?.trim() || process.env.ADE_HOME?.trim() || process.env.DAEX_HOME?.trim() || "";
+  if (adeHome) env.ADE_HOME = adeHome;
   if (scope?.projectKeys && scope.projectKeys.length > 0) {
     const joined = scope.projectKeys.filter(Boolean).slice(0, 16).join(",");
     env.DAEX_PROJECT_REPO_KEYS = joined;
@@ -338,8 +347,8 @@ export function daexAppsBridgeServer(
   }
   const server: CallerMcpServers[string] = {
     type: "stdio",
-    command: cli,
-    args: ["apps", "mcp"],
+    command: spawn.command,
+    args: [...spawn.prefixArgs, "apps", "mcp"],
     ...(Object.keys(env).length > 0 ? { env } : {}),
   };
   appsScopes.set(server, {
@@ -371,6 +380,27 @@ export type McpRegistryLaunch = {
 
 const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [] };
 
+function readScopedMcpRegistry(args: {
+  adeHome: string;
+  projectRoot: string;
+  isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
+}) {
+  const scoutScope = args.scoutBotId ? readScoutProjectScope(args.adeHome, args.scoutBotId) : null;
+  const context = readCachedMcpRegistry(args.adeHome, scoutScope ? null : args.projectRoot);
+  const { cached } = context;
+  const launchScope: McpLaunchScope = {
+    machineKey: context.machineKey ?? null,
+    isCloud: context.isCloud === true,
+    projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
+    isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,
+  };
+  const off = cached
+    ? (scoutScope ? { machine: cached.off.machine, project: scoutScope.projectOff } : cached.off)
+    : null;
+  return { cached, launchScope, off };
+}
+
 export function resolveMcpRegistryForLaunch(args: {
   adeHome: string;
   projectRoot: string;
@@ -381,26 +411,22 @@ export function resolveMcpRegistryForLaunch(args: {
   readSecret: (vaultKey: string) => string | null;
   /** True when launching a projectless personal chat or Scout. */
   isPersonalChat?: boolean;
+  /** Scout hosted in botsScope (no project checkout): resolve scope from its registry project note. */
+  scoutBotId?: BotId | null;
 }): McpRegistryLaunch {
   const support = registryMcpSupport(args.provider);
   // A provider with no MCP surface gets nothing, silently: the registry is
   // "every agent that can", not a reason to refuse a chat.
   if (!support) return NONE;
-  const context = readCachedMcpRegistry(args.adeHome, args.projectRoot);
-  const { cached } = context;
-  const launchScope: McpLaunchScope = {
-    machineKey: context.machineKey ?? null,
-    isCloud: context.isCloud === true,
-    projectKeys: context.projectKeys ?? [],
-    isPersonalChat: args.isPersonalChat === true,
-  };
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
   const includeDaexApps =
     hasActiveComposioApps(args.adeHome, launchScope) && !support.unsupportedTransports.includes("stdio");
   const bridgeScope = {
     projectKeys: launchScope.projectKeys,
     isPersonalChat: launchScope.isPersonalChat,
+    adeHome: args.adeHome,
   };
-  if (!cached?.servers.length) {
+  if (!cached?.servers.length || !off) {
     if (!includeDaexApps) return NONE;
     return {
       servers: { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) },
@@ -410,7 +436,7 @@ export function resolveMcpRegistryForLaunch(args: {
       ownKeyed: [],
     };
   }
-  const { servers: all, off } = cached;
+  const { servers: all } = cached;
   const blockedTransports: readonly string[] = support.unsupportedTransports;
   const unsupported = all.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
   const deliverable = all.filter((server) => !blockedTransports.includes(server.transport));
@@ -438,4 +464,79 @@ export function mcpRegistryLaunchNotices(registry: McpRegistryLaunch): string[] 
       ? [`${BRAND.NAME} held these MCP servers back from this chat until you sign in to them (Settings > Integrations > MCP servers): ${registry.withheld.map((entry) => entry.reason === "sign_in_expired" ? `${entry.server} (sign-in ran out)` : entry.server).join(", ")}.`]
       : []),
   ];
+}
+
+/**
+ * Enabled remote MCP servers for this chat whose OAuth access token expired
+ * (e.g. while sleeping) but carry a refresh token that can be renewed now.
+ */
+export function findRenewableExpiredMcpServers(args: {
+  adeHome: string;
+  projectRoot: string;
+  provider: AgentChatProvider;
+  readSecret: (vaultKey: string) => string | null;
+  isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
+  now?: number;
+}): Array<{ name: string; url: string }> {
+  const support = registryMcpSupport(args.provider);
+  if (!support) return [];
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
+  if (!cached?.servers.length || !off) return [];
+  const now = args.now ?? Date.now();
+  const out: Array<{ name: string; url: string }> = [];
+  for (const server of cached.servers) {
+    if (server.transport === "stdio" || !server.url) continue;
+    if (support.unsupportedTransports.includes(server.transport)) continue;
+    if (mcpRegistryState(server, off, launchScope) !== "on") continue;
+    if (mcpOwnAuthHeaderHeld(server, args.readSecret)) continue;
+    const token = parseMcpOAuthToken(args.readSecret(mcpOAuthVaultKey(server.name)));
+    if (mcpOAuthTokenRenewable(token, server, now)) {
+      out.push({ name: server.name, url: server.url });
+    }
+  }
+  return out;
+}
+
+/** The longest a chat's start waits for expired MCP sign-ins to renew. */
+const MCP_RENEWAL_WAIT_MS = 10_000;
+/** After a renewal that failed slowly or gave no answer in time, no start waits for that server again for this long. */
+const MCP_RENEWAL_PAUSE_MS = 5 * 60_000;
+/** A renewal that fails sooner held nobody up (the network was away for a moment): the next start waits for it again. */
+const MCP_RENEWAL_SLOW_MS = 2_000;
+/** By server URL. */
+const mcpRenewalPausedUntil = new Map<string, number>();
+
+/**
+ * Renews the expired sign-ins a chat's start found (`findRenewableExpiredMcpServers`).
+ * Each one is tried at every start, but a start waits only for those not paused:
+ * a server that doesn't answer would hold up every start. One that renews ends its pause.
+ */
+export async function renewMcpSignInsForLaunch(
+  servers: ReadonlyArray<{ name: string; url: string }>,
+  renew: (server: { name: string; url: string }) => Promise<{ accessToken?: string }>,
+): Promise<void> {
+  await Promise.all(servers.map((server) => {
+    const from = Date.now();
+    const paused = from < (mcpRenewalPausedUntil.get(server.url) ?? 0);
+    const pause = () => {
+      if (Date.now() - from >= MCP_RENEWAL_SLOW_MS) mcpRenewalPausedUntil.set(server.url, Date.now() + MCP_RENEWAL_PAUSE_MS);
+    };
+    const renewal = renew(server).then((answer) => {
+      if (answer.accessToken) mcpRenewalPausedUntil.delete(server.url);
+      else pause();
+    }, pause);
+    if (paused) return undefined;
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        pause();
+        resolve();
+      }, MCP_RENEWAL_WAIT_MS);
+      timer.unref?.();
+      void renewal.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }));
 }

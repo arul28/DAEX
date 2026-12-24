@@ -128,7 +128,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/ade-cli/src/multiProjectRpcServer.ts` — `projects.*` (list with icons,
   `inspectRemoval` / `removeCopy`, handoff storage preflight), `sync.*`,
   `runtimeEvents.*`, `machine.updateAndRestart`, `machine.bootIdentity` (which
-  brain answers and since when, for `daex doctor --machine`).
+  brain answers and since when, for `daex doctor --machine`),
+  `machine.diagnostics` (owner-only compact redacted diagnostic report for
+  remote/cloud bug reporting).
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.
@@ -394,8 +396,13 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
-- **Recent freezes.** The freeze toast says it once and goes; the Connection
-  Doctor keeps the last five of each machine from the past 24 hours in this
+- **Recent freezes.** The toast says when the machine recovered and how long
+  it paused. Desktop and web show the Cloud lane when the account's local
+  index matches the reporting machine. Web maps the reporting environment to
+  its account machine key. If either lookup arrives late, the visible notice
+  updates in place without extending its timer. A restart or CPU overload
+  keeps a warning with details. An unexplained pause gets a brief information
+  notice. The Connection Doctor keeps the last five freezes per machine from the past 24 hours in this
   window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
   `recentHostStalls`) and lists them under **Recent freezes**, one row each:
   time · cause (`hostStallShortCause`: `CPU 21/8`, `restarted`, `folder wait`,
@@ -569,8 +576,8 @@ changes where `localhost` points and which desktop answers.
   no desktop takes a chat's open, the brain opens the URL on that chat's
   lane's own screen (`openOnOwnScreen` in `remoteBrowserForwarder.ts`, then
   `openOnLaneScreen` in `macDesktopService.ts`, starting a private screen if
-  needed) and answers `opened_on_lane_screen`. A scout, a personal chat and a
-  caller with no chat (placed by its folder, which only `daex screen` sees)
+  needed) and answers `opened_on_lane_screen`; a scout's page goes to the
+  scout's own screen. A personal chat and a caller with no chat (placed by its folder, which only `daex screen` sees)
   keep the next step, `daex screen open <url>`. On Windows it starts only a
   private screen that can start now: with no saved password, a host that
   cannot open one, or host facts the helper did not report, it starts
@@ -636,15 +643,18 @@ Each machine connection measures itself; nothing is global.
   it in about 22 s. One check per link runs at a time. The ping uses the open
   connection only (`pingOpenLink`) and never dials.
 - **One dial per machine, staggered across routes.** The 30 s maintenance, a
-  host-return redial and a person's Connect join the dial in flight. Paired
+  host-return redial and a person's Connect join the dial in flight. When a
+  person joined a background dial and it fails, one more dial goes out as
+  theirs (not after a refused SSH key or host key). Paired
   bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
   LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
   out its full connect timeout, aborting and closing losing transports before
   RPC open. Account adoption races only through host verification, then
   sends one authenticated hello. Both paths prefer the last successful
   endpoint for that peer, stagger alternatives by 60 ms and give a healthy
-  relay one of the first three slots. Consecutive adoption relays allow
-  400 ms for the readiness negotiation.
+  relay one of the first three slots. A second adoption relay starts 400 ms
+  after the first. A relay that has not answered `ready=2` in 2 s gets a fresh
+  plain socket, never a hello on the first one (close code 4510).
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:

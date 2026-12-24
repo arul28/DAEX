@@ -1,0 +1,302 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createBotTexting, type BotTextingDeps } from "./botTexting";
+import type { CloudScoutTextEvent, CloudScoutTexts, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
+import type { AgentChatEvent, PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
+import type { BotId } from "../../../../desktop/src/shared/types/bots";
+
+const SCOUT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa" as BotId;
+const CHAT = "chat-scout";
+const HOOK = "hook-1";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+
+/** The relay (held until acknowledged), the account server's sends and the scout's chat, around the real service. */
+function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-"))) {
+  const held = new Map<string, CloudScoutTextEvent>();
+  const sent: CloudScoutTextSend[] = [];
+  const open: PendingInputRequest[] = [];
+  const chat = {
+    sendMessage: vi.fn(async (_args: Record<string, unknown>) => ({})),
+    listPendingInputs: () => ({ requests: open }),
+    isPendingInputLeftByRestart: vi.fn((_args: { sessionId: string; itemId: string }) => false),
+    respondToInput: vi.fn(async (_args: Record<string, unknown>) => ({})),
+    requestChatInput: vi.fn(async (_args: Record<string, any>): Promise<unknown> => ({ decision: "cancel" })),
+    respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
+  };
+  const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
+  /** Questions with choices that never get an answer from the server, while `hangs`, or failing sends while `failSend`. */
+  const line = { hangs: false, hung: 0, failSend: false };
+  const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
+    if (String(input).includes("/hooks/ack")) {
+      for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
+      return Response.json({ ok: true });
+    }
+    return Response.json({
+      events: [...held].map(([eventId, event]) => ({ eventId, hookId: HOOK, method: "POST", query: "", headers: {}, body: JSON.stringify(event), bodyEncoding: "utf8", receivedAt: "" })),
+      hasMore: false,
+    });
+  }) as typeof fetch;
+  type Row = { botId: BotId; at: string } | null;
+  let row: Row = { botId: SCOUT, at: "1" };
+  /** What the account says, before this computer has heard it. */
+  let news: Row = null;
+  let run = 1;
+  const start = () => {
+    const texting = createBotTexting({
+      runId: `run-${run}`,
+      texting: () => row,
+      pull: async () => { if (news) row = news; return true; },
+      isHere: (botId) => botId === SCOUT,
+      isDeleted: () => false,
+      host: async () => ({ chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir }),
+      api: async () => ({
+        scoutTexts: async () => account.texts,
+        connectScoutTexts: async () => ({ hookId: HOOK }),
+        sendScoutText: async (body: CloudScoutTextSend) => {
+          if (line.hangs && body.kind === "choices") {
+            line.hung += 1;
+            return await new Promise(() => {});
+          }
+          if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
+          if (body.kind !== "typing") sent.push(body);
+          return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
+        },
+      }) as never,
+      readAccountToken: async () => "token",
+      // Nothing listens here: the wake socket fails and each drain below is asked for by a reconnect.
+      relayBaseUrl: () => "http://127.0.0.1:9",
+      fetchImpl,
+      stateDir,
+      logger: { debug() {}, info() {}, warn() {}, error() {} } as unknown as BotTextingDeps["logger"],
+      now: () => Date.now(),
+    });
+    cleanups.push(() => texting.dispose());
+    texting.refresh();
+    return texting;
+  };
+  cleanups.push(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  let texting = start();
+  let at = 1;
+  return {
+    sent, open, chat, held, account, line,
+    texting: () => texting,
+    words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
+    /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
+    async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
+      row = { botId: SCOUT, at: String(at += 1) };
+      texting.refresh();
+      await vi.waitFor(() => expect(held.size).toBe(0));
+    },
+    /** Texting moved to `botId`, and its first text beat the news to this computer. */
+    async moved(botId: BotId, event: { id: string; text: string }) {
+      news = { botId, at: "moved" };
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId, files: [], ...event });
+      row = { botId: SCOUT, at: String(at += 1) };
+      texting.refresh();
+      await vi.waitFor(() => expect(row).toBe(news));
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    emit: (...events: Array<Record<string, unknown>>) => {
+      for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
+    },
+    restart() {
+      run += 1;
+      texting.dispose();
+      texting = start();
+    },
+  };
+}
+
+const read = (id: string) => ({ type: "user_message", text: "note", metadata: { phoneText: { id } } });
+const text = (words: string, messageId: string) => ({ type: "text", text: words, messageId });
+const done = (turnId: string, status = "completed") => ({ type: "done", turnId, status });
+
+describe("texting a scout from its home computer", () => {
+  it("answers each text once with the turn's last message, and nothing the person asked in the app", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "what shipped?" });
+    await scout.arrive({ id: "t1", text: "what shipped?" });
+    expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
+    expect(scout.chat.sendMessage.mock.calls[0]![0]).toMatchObject({ sessionId: CHAT, text: "what shipped?", metadata: { phoneText: { id: "t1" } }, sentByUser: true });
+
+    scout.emit(read("t1"), text("Let me look.", "m1"), { type: "tool_call", tool: "x", itemId: "c1" }, text("**Two** fixes ", "m2"), text("shipped.", "m2"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Two fixes shipped."]));
+
+    scout.emit({ type: "user_message", text: "typed in the app" }, text("App answer.", "m3"), done("turn-2"));
+    // A text that joins a running turn: `accepted`, then `inline` once the scout reads it.
+    await scout.arrive({ id: "t2", text: "and tests?" });
+    scout.emit({ type: "user_message", text: "another in the app" }, { ...read("t2"), steerId: "s1", deliveryState: "accepted" }, text("Working.", "m4"), { ...read("t2"), steerId: "s1", deliveryState: "inline" }, text("Tests pass.", "m5"), done("turn-3"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Two fixes shipped.", "Tests pass."]));
+
+    // Two texts in a row, read in one turn: both answers go out, though the scout went on to work on the second
+    // with a tool. What it wrote on the way to that tool doesn't.
+    await scout.arrive({ id: "t3", text: "how many open?" });
+    await scout.arrive({ id: "t4", text: "and closed?" });
+    scout.emit(
+      read("t3"), { ...read("t4"), steerId: "s2", deliveryState: "inline" }, text("Three open.", "m6"),
+      { type: "tool_call", tool: "x", itemId: "c2", messageId: "m7" }, text("Counting.", "m8"), { type: "tool_call", tool: "x", itemId: "c3", messageId: "m8" },
+      text("Nine closed.", "m9"), done("turn-4"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
+
+    // Claude can end the turn with a text unread and answer it in a turn of its own, which it says by starting on it.
+    // A turn nobody texted for stays in the app.
+    const started = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t5", text: "how many merged?" });
+    await scout.arrive({ id: "t6", text: "and today?" });
+    scout.emit(
+      read("t5"), { ...read("t6"), steerId: "s3", deliveryState: "inline" }, text("Forty merged.", "m10"), done("turn-5"),
+      started("s3"), text("Two today.", "m11"), done("turn-6"),
+      started("s3"), text("A background check ended.", "m12"), done("turn-7"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
+
+    // The computer restarts while one still waits in Claude's queue, which ends with it: the person hears so, once.
+    await scout.arrive({ id: "t7", text: "and this week?" });
+    await scout.arrive({ id: "t8", text: "who did most?" });
+    scout.emit(read("t7"), { ...read("t8"), steerId: "s4", deliveryState: "inline" }, { ...started("s4"), status: "queued" });
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["I missed your last text. Can you send it again?"]));
+    scout.emit(text("Nine this week.", "m13"), done("turn-8"));
+    scout.restart();
+    await scout.arrive({ id: "t9", text: "who did most?" });
+    scout.emit(read("t9"), text("Moss did.", "m14"), done("turn-9"));
+    await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Nine this week.", "Moss did."]));
+  });
+
+  it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
+    const scout = setup();
+    const codex = (words: string, itemId: string, phase?: string) => ({ ...text(words, "m1"), itemId, ...(phase ? { phase } : {}) });
+    const command = { type: "command", itemId: "c1" };
+    await scout.arrive({ id: "t1", text: "how many open?" });
+    await scout.arrive({ id: "t2", text: "and closed?" });
+    scout.emit(read("t1"), codex("Looking.", "i1", "commentary"), command, codex("Three ", "i2"), command, codex("open.", "i2", "final_answer"));
+    // The computer restarts before the second text's turn is done.
+    scout.emit({ ...read("t2"), steerId: "s1", deliveryState: "inline" }, codex("Checking.", "i3", "commentary"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open."]));
+    scout.restart();
+    await new Promise((resolve) => setImmediate(resolve));
+    // The note after the answer has no label yet when its command starts.
+    scout.emit({ type: "command", itemId: "c2" }, codex("Nine closed.", "i4", "final_answer"), codex("Also checking", "i5"), { type: "command", itemId: "c3" }, codex("All done.", "i6", "final_answer"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open.", "Nine closed.", "All done."]));
+  });
+
+  it("still answers after a restart in the middle of the turn", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "how long?" });
+    scout.emit(read("t1"));
+    scout.restart();
+    await new Promise((resolve) => setImmediate(resolve));
+    // A restart before the answer left this computer still sends it.
+    scout.emit(text("About an hour.", "m1"), done("turn-1"));
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words()).toEqual(["About an hour."]));
+  });
+
+  it("leaves a text for the scout that has just moved to another computer on the relay", async () => {
+    const scout = setup();
+    await scout.moved("bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId, { id: "t9", text: "hi, new scout" });
+    expect(scout.held.has("d-t9")).toBe(true);
+    expect(scout.chat.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("never asks or answers a card that only the person may answer by text", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "deploy it" });
+    scout.emit(read("t1"));
+    scout.open.push({
+      requestId: "r1", itemId: "secret-1", source: "ade", kind: "question", title: "Paste the production key", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+      questions: [{ id: "q", question: "Production key?", isSecret: true }],
+    } as unknown as PendingInputRequest);
+    scout.emit({ type: "structured_question", itemId: "secret-1" });
+    await vi.waitFor(() => expect(scout.sent).toHaveLength(1));
+    expect(scout.words()[0]).toMatch(/I need you in DAEX for this one: https:/);
+    expect(JSON.stringify(scout.sent)).not.toContain("production key");
+
+    await scout.arrive({ id: "t2", text: "yes" });
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+
+    // A restart left the card open with nobody waiting for it: the text that waited behind it still reaches the scout.
+    expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
+    scout.chat.isPendingInputLeftByRestart.mockReturnValue(true);
+    scout.restart();
+    const taken = () => scout.chat.sendMessage.mock.calls.map(([args]) => args.text);
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes"]));
+
+    // Nor is an approval it left open declined by a text about something else.
+    scout.open.push({ requestId: "r2", itemId: "tool-1", source: "claude", kind: "approval", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false });
+    await scout.arrive({ id: "t3", text: "how is it going?" });
+    await vi.waitFor(() => expect(taken()).toEqual(["deploy it", "yes", "how is it going?"]));
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+  });
+
+  it("asks a question a restart cut off again, and takes a tap for the open one only", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "ship it" });
+    scout.emit(read("t1"));
+    const question = (itemId: string) => ({
+      requestId: itemId, itemId, source: "ade", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+      questions: [{ id: "q", question: "Merge now?", options: [{ label: "Merge", value: "merge" }, { label: "Wait", value: "wait" }] }],
+    } as unknown as PendingInputRequest);
+    scout.open.push(question("q1"));
+    scout.line.hangs = true;
+    scout.emit({ type: "structured_question", itemId: "q1" });
+    await vi.waitFor(() => expect(scout.line.hung).toBe(1));
+    scout.line.hangs = false;
+    scout.restart();
+    await vi.waitFor(() => expect(scout.sent).toHaveLength(1));
+    expect(scout.sent[0]).toMatchObject({ kind: "choices", text: "Merge now?", options: ["Merge", "Wait"] });
+
+    await scout.arrive({ id: "c0", type: "choice", messageId: "poll-old", choice: "Merge" } as never);
+    expect(scout.chat.respondToInput).not.toHaveBeenCalled();
+    await scout.arrive({ id: "c1", type: "choice", messageId: "poll-1", choice: "Wait" } as never);
+    expect(scout.chat.respondToInput).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(scout.chat.respondToInput.mock.calls[0]![0])).toContain("wait");
+  });
+
+  it("sets up through a card only the person can finish, and closes it once their first text is in", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => vi.useRealTimers());
+    const scout = setup();
+    let answer!: (value: unknown) => void;
+    scout.chat.requestChatInput.mockImplementation((args) => {
+      scout.open.push({ requestId: "r1", itemId: "card-1", providerMetadata: args.providerMetadata } as unknown as PendingInputRequest);
+      return new Promise((resolve) => { answer = resolve; });
+    });
+    scout.chat.respondToDaexCard.mockImplementation(async () => { answer({ decision: "accept", answers: {} }); });
+
+    const setUp = scout.texting().setUp(SCOUT, "Release");
+    await vi.waitFor(() => expect(scout.chat.requestChatInput).toHaveBeenCalled());
+    const card = scout.chat.requestChatInput.mock.calls[0]![0];
+    expect(isUserOnlyConsentCard(card.providerMetadata)).toBe(true);
+    // The number goes from the person's app to the account: the card has no field that hands it to the scout.
+    expect(card.questions.every((question: { allowsFreeform?: boolean }) => question.allowsFreeform === false)).toBe(true);
+    await expect(card.beforeAccept()).rejects.toThrow();
+
+    const line = { botId: SCOUT, number: "+14155550142", phoneLast4: "0199", link: "sms:+14155550142" };
+    scout.account.texts = { state: "pending", ...line } as CloudScoutTexts;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(scout.chat.respondToDaexCard).not.toHaveBeenCalled();
+
+    scout.account.texts = { state: "on", ...line } as CloudScoutTexts;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(setUp).resolves.toMatchObject({ status: "on" });
+    expect(scout.chat.respondToDaexCard.mock.calls[0]![0]).toMatchObject({ itemId: "card-1", decision: "accept" });
+  });
+
+  it("sets a wake time while a text reply waits to be sent, so a resting computer wakes for it", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "ping" });
+    expect(scout.texting().nextWakeAt()).toBeNull();
+    scout.line.failSend = true;
+    scout.emit(read("t1"), text("Retry me.", "m1"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.texting().nextWakeAt()).toBeGreaterThan(Date.now()));
+    expect(scout.words()).toEqual([]);
+  });
+});

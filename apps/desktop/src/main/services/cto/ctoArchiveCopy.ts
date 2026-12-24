@@ -97,8 +97,11 @@ function toCarried(row: CtoArchiveCarriedRow): CarriedRow {
   };
 }
 
-function encode(rows: readonly CarriedRow[]): string {
-  return `${ENCODED_PREFIX}${gzipSync(Buffer.from(JSON.stringify(rows), "utf8")).toString("base64")}`;
+function encode(rows: readonly CarriedRow[]): string | null {
+  const raw = Buffer.from(JSON.stringify(rows), "utf8");
+  if (raw.length > CHUNK_MAX_DECODED_CHARS) return null;
+  const value = `${ENCODED_PREFIX}${gzipSync(raw).toString("base64")}`;
+  return value.length <= CHUNK_MAX_ENCODED_CHARS ? value : null;
 }
 
 function chunkKey(value: string): string {
@@ -126,15 +129,18 @@ function group(rows: readonly CarriedRow[]): CarriedRow[][] {
 
 /**
  * A group that gzips past the relay's ceiling splits in half until each part
- * fits. One row that still doesn't fit (16,000 characters that barely
- * compress) travels with its text clipped: a shorter copy, never none.
+ * fits. A single oversize row sheds optional metadata before clipping text.
+ * If even a minimal row won't fit, fail the save and keep the old index.
  */
 function encodeGroup(rows: CarriedRow[]): CtoArchiveCopyChunk[] {
   const value = encode(rows);
-  if (value.length <= CHUNK_MAX_ENCODED_CHARS) return [{ key: chunkKey(value), value, rows: rows.length }];
+  if (value !== null) return [{ key: chunkKey(value), value, rows: rows.length }];
   if (rows.length === 1) {
     const row = rows[0]!;
-    return encodeGroup([{ ...row, t: `${row.t.slice(0, Math.floor(row.t.length * 0.75)).trimEnd()}…` }]);
+    if (row.r || row.at || row.l) return encodeGroup([{ k: row.k, s: row.s, t: row.t, a: row.a }]);
+    if (row.t.length <= 1) throw new Error("Archive row metadata exceeds the account copy limit.");
+    const keep = Math.floor((row.t.length - 1) * 0.75);
+    return encodeGroup([{ ...row, t: `${row.t.slice(0, keep).trimEnd()}…` }]);
   }
   const half = Math.ceil(rows.length / 2);
   return [...encodeGroup(rows.slice(0, half)), ...encodeGroup(rows.slice(half))];

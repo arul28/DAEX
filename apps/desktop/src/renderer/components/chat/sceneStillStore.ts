@@ -4,7 +4,10 @@ import type { SceneStillRecord } from "../../../shared/chatScene";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { SCENE_STILL_METADATA_KIND } from "../../../shared/types";
 import { artifactImageSrc } from "../../../shared/artifactStreamUrl";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { resetSceneLocalCacheForTests } from "./sceneLocalCache";
 
 /**
  * Where a scene's picture lives once the scene itself has stopped.
@@ -126,6 +129,7 @@ async function loadSessionStills(
     const list = window.ade?.computerUse?.listArtifacts;
     // No machine for the chat: no stills to read.
     if (typeof list !== "function" || !pin) return;
+    const account = accountReadStamp();
 
     const artifacts = await list(
       {
@@ -138,6 +142,8 @@ async function loadSessionStills(
       },
       pin,
     ).catch(() => []);
+    // The account changed during the read: another computer's chat was the last account's.
+    if (pin.kind === "remote" && !isAccountReadCurrent(account)) return;
     // Newest first from the broker; read oldest first.
     for (const artifact of [...artifacts].reverse()) {
       const uri = typeof artifact?.uri === "string" ? artifact.uri.trim() : "";
@@ -175,12 +181,14 @@ function subscribeScenes(listener: () => void): () => void {
 export function useSceneStillRecord(
   sessionId: string | null | undefined,
   scopeKey: string | null | undefined,
+  options: { skipFetch?: boolean } = {},
 ): SceneStill | null {
   const { pin } = useChatRuntimeScope();
+  const skipFetch = options.skipFetch === true;
   useEffect(() => {
-    if (!scopeKey) return;
+    if (!scopeKey || skipFetch) return;
     void loadSessionStills(sessionId, pin);
-  }, [sessionId, pin, scopeKey]);
+  }, [sessionId, pin, scopeKey, skipFetch]);
   return useSyncExternalStore(
     subscribeScenes,
     () => readSceneStill(scopeKey),
@@ -249,11 +257,15 @@ export type SceneStillPreview = {
  * The answer is stamped with the uri it answers for, so a still whose record
  * changes does not read the previous one's bytes as its own for a tick.
  */
-export function useSceneStillPreview(still: SceneStill | null | undefined): SceneStillPreview {
+export function useSceneStillPreview(
+  still: SceneStill | null | undefined,
+  options: { skipRemoteRead?: boolean } = {},
+): SceneStillPreview {
   const scope = useChatRuntimeScope();
   const dataUrl = still?.dataUrl ?? null;
   const uri = still?.record?.uri?.trim() || "";
-  const needsRuntimeRead = !dataUrl && Boolean(uri) && scope.isRemote;
+  const skipRemoteRead = options.skipRemoteRead === true;
+  const needsRuntimeRead = !skipRemoteRead && !dataUrl && Boolean(uri) && scope.isRemote;
   const [answer, setAnswer] = useState<{ uri: string; src: string | null } | null>(null);
 
   useEffect(() => {
@@ -279,6 +291,7 @@ export function useSceneStillPreview(still: SceneStill | null | undefined): Scen
   }, [needsRuntimeRead, uri, scope.pin]);
 
   if (dataUrl) return { src: dataUrl, pending: false };
+  if (skipRemoteRead) return { src: null, pending: false };
   if (needsRuntimeRead) {
     const answered = answer?.uri === uri;
     return { src: answered ? answer.src : null, pending: !answered };
@@ -286,11 +299,18 @@ export function useSceneStillPreview(still: SceneStill | null | undefined): Scen
   return { src: sceneStillSrc(still?.record ?? null, null, scope.rootPath), pending: false };
 }
 
-/** Test seam: forget everything this window remembers. */
-export function resetSceneStillsForTest(): void {
+function clearSceneStills(): void {
   stills.clear();
   sessionReads.clear();
   // Cleared with the reads it mirrors: "asked" and "answered" are one fact.
   settledSessions.clear();
   notifyScenes();
+}
+
+registerAccountOwnedCache("sceneStillStore", clearSceneStills);
+
+/** Test seam: forget everything this window remembers. */
+export function resetSceneStillsForTest(): void {
+  clearSceneStills();
+  resetSceneLocalCacheForTests();
 }

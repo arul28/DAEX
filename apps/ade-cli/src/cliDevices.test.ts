@@ -106,8 +106,13 @@ describe("daex devices use on a DAEX Cloud computer", () => {
     ["a cloud Mac refuses another cloud computer", CLOUD_MAC_ID, "ios@Other lane", /another DAEX Cloud computer/],
     ["a cloud Linux computer refuses another cloud computer", CLOUD_LINUX_ID, "ios@Other lane", /another DAEX Cloud computer/],
     ["a cloud Mac keeps the person's own Mac", CLOUD_MAC_ID, "ios@Studio", { kind: "machine", machineKey: "k-studio" }],
+    ["a local computer refuses targeting a cloud lane's computer", null, "ios@Other lane", /DAEX Cloud lane's own computer/],
+    ["a local computer keeps the person's own Mac", null, "ios@Studio", { kind: "machine", machineKey: "k-studio" }],
+    ["a local computer keeps app@cloud for borrowed DAEX Cloud compute", null, "app@cloud", { kind: "cloud" }],
+    ["a cloud Linux computer refuses borrowing another cloud runner via app@cloud", CLOUD_LINUX_ID, "app@cloud", /already runs on DAEX Cloud/],
   ])("%s", async (_name, instanceId, id, expected) => {
-    process.env.ADE_CLOUD_INSTANCE_ID = instanceId;
+    if (instanceId) process.env.ADE_CLOUD_INSTANCE_ID = instanceId;
+    else delete process.env.ADE_CLOUD_INSTANCE_ID;
     const brain = await startBrain();
     const run = runDevicesCommand(parseCliArgs(["--socket", brain.socketPath, "--project-root", dir, "devices", "use", id]));
     if (typeof expected === "string" || expected instanceof RegExp) {
@@ -179,7 +184,7 @@ describe("daex apple --machine cloud builds the --project-root folder", () => {
   it.each([
     ["before apple", (root: string) => ["--project-root", root, "apple", "build", "--machine", "cloud"]],
     ["after the verb", (root: string) => ["apple", "build", "--machine", "cloud", "--project-root", root]],
-    ["after the verb, with =", (root: string) => ["apple", "release", "--machine", "cloud", `--project-root=${root}`, "--build-number", "7"]],
+    ["after the verb, with =", (root: string) => ["apple", "release", "--upload", "--machine", "cloud", `--project-root=${root}`, "--build-number", "7"]],
   ])("%s", async (_name, argv) => {
     const brain = await startBrain();
     const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, "app-")));
@@ -410,20 +415,14 @@ describe("cross-machine read-only desktop capability discovery", () => {
     expect(linux.agentLane.streaming.reason).toMatch(/H\.264/i);
     expect(linux.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
 
-    // Remote Cloud Mac: cloud_mac, direct real input, active stream, personal unsupported.
-    const cloudMac = byKey.get("k-cloud-mac")!;
-    expect(cloudMac).toMatchObject({ cloud: true, environment: "cloud_mac" });
-    expect(cloudMac.agentLane.seat).toBe("cloud-mac");
-    expect(cloudMac.agentLane.input).toMatchObject({ state: "available", realInput: "direct" });
-    expect(cloudMac.agentLane.streaming).toMatchObject({ state: "available", active: true });
-    expect(cloudMac.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
-
-    // Remote Cloud Linux: cloud_linux, all lane capabilities available, personal unsupported.
-    const cloudLinux = byKey.get("k-cloud-linux")!;
-    expect(cloudLinux).toMatchObject({ cloud: true, environment: "cloud_linux" });
-    expect(cloudLinux.agentLane.viewing.state).toBe("available");
-    expect(cloudLinux.agentLane.streaming.state).toBe("available");
-    expect(cloudLinux.personalScreen.streaming).toMatchObject({ state: "unsupported", ownerSharing: "unsupported" });
+    // A cloud computer is private to its own lane. Even a read-only probe must not dial it.
+    for (const key of ["k-cloud-mac", "k-cloud-linux"]) {
+      expect(byKey.has(key)).toBe(false);
+      expect(machinesJson.machines.find((m) => m.machineKey === key)).toMatchObject({
+        cloud: true, capabilities: null,
+      });
+      expect(brain.called.some((call) => call.machine === key)).toBe(false);
+    }
 
     // Older Mac omitting permissions: must report unknown, never assume granted.
     const olderMac = byKey.get("k-older-mac")!;

@@ -50,6 +50,12 @@ private enum LocationCopyState: Equatable {
   case failed(String)
 }
 
+private struct LocationCopySheetTarget: Identifiable {
+  let project: AccountProject
+  let machine: AccountMachine
+  var id: String { "\(project.id):\(machine.machineKey)" }
+}
+
 /// The folder new lanes use on one computer, as far as the phone knows: a
 /// change it just made wins over the list until the list shows it. Pure.
 func projectLocationMainFolder(_ computer: ProjectLocationComputer, justChosen: String?) -> String? {
@@ -58,6 +64,7 @@ func projectLocationMainFolder(_ computer: ProjectLocationComputer, justChosen: 
 }
 
 struct ProjectLocationScreen: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let projectId: String
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -67,6 +74,8 @@ struct ProjectLocationScreen: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var copyJobs: [String: LocationCopyState] = [:]
+  @State private var copySheetTarget: LocationCopySheetTarget?
+  @State private var publishTarget: AccountProject?
   /// "Use for new lanes" by checkout id.
   @State private var mainJobs: [String: LocationCopyState] = [:]
   /// The folder each computer now uses, by account machine key, until the
@@ -108,6 +117,18 @@ struct ProjectLocationScreen: View {
     // A choice the list now shows is the list's again: a later change from
     // another device must win over it.
     .onChange(of: project) { _, next in reconcileChosenMain(next) }
+    .sheet(item: $publishTarget) { ProjectPublishSheet(project: $0) }
+    .sheet(item: $copySheetTarget) { target in
+      PhoneCopySheet(
+        project: target.project,
+        machineKey: target.machine.machineKey,
+        name: target.machine.presentedName,
+        onReady: { _, _ in
+          copyJobs[target.machine.machineKey] = .done
+          Task { await store.refresh() }
+        }
+      )
+    }
   }
 
   /// Drops each choice the list already shows as the main folder.
@@ -125,7 +146,7 @@ struct ProjectLocationScreen: View {
     let spare = spareComputers(project)
     VStack(alignment: .leading, spacing: 22) {
       VStack(alignment: .leading, spacing: 3) {
-        Text(project.name)
+        Text(project.shownName)
           .font(.system(size: 20, weight: .bold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
@@ -133,6 +154,34 @@ struct ProjectLocationScreen: View {
           .font(.system(size: 13))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
+      }
+
+      // A private project has one more place it can be.
+      if project.storageKind == "daex" {
+        ADESettingsRows {
+          Button { publishTarget = project } label: {
+            HStack(spacing: 12) {
+              ADEProviderMark(assetName: "ProviderGitHub", size: 20)
+                .frame(width: 28)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("Publish to GitHub\u{2026}")
+                  .font(.system(size: 15))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text("Creates a repository with every branch.")
+                  .font(.system(size: 12.5))
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              Spacer(minLength: 8)
+              ADESettingsChevron()
+            }
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(ADEKitRowButtonStyle())
+          .accessibilityIdentifier("Project.Location.Publish")
+        }
       }
 
       if computers.isEmpty {
@@ -159,11 +208,18 @@ struct ProjectLocationScreen: View {
               spareRow(machine, project: project)
             }
           }
-          Text("\(Brand.name) copies it from GitHub into the computer's projects folder.")
+          Text("\(Brand.name) copies it into the computer's projects folder.")
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
+      }
+
+      if !project.supportsCrossMachineCopy {
+        Text("This project is only on \(computers.first?.machine?.displayName ?? "its original computer"). Publish or sync it from there first. Then you can put a copy on another computer.")
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       if !computers.isEmpty {
@@ -227,16 +283,16 @@ struct ProjectLocationScreen: View {
             }
             .buttonStyle(ADEKitButtonStyle())
             .disabled(oldBrain || mainJobs.values.contains(.copying))
-            .accessibilityLabel("Use \(folder.rootPath) for new lanes on \(computerName(computer.machine))")
+            .accessibilityLabel(streamerMode ? "Use this folder for new lanes" : "Use \(folder.rootPath) for new lanes on \(computerName(computer.machine))")
           }
         }
       }
-      Text(folder.rootPath)
+      Text(streamerMode ? StreamerMode.homePath(folder.rootPath) : folder.rootPath)
         .font(.adeMono(12))
         .foregroundStyle(isOffline ? ADEColor.textMuted : ADEColor.textSecondary)
         .lineLimit(3)
         .truncationMode(.middle)
-        .textSelection(.enabled)
+        .streamerSelection(streamerMode, value: folder.rootPath, label: "Copy path")
       if oldBrain {
         Text("Update \(Brand.name) on \(computerName(computer.machine)) to change this from your phone.")
           .font(.system(size: 12))
@@ -292,6 +348,7 @@ struct ProjectLocationScreen: View {
 
   /// Online account computers with no folder of the project.
   private func spareComputers(_ project: AccountProject) -> [AccountMachine] {
+    guard project.supportsCrossMachineCopy else { return [] }
     let holders = Set(project.copies.map(\.machineKey))
     return account.machines
       .filter { isAccountComputer($0) && !settingsMachineIsCloud($0, syncService: syncService) && !holders.contains($0.machineKey) }
@@ -331,22 +388,11 @@ struct ProjectLocationScreen: View {
     }
   }
 
-  /// Connects the computer when it is not live, then sends the clone job to
-  /// it over its own link. One copy at a time.
+  /// Presents the copy planner sheet so the user can review or choose the
+  /// destination folder before copying onto the target computer.
   private func putCopy(_ project: AccountProject, on machine: AccountMachine) {
     guard !copyJobs.values.contains(.copying) else { return }
-    copyJobs[machine.machineKey] = .copying
-    Task { @MainActor in
-      switch await syncService.putAccountProjectCopy(project, onAccountMachine: machine.machineKey) {
-      case .failure(let failure):
-        copyJobs[machine.machineKey] = .failed(failure.message)
-      case .success:
-        copyJobs[machine.machineKey] = .done
-        // The new folder reaches the account on that computer's next
-        // publish; read the list once so its card shows sooner.
-        Task { await store.refresh() }
-      }
-    }
+    copySheetTarget = LocationCopySheetTarget(project: project, machine: machine)
   }
 
   // MARK: Helpers

@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AgentChatModelCatalog } from "../../../shared/types";
-import type { BotId } from "../../../shared/types/bots";
+import type { BotSummary } from "../../../shared/types/bots";
 import { descriptorsFromAgentChatModelCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import { getModelById, resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
-import type { BotHomeView } from "./botHome";
+import { botCopyCall, type BotHomeView } from "./botHome";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { catalogFromCopyModels } from "../../../shared/botRestingCopy";
 
@@ -25,18 +25,19 @@ import { catalogFromCopyModels } from "../../../shared/botRestingCopy";
  * never shows this computer's sign-ins for a scout that lives elsewhere.
  * `catalogScopeKey` is where the home's descriptors were parsed.
  */
-export function useBotModelOptions(botId: BotId, home: BotHomeView): {
+export function useBotModelOptions(bot: BotSummary, home: BotHomeView): {
   availableModelIds: string[];
   loadingModels: boolean;
   providerAuthStatus: Partial<Record<ProviderFamily, "ok">>;
   catalogScopeKey: string;
 } {
+  const botId = bot.id;
   const catalogScopeKey = `bot:${botId}`;
   const runsOn = (descriptor: ModelDescriptor): boolean =>
     botMayRunOnProvider(resolveChatProviderForDescriptor(descriptor).provider);
   const [state, setState] = useState<{ key: string; ids: string[]; loading: boolean }>({ key: "", ids: [], loading: false });
   const target = home.live ? home.target : null;
-  const copyRead = useAdeCloudAccountRead(home.resting ? { call: "botCopy" as const, botId } : null);
+  const copyRead = useAdeCloudAccountRead(home.resting ? botCopyCall(bot) : null);
   const savedModels = home.resting && copyRead.state.data?.available ? copyRead.state.data.copy?.models ?? null : null;
   const restingLoading = home.resting && copyRead.state.status === "loading";
   // A DAEX Cloud home with no list saved yet (its computer is not made, or

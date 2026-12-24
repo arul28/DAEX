@@ -66,6 +66,62 @@
           }
 
           if (host !== "daex.dev") return;
+          // The desktop and CLI sign-in hop (`withSiteAttributionHop` in apps/desktop/src/shared/webClientUrl.ts):
+          // adds the Gravity ad click this browser kept here (`src/lib/gravityPixel.ts`) and goes straight on.
+          // Only to DAEX Web's own /sign-in; anything else lands on the web app's front page.
+          if (location.pathname === "/continue" || location.pathname === "/continue/") {
+            var target = null;
+            try {
+              var to = new URL(query.get("to") || "");
+              if (to.protocol === "https:" && (to.host === "app.ade-app.dev" || to.host === "app.daex.dev") && to.pathname === "/sign-in") target = to;
+            } catch (e) {}
+            if (!target) {
+              leave("https://app.ade-app.dev/");
+              return;
+            }
+            try {
+              var analyticsOn = localStorage.getItem("ade.analytics.enabled.v1") !== "false";
+              var gpc = navigator.globalPrivacyControl === true;
+              var kept = analyticsOn && !gpc && !navigator.webdriver ? JSON.parse(localStorage.getItem("daex.gravity.attribution.v1") || "null") : null;
+              var now = Date.now();
+              if (
+                kept &&
+                typeof kept.v === "string" &&
+                kept.v.length <= 4096 &&
+                /^[A-Za-z0-9_-]+$/.test(kept.v) &&
+                typeof kept.at === "number" &&
+                now - kept.at < 30 * 24 * 60 * 60 * 1000 &&
+                kept.at < now + 10 * 60 * 1000
+              ) {
+                target.searchParams.set("daex_gr", kept.v);
+                // When this link was made (`GRAVITY_LINK_TIME_PARAM`): lifts only a "no" the web app took before it.
+                target.searchParams.set("daex_gt", String(now));
+              }
+              // The person's own "no" here goes along (`GRAVITY_MEASURE_PARAM`): the sign-up isn't reported to Gravity.
+              if (!analyticsOn || gpc) target.searchParams.set("daex_gm", "0");
+            } catch (e) {}
+            // An ad's promo code this browser kept here (`src/lib/promoCode.ts`). It gives credits, so it is not analytics.
+            try {
+              var promo = JSON.parse(localStorage.getItem("daex.promoCode.v1") || "null");
+              if (
+                promo &&
+                typeof promo.code === "string" &&
+                /^[A-Z0-9]{4,24}$/.test(promo.code) &&
+                typeof promo.at === "number" &&
+                Date.now() - promo.at < 30 * 24 * 60 * 60 * 1000 &&
+                !target.searchParams.has("invite")
+              ) {
+                target.searchParams.set("invite", promo.code);
+              }
+            } catch (e) {}
+            // No referrer: the sign-in page has no use for this one.
+            var noReferrer = document.createElement("meta");
+            noReferrer.name = "referrer";
+            noReferrer.content = "no-referrer";
+            document.head.appendChild(noReferrer);
+            leave(target.toString());
+            return;
+          }
           if (query.get("analytics") === "off") {
             // Never over a choice made on this domain.
             if (localStorage.getItem("ade.analytics.enabled.v1") === null) localStorage.setItem("ade.analytics.enabled.v1", "false");

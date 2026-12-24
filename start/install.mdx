@@ -1,0 +1,83 @@
+---
+title: "Install DAEX"
+description: "Install DAEX on Mac, Windows or Linux, sign in, and add the iPhone app. Or skip the install and use the web."
+icon: "download"
+---
+
+DAEX is a free app for Mac, Windows and Linux. It also runs in any browser and on iPhone, with the same account. Pick the one you want and sign in.
+
+<Tip>
+No install is needed to try DAEX. Open [app.ade-app.dev](https://app.ade-app.dev) in a browser and your agents run on a free DAEX Cloud computer. See [Use DAEX on the web](/devices/web-app).
+</Tip>
+
+## Install on your computer
+
+You need [Git](https://git-scm.com/downloads) on the computer. DAEX uses it to keep each task on its own branch.
+
+<Tabs>
+  <Tab title="Mac">
+    1. Download [Apple Silicon](https://daex.dev/download/mac-arm64) (M1 and later) or [Intel](https://daex.dev/download/mac-x64).
+    2. Open the disk image and drag DAEX into **Applications**.
+    3. Open DAEX. If macOS asks, choose **Open**.
+
+    Prefer Homebrew? Run `brew install --cask arul28/daex/daex`.
+  </Tab>
+  <Tab title="Windows">
+    1. Download the [Windows installer](https://daex.dev/download/windows) (Windows 10 or 11, x64).
+    2. Run it. It installs for your user only and asks for no administrator rights.
+    3. Open DAEX.
+
+    Windows may show two prompts. For "Windows protected your PC", choose **More info**, then **Run anyway**. For the firewall, allow DAEX on private networks.
+  </Tab>
+  <Tab title="Linux">
+    1. Download the **.deb** for [x64](https://daex.dev/download/linux-x64-deb) or [ARM](https://daex.dev/download/linux-arm64-deb), then run `sudo apt install ./DAEX-*.deb`.
+    2. Or download the **AppImage** for [x64](https://daex.dev/download/linux-x64-appimage) or [ARM](https://daex.dev/download/linux-arm64-appimage), run `chmod +x DAEX-*.AppImage`, then start it.
+
+    Use Ubuntu 22.04, Debian 12 or newer. On Ubuntu 24.04 and newer, pick the .deb. The AppImage updates itself.
+  </Tab>
+</Tabs>
+
+Prefer a terminal? One command installs DAEX's background engine and offers to add the app:
+
+<CodeGroup>
+```bash macOS and Linux
+curl -fsSL https://daex.dev/install.sh | sh
+```
+
+```powershell Windows
+irm https://daex.dev/install.ps1 | iex
+```
+</CodeGroup>
+
+On a server with no screen, this command alone is enough. You then control it from another DAEX app. See [Other computers](/devices/other-computers).
+
+## Sign in
+
+DAEX needs a free account. It links your computers, DAEX Cloud, your phone and the web.
+
+1. Open DAEX. The sign-in card appears.
+2. Select **Sign in or create account**. Your browser opens. Finish there.
+3. On a shared computer or a virtual machine, select **Sign in from your phone or another device** instead. Scan the QR code, or type the short code on another computer.
+
+After signing in, DAEX shows **Choose your projects**. Carry on in [Your first chat](/start/first-chat).
+
+![The DAEX sign-in card on first launch](/media/current/install-sign-in.jpg)
+
+## Get the iPhone app
+
+On your iPhone, open [daex.dev/ios](https://daex.dev/ios) and install DAEX from the App Store. Sign in with the same account. Your computers and cloud computers appear on their own. See [iPhone app](/devices/iphone-app).
+
+## Updates
+
+DAEX updates itself in the background and installs when it is idle. The Linux .deb is the exception: when DAEX says an update is ready, download the new .deb and run `sudo apt install ./DAEX-*.deb` again. To choose when, open **Settings › General** and turn off **Install updates automatically**. Installed with Homebrew? Run `brew upgrade --cask daex`.
+
+Want new builds every few hours? In **Settings › General**, set **Update track** to **Beta**. This needs a build that updates itself, so not the .deb. Beta builds are less tested. Set it back to **Stable** to leave.
+
+<CardGroup cols={2}>
+  <Card title="Your first chat" icon="comments" href="/start/first-chat">
+    Open a project and get your first change.
+  </Card>
+  <Card title="How it's free" icon="gift" href="/start/how-its-free">
+    What costs nothing, and what the plans add.
+  </Card>
+</CardGroup>

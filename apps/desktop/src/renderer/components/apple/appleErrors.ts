@@ -134,10 +134,13 @@ const RULES: readonly Rule[] = [
   { test: matches(/simulator helper did not answer/i), sentence: "The simulator helper stopped answering.", action: "reconnect" },
   // A dev/local build that cannot boot the brain.
   { test: matches(new RegExp(`cannot start the ${PRODUCT_NAME_PATTERN} brain directly`)), sentence: `Install ${BRAND.NAME} into Applications, then relaunch.`, action: "reinstall" },
-  // The stream.
-  { test: includes(APPLE_STREAM_NOT_RUNNING_CODE), sentence: "Video stopped.", action: "reconnect" },
-  { test: matches(/reported no stream address|live view returned no address/i), sentence: "Video stopped.", action: "reconnect" },
-  { test: matches(/not-capturing/i), sentence: "Video stopped.", action: "reconnect" },
+  // The stream. Each failure says why the video stopped. The relay sends
+  // "no stream address" under APPLE_STREAM_NOT_RUNNING too, so that text is
+  // read before the bare code, which is this window's decoder giving up
+  // (`streamGoneCode` in `h264StreamPlayer.ts`).
+  { test: matches(/reported no stream address|live view returned no address/i), sentence: "The simulator gave no video address.", action: "reconnect" },
+  { test: matches(/not-capturing/i), sentence: "The simulator's screen capture is not running.", action: "reconnect" },
+  { test: includes(APPLE_STREAM_NOT_RUNNING_CODE), sentence: "The video could not be decoded.", action: "reconnect" },
   // Helper `code`s that are never a user action.
   { test: includes(APPLE_BUTTON_UNSUPPORTED_CODE), sentence: "This device has no such button." },
   { test: matches(/unsupported-button/i), sentence: "This device has no such button." },

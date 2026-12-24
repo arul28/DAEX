@@ -2,18 +2,24 @@ import { useRef, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type {
+  AgentChatFileRef,
   ChatLaunchArgs,
   ChatLaunchEvent,
   ChatLaunchSnapshot,
   ChatLaunchStage,
   LaneEnvInitStep,
   OpenProjectBinding,
+  TerminalSessionSummary,
 } from "../../shared/types";
 import { chatLaunchErrorMessage, chatLaunchStatusLine, createChatLaunchSnapshot, isChatLaunchPending, isChatLaunchSucceeded, mergeChatLaunchSnapshot } from "../../shared/chatLaunch";
 import { summarizeBackgroundSetup } from "../../shared/laneSetupBackground";
 import type { DraftLaunchSnapshot, NewDraftRequestMark } from "../lib/draftLaunchJobs";
 import type { WorkPtyLaunchArgs } from "../components/terminals/cliLaunch";
+import type { StartCopyJobInput } from "../components/projects/projectCopyJobs";
+import type { CopyOpenTarget } from "../components/projects/projectCopies";
+import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
+import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
 
 /**
@@ -59,9 +65,16 @@ export type ChatLaunchEntry = {
   pendingEndedAtMs: number | null;
   /**
    * Reads of this launch's source that began after the bridge did and did not list
-   * its chat (`noteChatLaunchSourceRead`). Two of them end the bridge.
+   * its chat (`noteChatLaunchSourceRead`). Two misses trigger a lookup by ID.
    */
   unlistedReads: number;
+  /** Keep the last confirmed row across retries while it is outside the Work page. */
+  unlistedCheck?: {
+    startedAtMs: number;
+    bindingKey: string;
+    sessionId: string;
+    row?: TerminalSessionSummary;
+  };
   /**
    * Set while this window waits for a DAEX Cloud computer that refused the
    * start because it was going to sleep (`startAfterCloudWake`): the card's
@@ -104,6 +117,27 @@ export const chatLaunchStore = createStore<ChatLaunchState>(() => ({
   bridgeRetired: {},
   watched: {},
 }));
+
+/**
+ * Runs `taken` once the computer holds the chat `sessionId`. A chat with no
+ * launch entry exists already. A launch only this window knows waits for its
+ * computer's first answer; one that is dropped before that never runs it.
+ */
+export function whenChatLaunchTaken(sessionId: string, taken: () => void): void {
+  const entryOf = (state: ChatLaunchState) => state.entries[sessionId]
+    ?? Object.values(state.entries).find((entry) => entry.snapshot.sessionId === sessionId);
+  const first = entryOf(chatLaunchStore.getState());
+  if (!first || first.hostSeen) {
+    taken();
+    return;
+  }
+  const stop = chatLaunchStore.subscribe((state) => {
+    const entry = state.entries[first.launchId];
+    if (entry && !entry.hostSeen) return;
+    stop();
+    if (entry) taken();
+  });
+}
 
 export function chatLaunchBindingKey(binding: OpenProjectBinding | null | undefined): string {
   return binding?.key ?? UNBOUND_CHAT_LAUNCH_BINDING_KEY;
@@ -150,9 +184,33 @@ export function getChatLaunchOriginClientId(): string {
 
 export type ChatLaunchCliParams = Omit<WorkPtyLaunchArgs, "laneId" | "pin" | "disposition">;
 
+/**
+ * A launch on a computer that has no copy of the project yet: this window
+ * copies the project there first, as the card's first step, then sends `start`
+ * to that computer. Null once the copy is there.
+ */
+export type ChatLaunchCopyFirst = {
+  /** Names the folder the person agreed to at Send (`destination`). */
+  job: StartCopyJobInput;
+  /** The folder is already there: nothing is copied. */
+  found: boolean;
+  /** What `start` needs once the copy is there: its address, and the args with the files saved on it. */
+  finish: (copy: CopyOpenTarget) => Promise<{
+    binding: OpenProjectBinding;
+    args: ChatLaunchArgs;
+    cli: ChatLaunchCliParams | null;
+  }>;
+};
+
 export type ChatLaunchLocalRecord = {
+  copyFirst?: ChatLaunchCopyFirst | null;
   args: ChatLaunchArgs;
   pin: OpenProjectBinding | null;
+  /** The originating project surface that started this launch (may differ from `pin` for cross-machine launches). */
+  originBindingKey?: string | null;
+  originProjectRoot?: string | null;
+  /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
+  attachmentOwner?: OpenProjectBinding | null;
   draftSnapshot: DraftLaunchSnapshot | null;
   cli: ChatLaunchCliParams | null;
   /** The new-chat box's mark at Send; a late CLI start does not take the screen after a new draft. */
@@ -160,9 +218,64 @@ export type ChatLaunchLocalRecord = {
 };
 
 const localRecords = new Map<string, ChatLaunchLocalRecord>();
+/**
+ * Original `ade-held:` paths owned by each cloud launch (from its opening
+ * prompt and host-accepted queued follow-ups). Stored separately from the host
+ * snapshot because cloud boot replaces attachment paths with remote paths.
+ */
+const launchOwnedHeldPaths = new Map<string, Set<string>>();
+/** Launches cancelled in this window whose prompt was restored to a composer (which now owns their held bytes). */
+const launchPromptRestored = new Set<string>();
+
+function recordLaunchHeldPaths(launchId: string, attachments: readonly AgentChatFileRef[] | undefined): void {
+  if (!attachments?.length) return;
+  let set = launchOwnedHeldPaths.get(launchId);
+  for (const attachment of attachments) {
+    if (attachment.type === "image-url" || !isHeldAttachmentPath(attachment.path)) continue;
+    if (!set) {
+      set = new Set<string>();
+      launchOwnedHeldPaths.set(launchId, set);
+    }
+    set.add(attachment.path);
+  }
+}
+
+/** Records original `ade-held:` paths of a cloud launch follow-up once the host accepts it. */
+export function recordChatLaunchAcceptedHeldPaths(
+  launchId: string,
+  attachments: readonly AgentChatFileRef[] | undefined,
+): void {
+  recordLaunchHeldPaths(launchId, attachments);
+}
+
+/** Marks whether this window's cancel restored the prompt back into a composer. */
+export function noteChatLaunchPromptRestored(launchId: string, restored = true): void {
+  if (restored) launchPromptRestored.add(launchId);
+  else launchPromptRestored.delete(launchId);
+}
 
 export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaunchLocalRecord): void {
-  localRecords.set(launchId, record);
+  let originBindingKey = record.originBindingKey;
+  let originProjectRoot = record.originProjectRoot;
+  if (originBindingKey === undefined && originProjectRoot === undefined) {
+    try {
+      const rootState = rootAppStoreApi.getState();
+      originBindingKey = rootState.projectBinding?.key?.trim() || null;
+      originProjectRoot = selectActiveProjectRoot(rootState)?.trim() || null;
+    } catch {
+      originBindingKey = null;
+      originProjectRoot = null;
+    }
+  }
+  localRecords.set(launchId, {
+    ...record,
+    ...(originBindingKey !== undefined ? { originBindingKey } : {}),
+    ...(originProjectRoot !== undefined ? { originProjectRoot } : {}),
+  });
+  if (record.args.cloud) {
+    recordLaunchHeldPaths(launchId, record.args.attachments);
+    recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
+  }
 }
 
 export function getChatLaunchLocalRecord(launchId: string): ChatLaunchLocalRecord | null {
@@ -268,8 +381,14 @@ export function noteChatLaunchCancelHere(launchId: string, done = false): void {
  * notice is harmless. A DAEX Cloud launch cancelled on another device (the
  * web, the phone, the CLI) says so here, with what its sign-in wait cost.
  */
-function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
-  for (const snapshot of snapshots) {
+type CancelledLaunchNotice = {
+  snapshot: ChatLaunchSnapshot;
+  bindingKey: string | null;
+  projectRoot: string | null;
+};
+
+function announceCancelled(items: readonly CancelledLaunchNotice[]): void {
+  for (const { snapshot, bindingKey, projectRoot } of items) {
     if (snapshot.cloud && !cancellingHere.has(snapshot.launchId)) {
       const endNote = snapshot.cloud.endNote?.trim();
       showToast({
@@ -279,7 +398,14 @@ function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
       });
     }
     cancellingHere.delete(snapshot.launchId);
-    announceChatLaunchClosed({ launchId: snapshot.launchId, sessionId: snapshot.sessionId, kind: snapshot.kind });
+    const localRecord = localRecords.get(snapshot.launchId);
+    announceChatLaunchClosed({
+      launchId: snapshot.launchId,
+      sessionId: snapshot.sessionId,
+      kind: snapshot.kind,
+      bindingKey: localRecord?.originBindingKey ?? bindingKey,
+      projectRoot: localRecord?.originProjectRoot ?? projectRoot,
+    });
   }
 }
 
@@ -397,8 +523,71 @@ export function chatLaunchAckMark(): number {
   return hostSeenCount;
 }
 
+/**
+ * The binding whose host lists a launch. A DAEX Cloud launch is listed by the
+ * computer that started it. A launch whose project was copied to another
+ * computer first keeps its place in the tab it started in (`bindingKey`), but
+ * that other computer lists it.
+ */
+export function chatLaunchHostKey(entry: Pick<ChatLaunchEntry, "binding" | "bindingKey" | "snapshot">): string {
+  return entry.snapshot.cloud || !entry.binding ? entry.bindingKey : chatLaunchBindingKey(entry.binding);
+}
+
+/** The project copy that runs in this window before the launch has a host. */
+function chatLaunchCopyRuns(entry: ChatLaunchEntry): boolean {
+  return !entry.hostSeen
+    && !entry.snapshot.cloud
+    && entry.snapshot.stages.some((stage) => stage.id === "clone" && stage.status === "running");
+}
+
+/**
+ * Moves the copy step of a launch this window still owns. A failed copy fails
+ * the launch, and its Retry copies again; `binding` is where the launch goes
+ * on once the copy is there. Returns the step as it now stands.
+ */
+export function setChatLaunchCopyStep(
+  launchId: string,
+  step: { status: "running" | "done"; detail: string; binding?: OpenProjectBinding } | { status: "failed"; error: string },
+): ChatLaunchStage | null {
+  let result: ChatLaunchStage | null = null;
+  setEntries((entries) => {
+    const current = entries[launchId];
+    const clone = current?.snapshot.stages.find((stage) => stage.id === "clone");
+    if (!current || current.hostSeen || !clone) return null;
+    const nowIso = new Date().toISOString();
+    const running = step.status === "running";
+    const error = step.status === "failed" ? chatLaunchErrorMessage(step.error) : null;
+    result = {
+      ...clone,
+      status: step.status,
+      startedAt: running ? nowIso : clone.startedAt,
+      endedAt: running ? null : nowIso,
+      ...(step.status === "failed" ? {} : { detail: step.detail }),
+      error,
+    };
+    return {
+      ...entries,
+      [launchId]: {
+        ...current,
+        ...(step.status === "done" && step.binding ? { binding: step.binding } : {}),
+        startError: error,
+        snapshot: {
+          ...current.snapshot,
+          phase: error ? "failed" : "running",
+          error,
+          stages: current.snapshot.stages.map((stage) => (stage.id === "clone" ? result! : stage)),
+          endedAt: error ? nowIso : null,
+          updatedAt: nowIso,
+        },
+      },
+    };
+  });
+  return result;
+}
+
 /** A launch this window is about to start, shown before the host answers. */
 export function insertOptimisticChatLaunch(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
+  if (snapshot.cloud) recordLaunchHeldPaths(snapshot.launchId, snapshot.prompt.attachments);
   setEntries((entries) => {
     if (entries[snapshot.launchId]?.hostSeen) return null;
     return {
@@ -428,31 +617,104 @@ function pendingEndedAtFor(current: ChatLaunchEntry | undefined, merged: ChatLau
   return current && isChatLaunchPending(current.snapshot) && !isChatLaunchPending(merged) ? Date.now() : null;
 }
 
+/**
+ * Collects device-held (`ade-held:`) paths that the host has accepted for a
+ * cloud launch (its opening prompt and host-accepted queued messages).
+ * Excludes optimistic unsent follow-up messages (`unsentIds` / `local:*`) so
+ * their bytes stay intact until `queueChatLaunchMessage` finishes or restores them.
+ */
+function cloudLaunchHeldPaths(
+  snapshot: ChatLaunchSnapshot | null | undefined,
+  unsentIds?: ReadonlySet<string>,
+): string[] {
+  if (!snapshot?.cloud) return [];
+  const paths: string[] = [];
+  for (const attachment of snapshot.prompt.attachments ?? []) {
+    if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+  }
+  const activeUnsent = unsentIds ?? new Set((unsentQueuedMessages.get(snapshot.launchId) ?? []).map((message) => message.id));
+  for (const queued of snapshot.queuedMessages ?? []) {
+    if (queued.id.startsWith("local:") || activeUnsent.has(queued.id)) continue;
+    for (const attachment of queued.attachments ?? []) {
+      if (attachment.type !== "image-url" && isHeldAttachmentPath(attachment.path)) paths.push(attachment.path);
+    }
+  }
+  return paths;
+}
+
+function takeLaunchHeldPaths(
+  launchId: string,
+  snapshot?: ChatLaunchSnapshot | null,
+  unsentIds?: ReadonlySet<string>,
+): string[] {
+  const paths = new Set<string>(cloudLaunchHeldPaths(snapshot, unsentIds));
+  const tracked = launchOwnedHeldPaths.get(launchId);
+  if (tracked) {
+    for (const path of tracked) paths.add(path);
+    launchOwnedHeldPaths.delete(launchId);
+  }
+  return Array.from(paths);
+}
+
+function collectTerminalLaunchHeldPaths(
+  launchId: string,
+  merged: ChatLaunchSnapshot,
+  out: string[],
+): void {
+  if (merged.phase === "completed") {
+    out.push(...takeLaunchHeldPaths(launchId, merged));
+    return;
+  }
+  if (merged.phase === "cancelled") {
+    if (launchPromptRestored.has(launchId)) {
+      // Restored into a composer: that composer owns these held bytes now.
+      launchOwnedHeldPaths.delete(launchId);
+    } else {
+      out.push(...takeLaunchHeldPaths(launchId, merged));
+    }
+  }
+}
+
 /** Host-authored snapshot (start/retry results, events, list hydration). */
 export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
+  const releasePaths: string[] = [];
   setEntries((entries) => {
     const current = entries[snapshot.launchId];
     const merged = mergeEntrySnapshot(current, snapshot);
-    if (current?.hostSeen && merged === current.snapshot && current.startError == null) return null;
-    if (becameCancelled(current, merged)) cancelled.push(merged);
-    left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+    if (current?.hostSeen && merged === current.snapshot && current.startError == null) {
+      collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
+      return null;
+    }
+    const resolvedBinding = current?.binding ?? binding;
+    const resolvedBindingKey = current?.bindingKey ?? chatLaunchBindingKey(binding);
+    if (becameCancelled(current, merged)) {
+      cancelled.push({
+        snapshot: merged,
+        bindingKey: resolvedBindingKey || null,
+        projectRoot: resolvedBinding?.rootPath ?? null,
+      });
+    }
+    collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
+    left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
     return {
       ...entries,
       [snapshot.launchId]: {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? chatLaunchBindingKey(binding),
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        unlistedCheck: current?.unlistedCheck,
       },
     };
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
   announceCancelled(cancelled);
   noticeComputersLeft(left);
 }
@@ -485,34 +747,54 @@ export function hydrateChatLaunches(
   sentAtAckMark?: number,
 ): void {
   const bindingKey = chatLaunchBindingKey(binding);
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
+  const releasePaths: string[] = [];
   const listMayPredate = (entry: ChatLaunchEntry) => sentAtAckMark != null
     && (entry.hostSeenOrder == null || entry.hostSeenOrder > sentAtAckMark);
   setEntries((entries) => {
     const next: Record<string, ChatLaunchEntry> = {};
     for (const entry of Object.values(entries)) {
-      if (entry.bindingKey !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
+      if (chatLaunchHostKey(entry) !== bindingKey || !entry.hostSeen || listMayPredate(entry)) next[entry.launchId] = entry;
     }
     for (const snapshot of snapshots) {
       const current = entries[snapshot.launchId];
       const merged = mergeEntrySnapshot(current, snapshot);
-      if (becameCancelled(current, merged)) cancelled.push(merged);
-      left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+      const resolvedBinding = current?.binding ?? binding;
+      const resolvedBindingKey = current?.bindingKey ?? bindingKey;
+      if (becameCancelled(current, merged)) {
+        cancelled.push({
+          snapshot: merged,
+          bindingKey: resolvedBindingKey || null,
+          projectRoot: resolvedBinding?.rootPath ?? null,
+        });
+      }
+      collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
+      left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
       next[snapshot.launchId] = {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? bindingKey,
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,
         startError: null,
         pendingEndedAtMs: pendingEndedAtFor(current, merged),
         unlistedReads: current?.unlistedReads ?? 0,
+        unlistedCheck: current?.unlistedCheck,
       };
+    }
+    for (const entry of Object.values(entries)) {
+      if (next[entry.launchId]) continue;
+      if (launchPromptRestored.delete(entry.launchId)) {
+        launchOwnedHeldPaths.delete(entry.launchId);
+      } else {
+        releasePaths.push(...takeLaunchHeldPaths(entry.launchId, entry.snapshot));
+      }
     }
     return next;
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
   announceCancelled(cancelled);
   noticeComputersLeft(left);
 }
@@ -538,7 +820,8 @@ export function markChatLaunchStartFailed(launchId: string, error: unknown): voi
           ...current.snapshot,
           phase: "failed",
           error: message,
-          stages: current.snapshot.stages.map((stage) => (stage.status === "pending"
+          // A step this window finished itself (the project copy) stays done.
+          stages: current.snapshot.stages.map((stage) => (stage.status === "pending" || stage.status === "done"
             ? stage
             : { ...stage, status: "pending", error: null, startedAt: null, endedAt: null, percent: null })),
           // The clock stops at the refusal, not at whenever the card is next drawn.
@@ -632,14 +915,25 @@ export function removeOptimisticQueuedMessage(launchId: string, messageId: strin
   });
 }
 
-export function removeChatLaunch(launchId: string): void {
+export function removeChatLaunch(launchId: string, options: { keepHeldAttachments?: boolean } = {}): void {
+  const unsentIds = new Set((unsentQueuedMessages.get(launchId) ?? []).map((message) => message.id));
   unsentQueuedMessages.delete(launchId);
+  const restored = launchPromptRestored.delete(launchId);
+  const keepHeld = Boolean(options.keepHeldAttachments) || restored;
+  let releasePaths: string[] = [];
   setEntries((entries) => {
-    if (!entries[launchId]) return null;
+    const current = entries[launchId];
+    if (keepHeld) {
+      launchOwnedHeldPaths.delete(launchId);
+    } else {
+      releasePaths = takeLaunchHeldPaths(launchId, current?.snapshot, unsentIds);
+    }
+    if (!current) return null;
     const next = { ...entries };
     delete next[launchId];
     return next;
   });
+  if (releasePaths.length > 0) releaseHeldAttachments(releasePaths);
 }
 
 const refreshingLaunchIds = new Set<string>();
@@ -770,13 +1064,19 @@ export function retireChatLaunchBridges(launchIds: readonly string[]): void {
   if (launchIds.length === 0) return;
   chatLaunchStore.setState((state) => {
     const next = { ...state.bridgeRetired };
+    let entries = state.entries;
     let changed = false;
     for (const id of launchIds) {
       if (next[id]) continue;
       next[id] = true;
+      const entry = entries[id];
+      if (entry?.unlistedCheck) {
+        if (entries === state.entries) entries = { ...entries };
+        entries[id] = { ...entry, unlistedCheck: undefined };
+      }
       changed = true;
     }
-    return changed ? { bridgeRetired: next } : state;
+    return changed ? { entries, bridgeRetired: next } : state;
   });
 }
 
@@ -793,7 +1093,7 @@ export function retireChatLaunchBridgesForSession(sessionId: string): void {
   retireChatLaunchBridges(launchIds);
 }
 
-/** Reads that must list a started chat before its bridge ends on reads (`noteChatLaunchSourceRead`). */
+/** Wait for two post-launch list misses before asking the host for the individual chat. */
 export const CHAT_LAUNCH_BRIDGE_UNLISTED_READS = 2;
 
 /**
@@ -819,46 +1119,76 @@ export function chatLaunchAwaitingHostRowOn(bindingKey: string): boolean {
   return chatLaunchRowSourcesNow().some((source) => source.bindingKey === bindingKey && chatLaunchAwaitsHostRow(source));
 }
 
+function launchHost(entry: ChatLaunchEntry): OpenProjectBinding | null {
+  return entry.snapshot.cloud ? entry.snapshot.cloud.binding : entry.binding;
+}
+
+function currentUnlistedCheck(entry: ChatLaunchEntry): ChatLaunchEntry["unlistedCheck"] {
+  const check = entry.unlistedCheck;
+  return check && check.sessionId === entry.snapshot.sessionId && check.bindingKey === launchHost(entry)?.key
+    ? check
+    : undefined;
+}
+
 /**
- * An authoritative read of a launch's source finished: the active binding's host
- * list, or a pinned machine's slice read. `startedAtMs` is when the read was sent
- * and `listedSessionIds` is what it returned. Each open bridge on `bindingKey` that
- * began before the read was sent, and whose chat the read did not list, counts one
- * unlisted read; at `CHAT_LAUNCH_BRIDGE_UNLISTED_READS` the bridge ends. A read that
- * began before the start may predate the chat, so it does not count. Each window
- * counts its own reads, because each window renders from its own.
+ * An activity-ranked Work page can omit even the newest launch. A miss on a
+ * read begun after launch is a reason to check, never proof the chat is gone.
+ * Check the chat's own computer (which can differ for Cloud launches) without
+ * delaying the roster or treating an unreachable host as an empty response.
  */
-export function noteChatLaunchSourceRead(
+export async function noteChatLaunchSourceRead(
   bindingKey: string,
   startedAtMs: number,
   listedSessionIds: ReadonlySet<string>,
-): void {
+): Promise<void> {
+  const checks: ChatLaunchEntry[] = [];
   chatLaunchStore.setState((state) => {
     let entries: Record<string, ChatLaunchEntry> | null = null;
-    let bridgeRetired: Record<string, true> | null = null;
     for (const entry of Object.values(state.entries)) {
       const { pendingEndedAtMs, snapshot } = entry;
       const sessionId = snapshot.sessionId;
       if (entry.bindingKey !== bindingKey || !sessionId || listedSessionIds.has(sessionId)) continue;
       if (pendingEndedAtMs == null || pendingEndedAtMs >= startedAtMs) continue;
       if (!chatLaunchAwaitsHostRow({ snapshot, pendingEndedAtMs, bridgeRetired: state.bridgeRetired[entry.launchId] })) continue;
+      const pin = launchHost(entry);
+      if (!pin) continue;
+      const prior = currentUnlistedCheck(entry);
+      if (prior && startedAtMs - prior.startedAtMs < 30_000) continue;
       entries ??= { ...state.entries };
-      // A miss counts as absence only because the host lists newest-first
-      // (`order by s.started_at desc`, sessions/sessionService.ts:897, via
-      // adeActions/registry.ts:1656), so a started chat is inside any bounded read unless
-      // `limit` sessions started after it (60 foreign reads, crossMachineLanes.ts:134). The
-      // host writes the chat row before it publishes agentStarted (chat/chatLaunchService.ts:742,
-      // :760), so a read that began after the start can see it. Revisit if either changes.
-      const unlistedReads = entry.unlistedReads + 1;
-      entries[entry.launchId] = { ...entry, unlistedReads };
-      if (unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
-        bridgeRetired ??= { ...state.bridgeRetired };
-        bridgeRetired[entry.launchId] = true;
+      const next = { ...entry, unlistedReads: entry.unlistedReads + 1 };
+      entries[entry.launchId] = next;
+      if (next.unlistedReads >= CHAT_LAUNCH_BRIDGE_UNLISTED_READS) {
+        next.unlistedCheck = { startedAtMs, bindingKey: pin.key, sessionId, row: prior?.row };
+        checks.push(next);
       }
     }
-    if (!entries) return state;
-    return bridgeRetired ? { entries, bridgeRetired } : { entries };
+    return entries ? { entries } : state;
   });
+  await Promise.all(checks.map(async (entry) => {
+    const { launchId, snapshot } = entry;
+    const pin = launchHost(entry);
+    if (!pin || !snapshot.sessionId) return;
+    try {
+      const row = await window.ade.sessions.get(snapshot.sessionId, pin, { authoritative: true });
+      if (row !== null && row?.id !== snapshot.sessionId) return;
+      // A newer lookup, a replaced launch, or a change of computer supersedes this answer.
+      const state = chatLaunchStore.getState();
+      const current = state.entries[launchId];
+      if (!current || state.bridgeRetired[launchId] || current.bindingKey !== bindingKey
+        || current.pendingEndedAtMs !== entry.pendingEndedAtMs || !entry.unlistedCheck
+        || currentUnlistedCheck(current) !== entry.unlistedCheck) return;
+      if (!row || row.archivedAt) {
+        retireChatLaunchBridges([launchId]);
+        return;
+      }
+      // The page still owns the handoff. Until it lists this chat, show the
+      // actual status from the single-session read instead of a running stub.
+      const updated = { ...current, unlistedCheck: { ...entry.unlistedCheck, row } };
+      chatLaunchStore.setState({ entries: { ...state.entries, [launchId]: updated } });
+    } catch {
+      // A later successful roster refresh can retry the lookup.
+    }
+  }));
 }
 
 export function getChatLaunchEntry(launchId: string | null | undefined): ChatLaunchEntry | null {
@@ -884,6 +1214,9 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
 export function resetChatLaunchStoreForTests(): void {
   chatLaunchStore.setState({ entries: {}, dismissed: {}, bridgeRetired: {}, watched: {} });
   localRecords.clear();
+  launchOwnedHeldPaths.clear();
+  launchPromptRestored.clear();
+  cancellingHere.clear();
   unsentQueuedMessages.clear();
   refreshingLaunchIds.clear();
   hydratingLaunchIds.clear();
@@ -896,6 +1229,8 @@ export function resetChatLaunchStoreForTests(): void {
 export function buildOptimisticChatLaunchSnapshot(args: {
   launch: ChatLaunchArgs & { laneId: string; laneName: string };
   includeFetch: boolean;
+  /** Steps this window runs before the host has the launch (the project copy). */
+  priorStages?: ChatLaunchStage[];
   nowIso?: string;
 }): ChatLaunchSnapshot {
   return createChatLaunchSnapshot({
@@ -903,6 +1238,7 @@ export function buildOptimisticChatLaunchSnapshot(args: {
     laneId: args.launch.laneId,
     laneName: args.launch.laneName,
     includeFetch: args.includeFetch,
+    ...(args.priorStages?.length ? { priorStages: args.priorStages } : {}),
     // The client cannot know whether a template or environment config applies;
     // the host's first snapshot adds the stage when one does.
     includeEnvironment: false,
@@ -912,16 +1248,35 @@ export function buildOptimisticChatLaunchSnapshot(args: {
 
 /* ── Hooks ─────────────────────────────────────────────────────────────── */
 
-/** Before the host answers, a launch has nothing to cancel yet — unless `start` itself failed. */
+/** Before the host answers, a launch has nothing to cancel yet, unless `start` itself failed or this window copies the project first. */
 export function useChatLaunchHostReady(launchId: string | null | undefined): boolean {
   return useStore(chatLaunchStore, (state) => {
     const entry = launchId ? state.entries[launchId] : undefined;
-    return entry ? entry.hostSeen || entry.startError != null : true;
+    return entry ? entry.hostSeen || entry.startError != null || chatLaunchCopyRuns(entry) : true;
+  });
+}
+
+/**
+ * The computer a launch copies its project to, while the launch runs. The chat
+ * has no pin to it until the copy is there, so its label comes from here.
+ */
+export function useChatLaunchCopyComputer(launchId: string | null | undefined): string | null {
+  return useStore(chatLaunchStore, (state) => {
+    const entry = launchId ? state.entries[launchId] : undefined;
+    if (!entry || entry.snapshot.cloud || !entry.snapshot.stages.some((stage) => stage.id === "clone")) return null;
+    if (entry.binding?.kind === "remote" && entry.hostSeen) return entry.binding.runtimeName;
+    return localRecords.get(entry.launchId)?.copyFirst?.job.machine.name
+      ?? (entry.binding?.kind === "remote" ? entry.binding.runtimeName : null);
   });
 }
 
 export function useChatLaunchSnapshot(launchId: string | null | undefined): ChatLaunchSnapshot | null {
   return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.snapshot ?? null : null));
+}
+
+/** The machine a launch's calls go to: the one it started from, then the lane's own computer. */
+export function useChatLaunchBinding(launchId: string | null | undefined): OpenProjectBinding | null {
+  return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.binding ?? null : null));
 }
 
 const EMPTY_LANE_ID_SET: ReadonlySet<string> = new Set();
@@ -977,6 +1332,7 @@ export type ChatLaunchRowSource = {
   bindingKey: string;
   pendingEndedAtMs?: number | null;
   bridgeRetired?: boolean;
+  hostRow?: TerminalSessionSummary;
 };
 
 /** Every launch in this window as row sources, in launch-id order. */
@@ -990,6 +1346,7 @@ export function chatLaunchRowSourcesNow(state: ChatLaunchState = chatLaunchStore
       bindingKey: entry.bindingKey,
       pendingEndedAtMs: entry.pendingEndedAtMs,
       bridgeRetired: Boolean(state.bridgeRetired[entry.launchId]),
+      hostRow: state.bridgeRetired[entry.launchId] ? undefined : currentUnlistedCheck(entry)?.row,
     }))
     .sort((a, b) => a.snapshot.launchId.localeCompare(b.snapshot.launchId));
 }
@@ -1021,7 +1378,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
 function sameRowSources(a: ChatLaunchRowSource[], b: ChatLaunchRowSource[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (rowSignature(a[i]!) !== rowSignature(b[i]!)) return false;
+    if (a[i]!.hostRow !== b[i]!.hostRow || rowSignature(a[i]!) !== rowSignature(b[i]!)) return false;
   }
   return true;
 }

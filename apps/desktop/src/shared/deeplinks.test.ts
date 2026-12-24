@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildDeeplink,
+  deeplinkToNavigationTarget,
   describeTarget,
   looksLikeAdeDeeplink,
   parseDeeplink,
@@ -585,8 +586,20 @@ describe("parseDeeplink — automation-run", () => {
 });
 
 describe("looksLikeAdeDeeplink", () => {
-  it("matches ade:// urls", () => {
+  it("matches ade://, daex://, ade-beta://, and daex-beta:// urls", () => {
     expect(looksLikeAdeDeeplink("ade://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("daex://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("daex-beta://lane/abc")).toBe(true);
+    expect(looksLikeAdeDeeplink("ade-beta://lane/abc")).toBe(true);
+    expect(expectOk(parseDeeplink(`daex-beta://lane/${UUID}`))).toEqual({ kind: "lane", laneId: UUID });
+    expect(expectOk(parseDeeplink(`ade-beta://lane-share/ls_${"a".repeat(32)}`))).toEqual({
+      kind: "lane-share",
+      grantId: `ls_${"a".repeat(32)}`,
+    });
+    expect(expectOk(parseDeeplink(`daex-beta://lane-share-link/lk_${"b".repeat(32)}`))).toEqual({
+      kind: "lane-share-link",
+      token: `lk_${"b".repeat(32)}`,
+    });
   });
 
   it("matches https://ade-app.dev/open and https://daex.dev/open urls", () => {
@@ -632,5 +645,53 @@ describe("describeTarget", () => {
   });
   it("summarizes lane targets", () => {
     expect(describeTarget({ kind: "lane", laneId: UUID })).toBe("lane link");
+  });
+});
+
+describe("call deeplinks", () => {
+  const BOT_ID = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  it("round-trips bot call links in custom scheme and https forms", () => {
+    const adeUrl = buildDeeplink({ kind: "call", targetKind: "bot", botId: BOT_ID }, { form: "ade" });
+    expect(adeUrl).toBe(`daex://call/bot/${BOT_ID}`);
+    expect(expectOk(parseDeeplink(adeUrl))).toEqual({ kind: "call", targetKind: "bot", botId: BOT_ID });
+    expect(expectOk(parseDeeplink(`ade://call/bot/${BOT_ID}`))).toEqual({ kind: "call", targetKind: "bot", botId: BOT_ID });
+
+    const httpsUrl = buildDeeplink({ kind: "call", targetKind: "bot", botId: BOT_ID });
+    expect(httpsUrl).toBe(`https://ade-app.dev/open?type=call&bot=${BOT_ID}`);
+    expect(expectOk(parseDeeplink(httpsUrl))).toEqual({ kind: "call", targetKind: "bot", botId: BOT_ID });
+    expect(deeplinkToNavigationTarget({ kind: "call", targetKind: "bot", botId: BOT_ID })).toEqual({
+      kind: "route",
+      route: `/bots/${BOT_ID}?call=1`,
+    });
+  });
+
+  it("round-trips session call links with lane and ownership and sets startVoiceCall", () => {
+    const target = {
+      kind: "call" as const,
+      targetKind: "session" as const,
+      sessionId: "sess-42",
+      laneId: UUID,
+      ownership: { accountMachineKey: "mach-1", projectId: "proj-1" },
+    };
+    const httpsUrl = buildDeeplink(target);
+    expect(expectOk(parseDeeplink(httpsUrl))).toEqual(target);
+    const adeUrl = buildDeeplink(target, { form: "ade" });
+    expect(expectOk(parseDeeplink(adeUrl))).toEqual(target);
+    expect(deeplinkToNavigationTarget(target)).toEqual({
+      kind: "work",
+      sessionId: "sess-42",
+      laneId: UUID,
+      envelope: null,
+      startVoiceCall: true,
+      ownership: { accountMachineKey: "mach-1", projectId: "proj-1" },
+    });
+  });
+
+  it("rejects malformed or ambiguous call links", () => {
+    expect(parseDeeplink("https://ade-app.dev/open?type=call").ok).toBe(false);
+    expect(parseDeeplink(`https://ade-app.dev/open?type=call&bot=${BOT_ID}&session=sess-1`).ok).toBe(false);
+    expect(parseDeeplink("daex://call/bot/not-a-bot-id").ok).toBe(false);
+    expect(parseDeeplink("daex://call/unknown/abc").ok).toBe(false);
   });
 });

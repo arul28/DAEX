@@ -3,7 +3,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openKvDb, type AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
+import type { AdeDb } from "../../../../desktop/src/main/services/state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../../desktop/src/test/freshKvDb";
 import {
   createSyncService,
   shouldReclaimStaleViewerDraftAfterTransportFailure,
@@ -196,13 +197,43 @@ describe("createSyncService", () => {
           deviceId: "brain-b", deviceName: "brain-b", platform: "macOS", deviceType: "desktop", siteId: "brain-b-site", dbVersion: 1,
         } as any, { lastSeenAt: new Date(Date.now() - 2 * 60_000).toISOString(), lastHost: "192.0.2.30", lastPort: 45872 });
         following.registry.setClusterState({ brainDeviceId: "brain-b", brainEpoch: 1 });
-        expect(following.service.getHostBlocker()).toEqual({ reason: "cluster_record", host: "192.0.2.30", port: 45872 });
+        // The draft names neither project's machine, so this computer hosts both.
+        expect(following.service.getHostBlocker()).toBeNull();
         expect(unjoined.service.getHostBlocker()).toBeNull();
       } finally {
         await following.service.dispose();
         following.db.close();
         await unjoined.service.dispose();
         unjoined.db.close();
+      }
+    });
+
+    it("dials another project's paired connection as paired, and leaves that project's saved connection as it is", async () => {
+      const machineDir = makeMachineDir();
+      const draftPath = path.join(machineDir, "sync-peer-draft.json");
+      const saved = JSON.stringify({
+        host: "192.0.2.30", port: 45872, authKind: "paired", pairedDeviceId: "this-mac", lastRemoteDbVersion: 7, projectSiteId: "the-other-project",
+      });
+      fs.writeFileSync(draftPath, saved);
+      const project = await openProject(machineDir);
+      // This file runs without crsqlite on Windows. The Windows app ships it, and dials like the others.
+      (project.db.sync as { isAvailable?: () => boolean }).isAvailable = () => true;
+      try {
+        project.registry.upsertPeerMetadata({
+          deviceId: "brain-b", deviceName: "brain-b", platform: "macOS", deviceType: "desktop", siteId: "brain-b-site", dbVersion: 1,
+        } as any, { lastSeenAt: new Date().toISOString(), lastHost: "192.0.2.30", lastPort: 45872 });
+        project.registry.setClusterState({ brainDeviceId: "brain-b", brainEpoch: 1 });
+        const role = project.service.initialize().catch(() => undefined);
+        await vi.waitFor(async () => {
+          expect((await project.service.getStatus()).client.savedDraft).toMatchObject({ host: "192.0.2.30", authKind: "paired", pairedDeviceId: "this-mac" });
+        });
+        expect(fs.readFileSync(draftPath, "utf8")).toBe(saved);
+        await project.service.dispose();
+        await role;
+        expect(fs.readFileSync(draftPath, "utf8")).toBe(saved);
+      } finally {
+        await project.service.dispose();
+        project.db.close();
       }
     });
 

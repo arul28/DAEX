@@ -214,6 +214,7 @@ export {
   CLOUD_INVITE_DEEPLINK_BASE,
   CLOUD_INVITE_URL_BASE,
   cloudInviteLink,
+  parseCloudCode,
   parseCloudInviteCode,
 } from "./inviteCode";
 
@@ -233,6 +234,8 @@ export const CLOUD_PATHS = {
   referralsRedeem: "/cloud/referrals/redeem",
   /** `POST CloudSurveyRewardRequest`: claims earned DAEX Cloud hours for a genuine in-app survey response. */
   surveysReward: "/cloud/surveys/reward",
+  /** `POST`, no body: a computer signed in to the account finished its first agent turn. Always 204 (`gravityAdvertiser.ts`). */
+  firstAgentRun: "/cloud/first-agent-run",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
@@ -258,10 +261,24 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
-  /** Lane backups saved at rest: the work of each lane that is not on GitHub yet (`laneBackups.ts`). */
+  /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
   snapshots: "/cloud/snapshots",
+  /** DAEX Upstream (`upstream.ts`): `GET` its page, one issue (`?repo=&number=`), and `POST CloudUpstreamStart`. 404 for an account it does not reach. */
+  upstream: "/cloud/upstream",
+  upstreamIssue: "/cloud/upstream/issue",
+  upstreamTasks: "/cloud/upstream/tasks",
+  /** A project asks to join, from the app: as `CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH`. */
+  upstreamProjects: "/cloud/upstream/projects",
+  /**
+   * The person's GitHub for Upstream's pull requests (`upstreamGithubAccount.ts`): `GET CloudUpstreamGithub`,
+   * `POST CloudUpstreamGithubStart` for a sign-in, `DELETE` to disconnect; `GET .../sign-in?id=` says how a sign-in ended.
+   */
+  upstreamGithub: "/cloud/upstream/github",
+  upstreamGithubSignIn: "/cloud/upstream/github/sign-in",
+  /** A computer's `POST` for the token (`GithubAppTokenRequest` and `repo`), for a project it works on. Never a browser. */
+  upstreamGithubToken: "/cloud/upstream/github/token",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -338,6 +355,12 @@ export const CLOUD_PATHS = {
   sponsoredAd: "/cloud/sponsored/ad",
   sponsoredIndex: "/cloud/sponsored/index",
   sponsoredHide: "/cloud/sponsored/hide",
+  /**
+   * `POST` `CloudSponsoredFeedbackRequest`: the person's thumbs up or down on a
+   * kept card, forwarded to Gravity's `/ad-feedback` (the key stays on the
+   * server). Answers `CloudSponsoredFeedbackAnswer`.
+   */
+  sponsoredFeedback: "/cloud/sponsored/feedback",
   /**
    * Pricing v3 (`adPrice.ts`): `POST` `CloudAdSentRequest`, a person sent a
    * message in a chat that uses DAEX Cloud. Answers `CloudAdProofAnswer`. Not
@@ -444,11 +467,17 @@ export const CLOUD_LANE_METADATA = {
   laneId: "ade_lane_id",
   /** The lane's name when the computer was made. The lane may be renamed later; this is not kept in step. */
   laneName: "ade_lane_name",
-  /** The project's normalized git origin (`github.com/owner/repo`). */
+  /** The project's normalized GitHub or DAEX origin. */
   projectOrigin: "ade_project_origin",
   /** The lane's branch, once the computer's ADE named it. */
   branch: "ade_lane_branch",
 } as const;
+
+/**
+ * The machine key a lane's work was saved under when it was kept without a computer: its next computer finds the saved
+ * branches and stashes with it. Not a former key: that machine may hold other lanes' chats, which a lane's delete must not take.
+ */
+export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
 
 /**
  * A lane whose computer is gone while the lane stays: freed by the person
@@ -546,6 +575,12 @@ export type CloudInstance = {
   updatedAt?: number | null;
   /** Why the last update failed, one plain sentence; null unless `updateState` is `failed`. */
   updateError?: string | null;
+  /**
+   * It runs, but lost its DAEX sign-in, so it can't check in and reads as
+   * offline: `POST /cloud/instances/:id/sign-in` signs it in again. Only ever
+   * `true`; absent otherwise, and from an older server.
+   */
+  signedOut?: true;
   /*
    * ADE's own use facts (`diskUsage.ts`), from the computer's own reports and
    * the meter. Servers before them leave them out.
@@ -611,6 +646,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for
+   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
+   * chat's header card and Settings › DAEX Cloud, never as a lane.
+   */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -1032,7 +1075,18 @@ export type CloudIdleHeldKind =
 export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
-export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback";
+export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
+
+/**
+ * `POST /cloud/instances/:id/sign-in`: one step of signing a computer in
+ * again. Ask again every few seconds until `done`: the first request wakes a
+ * resting computer, the ones after it (`{ started: true }`) never do. It gets
+ * its sign-in once, and each answer says how far it is.
+ */
+export type CloudComputerSignInAnswer =
+  | { state: "waking" | "signing_in" | "done" }
+  /** `approvalUrl`: the page where the person approves the sign-in. */
+  | { state: "needs_approval"; approvalUrl: string };
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {
@@ -1125,7 +1179,7 @@ export type CloudPlanFacts = {
 };
 
 /** The offer, as every surface says it (`docs/features/ade-cloud/README.md`). Never "0 credits". */
-export const CLOUD_SMALL_UNLIMITED_SENTENCE = "Unlimited Small computers. They never use your credits.";
+export const CLOUD_SMALL_UNLIMITED_SENTENCE = "Unlimited Small Linux hours. They never use your credits.";
 /** The small print beside it: the owner may act on a rare outlier. */
 export const CLOUD_SMALL_FAIR_USE_SENTENCE = "Small computers are for your own work and fall under fair use.";
 /** What a credit buys. */
@@ -1222,6 +1276,16 @@ export type CloudExtraDiskState = "off" | "asked" | "on";
 export type CloudDiskRefusalReason = "plan_disk" | "needs_approval" | "extra_off" | "monthly_limit" | "tier_limit" | "unavailable";
 
 export type CloudAccountState = {
+  freeGithubGate?: "on" | "open";
+  /**
+   * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
+   * page. `chats` are its latest tasks, so a click on one of their chats
+   * anywhere opens it on that page. `credits` is the account's separate
+   * monthly free Upstream allowance (usable on any Upstream Linux computer or
+   * Mac before drawing from the regular monthly balance). Absent: it does not
+   * reach it, or an older server.
+   */
+  upstream?: { chats: CloudUpstreamChat[]; credits?: CloudUpstreamCredits };
   /**
    * Pricing v3: the ad price, what each computer and the iPhone cost now, and
    * the ads switch (`adPrice.ts`). Sent only when the server's `pricing_v3`
@@ -1358,6 +1422,10 @@ export const CLOUD_REFERRAL_ENTER_DAYS = 30;
 /** `cloud_earned_hours.reason` of a referral's two grants; each one's `reference` is the friend's account. */
 export const CLOUD_REFERRAL_REFERRER_REASON = "referral_referrer";
 export const CLOUD_REFERRAL_FRIEND_REASON = "referral_friend";
+/** `cloud_earned_hours.reason` of a promo code's grant (`promoCodes.ts`); `reference` is the code. */
+export const CLOUD_PROMO_REASON = "promo_code";
+/** `cloud_earned_hours.reason` of an owner-granted bonus credit (`ownerAccounts.ts`); `reference` is a unique grant id. */
+export const CLOUD_OWNER_BONUS_REASON = "owner_bonus";
 
 /* ---- In-app survey rewards (`surveyRewards.ts`) ---- */
 
@@ -1499,7 +1567,7 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return `${CLOUD_CONNECT_GITHUB_TITLE}. ${BRAND.CLOUD_NAME} clones your code from GitHub.`;
+      return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
@@ -1551,7 +1619,7 @@ export type CloudReferralSummary = {
   rewardMilli: number;
   /** Every hour this account earned from referrals (as referrer and as friend). */
   hoursEarnedMilli: number;
-  /** Whether this account may still enter someone's code (no referrer yet, inside its window). */
+  /** Whether this account may still enter a code: no code of either kind yet, inside its window, and on no computer that already gave another account credits. False while its age can't be read. */
   canEnterCode: boolean;
   /** When the window to enter a code closes (ms); null when unknown or already referred. */
   enterCodeUntil: number | null;
@@ -1559,14 +1627,29 @@ export type CloudReferralSummary = {
   hasReferrer: boolean;
   /** Where this account's own entered code stands, or null without one. */
   referredState: "pending" | "rewarded" | "refused" | null;
+  /** The promo code this account used (`promoCodes.ts`), or null. Older servers leave it out. */
+  promo?: CloudPromoUse | null;
 };
+
+/**
+ * A promo code an account used. An account has a friend's invite or a promo
+ * code, never both. `pending` until it first uses DAEX Cloud, then `paid`, or
+ * `refused` when its computer already gave another account credits.
+ */
+export type CloudPromoUse = { code: string; milli: number; state: "pending" | "paid" | "refused" };
 
 /**
  * Why `POST /cloud/referrals/redeem` refused a code (`error.reason`, code
  * `invite_refused`); `error.message` is the sentence to show.
  */
-export const CLOUD_INVITE_REFUSAL_REASONS = ["invalid_code", "unknown_code", "own_code", "already_referred", "mutual", "too_late", "rate_limited"] as const;
-/** `mutual`: the code's owner already entered this account's code; two accounts can't refer each other. */
+export const CLOUD_INVITE_REFUSAL_REASONS = ["invalid_code", "unknown_code", "own_code", "already_referred", "mutual", "too_late", "rate_limited",
+  "code_used", "code_ended", "code_used_up", "computer_used"] as const;
+/**
+ * `mutual`: the code's owner already entered this account's code; two accounts can't refer each other.
+ * `already_referred`: the account has a friend's invite; `code_used`: it has a promo code.
+ * `code_ended`: the promo code is switched off; `code_used_up`: it is at its cap.
+ * `computer_used`: this computer already gave another account free credits.
+ */
 export type CloudInviteRefusalReason = (typeof CLOUD_INVITE_REFUSAL_REASONS)[number];
 
 export type CloudInviteRedeemResult = {
@@ -1577,7 +1660,11 @@ export type CloudInviteRedeemResult = {
 };
 
 /** `GET /invites/<code>` (public, rate-limited): the inviter's first name, or null when Clerk has none. */
-export type CloudInviteLookup = { firstName: string | null };
+export type CloudInviteLookup = {
+  firstName: string | null;
+  /** Set when the code is a promo code that can be used now: what it gives, in thousandths and as a new account's app shows it. */
+  promo?: { code: string; milli: number; credits?: number };
+};
 
 /** One computer a cheaper plan's limits may free: its lane (when it holds one), the branch its work goes to, its disk. */
 export type CloudPlanCleanupComputer = {
@@ -1712,7 +1799,7 @@ export const CLOUD_IDLE_CLEANUP_DAYS: Readonly<Record<"free" | "paid", number>> 
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */
 export function idleCleanupSaveSentence(branch: string | null | undefined): string {
-  return `DAEX deletes it only once its work that isn't on GitHub is saved in DAEX Cloud; it never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
+  return `DAEX deletes the computer only after saving its unpushed work in DAEX Cloud. DAEX never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
 }
 
 /* ---- A computer the idle cleanup kept because its work isn't saved ---- */
@@ -1723,7 +1810,7 @@ export function idleCleanupSaveSentence(branch: string | null | undefined): stri
 export const CLOUD_BACKUP_STAGED_ONLY_SENTENCE = `This lane has staged changes that its files no longer hold. Commit or unstage them, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_SUBMODULE_SENTENCE = `This lane has changes inside a submodule. Commit and push them in the submodule, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_NO_COMMIT_SENTENCE = `This lane has no commit yet, so ${BRAND.NAME} can't save it. Commit once, then it saves.`;
-export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach GitHub to check this lane's work. It checks again at the next rest.`;
+export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach the repository to check this lane's work. It checks again at the next rest.`;
 export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missing on the computer, and ${BRAND.NAME} has no saved copy of its work.`;
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
@@ -1770,6 +1857,9 @@ export function idleHeldReasonNow(reason: string): string {
  */
 let idleHeldMarks: ReadonlyArray<readonly [string, CloudIdleHeldKind]> | null = null;
 const idleHeldMarksNow = (): ReadonlyArray<readonly [string, CloudIdleHeldKind]> => (idleHeldMarks ??= ([
+  // Older computers report these holds using the previous GitHub-specific messages.
+  ["This lane's work that isn't on GitHub is over", "too_large"],
+  [`${BRAND.NAME} couldn't reach GitHub to check this lane's work.`, "none"],
   [CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large"],
   [CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, "account_full"],
   [CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "staged_only"],
@@ -1801,7 +1891,7 @@ export function idleHeldKindOf(reason: string): CloudIdleHeldKind {
 /** The action line for each kind: what ends the hold, then the way out. Each is 20 words or fewer. */
 function idleHeldAction(kind: CloudIdleHeldKind, hasLane: boolean): string {
   switch (kind) {
-    case "too_large": return "Push its work to GitHub, or delete it anyway.";
+    case "too_large": return "Push its work to the repository, or delete it anyway.";
     case "account_full": return "Push or delete other lanes you don't need, or delete it anyway.";
     case "staged_only": return "Open the lane and commit or unstage its staged changes, or delete it anyway.";
     case "submodule": return "Open the lane and push the changes in its submodule, or delete it anyway.";
@@ -1864,9 +1954,9 @@ export function idleHeldWords(
   const branch = entry.branch?.trim() || null;
   const lost = !ignored || (!list && ignored.incomplete) ? "such as .env" : list;
   const body = laneName
-    ? `Its work that isn't on GitHub is lost for good: changes not pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
-      + `The lane and its chats stay; your next message makes a new computer from ${branch ?? "the lane's branch"} on GitHub.`
-    : `Its work that isn't on GitHub is lost for good${lost ? `, with files git ignores (${lost})` : ""}.`;
+    ? `You permanently lose changes you haven't pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
+      + "The lane and its chats stay."
+    : `You permanently lose any unpushed work${lost ? `, with files git ignores (${lost})` : ""}.`;
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
     action: idleHeldAction(kind, laneName != null),
@@ -2049,6 +2139,14 @@ export function cloudChatProofKindOf(bytes: Uint8Array): CloudChatProofKind | nu
   return null;
 }
 
+/**
+ * The `spawnKind` of a saved row that is no chat of its own: the transcript of
+ * a subagent inside a chat (Claude's Agent tool, a workflow). An awake computer
+ * lists no such row, so no chat list shows one; the parent chat's subagent view
+ * reads it, and it moves and is deleted with the parent chat.
+ */
+export const CLOUD_NATIVE_SUBAGENT_SPAWN_KIND = "native_subagent";
+
 /** What the computer sends with a part: the chat's row in the list. */
 export type CloudChatRowInput = {
   title: string | null;
@@ -2070,7 +2168,7 @@ export type CloudChatRowInput = {
    * it. Older computers leave it out.
    */
   parentChatId?: string | null;
-  /** How the chat came from its parent: `subagent`, `cto_child`, `fork` or another short word. */
+  /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
@@ -2090,6 +2188,10 @@ export type CloudChatRowInput = {
    * Omitted by older computers; null when unsettled.
    */
   settledAt?: string | null;
+  /** Pinned in Work. Older computers leave it out. */
+  pinned?: boolean;
+  /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
+  snoozedUntil?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2253,6 +2355,60 @@ export type CloudChatSettleResponse = {
   settledAt: string | null;
 };
 
+/**
+ * What a client does to a chat, CLI or shell whose computer is not awake. The
+ * saved lists show it at once, and the computer does the same to its own
+ * session at its next wake. A key left out is no change.
+ */
+export type CloudSessionEdit = {
+  title?: string;
+  pinned?: boolean;
+  /** ISO timestamp the snooze ends; null wakes it. */
+  snoozedUntil?: string | null;
+  /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
+  settled?: boolean;
+  /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
+  deleted?: boolean;
+  /**
+   * With `deleted`: the person was told it can't be undone. A delete whose
+   * computer is gone needs it (else 409 `computer_gone`): only the saved copy
+   * is left. With a computer it changes nothing.
+   */
+  permanent?: boolean;
+};
+
+/** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
+export type CloudSessionEditRequest = { sessionIds: string[]; edit: CloudSessionEdit };
+
+export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
+
+/**
+ * Its answer: the sessions that changed. An undo (`deleted: false`) names only
+ * the deletes it took back; one left out was read by the computer already, so
+ * it comes back from that computer's Recently deleted.
+ */
+export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };
+
+/** One change the computer has yet to make (`GET /cloud/chats/:machine/edits`). */
+export type CloudPendingSessionEdit = {
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  /** A CLI's settle; a chat's travels on its saved row. */
+  settledAt?: string | null;
+  deleted?: true;
+  /** Names this version of the edit in the computer's answer. */
+  updatedAt: number;
+};
+
+/** `GET /cloud/chats/:machine/edits?after=`: at most `CLOUD_PENDING_EDITS_MAX`; `nextCursor` is the next page's `after`, null on the last. */
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
+export const CLOUD_PENDING_EDITS_MAX = 500;
+
+/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
   /** Newest part first. Each `text` is JSON lines of chat events. */
@@ -2269,6 +2425,9 @@ export type CloudChatTranscriptPage = {
  * session and name itself with `instanceId` in the body or `x-ade-instance`):
  *
  *   GET    /cloud/projects/overview?origin=          CloudProjectOverview   (never wakes)
+ *   POST   /cloud/chats/:m/edits                     CloudSessionEditResponse   (never wakes: CloudSessionEditRequest)
+ *   GET    /cloud/chats/:m/edits                     CloudPendingSessionEdits   (from the computer)
+ *   POST   /cloud/chats/:m/edits/applied             { ok: true }   (from the computer: CloudSessionEditsAppliedRequest)
  *   POST   /cloud/chats/:m/:c/messages               CloudChatMessageAddResult   (201 new, 200 the same id again)
  *   GET    /cloud/chats/:m/:c/messages               { messages: CloudChatQueuedMessage[] }
  *   DELETE /cloud/chats/:m/:c/messages/:msg          CloudChatQueuedMessage   (cancel while queued; 409 `message_taken`)
@@ -2356,6 +2515,9 @@ export const isCloudRefusalCode = (code: unknown): code is CloudRefusalCode =>
  * \`stopped\`). Names no kind of computer.
  */
 export const CLOUD_COMPUTER_UNAVAILABLE_SENTENCE = "This lane's computer isn't available right now, so DAEX can't wake it or send it messages. The lane, its work and its chats are kept.";
+
+/** `computer_unavailable` too: a wake of a computer that lost its DAEX sign-in. Only "Sign in again" wakes it (`computerSignIn.ts`). */
+export const CLOUD_COMPUTER_SIGNED_OUT_REFUSAL = "This computer is signed out of DAEX, so a wake doesn't help. Choose Sign in again on it in DAEX Cloud. If you don't see that, update DAEX first.";
 
 /** `plan_past_due`: a paid plan whose last payment failed; its computers are suspended until the card works. */
 export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
@@ -2704,6 +2866,13 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   remoteWake?: CloudRemoteWakeEnvelope | null;
 };
 
+/**
+ * The `error` of a queued message whose chat the computer has the lane for but
+ * could not restore: the chat is not there, though its saved copy may have
+ * moved to that computer. The server reads it: the next message gets a new one.
+ */
+export const CLOUD_CHAT_NOT_RESTORED_ERROR = "DAEX couldn't bring this chat back on this computer. Send the message again to go on with it on a new computer.";
+
 /** `PUT /cloud/instances/:id/messages/:msg`, from the computer that claimed it. */
 export type CloudChatMessageReport = {
   claimId: string;
@@ -2747,11 +2916,14 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * (`POST /cloud/instances/:id/booted` `features`). `chat_queue`: it drains
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
- * controls it could not apply. A computer that reported no list is an older
+ * controls it could not apply. `session_edits`: it does what a client did to
+ * its chats while it rested. `chat_restore`: a queued message for a chat that
+ * is not on it restores the chat's saved copy into its lane there, then sends.
+ * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -2777,7 +2949,7 @@ export type CloudSaveForRestReport = {
 /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
 
 /**
- * A lane backup is everything of one lane that is not on GitHub yet: the
+ * A lane backup is everything of one lane that has not been pushed yet: the
  * commits the lane has that no `origin` branch has, and a snapshot commit of
  * its uncommitted work (staged, unstaged and untracked files that git does
  * not ignore). It is one `git bundle` (the exact restore) and one
@@ -2790,13 +2962,13 @@ export type CloudSaveForRestReport = {
  * the part). This is encryption at rest, not end-to-end: the server can open
  * it, so it can give it back to the account.
  *
- *   GET    /cloud/backups[?laneId=]                       { backups: CloudLaneBackup[] }
+ *   GET    /cloud/backups[?laneId=][&machineKey=][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest
  *   GET    /cloud/backups/:m/:lane                        CloudLaneBackup
  *   GET    /cloud/backups/:m/:lane/:kind/:part            the part's bytes (`bundle` only from a native caller)
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
  *   PUT    /cloud/backups/:m/:lane/uploads/:id/:kind/:part { ok, bytes }   (from the computer)
  *   POST   /cloud/backups/:m/:lane/uploads/:id/commit     CloudLaneBackup   (from the computer: CloudBackupUploadCommit)
- *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work is on GitHub)
+ *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work has been pushed)
  *   POST   /cloud/backups/:m/:lane/restored               { ok }   (from the computer that applied it)
  *   POST   /cloud/backups/report                          { state }   (from the computer: CloudBackupReport)
  *
@@ -2810,10 +2982,14 @@ export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
+/** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
+export const SAVED_STASHES_LINE_ID = "saved-stashes";
+/** Most lanes one backup report names; the server refuses a longer one. */
+export const CLOUD_BACKUP_MAX_REPORT_LANES = 200;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
-export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's work that isn't on GitHub is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to GitHub, or remove large files that git doesn't ignore. The computer is kept until then.`;
+export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's unpushed work is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to the repository, or remove large files that git doesn't ignore. The computer is kept until then.`;
 /** Said when the account's backups are over `CLOUD_BACKUP_MAX_ACCOUNT_BYTES`. */
-export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push lanes to GitHub or delete lanes you don't need. The computer is kept until then.`;
+export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push your changes or delete lanes you don't need. The computer is kept until then.`;
 /**
  * What lane backups are, for people: Settings › DAEX Cloud on the desktop and
  * the web (`CloudSavedLaneWorkCard`) and the website's /security page say these
@@ -2821,11 +2997,11 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  * Every fact here is the code's: change both together.
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
-  "Before a DAEX Cloud computer rests, DAEX saves each lane's work that isn't on GitHub yet: commits you haven't pushed, plus uncommitted changes and new files that git doesn't ignore.",
+  "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
   "Files git ignores, such as an ignored .env, are not saved.",
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "Saved work stays until the lane's work is all on GitHub, or until you delete it or its lane. Push your work to GitHub and there is nothing to save.",
+  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -2843,7 +3019,7 @@ export type CloudLaneBackupFacts = {
   headSha: string;
   /** The snapshot commit of the uncommitted work (parent `headSha`); null when nothing is uncommitted. */
   snapshotSha: string | null;
-  /** The commit the patch starts from (on GitHub, or the empty tree). */
+  /** The commit the patch starts from (on the remote, or the empty tree). */
   baseSha: string;
   /** Commits on the lane that no `origin` branch has. */
   commits: number;
@@ -2862,7 +3038,7 @@ export type CloudLaneBackup = CloudLaneBackupFacts & {
   bundleParts: number;
   patchParts: number;
   savedAt: number;
-  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work is on GitHub or a newer backup replaces it. */
+  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work has been pushed or a newer backup replaces it. */
   restoredAt: number | null;
   restoredByMachineKey: string | null;
 };
@@ -2878,7 +3054,7 @@ export type CloudBackupUploadStarted = { uploadId: string; partBytes: number };
 export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number; patchParts: number };
 
 /**
- * One lane in a save's report. `clean`: nothing of it is off GitHub.
+ * One lane in a save's report. `clean`: all work has been pushed.
  * `saved`: a backup was saved now. `unchanged`: the backup the server has is
  * of the same work. `failed` and `too_large` keep the computer.
  */
@@ -2975,6 +3151,10 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
+  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  settledAt?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3113,6 +3293,164 @@ export type CloudProjectOverview = {
   deletingSoon: Array<{ instanceId: string; laneId: string | null; deletesAt: number }>;
   checkedAt: number;
 };
+
+/* ---- DAEX Upstream (`upstream.ts`): a person's own AI plan on the issues of open source projects ---- */
+
+export type CloudUpstreamPerson = { login: string; avatarUrl: string | null };
+
+export type CloudUpstreamProject = {
+  /** GitHub's own spelling of `owner/name`. */
+  repo: string;
+  name: string;
+  owner: CloudUpstreamPerson;
+  description: string | null;
+};
+
+/**
+ * Why an issue is not offered: a pull request is open for it, somebody has it,
+ * another person works on it with Upstream, or its project has as many people
+ * at work as its rules allow (`limit`).
+ */
+export type CloudUpstreamTaken =
+  | { by: "pull"; number: number; url: string }
+  | { by: "person"; login: string }
+  | { by: "upstream" }
+  | { by: "limit" };
+
+export type CloudUpstreamIssue = {
+  repo: string;
+  number: number;
+  title: string;
+  /** The start of the issue in plain words, one line. */
+  excerpt: string;
+  url: string;
+  author: CloudUpstreamPerson;
+  /** `color` is GitHub's hex without `#`. */
+  labels: Array<{ name: string; color: string }>;
+  assignees: CloudUpstreamPerson[];
+  milestone: string | null;
+  comments: number;
+  createdAt: number;
+  updatedAt: number;
+  taken: CloudUpstreamTaken | null;
+};
+
+export type CloudUpstreamPullState = "open" | "draft" | "merged" | "closed";
+
+/** Which chat works on which issue. The chat and its lane have the id of the launch that made them. */
+export type CloudUpstreamChat = { laneId: string; repo: string; number: number };
+
+/**
+ * Monthly free cloud credits for DAEX Upstream tasks only (100 shown credits
+ * under Pricing v3 = 10,000 thousandths of a Medium-hour). Separate from the
+ * account's regular monthly plan credits; resets with the account's period.
+ */
+export const CLOUD_UPSTREAM_INCLUDED_MILLI = 10_000;
+
+export type CloudUpstreamCredits = {
+  /** Monthly allowance for Upstream tasks (0 when the account has no free plan). */
+  includedMilli: number;
+  /** Used so far this period from the Upstream monthly allowance (never past `includedMilli`). */
+  usedMilli: number;
+  /** Remaining this period before Upstream tasks draw from the account's regular credits. */
+  leftMilli: number;
+  /** When this monthly allowance resets (ms since epoch). */
+  resetsAt: number;
+};
+
+/** One issue this account started. */
+export type CloudUpstreamTask = {
+  /** The task's lane, which has the id of the launch that made it. */
+  laneId: string;
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  startedAt: number;
+  pull: { number: number; url: string; state: CloudUpstreamPullState; closedAt: number | null } | null;
+  /** How its launch stands until the agent runs: `failed` can be tried again from its chat, and holds the issue for nobody. Null once it ran. */
+  launch: "starting" | "failed" | null;
+  /** Its lane and chats were deleted. Only a task with a pull request outlives them. */
+  gone: boolean;
+};
+
+/** `GET /cloud/upstream`. */
+export type CloudUpstreamHome = {
+  projects: CloudUpstreamProject[];
+  /** Newest first in each project. The taken ones are here too, each with its reason. */
+  issues: CloudUpstreamIssue[];
+  /** Newest first. */
+  tasks: CloudUpstreamTask[];
+  /** Projects GitHub did not answer for yet: the client asks again. */
+  waiting: string[];
+};
+
+export type CloudUpstreamComment = { id: number; author: CloudUpstreamPerson; body: string; createdAt: number };
+
+/** `GET /cloud/upstream/issue?repo=&number=`. `body` and the comments are GitHub Markdown, cut when very long (`shortened`). */
+export type CloudUpstreamIssueDetail = {
+  issue: CloudUpstreamIssue;
+  project: CloudUpstreamProject;
+  body: string;
+  comments: CloudUpstreamComment[];
+  shortened: boolean;
+};
+
+/**
+ * `POST /cloud/upstream/tasks`: takes the issue for a launch that is about to
+ * begin, before it does. Refused (409) when the issue is closed or somebody has
+ * it. The launch must start its lane with the same id. The same launch again
+ * answers the same task; one that never starts gives the issue back.
+ */
+export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
+/** How long an issue waits for the launch that took it. */
+export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
+
+/**
+ * `GET /cloud/upstream/github`: who opens the pull request.
+ * - `own`: the account already keeps a GitHub login or token, which the computer uses.
+ * - `connected`: the person connected `login` for Upstream. `ended`: GitHub ended that, so they connect again.
+ * - `none`: nothing, so the agent could not open one. `unknown`: DAEX could not find out.
+ */
+export type CloudUpstreamGithub = { state: "own" | "connected" | "ended" | "none" | "unknown"; login: string | null; githubId: number | null };
+
+/** `POST /cloud/upstream/github`. The web's `returnTo` is the page GitHub sends the person back to, with `githubSignIn` and `status`. */
+export type CloudUpstreamGithubStart = {
+  client: "desktop" | "web";
+  returnTo?: string;
+  /** GitHub asks which of the person's accounts to use. */
+  pickAccount?: boolean;
+};
+export type CloudUpstreamGithubStarted = { signInId: string; authorizeUrl: string };
+export type CloudUpstreamGithubSignIn = { status: "pending" | "done" | "failed" | "expired"; denied: boolean };
+/** `deletedAtGitHub` false: GitHub did not confirm it, and the person can take the access back on `revokeAtGitHubUrl`. */
+export type CloudUpstreamGithubDisconnected = { deletedAtGitHub: boolean; revokeAtGitHubUrl: string };
+
+/** `GET /public/upstream`: no auth, CORS `*`. For the website. */
+export const CLOUD_PUBLIC_UPSTREAM_PATH = "/public/upstream";
+/** `POST /public/upstream/projects`: no auth, CORS `*`. A project asks to join. */
+export const CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH = "/public/upstream/projects";
+
+/** What everyone may see: the projects that joined and their open issues, with no word about who works on one. */
+export type CloudUpstreamPublic = {
+  projects: CloudUpstreamProject[];
+  /** The free ones first, newest first. */
+  tasks: Array<Pick<CloudUpstreamIssue, "repo" | "number" | "title" | "excerpt" | "url" | "labels" | "comments" | "createdAt"> & { taken: boolean }>;
+  /** GitHub did not answer for every project yet: ask again. */
+  waiting: boolean;
+};
+
+/** The body of `POST /public/upstream/projects`. */
+export type CloudUpstreamJoin = { repo: string };
+/**
+ * `sent`: the owner of DAEX looks at it. `joined`: it is in already. `no_rules`:
+ * the default branch has no `.github/upstream.yml` yet, and DAEX looks for it
+ * for two weeks from now on.
+ * A project that can't take work from everyone is refused (409) with the reason.
+ */
+export type CloudUpstreamJoinAnswer =
+  | { state: "sent" | "joined"; repo: string }
+  | { state: "no_rules"; repo: string; branch: string };
 
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 
@@ -3370,6 +3708,8 @@ export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
+/** Extra join window for a DAEX Cloud Mac, which may wait in line for a free Mac up to an hour before booting. */
+export const CLOUD_MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
 /** A started launch's record stays this long; a draft (files, no start) one day. */
 export const CLOUD_LAUNCH_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
 export const CLOUD_LAUNCH_DRAFT_TTL_MS = 24 * 60 * 60_000;
@@ -3391,7 +3731,7 @@ export const CLOUD_LAUNCH_MAX_PROMPT_CHARS = 100_000;
  * `launch.kind`: a server or computer that predates it runs the lane alone
  * instead of refusing the launch.
  */
-export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
+export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot" | "runner";
 /**
  * The most an ADE app's full launch args (`CloudServerLaunchRequest.launch`)
  * may weigh, as JSON. The whole start is one request body of at most 256 KB,
@@ -3400,7 +3740,14 @@ export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
 export const CLOUD_LAUNCH_MAX_ARGS_BYTES = 96 * 1024;
 
 /** A file uploaded first (`PUT .../files/:fileId`), named in the start. */
-export type CloudLaunchAttachment = { fileId: string; name: string; contentType: string; sizeBytes: number };
+export type CloudLaunchAttachment = {
+  fileId: string;
+  name: string;
+  contentType: string;
+  sizeBytes: number;
+  /** `"user_prompt"` for folded long text pastes expanded inline into the prompt on arrival. */
+  intent?: "user_prompt";
+};
 
 /** `POST /cloud/launches`. `launchId` is a UUID and idempotent: the same id answers the same launch. */
 /**
@@ -3410,11 +3757,10 @@ export type CloudLaunchAttachment = { fileId: string; name: string; contentType:
  *   (`CLOUD_AUTO_SIZE`), and starts at Medium for a repository whose setup
  *   already needed it.
  * - `picked`: the person (or the agent) chose it. It stays.
- * - `capped`: ADE's default, but the agent limits keep an unattended agent's
- *   launch at Small. It stays.
- * Left out (an older ADE): `picked`.
+ * Left out (an older ADE): `picked`. An older ADE may send `capped` (it had
+ * agent limits); the server reads that as `picked`.
  */
-export type CloudLaunchSizeChoice = "default" | "picked" | "capped";
+export type CloudLaunchSizeChoice = "default" | "picked";
 
 /**
  * The one step a default-size launch takes on its own: Small (4 GB, uses no
@@ -3447,19 +3793,16 @@ export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checkin
  * Why a launch's computer stayed at its size when setup ran out of memory
  * (409 `size_kept` on the resize, `error.reason`):
  * - `picked`: the size was chosen for this launch.
- * - `capped`: the agent limits keep an unattended agent's launch at Small.
  * - `moved`: it already moved up once, or isn't a Small.
  * - `not_launch`: the computer isn't this launch's.
  */
-export type CloudAutoSizeRefusal = "picked" | "capped" | "moved" | "not_launch";
+export type CloudAutoSizeRefusal = "picked" | "moved" | "not_launch";
 
 export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): string {
   const { toLabel } = CLOUD_AUTO_SIZE;
   switch (reason) {
     case "picked":
       return `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${toLabel}, which uses credits.`;
-    case "capped":
-      return `Your agent limits keep agents nobody watches at Small, so DAEX didn't move it up. Start it again on ${toLabel}, or raise the limit in Settings › DAEX Cloud.`;
     case "moved":
       return "DAEX already moved this computer up once for this launch. Pick a bigger size, or make setup use less memory.";
     case "not_launch":
@@ -3468,6 +3811,7 @@ export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): stri
 }
 
 export type CloudServerLaunchRequest = {
+  checkoutMode?: "primary" | "new-lane";
   launchId: string;
   /** A computer with nothing on it is its own request (`CloudMachineLaunchRequest`), and so is a bot's (`CloudBotLaunchRequest`). */
   kind: Exclude<CloudLaunchKind, "machine" | "bot">;
@@ -3481,8 +3825,8 @@ export type CloudServerLaunchRequest = {
   sizeId: CloudTierId;
   /** How `sizeId` was chosen (`CloudLaunchSizeChoice`); left out is `picked`. */
   sizeChoice?: CloudLaunchSizeChoice;
-  /** A GitHub origin, `github.com/owner/repo` (any spelling a git remote has). */
-  project: { origin: string };
+  /** Canonical GitHub or DAEX origin. Keep the account id across a rename or publish. */
+  project: { origin: string; accountProjectId?: string };
   /**
    * `from` is the branch a new lane starts from (its pushed copy); `existingBranch` works on that branch instead.
    * `autoName`: `name` is only the name from the prompt; the computer's brain renames the lane and its branch with
@@ -3526,9 +3870,7 @@ export type CloudServerLaunchRequest = {
   /**
    * Who asked: a person on the web or the phone (the default), or an
    * automation. Recorded on the computer (`ade_made_by_agent`) only: the
-   * server checks hours, computers and disk, never the agent limits (they live
-   * in the desktop's vault, which the server can't read), so an automation
-   * checks its own limits before it calls.
+   * server checks hours, computers and disk the same way for both.
    */
   madeBy?:
     | { kind: "person" }
@@ -3587,7 +3929,7 @@ export type CloudServerLaunchRequest = {
 /**
  * `POST /cloud/launches` as the web and the phone may send it: the same as
  * `CloudServerLaunchRequest`, with less to fill in.
- * - `project`: a GitHub origin, or the id of one of the account's projects
+ * - `project`: a GitHub or DAEX origin, or the id of one of the account's projects
  *   (`accountProjectId`, from `/account/projects`), or both (they must agree).
  * - `lane`: left out, the lane is new, its id comes from the launch id, and
  *   its name from the first message (renamed by the computer, `autoName`).
@@ -3663,6 +4005,8 @@ export type CloudLaunchRecord = {
   machine?: CloudMachineLaunchFacts | null;
   /** A `bot` launch's bot; null for any other kind. Absent from an older server. */
   bot?: CloudBotLaunchFacts | null;
+  /** A `runner` launch's owning chat & spec; null for any other kind. Absent from an older server. */
+  runner?: CloudRunnerLaunchFacts | null;
   /**
    * Someone used this launch's computer before its chat started (a terminal,
    * another chat, an outside agent's turn). The server never deletes it for
@@ -3754,6 +4098,8 @@ export type CloudBotLaunchRequest = {
   channel?: CloudUpdateChannel;
   /** Who asked: the person (default), or a bot making a bot (`BOTS_MADE_BY_BOTS_PER_DAY`). */
   madeBy?: { kind: "person" } | { kind: "bot"; botId: string };
+  /** Pricing v3: the person's first message for this scout (`adProof.ts`). */
+  adProof?: { chatId: string; messageId: string };
 };
 
 /** What a `bot` launch made. */
@@ -3790,6 +4136,54 @@ export const CLOUD_BOT_COMPUTER_GONE_CODE = "bot_computer_gone";
  */
 export const CLOUD_BOT_HAS_COMPUTER_CODE = "bot_has_computer";
 export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
+
+/* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
+
+/**
+ * `POST /cloud/launches` with `kind: "runner"`: a private DAEX Cloud computer
+ * (Linux in any tier, or Mac) borrowed by an existing local chat to offload
+ * App Control, screens, shells, or emulators while the agent stays local.
+ * Counts toward the account's plan computer limit per tier (no 1-per-account cap).
+ */
+export type CloudRunnerLaunchRequest = {
+  launchId: string;
+  kind: "runner";
+  /** The local chat session id that owns this borrowed runner. */
+  chatSessionId: string;
+  /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
+  os?: CloudComputerOs;
+  /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
+  sizeId?: CloudTierId;
+  /** Optional GitHub origin (`github.com/owner/repo`) to warm-clone from a per-repo snapshot at boot. */
+  projectOrigin?: string | null;
+  /** Optional display label (e.g. chat title or project name). */
+  name?: string | null;
+  channel?: CloudUpdateChannel;
+  /** Optional Pricing v3 proof from the user's message that asked for this runner. */
+  adProof?: { chatId: string; messageId: string };
+  /** Recorded on the created computer's metadata so delete ownership stays accurate across restarts. */
+  madeBy?:
+    | { kind: "person" }
+    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+};
+
+/** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
+export type CloudRunnerLaunchFacts = {
+  chatSessionId: string;
+  os: CloudComputerOs;
+  sizeId: CloudTierId | null;
+  projectOrigin: string | null;
+  name: string;
+};
+
+/** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
+export const CLOUD_RUNNER_METADATA = {
+  chatId: "ade_runner_chat_id",
+  projectOrigin: "ade_runner_project_origin",
+} as const;
+export const CLOUD_RUNNER_ENV = { chatId: "ADE_CLOUD_RUNNER_CHAT_ID" } as const;
+/** 409 on a create that would give a chat a second live runner for the same OS. */
+export const CLOUD_RUNNER_HAS_COMPUTER_CODE = "runner_has_computer";
 
 /* ---- A computer moved to the other kind, run by the server ---- */
 
@@ -3865,6 +4259,8 @@ export type CloudMoveRecord = {
   /** The new computer's size; null when it isn't one of the four sizes. */
   sizeId: CloudTierId | null;
   state: CloudMoveState;
+  /** The server job's current step (e.g. `wait_idle`, `make`, `copy`, `register`). Left out by an older server. */
+  step?: string;
   /** One plain sentence for the UI. */
   message: string;
   approvalUrl: string | null;
@@ -4096,7 +4492,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -4164,6 +4560,8 @@ export type CloudLaunchJoinResult =
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Actual checkout id reported by a primary-aware brain. */
+  laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";
   stages?: CloudLaunchStage[];
   sessionId?: string | null;
@@ -4220,6 +4618,8 @@ export const CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT = `Cancelled. Someone used its
  * delete it: without it, such a computer is kept (`keptComputerId`).
  */
 export const CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER = "deleteComputer=1";
+/** Beside it, the computer the person said yes to: a Retry can have put another one in its place since. */
+export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
 /**
  * The query field a client sends on every `/cloud/launches` call when it
  * knows OpenCode Zen's free model at the sign-in step: `?zenFreeModel=1`.
@@ -4570,8 +4970,8 @@ export type CloudAutomationSummary = {
  * bearer and reaches only the caller's own account; none returns a secret
  * value.
  *
- *   GET    /cloud/limits                         CloudAgentLimitsState
- *   PUT    /cloud/limits                         CloudAgentLimitsState   (CloudAgentLimitsUpdate; 409 `limits_changed`)
+ *   GET    /cloud/limits                         CloudAlwaysAllowState
+ *   PUT    /cloud/limits                         CloudAlwaysAllowState   (CloudAlwaysAllowUpdate; 409 `limits_changed`)
  *   GET    /cloud/account-secrets?kind=&origin=  CloudAccountSecrets   (keys only)
  *   GET    /cloud/cto?origin=                    CloudCtoCopySummary
  *   GET    /cloud/bots/:botId/copy[?origin=]     CloudBotCopySummary   (`origin` for a `cto_` bot: its legacy copy)
@@ -4595,7 +4995,123 @@ export const CLOUD_EDGE_PATHS = {
   internalEventWake: "/cloud/internal/event-wake",
   /** The webhook relay's read of the accounts deleted in the last day (`accountErasure.ts`). */
   internalDeletedAccounts: "/cloud/internal/deleted-accounts",
+  /** `GET` / `POST` / `DELETE`: texting a scout from the phone's Messages app (`CloudScoutTexts`). */
+  scoutTexts: "/cloud/scout-texts",
+  /** `POST`: the scout's home computer picks up the line its texts arrive on (`CloudScoutTextsConnected`). */
+  scoutTextsConnect: "/cloud/scout-texts/connect",
+  /** `POST`: the scout's home computer texts the person (`CloudScoutTextSend`). */
+  scoutTextsSend: "/cloud/scout-texts/send",
+  /** `POST`: Photon's signed events (`photon.ts`). */
+  scoutTextsWebhook: "/cloud/scout-texts/webhook",
 } as const;
+/** `/cloud/scout-texts/files/:id`: a picture or file the person texted. */
+export const cloudScoutTextFilePath = (fileId: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}/files/${encodeURIComponent(fileId)}`;
+
+/* ---- Texting a scout from Messages (`scoutTexts.ts`) ---- */
+
+/** Days with no text before the number is taken back, and the two days a warning email goes out. */
+export const CLOUD_SCOUT_TEXTS_QUIET_DAYS = { firstWarning: 10, lastWarning: 14, release: 15 } as const;
+/** Texts one account may send its scout in a UTC day, and texts its scout may send back. Photon allows 5,000 a day for everyone together. */
+export const CLOUD_SCOUT_TEXTS_PER_DAY = 200;
+/** The longest single text; the scout's home splits a longer answer. */
+export const CLOUD_SCOUT_TEXT_MAX_CHARS = 4_000;
+/** The largest contact photo a client may send (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES = 96 * 1024;
+/** The largest file a scout may text (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A question's choices to tap: how many, and the longest one. */
+export const CLOUD_SCOUT_TEXT_CHOICES = { min: 2, max: 12, labelChars: 100 } as const;
+
+/**
+ * `GET /cloud/scout-texts`: what this account sees.
+ * - `hidden`: texting isn't offered (switched off, or every spot is taken). Show nothing.
+ * - `off`: not set up.
+ * - `pending`: set up, waiting for the person's first text (`link` opens it).
+ * - `on`: texting `botId` at `number`.
+ */
+export type CloudScoutTexts =
+  | { state: "hidden" }
+  | { state: "off"; problem?: CloudScoutTextsProblem }
+  | {
+    state: "pending";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens Messages with the first text typed (`sms:`): it carries the code that proves the phone is theirs. */
+    link: string;
+    problem?: CloudScoutTextsProblem;
+  }
+  | {
+    state: "on";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens the chat in Messages. */
+    link: string;
+    lastTextAt: number | null;
+    problem?: CloudScoutTextsProblem;
+  };
+
+/**
+ * What last kept texting from working, for the setup screens and the scout's
+ * own check (`daex scouts texting`). Gone once a text gets through.
+ * - `not_imessage`: it came as a green text, whose sender can be faked.
+ * - `wrong_code`: the first text didn't carry the code.
+ * - `wrong_sender`: the first text came from an email address or another number.
+ * - `expired`: nobody sent the first text in time.
+ * - `limit`: the day's texts are used up.
+ */
+export type CloudScoutTextsProblem = { kind: "not_imessage" | "wrong_code" | "wrong_sender" | "expired" | "limit"; at: number };
+
+/** `DELETE /cloud/scout-texts`. `bot`: only while that scout is still the one texted. */
+export const cloudScoutTextsOffPath = (bot?: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}${bot ? `?bot=${encodeURIComponent(bot)}` : ""}`;
+
+/** `POST /cloud/scout-texts`: set up texting, or move it to another scout. */
+export type CloudScoutTextsSetup = {
+  botId: string;
+  /** The scout's name, for its contact. */
+  name: string;
+  /** The person's own mobile number. May be left out when only the scout changes. */
+  phone?: string | null;
+  /** The scout's face, base64 JPEG, for its contact. */
+  photo?: string | null;
+};
+
+/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
+export type CloudScoutTextsConnected = { hookId: string | null };
+
+/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
+export type CloudScoutTextSend =
+  | { botId: string; kind: "typing" }
+  | { botId: string; kind: "text"; text: string; key: string }
+  /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
+  | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+
+/** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
+export type CloudScoutTextSent = { ok: true; messageId: string | null };
+
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
+export type CloudScoutTextEvent =
+  | {
+    v: 1;
+    type: "text";
+    id: string;
+    botId: string;
+    text: string;
+    files: Array<{ id: string }>;
+  }
+  | {
+    v: 1;
+    type: "choice";
+    id: string;
+    botId: string;
+    /** The `choices` message that was answered. */
+    messageId: string;
+    choice: string;
+  };
+
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
 /** `/cloud/instances/:id/event-wakes`: the topics that wake this computer at rest. */
@@ -4636,31 +5152,17 @@ export type CloudAgentAlwaysAllowRule = {
   createdAt: number;
 };
 
-/** What an unattended agent may spend: the account vault's `cloud-budget` item (the desktop's `CloudAgentLimits`). */
-export type CloudAgentLimitsValue = {
-  unattendedSpend: boolean;
-  machinesPerDay: number;
-  maxShape: "2x4" | "4x8" | "4x16" | "4x32";
-  /** Older apps' limit on paid extra disk (no longer sold since Pricing v2), cents a month: kept as saved, never a limit. */
-  extraDiskMonthCents: number | null;
-  /**
-   * "May they start a Mac?": with `unattendedSpend` also on, a full-auto chat
-   * or an automation run may start a DAEX Cloud Mac with no card, within
-   * `machinesPerDay`. False when unset (every preset), so a Mac start shows
-   * the person its card. Absent from an older server: false.
-   */
-  allowMacStart?: boolean;
-  /**
-   * Saved always-allow rules for starting DAEX Cloud lane computers without
-   * asking on a card. Daily count, largest size, credits and plan limits still
-   * apply. Absent from an older server: empty.
-   */
-  alwaysAllow?: CloudAgentAlwaysAllowRule[];
-};
-/** `revision`: what a write names in `ifRevision` (null: none stored yet). `stored: false`: these are the defaults. */
-export type CloudAgentLimitsState = { limits: CloudAgentLimitsValue; revision: string | null; stored: boolean };
-/** Only the fields sent change; every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */
-export type CloudAgentLimitsUpdate = { limits: Partial<CloudAgentLimitsValue>; ifRevision?: string | null };
+/**
+ * The account's saved always-allow rules: the vault's `cloud-budget` item.
+ * They start DAEX Cloud computers without a card; credits and plan limits
+ * still apply. The route and the `limits` field keep the names installed
+ * apps use.
+ */
+export type CloudAlwaysAllowValue = { alwaysAllow: CloudAgentAlwaysAllowRule[] };
+/** `revision`: what a write names in `ifRevision` (null: none stored yet). */
+export type CloudAlwaysAllowState = { limits: CloudAlwaysAllowValue; revision: string | null; stored: boolean };
+/** Every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */
+export type CloudAlwaysAllowUpdate = { limits: CloudAlwaysAllowValue; ifRevision?: string | null };
 
 /** The vault kinds `GET /cloud/account-secrets` lists. Sign-ins, the CTO copy and ADE MCP's own items are never listed. */
 export const CLOUD_ACCOUNT_SECRET_KINDS = ["secret", "provider_api_key", "provider_key", "integration", "project_secret"] as const;
@@ -4801,9 +5303,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */
@@ -4822,8 +5324,14 @@ export const CLOUD_EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
  * its facts. A topic with no entry (or a server that predates filters) wakes
  * on every event, as before; an entry the server cannot read counts as none.
  */
-export type CloudEventWakesRequest = { topics: string[]; filters?: Record<string, RoutineEventFilter[]> };
-export type CloudEventWakesResult = { topics: string[] };
+export type CloudEventWakesRequest = {
+  topics: string[];
+  filters?: Record<string, RoutineEventFilter[]>;
+  /** Separate, independently bounded filters. Older servers see only the saved rules, never a broadened wait. */
+  waitFilters?: Record<string, RoutineEventFilter[]>;
+};
+/** Topics actually installed, with explicit support for wait restrictions and expiry. */
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is
@@ -5791,6 +6299,18 @@ export type CloudSponsoredGravityAd = {
 };
 /** `POST /cloud/sponsored/hide`: the person hid this reply's card (counted once per reply, per format, for the A/B test). */
 export type CloudSponsoredHideRequest = { chatId: string; turnId: string };
+export const CLOUD_SPONSORED_FEEDBACK = ["thumbs_up", "thumbs_down"] as const;
+export type CloudSponsoredFeedback = (typeof CLOUD_SPONSORED_FEEDBACK)[number];
+/**
+ * `POST /cloud/sponsored/feedback`: the person's reaction to a kept card, named
+ * as a hide names it (`chatId`, and the reply's `turnId` or the card's `key`).
+ * The server reads the card's own view link and Gravity session from what it
+ * kept, so a client never names an ad it wasn't given. One reaction per card;
+ * a thumbs down also hides it (the client sends `sponsoredHide` too).
+ */
+export type CloudSponsoredFeedbackRequest = { chatId: string; turnId: string; sentiment: CloudSponsoredFeedback };
+/** `recorded`: this reaction was the card's first, and goes to Gravity; false for a repeat, or no such card. */
+export type CloudSponsoredFeedbackAnswer = { ok: true; recorded: boolean };
 /**
  * Why no card: the answer is still a 200, and a client shows nothing either
  * way. Pricing v3 adds `notice` (the account hasn't seen the ads notice yet:
@@ -5845,6 +6365,8 @@ export type CloudSponsoredSidebarContext = {
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
+  /** Non-null when this background computer is a borrowed chat runner. */
+  runnerChatId?: string | null;
   /** Total background computers/phones due. */
   count?: number;
 };

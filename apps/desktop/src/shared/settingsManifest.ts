@@ -38,6 +38,7 @@ export const SETTINGS_TAB_IDS = [
   // Every project on the account and its copies on each computer.
   "projects",
   "chat",
+  "voice",
   "agents",
   // GitHub, Linear, Jira and the MCP servers, on one page. It took in the
   // MCP servers tab; that id aliases here.
@@ -213,6 +214,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "keyboard", label: "Keyboard", description: "Shortcuts, Quick slots and screen capture.", group: "you" },
 
   { id: "chat", label: "Chat", description: "How chats read, and what the composer does.", group: "agents" },
+  { id: "voice", label: "Voice", description: "Live voice calls and on-device dictation.", group: "agents" },
   { id: "agents", label: "Providers", group: "agents" },
   { id: "integrations", label: "Integrations", description: `Connect apps and services your ${BRAND.NAME} chats, bots, and devices use.`, group: "agents" },
   // The account's vault, synced to every computer, read on this one (where
@@ -223,7 +225,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: "projects", label: "Projects", description: "Every project on your account, and its copy on each computer.", group: "projects", family: "Your projects" },
   { id: "location", label: "Location", description: "Where this project lives, and anything that needs fixing there.", group: "projects", family: "Your projects" },
   { id: "lanes-git", label: "Lanes", description: "How new lanes start, and every lane in this project.", group: "projects" },
-  { id: "sharing", label: "Sharing", description: "Lanes you share with other people, and lanes they share with you.", group: "projects" },
+  { id: "sharing", label: "Sharing", description: "Manage lanes you share and lanes shared with you.", group: "projects" },
   { id: "deleted", label: "Deleted & Archived", description: "Lanes and chats you deleted or archived, on every computer.", group: "projects" },
 
   { id: "machines", label: "Your computers", group: "computers" },
@@ -559,6 +561,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     // The report is built on this machine by the desktop app; a browser cannot build one.
     web: "hidden",
     group: "Privacy",
+  },
+  {
+    id: "advanced.import-apps",
+    label: "Import from another app",
+    keywords: ["import", "migrate", "switch", "move", "transfer", "t3", "t3 code", "chats", "projects", "history"],
+    tab: "advanced",
+    anchor: "import-apps",
+    scope: "machine",
+    // Reads another desktop app's files on this computer.
+    web: "hidden",
+    group: "Import from another app",
   },
   {
     id: "advanced.database-copies",
@@ -1093,6 +1106,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Interface",
   },
   {
+    id: "appearance.streamer-mode",
+    label: "Streamer mode",
+    keywords: ["privacy", "share screen", "hide", "redact", "recording", "demo", "pairing code", "email"],
+    tab: "appearance",
+    anchor: "streamer-mode",
+    scope: "machine",
+    web: "browser",
+    group: "Interface",
+  },
+  {
     id: "appearance.focus-grid-chats",
     label: "Focus grid chats per page",
     keywords: ["focus", "grid", "tiles", "columns", "layout", "work", "screen size"],
@@ -1189,6 +1212,17 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "apple",
     anchor: "apple-space",
     scope: "machine",
+    web: "machine",
+    group: "Apple Development",
+  },
+  {
+    id: "apple.default-simulator",
+    label: "Default simulator",
+    keywords: ["apple", "ios", "iphone", "ipad", "simulator", "model", "device type", "default", "new simulator", "sim_model"],
+    tab: "apple",
+    anchor: "apple-default-simulator",
+    // The project's own choice, synced with it (`sim_model`), not this computer's.
+    scope: "account-repo",
     web: "machine",
     group: "Apple Development",
   },
@@ -1535,9 +1569,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "agents.dictation",
-    label: "Voice input",
-    keywords: ["dictation", "microphone", "speech", "whisper", "transcribe"],
-    tab: "chat",
+    label: "Dictation",
+    keywords: ["voice input", "dictation", "microphone", "speech", "whisper", "transcribe"],
+    tab: "voice",
     anchor: "voice-input",
     scope: "account",
     web: "hidden",
@@ -1559,12 +1593,12 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "chat.voice-conversations",
-    label: "Voice conversations",
-    keywords: ["voice", "talk", "speak", "realtime", "codex voice", "personality", "call", "conversation"],
-    tab: "chat",
+    label: "Voice calls",
+    keywords: ["voice", "voice conversations", "daex voice", "gemini", "gemini live", "talk", "speak", "realtime", "codex voice", "api key", "engine", "sample", "personality", "call", "conversation"],
+    tab: "voice",
     anchor: "voice-conversations",
     scope: "account",
-    web: "hidden",
+    web: "account",
     group: "Voice",
   },
 
@@ -1847,6 +1881,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
       "cloud", "machine", "box", "vm", "linux", "sandbox", "ade cloud",
       // The machines themselves live in Your computers; the page header opens it.
       "sleep", "wake", "resize", "back up", "backup", "delete box", "hours", "credits", "plan", "extra hours", "extra credits", "billing", "suspended",
+      // The code line is at the top of the page, under the plan.
+      "promo code", "promo", "coupon", "redeem code", "bonus credits",
     ],
     tab: "ade-cloud",
     anchor: "cloud-connection",
@@ -1895,7 +1931,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["invite", "invite friends", "referral", "refer", "free hours", "free credits", "invite code", "earn hours", "earn credits"],
     tab: "ade-cloud",
     anchor: "cloud-invite",
-    // The account's invite link and code box; the Work sidebar's invite pill lands here.
+    // The account's invite link; the Work sidebar's invite pill lands here.
     scope: "account",
     web: "account",
     group: `${BRAND.CLOUD_NAME}`,
@@ -1913,11 +1949,11 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "integrations.ade-cloud-agent-limits",
-    label: `What agents may spend on ${BRAND.CLOUD_NAME}`,
-    keywords: ["agent limits", "unattended", "full-auto", "automation", "machines a day", "largest size", "budget", "ask me", "balanced", "hands-off"],
+    label: `Always allowed to start on ${BRAND.CLOUD_NAME}`,
+    keywords: ["always allow", "always allowed", "standing approval", "agent", "full-auto", "automation", "ask me", "ask first", "new computer", "mac", "iphone"],
     tab: "ade-cloud",
     anchor: "cloud-agent-limits",
-    // What unattended agents may spend alone, and the optional cap, in the account vault.
+    // Who may start a cloud computer without asking, in the account vault. The id and anchor are in saved links.
     scope: "account",
     web: "account",
     group: `${BRAND.CLOUD_NAME}`,

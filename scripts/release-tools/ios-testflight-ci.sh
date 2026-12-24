@@ -12,7 +12,7 @@
 # ios-testflight.sh from the release skill. See
 # docs/features/sync-and-multi-device/ios-companion.md ("DAEX and DAEX Beta").
 #
-# Steps: API key → signing → build number → archive → export → check the IPA →
+# Steps: API key → signing → build number → main-thread stack check → archive → export → check the IPA →
 # validate → upload → dSYMs to Sentry and PostHog → wait for processing → What to Test →
 # Internal Testers (and the public group, after Apple's beta review) → tag
 # ios-beta-v<mv>-build<n>.
@@ -198,11 +198,21 @@ export ADE_POSTHOG_PROJECT_TOKEN_SECRET="${ADE_POSTHOG_PROJECT_TOKEN:-}" ADE_POS
   printf '%s\n' 'ADE_POSTHOG_HOST = $(ADE_POSTHOG_HOST_SECRET)'
 } > "$POSTHOG_XCCONFIG"
 
+# --- Main-thread stack -----------------------------------------------------
+log "checking the main thread's stack"
+bash scripts/ci/ios-main-stack.sh >&2 \
+  || fail "the main-thread stack check stopped the build; its error is above"
+
 # --- Archive and export ----------------------------------------------------
 log "archiving (log: $OUT/archive.log)"
+SPM_ARGS=()
+if [ -n "${IOS_CLONED_SOURCE_PACKAGES_DIR:-}" ]; then
+  SPM_ARGS=(-clonedSourcePackagesDirPath "$IOS_CLONED_SOURCE_PACKAGES_DIR")
+fi
 if ! xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" -configuration "$CONFIGURATION" \
-    -destination generic/platform=iOS -archivePath "$ARCHIVE" "${AUTH[@]}" \
+    -destination generic/platform=iOS -archivePath "$ARCHIVE" "${AUTH[@]}" "${SPM_ARGS[@]}" \
     -xcconfig "$POSTHOG_XCCONFIG" \
+    COMPILER_INDEX_STORE_ENABLE=NO \
     "CURRENT_PROJECT_VERSION=$BN" "MARKETING_VERSION=$MV" > "$OUT/archive.log" 2>&1; then
   grep -E "error:|Signing|certificate|provisioning" "$OUT/archive.log" | tail -20 >&2 || true
   fail "archive failed (signing: $SIGNING); see $OUT/archive.log"

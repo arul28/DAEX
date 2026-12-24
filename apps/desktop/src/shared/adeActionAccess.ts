@@ -97,13 +97,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "detachGitHubIssueFromSession", "diagnosticsActivateFallback",
       "detachJiraIssueFromSession",
       "diagnosticsDeactivateFallback", "diagnosticsRunFullCheck", "diagnosticsRunHealthCheck",
-      "importBranch", "initEnv",
+      "finish", "importBranch", "initEnv",
       "removeDeletedLane", "restoreDeletedLane",
       "linkLinearIssues", "oauthEncodeState", "oauthUpdateConfig", "portAcquire", "portGetLease",
       "portRecoverOrphans", "portRelease", "proxyAddRoute", "proxyRemoveRoute", "proxyStart",
       "proxyStop", "refreshSnapshots", "rebaseAbort", "rebasePush", "rebaseRollback",
       "rebaseStart", "rename", "renameBranch", "resolveBranchDrift", "applyTemplate", "saveTemplate",
-      "setDefaultTemplate", "setNewLaneDefaults", "setComputerBranchNames", "switchBranch", "unarchive", "unlinkLinearIssues",
+      "setDefaultTemplate", "setNewLaneDefaults", "setComputerBranchNames", "switchBranch", "unarchive", "undoFinish", "unlinkLinearIssues",
       "updateAppearance",
     ],
   },
@@ -171,7 +171,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "ingestGithubWebhook", "land", "linkToLane", "postReviewComment",
       "reactToComment", "refresh", "addGithubStackPullRequests",
       "requestReviewers", "resolveReviewThread", "retargetBase", "reopenPr", "setDraft",
-      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "addLabels", "setAssignees",
+      "setAutoMerge", "replyToReviewThread", "rerunChecks", "setLabels", "addLabels", "removeLabels", "setAssignees",
       "setReviewThreadResolved",
       "preflightCreateLaneFromPrBranch", "submitReview", "syncGithubStacks",
       "unstackGithubStack", "linkChatSession", "unlinkChatSession", "linkChatStack",
@@ -196,7 +196,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getContextUsage", "getClaudeUsage", "getImageDataUrl", "getMainTranscript", "getSubagentTranscript", "getTeamBoard",
       "getCodexRealtimeState", "getCodexGoal", "listClaudeOutputStyles",
       "getSessionCapabilities", "getSessionSummary", "getTurnStatus", "listPendingInputs", "getSlashCommands",
-      "getTurnFileDiff", "getParallelLaunchState", "waitFor", "listWaits", "getLaunch", "getChatEvents",
+      "getTurnFileDiff", "getParallelLaunchState", "waitFor", "listWaits", "listEventWaits", "getLaunch", "getChatEvents",
       "listLaunches", "listScheduledWork", "getScheduledWorkState", "listInterruptedChats",
       "listClaudePlugins", "listCodexPlugins", "listCodexHooks", "listClaudeSessions", "listSessions",
       "listCliChildSessions", "listSubagents", "listDrafts", "getDraft", "listThreadComments",
@@ -206,7 +206,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getCrossMachineBatchMove", "crossMachineBatchSourceChanged",
       "previewCrossMachineHandoff", "resolveSmartLinkPreview", "resolveSmartLinkImage", "resolveSourceFavicons",
       "readTranscript", "readTranscriptPage", "readToolOutput", "suggestLaneNameFromPrompt",
-      "generateAutoLaneIdentity", "resolveBranchVars", "listDeletedChats", "getDeletedChatDetail", "getDeviceSources",
+      "generateAutoLaneIdentity", "resolveBranchVars", "listDeletedChats", "getDeletedChatDetail", "getDeviceSources", "getDevicePick",
       "getRootFullAccess", "getFallbackChain",
     ],
     write: [
@@ -215,8 +215,9 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "dispatchSteer", "editSteer", "ensureCtoSession", "moveSteer", "setCodexGoal",
       "setCodexGoalStatus", "clearCodexGoal", "setGoal", "editGoal", "pauseGoal", "resumeGoal", "clearGoal",
       "startCodexRealtime", "stopCodexRealtime",
+      "startGeminiVoice", "executeGeminiVoiceTool", "syncGeminiVoiceState", "stopGeminiVoice",
       "resetCodexMemory", "terminateCodexBackgroundTerminal", "interrupt",
-      "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "armWebhook", "listWebhooks", "cancelWebhook",
+      "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "createEventWait", "cancelEventWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
       "recoverContinuity", "restoreCancelledQueue", "killDroidWorker", "launchCli",
       "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "startLaunchNow",
@@ -229,7 +230,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "acceptCrossMachineHandoff", "markCrossMachineHandoff", "startCrossMachineHandoff",
       "cancelCrossMachineHandoff", "retryCrossMachineHandoff",
       "resolveCrossMachineHandoffApproval", "acknowledgeCrossMachineHandoff", "respondToInput",
-      "clearAsk", "setDeviceSource",
+      "clearAsk", "setDeviceSource", "setDevicePick", "askDevicePick",
       "startCrossMachineBatchMove", "retryCrossMachineBatchMove", "importCrossMachineHandoffLane",
       "resolveCrossMachineBatchMoveApproval",
       "dismissPendingInput", "reloadClaudePlugins", "rewindFiles", "saveTempAttachment",
@@ -391,30 +392,39 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   // The account's App Store Connect key: the status never carries it.
   // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "listApps", "appStatus", "activity"],
+    read: ["getStatus", "appleIdStatus", "appleIdWarmSession", "getLocalWebSessionStatus", "listApps", "appStatus", "activity"],
     write: [
       "connect", "verify", "disconnect", "setWhere",
-      "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
       "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
     ],
-    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession"],
+    live: [
+      "setAllowLocalAscLogin", "getLocalWebSessionStatus",
+      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel", "appleIdWarmSession",
+    ],
   },
   integration_connect: {
     live: ["request"],
     read: ["status"],
     write: ["request"],
   },
+  project_publish: {
+    live: ["request"],
+    read: [],
+    write: ["request"],
+  },
   cloud: {
     read: [
-      "access", "status", "list", "hours", "referral", "make_status", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
+      "access", "status", "list", "hours", "referral", "limits", "cloud_sign_in_status", "lane_launch_status", "saved_chat_machine",
       "health",
       "lanes", "lane_show", "lane_git", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
-      "kept_lane_move_preview", "kept_lane_move_status",
+      "kept_lane_move_preview", "kept_lane_move_status", "pending_approvals", "runner_status",
     ],
     write: [
-      "create", "sleep", "wake", "resize", "copy", "move", "delete", "invite_redeem", "phone_provider",
+      "sleep", "wake", "computer_sign_in", "resize", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
-      "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "recommend",
+      "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
+      "runner_ensure", "runner_stop",
       "clear_caches", "grow_disk",
       "lane_delete", "lane_free", "lane_start", "lane_keep", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",
       "cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove",
@@ -422,7 +432,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     ],
     // Claude's sign-in for new machines is a terminal the brain keeps open.
     // A kept lane's move to this machine is a job in the brain.
-    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status"],
+    // Out-of-chat approval cards live in the running brain's in-memory broker.
+    live: ["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_cancel", "cloud_sign_in_keep", "kept_lane_move_preview", "kept_lane_move", "kept_lane_move_status", "pending_approvals", "respond_approval"],
   },
   mcp_registry: {
     live: ["request", "remove", "chatStatus"],
@@ -643,10 +654,10 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: "all",
     read: [
       "getLaneState", "readObservationPreview", "listDevServers", "probePort", "noteWatching",
-      "readBrowserTabFrame", "listHolds", "waitForHandBack",
+      "readBrowserTabFrame", "surfaceStreamTicket", "listHolds", "waitForHandBack",
     ],
     write: [
-      "setActiveTool", "show", "acknowledgeShow", "stopDevServer", "sendBrowserTabInput",
+      "setActiveTool", "show", "acknowledgeShow", "stopDevServer", "sendBrowserTabInput", "surfaceControlGrant",
       "takeOver", "handBack", "handoff", "cancelHandoff",
     ],
   },
@@ -672,6 +683,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "listDevices", "listLaunchTargets", "deviceList", "getStreamStatus",
       "getAppState", "getForegroundApp", "getScreenSnapshot", "getInspectorSnapshot",
+      "settle", "watchFrame",
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
@@ -888,6 +900,7 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
     allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
   },
   app_store_connect: {
+    setAllowLocalAscLogin: `Run this on that computer. Allowing this computer's local asc login is controlled only by you on that computer.`,
     appleIdStart: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdStatus: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
     appleIdSubmitCode: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
@@ -930,6 +943,8 @@ const REPLAY_SAFE_WRITES = new Set<string>([
   // it as it was (only its `chosenAt` moves). A cloud computer restarting
   // drops the link mid-call, and a replay beats an "outcome unknown" error.
   "chat.setDeviceSource",
+  // The same pick twice saves the same pick, and its agent is told only of a move.
+  "chat.setDevicePick",
   "file.refreshGitDecorations",
   "lane.portGetLease",
   // Single-flighted and throttled on the host; a second run is a no-op sync.
@@ -1027,17 +1042,17 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "account.cancelLogin",
   // Cloud server-control / cancel writes (machine-local cloud writes like clear_caches,
   // grow_disk, kept_lane_move, tier_request_answer, cloud_sign_in_start/code still wake)
-  "cloud.create",
   "cloud.sleep",
   "cloud.wake",
+  "cloud.computer_sign_in",
   "cloud.resize",
-  "cloud.copy",
-  "cloud.move",
   "cloud.delete",
   "cloud.invite_redeem",
   "cloud.phone_provider",
   "cloud.update",
   "cloud.set_limits",
+  "cloud.runner_ensure",
+  "cloud.runner_stop",
   "cloud.lane_launch",
   "cloud.lane_launch_cancel",
   "cloud.tier_request",
@@ -1077,6 +1092,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.dismissPendingInput",
   "chat.clearAsk",
   "chat.setDeviceSource",
+  "chat.setDevicePick",
   "chat.saveTempAttachment",
   "chat.saveTempAttachmentPart",
   "chat.copyTempAttachment",
@@ -1096,6 +1112,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.killDroidWorker",
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
   // AI passive usage / refreshes / cancellations / stops
   "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",

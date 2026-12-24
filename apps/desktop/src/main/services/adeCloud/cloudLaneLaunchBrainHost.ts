@@ -19,7 +19,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import type { CloudAgentMaker } from "../../../shared/adeCloud";
+import type { CloudAccountState, CloudAgentMaker } from "../../../shared/adeCloud";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import type { CloudLaneLaunchStatus } from "../../../shared/cloudLaneLaunch";
@@ -31,10 +31,16 @@ import type {
   RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
 import { getErrorMessage, isRecord } from "../shared/utils";
-import type { CloudBrainMakerBase } from "./cloudBrainMaker";
+import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { BRAND } from "../../../shared/brand";
+
+/** The creator's deps a brain fills in with no desktop window. */
+export type CloudBrainMakerBase = Omit<CloudCopyDeps, "approveInWindow" | "handOffApproval" | "selfApproval"> & {
+  /** Plan and hours, for a sign-in the brain approves itself. */
+  account?: () => Promise<CloudAccountState | null>;
+};
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -145,7 +151,7 @@ export type CloudLaneLaunchBrainHost = {
     args: ChatLaunchArgs;
     originUrl: string | null;
     madeByChat: string | null;
-    /** The kind of agent that asked (written on the computer for the daily limit); null for a person. */
+    /** The kind of agent that asked (written on the computer); null for a person. */
     madeByAgent?: CloudAgentMaker | null;
     caller: CloudLaneLaunchCaller;
   }): Promise<{ status: CloudLaneLaunchStatus; created: boolean }>;
@@ -300,9 +306,8 @@ export function createCloudLaneLaunchBrainHost(deps: {
       try {
         let launch = await service.start({ args: input.args, originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
         // The same command again retries a launch that failed.
-        // An unattended agent's retry whose limits now hold it at Small says so ("capped").
         if (known && launch.phase === "failed") {
-          launch = (await service.retry({ launchId: launch.launchId }, { sizeChoice: input.args.cloud?.sizeChoice })) ?? launch;
+          launch = (await service.retry({ launchId: launch.launchId })) ?? launch;
         }
         return { status: statusOf(launch), created: !known };
       } catch (error) {

@@ -58,6 +58,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /is not sharing this project/,
   // The link to a paired machine dropping or lagging; the pool reconnects on its own.
   new RegExp(String.raw`${REMOTE_SERVICE_PATTERN} connection closed\b`),
+  new RegExp(String.raw`isn't connected to ${PRODUCT_NAME_PATTERN}'s relay\.`),
   /Runtime RPC channel fell behind the sync connection/,
   /^Sync WebSocket is not open\.$/,
   // streamEvents is a poll with its own 120 s answer; the 150 s IPC timer wins
@@ -86,7 +87,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /\bWINDOWS_DESKTOP_(SETUP_REQUIRED|HELD|LOCKED|NOT_CONSOLE_SESSION|WRONG_PASSWORD|CANCELLED|ELEVATED_WINDOW|WINDOW_ACTION_FAILED):/,
   /is not on this lane's display/,
   /already has an active writer/,
-  /^No matching element was found\.$/,
+  /^No matching element was found\b/,
   /Timed out waiting for the App Control condition after/,
   /\bAPP_CONTROL_RECORDING_NOT_RUNNING:/,
   /^Artifact file not found: /,
@@ -122,7 +123,13 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // A project whose folder or database moved or vanished; ADE tells the user where.
   /The project database is no longer available at its original location/,
   /\bproject_data_missing: /,
+  new RegExp(String.raw`${PRODUCT_NAME_PATTERN}'s data for this project is missing\b`),
+  /^The project folder .+ isn't there\. Plug its drive in or move it back;/,
   /\bProject folder not found: /,
+  /\bProject root is not a directory: /,
+  // Older hosts and Electron IPC can lose the typed stale-turn refusal.
+  /\bThis stalled Codex turn is no longer active\.$/,
+  /\bThis recovery turn does not belong to the active chat session\.$/,
   // A Mac with the Command Line Tools but no Xcode.
   SIMCTL_MISSING,
   // The machine itself is out of processes or disk.
@@ -385,6 +392,17 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   // Lane sharing asked of a machine with no brain, or a brain without sync;
   // the Lanes screen shows the reason (`laneShareModel.ts`).
   "lane_share_no_runtime",
+  // DAEX Free Models account-server 4xx refusals: country eligibility,
+  // consent, unlock, viewer freshness, daily/minute limits, or model checks.
+  "free_models_country",
+  "free_models_locked",
+  "free_models_consent",
+  "free_models_not_watched",
+  "free_models_no_cards",
+  "free_models_limit",
+  "free_models_off",
+  "free_models_too_large",
+  "free_models_unknown_model",
 ]);
 
 /**

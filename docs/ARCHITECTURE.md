@@ -80,7 +80,10 @@ over SSH `daex rpc --stdio`. The binding is per window, and both transports
 route through the same multi-project JSON-RPC surface. See
 [remote-runtime](./features/remote-runtime/README.md).
 
-Source code crosses machines through plain git. DAEX does not host a git server.
+Git moves source between checkouts. A synced starter project without GitHub
+gets a private Cloudflare Artifacts repository behind `git.ade-app.dev`.
+The account list also tracks local-only projects by name, path and computer.
+Listing a folder never copies its source.
 
 ### 1.1 No computer of your own: DAEX Cloud and the account
 
@@ -91,7 +94,7 @@ lane has its own Linux computer underneath, with a brain like any other
 machine. No surface shows these computers as machines.
 
 ```
-  web client · iPhone · desktop · daex CLI
+  web client - iPhone - desktop - daex CLI
       |                 |                       |
       | reads           | does (send, run, Git) | own computers
       v                 v                       v
@@ -104,14 +107,14 @@ machine. No surface shows these computers as machines.
 
 **The rule for every surface.**
 
-- A tab shows the connected own computers plus DAEX Cloud, always. A project
-  tab with no own computer online binds to DAEX Cloud and keeps the normal tabs
-  and composer.
+- A tab shows the connected own computers plus DAEX Cloud, always. A hosted
+  project with no own computer online binds to DAEX Cloud and keeps
+  its tabs and composer.
 - An offline own computer is hidden in Work, Lanes and the welcome page. An
   asleep cloud computer is not offline: its lanes and work stay listed.
-- Reading never wakes a computer. Reads come from the account Workers or from
-  GitHub. Doing (send, run, open a changed file, a Git action, continue) wakes
-  the lane's computer through the account (`cloudSleep.ts`
+- Reading never wakes a computer. Reads come from the account Workers (including
+  Artifacts reads) or GitHub. Doing (send, run, open a changed file, a Git
+  action, continue) wakes the lane's computer through the account (`cloudSleep.ts`
   `wakeCloudMachineForUse`), and the UI never waits on the wake.
 - Every action on a cloud lane goes to that lane's own computer by its pin.
 
@@ -121,6 +124,7 @@ machine. No surface shows these computers as machines.
 |---|---|---|
 | Chats, after each turn (encrypted per user, R2) | the cloud computer (`cloudChatUploader.ts`) | Work, saved chat panes |
 | CLI sessions, shells (last 5,000 lines) and subagents | the computer at rest (`cloudRestSave.ts`; server `sessionCopies.ts`) | Work, read-only copies |
+| Private Git repository for an unpublished project | Git pushes and automatic saves through `src/artifacts/gitProxy.ts` | Clones on demand and account reads of refs, trees, files and commits |
 | Git summary: branch, ahead/behind, changed files | the computer at rest (server `gitSummaries.ts`) | Files, Git, History, resting lane detail |
 | Fork capsules of each chat | idle cleanup's prepare step (server `forkCapsules.ts`) | the continue on a new computer |
 | Messages for an asleep or deleted chat or CLI | clients (`POST /cloud/chats/:m/:c/messages`, server `chatMessages.ts`) | the computer, which claims and reports each once (`cloudChatMessageQueue.ts`) |
@@ -131,8 +135,8 @@ Only cloud computers upload chats and sessions. Own computers never do. Proof
 is never uploaded.
 
 **Idle cleanup** deletes an unused cloud computer after a warning, in the order
-prepare, push, save for rest, check (`planCleanup.ts`, `idleCleanup.ts`). The
-lane's chats show a "deleting soon" band with **Keep it**
+prepare, push to the project's origin, save for rest, check (`planCleanup.ts`,
+`idleCleanup.ts`). The lane's chats show a "deleting soon" band with **Keep it**
 (`components/cloudLane/CloudLaneDeletingSoonBand.tsx`). The next message to a
 deleted computer's chat starts a new computer that continues the chat **in the
 same chat row** (`cloudChatRestore.ts`). Claude, Codex and OpenCode restore
@@ -159,7 +163,7 @@ OAuth app still needs a computer. See
 **Account sync.** The vault and account settings reach every machine, DAEX
 Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
 provider sign-ins and DAEX proxy logins as access-only copies, launch defaults
-and quick slots, and DAEX Cloud agent limits (`/cloud/limits`). A browser never
+and quick slots, and DAEX Cloud always-allow rules (`/cloud/limits`). A browser never
 reads a secret value: the push relay answers a request with an `Origin` header
 only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
 them returns a secret. Personal chats stay on their machine.
@@ -353,10 +357,13 @@ that app over the desktop bridge (`app_update.install`). Release tags carry a
 its tag.
 
 **CLI on PATH from the desktop.** macOS and Linux get a launcher at
-`$HOME/.local/bin/ade`; `ensureUserBinOnShellPath` adds a marked `PATH` line to
-the shell rc when needed. Windows gets `%LOCALAPPDATA%\ADE\bin\ade.cmd` (plus an
-extensionless `ade` for Git Bash) and an HKCU `Path` update. The launcher file
-names keep the old name.
+`$HOME/.local/bin/ade` (and `daex`); `ensureUserBinOnShellPath` adds a marked
+`PATH` line to the shell rc when needed. Windows gets native
+`%LOCALAPPDATA%\ADE\bin\daex.exe` and `ade.exe` launchers (each beside a
+`.launch` sidecar, with `.cmd` wrappers as the fallback and extensionless
+scripts for Git Bash; channel builds use `-beta`/`-alpha` suffixes) and an HKCU
+`Path` update. Locked running `.exe` launchers are renamed aside on upgrade and
+swept on a later start or uninstall. The install folder keeps the old name.
 
 **Desktop bridge.** The brain runs as Node (`ELECTRON_RUN_AS_NODE=1`), so it has
 no renderer-side Electron APIs. Services that own real desktop UI, mainly
@@ -438,8 +445,8 @@ Build outputs (`apps/desktop/tsup.config.ts`): `main/main.cjs`,
 
 Native SwiftUI controller; the phone never runs agents. With no computer awake
 it reads the account (DAEX Cloud lanes, saved chats and session copies, the Git
-summary, the CTO copy, Linear) through `CloudServerClient.swift`, and files
-from GitHub. With a connected machine it pairs over WebSocket and reads a local
+summary, the CTO copy, Linear) through `CloudServerClient.swift`. For GitHub
+projects it can read files directly from GitHub. With a connected machine it pairs over WebSocket and reads a local
 SQLite database that mirrors the project's `ade.db`.
 
 - CRDT: a pure-SQL CRR emulation (trigger-based change tracking), because iOS
@@ -465,7 +472,7 @@ Brand copy comes from `apps/ios/ADE/Shared/Brand.swift`. Details:
 
 A static Cloudflare Pages controller built from the desktop renderer, served at
 `app.ade-app.dev`. After account sign-in, a project tab with no own computer
-online binds to DAEX Cloud and reads the account and GitHub (section 1.1). For a
+online can bind to DAEX Cloud and read the account and Git host (section 1.1). For a
 connected machine it adopts the machine from the account directory with a
 DPoP-bound credential; an HTTPS page cannot dial `ws://` LAN endpoints, so Relay
 is normally its only route. It keeps no local database and installs a
@@ -517,7 +524,9 @@ Worker, D1, R2 and Durable Object names keep `ade-*` names
 (frozen: a rename is a new, empty resource).
 
 - **`apps/account-directory/`**: Clerk-authenticated machine directory (D1),
-  the OAuth device-authorization bridge, and DAEX Cloud's server (`src/cloud/`,
+  the Git proxy and repository lifecycle (`src/artifacts/`), cross-client
+  survey offers and receipts (`src/surveys/`), the OAuth device-authorization
+  bridge and DAEX Cloud's server (`src/cloud/`,
   every `/cloud/*` route: plans, launches, sleep and wake, the message queue,
   saved chats and session copies, Git summaries, fork capsules, idle cleanup,
   limits, the CTO copy, Linear and Jira reads, event wakes). It also keeps the
@@ -593,7 +602,7 @@ Anchor tables (schema in `kvDb.ts`; types in `apps/desktop/src/shared/types/`):
 |-------|---------|
 | `projects` | One row per opened repo, keyed by `root_path`. |
 | `lanes` | Worktree-backed units of work. Types `primary`, `worktree`, `attached` (legacy, behaves like `worktree`). |
-| `terminal_sessions` | Tracked PTY, CLI and chat sessions with lifecycle columns (`settled_at`, `settle_override`, `snoozed_until`, `woke_at`, …). `owner_pid` / `owner_process_started_at` say which local process owns the live runtime (section 3.4). Settle columns are host-authoritative. |
+| `terminal_sessions` | Tracked PTY, CLI and chat sessions with lifecycle columns (`settled_at`, `settle_override`, `snoozed_until`, `woke_at`, ...). `owner_pid` / `owner_process_started_at` say which local process owns the live runtime (section 3.4). Settle columns are host-authoritative. |
 | `runtime_processes` | Machine-local process liveness registry (not replicated). |
 | `operations` | Audit log of mutations with pre/post HEAD SHAs (undo). |
 | `pull_requests` / `pr_review_threads` / `pr_checks` | GitHub PR projections; `pull_requests` stores the checks verdict so every device shows the same one. |
@@ -611,25 +620,25 @@ a replicated column must exist in both iOS schema halves.
 
 ```
 <project-root>/.ade/
-├── .gitignore                 # tracked: `*` plus the scaffold allowlist
-├── local.yaml                 # machine-local project config (ignored)
-├── local.secret.yaml          # secret integration config (ignored)
-├── ade.db                     # SQLite + cr-sqlite (ignored)
-├── worktrees/<slug>-<uuid>/   # lane worktrees (ignored)
-├── transcripts/               # PTY transcripts and logs/main.jsonl (ignored)
-├── cache/                     # scratch, search-index.db, storage doctor journal (ignored)
-├── artifacts/                 # proof and exports (ignored)
-├── cto/                       # CTO identity, MEMORY.md, open-work.json (ignored)
-├── templates/, skills/        # tracked when human-authored
-├── project-icons/             # tracked when project.iconPath points at one
-└── secrets/                   # machine-local secrets (ignored)
++-- .gitignore                 # tracked: `*` plus the scaffold allowlist
++-- project-keys/<key>         # empty; names the project's folder in DAEX's home (ignored)
++-- ade.db                     # SQLite + cr-sqlite (ignored)
++-- worktrees/<slug>-<uuid>/   # lane worktrees (ignored)
++-- transcripts/               # PTY transcripts and logs/main.jsonl (ignored)
++-- cache/                     # scratch, search-index.db, storage doctor journal (ignored)
++-- artifacts/                 # proof and exports (ignored)
++-- cto/                       # CTO identity, MEMORY.md, open-work.json (ignored)
++-- templates/, skills/        # tracked when human-authored
++-- project-icons/             # tracked when project.iconPath points at one
++-- secrets/                   # machine-local secrets (ignored)
 
 ~/.ade/                        # stable-channel home ($ADE_HOME; alpha uses ~/.ade-alpha)
-├── projects.json              # machine project registry (+ projects.journal.jsonl)
-├── global-state.json          # recent projects
-├── personal-chats/            # state/ and workspaces/
-├── sock/                      # ade.sock, desktop-bridge.sock
-└── runtime/                   # brain.jsonl, desktop-main.jsonl, heartbeat.json,
++-- projects.json              # machine project registry (+ projects.journal.jsonl)
++-- project-data/<key>/        # each project's settings (local.yaml, ...): configuration-schema.md
++-- global-state.json          # recent projects
++-- personal-chats/            # state/ and workspaces/
++-- sock/                      # ade.sock, desktop-bridge.sock
++-- runtime/                   # brain.jsonl, desktop-main.jsonl, heartbeat.json,
                                # event-loop-wedge.json, spawns/, updates/
 ```
 
@@ -639,8 +648,12 @@ machine-local state (worktrees, caches, secrets, sockets, personal chats) that
 never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
 files exist, with `.ade/` in `.git/info/exclude`) or `local`. No config arrives
-from a repository: a committed `.ade/ade.yaml` is carried into `local.yaml` once
-and then deleted.
+from a repository: settings are in the account and in DAEX's home, never read
+from the project folder. An open never changes a file the repository tracks
+(`trackedDataFiles.ts`). `.ade/` and `.daex/` are hidden by the exclude file
+of the repository's own git folder, also in a submodule; when git would still
+show DAEX's keys, or can't say, DAEX writes its own `.gitignore` in the data
+folder.
 
 The storage domain (`apps/desktop/src/main/services/storage/`) gates writes on
 disk pressure and runs the storage doctor; `storageLedger` declares a bounding
@@ -743,7 +756,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
 
 | File (`services/ai/tools/`) | Domain |
 |------|--------|
-| `universalTools.ts` | Mutating tools (`bash`, `writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
+| `universalTools.ts` | Mutating tools (`writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
 | `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Cursor, Droid and OpenCode). Git mutations need an explicit `laneId`. |
 | `readFileRange.ts`, `globSearch.ts`, `grepSearch.ts` | Read-only file tools. |
 | `webFetch.ts`, `webSearch.ts` | Outbound web access. |
@@ -815,8 +828,10 @@ channels do:
 | Namespaces | Feature doc |
 |---|---|
 | `ade.app.*`, `ade.project.*`, `ade.onboarding.*`, `ade.projectConfig.*`, `ade.keybindings.*`, `ade.layout.*`, `ade.update.*` | `onboarding-and-settings/` |
+| `ade.projects.createHosted`, `ade.projects.readHosted`, `ade.projects.nameFromPrompt`, `ade.projects.copyOperation` | `onboarding-and-settings/`, section 9 |
+| `ade.analytics.getEligibleSurvey`, `ade.analytics.surveyEvent` | `web-client/` (account surveys) |
 | `ade.recovery.*`, `ade.diagnostics.*`, `ade.storage.*` | `storage-and-recovery/` |
-| `ade.lanes.*`, `ade.laneShareGuest.*` | `lanes/` |
+| `ade.lanes.*`, `ade.laneShareGuest.*` | `lanes/` (including `ade.lanes.finish` and `ade.lanes.undoFinish`) |
 | `ade.files.*`, `ade.diff.*` | `files-and-editor/` |
 | `ade.pty.*`, `ade.sessions.*`, `ade.terminal.*` | `terminals-and-sessions/` |
 | `ade.git.*`, `ade.github.*`, `ade.prs.*`, `ade.conflicts.*` | `pull-requests/`, `conflicts/`, section 9 |
@@ -872,7 +887,7 @@ because one renderer runs several pumps at once. Each poll refreshes its
 subscription; an idle sweep drops stale ones, and the renderer's
 `ade.runtime.events.release` drops one at once.
 
-**Native-menu commands.** Electron consumes accelerators (⌘+/−/0, ⌘F, ⌘W) before
+**Native-menu commands.** Electron consumes accelerators (Cmd with +, - or 0, Cmd+F, Cmd+W) before
 any renderer keydown, so the menu sends one command down:
 `createAppCommandSender` in `main/appCommandDispatch.ts` (`{ kind: "zoom" | "menu", command }`)
 with a liveness probe and a fallback for windows with no live DAEX renderer. In
@@ -904,13 +919,13 @@ the brain itself. The main domains:
 | `capture/` | The global capture chord and its native helper. |
 | `chat/` | Agent chat for every provider: event vocabulary, delivery, drafts and scheduled sends, turn health, the ACP host. |
 | `computerUse/` | The proof artifact broker (section 12). |
-| `config/` | `.ade/local.yaml` and lane overlays. |
+| `config/` | `local.yaml` and lane overlays. |
 | `conflicts/` | Pairwise dry-merge simulation and proposals. |
 | `cto/` | CTO identity, notes, open work, and the Linear surface. |
 | `deeplinks/` | The `daex://` and `ade://` protocol handlers, the single-instance lock, cold-start URL buffering. |
 | `diagnostics/` | The redacted report behind every **Report this error** dialog. |
 | `files/` | File tree, read/write, watch, index. |
-| `git/`, `github/`, `prs/` | Git runner and lane ops (section 9), GitHub access, PR projections and polling. |
+| `git/`, `codeHosts/`, `github/`, `prs/` | Git runner and lane ops (section 9), GitHub access, PR projections and polling. |
 | `ios/`, `android/`, `macDesktop/`, `windowsDesktop/`, `linuxDesktop/`, `media/` | Device and lane-screen backends and their shared video pipeline. |
 | `ipc/` | IPC registration, trust, timeouts, runtime event subscriptions. |
 | `lanes/` | Worktree lifecycle, env bootstrap, proxy, port leases, OAuth redirect, diagnostics. |
@@ -994,7 +1009,7 @@ surface to open something it owns (`createPendingRequestChannel`,
 ### 7.3 Component organization
 
 Feature folders under `apps/desktop/src/renderer/components/` (`app/`, `lanes/`,
-`files/`, `terminals/`, `chat/`, `prs/`, `cto/`, `settings/`, `ui/`, …).
+`files/`, `terminals/`, `chat/`, `prs/`, `cto/`, `settings/`, `ui/`, ...).
 
 **Every chat-scoped surface routes to the chat's machine, not the tab's.**
 `chat/ChatRuntimeScope.tsx` is the one derivation (`useChatRuntimeScope()`
@@ -1087,8 +1102,7 @@ UI vocabulary that must match across clients lives in
 `shared/chips.ts` (chat mentions and smart links, routed through the real
 `deeplinks.ts` parser) and `shared/threadEntities.ts` (lanes, chats, PRs and
 other entities an agent names in a reply) are the main examples. Parity with the
-Swift port is a test fixture (`shared/__fixtures__/chipCases.json`), and the
-`test-ios` CI gate includes that fixture directory. See
+Swift port is a test fixture (`shared/__fixtures__/chipCases.json`). See
 [composer-and-ui](./features/chat/composer-and-ui.md#chips).
 
 ---
@@ -1099,6 +1113,7 @@ Swift port is a test fixture (`shared/__fixtures__/chipCases.json`), and the
 
 | Secret | Location | Protection |
 |--------|----------|-----------|
+| DAEX Git token | In process memory | One hour, scoped to account, machine, repository and read/write access. D1 keeps a keyed hash. |
 | GitHub token | `.ade/secrets/github/*.bin` | `safeStorage` |
 | Provider API keys (project) | `.ade/secrets/api-keys.v1.bin` plus the account vault | Credential store with account/device provenance (`apiKeyStore.ts`) |
 | Provider API keys (machine) | `~/.ade/secrets/` | Same store, machine scope |
@@ -1106,6 +1121,7 @@ Swift port is a test fixture (`shared/__fixtures__/chipCases.json`), and the
 | Account vault cache | `~/.ade/account-vault.json.enc` | Machine-key-encrypted `0600` |
 | Passwords & Secrets | `~/.ade/passwords/passwords.v1.enc` (+ the relay's sealed items) | Each item sealed under the account vault key |
 | Machine credential store (shared) | `.ade/secrets/credentials.json.enc` + `.machine-key` | AES-GCM file store; read by the brain, the CLI and desktop |
+| Refreshed account sign-in, until the shared store has it | `.ade/secrets/account-unsaved-session.v1.enc` | Same file format, own lock |
 | Machine credential store (Electron) | `.ade/secrets/credentials.safe.enc` | `safeStorage`; Electron only |
 | Claude, Codex credentials | the provider's own store | Inherited, never written |
 | Sync site id, device id, bootstrap token | `.ade/secrets/` | Plaintext, never synced |
@@ -1114,15 +1130,19 @@ Credential store rules (`apps/ade-cli/src/services/credentials/`):
 
 - Only the AES file store is shared across processes. `FILE_BACKED_CREDENTIAL_KEYS`
   pins every key more than one process owns (`account.session.v1`,
-  `sync.bootstrapToken.v1`, `github.appUserToken.v1`, …) to the file store;
+  `sync.bootstrapToken.v1`, `github.appUserToken.v1`, ...) to the file store;
   `createRoutedCredentialStore` routes them, and `adoptFileBackedCredentials`
   moves keys an older build left in the Electron store.
+- Its lock (`desktop/src/main/services/shared/lockFile.ts`) names one run of a
+  process, not only a process id, because a cloud computer repeats its ids. A
+  synchronous caller waits 3 s at most; one that is about to spend a one-time
+  token awaits `waitUntilWritable` first.
 - Every single-key write goes through `updateCredentialKeySync`; a caller that
   needs a true compare-and-swap asks `supportsAtomicCredentialUpdate` first.
 - The shared file is sealed with the bare machine key, because the brain has no
   UI and cannot read the app's Keychain item.
 - Keychain and service names are frozen (`ade-desktop Safe Storage`,
-  `com.ade.runtime.credentials.v1`, …): renaming them makes every stored secret
+  `com.ade.runtime.credentials.v1`, ...): renaming them makes every stored secret
   unreadable.
 - An unreadable store never stops a process: reads report the cause, and a
   write quarantines the old file and starts fresh.
@@ -1181,12 +1201,31 @@ Related: [artifact-broker](./features/computer-use/artifact-broker.md),
   `runGitOrThrow` in `apps/desktop/src/main/services/git/git.ts` (timeouts,
   parsing, index-lock retry) with `GIT_READ_ENV` (`GIT_OPTIONAL_LOCKS=0`), so a
   status read never takes `.git/index.lock`.
-- Remote commands use `runGitWithGithubAuthFallback`
-  (`git/gitTransportAuth.ts`): git's own credential first, then DAEX's GitHub
-  credential as an `http.extraheader` in the environment, never on disk.
+- `shared/codeHost.ts` parses `origin` and selects capabilities. GitHub and
+  GitHub Enterprise support pull requests and partial clones. DAEX origins
+  (`https://git.ade-app.dev/p/<slug>.git`) use full clones. A local-only
+  project has a `local:<machineKey>:<checkoutId>` key and no clone URL.
+- `runGitWithGithubAuthFallback` (`git/gitTransportAuth.ts`) routes by host.
+  GitHub HTTPS normally tries Git's credential first, then the GitHub token.
+  For DAEX HTTPS, `codeHosts/daexCodeHostDriver.ts` requests a machine-bound
+  token for that repository (write for push, read for fetch or clone). On
+  authentication failure it can refresh once. Never mix the two credentials.
+- Pass authorization in URL-scoped Git config through the environment. Keep
+  tokens out of URLs, arguments, logs and disk. The account-directory Worker
+  terminates TLS, checks the token, slug, scope and repository state, then
+  forwards Git traffic with a separate five-minute Artifacts credential.
+  The browser uses account endpoints for reads. The Git proxy rejects
+  requests carrying an `Origin` header.
+- For a hosted move to GitHub, the account service requires the move ID from
+  `publish/start` for freeze and switch. The switch keeps the project ID and
+  old alias. Only a completed switch starts the
+  [retention period](./features/ade-cloud/README.md#private-project-storage).
 - On macOS DAEX prefers an installed Git over Apple's `/usr/bin/git`.
 - `gitOperationsService.ts` wraps every mutation in `runLaneOperation()`, which
   records an operation with pre and post HEAD.
+- Single-file actions validate the repository-relative name and pass it to Git
+  with `--literal-pathspecs`. Keep spaces and, on POSIX, backslashes. The `--`
+  separator alone still lets Git expand brackets and other patterns.
 
 ### 9.2 Process budget: concurrency ceiling and the repo-scoped cache
 
@@ -1209,8 +1248,7 @@ git worktree add -b <branch> .ade/worktrees/<slug>-<uuid8> <base_ref>
 ```
 
 The branch name comes from the project's lane branch pattern (default
-`ade/{slug}`, `DEFAULT_LANE_BRANCH_PATTERN` in `shared/laneBranchName.ts`; the
-default keeps the old name on purpose). Lane types:
+`daex/{slug}`, `DEFAULT_LANE_BRANCH_PATTERN` in `shared/laneBranchName.ts`). Lane types:
 `primary` (the project root, shown as **Main checkout** through
 `laneDisplayName`), `worktree` (every other lane, including worktrees the user
 made, adopted automatically), `attached` (legacy, behaves like `worktree`).
@@ -1334,19 +1372,20 @@ settings, the vault) does not use this path; clients read it from the Workers.
 Connect races LAN, Tailscale and Relay; only `hello_ok` wins. Chat events carry
 a per-session `seq` used as a resume cursor (unique only within one runtime
 life). Writes go through `command` / `command_ack` / `command_result`. Pairing
-uses a 6-digit PIN once (`.ade/secrets/sync-pin.json`), then a per-device
+uses a 6-digit PIN once (`~/.ade/secrets/sync-pin.json`), then a per-device
 secret; the QR is a v3 URL. Details:
 [ios-companion](./features/sync-and-multi-device/ios-companion.md).
 
 ### 13.4 Secret isolation
 
-- `.ade/local.secret.yaml`, sync site id, device id and bootstrap token never
+- `local.secret.yaml` (in DAEX's home), sync site id, device id and bootstrap token never
   sync.
 - Each device keeps its pairing secret in its OS keychain. Direct pairing
   secrets survive sign-out; Relay always needs a fresh account proof.
 - Account-owned provider keys and Linear credentials follow the account through
-  the vault and are purged locally on sign-out or account switch. GitHub tokens
-  and vendor CLI credentials stay on the host.
+  the vault and are purged locally on sign-out or account switch. Shared GitHub CLI logins and PATs
+  follow account sharing settings. Short-lived DAEX Git tokens stay on the
+  requesting host and never enter the vault.
 - A browser never reads a vault value (section 1.1).
 
 Related: [sync-and-multi-device](./features/sync-and-multi-device/README.md),
@@ -1374,7 +1413,7 @@ packages/
   demo/               # reference app + live e2e (not in root `npm test`)
 docs/                 # internal docs (this folder)
 scripts/              # dev, release, validation scripts
-.github/workflows/    # ci.yml, release.yml, release-core.yml, prepare-release.yml, …
+.github/workflows/    # ci.yml, release.yml, release-core.yml, prepare-release.yml, ...
 docs.json             # public Mintlify docs site config
 ```
 
@@ -1389,8 +1428,7 @@ An `install` job restores or installs each dependency group, then parallel
 jobs: secret scan, typecheck (desktop and CLI), `lint-desktop`
 (`npm run lint:ci`, the `ade-ui/*` ratchet), sharded desktop tests, CLI tests,
 `packages`, runtime binaries, `native-helpers` (compiles the macOS and Windows
-helpers on every push to main, and on a pull request that changes one), `test-ios` (path-gated by
-`scripts/ci/ios-gate.sh`), `build`, and the label-gated `windows-foundation` (it calls
+helpers on every push to main, and on a pull request that changes one), `build`, and the label-gated `windows-foundation` (it calls
 `windows-foundation.yml`). The `ci-pass` gate requires every job; a skipped job
 counts as a failure except the unlabeled Windows job. `windows-label.yml` runs
 the same Windows matrix when the `windows` label is added to an open PR,
@@ -1463,18 +1501,18 @@ privacy-bounded PostHog product analytics with a daily event budget.
 
 ## Cross-reference index
 
-- Product spec · [PRD.md](./PRD.md)
-- Brand rules · [brand/README.md](./brand/README.md)
-- DAEX Cloud · [ade-cloud](./features/ade-cloud/README.md)
-- Runtime and remote bindings · [remote-runtime](./features/remote-runtime/README.md)
-- Lanes and Git isolation · [lanes](./features/lanes/README.md)
-- Agent chat · [chat](./features/chat/README.md)
-- Personal chats · [personal-chats](./features/personal-chats/README.md)
-- SDK · [sdk](./features/sdk/README.md)
-- Pull requests · [pull-requests](./features/pull-requests/README.md)
-- Sync and iOS · [sync-and-multi-device](./features/sync-and-multi-device/README.md)
-- Terminals and Work · [terminals-and-sessions](./features/terminals-and-sessions/README.md)
-- Proof · [computer-use](./features/computer-use/README.md)
-- Deeplinks · [deeplinks](./features/deeplinks/README.md)
-- Settings and onboarding · [onboarding-and-settings](./features/onboarding-and-settings/README.md)
-- Logging and analytics · [logging.md](./logging.md)
+- Product spec - [PRD.md](./PRD.md)
+- Brand rules - [brand/README.md](./brand/README.md)
+- DAEX Cloud - [ade-cloud](./features/ade-cloud/README.md)
+- Runtime and remote bindings - [remote-runtime](./features/remote-runtime/README.md)
+- Lanes and Git isolation - [lanes](./features/lanes/README.md)
+- Agent chat - [chat](./features/chat/README.md)
+- Personal chats - [personal-chats](./features/personal-chats/README.md)
+- SDK - [sdk](./features/sdk/README.md)
+- Pull requests - [pull-requests](./features/pull-requests/README.md)
+- Sync and iOS - [sync-and-multi-device](./features/sync-and-multi-device/README.md)
+- Terminals and Work - [terminals-and-sessions](./features/terminals-and-sessions/README.md)
+- Proof - [computer-use](./features/computer-use/README.md)
+- Deeplinks - [deeplinks](./features/deeplinks/README.md)
+- Settings and onboarding - [onboarding-and-settings](./features/onboarding-and-settings/README.md)
+- Logging and analytics - [logging.md](./logging.md)

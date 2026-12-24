@@ -9,7 +9,7 @@
  *
  *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
  */
-import { parseAgentChatTranscript } from "../../desktop/src/shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../desktop/src/shared/chatTranscript";
 import { PRIMARY_LANE_DISPLAY_NAME } from "../../desktop/src/shared/laneDisplayName";
 import { formatCloudHoursRate } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
@@ -45,17 +45,17 @@ const STATE_TEXT: Record<string, string> = {
   computer_deleted: "computer deleted",
 };
 
-/** "2 commits, 4 files not on GitHub (saved Nov 18)". */
+/** "2 commits, 4 files not pushed (saved Nov 18)". */
 function backupText(backup: unknown): string {
   if (!isRecord(backup)) return "";
   const commits = typeof backup.commits === "number" ? backup.commits : 0;
   const files = typeof backup.files === "number" ? backup.files : 0;
   if (!commits && !files) return "";
   const parts = [commits ? plural(commits, "commit") : "", files ? plural(files, "file") : ""].filter(Boolean).join(", ");
-  return `${parts} not on GitHub (saved ${day(backup.savedAt)})`;
+  return `${parts} not pushed (saved ${day(backup.savedAt)})`;
 }
 
-/** One lane's line: name, state, size, chats, what is off GitHub, why its computer went. */
+/** One lane's line: name, state, size, chats, unpushed work, why its computer went. */
 function laneCells(lane: Row): string[] {
   const computer = isRecord(lane.computer) ? lane.computer : null;
   const deleted = isRecord(lane.deleted) ? lane.deleted : null;
@@ -163,7 +163,7 @@ export function formatCloudChatRead(value: unknown): string {
   const chat = raw.chat;
   const parts = rows(raw.parts);
   // A part may end without a line break: each one starts a new line, so two events never share one.
-  const events = parseAgentChatTranscript([...parts].reverse().map((part) => str(part.text)).map((text) => (text.endsWith("\n") ? text : `${text}\n`)).join(""));
+  const events = parseAgentChatTranscript([...parts].reverse().map((part) => str(part.text)).map((text) => (text.endsWith("\n") ? text : `${text}\n`)).join("")).filter(isParentVisibleTranscriptEnvelope);
   const lines: string[] = [`${str(chat.title) || "Untitled"} · ${str(chat.provider)} ${str(chat.model)} · ${str(chat.laneName)}`.trim(), ""];
   let agent = "";
   const flush = () => {
@@ -204,17 +204,17 @@ export function formatCloudSessions(value: unknown): string {
   return lines.join("\n");
 }
 
-/** `ade cloud backups`: each lane's work not on GitHub that ADE saved. */
+/** `ade cloud backups`: unpushed work DAEX saved for each lane. */
 export function formatCloudBackups(value: unknown): string {
   const raw = resultOf(value);
   const backups = rows(isRecord(raw) ? raw.backups : null);
-  if (!backups.length) return `${BRAND.CLOUD_NAME} keeps no saved work: every lane's work is on GitHub or on its computer.`;
+  if (!backups.length) return `${BRAND.CLOUD_NAME} has no lane backups. Each lane's work is on its remote or its computer.`;
   return [
     ...table(backups.map((backup) => [
       // A computer's main checkout is stored as "Primary"; every screen calls it the main checkout.
       str(backup.laneName).trim().toLowerCase() === "primary" ? PRIMARY_LANE_DISPLAY_NAME : str(backup.laneName) || str(backup.laneId),
       str(backup.branchRef),
-      backupText(backup) || "nothing off GitHub",
+      backupText(backup) || "nothing to push",
       backup.restoredAt != null ? `restored ${day(backup.restoredAt)}` : "",
       str(backup.laneId),
     ])),

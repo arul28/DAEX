@@ -3,13 +3,38 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+/// Which account was last clearly told it has ADE Cloud. The Settings row
+/// follows it while the next answer is out, instead of dropping into the list
+/// a moment after it opened. Nothing is kept for a "no" or for no answer, so
+/// an account that never had ADE Cloud never sees the row. Removed at sign-out.
+@MainActor
+enum CloudAccessMemory {
+  private static let key = "ade.cloud.settingsAccess.v1"
+
+  static var hadAccess: Bool {
+    guard let userId = AccountService.shared.identity?.userId, !userId.isEmpty else { return false }
+    return UserDefaults.standard.string(forKey: key) == userId
+  }
+
+  static func note(_ enabled: Bool) {
+    guard enabled, let userId = AccountService.shared.identity?.userId, !userId.isEmpty else {
+      forget()
+      return
+    }
+    UserDefaults.standard.set(userId, forKey: key)
+  }
+
+  static func forget() {
+    UserDefaults.standard.removeObject(forKey: key)
+  }
+}
+
 struct ConnectionSettingsView: View {
   let syncService: SyncService
   let pairingOnly: Bool
 
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duo
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
 
   @StateObject private var presentationModel = SettingsConnectionPresentationModel()
   @StateObject private var machineController = SettingsMachineController()
@@ -58,43 +83,25 @@ struct ConnectionSettingsView: View {
     // the left, the page a row opens on the right. It opens on the first row,
     // Machines. Everywhere else it is one pushed stack.
     Group {
-      if duo.isWide && !pairingOnly {
+      if pairingOnly {
+        NavigationStack {
+          settingsRootBar(
+            ScrollView {
+              pairingOnlyGroup
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+          )
+        }
+        .environment(\.settingsClose, { dismiss() })
+        .hubHeaderStaysOnTop()
+      } else {
         DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
           settingsRootBar(settingsList)
-        } landing: {
-          machinesPage
         } page: { title in
           page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
         }
-      } else {
-        NavigationStack(path: Binding(
-          get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
-          set: { openPage.wrappedValue = $0.first }
-        )) {
-          settingsRootBar(
-            Group {
-              if pairingOnly {
-                ScrollView {
-                  pairingOnlyGroup
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 36)
-                }
-              } else {
-                settingsList
-                  .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
-              }
-            }
-          )
-          .navigationDestination(for: String.self) { title in
-            page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-              .environment(\.settingsRootPush, nil)
-          }
-        }
-        .environment(\.settingsClose, { dismiss() })
-        // On the Duo's outer display the bar stays across the top, as the
-        // Hub's does, instead of a rail that costs the list its width.
-        .hubHeaderStaysOnTop()
       }
     }
     // Keep lifecycle binding, sheets, toasts, and alerts outside the stack root:
@@ -109,14 +116,18 @@ struct ConnectionSettingsView: View {
     )
     .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
     .overlay(alignment: .top) {
-      if let label = syncService.accountConnectSuccessLabel {
-        AccountConnectStatusToast(label: label)
-          .padding(.horizontal, 20)
-          .padding(.top, 12)
-          .transition(.move(edge: .top).combined(with: .opacity))
+      // Animated in here only: a computer that connects changes rows of the
+      // page in the same update, and those must not move with the toast.
+      ZStack(alignment: .top) {
+        if let label = syncService.accountConnectSuccessLabel {
+          AccountConnectStatusToast(label: label)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
       }
+      .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     }
-    .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .machineViewerHost()
     .adeToast($machineController.toast)
     // Settings is a sheet over the app root, which hides the root's toast: a
@@ -137,8 +148,8 @@ struct ConnectionSettingsView: View {
     .settingsMachineLimitDialog(machineController)
     // Ask again whether the account has ADE Cloud each time Settings opens
     // or the connection comes back: the phone may now be on a machine of
-    // another account. Until the answer, the ADE Cloud row stays hidden
-    // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
+    // another account. Until the answer, the ADE Cloud row follows the last
+    // clear one (`CloudAccessMemory`).
     .task(id: syncService.connectionState == .connected) {
       guard syncService.connectionState == .connected else { return }
       await syncService.refreshCloudAvailability()
@@ -283,7 +294,7 @@ struct ConnectionSettingsView: View {
   /// The project pages act on the open project, so they show only while the
   /// phone has one, as the desktop shows them only with a project open.
   /// ADE Cloud shows only for an account with access, on a machine that can
-  /// run the page: unknown or no is hidden. Account shows as a row only where
+  /// run the page: a "no" or a never known answer is hidden. Account shows as a row only where
   /// the profile header cannot draw itself, so the list never offers the same
   /// page twice. Spend cap is reached from Usage, which is where the desktop's
   /// own description puts it, so it takes no line of its own; it stays a real
@@ -331,7 +342,7 @@ struct ConnectionSettingsView: View {
       let live = machineController.liveCount(list)
       if live > 0 { return "\(live) live" }
       // "Offline" only where there is a computer to be offline from.
-      guard !list.isEmpty, syncService.connectionState != .connected else { return nil }
+      guard !list.isEmpty, !syncService.presentedLink.showsLive else { return nil }
       return "Offline"
     case .notifications:
       if push.accountDeliveryPaused { return "Paused" }
@@ -357,6 +368,7 @@ struct ConnectionSettingsView: View {
     case .account: accountPage
     case .usage: SettingsUsagePage(syncService: syncService)
     case .chat: SettingsChatPage(syncService: syncService)
+    case .voice: SettingsVoicePage()
     case .providers: SettingsProvidersPage(syncService: syncService)
     case .integrations: SettingsIntegrationsPage(syncService: syncService)
     case .passwords:
@@ -571,6 +583,7 @@ private struct SettingsPairingSheetHost: ViewModifier {
   @State private var ownPinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
   @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
+  @State private var qrRoutingGeneration: UInt64 = 0
 
   private var pinPreset: Binding<PinPreset?> {
     externalPinPreset ?? $ownPinPreset
@@ -602,18 +615,23 @@ private struct SettingsPairingSheetHost: ViewModifier {
         )
         .presentationDetents([.large])
       }
-      .confirmationDialog(
+      .alert(
         pendingPairingConfirmation?.title ?? "",
         isPresented: Binding(
           get: { pendingPairingConfirmation != nil },
           set: { if !$0 { pendingPairingConfirmation = nil } }
         ),
-        titleVisibility: .visible,
         presenting: pendingPairingConfirmation
       ) { pending in
         Button(pending.confirmLabel) {
           pendingPairingConfirmation = nil
-          routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
+          routePairingQr(
+            pending.payload,
+            isFromDeepLink: pending.isFromDeepLink,
+            userConfirmed: true,
+            confirmedAccountMachine: pending.accountMachine,
+            confirmedAccountOwnerId: pending.accountOwnerId
+          )
         }
         Button("Cancel", role: .cancel) {
           pendingPairingConfirmation = nil
@@ -663,23 +681,42 @@ private struct SettingsPairingSheetHost: ViewModifier {
   private func routePairingQr(
     _ payload: PairingQrPayload,
     isFromDeepLink: Bool,
-    userConfirmed: Bool = false
+    userConfirmed: Bool = false,
+    confirmedAccountMachine: AccountMachine? = nil,
+    confirmedAccountOwnerId: String? = nil
   ) {
     let trustedRelayCandidates = payload.relayCandidateHosts.filter(syncIsTrustedRelayRoute)
     let untrustedRelayHosts: [String] = payload.relayCandidateHosts
       .filter { !syncIsTrustedRelayRoute($0) }
       .compactMap { URLComponents(string: $0)?.host ?? $0 }
     let isKnownMachine = syncService.hasSavedProfileForPairingQr(hostIdentity: payload.hostIdentity.deviceId)
-    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && isKnownMachine)) {
+    let wantedDeviceId = payload.hostIdentity.deviceId
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    let findOnlineAccountMachine: () -> AccountMachine? = {
+      guard !wantedDeviceId.isEmpty else { return nil }
+      return AccountService.shared.machines.first { machine in
+        machine.online
+          && machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wantedDeviceId
+      }
+    }
+    let currentAuth = AccountService.shared.currentPairingAuthorization
+    let matchedAccountMachine = currentAuth != nil ? findOnlineAccountMachine() : nil
+    let isAccountMachine = matchedAccountMachine != nil
+    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && (isKnownMachine || isAccountMachine))) {
       pendingPairingConfirmation = PendingPairingQrConfirmation(
         payload: payload,
         isFromDeepLink: isFromDeepLink,
         isKnownMachine: isKnownMachine,
+        accountMachine: matchedAccountMachine,
+        accountOwnerId: matchedAccountMachine != nil ? currentAuth?.ownerId : nil,
         untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
       )
       return
     }
     let directCandidates = payload.directCandidateHosts
+    qrRoutingGeneration &+= 1
+    let routingGeneration = qrRoutingGeneration
     Task { @MainActor in
       let reconnected = await syncService.reconnectUsingPairingQr(
         hostIdentity: payload.hostIdentity.deviceId,
@@ -687,11 +724,56 @@ private struct SettingsPairingSheetHost: ViewModifier {
         directCandidates: directCandidates,
         relayCandidates: trustedRelayCandidates
       )
+      guard qrRoutingGeneration == routingGeneration else { return }
       if reconnected {
         ADEHaptics.medium()
-      } else {
-        pinPreset.wrappedValue = .qr(payload)
+        return
       }
+      // If the scanned computer is already online on the signed-in DAEX account,
+      // adopt it directly (which supports Relay) instead of falling into the
+      // LAN/Tailscale-only PIN sheet. Unconfirmed external deep links must
+      // confirm the directory-verified machine before switching the connected Mac.
+      if let authorization = AccountService.shared.currentPairingAuthorization, !wantedDeviceId.isEmpty {
+        let matchingMachine: AccountMachine?
+        if let confirmedAccountMachine {
+          // Only adopt the exact confirmed directory machine under the same signed-in account.
+          let sameAccount = confirmedAccountOwnerId == nil || authorization.ownerId == confirmedAccountOwnerId
+          let sameDevice = confirmedAccountMachine.deviceId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == wantedDeviceId
+          matchingMachine = (sameAccount && sameDevice) ? confirmedAccountMachine : nil
+        } else {
+          var found = findOnlineAccountMachine()
+          if found == nil && (directCandidates.isEmpty || AccountService.shared.machines.isEmpty) {
+            await AccountService.shared.loadMachines(debounced: true)
+            guard qrRoutingGeneration == routingGeneration else { return }
+            found = findOnlineAccountMachine()
+          }
+          matchingMachine = found
+        }
+        if let matchingMachine {
+          if isFromDeepLink && confirmedAccountMachine == nil {
+            pendingPairingConfirmation = PendingPairingQrConfirmation(
+              payload: payload,
+              isFromDeepLink: true,
+              isKnownMachine: isKnownMachine,
+              accountMachine: matchingMachine,
+              accountOwnerId: authorization.ownerId,
+              untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
+            )
+            return
+          }
+          if await syncService.pairWithAccountMachine(matchingMachine, authorization: authorization) {
+            ADEHaptics.medium()
+            return
+          }
+          if syncService.lastAccountPairingWasSuperseded || qrRoutingGeneration != routingGeneration {
+            return
+          }
+        }
+      }
+      guard qrRoutingGeneration == routingGeneration else { return }
+      pinPreset.wrappedValue = .qr(payload)
     }
   }
 }
@@ -716,26 +798,42 @@ private struct PendingPairingQrConfirmation {
   let payload: PairingQrPayload
   let isFromDeepLink: Bool
   let isKnownMachine: Bool
+  let accountMachine: AccountMachine?
+  let accountOwnerId: String?
   let untrustedRelayHosts: [String]
+
+  private var isAccountMachine: Bool { accountMachine != nil }
+
+  /// Prefer the directory-verified machine name over the untrusted QR/link label.
+  private var displayMachineName: String {
+    accountMachine?.displayName ?? payload.hostIdentity.name
+  }
 
   var title: String {
     if !untrustedRelayHosts.isEmpty {
       return "Unverified relay in pairing code"
     }
-    return "Reconnect to \(payload.hostIdentity.name)?"
+    if isKnownMachine {
+      return "Reconnect to \(displayMachineName)?"
+    }
+    return "Connect to \(displayMachineName)?"
   }
 
   var confirmLabel: String {
     if isKnownMachine { return "Update routes & reconnect" }
+    if isAccountMachine { return "Connect" }
     return "Continue to PIN entry"
   }
 
   var message: String {
     if !untrustedRelayHosts.isEmpty {
       let hosts = untrustedRelayHosts.joined(separator: ", ")
-      return "This pairing code for \(payload.hostIdentity.name) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
+      return "This pairing code for \(displayMachineName) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
     }
-    return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
+    if isKnownMachine {
+      return "An external link asked to update connection addresses for your paired computer \(displayMachineName)."
+    }
+    return "An external link asked to switch this device to \(displayMachineName)."
   }
 }
 
@@ -957,7 +1055,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
       &connectionSnapshot,
       to: SettingsConnectionSnapshot(
         health: health,
-        connectionState: syncService.connectionState,
+        connectionState: syncService.presentedConnectionState,
         routeKind: health.transport.isConnected ? syncService.lastConnectedRouteKind : nil,
         hostDisplayName: subjectMachineName,
         connectAttemptHostName: health.transport == .connecting || health.transport == .unreachable
@@ -1114,7 +1212,7 @@ func settingsMachineRowErrorsRetiring<Failure>(
 
 // MARK: - Settings › Projects
 
-/// Synced account projects and where their checkouts live across computers.
+/// The account's projects, one list whatever computer holds them.
 /// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
 /// onto another machine, or change the main checkout used for new lanes.
 private struct SettingsProjectsPage: View {
@@ -1123,28 +1221,28 @@ private struct SettingsProjectsPage: View {
 
   private var projects: [AccountProject] {
     store.liveProjects.sorted { lhs, rhs in
-      lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+      lhs.shownName.localizedCaseInsensitiveCompare(rhs.shownName) == .orderedAscending
     }
   }
 
   var body: some View {
     ADESettingsPage(route: .projects) {
       if account.phase != .signedIn {
-        ADESettingsNotice(message: "Sign in to manage projects across your computers.", tone: .neutral)
+        ADESettingsNotice(message: "Sign in to see your projects.", tone: .neutral)
       } else if projects.isEmpty {
-        ADESettingsNotice(message: "No synced projects yet. Open a repository in \(Brand.name) on a computer to sync it.", tone: .neutral)
+        ADESettingsNotice(message: "No projects yet. Start one from Home.", tone: .neutral)
       } else {
-        ADESettingsSection("Synced repositories", symbol: "folder", tint: .teal) {
+        ADESettingsSection("Your projects", symbol: "folder", tint: .teal) {
           ADESettingsRows {
             ForEach(projects) { project in
               NavigationLink {
                 ProjectLocationScreen(projectId: project.id)
               } label: {
-                let machineCount = Set(project.copies.map(\.machineKey)).count
-                let subtitle = "\(project.owner)/\(project.name) · \(machineCount == 1 ? "1 computer" : "\(machineCount) computers")"
                 ADESettingsRow(
-                  title: project.name,
-                  hint: subtitle,
+                  title: project.shownName,
+                  hint: project.storageKind == "local"
+                    ? hubLocalPlaceLine(project, machines: account.machines)
+                    : project.addressLabel,
                   symbol: "folder",
                   tint: .teal
                 ) {

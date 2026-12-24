@@ -14,7 +14,6 @@ struct AndroidDeviceStatus: Codable, Equatable {
   /// Why this machine cannot run the emulator at all, in the host's words.
   /// Null when it can.
   var unavailable: String?
-  var sdkFound: Bool?
   /// The lane's AVD. Null when the lane has no Android device.
   var device: AndroidDeviceStatusDevice?
   var error: AndroidDeviceStatusError?
@@ -101,13 +100,16 @@ enum AndroidHingePose: String, CaseIterable {
   }
 }
 
+/// The least angle at which a foldable emulator surely shows its inner display.
+let androidLeastOpenAngle: Double = 70
+
 /// The hinge angle that mirrors the phone in the hand onto a foldable
-/// emulator. The inner display keeps it open no less than 70°, as the
-/// simulator's rule; the front screen shuts it (0°), which shows the
+/// emulator. The inner display keeps it open no less than
+/// `androidLeastOpenAngle`, as the simulator's rule; the front screen shuts it (0°), which shows the
 /// emulator's cover screen. Nil on a phone that does not fold.
 func androidFoldAngle(isInnerDisplay: Bool, hingeAngle: Double?, phoneFolds: Bool) -> Double? {
   guard phoneFolds else { return nil }
-  if isInnerDisplay { return min(180, max(70, (hingeAngle ?? 180).rounded())) }
+  if isInnerDisplay { return min(180, max(androidLeastOpenAngle, (hingeAngle ?? 180).rounded())) }
   return 0
 }
 
@@ -168,7 +170,8 @@ struct AndroidTouchEvent: Equatable {
   }
 
   /// The event for one phase of a finger at a device point.
-  init(phase: AppleTouchPhase, at point: CGPoint) {
+  init(phase: AppleTouchPhase, at point: CGPoint, pointerId: Int = 0) {
+    self.pointerId = pointerId
     switch phase {
     case .begin: action = .down
     case .move: action = .move
@@ -233,13 +236,16 @@ func androidDeviceStateLabel(_ state: String?) -> String {
   }
 }
 
-/// The host's error code for an `android.*` failure: the code the host sent
-/// apart from the sentence, else an `ANDROID_…:` prefix on the sentence.
-func androidErrorCode(_ error: Error) -> String? {
+/// The host's error code for an `android.*` failure.
+func androidErrorCode(_ error: Error) -> String? { syncErrorCode(error, prefix: "ANDROID_") }
+
+/// A host's error code of one family: the code it sent apart from the
+/// sentence, else the `PREFIX_…:` that leads the sentence.
+func syncErrorCode(_ error: Error, prefix: String) -> String? {
   let nsError = error as NSError
-  if let code = nsError.userInfo["ADEErrorCode"] as? String, code.hasPrefix("ANDROID_") { return code }
+  if let code = nsError.userInfo["ADEErrorCode"] as? String, code.hasPrefix(prefix) { return code }
   let message = nsError.localizedDescription
-  guard let range = message.range(of: "^ANDROID_[A-Z_]+(?=:)", options: .regularExpression) else { return nil }
+  guard let range = message.range(of: "^\(prefix)[A-Z_]+(?=:)", options: .regularExpression) else { return nil }
   return String(message[range])
 }
 

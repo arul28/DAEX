@@ -108,6 +108,11 @@ Thread.detachNewThread {
             guard let line = String(data: lineData, encoding: .utf8) else { continue }
 
             let parsed = SimHelperCommandParser.parse(line: line)
+            // A live hinge or finger never waits behind a command, or for a slot.
+            if case let .success(command) = parsed, command.isLiveInput {
+                runtime.submitLive(command)
+                continue
+            }
             if case .success(.quit) = parsed {
                 drained.wait()
                 Task {
@@ -117,13 +122,19 @@ Thread.detachNewThread {
                 return
             }
             let key = (try? parsed.get().udid)?.uppercased() ?? ""
+            let nonBlocking = (try? parsed.get().isNonBlockingObserver) ?? false
             slots.wait()
             drained.enter()
             let previous = tails[key]
-            tails[key] = Task {
+            let task = Task {
                 defer { slots.signal(); drained.leave() }
                 await previous?.value
                 _ = await runtime.handle(parsed)
+            }
+            // Read-only observers (`watch-frame`, `settle`) must not hold the
+            // per-device queue so subsequent taps/scrolls/resets run immediately.
+            if !nonBlocking {
+                tails[key] = task
             }
             if tails.count > 64 {
                 drained.wait()

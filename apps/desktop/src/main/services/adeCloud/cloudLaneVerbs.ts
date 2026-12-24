@@ -16,9 +16,10 @@ import {
   type CloudLaneWithoutComputer,
   type CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
-import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { buildDeeplink, looksLikeAdeDeeplink, parseDeeplink } from "../../../shared/deeplinks";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { describeCloudMachineSize, cloudCatalogOf } from "../../../shared/adeCloud";
@@ -103,6 +104,8 @@ const MACHINE_CHAT_PAGES = 20;
 const STALE_MS = 7 * 24 * 60 * 60_000;
 /** A server move's states once it is over. */
 const MOVE_ENDED: ReadonlySet<string> = new Set(["done", "failed", "cancelled"]);
+/** What a saved copy with no lane has in place of a lane's id: a branch, or a lane's staged version. */
+const LANELESS_WORK_ID = /^(?:branch|staged):[0-9a-f]{32}$/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Where the person does it in ADE, when the caller has no chat to ask in. */
 const PERSON_PLACE = `Do it in ${BRAND.NAME}: the lane's row in Work or Lanes, or Settings › ${BRAND.CLOUD_NAME}. Or ask for it in a ${BRAND.NAME} chat, where ${BRAND.NAME} can ask you.`;
@@ -259,8 +262,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chat.laneId) continue;
       chatsOf.set(chat.laneId, [...(chatsOf.get(chat.laneId) ?? []), chat]);
     }
-    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once.
-    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).map((chat) => chat.chatId)).size;
+    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once. A subagent's transcript is part of its chat.
+    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).filter((chat) => !isNativeSubagentCopy(chat)).map((chat) => chat.chatId)).size;
     const entries = new Map<string, CloudLaneEntry>();
     const keysOf = (laneId: string, extra: Array<string | null | undefined>): string[] => {
       const keys = [...extra, ...(chatsOf.get(laneId) ?? []).map((chat) => chat.machineKey), newestBackup.get(laneId)?.machineKey];
@@ -342,19 +345,23 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /** One lane by its id, name, branch or a lane link; a name two lanes share is refused with their ids. */
   const resolveLane = async (selector: string | null, options: { write?: boolean } = {}): Promise<{ lane: CloudLaneEntry; chatRows: CloudSavedChatRow[]; keptIds: Set<string>; creditScale: number }> => {
-    if (!selector) throw new Error("Name the lane: its name, id, branch or link (ade cloud lanes).");
+    if (!selector) throw new AdeExpectedError("Name the lane: its name, id, branch or link (ade cloud lanes).", "user");
     const read = await readLanes();
     // An id is the whole selector or a lane link's lane: a name that holds an id is still a name.
     const link = looksLikeAdeDeeplink(selector) ? parseDeeplink(selector) : null;
-    if (link && !(link.ok && link.target.kind === "lane")) throw new Error(`That link names no lane. Pass the lane's name, id or branch (ade cloud lanes).`);
+    if (link && !(link.ok && link.target.kind === "lane")) throw new AdeExpectedError(`That link names no lane. Pass the lane's name, id or branch (ade cloud lanes).`, "user");
     const id = link?.ok && link.target.kind === "lane" ? link.target.laneId.toLowerCase() : UUID.test(selector) ? selector.toLowerCase() : null;
     const wanted = selector.toLowerCase().replace(/^origin\//, "");
     const matches = id
       ? read.lanes.filter((lane) => lane.laneId.toLowerCase() === id)
       : read.lanes.filter((lane) => lane.name.toLowerCase() === wanted || (lane.branch ?? "").toLowerCase() === wanted);
-    if (!matches.length) throw new Error(`No ${BRAND.CLOUD_NAME} lane is called "${selector}". ade cloud lanes lists them.`);
+    if (!matches.length) {
+      const message = `No ${BRAND.CLOUD_NAME} lane is called "${selector}". ade cloud lanes lists them.`;
+      if (read.failed.has("kept") || read.failed.has("chats")) throw new Error(message);
+      throw new AdeExpectedError(message, "user");
+    }
     if (matches.length > 1) {
-      throw new Error(`"${selector}" names ${matches.length} lanes: ${matches.map((lane) => `${lane.name} (${lane.laneId}, ${lane.state.replace("_", " ")})`).join(", ")}. Pass the id.`);
+      throw new AdeExpectedError(`"${selector}" names ${matches.length} lanes: ${matches.map((lane) => `${lane.name} (${lane.laneId}, ${lane.state.replace("_", " ")})`).join(", ")}. Pass the id.`, "user");
     }
     // A list with a part unread can hide a second lane of that name: a change needs the id.
     if (options.write && !id && (read.failed.has("kept") || read.failed.has("chats"))) {
@@ -385,7 +392,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     if (!machineKey) {
       const { chats } = await readChats();
       const found = chats.find((chat) => chat.chatId === chatId);
-      if (!found) throw new Error(`${BRAND.CLOUD_NAME} has no saved chat ${chatId} among your newest ${CHAT_PAGES * CHAT_PAGE}. Pass --machine-key, or see ade cloud chats.`);
+      if (!found) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved chat ${chatId} among your newest ${CHAT_PAGES * CHAT_PAGE}. Pass --machine-key, or see ade cloud chats.`, "user");
       return found;
     }
     // A machine key: that computer's chats only, so an older chat is found too.
@@ -398,20 +405,23 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       cursor = listed.nextCursor;
       if (!cursor) break;
     }
-    throw new Error(`${BRAND.CLOUD_NAME} has no saved chat ${chatId} from that computer. See ade cloud chats --machine-key ${machineKey}.`);
+    throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved chat ${chatId} from that computer. See ade cloud chats --machine-key ${machineKey}.`, "user");
   };
 
   /** A lane's branch from the Git summary a computer of it saved at rest, when nothing else names it. */
-  const savedBranchOf = async (lane: CloudLaneEntry): Promise<string | null> => {
+  const savedBranchOf = async (lane: CloudLaneEntry, required = false): Promise<string | null> => {
     const api = deps.api();
     if (!api) return null;
+    let readFailure: unknown;
     for (const machineKey of lane.machineKeys) {
       const branch = (await api.gitSummary(machineKey, lane.laneId).catch((error: unknown) => {
+        readFailure = error;
         logger.warn?.("cloud.lane_git_summary_read_failed", { error: getErrorMessage(error) });
         return null;
       }))?.branch?.trim();
       if (branch) return branch;
     }
+    if (required && readFailure) throw readFailure;
     return null;
   };
 
@@ -439,12 +449,12 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       return null;
     });
     const moving = (moves ?? []).some((move) => !MOVE_ENDED.has(move.state) && (move.sourceInstanceId === instanceId || move.targetInstanceId === instanceId));
-    if (moving) throw new Error(`${laneName} is moving to a new computer. Wait for the move to finish, or cancel it (ade cloud jobs), then try again.`);
+    if (moving) throw new AdeExpectedError(`${laneName} is moving to a new computer. Wait for the move to finish, or cancel it (ade cloud jobs), then try again.`, "user");
   };
 
   const requireApi = (): CloudApiClient => {
     const api = deps.api();
-    if (!api) throw new Error(`This ${BRAND.NAME} isn't signed in to your ${BRAND.NAME} account.`);
+    if (!api) throw new AdeExpectedError(`This ${BRAND.NAME} isn't signed in to your ${BRAND.NAME} account.`, "user");
     return api;
   };
 
@@ -507,7 +517,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const seen = new Set<string>();
       const chats = chatRows
         // Newest first, so a chat saved under two keys shows its newest copy.
-        .filter((chat) => chat.laneId === lane.laneId && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
+        .filter((chat) => chat.laneId === lane.laneId && !isNativeSubagentCopy(chat) && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
         .map((chat) => ({ chatId: chat.chatId, machineKey: chat.machineKey, title: chat.title, provider: chat.provider, model: chat.model, updatedAt: iso(chat.updatedAt) }));
       // Pricing v3's credit scale rides along, so a terminal shows the computer's rate in credits as the app does.
       return { lane: { ...lane, branch: lane.branch ?? await savedBranchOf(lane) }, chats, creditScale };
@@ -524,7 +534,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async lane_delete(rawArgs?: unknown) {
       const args = record(rawArgs);
       const approval = readApproval(args);
-      if (args.keepChats === true) throw new Error(LANE_DELETE_KEEP_CHATS_GONE);
+      if (args.keepChats === true) throw new AdeExpectedError(LANE_DELETE_KEEP_CHATS_GONE, "user");
       const { lane, keptIds } = await resolveLane(text(args, "lane"), { write: true });
       const account = deps.account();
       if (!lane.computer) {
@@ -574,7 +584,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       }
       const instanceId = lane.computer.instanceId;
       const instance = await account.readInstance(instanceId);
-      if (!instance) throw new Error(`${lane.name}'s computer is already gone. ade cloud lanes shows it again in a moment.`);
+      if (!instance) throw new AdeExpectedError(`${lane.name}'s computer is already gone. ade cloud lanes shows it again in a moment.`, "user");
       await refuseWhileMoving(lane.name, instanceId);
       // The work check runs only for the card a person sees: it may wake an
       // asleep computer that saved nothing, which uses hours.
@@ -617,7 +627,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if ((work as CloudLaneWorkState | null)?.checkedBy === "backups") {
         const now = await account.readInstance(instanceId);
         if (now && (now.status === "running" || now.backups?.saved !== true)) {
-          throw new Error(`${lane.name}'s computer started while you decided, so its work may have changed. Run the delete again to see it.`);
+          throw new AdeExpectedError(`${lane.name}'s computer started while you decided, so its work may have changed. Run the delete again to see it.`, "user");
         }
       }
       return await shownInChat(approval, { running: `Deleting ${lane.name}…`, done: `Deleted ${lane.name}`, failed: `Couldn't delete ${lane.name}` }, async () => {
@@ -641,7 +651,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const args = record(rawArgs);
       const approval = readApproval(args);
       const { lane } = await resolveLane(text(args, "lane"), { write: true });
-      if (!lane.computer) throw new Error(`${lane.name} has no computer to free. Its next message makes a new one.`);
+      if (!lane.computer) throw new AdeExpectedError(`${lane.name} has no computer to free. Its next message makes a new one.`, "user");
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const metadata = (await deps.account().readInstance(lane.computer.instanceId))?.metadata ?? {};
       await refuseWhileMoving(lane.name, lane.computer.instanceId);
@@ -667,13 +677,13 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async lane_start(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { lane } = await resolveLane(text(args, "lane"), { write: true });
-      if (lane.computer) throw new Error(`${lane.name} is on a computer already (${lane.state}). Send it a message, or ade cloud wake ${lane.computer.name ?? lane.computer.instanceId}.`);
-      const branch = lane.branch ?? await savedBranchOf(lane);
-      if (!branch) throw new Error(`${BRAND.NAME} never learned ${lane.name}'s branch. Start a new lane on ${BRAND.CLOUD_NAME} instead.`);
+      if (lane.computer) throw new AdeExpectedError(`${lane.name} is on a computer already (${lane.state}). Send it a message, or ade cloud wake ${lane.computer.name ?? lane.computer.instanceId}.`, "user");
+      const branch = lane.branch ?? await savedBranchOf(lane, true);
+      if (!branch) throw new AdeExpectedError(`${BRAND.NAME} never learned ${lane.name}'s branch. Start a new lane on ${BRAND.CLOUD_NAME} instead.`, "user");
       const here = normalizeGitRemoteIdentity(deps.projectOriginUrl());
       // The lane's own repository decides: this folder's never stands in for an unknown one.
-      if (!lane.projectOrigin) throw new Error(`${BRAND.NAME} doesn't know which repository ${lane.name} is from. Start a new lane on ${BRAND.CLOUD_NAME} in that project instead.`);
-      if (!sameRepositoryHere(here, normalizeGitRemoteIdentity(lane.projectOrigin))) throw new Error(`${lane.name} is a lane of ${lane.projectOrigin}. Run this in a folder of that project.`);
+      if (!lane.projectOrigin) throw new AdeExpectedError(`${BRAND.NAME} doesn't know which repository ${lane.name} is from. Start a new lane on ${BRAND.CLOUD_NAME} in that project instead.`, "user");
+      if (!sameRepositoryHere(here, normalizeGitRemoteIdentity(lane.projectOrigin))) throw new AdeExpectedError(`${lane.name} is a lane of ${lane.projectOrigin}. Run this in a folder of that project.`, "user");
       const size = text(args, "size");
       return await deps.laneLaunch({
         approval: args.approval,
@@ -694,7 +704,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     /** Stops the idle cleanup's delete of a lane's computer: no wake, no hours (`ade cloud lanes keep`). */
     async lane_keep(rawArgs?: unknown) {
       const { lane } = await resolveLane(text(record(rawArgs), "lane"), { write: true });
-      if (!lane.computer) throw new Error(`${lane.name}'s computer was already deleted. Its next message makes a new one.`);
+      if (!lane.computer) throw new AdeExpectedError(`${lane.name}'s computer was already deleted. Its next message makes a new one.`, "user");
       await deps.account().keepComputer({ instanceId: lane.computer.instanceId });
       return { kept: true, message: `${BRAND.NAME} keeps ${lane.name}'s computer. The idle clock starts again.` };
     },
@@ -713,24 +723,32 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       return { lane: { laneId: lane.laneId, name: lane.name }, summary: null };
     },
 
-    /** Deletes one saved chat from ADE Cloud (`ade cloud chats delete`). */
+    /**
+     * Deletes one chat from ADE Cloud (`ade cloud chats delete`). While its
+     * computer exists the chat leaves every list now, and the computer deletes
+     * its own at its next wake (or right away when it is on), as a normal
+     * delete: nothing wakes. With the computer gone, the saved copy goes for good.
+     */
     async saved_chat_delete(rawArgs?: unknown) {
       const args = record(rawArgs);
       const chatId = text(args, "chatId");
-      if (!chatId) throw new Error("Pass the chat id (ade cloud chats).");
+      if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
-      if (chat.computer?.state === "exists") throw new Error("This chat's computer still runs it. Delete the chat there, or delete the lane (ade cloud lanes delete).");
+      const onComputer = chat.computer?.state === "exists";
       const approval = readApproval(args);
-      const what = `the saved chat "${chat.title ?? chat.chatId}"`;
+      const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
       await deps.approve(approval, {
         action: "delete",
         title: `Delete ${what}`,
-        body: `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
+        body: onComputer
+          ? "Its subagents are deleted too. The chat can come back from Recently deleted on its computer for 30 days."
+          : `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
         confirm: "Delete chat",
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
-        await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
+        if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
+        else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
         return { deleted: true, chatId: chat.chatId };
       });
     },
@@ -747,21 +765,21 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async session_read(rawArgs?: unknown) {
       const args = record(rawArgs);
       const sessionId = text(args, "sessionId");
-      if (!sessionId) throw new Error("Pass the session id (ade cloud sessions).");
+      if (!sessionId) throw new AdeExpectedError("Pass the session id (ade cloud sessions).", "user");
       const api = requireApi();
       const machineKey = text(args, "machineKey") ?? await sessionMachineKey(api, sessionId);
       const copy = machineKey ? await api.savedSession(machineKey, sessionId) : null;
-      if (!copy) throw new Error(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId}${machineKey ? "" : " among your newest copies; pass --machine-key"}. ade cloud sessions lists them.`);
+      if (!copy) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId}${machineKey ? "" : " among your newest copies; pass --machine-key"}. ade cloud sessions lists them.`, "user");
       return copy;
     },
 
     async session_delete(rawArgs?: unknown) {
       const args = record(rawArgs);
       const sessionId = text(args, "sessionId");
-      if (!sessionId) throw new Error("Pass the session id (ade cloud sessions).");
+      if (!sessionId) throw new AdeExpectedError("Pass the session id (ade cloud sessions).", "user");
       const api = requireApi();
       const machineKey = text(args, "machineKey") ?? await sessionMachineKey(api, sessionId);
-      if (!machineKey) throw new Error(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId} among your newest copies. Pass --machine-key, or see ade cloud sessions.`);
+      if (!machineKey) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved copy of session ${sessionId} among your newest copies. Pass --machine-key, or see ade cloud sessions.`, "user");
       const approval = readApproval(args);
       await deps.approve(approval, {
         action: "delete",
@@ -787,12 +805,12 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     /** Deletes a lane's saved work for good (`ade cloud backups forget <lane id>`). The server refuses it while the lane's computer still has the work. */
     async backup_forget(rawArgs?: unknown) {
       const args = record(rawArgs);
-      const laneId = UUID.exec(text(args, "laneId") ?? "")?.[0]?.toLowerCase() ?? null;
-      if (!laneId) throw new Error("Pass the lane id (ade cloud backups).");
+      const laneId = [UUID, LANELESS_WORK_ID].map((id) => id.exec(text(args, "laneId") ?? "")?.[0]).find(Boolean)?.toLowerCase() ?? null;
+      if (!laneId) throw new AdeExpectedError("Pass the lane id (ade cloud backups).", "user");
       const api = requireApi();
       const machineKey = text(args, "machineKey");
       const backups = (await api.laneBackups(laneId, null)).filter((backup) => !machineKey || sameMachineKey(backup.machineKey, machineKey));
-      if (!backups.length) throw new Error(`${BRAND.CLOUD_NAME} has no saved work for that lane.`);
+      if (!backups.length) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} has no saved work for that lane.`, "user");
       const commits = Math.max(...backups.map((backup) => backup.commits));
       const files = Math.max(...backups.map((backup) => backup.files));
       const approval = readApproval(args);
@@ -821,7 +839,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async snapshot_delete(rawArgs?: unknown) {
       const args = record(rawArgs);
       const snapshotId = text(args, "snapshotId");
-      if (!snapshotId) throw new Error("Pass the snapshot id (daex cloud snapshots).");
+      if (!snapshotId) throw new AdeExpectedError("Pass the snapshot id (daex cloud snapshots).", "user");
       const api = requireApi();
       const approval = readApproval(args);
       const what = `warm snapshot "${snapshotId}"`;
@@ -855,7 +873,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async job_cancel(rawArgs?: unknown) {
       const args = record(rawArgs);
       const jobId = text(args, "jobId");
-      if (!jobId) throw new Error("Pass the job id (ade cloud jobs).");
+      if (!jobId) throw new AdeExpectedError("Pass the job id (ade cloud jobs).", "user");
       const api = requireApi();
       const jobs = await actions.jobs_list();
       const launch = jobs.launches.find((entry) => entry.launchId === jobId);
@@ -863,7 +881,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const copy = jobs.copies.find((entry) => entry.copyId === jobId);
       if (!launch && !move && !copy) {
         if (jobs.unread.length) throw new Error(`${BRAND.NAME} couldn't read all of ${BRAND.CLOUD_NAME}'s jobs (${jobs.unread.join("; ")}). Try again in a moment.`);
-        throw new Error(`${BRAND.CLOUD_NAME} runs no job ${jobId} now. ade cloud jobs lists them.`);
+        throw new AdeExpectedError(`${BRAND.CLOUD_NAME} runs no job ${jobId} now. ade cloud jobs lists them.`, "user");
       }
       const what = launch ? `the launch of "${launch.laneName ?? "a lane"}"` : move ? `the move of "${move.sourceName}"` : `the copy of "${copy!.sourceName}"`;
       const approval = readApproval(args);
@@ -877,7 +895,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(approval, { running: `Cancelling ${what}…`, done: `Cancelled ${what}`, failed: `Couldn't cancel ${what}` }, async (): Promise<unknown> => {
-        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse });
+        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse, computerId: launch.instanceId });
         if (move) return await api.cancelMove(jobId);
         return await api.cancelCopy(jobId);
       });
@@ -887,7 +905,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
     async project_overview(rawArgs?: unknown) {
       const raw = text(record(rawArgs), "origin") ?? deps.projectOriginUrl();
       const origin = raw ? normalizeGitRemoteIdentity(raw) ?? raw : null;
-      if (!origin) throw new Error("Name the project: --origin github.com/<owner>/<repo>, or run this in a folder of it.");
+      if (!origin) throw new AdeExpectedError("Name the project: --origin github.com/<owner>/<repo>, or run this in a folder of it.", "user");
       const overview = await requireApi().projectOverview(origin);
       if (!overview) throw new Error(`${BRAND.NAME}'s server is too old to show a project's overview.`);
       return overview;

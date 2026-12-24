@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { createLaneService } from "../lanes/laneService";
 import { parseNameStatusRecords, runGit } from "../git/git";
 import { readHeadShaViaFs, readRefIdentityViaFs } from "../git/gitHeadFs";
-import { parseNumstatRecordsZ, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
+import { gitStatusRecordsZ, normalizeNativeRelative, parseNumstatRecordsZ, PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { BranchDiffChanges, DiffChanges, DiffLineStats, DiffMode, FileDiff, FileChange, FilePatch } from "../../../shared/types";
 import { isAdeDirName } from "../../../shared/adeDirNames";
@@ -66,36 +67,13 @@ function parseStatusColumnKind(column: string): FileChange["kind"] | null {
   return null;
 }
 
-function stripGitStatusPath(raw: string): string {
-  // Handles rename format: "old -> new"
-  const idx = raw.indexOf("->");
-  if (idx >= 0) return raw.slice(idx + 2).trim();
-  return raw.trim();
-}
-
 function parsePorcelainStatusZ(stdout: string): DiffChanges {
   const unstaged: FileChange[] = [];
   const staged: FileChange[] = [];
-  const records = stdout.split("\0").filter(Boolean);
 
-  for (let i = 0; i < records.length; i++) {
-    const record = records[i] ?? "";
-    if (record.length < 3) continue;
-    const x = record[0] ?? " ";
-    const y = record[1] ?? " ";
-    const code = `${x}${y}`;
-    const p = stripGitStatusPath(record.slice(3));
-    if (!p) continue;
-
-    let oldPath: string | undefined;
-    if (x === "R" || x === "C" || y === "R" || y === "C") {
-      const previous = records[i + 1];
-      if (previous) {
-        oldPath = previous;
-        i += 1;
-      }
-    }
-
+  for (const { code, path: p, oldPath } of gitStatusRecordsZ(stdout)) {
+    const x = code[0] ?? " ";
+    const y = code[1] ?? " ";
     if (code === "??") {
       unstaged.push({ path: p, kind: "untracked" });
       continue;
@@ -170,6 +148,11 @@ function detectBinary(buf: Buffer): boolean {
   return buf.includes(0);
 }
 
+function decodeTruncatedText(prefix: Buffer): string {
+  // A decoder holds back an incomplete final character but preserves a real U+FFFD.
+  return new StringDecoder("utf8").write(prefix);
+}
+
 function readTextFileSafe(absPath: string, maxBytes: number): {
   exists: boolean;
   text: string;
@@ -187,8 +170,8 @@ function readTextFileSafe(absPath: string, maxBytes: number): {
       const buf = Buffer.alloc(toRead);
       fs.readSync(fd, buf, 0, buf.length, 0);
       if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
-      const text = buf.toString("utf8");
       const isTruncated = size > maxBytes;
+      const text = isTruncated ? decodeTruncatedText(buf) : buf.toString("utf8");
       return { exists: true, text: isTruncated ? appendDiffTruncationNotice(text) : text, isTruncated, size };
     } finally {
       fs.closeSync(fd);
@@ -210,12 +193,12 @@ type GitShowTextResult = {
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
-function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
+export function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
   if (detectBinary(buf)) return { exists: true, text: "", isBinary: true };
   if (buf.length > maxBytes) {
     return {
       exists: true,
-      text: appendDiffTruncationNotice(buf.subarray(0, maxBytes).toString("utf8")),
+      text: appendDiffTruncationNotice(decodeTruncatedText(buf.subarray(0, maxBytes))),
       isTruncated: true,
       size: buf.length,
     };
@@ -223,13 +206,14 @@ function formatBlobBytes(buf: Buffer, maxBytes: number): GitShowTextResult {
   return { exists: true, text: buf.toString("utf8"), size: buf.length };
 }
 
-async function gitShowText(
+export async function gitShowText(
   cwd: string,
   spec: string,
   maxBytes: number
 ): Promise<GitShowTextResult> {
   const res = await runGit(["show", spec], {
     cwd,
+    rawStdout: true,
     timeoutMs: 10_000,
     maxOutputBytes: maxBytes + 64 * 1024
   });
@@ -238,7 +222,7 @@ async function gitShowText(
       && /does not exist|exists on disk, but not in|invalid object name/i.test(res.stderr);
     return { exists: false, text: "", ...(confirmedMissing ? {} : { failed: true }) };
   }
-  return formatBlobBytes(Buffer.from(res.stdout, "utf8"), maxBytes);
+  return formatBlobBytes(res.stdoutBuffer ?? Buffer.from(res.stdout, "utf8"), maxBytes);
 }
 
 /**
@@ -249,7 +233,7 @@ async function gitShowText(
  * back to `gitShowText` for oversized blobs, non-blob objects (submodules/trees),
  * specs containing newlines, or unexpected output.
  */
-async function gitShowTwoTexts(
+export async function gitShowTwoTexts(
   cwd: string,
   spec1: string,
   spec2: string,
@@ -307,20 +291,27 @@ async function gitShowTwoTexts(
   return [first, second];
 }
 
-function parsePatchSummary(patch: string, fallbackPath: string): Pick<FilePatch, "oldPath" | "path" | "status" | "isBinary" | "additions" | "deletions"> {
-  let currentPath = fallbackPath;
-  let oldPath: string | undefined;
+function parsePatchSummary(patch: string, gitPath: string, renameSource?: string | null): Pick<FilePatch, "oldPath" | "path" | "status" | "isBinary" | "additions" | "deletions"> {
+  let inHunk = false;
   let status: FileChange["kind"] = "modified";
   let additions = 0;
   let deletions = 0;
   let isBinary = false;
 
   for (const line of patch.split("\n")) {
-    if (line.startsWith("rename from ")) {
-      oldPath = line.slice("rename from ".length).trim();
-      status = "renamed";
-    } else if (line.startsWith("rename to ")) {
-      currentPath = line.slice("rename to ".length).trim() || currentPath;
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+    } else if (line.startsWith("@@@")) {
+      // An unresolved merge has one prefix column per parent. There is no
+      // single before/after count to report for this combined patch.
+      return { path: gitPath, status, isBinary };
+    } else if (line.startsWith("@@ ")) {
+      inHunk = true;
+    } else if (inHunk) {
+      // Content can itself start with ++ or -- and look like a file header.
+      if (line.startsWith("+")) additions += 1;
+      if (line.startsWith("-")) deletions += 1;
+    } else if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
       status = "renamed";
     } else if (line.startsWith("new file mode ")) {
       status = "added";
@@ -328,22 +319,14 @@ function parsePatchSummary(patch: string, fallbackPath: string): Pick<FilePatch,
       status = "deleted";
     } else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
       isBinary = true;
-    } else if (line.startsWith("+++ b/")) {
-      const next = line.slice("+++ b/".length).trim();
-      if (next && next !== "/dev/null") currentPath = next;
-    } else if (line.startsWith("--- a/")) {
-      const prev = line.slice("--- a/".length).trim();
-      if (prev && prev !== "/dev/null") oldPath = prev;
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      additions += 1;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      deletions += 1;
     }
   }
 
+  // Git can quote and escape both patch headers. The request and the
+  // NUL-delimited rename map already have the exact names.
   return {
-    path: currentPath,
-    ...(oldPath && oldPath !== currentPath ? { oldPath } : {}),
+    path: gitPath,
+    ...(renameSource && status === "renamed" ? { oldPath: renameSource } : {}),
     status,
     isBinary,
     additions,
@@ -370,9 +353,9 @@ function readCommitCompareRef(compareRef: string | undefined): string {
 
 /**
  * A lane-sharing guest's read (`refuseIgnored`): refuses a file under `.ade/`
- * (ADE's own state), a file git ignores (`.env`, keys), and a link that
- * resolves to either. Both the path as asked and the path it resolves to are
- * checked. When git cannot answer, the read is refused.
+ * / `.daex/` (ADE's own state), `.git/`, a file git ignores (`.env`, keys),
+ * and a link that resolves to any of them. Both the path as asked and the path
+ * it resolves to are checked. When git cannot answer, the read is refused.
  */
 async function assertSharedDiffPath(worktreePath: string, filePath: string, gitPath: string): Promise<void> {
   const refuse = (): never => {
@@ -380,9 +363,16 @@ async function assertSharedDiffPath(worktreePath: string, filePath: string, gitP
   };
   const asked = filePath.replace(/\\/g, "/").split("/").filter((segment) => segment !== "" && segment !== ".").join("/");
   const candidates = [...new Set([asked, gitPath].filter(Boolean))];
-  if (candidates.some((rel) => isAdeDirName(rel.split("/")[0] ?? ""))) refuse();
+  if (
+    candidates.some((rel) => {
+      const segments = rel.replace(/\\/g, "/").split("/");
+      return isAdeDirName(segments[0] ?? "") || segments.some((seg) => seg.toLowerCase() === ".git");
+    })
+  ) {
+    refuse();
+  }
   // Exit 0: at least one path is ignored. Exit 1: none is. Anything else: no answer.
-  const res = await runGit(["check-ignore", "--quiet", "--", ...candidates], { cwd: worktreePath, timeoutMs: 10_000 });
+  const res = await runGit(["check-ignore", "--quiet", "--no-index", "--", ...candidates], { cwd: worktreePath, timeoutMs: 10_000 });
   if (res.exitCode !== 1) refuse();
 }
 
@@ -447,11 +437,11 @@ function nameStatusFileChanges(stdout: string): FileChange[] {
 
 export function createDiffService({ laneService }: { laneService: ReturnType<typeof createLaneService> }) {
   const resolveGitFilePathCached = (worktreePath: string, filePath: string): { absPath: string; gitPath: string } => {
-    if (!filePath.trim()) throw new Error("File path is required");
+    if (!filePath) throw new Error("File path is required");
     if (filePath.includes("\0")) throw new Error("File path contains an invalid null byte");
     const root = fs.realpathSync(worktreePath);
     const absPath = resolvePathWithinRoot(root, filePath, { allowMissing: true });
-    const gitPath = path.relative(root, absPath).replace(/\\/g, "/");
+    const gitPath = normalizeNativeRelative(path.relative(root, absPath));
     if (!gitPath || gitPath.startsWith("../") || gitPath === "..") {
       throw new Error(PATH_ESCAPES_ROOT_MESSAGE);
     }
@@ -815,7 +805,8 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         const [head, idx] = await gitShowTwoTexts(
           worktreePath,
           `HEAD:${gitPath}`,
-          `:${gitPath}`,
+          // An explicit index stage keeps a filename like "0:foo" distinct from "foo".
+          `:0:${gitPath}`,
           MAX_DIFF_SIDE_TEXT_BYTES,
         );
         const isBinary = Boolean(head.isBinary || idx.isBinary);
@@ -833,18 +824,14 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         const target = compareTo ?? "worktree";
 
         if (target === "parent") {
-          const parentRef = await getCommitParentRef(worktreePath, ref);
-          const [parentSide, commitSide] = parentRef
-            ? await gitShowTwoTexts(
-                worktreePath,
-                `${parentRef}:${gitPath}`,
-                `${ref}:${gitPath}`,
-                MAX_DIFF_SIDE_TEXT_BYTES,
-              )
-            : [
-                { exists: false, text: "", size: undefined, isTruncated: undefined, isBinary: false },
-                await gitShowText(worktreePath, `${ref}:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES),
-              ];
+          // Ask cat-file for the first parent in the same batch. A root
+          // commit's ^1 returns "missing", just like a newly added file.
+          const [parentSide, commitSide] = await gitShowTwoTexts(
+            worktreePath,
+            `${ref}^1:${gitPath}`,
+            `${ref}:${gitPath}`,
+            MAX_DIFF_SIDE_TEXT_BYTES,
+          );
           const isBinary = Boolean(parentSide.isBinary || commitSide.isBinary);
           return {
             path: gitPath,
@@ -869,7 +856,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
       }
 
       // Unstaged: index -> working tree
-      const idx = await gitShowText(worktreePath, `:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES);
+      const idx = await gitShowText(worktreePath, `:0:${gitPath}`, MAX_DIFF_SIDE_TEXT_BYTES);
       const wt = readTextFileSafe(absPath, MAX_DIFF_SIDE_TEXT_BYTES);
       const idxText = await blobTextAsCheckedOut(worktreePath, gitPath, idx.text, wt.text);
       const isBinary = Boolean(idx.isBinary || wt.isBinary);
@@ -931,7 +918,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         const oldPath = resolvedRenames?.get(gitPath) ?? null;
         const renameFlag = resolvedRenames && !oldPath ? "--no-renames" : "--find-renames";
         const res = await runGit(
-          ["diff", "--no-ext-diff", "--no-textconv", "--no-color", renameFlag, "--patch", mergeBase, headRef, "--", ...(oldPath ? [oldPath] : []), gitPath],
+          ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", renameFlag, "--patch", mergeBase, headRef, "--", ...(oldPath ? [oldPath] : []), gitPath],
           { cwd: worktreePath, timeoutMs: 20_000, maxOutputBytes: MAX_DIFF_PATCH_BYTES },
         );
         if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "git diff failed");
@@ -940,7 +927,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
           patch: res.stdout,
           size: Buffer.byteLength(res.stdout, "utf8"),
           isTruncated: res.stdoutTruncated || undefined,
-          ...parsePatchSummary(res.stdout, gitPath)
+          ...parsePatchSummary(res.stdout, gitPath, oldPath)
         };
         if (immutableKey && resolvedRenames) {
           putLru(branchFilePatchCache, immutableKey, result, BRANCH_FILE_CONTENT_CACHE_MAX);
@@ -965,7 +952,7 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
         args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--patch", "--", gitPath];
       }
 
-      const res = await runGit(args, {
+      const res = await runGit(["--literal-pathspecs", ...args], {
         cwd: worktreePath,
         timeoutMs: 12_000,
         maxOutputBytes: MAX_DIFF_PATCH_BYTES

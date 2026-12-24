@@ -1,4 +1,6 @@
 import { goneTargetMachineKey } from "../machines/goneTargets";
+import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCallRouter";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -9,6 +11,7 @@ import {
   LOCAL_RUNTIME_IPC_ACTION_REGISTRY_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_PROJECT_COMPLETION_TIMEOUT_MS,
+  LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS,
   LOCAL_RUNTIME_SYNC_STATUS_IPC_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
   CURSOR_LOGIN_IPC_TIMEOUT_MS,
@@ -23,6 +26,7 @@ import {
   ANDROID_EMULATOR_LIFECYCLE_TIMEOUT_MS,
   AI_STATUS_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+  T3_HISTORY_CALL_TIMEOUT_MS,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { REMOTE_RUNTIME_EVENT_SETUP_IPC_TIMEOUT_MS } from "../remoteRuntime/remoteEventSetup";
 import { REMOTE_RUNTIME_SYNC_IPC_TIMEOUT_MS } from "../remoteRuntime/pairedRuntimeRoutes";
@@ -269,22 +273,45 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     || channel === IPC.accountStartDeviceLogin
     || channel === IPC.accountPollDeviceLogin
     || channel === IPC.remoteRuntimeGetLocalPairingInfo
+    || channel === IPC.cloudListExternalApprovals
+    || channel === IPC.cloudRespondExternalApproval
   ) return LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS;
-  // Scout (`bots.call` / `bots.adoptChat`) routes either to this computer's
-  // brain (`callSync` — needs cold-start + 30 s sync headroom), a connected
-  // remote machine (retryable action budget), or a resting DAEX Cloud scout
-  // whose home must wake and pair first (`REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS`).
+  // `accountListMachines` refreshes the account access token (bounded 12 s) and
+  // queries the account directory (with 401 retry), which after sleep/wake can
+  // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
+  if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+  // Scout (`bots.call` / `bots.adoptChat`) routes directly to the scout's home
+  // without registering a project: never pad it with the 4.5-minute project
+  // setup budget. Size each IPC timer monotonically above connect + inner RPC
+  // timeout (with room for one remote reconnect retry), keeping the 12-minute
+  // bootstrap budget only for cloud calls that may wake or provision a VM.
   if (channel === IPC.botsCall) {
+    const request = args[0];
+    const method = isRecord(request) && typeof request.method === "string" ? request.method.trim() : "";
     const target = args[1];
     const isCloudHome = isRecord(target)
       && typeof target.cloudInstanceId === "string"
       && target.cloudInstanceId.trim().length > 0;
-    return isCloudHome
-      ? REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS
-      : Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+    const rpcTimeoutMs = botsCallRpcTimeoutMs(method, isRecord(request) ? request.args : undefined);
+    if (rpcTimeoutMs >= REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS) {
+      return rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS;
+    }
+    const retryHeadroomMs = Math.min(rpcTimeoutMs, 60_000);
+    if (isCloudHome) {
+      return BOTS_CALL_NON_WAKING_METHODS.has(method)
+        ? Math.max(REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS, rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS)
+        : REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS;
+    }
+    return Math.max(
+      LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS + rpcTimeoutMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+      rpcTimeoutMs + retryHeadroomMs + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+    );
   }
   if (channel === IPC.botsAdoptChat) {
-    return Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+    return Math.max(
+      LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS + BOTS_CALL_WRITE_TIMEOUT_MS + LOCAL_RUNTIME_IPC_COMPLETION_HEADROOM_MS,
+      REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS,
+    );
   }
   if (channel === IPC.localRuntimeListActionRegistry) return LOCAL_RUNTIME_IPC_ACTION_REGISTRY_TIMEOUT_MS;
   if (channel === IPC.localRuntimeStreamEvents) return LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS;
@@ -402,6 +429,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.cloudSavedChatsDelete:
     case IPC.cloudSavedChatsDeleteLane:
     case IPC.cloudSavedChatsSettle:
+    case IPC.cloudSavedChatsEdit:
       return CLOUD_SAVED_CHATS_IPC_TIMEOUT_MS;
     case IPC.builtInBrowserSavedLogins:
     case IPC.builtInBrowserFillSavedLogin:
@@ -633,6 +661,21 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 75_000;
     case IPC.appListOnboardingProjectChats:
       return 40_000;
+    // A voice call's start waits up to 35 s for Google, and its usage report
+    // retries for up to 32 s (`daexVoiceMainService.ts`). An IPC that gives up
+    // first leaves a paid session nobody hangs up.
+    case IPC.voiceMintSession:
+    case IPC.voiceReportUsage:
+      return 45_000;
+    case IPC.appT3Fork:
+      return localRuntimeCallIpcTimeoutMs(T3_HISTORY_CALL_TIMEOUT_MS);
+    // The database read is bounded at 30 s. The preferences file waits on a
+    // native dialog, like the choosers below.
+    case IPC.appT3Import: {
+      const action = (args[0] as { action?: unknown } | undefined)?.action;
+      if (action === "savePreferences" || action === "pickPreferences") return 10 * 60_000;
+      return 40_000;
+    }
     case IPC.archiveRestore:
       return localRuntimeActionIpcTimeoutMs("archive", "restore");
     case IPC.archiveDelete:
@@ -675,6 +718,7 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.iosSimulatorRotate:
     case IPC.iosSimulatorTypeText:
     case IPC.iosSimulatorDrag:
+    case IPC.iosSimulatorTouch:
     case IPC.iosSimulatorSwipe:
     case IPC.appControlLaunch:
     case IPC.appControlLaunchInTerminal:

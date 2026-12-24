@@ -25,12 +25,15 @@ export function CloudTierChangeDialog({
   laneName,
   onClose,
   initialMode = "size",
+  sameKindOnly = false,
 }: {
   instanceId: string;
   laneName: string;
   onClose: () => void;
   /** "disk" (Grow disk): the disk at the size it has, with the sizes a link away. */
   initialMode?: CloudSizeDialogMode;
+  /** A scout's computer (`CloudTierChangeCard`). */
+  sameKindOnly?: boolean;
 }) {
   // Grow disk opens on the disk; its "Pick a bigger size" turns the dialog into the size change (one mode, owned here).
   const [mode, setMode] = useState<CloudSizeDialogMode>(initialMode);
@@ -89,6 +92,7 @@ export function CloudTierChangeDialog({
           pickable
           headless
           diskOnly={mode === "disk"}
+          sameKindOnly={sameKindOnly}
           onShowSizes={() => setMode("size")}
           onStarted={onClose}
           onNotNow={onClose}

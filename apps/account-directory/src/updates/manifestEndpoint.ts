@@ -23,6 +23,7 @@ import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRout
 import {
   accountHashFor,
   accountOverReportLimit,
+  getLayerRolloutPercent,
   machineHashFor,
   parseHealthReportBody,
   recordHealthReport,
@@ -122,11 +123,25 @@ export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { rin
  * (`upstreamFeedCache.ts`). The kept copy is public data only: callers check
  * revocations, halts and the account's ring on every read.
  */
-function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
+function readUpstream(url: string, db: D1Database, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
   const fetchUpstream = options.fetchUpstream ?? fetchUpstreamOnce;
   const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
-  if (cache) return cache.read(url, fetchUpstream, options.onFailure);
+  if (cache) return cache.read(url, fetchUpstream, options.onFailure, db);
   return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
+}
+
+/**
+ * A status no kept copy covers goes to the host's failure report. A 429 this
+ * colo already reported in the last hour is only a log line: GitHub is busy,
+ * the caller is told when to come back, and one report says so.
+ */
+function reportUpstreamStatus(
+  options: UpdatesRequestOptions,
+  event: string,
+  upstream: Extract<UpstreamFeedRead, { kind: "answer" }>,
+  meta: { appId: string; track: UpdateTrack; filename: string },
+): void {
+  reportUpdatesFailure(upstream.rateLimitReported ? undefined : options.onFailure, event, { ...meta, code: `http_${upstream.status}` });
 }
 
 /** A rate-limited (or resting) feed with no kept copy: busy, with when to come back. */
@@ -172,22 +187,24 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
 }
 
 /**
- * The ring pin's layer offer, served ONLY to an account explicitly assigned
- * to a non-default ring whose own pin answered (never `default`, a fallback
- * to `default`, signed-out callers or the upstream feed). Halts and
+ * The answering ring pin's layer offer: an account's own named-ring pin, or
+ * the `default` pin (an unassigned account, or a named ring that falls back
+ * to `default` for this platform). The upstream feed never has one. Halts and
  * revocations already ended resolution before `kind: "ring"`; a revocation of
- * the offered layer version itself suppresses the offer too.
+ * the offered layer version itself suppresses the offer too. A `default` pin's
+ * offer is further gated per account by `servedLayerOffer`.
  */
-export function ringLayerOffer(
+function ringLayerOffer(
   resolution: RingResolution,
   platform: string,
   onFailure?: UpdatesRequestOptions["onFailure"],
 ): LayerOffer | null {
   if (resolution.kind !== "ring") return null;
-  if (resolution.requestedRing === DEFAULT_RING_NAME) return null;
-  if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
-  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
-    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+  const { row } = resolution;
+  const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
+  if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
+  const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
+    const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;
@@ -195,6 +212,38 @@ export function ringLayerOffer(
     matchAnyPlatform: platform === ALL_PLATFORMS,
   });
   return revoked ? null : offer;
+}
+
+/**
+ * Stable bucket 0..99 for one account's place in a track's fast-layer
+ * rollout: the first 4 bytes (big-endian) of SHA-256 over
+ * `<appId>:<track>:layer-rollout:<userId>`, mod 100. An account is in the
+ * rollout when `bucket < percent`, so raising the percentage only adds accounts.
+ */
+async function layerRolloutBucket(appId: string, track: UpdateTrack, userId: string): Promise<number> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${appId}:${track}:layer-rollout:${userId}`));
+  return new DataView(digest).getUint32(0, false) % 100;
+}
+
+/**
+ * The layer offer this caller is served: none when signed out; an account's
+ * own named-ring pin's offer as is; a `default` pin's offer (direct or by
+ * fallback) only when the account's bucket is under the track's
+ * `layerRolloutPercent` (default 100 on beta, 0 on stable).
+ */
+async function servedLayerOffer(
+  db: D1Database,
+  resolution: RingResolution,
+  args: { appId: string; platform: string; userId: string | null; onFailure?: UpdatesRequestOptions["onFailure"] },
+): Promise<LayerOffer | null> {
+  if (!args.userId) return null;
+  const offer = ringLayerOffer(resolution, args.platform, args.onFailure);
+  if (!offer || resolution.kind !== "ring" || resolution.row.ring_name !== DEFAULT_RING_NAME) return offer;
+  const { track } = resolution.row;
+  const percent = await getLayerRolloutPercent(db, args.appId, track);
+  if (percent <= 0) return null;
+  if (percent >= 100) return offer;
+  return (await layerRolloutBucket(args.appId, track, args.userId)) < percent ? offer : null;
 }
 
 function feedBaseHeaders(args: {
@@ -356,7 +405,7 @@ async function handleFeedRequest(
   if (!upstreamUrl) {
     return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
   }
-  const upstream = await readUpstream(upstreamUrl, options);
+  const upstream = await readUpstream(upstreamUrl, env.DB, options);
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
   }
@@ -374,7 +423,7 @@ async function handleFeedRequest(
     return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
   }
   if (upstream.status < 200 || upstream.status >= 300) {
-    reportUpdatesFailure(options.onFailure, "updates.upstream_feed_status", { appId, track, filename, code: `http_${upstream.status}` });
+    reportUpstreamStatus(options, "updates.upstream_feed_status", upstream, { appId, track, filename });
     // A rate limit is busy, never a gateway error; anything else is a real upstream fault.
     return withNoStoreCorsHeaders(
       upstream.status === 429
@@ -579,16 +628,18 @@ async function handleManifestRequest(
       manifestYml: resolution.row.manifest_yml,
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
-      layerOffer: auth.authenticated ? ringLayerOffer(resolution, platform, options.onFailure) : null,
+      layerOffer: await servedLayerOffer(env.DB, resolution, {
+        appId, platform, userId: auth.authenticated ? auth.userId : null, onFailure: options.onFailure,
+      }),
     });
   }
 
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
-  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
+  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, env.DB, options) : null;
   if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
     if (upstream?.kind === "answer" && upstream.status !== 404) {
-      reportUpdatesFailure(options.onFailure, "updates.upstream_manifest_status", { appId, track, filename: spec.filename, code: `http_${upstream.status}` });
+      reportUpstreamStatus(options, "updates.upstream_manifest_status", upstream, { appId, track, filename: spec.filename });
     }
     return buildManifest({});
   }
@@ -709,8 +760,13 @@ async function handlePolicyRequest(
       matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
-    const stableTarget = summarizeTrackTarget(stableResolution, ringLayerOffer(stableResolution, platform, options.onFailure));
-    const betaTarget = summarizeTrackTarget(betaResolution, ringLayerOffer(betaResolution, platform, options.onFailure));
+    const offerArgs = { appId, platform, userId: auth.userId, onFailure: options.onFailure };
+    const [stableOffer, betaOffer] = await Promise.all([
+      servedLayerOffer(env.DB, stableResolution, offerArgs),
+      servedLayerOffer(env.DB, betaResolution, offerArgs),
+    ]);
+    const stableTarget = summarizeTrackTarget(stableResolution, stableOffer);
+    const betaTarget = summarizeTrackTarget(betaResolution, betaOffer);
     const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
 
     const response: UpdatePolicyResponse = {

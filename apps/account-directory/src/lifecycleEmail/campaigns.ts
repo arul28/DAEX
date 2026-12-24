@@ -27,7 +27,7 @@
  *   and push notices cover them; the owner decided against email for them.
  */
 
-import { SITE_URL } from "../cloud/email";
+import { SITE_URL, type EmailRow } from "../emailFrame";
 import { uuidFromSeed } from "../sinkUtils";
 import type { LifecycleCategory } from "./categories";
 import type { LifecycleEmailContent, LifecycleLetterContent } from "./render";
@@ -125,14 +125,15 @@ const idempotencyFor = (prefix: string, campaign: LifecycleCampaignId) => async 
   `${prefix}/${await uuidFromSeed(`ade-lifecycle-email-v1:${campaign}:${userId}:${occurrence}`)}`;
 
 const utcHour = (ms: number): number => new Date(ms).getUTCHours();
-const dayLabel = (ms: number): string => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+const dayLabel = (ms: number): string => new Date(ms).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }).replace(" ", "\u00A0");
 
 /**
  * The Free plan's cloud computer, said truthfully (Pricing v3, `plans.ts`,
  * `freePlanGithub.ts`): it runs on the plan's monthly credits, which need a
  * linked GitHub account at least 30 days old, or on ads where DAEX shows them.
  */
-const FREE_PLAN_NOTE = "On the Free plan, a cloud computer runs on your free monthly credits (they need a linked GitHub account at least 30 days old), or with ads in the countries where DAEX shows them.";
+const CREDITS_NOTE = "Monthly credits need a GitHub account 30+\u00A0days\u00A0old. Newer? Add a card (not\u00A0charged).";
+const FREE_PLAN_NOTE = `On the Free plan it runs on your monthly credits, or with ads in the countries where DAEX shows them. ${CREDITS_NOTE}`;
 
 // ---------------------------------------------------------------------------
 // winback: one email, to the owner's list of accounts that went quiet.
@@ -161,12 +162,12 @@ const WINBACK_UTM = "winback_2026_12";
  * at most 2 cloud computers (`computerLimit`). Recheck this copy when any of
  * those change.
  */
-const WINBACK_OFFER = [
-  "Unlimited free time on Linux cloud computers, with sponsored cards.",
-  "Free iPhone Simulator minutes every month on a DAEX Cloud iPhone.",
-  "Cloud Macs with Xcode for Apple builds, by the minute on the same free credits.",
+const WINBACK_OFFER: EmailRow[] = [
+  { title: "Linux computers", detail: "Unlimited, with sponsored cards" },
+  { title: "iPhone Simulator", detail: "Free minutes every month" },
+  { title: "Macs with Xcode", detail: "By the minute, on free credits" },
 ];
-const WINBACK_OFFER_NOTE = "Free plan: up to 2 cloud computers. Free Linux time with sponsored cards is in the US, Canada, the UK and Australia; elsewhere it uses your monthly credits. Monthly credits need a GitHub account 30+\u00A0days\u00A0old. Newer? Add a card (not charged).";
+const WINBACK_OFFER_NOTE = `Free plan: up to 2 cloud computers. Sponsored cards run in the US, Canada, the UK and Australia; elsewhere Linux uses monthly credits. ${CREDITS_NOTE}`;
 
 const winback: LifecycleCampaign = {
   id: "winback",
@@ -182,15 +183,11 @@ const winback: LifecycleCampaign = {
       kind: "send",
       content: {
         subject: "Your free cloud computer is ready",
-        heading: firstName ? `${firstName}, your free cloud computer is ready` : "Your free cloud computer is ready",
-        intro: "Start an agent and close your laptop.",
-        paragraphs: [
-          "Your DAEX account comes with DAEX Cloud. Start an agent on a cloud computer and it keeps working after you close your laptop. Check in from your phone or any browser to see what it did, answer its questions, or send the next task.",
-          "What your free account includes:",
-        ],
-        bullets: WINBACK_OFFER,
-        primary: { label: "Start an agent in your browser", url: campaignUrl(WEB_APP, WINBACK_UTM) },
-        secondary: { label: "Open DAEX on your computer", url: campaignUrl(`${SITE_URL}/`, WINBACK_UTM) },
+        heading: [firstName ? `${firstName}, your free` : "Your free", "cloud computer is ready"],
+        line: "Close your laptop. Your agent keeps working.",
+        art: "linux",
+        primary: { label: "Start an agent", url: campaignUrl(WEB_APP, WINBACK_UTM) },
+        rows: WINBACK_OFFER,
         note: WINBACK_OFFER_NOTE,
         footer: "You have a DAEX account and haven’t used DAEX in a few weeks. This is a one-time email.",
       },
@@ -361,7 +358,7 @@ const CONNECT_GITHUB_URL = campaignUrl(`${WEB_APP}?cloudPlan=free`, NO_GITHUB_DA
  */
 const missingGithubSql = (alias: string): string => `(
   exists (select 1 from cloud_accounts a where a.user_id = ${alias}.user_id and a.free_github_hold = 'no_github'
-    and a.plan <> 'paid' and a.free_refused_at is null and a.deleted_at is null)
+    and a.plan <> 'paid' and coalesce(a.comp_plan, '') not in ('plus', 'pro', 'max') and a.free_refused_at is null and a.deleted_at is null)
   and not exists (select 1 from cloud_blocks b where b.user_id = ${alias}.user_id)
   and not exists (select 1 from github_app_grants g where g.user_id = ${alias}.user_id and g.state = 'active')
   and not exists (select 1 from cloud_free_github_claims gc where gc.user_id = ${alias}.user_id))`;
@@ -374,11 +371,10 @@ export function noGithubDay1Letter(firstName: string | null, signedUpAtMs: numbe
     preheader: "One step left before your free cloud computer.",
     paragraphs: [
       greeting(firstName),
-      "Your DAEX account comes with free DAEX Cloud credits every month. They start once you connect a GitHub account that is at least 30 days old.",
-      `Connect GitHub here:\n${CONNECT_GITHUB_URL}`,
-      "Then pick a repo and start an agent. It runs on a cloud computer and keeps working after you close your laptop.",
-      "If anything gets in the way, reply to this email.",
+      "Your account comes with free DAEX Cloud credits every month. They start once you connect a GitHub account that is at least 30 days old.",
     ],
+    action: { label: "Connect GitHub", url: CONNECT_GITHUB_URL },
+    closing: ["Stuck? Just reply to this email."],
     signature: FOUNDER_SIGNATURE,
     footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
   };
@@ -396,6 +392,9 @@ const noGithubDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_github_day1", `${missingGithubSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName, githubLinked }) {
+    if (await db.prepare("select 1 from cloud_settings where key = 'free_github_gate' and value = 'open'").first()) {
+      return { kind: "skip", reason: "github_settled" };
+    }
     const state = await day1State(db, "no_github_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
@@ -414,13 +413,14 @@ export function noComputerDay1Letter(firstName: string | null, signedUpAtMs: num
   return {
     kind: "letter",
     subject: "Try DAEX without installing anything",
-    preheader: "A free cloud computer in your browser, one click.",
+    preheader: "A free cloud computer in your browser.",
     paragraphs: [
       greeting(firstName),
-      `Saw you signed up for DAEX yesterday. If you want to try it without setting anything up, you can start a free cloud computer in your browser in one click:\n${campaignUrl(WEB_APP, NO_COMPUTER_DAY1_UTM)}`,
-      `Or install the desktop app for Mac, Windows or Linux:\n${campaignUrl(`${SITE_URL}/`, NO_COMPUTER_DAY1_UTM)}`,
-      "Then open a repo, pick an agent and ask it something. If anything gets in the way, reply to this email.",
+      "Saw you signed up for DAEX yesterday. You can try it on a free cloud computer, right in your browser.",
     ],
+    action: { label: "Start in your browser", url: campaignUrl(WEB_APP, NO_COMPUTER_DAY1_UTM) },
+    secondary: { label: "Or download the desktop app", url: campaignUrl(`${SITE_URL}/`, NO_COMPUTER_DAY1_UTM) },
+    closing: ["Stuck? Just reply to this email."],
     signature: FOUNDER_SIGNATURE,
     footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
   };
@@ -454,25 +454,19 @@ const NO_CHAT_DAY1_UTM = "no_chat_day1";
  * One signed in on a computer of its own gets the desktop letter (no web link); the rest get the browser one.
  */
 export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number, hasOwnComputer = false): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
-  const replyLine = "If anything felt clunky or broke, just reply here. I read every reply.";
   return {
     kind: "letter",
     subject: "Did you get a chance to try DAEX?",
     preheader: "Pick a repo and ask an agent something small.",
-    paragraphs: hasOwnComputer
-      ? [
-          greeting(firstName),
-          "Saw you got DAEX set up on your computer yesterday, just checking in.",
-          "If you haven't tried a prompt yet, open DAEX, pick a repo, and ask an agent to explain or fix something small. No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
-          replyLine,
-        ]
-      : [
-          greeting(firstName),
-          "Saw you set up DAEX yesterday, just checking in.",
-          `If you haven't sent a prompt yet, open DAEX in your browser, pick a repo, and ask an agent to explain or fix something small:\n${campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM)}`,
-          "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
-          replyLine,
-        ],
+    paragraphs: [
+      greeting(firstName),
+      `Saw you set up DAEX yesterday. Open it${hasOwnComputer ? "" : " in your browser"}, pick a repo and ask an agent to explain or fix something small.`,
+    ],
+    action: hasOwnComputer ? undefined : { label: "Open DAEX", url: campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM) },
+    closing: [
+      "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
+      "If something broke, reply here. I read every reply.",
+    ],
     signature: FOUNDER_SIGNATURE,
     footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
   };
@@ -543,13 +537,10 @@ const noComputerDay3: LifecycleCampaign = {
       kind: "send",
       content: {
         subject: "Start your free cloud computer",
-        heading: firstName ? `${firstName}, start your free cloud computer` : "Start your free cloud computer",
-        intro: "No install needed. Your agents run on DAEX Cloud.",
-        paragraphs: [
-          "You signed up for DAEX a few days ago and haven’t connected a computer yet. The quickest way in is a DAEX Cloud computer: open DAEX in your browser, pick a repo and an agent you use, and ask it something.",
-          "It keeps working when you close the tab, and you can check in from your phone.",
-        ],
-        primary: { label: "Start your free cloud computer", url: campaignUrl(WEB_APP, NO_COMPUTER_UTM) },
+        heading: [firstName ? `${firstName}, start your` : "Start your", "free cloud computer"],
+        line: "Open DAEX in your browser. Nothing to install.",
+        art: "linux",
+        primary: { label: "Start a cloud computer", url: campaignUrl(WEB_APP, NO_COMPUTER_UTM) },
         note: FREE_PLAN_NOTE,
         footer: `You signed up for DAEX on ${dayLabel(row.signed_up_at)}. This is a one-time email.`,
       },
@@ -564,7 +555,7 @@ const noComputerDay3: LifecycleCampaign = {
 // background brain sends one). Gap: turns, agent work and pull requests made
 // on a person's own computer never reach the account server (PostHog only),
 // so the digest shows what the server has: DAEX Cloud hours, DAEX Cloud chats
-// with activity, computers signed in that week, and lanes with a pull request.
+// with activity, and lanes with a pull request.
 
 const DIGEST_UTM = "weekly_digest";
 /** A failed try runs again within the same Monday's window (a day later, the week has moved on). */
@@ -614,28 +605,24 @@ const weeklyDigest: LifecycleCampaign = {
       select
         (select coalesce(sum(metered_ms), 0) from cloud_computer_days where user_id = ? and day >= ? and day < ?) as metered_ms,
         (select count(*) from cloud_chat_copies where user_id = ? and last_activity_at >= ? and last_activity_at < ?) as chats,
-        (select count(*) from machines where user_id = ? and last_seen_at >= ?) as computers,
         (select count(*) from account_lane_index where user_id = ? and pr_number is not null) as pr_lanes
-    `).bind(userId, utcDay(week.startMs), utcDay(week.endMs), userId, week.startMs, week.endMs, userId, week.startMs, userId)
-      .first<{ metered_ms: number; chats: number; computers: number; pr_lanes: number }>();
+    `).bind(userId, utcDay(week.startMs), utcDay(week.endMs), userId, week.startMs, week.endMs, userId)
+      .first<{ metered_ms: number; chats: number; pr_lanes: number }>();
     const hours = Math.round(((row?.metered_ms ?? 0) / 3_600_000) * 10) / 10;
     if (!row || (hours === 0 && row.chats === 0)) return { kind: "skip", reason: "no_activity" };
-    const facts = [
-      { label: "Hours on DAEX Cloud computers", value: hours.toLocaleString("en-US") },
-      { label: "DAEX Cloud chats with activity", value: String(row.chats) },
-      { label: "Your computers running DAEX", value: String(row.computers) },
-      { label: "Lanes with a pull request", value: String(row.pr_lanes) },
-    ].filter((fact) => fact.value !== "0");
+    const facts: EmailRow[] = [
+      { title: "Cloud computer hours", detail: hours.toLocaleString("en-US") },
+      { title: "Cloud chats", detail: String(row.chats) },
+      { title: "Lanes with a pull request", detail: String(row.pr_lanes) },
+    ].filter((fact) => fact.detail !== "0");
     return {
       kind: "send",
       content: {
         subject: "Your week on DAEX Cloud",
-        heading: "Your week in DAEX",
-        intro: `From ${dayLabel(week.startMs)} to ${dayLabel(week.endMs - DAY_MS)}.`,
-        paragraphs: ["Here is what ran on your account last week."],
-        facts,
+        heading: ["Your week", "on DAEX Cloud"],
+        line: `${dayLabel(week.startMs)} to ${dayLabel(week.endMs - DAY_MS)}`,
+        rows: facts,
         primary: { label: "Open DAEX", url: campaignUrl(WEB_APP, DIGEST_UTM) },
-        note: "Start the next task before you log off. Your DAEX Cloud computer keeps working while you’re away.",
         footer: "A weekly summary, sent only for weeks you use DAEX Cloud.",
       },
     };
@@ -676,14 +663,14 @@ const firstSuccessNextStep: LifecycleCampaign = {
       kind: "send",
       content: {
         subject: "Two things to try next in DAEX",
-        heading: firstName ? `Nice first chat, ${firstName}` : "Nice first chat",
-        intro: "Two ways to get more out of DAEX.",
-        paragraphs: ["Your first agent chat on DAEX Cloud is done. Here is what to try next:"],
-        bullets: [
-          "Run two agents at once. Start each one in its own lane and they work side by side without touching each other’s files.",
-          "Check in from your phone or any browser. Your DAEX Cloud chats keep running, so you can read the reply and send the next task from anywhere.",
-        ],
+        preheader: "Run two agents at once, and check in from your phone.",
+        heading: [firstName ? `Nice first chat, ${firstName}` : "Nice first chat", "Two things to try next"],
+        art: "phone",
         primary: { label: "Open DAEX", url: campaignUrl(WEB_APP, FIRST_SUCCESS_UTM) },
+        rows: [
+          { title: "Run two agents at once", detail: "Each in its own lane" },
+          { title: "Check in from your phone", detail: "Cloud chats keep running" },
+        ],
         footer: "You started your first DAEX Cloud chat recently. This is a one-time tip.",
       },
     };
@@ -704,20 +691,20 @@ const firstSuccessNextStep: LifecycleCampaign = {
 /**
  * What shipped, in words a returning person reads: the owner adds a line when
  * something worth coming back for ships. Only what is live for everyone.
- * `day` is the day it became live for everyone. The email keeps the first 4
+ * `day` is the day it became live for everyone. The email keeps the first 3
  * lines in list order that are newer than the reader's last visit. So the
  * highlights come first (the cloud Mac and the DAEX Cloud iPhone, owner,
  * 2026-12-01), and the other lines follow, newest first. The two highlights
  * must stay true with `WINBACK_OFFER`.
  */
-export const WHATS_NEW: ReadonlyArray<{ day: string; text: string }> = [
-  { day: "2026-11-29", text: "Cloud Macs with Xcode for Apple builds, by the minute on your monthly credits." },
-  { day: "2026-11-26", text: "A DAEX Cloud iPhone: run an iPhone Simulator in the cloud, by the minute on your monthly credits." },
-  { day: "2026-11-30", text: "The cloud computer size you picked last is the default for the next one." },
-  { day: "2026-11-29", text: "Rename a project, rename its folder or move it, from the project menu." },
-  { day: "2026-11-29", text: "DAEX Free Models: models you can use at no cost on any plan in the United States and Canada, paid for by ads, once you turn them on." },
-  { day: "2026-11-28", text: "When a provider ships a newer version of your model, the chat suggests it." },
-  { day: "2026-11-28", text: "Agents close banners and popups before they take screenshots for proof." },
+export const WHATS_NEW: ReadonlyArray<EmailRow & { day: string }> = [
+  { day: "2026-11-29", title: "Cloud Macs with Xcode", detail: "By the minute, on monthly credits" },
+  { day: "2026-11-26", title: "DAEX Cloud iPhone", detail: "A simulator, on monthly credits" },
+  { day: "2026-11-30", title: "Computer size", detail: "Your last pick is the default" },
+  { day: "2026-11-29", title: "Project menu", detail: "Rename a project or move its folder" },
+  { day: "2026-11-29", title: "DAEX Free Models", detail: "Free with ads in the US and Canada" },
+  { day: "2026-11-28", title: "Newer models", detail: "Chats suggest them when they ship" },
+  { day: "2026-11-28", title: "Cleaner proof", detail: "Agents close popups first" },
 ];
 
 const WHATS_NEW_UTM = "winback_whats_new";
@@ -746,21 +733,19 @@ const winbackWhatsNew: LifecycleCampaign = {
       .all<{ user_id: string; stretch: string }>();
     return results.map((row) => ({ userId: row.user_id, occurrence: row.stretch }));
   },
-  async prepare({ firstName, occurrence }) {
+  async prepare({ occurrence }) {
     // `occurrence` is the day of the last sign of DAEX: list what shipped after it.
-    const news = WHATS_NEW.filter((entry) => entry.day > occurrence).slice(0, 4).map((entry) => entry.text);
+    const news = WHATS_NEW.filter((entry) => entry.day > occurrence).slice(0, 3).map(({ title, detail }) => ({ title, detail }));
     if (!news.length) return { kind: "skip", reason: "no_news" };
     return {
       kind: "send",
       content: {
         subject: "What’s new in DAEX since your last visit",
-        heading: firstName ? `${firstName}, here’s what’s new in DAEX` : "Here’s what’s new in DAEX",
-        intro: "A few things changed since you last opened DAEX.",
-        paragraphs: [],
-        bullets: news,
+        preheader: news.map((entry) => entry.title).join(", "),
+        heading: ["New in DAEX", "since your last visit"],
+        art: "mac",
         primary: { label: "Open DAEX", url: campaignUrl(WEB_APP, WHATS_NEW_UTM) },
-        secondary: { label: "Open DAEX on your computer", url: campaignUrl(`${SITE_URL}/`, WHATS_NEW_UTM) },
-        note: "Start an agent on DAEX Cloud and it keeps working after you close your laptop.",
+        rows: news,
         footer: "You have a DAEX account and haven’t used DAEX in a while. You get this at most once each time you’re away.",
       },
     };

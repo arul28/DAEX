@@ -34,7 +34,7 @@ export function copyInviteLink(code: string): void {
 /** What "Open in DAEX" opens (`CLOUD_INVITE_DEEPLINK_BASE`): the app fills the code in Settings › Account. */
 export const inviteAppLink = (code: string): string => `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://invite/${code}`;
 
-/** What every plan includes, the free one too: "Unlimited Small computers". */
+/** What every plan includes, the free one too: "Unlimited Small Linux hours". */
 export const FREE_OFFER = CLOUD_SMALL_UNLIMITED_SHORT;
 /** What an invite adds for both people: hours (or credits) for the computers bigger than Small. */
 const INVITE_REWARD_HOURS = INVITE_RULES.rewardHours;
@@ -46,7 +46,7 @@ export function inviteRewardLine(view: PricingView): string {
   return `${view.inviteCredits} extra cloud ${view.inviteCredits === 1 ? UNIT.one : UNIT.many} for ${view.spenders}`;
 }
 
-/** "Unlimited Small computers come free", true for the visitor's prices: under Pricing v3, on paid plans (and on Free with ads where there are ads). */
+/** "Unlimited Small Linux hours come free", true for the visitor's prices: under Pricing v3, on paid plans (and on Free with ads where there are ads). */
 export function freeOfferLine(view: PricingView, where = ""): string {
   if (!view.v3 || view.freeSmallFree) return `${FREE_OFFER}${where} come free.`;
   return `${FREE_OFFER}${where} come free on paid plans${view.ads ? ", and on Free with ads" : ""}.`;

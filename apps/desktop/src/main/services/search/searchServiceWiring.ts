@@ -10,7 +10,8 @@ import type { GitBranchSummary, GitCommitSummary } from "../../../shared/types/g
 import type { PrSummary } from "../../../shared/types/prs";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import type { Logger } from "../logging/logger";
-import { createSearchService, type SearchService } from "./searchService";
+import { searchFileWorkspace } from "./searchLanes";
+import { createSearchService, type SearchService, type SearchServiceDeps } from "./searchService";
 
 /**
  * Host-level assembly for the universal search service, shared by the desktop
@@ -27,10 +28,13 @@ import { createSearchService, type SearchService } from "./searchService";
  */
 
 export type ProjectSearchServiceArgs = {
+  /** This computer and project, for result chat links (`SearchServiceDeps.linkOwnership`). */
+  linkOwnership?: SearchServiceDeps["linkOwnership"];
   cacheDir: string;
   transcriptsDir: string;
   chatTranscriptsDir: string;
   logger: Logger;
+  automations?: SearchServiceDeps["automations"];
   sessionService: {
     list: (args: { limit: number | null }) => TerminalSessionSummary[];
     get: (sessionId: string) => TerminalSessionSummary | null;
@@ -82,7 +86,7 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
   const resolvePrimaryLaneId = async (): Promise<string | null> => {
     try {
       const lanes = await laneService.list({ includeArchived: false, includeStatus: false });
-      return lanes.find((lane) => lane.laneType === "primary")?.id ?? lanes[0]?.id ?? null;
+      return searchFileWorkspace(lanes)?.id ?? null;
     } catch {
       return null;
     }
@@ -94,6 +98,8 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
     chatTranscriptsDir: args.chatTranscriptsDir,
     logger: args.logger,
     repoSlug: args.repoSlug,
+    linkOwnership: args.linkOwnership,
+    automations: args.automations,
     sessions: {
       list: async () => sessionService.list({ limit: null }),
       get: async (sessionId) => sessionService.get(sessionId)

@@ -20,7 +20,7 @@ enum PrFlatPreviewData {
   ) -> GitHubPrListItem {
     GitHubPrListItem(
       id: "gh-\(number)", scope: "repo", repoOwner: "ada-l", repoName: "ADE", githubPrNumber: number,
-      githubUrl: "https://github.com/arul28/ADE/pull/\(number)", title: title, state: state, isDraft: draft,
+      githubUrl: "https://github.com/ada-l/ADE/pull/\(number)", title: title, state: state, isDraft: draft,
       baseBranch: "main", headBranch: head, author: author, createdAt: iso(ago + 2 * day), updatedAt: iso(ago),
       linkedPrId: nil, linkedGroupId: nil, linkedLaneId: laneId ?? lane.map { "lane-\($0)" }, linkedLaneName: lane,
       adeKind: nil, workflowDisplayState: nil, cleanupState: nil, labels: [], isBot: isBot, commentCount: 4,
@@ -141,7 +141,7 @@ enum PrFlatPreviewData {
   static func pr(state: String = "merged") -> PullRequestListItem {
     PullRequestListItem(
       id: "pr-1367", laneId: "", laneName: nil, projectId: "ade", repoOwner: "ada-l", repoName: "ADE", githubPrNumber: 1367,
-      githubUrl: "https://github.com/arul28/ADE/pull/1367", title: "Cross-machine lane links for the PR list", state: state,
+      githubUrl: "https://github.com/ada-l/ADE/pull/1367", title: "Cross-machine lane links for the PR list", state: state,
       baseBranch: "main", headBranch: "ade/cross-machine-to-phone", checksStatus: "failing", reviewStatus: "approved",
       additions: 5_147, deletions: 3_099, lastSyncedAt: nil, createdAt: iso(12 * day), updatedAt: iso(3 * hour),
       adeKind: nil, linkedGroupId: nil, linkedGroupType: nil, linkedGroupName: nil, linkedGroupPosition: nil, linkedGroupCount: 0,
@@ -219,6 +219,7 @@ extension PrFlatPreviewData {
     return PrDuoDetailModel(
       title: pr.title,
       number: pr.githubPrNumber,
+      repository: "\(pr.repoOwner)/\(pr.repoName)",
       state: state,
       author: "ada-l",
       description: cleaned.body,
@@ -278,6 +279,7 @@ struct PrsListPreviewHost: View {
   var rateLimitNotice: String? = nil
   @State private var category = PrGitHubCategory.merged
   @State private var search = ""
+  @State private var showExample = false
   @StateObject private var drawer = ActivityDrawerModel()
 
   var body: some View {
@@ -313,6 +315,11 @@ struct PrsListPreviewHost: View {
       .safeAreaInset(edge: .top, spacing: 0) {
         PrListHeaderBar(
           searchText: $search,
+          openLink: { owner, repo, number in
+            let example = PrFlatPreviewData.pr()
+            showExample = owner.lowercased() == example.repoOwner.lowercased()
+              && repo.lowercased() == example.repoName.lowercased() && number == example.githubPrNumber
+          },
           prompt: "Search PRs",
           filterActive: false,
           canCreate: true,
@@ -330,6 +337,7 @@ struct PrsListPreviewHost: View {
           .pickerStyle(.segmented)
         }
       }
+      .sheet(isPresented: $showExample) { PrDetailPreviewHost(tab: .overview) }
       .navigationTitle("")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -405,7 +413,7 @@ struct PrDetailPreviewHost: View {
 struct PrDiffPreviewHost: View {
   var body: some View {
     NavigationStack {
-      PrFileDiffPage(files: PrFlatPreviewData.files, initialIndex: 1, canOpenFiles: true, onOpenFile: { _ in }, onCopyPath: { _ in })
+      PrFileDiffPage(files: PrFlatPreviewData.files, initialIndex: 1, canOpenFiles: true, diffs: PrDiffPlaces(), onOpenFile: { _ in }, onCopyPath: { _ in })
     }
   }
 }

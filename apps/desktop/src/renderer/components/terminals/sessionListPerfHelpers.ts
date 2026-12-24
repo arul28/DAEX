@@ -1,0 +1,125 @@
+import type { TerminalSessionSummary } from "../../../shared/types";
+import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
+import type { SessionFilingBucket } from "../../lib/terminalAttention";
+import { summarizeLaneFocus, type WorkLaneFocus } from "./workLaneFocus";
+
+export { parseIsoTimestampCached };
+
+const lastActivityMsCache = new WeakMap<readonly TerminalSessionSummary[], number | null>();
+
+/**
+ * WeakMap-cached most recent activity timestamp for a lane's session array.
+ * Unchanged lane arrays return in O(1) without iterating or parsing timestamps.
+ */
+export function lastActivityMsForSessions(
+  sessions: readonly TerminalSessionSummary[] | undefined,
+): number | null {
+  if (!sessions || sessions.length === 0) return null;
+  if (lastActivityMsCache.has(sessions)) {
+    return lastActivityMsCache.get(sessions) ?? null;
+  }
+  let latest: number | null = null;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const session = sessions[i]!;
+    const stamp = parseIsoTimestampCached(session.lastActivityAt ?? session.startedAt);
+    if (Number.isNaN(stamp)) continue;
+    if (latest === null || stamp > latest) latest = stamp;
+  }
+  lastActivityMsCache.set(sessions, latest);
+  return latest;
+}
+
+type SummarizeLaneFocusArgs = Parameters<typeof summarizeLaneFocus>[0];
+
+type CachedLaneFocusEntry = {
+  filingBuckets: ReadonlyMap<string, SessionFilingBucket>;
+  laneWaiting: boolean;
+  seenAtBySessionId: Readonly<Record<string, string>>;
+  nestedSessionIds: ReadonlySet<string>;
+  busySubagentParentIds: ReadonlySet<string> | undefined;
+  launching: number;
+  nowMs: number;
+  buckets: Array<SessionFilingBucket | undefined>;
+  seenAt: Array<string | undefined>;
+  nested: boolean[];
+  busyParent: boolean[];
+  result: WorkLaneFocus;
+};
+
+const laneFocusCache = new WeakMap<readonly TerminalSessionSummary[], CachedLaneFocusEntry>();
+
+/**
+ * Per-lane WeakMap cache around `summarizeLaneFocus`, keyed by the lane's
+ * session-array reference. When one lane updates a session (invalidating the
+ * pane-wide maps/sets), the other 29 untouched lanes hit the per-session
+ * fingerprint check without re-running canonical state, stall, or timestamp
+ * derivations.
+ */
+export function summarizeLaneFocusCached(args: SummarizeLaneFocusArgs): WorkLaneFocus {
+  // Without an explicit clock, `summarizeLaneFocus` reads `Date.now()`; skip
+  // caching so wall-clock callers never see a stale deadline.
+  if (args.nowMs === undefined) return summarizeLaneFocus(args);
+
+  const sessions = args.sessions;
+  const launching = args.launching ?? 0;
+  const cached = laneFocusCache.get(sessions);
+  if (cached && cached.laneWaiting === args.laneWaiting && cached.launching === launching && cached.nowMs === args.nowMs) {
+    if (
+      cached.filingBuckets === args.filingBuckets
+      && cached.seenAtBySessionId === args.seenAtBySessionId
+      && cached.nestedSessionIds === args.nestedSessionIds
+      && cached.busySubagentParentIds === args.busySubagentParentIds
+    ) {
+      return cached.result;
+    }
+    let unchanged = true;
+    for (let i = 0; i < sessions.length; i += 1) {
+      const id = sessions[i]!.id;
+      if (
+        cached.buckets[i] !== args.filingBuckets.get(id)
+        || cached.seenAt[i] !== args.seenAtBySessionId[id]
+        || cached.nested[i] !== args.nestedSessionIds.has(id)
+        || cached.busyParent[i] !== (args.busySubagentParentIds?.has(id) ?? false)
+      ) {
+        unchanged = false;
+        break;
+      }
+    }
+    if (unchanged) {
+      cached.filingBuckets = args.filingBuckets;
+      cached.seenAtBySessionId = args.seenAtBySessionId;
+      cached.nestedSessionIds = args.nestedSessionIds;
+      cached.busySubagentParentIds = args.busySubagentParentIds;
+      return cached.result;
+    }
+  }
+
+  const result = summarizeLaneFocus(args);
+  const len = sessions.length;
+  const buckets = new Array<SessionFilingBucket | undefined>(len);
+  const seenAt = new Array<string | undefined>(len);
+  const nested = new Array<boolean>(len);
+  const busyParent = new Array<boolean>(len);
+  for (let i = 0; i < len; i += 1) {
+    const id = sessions[i]!.id;
+    buckets[i] = args.filingBuckets.get(id);
+    seenAt[i] = args.seenAtBySessionId[id];
+    nested[i] = args.nestedSessionIds.has(id);
+    busyParent[i] = args.busySubagentParentIds?.has(id) ?? false;
+  }
+  laneFocusCache.set(sessions, {
+    filingBuckets: args.filingBuckets,
+    laneWaiting: args.laneWaiting,
+    seenAtBySessionId: args.seenAtBySessionId,
+    nestedSessionIds: args.nestedSessionIds,
+    busySubagentParentIds: args.busySubagentParentIds,
+    launching,
+    nowMs: args.nowMs,
+    buckets,
+    seenAt,
+    nested,
+    busyParent,
+    result,
+  });
+  return result;
+}

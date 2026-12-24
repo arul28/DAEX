@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { runCuaAction } from "./services/cuaActions";
 import {
   clampCliNativePermissionModes,
@@ -13,6 +14,7 @@ import {
   type AgentLaneCreateReservation,
 } from "../../desktop/src/main/services/chat/agentSpawnGuard";
 import { BUILT_IN_BROWSER_MESSAGES_METHODS } from "../../desktop/src/shared/types/builtInBrowserRemote";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../desktop/src/shared/questionOptions";
 import { CHAT_HAS_NO_PROOF_YET } from "../../desktop/src/shared/proofProvenance";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { DEMO_STEP_MAX_CHARS, RECORDING_MAX_MS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
@@ -21,7 +23,8 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
-import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
+import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
 import { CLOUD_PHONE_SPEND_ACTIONS as CLOUD_PHONE_SPEND_ACTION_NAMES } from "../../desktop/src/shared/cloudPhone";
 import { createDemoEngineSet } from "../../desktop/src/main/services/demoVideo/demoEngines";
@@ -33,6 +36,7 @@ import { QUESTION_DECLINED_MODEL_MESSAGE, answersForModel } from "../../desktop/
 import { THREAD_COMMENT_ACTION_NAMES } from "../../desktop/src/shared/threadComments";
 import { personOnlyAccountSettingRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { ownerOnlyProjectConfigChange } from "../../desktop/src/shared/settingsAgentAccess";
+import { terminateProcessTree } from "../../desktop/src/main/services/shared/processExecution";
 import { settingValueSpec } from "../../desktop/src/shared/settingValues";
 import { CLAUDE_PLUGIN_UI_ACTION_NAMES } from "../../desktop/src/shared/claudePluginUi";
 import { COPILOT_SHELL_AUTH_ACTION_NAMES } from "../../desktop/src/shared/copilotShellAuth";
@@ -43,6 +47,7 @@ import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import {
   createRemoteCallerCaptures,
   type RemoteCallerCaptures,
@@ -51,6 +56,7 @@ import {
   isRemoteWorkSyncMode,
   createRemoteWorkCopyService,
   findRemoteWorkCopyForLane,
+  listMachineRemoteWorkCopies,
   releaseChatRemoteWork,
   remoteWorkCopiesInRepo,
   remoteWorkLaneIdFor,
@@ -71,6 +77,7 @@ import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp
 import {
   applyRemoteFolderSync,
   findRemoteFolderCopy,
+  findRemoteFolderCopyForLane,
   markRemoteFolderInstalled,
   openRemoteFolderCopy,
   remoteFolderArchiveName,
@@ -80,7 +87,8 @@ import {
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
-import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
+import { externalChatContext, externalChatLatestTurn, getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
+import { DELETE_REMOTE_WORK_COPY_TOOL, mayDeleteRemoteWorkCopy, REMOTE_WORK_COPY_NOT_YOURS } from "./services/account/remoteWorkCopyDelete";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
@@ -101,6 +109,7 @@ import {
   type SessionHomeLane,
 } from "../../desktop/src/main/services/externalSessions/sessionHome";
 import { REMOTE_RUNTIME_EVENT_CATEGORIES } from "../../desktop/src/shared/types/remoteRuntime";
+import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import type { CtoScoutToolDeps } from "../../desktop/src/main/services/ai/tools/ctoOperatorTools";
 import { createCtoExecutionLaneResolver } from "../../desktop/src/main/services/ai/tools/ctoExecutionLane";
 import { resolveClaudeCodeExecutable } from "../../desktop/src/main/services/ai/claudeCodeExecutable";
@@ -119,8 +128,11 @@ import {
   ADE_ACTION_DOMAIN_NAMES,
   type AdeActionDomain,
   callerHasRoleAtLeast,
+  devicePicksOfChat,
+  deviceWorkFor,
   getAdeActionInputContract,
   getAdeActionDomainServices,
+  pushAndRefreshPulls,
   isAllowedAdeAction,
   isCtoOnlyAdeAction,
   isSecretBearingAdeAction,
@@ -131,20 +143,27 @@ import {
   scopeAccountStatusForRole,
 } from "../../desktop/src/main/services/adeActions/registry";
 import { adeActionCallerRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
+import { devicePickKindOfAction } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { DEVICE_PLACE_HERE } from "../../desktop/src/shared/devicePicks";
+import type { ChatSetDeviceSourceArgs } from "../../desktop/src/shared/types/deviceSources";
 import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/laneEnvironmentSetup";
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
 import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
-import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, chatSeatOwnerId } from "./services/bots/botsScopeRouting";
+import { guardScoutPress } from "./services/bots/purchaseQuestions";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
+import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
-import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
@@ -257,6 +276,7 @@ import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOr
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
 import { hasDrawerOwner, PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { ensureSpawnLineageIndexed } from "../../desktop/src/main/services/sessions/chatSessionProjection";
 import { ProofDuplicateError } from "../../desktop/src/main/services/computerUse/proofFingerprint";
 import {
   ADE_CAPTURE_ACTIONS,
@@ -296,6 +316,7 @@ import {
 } from "../../desktop/src/shared/types/bots";
 import { getMachineAccountStores } from "./services/account/machineAccountStores";
 import { sameRepositoryOnThisComputer } from "./services/projects/accountProjectAliases";
+import { readDesktopAppInput } from "./services/surfaceStream/surfaceStreamRequests";
 
 // Cross-surface (desktop + iOS) model picker favorites & recents.
 // Backed by the per-project cr-sqlite CRR DB (runtime.db) so the three surfaces
@@ -398,6 +419,7 @@ type SessionIdentity = {
 };
 
 type SessionState = {
+  readonly localProjectSocket?: boolean;
   initialized: boolean;
   protocolVersion: string;
   clientName: string;
@@ -436,6 +458,20 @@ function remoteWorkSameRepository(logger: Parameters<typeof getMachineAccountSto
   return (left, right) => sameRepositoryOnThisComputer(left, right, getMachineAccountStores(logger).accountUserId());
 }
 
+/** Deletes a chat's work copies here (`releaseChatRemoteWork`), as the tools answer it. */
+async function releaseRemoteWorkCopies(
+  runtime: AdeRuntime,
+  args: Omit<Parameters<typeof releaseChatRemoteWork>[0], "logger">,
+): Promise<Record<string, unknown>> {
+  try {
+    const { removed, kept } = await releaseChatRemoteWork({ ...args, logger: runtime.logger });
+    return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
+  } catch (error) {
+    if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
+    throw error;
+  }
+}
+
 function withoutIncludeThreadComments(args: Record<string, unknown>): Record<string, unknown> {
   if (!("includeThreadComments" in args)) return args;
   const { includeThreadComments: _notTheUser, ...rest } = args;
@@ -446,8 +482,10 @@ function withoutIncludeThreadComments(args: Record<string, unknown>): Record<str
 const STAMP_OWN_CHAT_ACTIONS: ReadonlySet<string> = new Set(["project_secret.exec", "messages.send"]);
 
 /**
- * Who a Passwords use or `secrets exec` is credited to in Activity. An outside
- * AI app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Who is asking: an agent, or the person at a client of theirs. An outside AI
+ * app on ADE MCP has no chat, but it is still an agent, never the person.
+ * Credits a Passwords use or `secrets exec` in Activity, and decides what only
+ * the person may do (delete any chat's work copy, preview a terminal whole).
  */
 function activityCaller(session: SessionState): "agent" | "person" {
   return isUserClientSession(session) && !session.identity.remoteMcpConnectionId ? "person" : "agent";
@@ -531,11 +569,40 @@ const RESOURCE_MIME_JSON = "application/json";
 
 /** `create_lane` / `import_lane` inputs that choose how the new lane is set up. */
 const NEW_LANE_SETUP_TOOL_PROPERTIES = {
-  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template on this machine." },
+  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template." },
   skipSetup: { type: "boolean", description: "Leave the lane a plain git worktree: no template, no environment setup." },
 } as const;
 
+const EVENT_WAIT_ACTIONS = new Map([
+  ["waitForEvent", "createEventWait"], ["listEventWaits", "listEventWaits"], ["cancelEventWait", "cancelEventWait"],
+]);
+
 const TOOL_SPECS: ToolSpec[] = [
+  {
+    name: "waitForEvent",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    inputSchema: {
+      type: "object", required: ["event"], additionalProperties: false,
+      properties: {
+        event: { type: "string", enum: CHAT_WAIT_EVENTS },
+        numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
+        match: { type: "string", enum: ["all", "any"], default: "all" },
+        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
+        title: { type: "string" }, prompt: { type: "string" },
+        timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
+      },
+    },
+  },
+  {
+    name: "listEventWaits",
+    description: "Inspect pending one-shot event waits for this chat.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "cancelEventWait",
+    description: "Cancel a pending one-shot event wait in this chat.",
+    inputSchema: { type: "object", required: ["id"], additionalProperties: false, properties: { id: { type: "string" } } },
+  },
   {
     name: "spawn_agent",
     description: "Old: starts a Codex or Claude CLI session in a lane. start_cli_session starts any provider; use it instead.",
@@ -790,7 +857,7 @@ const TOOL_SPECS: ToolSpec[] = [
                     value: { type: "string", minLength: 1 },
                     description: { type: "string" },
                     recommended: { type: "boolean" },
-                    preview: { type: "string" },
+                    preview: { type: "string", description: OPTION_PREVIEW_TOOL_DESCRIPTION },
                     previewFormat: { type: "string", enum: ["markdown", "html"] }
                   }
                 }
@@ -1045,7 +1112,7 @@ const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "preview_scene",
-    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) in a hidden desktop window, before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs the DAEX desktop app on this machine.",
+    description: "Render a ```scene the way a chat will (same document, SDK, policy and sandbox) before putting it in a reply. Returns the path of a PNG of the drawn scene (written on this runtime's machine, under the project's .ade/cache/scene-previews by default, or to outPath when given, or skipped with noCache) and the problems found: script errors, blocked requests, scenes that never settle, and source mistakes the scene policy turns into blanks. Needs a live DAEX brain. Without the desktop app it uses headless Chromium (DAEX_CHROMIUM_PATH on the host).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1054,6 +1121,11 @@ const TOOL_SPECS: ToolSpec[] = [
         source: { type: "string", minLength: 1, maxLength: SCENE_PREVIEW_MAX_SOURCE_BYTES, description: "The scene: a fence body or a whole ```scene fence." },
         width: { type: "number", minimum: SCENE_PREVIEW_WIDTH.min, maximum: SCENE_PREVIEW_WIDTH.max, description: "Frame width in CSS px. A chat's reply column is about 720." },
         theme: { type: "string", enum: ["dark", "light"] },
+        outPath: { type: "string", description: "Optional absolute path inside the caller's authorized lane/project or OS temp root to write the preview PNG instead of the shared cache." },
+        noCache: { type: "boolean", description: "When true (and outPath is not set), check the scene without writing a PNG to the shared cache." },
+        callerRoot: { type: "string", description: "Absolute directory the calling daex process stands in." },
+        callerRootSource: { type: "string", description: "Where callerRoot came from." },
+        laneId: { type: "string", description: "Optional lane id for caller-root authorization." },
       }
     }
   },
@@ -1447,7 +1519,7 @@ const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "pr_update_body",
-    description: "Update PR body/description markdown.",
+    description: "Replace the PR description. Set allowEmpty to true to clear it.",
     inputSchema: {
       type: "object",
       required: ["prId", "body"],
@@ -1455,6 +1527,8 @@ const TOOL_SPECS: ToolSpec[] = [
       properties: {
         prId: { type: "string", minLength: 1 },
         body: { type: "string" },
+        allowEmpty: { type: "boolean" },
+        preserveManagedBlocks: { type: "boolean" },
       }
     }
   },
@@ -2041,6 +2115,227 @@ function writeScenePreviewImage(projectRoot: string, bytes: Buffer): string {
     // Pruning is housekeeping; the preview itself is written.
   }
   return file;
+}
+
+function isUncLikePath(candidate: string): boolean {
+  return /^[\\/]{2}/.test(candidate.trim());
+}
+
+/** Resolve the deepest existing ancestor via realpath so non-existent paths match canonical roots (e.g. /tmp -> /private/tmp). */
+function canonicalPathAllowMissing(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const missingTail: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingTail.length > 0 ? path.join(real, ...missingTail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      missingTail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Validate and resolve an explicit `preview_scene` output path inside the
+ * caller's authorized lane/project root or OS temp root, enforcing symlink
+ * containment and refusing UNC paths, `.ade/secrets`, `.git`, other lanes, and symlinks.
+ */
+async function resolveAuthorizedScenePreviewOutPath(
+  runtime: AdeRuntime,
+  session: SessionState,
+  toolArgs: Record<string, unknown>,
+  rawOutPath: string,
+): Promise<{ path: string; allowedRoot: string; deniedDirs: string[] }> {
+  if (!path.isAbsolute(rawOutPath)) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Scene preview --out path must be an absolute path.");
+  }
+  // Refuse UNC paths lexically before any filesystem call so Windows never
+  // initiates an outbound SMB connection to an unapproved host.
+  if (isUncLikePath(rawOutPath)) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Scene preview --out path cannot use a network UNC path.");
+  }
+  const callerRoot = asOptionalTrimmedString(toolArgs.callerRoot);
+  if (callerRoot) {
+    if (!path.isAbsolute(callerRoot)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot must be an absolute path.");
+    }
+    if (isUncLikePath(callerRoot) && !isUncLikePath(runtime.projectRoot)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "callerRoot cannot use a network UNC path.");
+    }
+  }
+  const requestedLaneId = asOptionalTrimmedString(toolArgs.laneId);
+  const sessionLaneId = resolveChatSessionLaneId(runtime, session);
+  const projectWide = isProjectWideProofMaintenanceAuthorized(session);
+  const inferredLane = sessionLaneId
+    ? null
+    : await inferUnboundCallerLaneId(runtime, session, callerRoot ?? null, { logMiss: false });
+  if (
+    !projectWide
+    && requestedLaneId
+    && requestedLaneId !== sessionLaneId
+    && requestedLaneId !== inferredLane?.laneId
+  ) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "laneId must match the caller's authorized lane.",
+    );
+  }
+  const authorizedLaneId = requestedLaneId ?? sessionLaneId ?? inferredLane?.laneId ?? null;
+  const authorizedLaneRoot = authorizedLaneId
+    ? (inferredLane?.laneId === authorizedLaneId ? inferredLane.root : resolveLaneWorktreePath(runtime, authorizedLaneId))
+    : null;
+  const lanes = await runtime.laneService
+    .list({ includeArchived: false, includeStatus: false })
+    .catch(() => {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.internalError,
+        "Could not verify lane boundaries for scene preview output path.",
+      );
+    });
+  const authorizedBase = authorizedLaneRoot ?? (projectWide ? runtime.projectRoot : null);
+
+  const otherLaneRoots = lanes
+    .filter((lane) => lane.id !== authorizedLaneId)
+    .flatMap((lane) => [lane.worktreePath, lane.attachedRootPath])
+    .map((root) => root?.trim() ?? "")
+    .filter((root) => root
+      && !(authorizedBase && isPathWithinAuthorizedRoot(root, authorizedBase)))
+    .map((root) => canonicalPathAllowMissing(root));
+  const canonicalWorktreesDir = canonicalPathAllowMissing(runtime.paths.worktreesDir);
+  const deniedDirs = [
+    path.join(resolveProjectAdeDir(runtime.projectRoot), "secrets"),
+    path.join(runtime.projectRoot, ".ade", "secrets"),
+    path.join(runtime.projectRoot, ".git"),
+    ...(authorizedLaneRoot ? [path.join(authorizedLaneRoot, ".ade", "secrets"), path.join(authorizedLaneRoot, ".git")] : []),
+  ].map((dir) => canonicalPathAllowMissing(dir));
+
+  const assertPathAllowed = (candidatePath: string): void => {
+    if (otherLaneRoots.some((root) => isPathUnderRootAllowMissing(root, candidatePath))) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path inside another lane worktree is not authorized.",
+      );
+    }
+    const callerOwnsWorktreePath = Boolean(
+      authorizedLaneRoot
+      && isPathUnderRootAllowMissing(canonicalWorktreesDir, authorizedLaneRoot)
+      && isPathUnderRootAllowMissing(authorizedLaneRoot, candidatePath),
+    );
+    if (!callerOwnsWorktreePath && isPathUnderRootAllowMissing(canonicalWorktreesDir, candidatePath)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path inside another lane worktree is not authorized.",
+      );
+    }
+    assertPathNotInDeniedDirs(deniedDirs, candidatePath);
+  };
+
+  assertPathAllowed(rawOutPath);
+
+  const allowedRoots: string[] = [];
+  if (authorizedLaneRoot) allowedRoots.push(authorizedLaneRoot);
+  else if (projectWide) allowedRoots.push(runtime.projectRoot);
+  const osTmp = os.tmpdir();
+  if (osTmp) allowedRoots.push(osTmp);
+  if (process.platform !== "win32") allowedRoots.push("/tmp");
+
+  let resolved: string | null = null;
+  let matchedRoot: string | null = null;
+  for (const root of allowedRoots) {
+    try {
+      resolved = resolvePathWithinRoot(root, rawOutPath, { allowMissing: true });
+      matchedRoot = root;
+      break;
+    } catch {
+      // Try next allowed root.
+    }
+  }
+  if (!resolved || !matchedRoot) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "Scene preview --out path must stay inside the caller's authorized lane/project root or the OS temp directory (symlinks outside those roots are refused).",
+    );
+  }
+  assertPathAllowed(resolved);
+  // Check both rawOutPath (to catch a leaf symlink pointing inside the same root)
+  // and resolved AFTER containment succeeds so no unapproved path is ever statted.
+  assertSafeScenePreviewTargetFile(rawOutPath);
+  assertSafeScenePreviewTargetFile(resolved);
+  return { path: resolved, allowedRoot: matchedRoot, deniedDirs };
+}
+
+function assertSafeScenePreviewTargetFile(resolvedPath: string): void {
+  try {
+    const stat = fs.lstatSync(resolvedPath);
+    if (stat.isDirectory()) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `Scene preview --out path is a directory: ${resolvedPath}`,
+      );
+    }
+    if (stat.isSymbolicLink()) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path must not be a symbolic link.",
+      );
+    }
+  } catch (error) {
+    if (error instanceof JsonRpcError) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `Scene preview --out path cannot be accessed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
+/** True when `candidate` resolves inside `root`, including when `root` does not exist on disk yet. */
+function isPathUnderRootAllowMissing(root: string, candidate: string): boolean {
+  if (isPathWithinAuthorizedRoot(root, candidate)) return true;
+  return isPathInside(canonicalPathAllowMissing(candidate), canonicalPathAllowMissing(root));
+}
+
+function assertPathNotInDeniedDirs(deniedDirs: string[], candidatePath: string): void {
+  for (const denied of deniedDirs) {
+    if (isPathUnderRootAllowMissing(denied, candidatePath)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Scene preview --out path cannot write into .ade/secrets or .git.",
+      );
+    }
+  }
+}
+
+function writeScenePreviewToOutPath(
+  target: { path: string; allowedRoot: string; deniedDirs: string[] },
+  bytes: Buffer,
+): string {
+  // Re-verify containment BEFORE creating parent directories so a symlink swap
+  // cannot cause mkdirSync to create folders outside the authorized root.
+  const preMkdir = resolvePathWithinRoot(target.allowedRoot, target.path, { allowMissing: true });
+  assertPathNotInDeniedDirs(target.deniedDirs, preMkdir);
+  fs.mkdirSync(path.dirname(preMkdir), { recursive: true });
+  // Re-verify containment right before writing in case a symlink appeared while rendering.
+  const verified = resolvePathWithinRoot(target.allowedRoot, preMkdir, { allowMissing: true });
+  assertPathNotInDeniedDirs(target.deniedDirs, verified);
+  assertSafeScenePreviewTargetFile(verified);
+  const flags = fs.constants.O_WRONLY
+    | fs.constants.O_CREAT
+    | fs.constants.O_TRUNC
+    | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(verified, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, bytes);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return verified;
 }
 
 const ALL_TOOL_SPECS: ToolSpec[] = [
@@ -2897,15 +3192,10 @@ function resolveChatSessionLaneId(runtime: AdeRuntime, session: SessionState): s
   return laneId.length ? laneId : null;
 }
 
-/**
- * Whose screen a bound caller's chat acts on: its lane's on a project runtime;
- * in the bots scope its scout's (`seatOwnerOfChat`), never the one lane every
- * scout's chat shares there.
- */
+/** Whose screen a bound caller's chat acts on (`chatSeatOwnerId`). */
 function resolveChatSeatOwnerId(runtime: AdeRuntime, session: SessionState): string | null {
-  if (!runtime.seatOwnerOfChat) return resolveChatSessionLaneId(runtime, session);
   const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
-  return chatSessionId ? runtime.seatOwnerOfChat(chatSessionId) : null;
+  return chatSessionId ? chatSeatOwnerId(runtime, chatSessionId) : null;
 }
 
 function resolveLaneWorktreePath(runtime: AdeRuntime, laneId: string | null | undefined): string | null {
@@ -3093,6 +3383,20 @@ async function resolveAuthorizedComputerUseIngestRoot(
   };
 }
 
+function scopedProofDuplicate(runtime: AdeRuntime, session: SessionState, error: unknown): unknown {
+  if (error instanceof ProofDuplicateError && error.existing.artifactId) {
+    const broker = runtime.computerUseArtifactBrokerService;
+    const id = error.existing.artifactId;
+    const visible = isProjectWideProofMaintenanceAuthorized(session)
+      ? broker.listArtifacts({ artifactId: id, ...PROOF_LISTING_ARTIFACT_FILTER, limit: 1 })[0]
+      : broker.findProofForOwners({ ids: [id], owners: resolveAuthorizedProofOwners(runtime, session, "read") })[0];
+    const owner = visible ? null : broker.listArtifacts({ artifactId: id, limit: 1 })[0]?.links
+      ?.find((link) => link.ownerKind === "chat_session" || link.ownerKind === "lane");
+    return new ProofDuplicateError(error.existing, !!visible, owner);
+  }
+  return error;
+}
+
 function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean {
   return (session.identity.role === "cto" && isUserClientSession(session))
     || isUnboundAdeCliCaller(session);
@@ -3101,6 +3405,7 @@ function isProjectWideProofMaintenanceAuthorized(session: SessionState): boolean
 function resolveAuthorizedProofOwners(
   runtime: AdeRuntime,
   session: SessionState,
+  scope: "own" | "read" = "own",
 ): ComputerUseArtifactOwner[] {
   const owners: ComputerUseArtifactOwner[] = [];
   const add = (kind: ComputerUseArtifactOwner["kind"], id: string | null | undefined) => {
@@ -3112,6 +3417,37 @@ function resolveAuthorizedProofOwners(
   add("chat_session", session.identity.chatSessionId);
   add("lane", resolveChatSessionLaneId(runtime, session));
   add("automation_run", session.identity.runId);
+  // Only read/review/publication inherit subagent chat links. Never inherit
+  // their lanes (other chats share them), or grant delete or ingest rights.
+  const caller = session.identity.chatSessionId;
+  if (scope === "read" && caller && runtime.db && runtime.agentChatService?.readSpawnLineage) {
+    ensureSpawnLineageIndexed(runtime, { includeArchived: true });
+    // UNION also terminates a cycle in the local lineage index.
+    const children = runtime.db.all<{ id: string }>(
+      `with recursive tree(id) as (
+         select ?
+         union
+         select s.session_id from session_spawn_lineage s
+         join tree on s.orchestration_parent_session_id = tree.id
+         where s.spawn_kind = 'subagent'
+       ) select id from tree where id <> ?`, [caller, caller],
+    );
+    // The index finds candidates. Recheck every edge against current chat
+    // state so a stale index cannot keep a detached or demoted subtree visible.
+    const descendants = new Map<string, string[]>();
+    for (const child of runtime.agentChatService.readSpawnLineage(children.map(({ id }) => id))) {
+      const parent = child.orchestrationParentSessionId;
+      if (!parent || child.spawnKind !== "subagent" || child.isHidden) continue;
+      const ids = descendants.get(parent) ?? [];
+      ids.push(child.sessionId);
+      descendants.set(parent, ids);
+    }
+    const tree = new Set([caller]);
+    for (const parent of tree) {
+      for (const id of descendants.get(parent) ?? []) tree.add(id);
+    }
+    for (const id of tree) add("chat_session", id);
+  }
   return owners;
 }
 
@@ -4644,6 +4980,7 @@ function crossMachineRequesterTitle(
 const REQUEST_CARD_COMMAND: Readonly<Record<string, string>> = {
   "project_secret.request": "daex secrets request",
   "integration_connect.request": "daex integrations connect",
+  "project_publish.request": "daex projects publish-github",
   "mcp_registry.request": "daex mcp servers add",
   "mcp_registry.remove": "daex mcp servers remove",
   "passwords.requestLogin": "daex browser signin",
@@ -4733,6 +5070,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["holdBackgroundWork", "mesh"],
   ["restoreCancelledQueue", "mesh"],
   ["sendMessage", "self"],
+  ["createEventWait", "self"],
+  ["cancelEventWait", "self"],
+  ["listEventWaits", "self"],
   ["createScheduledWork", "self"],
   // Cancelling or pausing another chat's schedule could dismiss its
   // usage-limit auto-resume (parking it until a person acts), and the target's
@@ -4757,6 +5097,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],
+  // `daex devices ask`: where the caller's own device work runs. Setting it is the person's.
+  ["getDevicePick", "self"],
+  ["askDevicePick", "self"],
   ["setSessionActivity", "self"],
   // A CLI's hook reports its own turn; another session's would be a forged status.
   ["reportCliTurnSignal", "self"],
@@ -4776,6 +5119,9 @@ const CTO_CHILD_USAGE_LIMIT_ACTIONS: ReadonlySet<string> = new Set([
   "resumeUsageLimitNow",
   "continueUsageLimitOnAlternate",
 ]);
+
+/** Chat actions that check whether the caller is the CTO thread before the scope runs. */
+const CTO_TRUSTED_CHILD_ACTIONS: ReadonlySet<string> = new Set([...CTO_CHILD_USAGE_LIMIT_ACTIONS, "setSpawnKind"]);
 
 /**
  * Chat actions whose caller the runtime stamps as `runtimeActor`: everything
@@ -4906,6 +5252,11 @@ function scopeChatAdeActionArgs(
     }
     return { ...parentArgs, sessionId: requestedSessionId, actingAgentSessionId: callerChatSessionId };
   }
+  if (action === "setSpawnKind") {
+    // The release marker is stamped below for the CTO's own child, never taken from a caller.
+    const { actingAgentSessionId: _callerSent, ...spawnKindArgs } = chatArgs;
+    chatArgs = spawnKindArgs;
+  }
   const spawnKindUpdate = action === "updateSession" && chatUpdateSessionMutatesSpawnKind(chatArgs);
   if (!SCOPED_CHAT_ACTIONS.has(action) && !spawnKindUpdate) return chatArgs;
   if (isUnboundAdeCliCaller(session)) {
@@ -4947,15 +5298,22 @@ function scopeChatAdeActionArgs(
   // The service only lowers a hand an agent raised, never a person's.
   const requestedDescendant = (): boolean => requestedSessionId != null
     && crossMachineMoveRelation(callerChatSessionId, requestedSessionId, (sessionId) =>
-      runtime.agentChatService?.getChatParentSessionId?.(sessionId)
-        ?? runtime.sessionService.get(sessionId)?.orchestrationParentSessionId
-        ?? null) === "descendant";
+      directParentSessionId(runtime, sessionId)) === "descendant";
   const requestedDescendantAsk = action === "clearAsk" && requestedDescendant();
   // The CTO (or a scout) continues a usage-limited chat it started, from its
   // shell, as its own `runMachineAction` already can: only its descendants.
   const requestedCtoChildUsageLimit = options.callerIsCtoThread === true
     && CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
     && requestedDescendant();
+  // The CTO (or a scout) stops a chat it started from reporting back
+  // (`daex chat demote <child>`); its `runMachineAction` may also turn reports
+  // back on. Only a chat whose parent is the caller itself, and only "peer".
+  const requestedCtoChildDemote = options.callerIsCtoThread === true
+    && action === "setSpawnKind"
+    && chatArgs.spawnKind === "peer"
+    && requestedSessionId != null
+    && callerChatSessionId != null
+    && directParentSessionId(runtime, requestedSessionId) === callerChatSessionId;
   if (
     !callerChatSessionId
     || (
@@ -4964,11 +5322,13 @@ function scopeChatAdeActionArgs(
       && !requestedOwnedTerminal
       && !requestedDescendantAsk
       && !requestedCtoChildUsageLimit
+      && !requestedCtoChildDemote
     )
   ) {
     chatAccessDenied(method, { callerChatSessionId, requestedSessionId });
   }
   if (!requestedSessionId) scopedArgs.sessionId = callerChatSessionId;
+  if (requestedCtoChildDemote) scopedArgs.actingAgentSessionId = callerChatSessionId;
   return scopedArgs;
 }
 
@@ -5010,7 +5370,8 @@ function withTrustedAgentProvenance(
   // and for how long. Never trust the caller's copy; derive it from the bound
   // session and the target's persisted direct-parent relationship.
   stripHostAuthoredMessageProvenance(existingMetadata);
-  const targetParentSessionId = targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
+  // Only for an agent: it reads the project's database, and a person's message must reach the chat's own wait for a slow drive.
+  const targetParentSessionId = callerSessionId && targetSessionId ? directParentSessionId(runtime, targetSessionId) : null;
   if (callerSessionId && targetParentSessionId === callerSessionId) {
     existingMetadata.spawnDispatch = {
       parentSessionId: callerSessionId,
@@ -5279,8 +5640,11 @@ function scopeWorkToolsAdeActionArgs(
       laneId: resolveChatSessionLaneId(runtime, session) ?? null,
     };
   }
-  if (action === "readBrowserTabFrame" || action === "sendBrowserTabInput") {
-    // A person watching (or driving) a tab from another machine. An agent
+  if (
+    action === "readBrowserTabFrame" || action === "sendBrowserTabInput"
+    || action === "surfaceStreamTicket" || action === "surfaceControlGrant"
+  ) {
+    // A person watching (or driving) a tab or the lane's app from another machine. An agent
     // reads pages with `ade browser observe` and acts with its own commands,
     // which keep ownership, presence and access checks; these keep none.
     if (!isUserClient) {
@@ -5844,6 +6208,11 @@ const ANDROID_CODE_SYNC = new Set<string>(ANDROID_CODE_SYNC_ACTIONS);
 /** Why an `android_emulator` action is the user's own, after "is limited to user clients"; empty for any other. */
 function androidUserOnlyReason(domain: string, action: string): string {
   if (domain !== "android_emulator") return "";
+  if (isAdeCloudComputer() && ANDROID_SDK_PERSON_ONLY.has(action)) {
+    return action === "setMachinePreferences"
+      ? ": only the user changes this computer's Android preferences in the Android tool"
+      : ": only the user sets up the Android SDK and accepts Google's licences in the Android tool";
+  }
   if (action === "setMachinePreferences") {
     return ": only the user changes this machine's Android preferences, in the DAEX desktop app (Settings › Android devices)";
   }
@@ -6146,6 +6515,8 @@ const WORK_TOOLS_ALWAYS_SCOPED_ACTIONS = new Set([
   "stopDevServer",
   "readBrowserTabFrame",
   "sendBrowserTabInput",
+  "surfaceStreamTicket",
+  "surfaceControlGrant",
 ]);
 
 /**
@@ -6369,6 +6740,12 @@ function scopeExternalSessionsListArgs(
 ): { scopedArgs: Record<string, unknown>; laneId: string } {
   const method = "run_ade_action:external-sessions.list";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, listArgs);
+  // The answer shows what the shell printed, so the shell must be this lane's too.
+  if (listArgs.ranInTerminal === true) {
+    const shellId = asOptionalTrimmedString(listArgs.sessionId);
+    const shell = shellId ? runtime.sessionService.get(shellId) : null;
+    if (shell?.laneId !== laneId) externalSessionsAccessDenied(method);
+  }
   return {
     scopedArgs: {
       ...listArgs,
@@ -6387,6 +6764,7 @@ async function findExternalSessionSummaryForAuthorization(
   sessionId: string,
   laneId: string,
   laneCwd: string,
+  recover = false,
 ): Promise<ExternalSessionSummary | null> {
   const externalSessionsService = runtime.externalSessionsService;
   if (!externalSessionsService) externalSessionsAccessDenied(method);
@@ -6398,6 +6776,7 @@ async function findExternalSessionSummaryForAuthorization(
     cwd: laneCwd,
     scope: "project",
     sessionId,
+    ...(recover ? { recover: true } : {}),
   });
   return sessions.find((session) => session.id === sessionId) ?? null;
 }
@@ -6410,10 +6789,11 @@ async function scopeExternalSessionsImportArgs(
   const method = "run_ade_action:external-sessions.import";
   const { laneId, laneCwd } = resolveAuthorizedExternalSessionsLane(runtime, session, method, importArgs);
   const scopedArgs: Record<string, unknown> = { ...importArgs, laneId };
-  delete scopedArgs.enforceLaneScopeCwd;
   const provider = asOptionalTrimmedString(scopedArgs.provider);
   const sessionId = asOptionalTrimmedString(scopedArgs.sessionId);
+  // The runtime's own fields: they replace anything the caller sent.
   scopedArgs.enforceLaneScopeCwd = laneCwd;
+  scopedArgs.permissionCeiling = await agentCliPermissionCeiling(runtime, session, null);
   // Every import, not only one that runs in the source folder: a copy or a
   // Codex continue moves the transcript into this lane, so the session must
   // belong to this lane first. The service's folder check alone admits child
@@ -6426,6 +6806,7 @@ async function scopeExternalSessionsImportArgs(
     sessionId,
     laneId,
     laneCwd,
+    scopedArgs.recover === true,
   );
   const ownedByLane = await externalSessionLaneOwnership(runtime, laneId);
   if (!ownedByLane(summary?.cwd)) externalSessionsAccessDenied(method);
@@ -6484,6 +6865,8 @@ async function runCtoOperatorBridgeTool(
   const { createCtoOperatorTools } = await import("../../desktop/src/main/services/ai/tools/ctoOperatorTools");
   const tools = createCtoOperatorTools({
     ...(scoutDeps ?? {}),
+    automationPlannerService: runtime.automationPlannerService,
+    eventWaitService: agentChatService,
     currentSessionId: ctoChatSessionId || "ade-cli-cto",
     logger: runtime.logger,
     defaultLaneId,
@@ -6508,7 +6891,7 @@ async function runCtoOperatorBridgeTool(
     getChatStatus: agentChatService.getSessionSummary,
     getChatTranscript: agentChatService.getChatTranscript,
     getChatTranscriptPage: agentChatService.getChatTranscriptPage,
-    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }),
+    createChat: async (args) => agentChatService.createSession({ ...args, runtimeActor: await bridgeActor() }, { anyLane: true }),
     updateChatSession: async (args) => agentChatService.updateSession({ ...args, runtimeActor: await bridgeActor() }),
     sendChatMessage: (args) => agentChatService.messageSession({ ...args, kind: "auto" }),
     interruptChat: async (args) => {
@@ -6619,6 +7002,13 @@ async function chatIsTrustedCtoThread(runtime: AdeRuntime, chatSessionId: string
   } catch {
     return false;
   }
+}
+
+/** The caller's own chat when it is a scout's: one without a project, or a project's scout. */
+async function scoutChatOf(runtime: AdeRuntime, session: SessionState): Promise<string | null> {
+  const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  if (!chatSessionId) return null;
+  return runtime.seatOwnerOfChat?.(chatSessionId) || await chatIsTrustedCtoThread(runtime, chatSessionId) ? chatSessionId : null;
 }
 
 /**
@@ -7268,6 +7658,7 @@ async function runTool(args: {
     return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(command, commandArgs, {
         cwd: runtime.projectRoot,
+        detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         // `open -a` hands this environment to the app it starts.
@@ -7287,7 +7678,7 @@ async function runTool(args: {
       };
       const timer = setTimeout(() => {
         try {
-          child.kill("SIGKILL");
+          terminateProcessTree(child, "SIGKILL");
         } catch {
           // ignore
         }
@@ -7454,6 +7845,16 @@ async function runTool(args: {
     await sleep(250);
   };
 
+  const waitAction = EVENT_WAIT_ACTIONS.get(name);
+  if (waitAction) {
+    const sessionId = stampedChatSessionIdOf(session, callerCtx);
+    if (!sessionId) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Event waits need a bound chat.");
+    return runTool({
+      runtime, session, name: "run_ade_action", trustedChatSessionId,
+      toolArgs: { domain: "chat", action: waitAction, args: { ...toolArgs, sessionId } },
+    });
+  }
+
   if (CTO_OPERATOR_TOOL_NAMES.has(name)) {
     if (callerCtx.role !== "cto") {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported tool: ${name}`);
@@ -7541,8 +7942,11 @@ async function runTool(args: {
       ? (Object.keys(services) as AdeActionDomain[])
       : [domain as AdeActionDomain];
     const cloudHidden = domains.includes("cloud") && !(await cloudActionsEnabled(runtime, services));
+    const laneShareHidden = Boolean(session.identity.remoteMcpConnectionId && session.identity.role !== "cto");
     const exposedDomains = domains.filter((entry) =>
-      !DISABLED_ADE_ACTION_DOMAINS.has(entry) && !(cloudHidden && entry === "cloud"));
+      !DISABLED_ADE_ACTION_DOMAINS.has(entry)
+      && !(cloudHidden && entry === "cloud")
+      && !(laneShareHidden && entry === "lane_share"));
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     const isUserClient = isUserClientSession(session);
     const remoteBrainCaller = isRemoteBrainCallerClientName(session.clientName);
@@ -7628,6 +8032,63 @@ async function runTool(args: {
     }
     const argsList = Array.isArray(toolArgs.argsList) ? toolArgs.argsList : null;
     const hasScalarArg = Object.prototype.hasOwnProperty.call(toolArgs, "arg");
+    // Check public shape before work-copy preparation, approvals, leases or boot.
+    // Identity and routing have their own checks below and are never trusted here.
+    if (domain === "ios_simulator" || domain === "android_emulator" || domain === "cloud_phone") {
+      const invalid = (message: string): never => {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action}: ${message}`);
+      };
+      // Desktop uses the positional attachment API. Caller authorization
+      // still runs below, including the object-only rule for scoped agents.
+      if (domain === "ios_simulator" && action === "attachToChatSession") {
+        const positional = argsList ?? (hasScalarArg ? [toolArgs.arg] : []);
+        if (!positional.length || positional.length > 3 ||
+          positional.slice(0, 2).some((id) => id !== null && !asOptionalTrimmedString(id))) {
+          invalid("Use argsList with a chat id or null, optional caller chat id and optional attachment settings.");
+        }
+        const settings = positional[2];
+        if (settings !== undefined && (!isRecord(settings)
+          || Object.keys(settings).some((key) => key !== "laneId" && key !== "takeOver")
+          || ("takeOver" in settings && typeof settings.takeOver !== "boolean")
+          || (settings.laneId != null && !asOptionalTrimmedString(settings.laneId)))) {
+          invalid("Attachment settings accept takeOver (boolean) and laneId (string or null).");
+        }
+      }
+      const keys = getAdeActionInputContract(domain, action)?.publicKeys;
+      if (keys) {
+        const input = argsList ? argsList[0] : hasScalarArg ? toolArgs.arg : toolArgs.args;
+        if (argsList && argsList.length > 1) invalid("Expected one object argument.");
+        if (input != null && !isRecord(input)) invalid("Expected object arguments.");
+        const fields = safeObject(input);
+        const routing = domain === "cloud_phone" ? ["chatSessionId", "approval"]
+          : ["chatSessionId", "source", "remoteWork", "remoteWorkFolder", "noRecord"];
+        for (const key of Object.keys(fields)) {
+          if (keys.includes(key) || routing.includes(key)) continue;
+          const replacement = domain === "android_emulator" ? "apkPath" : domain === "cloud_phone" ? "appPath" : "appBundlePath";
+          const hint = keys.includes(replacement) && /path|bundle/i.test(key) ? ` Use ${replacement}.` : "";
+          invalid(`Unknown input field '${key}'.${hint} See daex actions describe ${domain}.${action}.`);
+        }
+        if (domain === "ios_simulator" && (action === "installApp" || action === "launch")) {
+          for (const key of ["build", "launch"]) {
+            if (key in fields && typeof fields[key] !== "boolean") invalid(`${key} must be a boolean.`);
+          }
+          if (fields.appBundlePath && (fields.targetId || fields.projectPath || fields.scheme)) {
+            invalid("Use appBundlePath alone for a prebuilt .app, or specify a build target.");
+          }
+        }
+        if (domain === "android_emulator" && fields.gradle != null && typeof fields.gradle !== "boolean" && !isRecord(fields.gradle)) {
+          invalid("gradle must be a boolean or an object with module and variant.");
+        }
+        if (domain === "android_emulator" && isRecord(fields.gradle)) {
+          for (const key of Object.keys(fields.gradle)) {
+            if (key !== "module" && key !== "variant") invalid(`Unknown Gradle field '${key}'. Use module or variant.`);
+          }
+        }
+        for (const key of ["appBundlePath", "apkPath", "appPath", "projectPath"]) {
+          if ((fields[key] != null || (action === "installApp" && key in fields)) && !asOptionalTrimmedString(fields[key])) invalid(`${key} must be a non-empty path.`);
+        }
+      }
+    }
     // A name typed now must be a full model name. The desktop app is left out:
     // it sends names from its own picker, or saved ones (a preset, a rule, a
     // last-used model) that may predate this rule and must keep working.
@@ -7721,6 +8182,17 @@ async function runTool(args: {
     if (domain === "chat" && agentCaller && USER_ONLY_CHAT_ACTIONS.has(action)) {
       scopeAccessDenied(`chat.${action} is limited to user clients`, `run_ade_action:chat.${action}`);
     }
+    // The checks on an agent's message read the project's database, before the
+    // chat service's own wait for a drive that does not answer. Nothing is sent
+    // yet, so a drive that never answers refuses the call and loses nothing.
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId);
+    if ((stampedChatAction || stampedOpeningMessageAction) && callerChat) {
+      // A message that names no chat goes to the caller's own, as the scoping below says.
+      const target = stampedChatAction ? asOptionalTrimmedString(safeObject(toolArgs.args).sessionId) ?? callerChat : null;
+      // In the target chat's own line, so a Stop there takes it back too.
+      if (target && runtime.agentChatService?.waitForStorage) await runtime.agentChatService.waitForStorage(target);
+      else await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
+    }
     // Stripped here, at the source, because the chat scoping below rebuilds
     // its arguments from these raw ones.
     const providedObjectArgs = stampedChatAction
@@ -7752,6 +8224,14 @@ async function runTool(args: {
     const rawObjectArgs = domain === "chat" && agentCaller && THREAD_COMMENT_SEND_ACTIONS.has(action)
       ? withoutIncludeThreadComments(baseObjectArgs)
       : baseObjectArgs;
+    if (domain === "external-sessions" && action === "import"
+      && (!session.localProjectSocket || isRemoteBrainCallerClientName(session.clientName) || session.identity.remoteMcpConnectionId
+        || !isUnboundAdeCliCaller(session))) {
+      const first = firstDispatchedAdeActionArg({ argsList, hasScalarArg, scalarArg: toolArgs.arg, objectArgs: rawObjectArgs });
+      if (isRecord(first) && "repairClippedMessages" in first) {
+        externalSessionsAccessDenied("run_ade_action:external-sessions.import");
+      }
+    }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
     // `localCaller` (may name an Apple folder outside its lane) is set only by
@@ -7786,7 +8266,8 @@ async function runTool(args: {
     ) {
       // Deleting a simulator is the user's call, made from the device picker.
       scopeAccessDenied(
-        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`,
+        `${domain}.${action} is limited to user clients${androidUserOnlyReason(domain, action)}`
+          + (domain === "project_secret" && action === "get" ? ". Agents use it by name: daex secrets exec --env NAME -- <cmd>" : ""),
         `run_ade_action:${domain}.${action}`,
       );
     }
@@ -7892,10 +8373,12 @@ async function runTool(args: {
       }
       const { chatSessionId: _ignoredChat, sessionId: _ignoredSession, calledBy: _ignoredCaller, ...signinArgs } = rawObjectArgs;
       // The browser half acts as this caller, exactly like `ade browser fill`
-      // (its own chat's tabs, its lane): the same scoping stamps it. Who
-      // called is stamped for Activity.
+      // (its own chat's tabs, its lane, or the Chromium the chat is attached
+      // to): the same scoping stamps it. Who called is stamped for Activity.
+      const inAttachedBrowser = runtime.userBrowserAttachService
+        ?.routes(asOptionalTrimmedString(session.identity.chatSessionId), action) === true;
       scopedObjectArgs = {
-        ...scopeBuiltInBrowserAdeActionArgs(runtime, session, action, signinArgs),
+        ...(inAttachedBrowser ? scopeUserBrowserAdeActionArgs : scopeBuiltInBrowserAdeActionArgs)(runtime, session, action, signinArgs),
         calledBy: activityCaller(session),
       };
     }
@@ -7944,8 +8427,8 @@ async function runTool(args: {
       // Who may say yes to spending or deleting: only a person's own desktop
       // client counts as the person here (web and phone reach cloud.write over
       // sync as the person). A scout, CTO thread, agent, automation, or DAEX
-      // MCP app goes through the cloud approval gate (saved always-allow rules,
-      // limits, or a card in its chat). Exception: machine-local cloud actions
+      // MCP app goes through the cloud approval gate (saved always-allow rules
+      // or a card in its chat). Exception: machine-local cloud actions
       // (`cloud.clear_caches`, and file-based `cloud_phone` `installApp`/
       // `launch`/`runTests`) must run on the selected computer, so a
       // cross-machine scout asks once via `confirmDestructive` on its home
@@ -7960,7 +8443,7 @@ async function runTool(args: {
       const callerIsPerson = mayUseUserOnlyActions(session) || remoteApprovedByScout;
       // An outside app on an ADE MCP connection with write access (the runner
       // gives it the operator role) has no chat: it is an unattended agent,
-      // held to the agent limits. Read only runs as `agent` and stays a
+      // which asks the person on a native card. Read only runs as `agent` and stays a
       // chatless agent, which is refused. The connection id is only an
       // environment claim, so the caller's process must also be one the
       // runner started and still runs; otherwise it stays a chatless agent.
@@ -7971,10 +8454,18 @@ async function runTool(args: {
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
       const viaAdeMcp = isVerifiedAdeMcpWriteRun(session, callerCtx);
+      const viaCli = canStampViaCli({
+        callerIsPerson,
+        chatSessionId: stampedChatSessionId,
+        viaAdeMcp,
+        userClient: isUserClientSession(session),
+        remoteMcpConnectionId: session.identity.remoteMcpConnectionId,
+      });
       scopedObjectArgs = stampCloudApprovalArgs(rawObjectArgs, {
         callerIsPerson,
         chatSessionId: stampedChatSessionId,
         viaAdeMcp,
+        viaCli,
       });
     }
     if ((domain === "settings" && (action === "set" || action === "reset")) || (domain === "lane" && action === "deleteTemplate")) {
@@ -8034,6 +8525,19 @@ async function runTool(args: {
         boundChatSessionId,
       });
     }
+    if (domain === "automations" && (action === "saveRule" || action === "setRunOn")) {
+      // Authorship is stamped from the authenticated caller, never taken from
+      // arguments: an agent-saved rule never inherits unattended cloud/device trust.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+      }
+      const { savedBy: _ignoredSavedBy, ...cleanArgs } = scopedObjectArgs;
+      if (action === "saveRule" && isRecord(cleanArgs.draft)) {
+        const { savedBy: _ignoredDraftSavedBy, ...cleanDraft } = cleanArgs.draft;
+        cleanArgs.draft = cleanDraft;
+      }
+      scopedObjectArgs = { ...cleanArgs, savedBy: mayUseUserOnlyActions(session) ? "person" : "agent" };
+    }
     if (domain === "automations" && action === "webhookCreateAutomation") {
       // The calling chat is derived from the caller's identity, never taken
       // from its arguments. `chatSessionId: "this"` binds the automation to
@@ -8044,7 +8548,7 @@ async function runTool(args: {
       }
       const boundChatSessionId = asOptionalTrimmedString(callerCtx.chatSessionId)
         ?? asOptionalTrimmedString(session.identity.chatSessionId);
-      const { callerChatSessionId: _ignoredCaller, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
+      const { callerChatSessionId: _ignoredCaller, savedBy: _ignoredSavedBy, chatSessionId: requestedChat, ...createArgs } = rawObjectArgs;
       let chatSessionId = asOptionalTrimmedString(requestedChat);
       if (chatSessionId === "this") {
         if (!boundChatSessionId) {
@@ -8064,6 +8568,7 @@ async function runTool(args: {
         ...createArgs,
         ...(chatSessionId ? { chatSessionId } : {}),
         ...(boundChatSessionId ? { callerChatSessionId: boundChatSessionId } : {}),
+        savedBy: mayUseUserOnlyActions(session) ? "person" : "agent",
       };
     }
     if (domain === "analytics" && action === "capture") {
@@ -8260,7 +8765,7 @@ async function runTool(args: {
           kind: "auto",
         };
       } else {
-        const callerIsCtoThread = CTO_CHILD_USAGE_LIMIT_ACTIONS.has(action)
+        const callerIsCtoThread = CTO_TRUSTED_CHILD_ACTIONS.has(action)
           && callerSessionId != null
           && await chatIsTrustedCtoThread(runtime, callerSessionId);
         scopedObjectArgs = scopeChatAdeActionArgs(
@@ -8643,12 +9148,12 @@ async function runTool(args: {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `lane_share.${action} takes one object argument.`);
       }
       // A read-only ADE MCP connection runs the CLI as role agent, full
-      // access as cto (remoteMcpRunner). The command policy refuses its
-      // writes first; this holds even if a flag gets past that parse.
-      if (session.identity.remoteMcpConnectionId && session.identity.role !== "cto" && action !== "list") {
+      // access as cto (remoteMcpRunner). The command policy refuses lane
+      // sharing first; this holds even if a flag gets past that parse.
+      if (session.identity.remoteMcpConnectionId && session.identity.role !== "cto") {
         throw new JsonRpcError(
           JsonRpcErrorCode.policyDenied,
-          "This DAEX MCP connection is read-only, so it can list a lane's shares but not make or stop one. Ask the person for full access in DAEX Settings → DAEX MCP.",
+          "Lane sharing requires a full-access DAEX MCP connection. Ask the person for full access in DAEX Settings → DAEX MCP.",
         );
       }
       const { callerClass: _callerSent, ...shareArgs } = scopedObjectArgs;
@@ -8828,7 +9333,7 @@ async function runTool(args: {
       // chat to get past its own hold. The ones it names are checked too, so
       // driving another lane's device runs into that lane's hold.
       const ownChat = asOptionalTrimmedString(session.identity.chatSessionId);
-      const ownLane = ownChat ? resolveChatSessionLaneId(runtime, session) ?? null : null;
+      const ownLane = ownChat ? resolveChatSeatOwnerId(runtime, session) : null;
       const namedChat = asOptionalTrimmedString(record.chatSessionId);
       const namedLane = asOptionalTrimmedString(record.laneId);
       const blocking = (chatSessionId: string | null, laneId: string | null) =>
@@ -8836,6 +9341,20 @@ async function runTool(args: {
       const hold = blocking(ownChat ?? namedChat, ownLane ?? namedLane)
         ?? (namedChat || namedLane ? blocking(namedChat ?? ownChat, namedLane ?? ownLane) : null);
       if (hold) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+    }
+    // The person's own switch in the app is their pick for this chat too.
+    if (domain === "chat" && action === "setDeviceSource" && mayUseUserOnlyActions(session) && !dispatchArgsList && !hasScalarArg) {
+      runtime.agentChatService?.notePersonDeviceChoice(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+    }
+    // The person picked another computer for this kind of work: it doesn't run
+    // here. A call from another computer's chat was checked by its own brain.
+    const workChat = !mayUseUserOnlyActions(session) && !isRemoteBrainCallerClientName(session.clientName)
+      ? asOptionalTrimmedString(session.identity.chatSessionId)
+      : null;
+    const workKind = workChat ? devicePickKindOfAction(domain, action, process.platform === "darwin") : null;
+    if (workChat && workKind) {
+      // The picks of the chat's own project, also when the command names another one.
+      await (await devicePicksOfChat(runtime, workChat) ?? deviceWorkFor(runtime).picks).authorize({ kind: workKind, chatSessionId: workChat, laneId: null, target: DEVICE_PLACE_HERE });
     }
     if (domain === "work_tools" && (action === "handoff" || action === "waitForHandBack")) {
       // Set here, never taken from the caller: a killed `daex ui wait` stops waiting.
@@ -8894,17 +9413,40 @@ async function runTool(args: {
     }
     try {
       if (!scopedResultHandled) {
-        // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
-        if (dispatchArgsList) {
-          result = await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
-        } else if (hasScalarArg) {
-          result = await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
-        } else {
-          result = await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
+        // A person's desktop without live video drives the app with these same
+        // actions, and one device drives it at a time, whichever way it asks.
+        const windowInput = isUserClient && domain === "app_control" && !dispatchArgsList && !hasScalarArg
+          ? await readDesktopAppInput(action, scopedObjectArgs, async (ref) => await runtime.appControlService?.laneOfCall(ref) ?? null)
+          : null;
+        if (windowInput) scopedObjectArgs = windowInput.args;
+        const invokeAction = async (): Promise<unknown> => {
+          // Keep in step with `firstDispatchedAdeActionArg`, which guards read.
+          if (dispatchArgsList) {
+            return await (callable as (...params: unknown[]) => Promise<unknown>).apply(service, dispatchArgsList);
+          }
+          if (hasScalarArg) {
+            return await (callable as (arg: unknown) => Promise<unknown>).call(service, dispatchScalarArg);
+          }
+          return await (callable as (args?: Record<string, unknown>) => Promise<unknown>).call(
             service,
             Object.keys(scopedObjectArgs).length > 0 ? scopedObjectArgs : undefined,
           );
-        }
+        };
+        result = domain === "cloud"
+          ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
+          : windowInput && runtime.surfaceStreams
+          ? await runtime.surfaceStreams.runCommand(windowInput.target, windowInput.peerId, invokeAction)
+          : await guardScoutPress({
+            domain,
+            action,
+            input: dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs,
+            scoutChat: () => scoutChatOf(runtime, session),
+            chats: runtime.agentChatService,
+            logger: runtime.logger,
+            analytics: runtime.productAnalyticsService,
+            signal: session.connectionSignal,
+            invoke: invokeAction,
+          });
       }
       if (
         laneCreateAdmission
@@ -8970,6 +9512,16 @@ async function runTool(args: {
     }
     await rememberCaptureActionResult(runtime, domain, action, result, session);
     if (transformScopedResult) result = transformScopedResult(result);
+    if (domain === "chat" && action === "listCliChildSessions" && Array.isArray(result)) {
+      // CLI child summaries omit the PTY's last output time. Fetch it in one
+      // batch after lane scoping so active children rank correctly in chat list.
+      const ids = result.flatMap((row) => isRecord(row) && typeof row.sessionId === "string" ? [row.sessionId] : []);
+      const activity = new Map(runtime.sessionService.getByIds(ids).map((row) => [row.id, row.lastActivityAt]));
+      result = result.map((row) => {
+        const lastActivityAt = isRecord(row) && typeof row.sessionId === "string" && activity.get(row.sessionId);
+        return lastActivityAt ? { ...row, lastActivityAt } : row;
+      });
+    }
     // Any model-driven caller, whatever its role (a CTO, a run, an outside AI
     // app on ADE MCP), reads the screen as text; a person's client keeps the grid.
     if (domain === "terminal" && action === "preview" && activityCaller(session) === "agent") result = agentTerminalPreview(result);
@@ -9528,8 +10080,11 @@ async function runTool(args: {
   if (name === "list_lanes") {
     const includeArchived = asBoolean(toolArgs.includeArchived, false);
     const lanes = await runtime.laneService.list({ includeArchived });
+    // A cloud computer says which lane work goes in when the caller names none; elsewhere that is the main checkout.
+    const cloudLane = runtime.laneService.getCloudComputerLane?.() ?? null;
     return {
-      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>))
+      lanes: lanes.map((lane) => mapLaneSummary(lane as unknown as Record<string, unknown>)),
+      ...(cloudLane ? { defaultLaneId: cloudLane.id } : {}),
     };
   }
 
@@ -10046,22 +10601,72 @@ async function runTool(args: {
     // so at once (the hourly sweep is the fallback); its shells in each
     // copy's project stop first. `keepUnsynced`: a copy holding work nobody
     // pushed stays.
+    // `laneId`: the copy was named by its id, so it must be this chat's own.
     const ended = toolArgs.ended === true;
     const keepUnsynced = toolArgs.keepUnsynced === true;
-    try {
-      const { removed, kept } = await releaseChatRemoteWork({
-        projectRoot: runtime.projectRoot,
-        owner,
-        ended,
-        keepUnsynced,
-        logger: runtime.logger,
-        sameRepository: remoteWorkSameRepository(runtime.logger),
-      });
-      return { released: removed.length > 0, removed, ...(kept.length ? { kept } : {}) };
-    } catch (error) {
-      if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error.message, { code: error.code });
-      throw error;
+    const laneId = asOptionalTrimmedString(toolArgs.laneId);
+    if (laneId && laneId !== remoteWorkLaneIdFor(owner)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
     }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: runtime.projectRoot,
+      owner,
+      ended,
+      keepUnsynced,
+      everyProject: Boolean(laneId),
+      sameRepository: remoteWorkSameRepository(runtime.logger),
+    });
+  }
+
+  if (name === DELETE_REMOTE_WORK_COPY_TOOL) {
+    // `daex shell clean remote-work-…` on the machine that holds the copy.
+    // One sent with `--machine` arrives as the owner's own release above.
+    const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
+    const callerChat = asOptionalTrimmedString(session.identity.chatSessionId) ?? null;
+    if (callerChat && parseForeignCallerSessionId(callerChat)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        `The computer you ask from runs a ${BRAND.NAME} too old to delete code here by its id: update it there, then try again.`,
+      );
+    }
+    if (findRemoteFolderCopyForLane(laneId)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        "That id is a copy of an app folder from another computer. It is deleted by itself after a week with no use.",
+        { code: "folder_copy" },
+      );
+    }
+    const listed = listMachineRemoteWorkCopies(undefined, runtime.logger).find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
+    // This project's own list too: the machine's list of projects can lack one.
+    const here = listed ? null : findRemoteWorkCopyForLane(runtime.projectRoot, laneId);
+    const copy = listed ?? (here ? { ...here, projectRoot: runtime.projectRoot } : null);
+    if (!copy) {
+      const elsewhere = await runtime.agentChatService?.findRemoteWorkCopyOwner?.(laneId) ?? null;
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidRequest,
+        elsewhere
+          ? `That code is on ${elsewhere.machineName}, not on this computer: ${BRAND.CLI} shell clean ${laneId} --machine "${elsewhere.machineName}".`
+          : `This computer holds no code with the id ${laneId}. It may already be deleted; if it is on another computer, add --machine <name>.`,
+        { code: elsewhere ? "copy_elsewhere" : "copy_not_found" },
+      );
+    }
+    // The owner runs on another machine: the chats here above it are the one that started it, and those above that.
+    const lineage = await getExternalParentRouter()?.localLineageOfRemoteChild?.(copy.owner) ?? null;
+    if (!mayDeleteRemoteWorkCopy({
+      person: activityCaller(session) === "person",
+      callerChatSessionId: callerChat,
+      nearestChatSessionId: lineage?.startedBy ?? null,
+      parentSessionIdFor: lineage?.parentSessionIdFor ?? (() => null),
+    })) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+    }
+    return await releaseRemoteWorkCopies(runtime, {
+      projectRoot: copy.projectRoot,
+      owner: copy.owner,
+      ended: false,
+      keepUnsynced: toolArgs.force !== true,
+      everyProject: true,
+    });
   }
 
   if (name === "find_remote_work_copy") {
@@ -10361,7 +10966,7 @@ async function runTool(args: {
 
   if (name === "list_computer_use_artifacts") {
     const projectWideAuthorized = isProjectWideProofMaintenanceAuthorized(session);
-    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+    const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
     const requestedOwnerKind = asOptionalTrimmedString(toolArgs.ownerKind) as ComputerUseArtifactOwner["kind"] | null;
     const requestedOwnerId = asOptionalTrimmedString(toolArgs.ownerId);
     if (!projectWideAuthorized && !authorizedOwners.length) {
@@ -10443,6 +11048,11 @@ async function runTool(args: {
   if (name === "preview_scene") {
     const source = typeof toolArgs.source === "string" ? toolArgs.source : "";
     if (!source.trim()) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Provide the scene's source.");
+    const rawOutPath = asOptionalTrimmedString(toolArgs.outPath);
+    const noCache = toolArgs.noCache === true;
+    const outTarget = rawOutPath
+      ? await resolveAuthorizedScenePreviewOutPath(runtime, session, toolArgs, rawOutPath)
+      : null;
     const previewer = runtime.getScenePreviewer?.() ?? null;
     if (!previewer) {
       throw new JsonRpcError(
@@ -10456,10 +11066,16 @@ async function runTool(args: {
     const result = await previewer.render({ source, theme, ...(width ? { width } : {}), ...(data ? { data } : {}) });
     let screenshotPath: string | null = null;
     if (result.screenshotBase64) {
-      screenshotPath = writeScenePreviewImage(runtime.projectRoot, Buffer.from(result.screenshotBase64, "base64"));
+      const bytes = Buffer.from(result.screenshotBase64, "base64");
+      if (outTarget) {
+        screenshotPath = writeScenePreviewToOutPath(outTarget, bytes);
+      } else if (!noCache) {
+        screenshotPath = writeScenePreviewImage(runtime.projectRoot, bytes);
+      }
     }
     const { screenshotBase64: _bytes, ...rest } = result;
-    return { ...rest, screenshotPath, ok: result.problems.every((problem) => problem.kind === "lint") && Boolean(screenshotPath) };
+    const hasRender = Boolean(result.screenshotBase64) && (noCache && !outTarget ? true : Boolean(screenshotPath));
+    return { ...rest, screenshotPath, ok: result.problems.every((problem) => problem.kind === "lint") && hasRender };
   }
 
   if (name === "review_computer_use_artifact") {
@@ -10471,7 +11087,7 @@ async function runTool(args: {
     const window = proofReviewWindow(toolArgs);
     // The same owner rule as listing: a caller reviews only proof it can see.
     const projectWide = isProjectWideProofMaintenanceAuthorized(session);
-    const owners = resolveAuthorizedProofOwners(runtime, session);
+    const owners = resolveAuthorizedProofOwners(runtime, session, "read");
     if (!projectWide && !owners.length) {
       throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Proof review requires an authenticated owner scope.");
     }
@@ -10595,9 +11211,9 @@ async function runTool(args: {
     if (!ids.length || !prUrl) {
       throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Provide artifactIds and prUrl.");
     }
-    // The same owner rule as deletion: a caller links only its own proof.
+    // A coordinator may publish the same proof it can review.
     if (!isProjectWideProofMaintenanceAuthorized(session)) {
-      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session);
+      const authorizedOwners = resolveAuthorizedProofOwners(runtime, session, "read");
       if (!authorizedOwners.length) {
         throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "Linking proof to a PR requires an authenticated owner scope.");
       }
@@ -10811,7 +11427,7 @@ async function runTool(args: {
   if (name === "git_push") {
     const laneId = requireLaneIdForTool(runtime, session, toolArgs, "git_push");
     const force = asBoolean(toolArgs.forceWithLease, asBoolean(toolArgs.force, false));
-    const action = await runtime.gitService.push({ laneId, forceWithLease: force });
+    const action = await pushAndRefreshPulls(runtime, { laneId, forceWithLease: force });
     return { laneId, action };
   }
 
@@ -11039,8 +11655,14 @@ async function runTool(args: {
 
   if (name === "pr_update_body") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
-    const body = typeof toolArgs.body === "string" ? toolArgs.body : "";
-    await requirePrService(runtime).updateBody({ prId, body });
+    if (typeof toolArgs.body !== "string") throw new Error("pr_update_body requires a body string.");
+    const body = toolArgs.body.replace(/^\uFEFF/, "");
+    if (!body.trim() && toolArgs.allowEmpty !== true) {
+      throw new Error("Refusing to clear the PR description. Pass allowEmpty: true to clear it.");
+    }
+    await requirePrService(runtime).updateBody({
+      prId, body, preserveManagedBlocks: toolArgs.allowEmpty !== true && toolArgs.preserveManagedBlocks !== false,
+    });
     return { success: true, prId };
   }
 
@@ -11061,32 +11683,31 @@ async function runTool(args: {
   if (name === "pr_get_checks") {
     const prId = assertNonEmptyString(toolArgs.prId, "prId");
     const prSvc = requirePrService(runtime);
-    const checks = await prSvc.getChecks(prId);
+    const { checks, headSha } = await prSvc.getHeadChecks(prId);
     // The aggregate travels with the rows so an agent does not have to
     // re-derive "was this verified?" and get it wrong, which is the bug this
     // ticket exists to fix.
     //
-    // The PERSISTED verdict wins when we have it. A row-level rollup only sees
-    // the flattened checks: it cannot see required contexts that never
-    // reported, the merge-state corroboration, or the grace window, all of
-    // which live in `computeStatus`. Reporting the row tally here would let
-    // this tool say "passing" while every human surface says "not run" — on
-    // precisely the surface an autonomous agent reads before merging.
+    // Rows that fail or still run decide. Anything else needs the full verdict
+    // (`computeStatus`): a row-level rollup only sees the flattened checks,
+    // not required contexts that never reported, the merge-state
+    // corroboration, or the grace window. Reporting the row tally here would
+    // let this tool say "passing" while every human surface says "not run" —
+    // on precisely the surface an autonomous agent reads before merging.
+    // It is computed now: a refresh can move the stored row to a new commit
+    // and leave the verdict of the one before.
     const { overall, counts } = summarizePrChecks(checks);
-    // Best-effort: `listAll` is a local DB read, but a degraded runtime may not
-    // expose it. Falling back to the row tally is still better than throwing.
-    let summary: { checksStatus?: string; checksReason?: string | null; checksMissingRequired?: string[] | null } | null = null;
-    try {
-      summary = prSvc.listAll?.().find((entry) => entry.id === prId) ?? null;
-    } catch {
-      summary = null;
-    }
+    const decided = overall === "failing" || overall === "pending";
+    const status = decided ? null : await prSvc.getStatus(prId).catch(() => null);
+    const verdict = decided ? { checksStatus: overall }
+      : status && !status.checksUnread && (status.headSha ?? null) === (headSha || null) ? status
+      : { checksStatus: "pending", checksReason: "No failed check is listed, but the full result for the current commit couldn't be read. Try again in a moment." };
     return {
       success: true,
       prId,
-      checksStatus: summary?.checksStatus ?? overall,
-      checksReason: summary?.checksReason ?? null,
-      checksMissingRequired: summary?.checksMissingRequired ?? [],
+      checksStatus: verdict.checksStatus,
+      checksReason: "checksReason" in verdict ? verdict.checksReason ?? null : null,
+      checksMissingRequired: "checksMissingRequired" in verdict ? verdict.checksMissingRequired ?? [] : [],
       checksCounts: counts,
       checks: checks.map(mapCheckToSummary),
     };
@@ -11461,12 +12082,15 @@ const APP_NAVIGATE_SUPPORTED_KINDS = new Set([
 ]);
 
 export function createAdeRpcRequestHandler(args: {
+  /** Set by the listener only. Never inferred from ade/initialize. */
+  localProjectSocket?: boolean;
   runtime: AdeRuntime;
   serverVersion: string;
 }): JsonRpcHandler & { dispose: () => void } {
   const { runtime, serverVersion } = args;
 
   const session: SessionState = {
+    localProjectSocket: args.localProjectSocket,
     initialized: false,
     protocolVersion: DEFAULT_PROTOCOL_VERSION,
     clientName: "unknown",
@@ -11600,6 +12224,20 @@ export function createAdeRpcRequestHandler(args: {
     if (method === "ping") {
       // A freeze here is not the network: the reply says so (`hostFrozenMs`).
       return brainPingReply(nowIso());
+    }
+
+    if (method === "desktop.importT3History" || method === "desktop.forkT3History") {
+      if (!mayUseThisDesktopOnlyActions(session) || session.identity.remoteMcpConnectionId || !runtime.agentChatService) {
+        throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Chat import requires the local desktop.");
+      }
+      if (method === "desktop.forkT3History") {
+        return runtime.agentChatService.forkT3History(
+          params.fork as Parameters<typeof runtime.agentChatService.forkT3History>[0],
+        );
+      }
+      return runtime.agentChatService.importT3History(
+        params.histories as Parameters<typeof runtime.agentChatService.importT3History>[0],
+      );
     }
 
     if (method.startsWith("sync.")) {
@@ -11816,7 +12454,8 @@ export function createAdeRpcRequestHandler(args: {
         noteFileWatchAction(actionName, actionArgs, result);
         noteCuaCall?.({ result });
         return result;
-      } catch (error) {
+      } catch (caught) {
+        const error = scopedProofDuplicate(runtime, session, caught);
         noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause

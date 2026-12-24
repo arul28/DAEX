@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { AgentChatEventEnvelope } from "../../../../shared/types";
 import type { ExternalChatHistoryImportOptions } from "../../chat/externalChatHistoryImport";
 import {
@@ -25,7 +26,7 @@ function parsedArgs(args: string): unknown {
   }
 }
 
-function stepToEvents(step: AntigravityStep, sink: EnvelopeSink, timestamp: string): void {
+function stepToEvents(step: AntigravityStep, sink: EnvelopeSink, timestamp: string, conversationId: string): void {
   const key = `agy:${step.idx}`;
   switch (step.kind) {
     case "user":
@@ -48,6 +49,11 @@ function stepToEvents(step: AntigravityStep, sink: EnvelopeSink, timestamp: stri
       return;
     }
     case "message":
+      // agy tells a conversation about its own background tasks this way.
+      if (step.senderId === conversationId) {
+        sink.notice(step.title || step.content, timestamp, `${key}:message`, step.content);
+        return;
+      }
       // A subagent's report to this conversation.
       sink.text(step.content || step.title, timestamp, `${key}:message`);
       return;
@@ -67,8 +73,9 @@ export function loadAntigravityStorePage(args: {
   maxEvents: number;
   maxBytes: number;
   fallbackBaseMs: number;
-}): (PageCut & { bytesTruncated: boolean }) | null {
+}): (PageCut & { bytesTruncated: boolean; shortened?: true }) | null {
   const end = args.cursor?.end ?? null;
+  const conversationId = path.basename(args.file, path.extname(args.file));
   const chunks: AgentChatEventEnvelope[][] = [];
   let before = end;
   let lowest: number | null = null;
@@ -79,6 +86,7 @@ export function loadAntigravityStorePage(args: {
   let scanned = 0;
   let scanLimited = false;
   let readFailed = false;
+  let shortened = false;
   let first = true;
   // Read newest first: a user's message (no time of its own) takes the time
   // of the reply that followed it, else of the dated step before it, so it
@@ -126,7 +134,8 @@ export function loadAntigravityStorePage(args: {
       const at = laterAt ?? args.fallbackBaseMs;
       // `+ idx` keeps steps that share a second in order.
       const timestamp = new Date(at + step.idx).toISOString();
-      stepToEvents(step, sink, timestamp);
+      stepToEvents(step, sink, timestamp, conversationId);
+      if (sink.out.length && (clipped || (step.kind === "tool" && step.text.length > TOOL_RESULT_CHARS))) shortened = true;
       if (clipped && sink.out.length && (step.kind === "user" || step.kind === "reply" || step.kind === "message")) {
         // Say so: a silently shortened message reads as the whole message.
         sink.push({
@@ -157,5 +166,5 @@ export function loadAntigravityStorePage(args: {
     windowBytes: null,
   });
   // An import reports any of them, as a JSONL window that starts past 0 does.
-  return { ...cut, bytesTruncated: leftOlder || readFailed };
+  return { ...cut, bytesTruncated: leftOlder || readFailed, ...(shortened ? { shortened: true } : {}) };
 }

@@ -1,6 +1,4 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
-import { cloudMacPhaseOf, cloudMachineAllows, isCloudMacMachine, type CloudComputerAction } from "../../../shared/cloudMac";
-import { ArrowClockwise, ArrowsOutSimple, ArrowsLeftRight, CloudArrowUp, Copy, Moon, PlugsConnected, Sun, Trash } from "@phosphor-icons/react";
 import {
   CLOUD_SHAPES,
   capitalizeCloudPhrase,
@@ -13,21 +11,16 @@ import {
   type CloudMachineActionKind,
   type CloudMachineActionResult,
   type CloudShapeId,
-  cloudShape,
-  cloudShapeById,
-  cloudShapeFor,
-  cloudShapeRunsAndroid,
-  cloudFullComputerSizeLabel,
   cloudSizeName,
 } from "../../../shared/adeCloud";
 import {
   ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL,
   ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL,
   accountMachineDisplayName,
-  accountMachineForgetConfirmBody,
+  ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
   accountMachineForgetConfirmTitle,
   accountMachineForgottenToast,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
 } from "../../../shared/accountDirectory";
@@ -40,8 +33,7 @@ import { confirmDialog, Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
 import { machineErrorText } from "../../lib/machineErrorText";
 import { cloudBoxWork, type CloudBoxWork } from "./cloudMachineModel";
-import type { MachineAction } from "./MachineActionsMenu";
-import { useCloudMachines, watchedCloudMachines } from "./useCloudMachines";
+import { useCloudMachines } from "./useCloudMachines";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudTiers } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
@@ -49,7 +41,7 @@ import { BRAND } from "../../../shared/brand";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 
 /** What one box is doing in the list right now, shown on its card. */
-export type CloudBoxPending = CloudMachineActionKind | "remove" | "copy" | "move" | "reconnect";
+export type CloudBoxPending = CloudMachineActionKind | "remove";
 
 export type CloudBoxActionError = {
   message: string;
@@ -102,10 +94,8 @@ const PENDING_LABELS: Record<CloudBoxPending, string> = {
   backup: "Backing up. On a big disk this takes a few minutes…",
   delete: "Deleting the computer…",
   update: "Updating. It restarts…",
+  "sign-in": "Signing in…",
   remove: `Removing it from ${BRAND.NAME}…`,
-  copy: "Copying it into a new machine. A big disk takes a few minutes…",
-  move: "Moving it: a new machine, then every file copied over…",
-  reconnect: "Signing it back in to your account…",
 };
 
 export function cloudPendingLabel(pending: CloudBoxPending): string {
@@ -183,17 +173,6 @@ export function useCloudBoxActions(args: {
   const { refresh, onAccountChanged, forgetTarget } = args;
   const [pendingById, setPendingById] = useState<Record<string, CloudBoxPending>>({});
   const [errorById, setErrorById] = useState<Record<string, CloudBoxActionError>>({});
-  /** A long action's sign-in link, while its new computer waits for the person's approval. */
-  const [approvalById, setApprovalById] = useState<Record<string, string>>({});
-  const setApproval = useCallback((instanceId: string, url: string | null) => {
-    setApprovalById((current) => {
-      if ((current[instanceId] ?? null) === url) return current;
-      const next = { ...current };
-      if (url) next[instanceId] = url;
-      else delete next[instanceId];
-      return next;
-    });
-  }, []);
   const [resizing, setResizing] = useState<CloudBoxContext | null>(null);
 
   const setPending = useCallback((instanceId: string, pending: CloudBoxPending | null) => {
@@ -249,11 +228,6 @@ export function useCloudBoxActions(args: {
     return result;
   }, [refresh, setError, setPending]);
 
-  const sleep = useCallback(async (ctx: CloudBoxContext) => {
-    if (!(await confirmCloudSleep(ctx.name, ctx.work.runningChats, "chats", isCloudMacMachine(ctx.box)))) return;
-    await run(ctx, "sleep");
-  }, [run]);
-
   /**
    * Grows the disk to `toGb` at the same size, once the person agrees to the
    * restart it takes. That agreement is what `computerIdle` tells the server:
@@ -269,28 +243,6 @@ export function useCloudBoxActions(args: {
     if (!ok) return null;
     return await run(ctx, "resize", { disk: toGb, computerIdle: true });
   }, [run]);
-
-  const deleteBox = useCallback(async (ctx: CloudBoxContext) => {
-    const ok = await confirmDialog({
-      title: `Delete ${ctx.name}?`,
-      message: `${BRAND.NAME} deletes ${ctx.name} on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work you have not pushed.`,
-      children: ctx.work.runningChats > 0
-        ? <Banner layout="inline" model={{ id: "cloud-delete-running", tone: "warning", title: `${chatsLine(ctx.work.runningChats, ctx.name)} They stop for good.` }} />
-        : undefined,
-      confirmLabel: "Delete computer",
-      destructive: true,
-      size: "md",
-    });
-    if (!ok) return;
-    const result = await run(ctx, "delete");
-    if (result?.ok) {
-      if (ctx.targetId) {
-        await forgetTarget(ctx.targetId).catch((error: unknown) =>
-          captureError(error, { fingerprint: ["cloud", "forget_deleted_target"], handled: true }));
-      }
-      onAccountChanged?.();
-    }
-  }, [forgetTarget, onAccountChanged, run]);
 
   // Machine keys with a removal running (its confirmation included), so a second click starts nothing.
   const removing = useRef(new Set<string>());
@@ -312,7 +264,7 @@ export function useCloudBoxActions(args: {
       const scoutWarning = scoutsLivingOnDeviceWarning(input.machine.deviceId);
       const ok = await confirmDialog({
         title: accountMachineRemoveConfirmTitle(input.name),
-        message: <span style={{ whiteSpace: "pre-line" }}>{accountMachineRemovalConfirmBody(input.machine)}</span>,
+        message: ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
         children: scoutWarning
           ? <Banner layout="inline" model={{ id: "machine-remove-scouts", tone: "warning", title: scoutWarning }} />
           : undefined,
@@ -363,7 +315,7 @@ export function useCloudBoxActions(args: {
         title: accountMachineForgetConfirmTitle(input.name),
         message: input.deletedOnCloud
           ? `${input.name} was deleted on ${BRAND.CLOUD_NAME}, so it no longer exists. This takes its entry off your machine list on every device.`
-          : accountMachineForgetConfirmBody(input.name),
+          : ACCOUNT_MACHINE_FORGET_CONFIRM_BODY,
         confirmLabel: ACCOUNT_MACHINE_FORGET_CONFIRM_LABEL,
         size: "md",
       });
@@ -389,68 +341,6 @@ export function useCloudBoxActions(args: {
     }
   }, [forgetTarget, onAccountChanged, refresh]);
 
-  /**
-   * Copy, Move and Reconnect run for minutes in the main process and report
-   * like a create; the card shows the step meanwhile and a toast says how it
-   * ended.
-   */
-  const runLong = useCallback(async (ctx: CloudBoxContext, kind: "copy" | "move" | "reconnect", start: (requestId: string) => Promise<{ started: boolean }>) => {
-    const bridge = window.ade?.cloud;
-    if (!bridge?.onCreateProgress) return;
-    // A UUID: a copy or move ADE's server runs takes it as its own id, so a start sent twice is one copy.
-    const requestId = crypto.randomUUID();
-    const { instanceId } = ctx.box;
-    setPending(instanceId, kind);
-    setError(instanceId, null);
-    const off = bridge.onCreateProgress((progress) => {
-      if (progress.requestId !== requestId) return;
-      // The new computer's sign-in stopped on the person: the card offers Approve until it goes on.
-      setApproval(instanceId, progress.stage === "approve_elsewhere" ? progress.approvalUrl ?? null : null);
-      if (progress.stage === "done") {
-        off();
-        setPending(instanceId, null);
-        showToast({ tone: "success", title: kind === "copy" ? `Copied ${ctx.name}` : kind === "move" ? `Moved ${ctx.name}` : `Reconnected ${ctx.name}`, message: progress.message, replayMask: { title: true } });
-        refresh();
-        onAccountChanged?.();
-      } else if (progress.stage === "failed") {
-        off();
-        setPending(instanceId, null);
-        setError(instanceId, { message: progress.error ?? progress.message, blocker: null });
-        refresh();
-      }
-    });
-    try {
-      const started = await start(requestId);
-      if (!started.started) throw new Error(`${BRAND.NAME} couldn't start that.`);
-    } catch (error) {
-      off();
-      setPending(instanceId, null);
-      setApproval(instanceId, null);
-      setError(instanceId, { message: machineErrorText(error), blocker: null });
-    }
-  }, [onAccountChanged, refresh, setApproval, setError, setPending]);
-
-  const copyBox = useCallback(async (ctx: CloudBoxContext) => {
-    const copyMachine = window.ade.cloud?.copyMachine;
-    if (!copyMachine) return;
-    // The cards that offer Copy keep the list watched, so its account gives the words.
-    // A copy is a new computer at the same size: its rate is the size's, both prices under Pricing v3.
-    const account = watchedCloudMachines()?.account;
-    const words = cloudUnitWords(account);
-    const view = cloudPricingOf(account) ? cloudAdsViewOf(account) : null;
-    const shape = view && ctx.box.shapeId ? cloudShapeById(ctx.box.shapeId) : null;
-    const tier = shape ? cloudTiers(cloudCatalogOf(account)).find((entry) => entry.cpu === shape.cpu && entry.memoryGb === shape.memoryGb && entry.multiplierMilli === Math.round((ctx.box.hoursRate ?? -1) * 1000)) : null;
-    const rate = tier ? `uses ${cloudRateText(cloudTierRatePair(tier), view, words)}`
-      : ctx.box.hoursRate != null ? formatCloudHoursRate(ctx.box.hoursRate, words) : null;
-    const ok = await confirmDialog({
-      title: `Copy ${ctx.name}?`,
-      message: `${BRAND.NAME} makes a new computer with the same files (repos, lanes, installed dependencies) and signs it in as a new computer${rate ? `. It ${rate} while awake` : ""}. A big disk takes a few minutes.`,
-      confirmLabel: "Copy",
-    });
-    if (!ok) return;
-    await runLong(ctx, "copy", (requestId) => copyMachine({ requestId, instanceId: ctx.box.instanceId, name: `${ctx.name} copy` }));
-  }, [runLong]);
-
   const updateBox = useCallback(async (ctx: CloudBoxContext) => {
     const ok = await confirmDialog({
       title: `Update ${ctx.name}?`,
@@ -459,122 +349,6 @@ export function useCloudBoxActions(args: {
     });
     if (ok) await run(ctx, "update");
   }, [run]);
-
-  /**
-   * Move to the other kind. `shape` picks the new computer's size (the
-   * Android notice asks for the smallest full computer that runs it, Large);
-   * without it the new one keeps this size.
-   */
-  const moveBox = useCallback(async (ctx: CloudBoxContext, shape?: CloudShapeId | null) => {
-    const moveMachine = window.ade.cloud?.moveMachine;
-    if (!moveMachine) return;
-    const to = ctx.box.type === "vm" ? "box" : "vm";
-    // The size the new computer gets: the one asked for, else this one's
-    // (main falls back to Small the same way).
-    const target = (shape ? cloudShapeById(shape) : null)
-      ?? cloudShape(ctx.box.shapeId)
-      ?? cloudShapeFor(ctx.box.resources)
-      ?? cloudShapeById("2x4");
-    // A full computer smaller than Large runs Docker but not Android: say so.
-    const runs = cloudShapeRunsAndroid(target.id)
-      ? "Android and Docker; it uses credits faster"
-      : "Docker; it uses credits faster. Android needs a Large or X-Large full computer: resize it after the move, or use Move in the Android pane";
-    const ok = await confirmDialog({
-      title: to === "vm" ? `Move ${ctx.name} to a full computer?` : `Move ${ctx.name} to a standard computer?`,
-      message: to === "vm"
-        ? `${BRAND.NAME} makes a ${cloudFullComputerSizeLabel(target)} full computer (${runs}), copies every repo, lane and chat on ${ctx.name} into it, then deletes ${ctx.name}. Running processes stop.`
-        : `${BRAND.NAME} makes a standard computer, copies every repo, lane and chat on ${ctx.name} into it, then deletes ${ctx.name}. Docker images and volumes stay behind, and running processes stop.`,
-      confirmLabel: "Move",
-      destructive: true,
-      size: "md",
-    });
-    if (!ok) return;
-    await runLong(ctx, "move", (requestId) => moveMachine({
-      requestId,
-      instanceId: ctx.box.instanceId,
-      machineKey: ctx.accountMachine?.machineKey ?? null,
-      to,
-      ...(shape ? { shape } : {}),
-    }));
-  }, [runLong]);
-
-  /**
-   * Reconnect: a box removed from ADE keeps its files and identity, and its
-   * ADE refuses the account until it is signed in again. ADE does that on the
-   * box and approves it with this computer's account; it comes back as the
-   * same machine under Your computers.
-   */
-  const reconnectBox = useCallback(async (ctx: CloudBoxContext) => {
-    const reconnectMachine = window.ade.cloud?.reconnectMachine;
-    if (!reconnectMachine) return;
-    await runLong(ctx, "reconnect", (requestId) => reconnectMachine({ requestId, instanceId: ctx.box.instanceId }));
-  }, [runLong]);
-
-  /** The ⋯ menu items for a box, after the row's own (Rename, Test…). */
-  const actionsFor = useCallback((ctx: CloudBoxContext, _onAccountError: (message: string) => void): MachineAction[] => {
-    const { box } = ctx;
-    const busy = pendingById[box.instanceId] != null;
-    const suspended = box.pastDue;
-    const items: MachineAction[] = [];
-    // The server lists what this computer refuses (a Mac: size, copy, move, update, backups).
-    const allows = (action: CloudComputerAction) => cloudMachineAllows(box, action);
-    const mac = isCloudMacMachine(box);
-    if (box.state === "running") {
-      // A Mac's sleep is its stop: the server saves its drive and lets the Mac go.
-      items.push({ key: "cloud-sleep", label: mac ? "Stop now" : "Sleep", icon: <Moon size={14} />, disabled: busy, onSelect: () => void sleep(ctx) });
-    }
-    // A computer the server can't wake now says why on its row (`unavailable`), with no Wake;
-    // so does a Mac whose drive is gone or that is still saving it.
-    const macPhase = mac ? cloudMacPhaseOf(box.mac, box.state) : null;
-    const macCantStart = macPhase === "drive_lost" || macPhase === "stopping";
-    if ((box.state === "asleep" || box.state === "stopped") && !suspended && !box.unavailable && !macCantStart) {
-      items.push({
-        key: "cloud-wake",
-        label: box.state === "stopped" ? "Start" : "Wake",
-        icon: <Sun size={14} />,
-        disabled: busy,
-        onSelect: () => void run(ctx, "wake"),
-      });
-    }
-    if (box.state === "running" && box.resources && allows("resize")) {
-      items.push({ key: "cloud-resize", label: "Resize…", icon: <ArrowsOutSimple size={14} />, disabled: busy, onSelect: () => setResizing(ctx) });
-    }
-    if (box.machineKey && allows("copy") && (box.state === "running" || box.state === "asleep" || box.state === "stopped")) {
-      items.push({ key: "cloud-copy", label: "Copy…", icon: <Copy size={14} />, disabled: busy, onSelect: () => void copyBox(ctx) });
-    }
-    if (box.machineKey && allows("move") && (box.state === "running" || box.state === "asleep" || box.state === "stopped")) {
-      items.push({
-        key: "cloud-move",
-        label: box.type === "vm" ? "Move to a standard computer…" : "Move to a full computer…",
-        icon: <ArrowsLeftRight size={14} />,
-        disabled: busy,
-        onSelect: () => void moveBox(ctx),
-      });
-    }
-    if (allows("update") && (box.state === "running" || box.state === "asleep" || box.state === "stopped")) {
-      items.push({ key: "cloud-update", label: "Update this computer", icon: <ArrowClockwise size={14} />, disabled: busy, onSelect: () => void updateBox(ctx) });
-    }
-    if (allows("backup") && (box.state === "running" || box.state === "asleep" || box.state === "stopped")) {
-      items.push({ key: "cloud-backup", label: "Back up now", icon: <CloudArrowUp size={14} />, disabled: busy, onSelect: () => void run(ctx, "backup") });
-    }
-    // A box that joined once (it carries its machine key) and left the account.
-    if (ctx.accountKnown && !ctx.accountMachine && box.machineKey && !suspended && window.ade?.cloud?.reconnectMachine
-      && (box.state === "running" || box.state === "asleep" || box.state === "stopped")) {
-      items.push({ key: "cloud-reconnect", label: `Reconnect to ${BRAND.NAME}`, icon: <PlugsConnected size={14} />, disabled: busy, onSelect: () => void reconnectBox(ctx) });
-    }
-    // No Remove or Forget for a live cloud computer: hiding a computer that
-    // still uses credits would be a trap. Delete computer is the way out.
-    items.push({
-      key: "cloud-delete",
-      label: "Delete computer",
-      ariaLabel: `Delete ${ctx.name} on ${BRAND.CLOUD_NAME}`,
-      icon: <Trash size={14} />,
-      danger: true,
-      disabled: busy || box.state === "deleting",
-      onSelect: () => void deleteBox(ctx),
-    });
-    return items;
-  }, [copyBox, deleteBox, moveBox, pendingById, reconnectBox, run, sleep, updateBox]);
 
   const dialog: ReactNode = resizing ? (
     <CloudResizeDialog
@@ -591,18 +365,14 @@ export function useCloudBoxActions(args: {
   return {
     pendingById,
     errorById,
-    /** A copy's or move's sign-in link, while the new computer waits for the person (its card's Approve). */
-    approvalById,
     dismissError: (instanceId: string) => setError(instanceId, null),
     /** Shows a failure of an action run outside this hook (a lane job) where its own failures show. */
     reportError: (instanceId: string, message: string) => setError(instanceId, { message, blocker: null }),
-    actionsFor,
     wake: (ctx: CloudBoxContext) => run(ctx, "wake"),
     /** The person's update, with its confirm: Retry on a failed update line. */
     update: updateBox,
     removeFromAde,
     forgetFromAccount,
-    moveBox,
     /** Opens the Resize dialog (rendered by `dialog`). */
     resize: (ctx: CloudBoxContext) => setResizing(ctx),
     growDisk,
@@ -624,6 +394,8 @@ function toastTitle(action: CloudMachineActionKind, name: string): string {
       return `Deleted ${name}`;
     case "update":
       return `Updating ${name}`;
+    case "sign-in":
+      return `${name} is signed in`;
   }
 }
 
@@ -656,7 +428,7 @@ function CloudResizeDialog({
       open
       onOpenChange={(open) => { if (!open) onCancel(); }}
       title={`Resize ${name}`}
-      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and ${BRAND.NAME} on it starts again in a few seconds.`}
+      description={`${name} restarts to change size. Its files stay; running chats, terminals and processes stop, and it is usually back in a few minutes.`}
       size="sm"
       actions={[
         {

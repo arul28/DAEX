@@ -21,6 +21,12 @@ export const SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS = 15_000;
 /** Heavy read timeout (git diffs, file trees, transcripts, PRs, usage, search). */
 export const HEAVY_REMOTE_READ_TIMEOUT_MS = 25_000;
 
+/**
+ * The check before a lane move deletes its DAEX Cloud computer: one fetch per
+ * project, then a read of every lane. A read cut short keeps the computer.
+ */
+export const BATCH_SOURCE_CHECK_TIMEOUT_MS = 180_000;
+
 /** Domains whose reads spawn git/ripgrep/fs walks or aggregate large payloads. */
 const HEAVY_READ_DOMAINS: ReadonlySet<string> = new Set([
   "diff",
@@ -46,6 +52,8 @@ const HEAVY_READ_ACTIONS: ReadonlySet<string> = new Set([
   "projects.listMyGitHubRepos",
   "ai.getStatus",
   "work_tools.scanListeningProcesses",
+  "external-sessions.list",
+  "external-sessions.getDetail",
 ]);
 
 /** Classifies a runtime action read into `light` (8 s / 15 s slow) or `heavy` (25 s). */

@@ -17,7 +17,9 @@ export const PROCESS_START_TIME_TOLERANCE_MS = 1_000;
  * `lstart` renders in the process locale -- a de_DE or fr_FR host prints
  * "Mi 6 Aug ..." or "mer. 6 août ...", which `Date.parse` rejects -- so the
  * locale is pinned to C. Without that pin the probe returns null on every
- * non-English machine.
+ * non-English machine. It also renders local time with no zone, so the zone is
+ * pinned to UTC: a long-running process keeps the zone it started in, and a
+ * laptop that has since travelled would be read hours off.
  */
 export function readProcessStartTimeMs(
   pid: number,
@@ -33,15 +35,23 @@ export function readProcessStartTimeMs(
       // A missing pid makes `ps` complain on stderr, which would otherwise land
       // in the launch agent's log once a minute for a process that is gone.
       stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, LC_ALL: "C", LANG: "C" },
+      env: psStartTimeEnv(),
     });
   } catch {
     // No such process, or `ps` is unavailable. Both mean "no identity".
     return null;
   }
-  // `ps` pads the day of month ("Aug  6"); Date.parse rejects the double space.
-  const startedAtMs = Date.parse(raw.trim().replace(/\s+/g, " "));
+  const startedAtMs = parsePsStartTime(raw);
   return Number.isFinite(startedAtMs) ? startedAtMs : null;
+}
+
+function psStartTimeEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: "C", LANG: "C", TZ: "UTC" };
+}
+
+/** `ps` pads the day of month ("Aug  6"); Date.parse rejects the double space. */
+function parsePsStartTime(raw: string): number {
+  return Date.parse(`${raw.trim().replace(/\s+/g, " ")} UTC`);
 }
 
 /**
@@ -64,7 +74,7 @@ export function readProcessStartTimesMs(
         encoding: "utf8",
         timeout: 2_000,
         maxBuffer: 256 * 1024,
-        env: { ...process.env, LC_ALL: "C", LANG: "C" },
+        env: psStartTimeEnv(),
       },
       // `ps` exits 1 when one of the pids is gone; the rest are still printed.
       (_error, stdout) => {
@@ -72,7 +82,7 @@ export function readProcessStartTimesMs(
         for (const line of String(stdout ?? "").split("\n")) {
           const match = /^\s*(\d+)\s+(.+?)\s*$/u.exec(line);
           if (!match) continue;
-          const startedAtMs = Date.parse(match[2]!.replace(/\s+/g, " "));
+          const startedAtMs = parsePsStartTime(match[2]!);
           if (Number.isFinite(startedAtMs)) times.set(Number(match[1]), startedAtMs);
         }
         resolve(times);
@@ -169,4 +179,34 @@ export function recordWriterGone(
   const startedAtMs = startTimeOf(pid);
   if (startedAtMs != null) return startedAtMs - writtenAtMs > RECORD_WRITER_GAP_MS;
   return writtenAtMs <= nowMs && computerBootedAtMs(nowMs) - writtenAtMs > RECORD_WRITER_GAP_MS;
+}
+
+/**
+ * The state letter and field 22 (start, in clock ticks since boot) of a Linux
+ * process, read without a subprocess. Null off Linux or when unreadable.
+ */
+export function readLinuxProcessStat(pid: number): { state: string; startTicks: number } | null {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The name (field 2) may hold spaces and parentheses.
+    const fields = raw.slice(raw.lastIndexOf(")") + 2).trim().split(/\s+/u);
+    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+    const startTicks = Number(fields[19]);
+    return fields[0] && Number.isSafeInteger(startTicks) && startTicks >= 0
+      ? { state: fields[0], startTicks }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** New on every boot of a Linux kernel, unchanged by a resume from memory. Null off Linux or when unreadable. */
+export function readLinuxBootId(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
+  } catch {
+    return null;
+  }
 }

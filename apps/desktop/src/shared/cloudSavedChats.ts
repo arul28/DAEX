@@ -4,6 +4,7 @@
  */
 
 import {
+  CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
   type CloudChatComputer,
@@ -13,6 +14,8 @@ import {
   type CloudChatRowSettings,
   type CloudChatTranscriptPage,
   type CloudComputerDeleteReason,
+  type CloudSessionEdit,
+  type CloudSessionEditResponse,
 } from "../../../account-directory/src/cloud/contract";
 import { bytesToBase64 } from "./base64";
 import type { CloudSavedChatProof } from "./cloudApiClient";
@@ -65,6 +68,17 @@ export const SAVED_CHAT_STOPPED_STATUS = "interrupted";
  */
 export const SAVED_CHAT_WAITING_STATUS = "waiting";
 
+/** A saved row that is no chat of its own (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`): every list and restore of chats skips it. */
+export function isNativeSubagentCopy(row: Pick<CloudChatRow, "spawnKind">): boolean {
+  return row.spawnKind === CLOUD_NATIVE_SUBAGENT_SPAWN_KIND;
+}
+
+/** The saved row id of one such subagent (the server's `[A-Za-z0-9._:-]{1,160}`). */
+export function nativeSubagentCopyId(parentSessionId: string, agentId: string): string {
+  const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
+  return `${clean(parentSessionId)}:sub:${clean(agentId)}`.slice(0, 160);
+}
+
 /** The machine key a saved-chat machine id names, or null. */
 export function savedChatsMachineKey(machineId: string | null | undefined): string | null {
   if (!machineId?.startsWith(SAVED_CHATS_MACHINE_PREFIX)) return null;
@@ -81,6 +95,9 @@ export type CloudSavedChatReadArgs = { machineKey: string; chatId: string; befor
 export type CloudSavedChatDeleteArgs = { machineKey: string; chatId: string };
 export type CloudSavedLaneDeleteArgs = { machineKey: string; laneId: string };
 export type CloudSavedChatsSettleArgs = { machineKey: string; chatIds: string[]; settled: boolean };
+/** A change to chats, CLIs or shells of a computer that is not awake; it does the same to its own at its next wake. */
+export type CloudSavedSessionsEditArgs = { machineKey: string; sessionIds: string[]; edit: CloudSessionEdit };
+export type { CloudSessionEdit, CloudSessionEditResponse };
 export type CloudSavedChatsSettleResult = { ok: true; chatIds: string[]; settledAt: string | null };
 /** One proof picture a saved chat cited, by the chat's own saved copy (`machineKey`, `chatId`). */
 export type CloudSavedChatProofArgs = { machineKey: string; chatId: string; artifactId: string };
@@ -110,6 +127,11 @@ export function cloudSavedChatPartUrl(base: string, machineKey: string, chatId: 
 
 export function cloudSavedChatLaneUrl(base: string, machineKey: string, laneId: string): string {
   return `${cloudSavedChatsUrl(base)}/${encodeURIComponent(machineKey)}/lanes/${encodeURIComponent(laneId)}`;
+}
+
+/** `/edits`, and `/edits/applied` where a computer answers for the ones it has done. */
+export function cloudSavedSessionEditsUrl(base: string, machineKey: string, step?: "applied"): string {
+  return `${cloudSavedChatsUrl(base)}/${encodeURIComponent(machineKey)}/edits${step ? `/${step}` : ""}`;
 }
 
 export function cloudSavedChatsSettleUrl(base: string, machineKey: string): string {

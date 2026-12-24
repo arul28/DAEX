@@ -23,7 +23,7 @@ import type {
   AgentLedgerStatusResponse,
 } from "./agentLedger";
 import { ConditionalEtagCache, InFlightGetCoalescer, cloneConditionalCacheValue, jwtSubjectScope, type ConditionalEtagLookup } from "./conditionalEtagCache";
-import { cloudSavedChatLaneUrl } from "./cloudSavedChats";
+import { cloudSavedChatLaneUrl, cloudSavedSessionEditsUrl } from "./cloudSavedChats";
 import {
   CLOUD_CAPSULE_UPLOAD_HEADER,
   CLOUD_CHAT_PROOF_MIME,
@@ -92,6 +92,8 @@ import {
   type CloudAutomationSummary,
   type CloudChatRow,
   type CloudChatTranscriptPage,
+  type CloudSessionEdit,
+  type CloudSessionEditResponse,
   type CloudFreeRecord,
   type CloudInstance,
   type CloudLaunchJoinRequest,
@@ -117,13 +119,21 @@ import {
   type CloudRemoteSignInStatus,
   type CloudServerLaunchRequest,
   type CloudBotLaunchRequest,
+  type CloudRunnerLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceMacViewPath } from "../../../account-directory/src/cloud/contract";
+import type {
+  CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
+  CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
+} from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
+import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
+import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
+import type { CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
+  CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
   CLOUD_LAUNCH_ZEN_QUERY,
   cloudBotCopyPath,
@@ -132,8 +142,8 @@ import {
   type CloudAccountSecretKind,
   type CloudAccountSecrets,
   type CloudAccountSignInsWithCarried,
-  type CloudAgentLimitsState,
-  type CloudAgentLimitsUpdate,
+  type CloudAlwaysAllowState,
+  type CloudAlwaysAllowUpdate,
   type CloudBotCopySummary,
   type CloudBotShelf,
   type CloudCtoCopySummary,
@@ -160,6 +170,8 @@ import {
   type CloudFreeModelsConsentRequest,
   type CloudSponsoredSeenRequest,
   type CloudSponsoredHideRequest,
+  type CloudSponsoredFeedbackAnswer,
+  type CloudSponsoredFeedbackRequest,
   type CloudSponsoredState,
   type CloudPhoneState,
   type CloudRepoSnapshotDeleteResult,
@@ -327,7 +339,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       // A token that fails after the limit has nobody waiting for it.
       tokenWait.catch(() => undefined);
       const token = await Promise.race([tokenWait, late]).finally(() => clearTimeout(timer));
-      if (!token) throw new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401);
+      if (!token) throw markExpected(new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401), "user");
       headers.authorization = `Bearer ${token}`;
       if (conditionalRead) {
         conditionalSubject = jwtSubjectScope(token);
@@ -511,6 +523,17 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** `enabled` false with `readOnly` true: blocked, but reading works (`reason` is the server's sentence). */
     access: () => request<CloudAccess>("GET", CLOUD_PATHS.access),
     account: () => request<CloudAccountState>("GET", CLOUD_PATHS.account, { conditional: true }),
+    /** DAEX Upstream's page. Null: it does not reach this account, or an older server. */
+    upstreamHome: () => orNullOn404(() => request<CloudUpstreamHome>("GET", CLOUD_PATHS.upstream, { conditional: true })),
+    /** One issue with its text and comments. A refusal says why it is not offered. */
+    upstreamIssue: (repo: string, number: number) =>
+      request<CloudUpstreamIssueDetail>("GET", `${CLOUD_PATHS.upstreamIssue}?repo=${encodeURIComponent(repo)}&number=${number}`, { conditional: true }),
+    upstreamJoin: (join: CloudUpstreamJoin) => request<CloudUpstreamJoinAnswer>("POST", CLOUD_PATHS.upstreamProjects, { body: join }),
+    upstreamGithub: () => request<CloudUpstreamGithub>("GET", CLOUD_PATHS.upstreamGithub),
+    upstreamGithubConnect: (start: CloudUpstreamGithubStart) => request<CloudUpstreamGithubStarted>("POST", CLOUD_PATHS.upstreamGithub, { body: start }),
+    upstreamGithubSignIn: (id: string) => request<CloudUpstreamGithubSignIn>("GET", `${CLOUD_PATHS.upstreamGithubSignIn}?id=${encodeURIComponent(id)}`),
+    upstreamGithubDisconnect: () => request<CloudUpstreamGithubDisconnected>("DELETE", CLOUD_PATHS.upstreamGithub),
+    upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account
      * (`POST /cloud/referrals/redeem`). A refusal throws `CloudApiError` with
@@ -518,6 +541,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     redeemInvite: (code: string) =>
       request<unknown>("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }),
+    /** This account's first agent run (`POST /cloud/first-agent-run`, always 204); a Gravity ad that brought the account is credited with it. */
+    reportFirstAgentRun: () => request<unknown>("POST", CLOUD_PATHS.firstAgentRun, { body: {} }),
     /**
      * Combined cold-launch / foreground read (`GET /cloud/bootstrap`), returning
      * machines, account state, and (unless `includeInstances: false`) cloud
@@ -563,6 +588,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** A person has a chat or terminal of this ADE Cloud computer open. */
     sponsoredSeen: (input: CloudSponsoredSeenRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.sponsoredSeen, { body: input }),
     sponsoredHide: (input: CloudSponsoredHideRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.sponsoredHide, { body: input }),
+    /** The person's thumbs up or down on a kept card (the server forwards it to Gravity). */
+    sponsoredFeedback: (input: CloudSponsoredFeedbackRequest) => request<CloudSponsoredFeedbackAnswer>("POST", CLOUD_PATHS.sponsoredFeedback, { body: input }),
     /** One card under a finished reply, or none (always a 200). */
     sponsoredAd: (input: CloudSponsoredAdRequest) => request<CloudSponsoredAdAnswer>("POST", CLOUD_PATHS.sponsoredAd, { body: input, timeoutMs: 10_000 }),
     /* ---- ADE Free Models (account level, `freeModels.ts`) ---- */
@@ -573,7 +600,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       }),
     /** A person has this ADE Free Models chat open on this device: its requests may run for a while. */
     freeModelsSeen: (input: CloudFreeModelsSeenRequest) => request<{ ok: boolean }>("POST", CLOUD_PATHS.freeModelsSeen, { body: input }),
-    listComputers: async () => (await request<{ data: CloudInstance[] }>("GET", CLOUD_PATHS.instances)).data,
+    listComputers: async () => (await request<{ data: CloudInstance[] }>("GET", CLOUD_PATHS.instances, { conditional: true })).data,
 
     /* ---- A lane on a new computer (the server launcher) ---- */
     /** Files first (at most 10, 25 MB each), then `startLaunch` names them by `fileId`. */
@@ -589,11 +616,14 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest) =>
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
       request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
-    activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1")),
+    activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),
+    /** One scout's newest computer start, in progress or failed in the last hour. An older server answers every launch: the caller filters. */
+    activeBotLaunches: (botId: string) =>
+      request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, `active=1&botId=${encodeURIComponent(botId)}`), { conditional: true }),
     /** The launch's messages, in order (row 1 is the first message). */
     launchMessages: (launchId: string) => request<{ messages: CloudLaunchMessage[] }>("GET", `${launchPath(launchId)}/messages`),
     /** A message for a chat launch whose chat doesn't exist yet; the same `messageId` is the same message. */
@@ -604,8 +634,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * `deleteComputer`: the person saw that someone used its computer (`computerInUse`) and chose to delete
      * that work too. Without it, a used computer is kept (`keptComputerId` on the answer).
      */
-    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean } = {}) =>
-      request<CloudLaunchRecord>("DELETE", options.deleteComputer ? launchUrl(launchPath(launchId), CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER) : launchUrl(launchPath(launchId))),
+    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null } = {}) =>
+      request<CloudLaunchRecord>("DELETE", launchUrl(
+        launchPath(launchId),
+        ...(options.deleteComputer ? [CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER] : []),
+        ...(options.deleteComputer && options.computerId ? [`${CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY}=${encodeURIComponent(options.computerId)}`] : []),
+      )),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
 
@@ -636,6 +670,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Every wake is use: it bills hours, and none is allowed at 0 hours. `origin: "mcp"`: an outside agent asked (refused on the free plan). */
     wake: (instanceId: string, origin?: "mcp") =>
       request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body: origin ? { origin } : {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+    /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done` (`signInCloudComputer`). */
+    signInComputer: (instanceId: string, ask: CloudSignInAsk) =>
+      request<CloudComputerSignInAnswer>("POST", `${instancePath(instanceId)}/sign-in`, { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
     /** The server wakes a sleeping computer first. `computerIdle` is needed to grow the disk of a running one. */
     resize: (instanceId: string, args: { cpu?: number; memory?: number; disk?: number; computerIdle?: boolean; origin?: "mcp" }) =>
       request<{ status: string }>("POST", `${instancePath(instanceId)}/resize`, { body: args, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
@@ -728,7 +765,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       if (args.cursor) query.set("cursor", args.cursor);
       const suffix = query.toString() ? `?${query.toString()}` : "";
       try {
-        return await request<{ chats: CloudChatRow[]; nextCursor: string | null }>("GET", `${CLOUD_PATHS.chats}${suffix}`);
+        return await request<{ chats: CloudChatRow[]; nextCursor: string | null }>("GET", `${CLOUD_PATHS.chats}${suffix}`, { conditional: true });
       } catch (error) {
         if (error instanceof CloudApiError && error.status === 404) return { chats: [], nextCursor: null };
         throw error;
@@ -762,6 +799,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/settle`,
         { body: { chatIds, settled } },
       ),
+    /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake; nothing wakes. */
+    editSavedSessions: (machineKey: string, sessionIds: string[], edit: CloudSessionEdit) =>
+      request<CloudSessionEditResponse>("POST", cloudSavedSessionEditsUrl("", machineKey), { body: { sessionIds, edit } }),
     /**
      * A saved chat's proof picture (a cited picture, or a still of a cited
      * video: `source`), read with no wake. Null when none was saved, or from
@@ -907,7 +947,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     unregisterAutomation: (ruleId: string, options?: { through?: string }) =>
       request<{ deleted: boolean; kept?: boolean }>("DELETE", `${automationPath(ruleId)}${options?.through ? `?through=${encodeURIComponent(options.through)}` : ""}`),
-    /** Run now: a run made on ADE Cloud, under the agent limits. */
+    /** Run now: a run made on ADE Cloud. */
     runAutomation: (ruleId: string) => request<CloudAutomationRun>("POST", `${automationPath(ruleId)}/run`, { timeoutMs: timeoutMs * 4 }),
     automationRuns: async (ruleId: string) => (await request<{ runs: CloudAutomationRun[] }>("GET", `${automationPath(ruleId)}/runs`)).runs,
 
@@ -990,13 +1030,21 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     deleteCapsule: (machineKey: string, chatId: string) =>
       orNullOn404(() => request<{ deleted: boolean }>("DELETE", cloudCapsulePath(machineKey, chatId))),
     /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
-    /** The account's lane backups (of one lane with `laneId`, made on one computer with `machineKey`), newest first; empty from an older server. */
+    /** The account's newest lane backups (of one lane with `laneId`; with `machineKey` all that one computer made or restored), newest first; empty from an older server. */
     laneBackups: async (laneId?: string | null, machineKey?: string | null): Promise<CloudLaneBackup[]> => {
       const query = new URLSearchParams();
       if (laneId) query.set("laneId", laneId);
       if (machineKey) query.set("machineKey", machineKey);
-      const suffix = query.size ? `?${query.toString()}` : "";
-      return (await orNullOn404(() => request<{ backups: CloudLaneBackup[] }>("GET", `${CLOUD_PATHS.backups}${suffix}`)))?.backups ?? [];
+      const all = new Map<string, CloudLaneBackup>();
+      // `next` gets smaller with each page, so this ends; an older server names none and gives its first 200.
+      for (let before = Infinity; ;) {
+        const suffix = query.size ? `?${query.toString()}` : "";
+        const page = await orNullOn404(() => request<{ backups: CloudLaneBackup[]; next?: number }>("GET", `${CLOUD_PATHS.backups}${suffix}`));
+        for (const backup of page?.backups ?? []) all.set(`${backup.machineKey}/${backup.laneId}`, backup);
+        if (!machineKey || !page?.next || page.next >= before) return [...all.values()];
+        before = page.next;
+        query.set("before", String(before));
+      }
     },
     laneBackup: (machineKey: string, laneId: string) =>
       orNullOn404(() => request<CloudLaneBackup>("GET", cloudBackupPath(machineKey, laneId))),
@@ -1036,11 +1084,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(() => request<AccountLaneIndexPutResult>("PUT", CLOUD_PATHS.accountLanes, { body: index })),
 
     /* Account data and integrations with no computer. Null: an older server without the route (keep today's behavior). */
-    /** The account's agent limits. 409 `limits_unreadable` when a newer ADE saved them. */
-    agentLimits: () => orNullOn404(() => request<CloudAgentLimitsState>("GET", CLOUD_EDGE_PATHS.limits)),
-    /** Changes only the fields sent; 409 `limits_changed` when `ifRevision` is no longer the stored one. */
-    saveAgentLimits: (update: CloudAgentLimitsUpdate) =>
-      orNullOn404(() => request<CloudAgentLimitsState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
+    /** The account's always-allow rules. 409 `limits_unreadable` when a newer ADE saved them. */
+    alwaysAllow: () => orNullOn404(() => request<CloudAlwaysAllowState>("GET", CLOUD_EDGE_PATHS.limits)),
+    /** 409 `limits_changed` when `ifRevision` is no longer the stored one. */
+    saveAlwaysAllow: (update: CloudAlwaysAllowUpdate) =>
+      orNullOn404(() => request<CloudAlwaysAllowState>("PUT", CLOUD_EDGE_PATHS.limits, { body: update })),
     /** Saved secrets' names (never values), account-wide or of one repository (`origin`). */
     accountSecrets: (args: { kind?: CloudAccountSecretKind; origin?: string | null } = {}) => {
       const query = new URLSearchParams();
@@ -1058,6 +1106,25 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** The skills every scout shares and the "about you" notes (`origin`: only what that project's scouts see). */
     botShelf: (origin?: string | null) =>
       orNullOn404(() => request<CloudBotShelf>("GET", `${CLOUD_EDGE_PATHS.botsShelf}${origin ? `?origin=${encodeURIComponent(origin)}` : ""}`)),
+    /* Texting a scout from Messages (`scoutTexts.ts` on the server). Null: an older server without it. */
+    /** What this account sees: hidden, off, waiting for the first text, or on. */
+    scoutTexts: () => orNullOn404(() => request<CloudScoutTexts>("GET", CLOUD_EDGE_PATHS.scoutTexts)),
+    /** Sets up texting, or moves it to another scout. */
+    setUpScoutTexts: (setup: CloudScoutTextsSetup) =>
+      request<CloudScoutTexts>("POST", CLOUD_EDGE_PATHS.scoutTexts, { body: setup }),
+    /** `bot`: only while that scout is still the one texted. */
+    turnOffScoutTexts: (bot?: string) => orNullOn404(() => request<CloudScoutTexts>("DELETE", cloudScoutTextsOffPath(bot))),
+    /** From the scout's home computer: the relay hook its texts wait on. */
+    connectScoutTexts: (botId: string) =>
+      orNullOn404(() => request<CloudScoutTextsConnected>("POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { body: { botId } })),
+    /** From the scout's home computer: one text, question, file or typing mark to the person. */
+    sendScoutText: (send: CloudScoutTextSend) =>
+      request<CloudScoutTextSent>("POST", CLOUD_EDGE_PATHS.scoutTextsSend, { body: send, timeoutMs: timeoutMs * 2 }),
+    /** A picture or file the person texted. Null once it is gone. */
+    scoutTextFile: async (fileId: string): Promise<{ bytes: ArrayBuffer; contentType: string } | null> => {
+      const response = await orNullOn404(() => request<Response>("GET", cloudScoutTextFilePath(fileId), { rawResponse: true, timeoutMs: timeoutMs * 2 }));
+      return response ? { bytes: await response.arrayBuffer(), contentType: response.headers.get("content-type") ?? "application/octet-stream" } : null;
+    },
     /** One fixed Linear read with the project's connection; 409 `linear_needs_renewal` / `linear_not_connected` say why not. */
     linearQuery: (query: CloudLinearQueryRequest) =>
       orNullOn404(() => request<CloudLinearQueryResult>("POST", CLOUD_EDGE_PATHS.linearQuery, { body: query })),
@@ -1067,11 +1134,23 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     jiraIssue: (issue: CloudJiraIssueRequest) =>
       orNullOn404(() => request<CloudJiraIssueResult>("POST", CLOUD_EDGE_PATHS.jiraIssue, { body: issue })),
     /** From the computer, at rest: the event topics and optional per-topic filters that wake it (the whole list; `[]` removes it). */
-    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) =>
-      orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
-        body: { topics, ...(filters && Object.keys(filters).length > 0 ? { filters } : {}) } satisfies CloudEventWakesRequest,
+    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) => {
+      // A pre-waits directory ignores unknown fields. Never let it install a
+      // wait-only topic as unfiltered or strip conditions off a shared topic.
+      const body: CloudEventWakesRequest = { topics: [] };
+      for (const topic of topics) {
+        const entries = filters?.[topic] ?? [];
+        const waits = entries.filter(filter => filter.waitUntil !== undefined);
+        if (waits.length) (body.waitFilters ??= {})[topic] = waits;
+        if (waits.length && waits.length === entries.length) continue;
+        body.topics.push(topic);
+        if (entries.length) (body.filters ??= {})[topic] = entries.filter(filter => filter.waitUntil === undefined);
+      }
+      return orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
+        body,
         headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
-      })),
+      }));
+    },
     /**
      * From the computer, at rest: the open pull requests the server watches
      * for it (the whole list; `[]` removes it). `serverWatched: false` means

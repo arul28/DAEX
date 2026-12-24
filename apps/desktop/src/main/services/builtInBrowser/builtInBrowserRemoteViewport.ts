@@ -142,7 +142,8 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
   /** Why the tab keeps its own size for a remote viewer, as a sentence; null when the viewer's size may apply. */
   function blocker(
     tab: BrowserTabState,
-    slot?: RemoteViewportSlot,
+    slot: RemoteViewportSlot | undefined,
+    userControlled: boolean,
   ): string | null {
     if (slot?.yielded) return "The tab's size was changed on the desktop, so it stays at that size.";
     if (tab.emulation && !(slot && owns(tab, slot))) {
@@ -151,7 +152,8 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
     if (deps.isTabOnScreen?.(tab.id)) return "Someone is looking at this tab on the desktop, so it keeps the desktop's size.";
     if (tab.recording || tab.recordingStarting) return "The tab is being recorded, so it keeps the recording's size.";
     if (tab.devToolsMode !== null) return "DevTools is open on this tab, so it keeps its own size.";
-    if (tab.handoff) return "Someone is signing in on this tab, so it keeps its own size.";
+    // The viewer in control is the one who signs in: the page fits their screen.
+    if (tab.handoff && !userControlled) return "Someone is signing in on this tab, so it keeps its own size.";
     if (slot?.failed) return "The desktop couldn't lay this tab out at your screen's size.";
     return null;
   }
@@ -220,9 +222,9 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
     try {
       if (next) {
         // Re-checked here: the desktop may have moved since the read queued it.
-        if (blocker(tab, slot)) return;
+        if (blocker(tab, slot, source === "controller")) return;
         await deps.acquireDebuggerHold(tab, "emulation");
-        if (!isLive(tab, slot) || agentActive() || blocker(tab, slot)) {
+        if (!isLive(tab, slot) || agentActive() || blocker(tab, slot, source === "controller")) {
           if (!tab.emulation) deps.releaseDebuggerHold(tab, "emulation");
           return;
         }
@@ -235,7 +237,7 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
           else await clearOverride(tab);
           return;
         }
-        if (!deps.isWatched(tab.id) || blocker(tab, slot)) {
+        if (!deps.isWatched(tab.id) || blocker(tab, slot, source === "controller")) {
           // The watch lapsed, or the desktop took the tab (on screen, a
           // recording, DevTools), while this was on its way: back to the
           // tab's own size rather than leave a viewer layout nobody watches.
@@ -283,12 +285,12 @@ export function createRemoteViewport(deps: RemoteViewportDeps) {
      */
     sync(tab: BrowserTabState, viewport: BuiltInBrowserRemoteViewport | null): RemoteViewportAnswer {
       const heldSlot = slots.get(tab.id);
-      const reason = blocker(tab, heldSlot);
+      const userControlled = viewport?.userControlled === true;
+      const reason = blocker(tab, heldSlot, userControlled);
       if (reason) {
         if (heldSlot && needsRelease(heldSlot)) void queue(tab, heldSlot, null, "release");
         return viewport ? { viewportApplied: false, viewportNote: reason } : {};
       }
-      const userControlled = viewport?.userControlled === true;
       if (!userControlled && deps.isAgentUsingTab?.(tab.id)) {
         return viewport
           ? { viewportApplied: false, viewportNote: "An agent is browsing this tab. Take over to change its layout." }

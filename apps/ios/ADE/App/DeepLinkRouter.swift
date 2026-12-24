@@ -83,6 +83,42 @@ final class DeepLinkRouter {
   /// notice instead of doing nothing.
   private var routedCount = 0
 
+  /// A guest lane share link or grant received before `.laneShareGuestHost()` mounted
+  /// (e.g., cold launch from universal link or push notification). Held until the
+  /// host attaches and consumes it.
+  enum PendingGuestLaneRoute: Equatable {
+    case link(String)
+    case grant(String)
+  }
+
+  private(set) var pendingGuestLaneRoute: PendingGuestLaneRoute?
+
+  func consumePendingGuestLaneRoute() -> PendingGuestLaneRoute? {
+    let route = pendingGuestLaneRoute
+    pendingGuestLaneRoute = nil
+    return route
+  }
+
+  func clearPendingGuestLaneRoute() {
+    pendingGuestLaneRoute = nil
+  }
+
+  private func routeGuestShareLink(token: String) {
+    if LaneShareGuestPresenter.shared.isHostMounted {
+      LaneShareGuestPresenter.shared.openLinkClosingRootSheets(token: token, sync: SyncService.shared)
+    } else {
+      pendingGuestLaneRoute = .link(token)
+    }
+  }
+
+  private func routeGuestShareGrant(grantId: String) {
+    if LaneShareGuestPresenter.shared.isHostMounted {
+      LaneShareGuestPresenter.shared.openGrantClosingRootSheets(grantId: grantId, sync: SyncService.shared)
+    } else {
+      pendingGuestLaneRoute = .grant(grantId)
+    }
+  }
+
   private init() {}
 
   /// Every tap must land somewhere visible: an ADE link this build cannot act
@@ -242,12 +278,15 @@ final class DeepLinkRouter {
       else { return }
       routeLinearIssue(identifier: identifier, url: url)
     case "github":
-      // `ade://github/connected?signIn=…&status=…` ends the account's GitHub
-      // sign-in when the web session did not catch it (the browser opened the
-      // link instead); `ade://github/installed` comes back from the App's
-      // install page. Both only re-read state; neither carries a credential.
+      // `ade://github/auth?signIn=…&status=…&code=…` finishes a 1-step GitHub
+      // account sign-in if the callback returns via Safari / GitHub Mobile;
+      // `ade://github/connected?signIn=…&status=…` ends a GitHub App connect
+      // when the web session did not catch it; `ade://github/installed` comes
+      // back from the App's install page.
       routedCount += 1
       switch pathComponents.first?.lowercased() {
+      case "auth":
+        AccountService.shared.handleGithubOneStepAuthCallback(url)
       case "connected":
         let callback = GitHubConnectCallback(url: url)
         Task { await GitHubAccountConnection.shared.handleConnectedLink(callback) }
@@ -261,11 +300,18 @@ final class DeepLinkRouter {
       // on the Scouts tab (the Hub's Scouts list with no project open); an
       // unknown or deleted id opens the list, with no error.
       routedCount += 1
-      let botId = pathComponents.first
-      let hasOpenProject = SyncService.shared?.activeProjectId != nil
-        || SyncService.shared?.isAccountProjectScope == true
-      let target: BotsStore.OpenTarget = hasOpenProject ? .projectTab : .hub
-      BotsStore.shared.requestOpen(botId: botId, target: target)
+      BotsStore.shared.requestOpen(botId: pathComponents.first)
+    case "call":
+      // `daex://call/bot/<id>` and `daex://call/session/<id>`: opens the chat and dials.
+      guard pathComponents.count == 2,
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return landOnBrokenLink() }
+      let kind = pathComponents[0].lowercased()
+      routeCall(
+        bot: kind == "bot" ? pathComponents[1] : nil,
+        session: kind == "session" ? pathComponents[1] : nil,
+        query: ADEDeepLinkURLParsing.adeQueryValues(from: components),
+        attentionItemId: attentionItemId
+      )
     case "lane-share-request":
       // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
       // and Deny are its actions). Settings › Sharing lists the open requests.
@@ -273,11 +319,19 @@ final class DeepLinkRouter {
             ADEDeepLinkURLParsing.isValidOpaqueId(requestId) else { return landOnBrokenLink() }
       routedCount += 1
       SyncService.shared?.presentSettings(.sharing, anchor: "sharing-requests")
+      Task { await LaneShareGuestStore.shared.refreshAll(force: true) }
     case "lane-share-link":
-      // `daex://lane-share-link/<token>`: someone's link to ask to join their
-      // lane. Joining opens the lane, which happens on a computer.
-      guard let token = pathComponents.first, !token.isEmpty, token.count <= 64 else { return landOnBrokenLink() }
-      postSendToMac(url: url)
+      // `daex://lane-share-link/<token>`: knock or one-time link to join someone's lane natively.
+      guard let token = pathComponents.first,
+            LaneShareValidation.isValidLinkToken(token) else { return landOnBrokenLink() }
+      routedCount += 1
+      routeGuestShareLink(token: token)
+    case "lane-share":
+      // `daex://lane-share/<grantId>`: open a shared lane (or pending invite accept sheet) natively.
+      guard let grantId = pathComponents.first,
+            LaneShareValidation.isValidGrantId(grantId) else { return landOnBrokenLink() }
+      routedCount += 1
+      routeGuestShareGrant(grantId: grantId)
     case "invite":
       // `daex://invite/<CODE>`: the invite page's "Open in DAEX". Signed out,
       // the code waits in the sign-in sheet's invite box and is entered right
@@ -294,8 +348,11 @@ final class DeepLinkRouter {
         if AccountService.shared.isSignedIn {
           SyncService.shared?.openedInviteCode = code
           SyncService.shared?.presentSettings(.account)
+        } else if PendingInvite.isPromo(code), let held = SyncService.shared?.pendingInviteCode, !PendingInvite.isPromo(held) {
+          // An ad's code in a link never replaces a friend's invite already held.
         } else {
           SyncService.shared?.pendingInviteCode = code
+          PendingInvite.fromLink.send(code)
         }
       }
     case "settings":
@@ -371,7 +428,9 @@ final class DeepLinkRouter {
       return (.integrations, "appstore")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
-    case "integrations.ade-cloud", "integrations.ade-cloud-spending", "integrations.ade-cloud-agent-limits":
+    case "integrations.ade-cloud-agent-limits":
+      return (.adeCloud, CloudAlwaysAllowedRows.anchor)
+    case "integrations.ade-cloud", "integrations.ade-cloud-spending":
       return (.adeCloud, nil)
     case _ where entryId.hasPrefix("ade-cloud."):
       return (.adeCloud, nil)
@@ -395,6 +454,8 @@ final class DeepLinkRouter {
       return (.notifications, nil)
     case _ where entryId.hasPrefix("lanes-git."):
       return (.lanes, nil)
+    case "chat.voice-conversations", "agents.dictation":
+      return (.voice, nil)
     case _ where entryId.hasPrefix("chat."):
       return (.chat, nil)
     case _ where entryId.hasPrefix("appearance."):
@@ -493,6 +554,11 @@ final class DeepLinkRouter {
         accountProject: ADEDeepLinkURLParsing.accountProjectId(from: query),
         attentionItemId: attentionItemId
       )
+    case "bot":
+      routedCount += 1
+      BotsStore.shared.requestOpen(botId: query["id"])
+    case "call":
+      routeCall(bot: query["bot"], session: query["session"], query: query, attentionItemId: attentionItemId)
     case "automation-run":
       guard ADEDeepLinkURLParsing.isValidOpaqueId(query["rule"]),
             ADEDeepLinkURLParsing.isValidOpaqueId(query["id"]) else {
@@ -560,13 +626,59 @@ final class DeepLinkRouter {
               || query["branch"] == nil else { return true }
       routeLinearIssue(identifier: identifier, url: url)
     case "lane-share-link":
-      // A link to ask to join someone's lane: joining happens on a computer.
-      guard let token = query["id"], !token.isEmpty, token.count <= 64 else { return true }
-      postSendToMac(url: url)
+      // `https://ade-app.dev/open?type=lane-share-link&id=<token>`: open natively in `LaneShareLinkSheet`.
+      guard let token = query["id"], LaneShareValidation.isValidLinkToken(token) else {
+        landOnBrokenLink()
+        return true
+      }
+      routedCount += 1
+      routeGuestShareLink(token: token)
+    case "lane-share":
+      // `https://ade-app.dev/open?type=lane-share&id=<grantId>`: open natively in guest flow.
+      guard let grantId = query["id"], LaneShareValidation.isValidGrantId(grantId) else {
+        landOnBrokenLink()
+        return true
+      }
+      routedCount += 1
+      routeGuestShareGrant(grantId: grantId)
+    case "lane-share-request":
+      guard let requestId = query["id"], ADEDeepLinkURLParsing.isValidOpaqueId(requestId) else {
+        landOnBrokenLink()
+        return true
+      }
+      routedCount += 1
+      SyncService.shared?.presentSettings(.sharing, anchor: "sharing-requests")
+      Task { await LaneShareGuestStore.shared.refreshAll(force: true) }
     default:
       break
     }
     return true
+  }
+
+  /// Opens a chat and calls it. A link names one of the two; `VoiceCallCenter`
+  /// asks first when another call is running.
+  private func routeCall(bot: String?, session: String?, query: [String: String], attentionItemId: String?) {
+    switch (bot, session) {
+    case (let botId?, nil) where BotRegistry.isBotId(botId):
+      routedCount += 1
+      BotsStore.shared.requestOpen(botId: botId)
+      VoiceCallCenter.shared.call(.scout(botId: botId), patience: 60)
+    case (nil, let sessionId?):
+      let ownership = ADEDeepLinkURLParsing.ownership(from: query)
+      let accountProject = ADEDeepLinkURLParsing.accountProjectId(from: query)
+      // A link that lost part of itself must not dial either.
+      guard ADEDeepLinkURLParsing.isValidOpaqueId(sessionId), let scope = sessionNavigationScope(from: query),
+            ownership != .malformed, accountProject != .malformed else {
+        return landOnBrokenLink()
+      }
+      routeSession(
+        sessionId: sessionId, scope: scope, ownership: ownership,
+        accountProject: accountProject, attentionItemId: attentionItemId
+      )
+      VoiceCallCenter.shared.call(.chat(sessionId: sessionId), patience: 60)
+    default:
+      landOnBrokenLink()
+    }
   }
 
   // MARK: - Owned links (machine + project)
@@ -1009,15 +1121,16 @@ final class DeepLinkRouter {
   /// the chat's account project, as Activity's kept-lane open does.
   /// Minimal read-only project summary for opening a resting cloud scope when
   /// the account project list hasn't mapped this repository yet.
+  /// Only a GitHub address names the project: the address of a project DAEX
+  /// hosts is a private code, not a name and not a repository on GitHub.
   private static func restingCloudProjectSummary(id: String, origin: String?, fallbackName: String) -> MobileProjectSummary {
-    let parts = origin?.split(separator: "/").map(String.init) ?? []
-    let name = parts.last ?? fallbackName
+    let repo = gitHubRepo(fromOrigin: origin)
     return MobileProjectSummary(
       id: id,
-      displayName: name,
+      displayName: repo?.name ?? fallbackName,
       rootPath: nil,
-      repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
-      repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
+      repoOwner: repo?.owner,
+      repoName: repo?.name,
       defaultBaseRef: nil,
       laneCount: 0,
       isAvailable: true,
@@ -1253,6 +1366,12 @@ final class DeepLinkRouter {
       handle(url, attentionItemId: attentionItemId)
       return
     }
+    if let grantId = (stringValue(from: userInfo["grantId"]) ?? stringValue(from: userInfo["laneShareGrantId"])),
+       LaneShareValidation.isValidGrantId(grantId) {
+      routedCount += 1
+      routeGuestShareGrant(grantId: grantId)
+      return
+    }
     if let sessionId = userInfo["sessionId"] as? String, !sessionId.isEmpty {
       post(
         kind: "session",
@@ -1273,6 +1392,8 @@ final class DeepLinkRouter {
         kind: "pr",
         identifier: prId,
         prNumber: prNumberValue(from: userInfo["prNumber"]),
+        repoOwner: stringValue(from: userInfo["repoOwner"]),
+        repoName: stringValue(from: userInfo["repoName"]),
         detailTab: prDetailTab(from: stringValue(from: userInfo["detailTab"])),
         accountMachineKey: stringValue(from: userInfo["accountMachineKey"]),
         attentionItemId: attentionItemId,

@@ -299,7 +299,6 @@ struct WorkDrawerGitTabView: View {
         laneId: laneId,
         initialSnapshot: snapshot,
         allLaneSnapshots: resolved.all,
-        initialSection: .git,
         showsBackButton: false,
         embedded: true,
         machineName: machineName.isEmpty ? nil : machineName,

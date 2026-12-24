@@ -27,9 +27,11 @@ enum ADECloudMachine {
 /// in contract.ts). The phone always shows the server's sentence; the code
 /// only decides the state (for example "out of hours" keeps reading on).
 enum CloudRefusalCode {
+  static let botComputerGone = "bot_computer_gone"
+
   static let all: Set<String> = [
     "account_blocked", "out_of_hours", "over_plan_disk", "too_many_awake",
-    "computer_deleting", "computer_deleted", "unavailable", "update_in_progress",
+    "computer_deleting", "computer_deleted", "bot_computer_gone", "unavailable", "update_in_progress",
     "update_needed", "computer_busy", "creates_paused", "rate_limited",
     "needs_paid_plan", "disk_limit", "over_plan_limits", "git_credential_missing",
     "github_app_not_installed", "template_unset", "template_unavailable",
@@ -66,7 +68,9 @@ enum CloudRefusalCode {
 struct CloudServerInstance: Decodable, Equatable {
   let id: String
   let name: String?
-  let status: String
+  private(set) var status: String
+  /// `status` is this phone's reading of the computer's own word (`goingToSleep`), not the account's.
+  private(set) var saidItRests = false
   let pastDue: Bool
   /// The computer saves its work for an idle cleanup now: a wake is still
   /// needed even when `status` reads running (`idleSaving`, newer servers).
@@ -106,6 +110,8 @@ struct CloudServerInstance: Decodable, Equatable {
   let backups: Backups?
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
+  /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`signedOut`). False from an older server.
+  let signedOut: Bool
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -141,7 +147,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut
   }
 
   init(id: String, name: String?, status: String, pastDue: Bool, idleSaving: Bool = false, metadata: [String: String], laneWork: CloudPhoneMachine.LaneWork? = nil) {
@@ -167,6 +173,7 @@ struct CloudServerInstance: Decodable, Equatable {
     statusReason = nil
     backups = nil
     usedMilli = nil
+    signedOut = false
   }
 
   init(from decoder: Decoder) throws {
@@ -193,6 +200,7 @@ struct CloudServerInstance: Decodable, Equatable {
     statusReason = c.lenient(StatusReason.self, forKey: .statusReason)
     backups = c.lenient(Backups.self, forKey: .backups)
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
+    signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
   }
 
   var isMac: Bool { os == "mac" }
@@ -238,6 +246,25 @@ struct CloudServerInstance: Decodable, Equatable {
   /// On its way to sleep (`stopping`): it reads "Going to sleep" and offers
   /// no wake until it rests (a Mac saving its drive is `macStopping`).
   var isStopping: Bool { status == "stopping" }
+
+  /// This computer as it reads once it said itself that it goes to sleep,
+  /// while the account still lists it running.
+  func goingToSleep() -> CloudServerInstance {
+    guard status == "running" else { return self }
+    var next = self
+    next.status = "stopping"
+    next.saidItRests = true
+    return next
+  }
+
+  /// Without the computer's own word, as the account last said it.
+  func asAccountSaid() -> CloudServerInstance {
+    guard saidItRests else { return self }
+    var next = self
+    next.status = "running"
+    next.saidItRests = false
+    return next
+  }
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).
@@ -271,7 +298,7 @@ struct CloudSavedChatRow: Decodable, Equatable {
   let machineKey: String
   let chatId: String
   let instanceId: String?
-  let title: String?
+  var title: String?
   let laneId: String?
   let laneName: String?
   let status: String?
@@ -297,6 +324,9 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// The chat a subagent chat belongs to, and how it was made (newer servers).
   let parentChatId: String?
   let spawnKind: String?
+  /// The transcript of a subagent inside a chat (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`
+  /// in the server's contract.ts): no chat of its own, so no list shows it.
+  var isNativeSubagentCopy: Bool { spawnKind == "native_subagent" }
   /// The chat's composer settings as its computer last saved them (thinking
   /// level, Fast, preset, access mode). Nil from an older server or computer.
   let settings: [String: RemoteJSONValue]?
@@ -306,10 +336,14 @@ struct CloudSavedChatRow: Decodable, Equatable {
   let laneColor: String?
   /// ISO timestamp when this saved chat was settled (ADE-325), or nil.
   var settledAt: String?
+  /// Pinned, and the ISO time a snooze ends. Older computers and servers leave them out.
+  var pinned: Bool
+  var snoozedUntil: String?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
+    case pinned, snoozedUntil
   }
 
   init(from decoder: Decoder) throws {
@@ -337,6 +371,60 @@ struct CloudSavedChatRow: Decodable, Equatable {
     settings = c.lenient([String: RemoteJSONValue].self, forKey: .settings)
     laneColor = cloudLaneColor(c.lenient(String.self, forKey: .laneColor))
     settledAt = c.lenient(String.self, forKey: .settledAt)
+    pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
+    snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
+  }
+}
+
+/// A change to a chat or CLI of a cloud computer that isn't awake
+/// (`CloudSessionEdit` in contract.ts). Only what is set is sent.
+enum CloudSessionEdit: Encodable, Equatable {
+  case title(String)
+  case pinned(Bool)
+  /// Nil wakes a snoozed one.
+  case snoozedUntil(String?)
+  case settled(Bool)
+  /// `permanent`: its computer is deleted and the person was told this can't be undone.
+  case deleted(permanent: Bool)
+
+  private enum CodingKeys: String, CodingKey { case title, pinned, snoozedUntil, settled, deleted, permanent }
+
+  var isDelete: Bool {
+    if case .deleted = self { return true }
+    return false
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .title(let title): try c.encode(title, forKey: .title)
+    case .pinned(let pinned): try c.encode(pinned, forKey: .pinned)
+    case .snoozedUntil(let until): try c.encode(until, forKey: .snoozedUntil)
+    case .settled(let settled): try c.encode(settled, forKey: .settled)
+    case .deleted(let permanent):
+      try c.encode(true, forKey: .deleted)
+      if permanent { try c.encode(true, forKey: .permanent) }
+    }
+  }
+}
+
+/// One change this phone made to a saved chat, as the chat's saved row shows it.
+struct CloudSavedChatChange {
+  let machineKey: String
+  let chatId: String
+  let edit: CloudSessionEdit
+  /// What a `.settled` edit left on the row.
+  let settledAt: String?
+
+  func apply(to row: inout CloudSavedChatRow) {
+    guard row.chatId == chatId, row.machineKey.lowercased() == machineKey.lowercased() else { return }
+    switch edit {
+    case .title(let title): row.title = title
+    case .pinned(let pinned): row.pinned = pinned
+    case .snoozedUntil(let until): row.snoozedUntil = until
+    case .settled: row.settledAt = settledAt
+    case .deleted: break
+    }
   }
 }
 
@@ -692,6 +780,15 @@ struct CloudServerClient {
     case server(Int, message: String?)
     case transport
     case unreadable
+
+    /// No answer or a server fault, not a refusal: the same request can work a moment later.
+    var isLostAnswer: Bool {
+      switch self {
+      case .transport: true
+      case .server(let status, _): status >= 500
+      default: false
+      }
+    }
   }
 
   var baseURL: URL
@@ -1046,6 +1143,20 @@ struct CloudServerClient {
     return try JSONDecoder().decode(SavedChatsSettleResult.self, from: data)
   }
 
+  /// Changes sessions of a computer that isn't awake (`POST /cloud/chats/:m/edits`):
+  /// the account shows it now, and the computer does it at its next wake.
+  /// Answers the ids it changed.
+  func editSavedSessions(machineKey: String, sessionIds: [String], edit: CloudSessionEdit) async throws -> [String] {
+    struct RequestBody: Encodable {
+      let sessionIds: [String]
+      let edit: CloudSessionEdit
+    }
+    struct Answer: Decodable { let sessionIds: [String] }
+    let body = try JSONEncoder().encode(RequestBody(sessionIds: sessionIds, edit: edit))
+    let data = try await send("POST", "cloud/chats/\(segment(machineKey))/edits", body: body, timeout: 30)
+    return try JSONDecoder().decode(Answer.self, from: data).sessionIds
+  }
+
   /// Wakes (or starts) a computer. Answers its status: `running` once up (or `updating` when updating on wake).
   @discardableResult
   func start(instanceId: String) async throws -> String {
@@ -1343,33 +1454,54 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
   return .server(status, message: message)
 }
 
-/// The one-tap way out of a GitHub access refusal on a cloud start: the
-/// button's words and the GitHub page it opens. `repo_not_selected` opens the
-/// installation's repo picker; else the app's install page.
+/// The one-tap way out of a GitHub access refusal on a cloud start: either
+/// connecting the account's GitHub App via in-app OAuth (`git_credential_missing`)
+/// or opening the targeted GitHub install/repo-picker page (`github_app_not_installed`,
+/// `repo_not_selected`).
 struct CloudGitHubRefusalAction: Equatable {
+  enum Kind: Equatable {
+    case connectOAuth
+    case openInstallURL(URL)
+  }
+
   let label: String
-  let url: URL
+  let kind: Kind
+
+  /// Targeted GitHub page for install/manage actions (or fallback install URL).
+  var url: URL {
+    switch kind {
+    case .openInstallURL(let url): return url
+    case .connectOAuth: return adeGitHubAppInstallURL
+    }
+  }
 
   static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing"]
 
+  init(label: String, kind: Kind) {
+    self.label = label
+    self.kind = kind
+  }
+
   init(label: String, url: URL) {
     self.label = label
-    self.url = url
+    self.kind = .openInstallURL(url)
   }
 
   /// Nil for a refusal that isn't about GitHub access.
   init?(code: String, reason: String?, installUrl: String?, actionLabel: String?) {
     guard Self.codes.contains(code) else { return nil }
-    let defaultLabel: String
-    if reason == "repo_not_selected" {
-      defaultLabel = "Select repo on GitHub"
-    } else if code == "github_app_not_installed" || reason == "app_not_installed" {
-      defaultLabel = "Install on GitHub"
+    let parsedURL = installUrl
+      .flatMap { URL(string: $0) }
+      .flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
+    let opensInstallPage = code == "github_app_not_installed"
+      || reason == "app_not_installed"
+      || reason == "repo_not_selected"
+    if opensInstallPage {
+      let defaultLabel = reason == "repo_not_selected" ? "Select repo on GitHub" : "Install on GitHub"
+      self.init(label: actionLabel ?? defaultLabel, kind: .openInstallURL(parsedURL ?? adeGitHubAppInstallURL))
     } else {
-      defaultLabel = "Connect GitHub"
+      self.init(label: actionLabel ?? "Connect GitHub", kind: .connectOAuth)
     }
-    let url = installUrl.flatMap { URL(string: $0) }.flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil } ?? adeGitHubAppInstallURL
-    self.init(label: actionLabel ?? defaultLabel, url: url)
   }
 }
 
@@ -1481,6 +1613,8 @@ struct CloudExecResult: Decodable {
 struct CloudComputerOutcome {
   let ok: Bool
   let message: String
+  /// "Sign in again": the page where the person approves the computer.
+  var approvalUrl: URL? = nil
 }
 
 /// Commits and pushes every project's lanes on the computer (`ade cloud
@@ -1551,6 +1685,48 @@ extension CloudServerClient {
         try await Task.sleep(for: .milliseconds(500))
       }
     }
+  }
+
+  /// How often "Sign in again" asks how far the computer is, and how long
+  /// (`signInCloudComputer`, `shared/cloudMachineActions.ts`).
+  static let signInAskEvery: Duration = .seconds(4)
+  static let signInWait: TimeInterval = 8 * 60
+  /// Asks in a row that may get no answer before it gives up: the computer signs in without them.
+  static let signInLostAsks = 5
+
+  /// "Sign in again" (`POST /cloud/instances/:id/sign-in`): the same request,
+  /// asked again until it is in, wakes the computer, hands it a new sign-in
+  /// and says how far it is. DAEX on it restarts. Only the first ask wakes it
+  /// (`started` on the others), so one that is put to sleep meanwhile stays so.
+  func signInComputer(instanceId: String) async throws -> CloudComputerOutcome {
+    struct Answer: Decodable {
+      let state: String
+      let approvalUrl: String?
+    }
+    var lost = 0
+    let deadline = Date().addingTimeInterval(Self.signInWait)
+    var started = false
+    while Date() < deadline {
+      if started { try await Task.sleep(for: Self.signInAskEvery) }
+      let ask = Data((started ? "{\"started\":true}" : "{}").utf8)
+      let data: Data
+      do {
+        data = try await send("POST", "cloud/instances/\(segment(instanceId))/sign-in", body: ask, timeout: 180)
+        lost = 0
+        started = true
+      } catch let failure as Failure where started && lost < Self.signInLostAsks && failure.isLostAnswer {
+        lost += 1
+        continue
+      }
+      guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else { throw Failure.unreadable }
+      if answer.state == "done" {
+        return CloudComputerOutcome(ok: true, message: "Signed in to \(Brand.name) again.")
+      }
+      if answer.state == "needs_approval", let url = answer.approvalUrl.flatMap(URL.init(string:)) {
+        return CloudComputerOutcome(ok: true, message: "Approve its sign-in on the page, and it signs in on its own.", approvalUrl: url)
+      }
+    }
+    return CloudComputerOutcome(ok: false, message: "It hasn't signed in yet. Try again in a few minutes.")
   }
 
   /// How long a command waits for a DAEX Cloud Mac it just started, and how

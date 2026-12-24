@@ -1,5 +1,7 @@
 /** Shared session/terminal utilities for the renderer. */
 
+import { stripAnsiSequences } from "../../shared/ansiStrip";
+import { cutTextAtCodePoint } from "../../shared/codePointText";
 import { PROVIDER_DISPLAY_NAME } from "../../shared/providers";
 
 import type { AgentChatProvider, AgentChatSession, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
@@ -207,6 +209,7 @@ export function defaultSessionLabel(toolType: string | null | undefined): string
   if (toolType === "codex-orchestrated") return "Codex worker";
   if (toolType === "opencode-orchestrated") return "OpenCode worker";
   if (toolType === "claude-chat") return "Claude chat";
+  if (toolType === "t3-chat") return "T3 Code history";
   if (toolType === "codex-chat") return "Codex chat";
   if (toolType === "opencode-chat") return "OpenCode chat";
   if (toolType === "pi-chat") return "Pi chat";
@@ -333,6 +336,7 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
   if (toolType === "codex-orchestrated") return "Codex worker runtime";
   if (toolType === "opencode-orchestrated") return "OpenCode worker runtime";
   if (toolType === "claude-chat") return "Claude chat";
+  if (toolType === "t3-chat") return "T3 Code history";
   if (toolType === "codex-chat") return "Codex chat";
   if (toolType === "opencode-chat") return "OpenCode chat";
   if (toolType === "muse-chat") return "Muse chat";
@@ -365,18 +369,8 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
  * Used by SessionCard and WorkViewArea.
  */
 
-// The OSC body stops at ESC, so it ends at the first ST (see ansiStrip.ts).
-const LABEL_OSC_REGEX = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|(?=\u001b))/g;
-const LABEL_CSI_REGEX = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-const LABEL_CHARSET_REGEX = /\u001b[\(\)][0-9A-Za-z]/g;
-const LABEL_TWO_CHAR_ESC_REGEX = /\u001b(?:[@-Z\\-_]|[0-9=>])/g;
-
 export function stripTerminalLabelControls(raw: string): string {
-  return raw
-    .replace(LABEL_OSC_REGEX, "")
-    .replace(LABEL_CSI_REGEX, "")
-    .replace(LABEL_CHARSET_REGEX, "")
-    .replace(LABEL_TWO_CHAR_ESC_REGEX, "")
+  return stripAnsiSequences(raw)
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
 }
 
@@ -488,7 +482,7 @@ export function secondarySessionLabel(session: TerminalSessionSummary): string {
 
 export function truncateSessionLabel(text: string, max = 24): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max - 1)}...`;
+  return `${cutTextAtCodePoint(text, max - 1)}...`;
 }
 
 /**
@@ -519,4 +513,18 @@ export function sessionActivityInstant(
   session: Pick<TerminalSessionSummary, "lastActivityAt" | "settledAt" | "endedAt" | "startedAt">,
 ): string {
   return session.lastActivityAt ?? session.settledAt ?? session.endedAt ?? session.startedAt;
+}
+
+/** Per-scope LRU cap for sessions hydrated on demand past the bounded list page. */
+export const MAX_HYDRATED_SESSIONS_PER_SCOPE = 24;
+
+/** Refresh or insert an entry at the tail of an LRU-bounded `Map`. */
+export function touchLruMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }

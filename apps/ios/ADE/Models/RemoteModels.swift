@@ -264,6 +264,43 @@ struct MobileProjectSummary: Codable, Equatable, Identifiable {
   var accountProjectId: String? = nil
   /// The GitHub repository id, when the host knows it.
   var githubRepoId: Int? = nil
+  /// A computer said this project is not on GitHub: it sent `repoOwner` as
+  /// null, or its roster names an address elsewhere. A row without the field
+  /// (an older computer, this phone's saved list) says nothing. Never on the
+  /// wire itself.
+  var saidNotOnGitHub = false
+
+  /// Known not to be on GitHub. False while that is only unknown.
+  var isKnownNotOnGitHub: Bool {
+    if githubRepoId != nil || (repoOwner?.isEmpty == false && repoName?.isEmpty == false) { return false }
+    if let repoScopeKey, !repoScopeKey.isEmpty { return gitHubRepo(fromOrigin: repoScopeKey) == nil }
+    return saidNotOnGitHub
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, displayName, rootPath, repoOwner, repoName, repoScopeKey, defaultBaseRef, lastOpenedAt
+    case iconDataUrl, laneCount, isAvailable, isCached, isOpen, accountProjectId, githubRepoId
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    displayName = try container.decode(String.self, forKey: .displayName)
+    rootPath = try container.decodeIfPresent(String.self, forKey: .rootPath)
+    repoOwner = try container.decodeIfPresent(String.self, forKey: .repoOwner)
+    repoName = try container.decodeIfPresent(String.self, forKey: .repoName)
+    repoScopeKey = try container.decodeIfPresent(String.self, forKey: .repoScopeKey)
+    defaultBaseRef = try container.decodeIfPresent(String.self, forKey: .defaultBaseRef)
+    lastOpenedAt = try container.decodeIfPresent(String.self, forKey: .lastOpenedAt)
+    iconDataUrl = try container.decodeIfPresent(String.self, forKey: .iconDataUrl)
+    laneCount = try container.decode(Int.self, forKey: .laneCount)
+    isAvailable = try container.decode(Bool.self, forKey: .isAvailable)
+    isCached = try container.decode(Bool.self, forKey: .isCached)
+    isOpen = try container.decodeIfPresent(Bool.self, forKey: .isOpen)
+    accountProjectId = try container.decodeIfPresent(String.self, forKey: .accountProjectId)
+    githubRepoId = try container.decodeIfPresent(Int.self, forKey: .githubRepoId)
+    saidNotOnGitHub = container.contains(.repoOwner) && repoOwner == nil
+  }
 
   init(
     id: String,
@@ -621,10 +658,11 @@ enum SyncDomainPhase: String, Codable, Equatable {
   case failed
 }
 
+/// `.syncingInitialData` and `.hydrating` are for a first load: a list whose
+/// rows already loaded for this project stays `.ready` while it is read again.
 struct SyncDomainStatus: Equatable {
   var phase: SyncDomainPhase
   var lastError: String?
-  var lastHydratedAt: Date?
 
   static let disconnected = SyncDomainStatus(phase: .disconnected)
 }
@@ -1941,6 +1979,9 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var provider: String
   var model: String
   var modelId: String?
+  /// The model Claude moved this chat to when the one asked for was not
+  /// available. While the chat is still on it, the newer-version strip hides.
+  var fellBackToModelId: String? = nil
   var sessionProfile: String?
   /// Which Claude/Codex provider account this chat runs as. Absent means the
   /// provider's default, which is also what every older host reports.
@@ -2033,6 +2074,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var lastTurnInterrupted: Bool? = nil
   /// Start of the currently active provider turn; nil when no turn is running.
   var currentTurnStartedAt: String? = nil
+  /// The live host's recovery target when the start is outside the snapshot.
+  var currentTurnId: String? = nil
   var idleSinceAt: String?
   var startedAt: String
   var endedAt: String?
@@ -2192,6 +2235,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.capabilityMode == rhs.capabilityMode,
       lhs.status == rhs.status,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
+      lhs.currentTurnId == rhs.currentTurnId,
       lhs.idleSinceAt == rhs.idleSinceAt,
       lhs.startedAt == rhs.startedAt,
       lhs.endedAt == rhs.endedAt,
@@ -2363,6 +2407,8 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   /// Nil with `reasoningEffortWasCleared` means the model's default effort.
   var reasoningEffort: String?
   var reasoningEffortWasCleared: Bool = false
+  /// Sent with the model group; nil when the chat did not fall back.
+  var fellBackToModelId: String?
 
   private enum CodingKeys: String, CodingKey {
     case permissionMode
@@ -2391,6 +2437,7 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case model
     case modelId
     case reasoningEffort
+    case fellBackToModelId
   }
 
   init(from decoder: Decoder) throws {
@@ -2475,6 +2522,7 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       reasoningEffort = Self.nonEmpty(try c.decodeIfPresent(String.self, forKey: .reasoningEffort))
       reasoningEffortWasCleared = reasoningEffort == nil
     }
+    fellBackToModelId = Self.nonEmpty(try c.decodeIfPresent(String.self, forKey: .fellBackToModelId))
   }
 
   private static func nonEmpty(_ value: String?) -> String? {
@@ -2492,7 +2540,8 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       modelId: modelId,
       modelIdWasCleared: modelIdWasCleared,
       reasoningEffort: reasoningEffort,
-      reasoningEffortWasCleared: reasoningEffortWasCleared
+      reasoningEffortWasCleared: reasoningEffortWasCleared,
+      fellBackToModelId: fellBackToModelId
     )
   }
 
@@ -2541,6 +2590,8 @@ struct AgentChatModelChange: Equatable {
   var modelIdWasCleared: Bool
   var reasoningEffort: String?
   var reasoningEffortWasCleared: Bool
+  /// Always sent with the model group by a host that has it, so applied as is.
+  var fellBackToModelId: String? = nil
   /// Set by `SyncService` when it keeps the change; 0 until then.
   var stamp: Int = 0
 }
@@ -2626,6 +2677,7 @@ extension AgentChatSessionSummary {
     model = change.model
     if change.modelId != nil || change.modelIdWasCleared { modelId = change.modelId }
     if change.reasoningEffort != nil || change.reasoningEffortWasCleared { reasoningEffort = change.reasoningEffort }
+    fellBackToModelId = change.fellBackToModelId
   }
 
   /// Overlay the mode fields from another summary (used to fold a cache-side
@@ -2712,6 +2764,14 @@ struct CtoModelPreferences: Codable, Hashable {
   /// Which signed-in account runs it (Claude and Codex only). Absent is the
   /// machine's default account; a patch without it keeps the stored one.
   var instanceId: String? = nil
+  /// Saved custom provider preset driving the route on desktop. Preserved on
+  /// reasoning/account edits that keep the same model; cleared when switching
+  /// to a different native model.
+  var presetId: String? = nil
+  /// Saved API-key credential driving the route on desktop. Preserved on
+  /// reasoning/account edits that keep the same model; cleared when switching
+  /// to a different native model.
+  var credentialId: String? = nil
 }
 
 /// Mirrors desktop `CtoAvatarLook`: how the CTO looks. Every field decodes
@@ -4192,6 +4252,10 @@ enum AgentChatNoticeKind: String, Codable, Equatable {
   case hostAsleep = "host_asleep"
   /// Resumed half of the same chip.
   case hostAwake = "host_awake"
+  /// A Claude fallback moved the chat to an older model (`status:
+  /// "model_fallback"`). Promoted from `status` so the turn fold keeps it in
+  /// view, as desktop does (`classifySystemNotice`).
+  case modelFallback = "model_fallback"
   /// Provider handoff divider. Synthesized locally from the `model_handoff`
   /// event — see `workModelHandoffNoticeDetail`.
   case modelHandoff = "model_handoff"
@@ -4275,6 +4339,7 @@ func normalizedSystemNoticeKind(from status: String?) -> AgentChatNoticeKind? {
   case AgentChatNoticeKind.claudeKeychainRetry.rawValue: return .claudeKeychainRetry
   case AgentChatNoticeKind.ctoContextRefreshed.rawValue: return .ctoContextRefreshed
   case AgentChatNoticeKind.claudeRootFullAccess.rawValue: return .claudeRootFullAccess
+  case AgentChatNoticeKind.modelFallback.rawValue: return .modelFallback
   default: return nil
   }
 }
@@ -4924,6 +4989,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Preserved raw so the Work timeline can reopen the existing card without
   /// widening the shared lifecycle event enum.
   var subagentResumed: Bool?
+  /// A progress event's own word that its helper is parked, waiting for a message.
+  var subagentStandby: Bool?
+  /// The computer a spawned chat runs on, when it is not this chat's.
+  var subagentChildMachineName: String?
   /// A spawned chat that started read-only (`permissionMode "plan"`): a background helper.
   var subagentReadOnly: Bool?
   /// HTTP status the host attached to a terminal SDK API error on a `done`
@@ -4984,6 +5053,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageAdeReasonLabel: String?
   /// True on a `status` event for a silent background wake (e.g. reaction) before visible work starts.
   var statusSilentTurn: Bool?
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]?
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet: Bool = false
   /// The name of the other person who wrote a `user_message` on a shared lane
@@ -4997,8 +5068,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
   /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
   var userMessageProvenance: WorkChatProvenance?
-  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
-  var userMessageSentThroughMcp = false
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`), or the person by text
+  /// (`metadata.phoneText`): its sender note is stripped too.
+  var userMessageCarriesSenderNote = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -5057,6 +5129,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     subagentSpawnDepth: Int? = nil,
     subagentResourceLinks: [AgentChatResourceLink]? = nil,
     subagentResumed: Bool? = nil,
+    subagentStandby: Bool? = nil,
+    subagentChildMachineName: String? = nil,
     subagentReadOnly: Bool? = nil,
     apiErrorStatus: Int? = nil,
     isLegacySubagentCompletedFrame: Bool = false,
@@ -5077,6 +5151,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     self.subagentSpawnDepth = subagentSpawnDepth
     self.subagentResourceLinks = subagentResourceLinks
     self.subagentResumed = subagentResumed
+    self.subagentStandby = subagentStandby
+    self.subagentChildMachineName = subagentChildMachineName
     self.subagentReadOnly = subagentReadOnly
     self.apiErrorStatus = apiErrorStatus
     self.isLegacySubagentCompletedFrame = isLegacySubagentCompletedFrame
@@ -5105,6 +5181,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var resultTruncatedForMobile: Bool?
     var resultOriginalBytes: Int?
     var resumed: Bool?
+    var standby: Bool?
+    var childMachineName: String?
     var readOnly: Bool?
     var accountLabel: String?
     var failDetail: String?
@@ -5121,12 +5199,13 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
     var metadataProvenance: WorkChatProvenance?
-    var metadataSentThroughMcp = false
+    var metadataCarriesSenderNote = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
     var turnId: String?
     var silentTurn: Bool?
+    var openPendingInputItemIds: [String]?
     var quiet: Bool?
 
     private struct MessageAuthor: Decodable {
@@ -5187,6 +5266,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case resultTruncatedForMobile
       case resultOriginalBytes
       case resumed
+      case standby
+      case childMachineName
       case readOnly
       case failDetail
       case failReason
@@ -5197,6 +5278,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case steerId
       case turnId
       case silentTurn
+      case openPendingInputItemIds
       case quiet
     }
 
@@ -5217,6 +5299,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       resultTruncatedForMobile = try? container.decodeIfPresent(Bool.self, forKey: .resultTruncatedForMobile)
       resultOriginalBytes = try? container.decodeIfPresent(Int.self, forKey: .resultOriginalBytes)
       resumed = try? container.decodeIfPresent(Bool.self, forKey: .resumed)
+      standby = try? container.decodeIfPresent(Bool.self, forKey: .standby)
+      childMachineName = try? container.decodeIfPresent(String.self, forKey: .childMachineName)
       readOnly = try? container.decodeIfPresent(Bool.self, forKey: .readOnly)
       accountLabel = try? container.decodeIfPresent(String.self, forKey: .accountLabel)
       failDetail = try? container.decodeIfPresent(String.self, forKey: .failDetail)
@@ -5226,6 +5310,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
       steerId = (try? container.decodeIfPresent(String.self, forKey: .steerId)).flatMap { $0 }
       silentTurn = try? container.decodeIfPresent(Bool.self, forKey: .silentTurn)
+      if let rawOpenIds = (try? container.decodeIfPresent([String].self, forKey: .openPendingInputItemIds)) ?? nil {
+        let trimmed = rawOpenIds.compactMap { nonEmptyTrimmed($0) }
+        openPendingInputItemIds = trimmed.isEmpty ? nil : trimmed
+      }
       quiet = try? container.decodeIfPresent(Bool.self, forKey: .quiet)
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
@@ -5257,7 +5345,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
            let botId = nonEmptyTrimmed(reply.botId) {
           metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
         }
-        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
+        metadataCarriesSenderNote = metadata.contains(MetadataKey("remoteMcp")) || metadata.contains(MetadataKey("phoneText"))
         // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
         let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
         if botReplyMissingOrNull {
@@ -5329,6 +5417,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     subagentResourceLinks = metadata?.resourceLinks
     let rawEvent = try? container.decode(EventRawFields.self, forKey: .event)
     subagentResumed = rawEvent?.resumed
+    subagentStandby = rawEvent?.standby
+    subagentChildMachineName = rawEvent?.childMachineName
     subagentReadOnly = rawEvent?.readOnly
     apiErrorStatus = rawEvent?.apiErrorStatus
     compactionAccountLabel = rawEvent?.accountLabel
@@ -5343,11 +5433,12 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
     statusSilentTurn = rawEvent?.type == "status" ? rawEvent?.silentTurn : nil
+    statusOpenPendingInputItemIds = rawEvent?.type == "status" ? rawEvent?.openPendingInputItemIds : nil
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
     userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
-    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
+    userMessageCarriesSenderNote = rawEvent?.type == "user_message" && rawEvent?.metadataCarriesSenderNote == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageIsCardAnswer = rawEvent?.type == "user_message" && rawEvent?.metadataMarksCardAnswer == true
@@ -5478,15 +5569,19 @@ struct AgentChatFileRef: Codable, Equatable, Hashable {
   var path: String
   var type: String
   var url: String? = nil
+  /// `"user_prompt"` for folded big-paste files so the host expands them inline
+  /// as user prompt text instead of an ordinary file attachment.
+  var intent: String? = nil
 }
 
 /// Wire form of chat attachments for `chat.send`, `chat.createDraft`,
 /// `chat.startLaunch` and `chat.queueLaunchMessage`: `path` + `type`, plus
-/// `url` only when it is non-empty.
+/// `url` only when it is non-empty, and `intent` when `"user_prompt"`.
 func chatAttachmentArgs(_ attachments: [AgentChatFileRef]) -> [[String: Any]] {
   attachments.map { ref in
     var entry: [String: Any] = ["path": ref.path, "type": ref.type]
     if let url = ref.url, !url.isEmpty { entry["url"] = url }
+    if ref.type == "file", ref.intent == "user_prompt" { entry["intent"] = "user_prompt" }
     return entry
   }
 }
@@ -6060,6 +6155,11 @@ private struct AgentChatPrWatchWakeContainer: Decodable {
   var terminalWatchWake: Wake?
 }
 
+/// `turn_health.providerRetry`: the provider's own record of a retry.
+private struct TurnHealthProviderRetry: Decodable {
+  let cause: String?
+}
+
 enum AgentChatEvent: Decodable, Equatable {
   case userMessage(text: String, attachments: [AgentChatFileRef]?, turnId: String?, steerId: String?, deliveryState: String?, processed: Bool?)
   case userMessageResolution(
@@ -6168,7 +6268,8 @@ enum AgentChatEvent: Decodable, Equatable {
     recoveryCount: Int,
     supportedActions: [String],
     automaticRecoveryAttempted: Bool,
-    sourceSessionId: String?
+    sourceSessionId: String?,
+    providerRetryCause: String?
   )
   /// An interrupted turn the host can resume (`turn_resumable`, ADE-350);
   /// empty `supportedActions` withdraws the offer.
@@ -6185,7 +6286,8 @@ enum AgentChatEvent: Decodable, Equatable {
     state: String,
     message: String,
     automatic: Bool,
-    at: String
+    at: String,
+    sourceSessionId: String? = nil
   )
   case turnRecovery(
     provider: String,
@@ -6195,7 +6297,8 @@ enum AgentChatEvent: Decodable, Equatable {
     message: String,
     automatic: Bool,
     at: String,
-    recoveryCount: Int
+    recoveryCount: Int,
+    sourceSessionId: String? = nil
   )
   case codexThreadDeleted(threadId: String, turnId: String?)
   case systemNotice(noticeKind: AgentChatNoticeKind, message: String, detail: RemoteJSONValue?, turnId: String?, steerId: String?)
@@ -6242,6 +6345,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var toolHold: AgentChatAdeCardToolHold? = nil
   /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
   var phoneLink: AgentChatAdeCardPhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in the chat.
+  var devicePick: AgentChatAdeCardDevicePick? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6249,7 +6354,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink, devicePick
   }
 
   init() {}
@@ -6274,6 +6379,39 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
     phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
+    devicePick = try? container.decodeIfPresent(AgentChatAdeCardDevicePick.self, forKey: .devicePick)
+  }
+}
+
+/// `device_pick`'s place, raw (`AdeCardDevicePick`). `WorkDevicePickFacts` checks it before use.
+struct AgentChatAdeCardDevicePick: Decodable, Equatable {
+  struct Next: Decodable, Equatable {
+    var label: String?
+  }
+
+  var kind: String?
+  var place: String?
+  var label: String?
+  var machineKey: String?
+  var platform: String?
+  var scope: String?
+  var price: String?
+  var next: Next?
+  var past: Bool?
+
+  private enum CodingKeys: String, CodingKey { case kind, place, label, machineKey, platform, scope, price, next, past }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    place = try? c.decodeIfPresent(String.self, forKey: .place)
+    label = try? c.decodeIfPresent(String.self, forKey: .label)
+    machineKey = try? c.decodeIfPresent(String.self, forKey: .machineKey)
+    platform = try? c.decodeIfPresent(String.self, forKey: .platform)
+    scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    price = try? c.decodeIfPresent(String.self, forKey: .price)
+    next = try? c.decodeIfPresent(Next.self, forKey: .next)
+    past = try? c.decodeIfPresent(Bool.self, forKey: .past)
   }
 }
 
@@ -6287,8 +6425,9 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
   var laneId: String? = nil
   var expiresAt: String? = nil
   var machineDeviceId: String? = nil
+  var version: String? = nil
 
-  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt, machineDeviceId }
+  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt, machineDeviceId, version }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -6297,6 +6436,7 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
     laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
     expiresAt = try? container.decodeIfPresent(String.self, forKey: .expiresAt)
     machineDeviceId = try? container.decodeIfPresent(String.self, forKey: .machineDeviceId)
+    version = try? container.decodeIfPresent(String.self, forKey: .version)
   }
 }
 
@@ -6404,6 +6544,12 @@ struct AgentChatAdeCardNavTarget: Decodable, Equatable {
   var detailTab: String?
   var branch: String?
   var issueIdentifier: String?
+}
+
+/// DAEX closed this card for a newer one that asks the same (`APPLE_PLAN_REPLACED`),
+/// which is not the person closing it.
+private func agentChatCardWasReplaced(_ answers: [String: RemoteJSONValue]?) -> Bool {
+  answers?["__closed"] == .string("replaced")
 }
 
 extension AgentChatEvent {
@@ -6529,6 +6675,7 @@ extension AgentChatEvent {
     case turnStartedAt
     case lastProgressAt
     case automaticRecoveryAttempted
+    case providerRetry
     case automatic
     case at
     case recoveryCount
@@ -6553,6 +6700,7 @@ extension AgentChatEvent {
     case suggestion
     case targetItemId
     case resolution
+    case answers
     case revisedPrompt
     case savedPath
     case url
@@ -6754,7 +6902,8 @@ extension AgentChatEvent {
     case "pending_input_resolved":
       self = .pendingInputResolved(
         itemId: try container.decode(String.self, forKey: .itemId),
-        resolution: try container.decode(String.self, forKey: .resolution),
+        resolution: agentChatCardWasReplaced(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
+          ? "replaced" : try container.decode(String.self, forKey: .resolution),
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "status":
@@ -7128,7 +7277,8 @@ extension AgentChatEvent {
         recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0,
         supportedActions: try container.decodeIfPresent([String].self, forKey: .supportedActions) ?? [],
         automaticRecoveryAttempted: try container.decodeIfPresent(Bool.self, forKey: .automaticRecoveryAttempted) ?? false,
-        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId),
+        providerRetryCause: nonEmptyTrimmed((try? container.decodeIfPresent(TurnHealthProviderRetry.self, forKey: .providerRetry))?.cause)
       )
     case "turn_resumable":
       self = .turnResumable(
@@ -7145,7 +7295,8 @@ extension AgentChatEvent {
         state: try container.decode(String.self, forKey: .state),
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decode(Bool.self, forKey: .automatic),
-        at: try container.decode(String.self, forKey: .at)
+        at: try container.decode(String.self, forKey: .at),
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "turn_recovery":
       self = .turnRecovery(
@@ -7156,7 +7307,8 @@ extension AgentChatEvent {
         message: try container.decode(String.self, forKey: .message),
         automatic: try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? false,
         at: try container.decode(String.self, forKey: .at),
-        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0
+        recoveryCount: try container.decodeIfPresent(Int.self, forKey: .recoveryCount) ?? 0,
+        sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
     case "codex_thread_deleted":
       self = .codexThreadDeleted(
@@ -8298,6 +8450,17 @@ struct SyncFileBlob: Codable, Equatable {
   var totalSize: Int? = nil
 }
 
+struct SyncFileRangeResult: Codable, Equatable {
+  var path: String
+  var encoding: String
+  var content: String
+  var rangeStart: Int
+  var rangeEnd: Int
+  var totalSize: Int
+  var nextOffset: Int?
+  var eof: Bool
+}
+
 struct ComputerUseArtifactSummary: Codable, Identifiable, Hashable {
   var id: String
   var artifactKind: String
@@ -8530,6 +8693,14 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Passive attribution only: it does not nest the row under the launcher.
   var launchedBySessionId: String? = nil
   var spawnKind: AgentChatSpawnKind? = nil
+  /// Host-computed count of settled same-lane nested subagents when a compact
+  /// `work.listSessions` page omits them (`excludeSettledSubagents: true`).
+  /// Absent on older hosts or when 0.
+  var settledSubagentCount: Int? = nil
+  /// True when this settled parent row was pulled into a capped Work page only
+  /// to keep an active/in-page subagent nested. Excluded from keyset cursor
+  /// calculation so "Show older settled" resumes at the true page boundary.
+  var rescuedSubagentParent: Bool? = nil
   /// The chat's side chat (`/side`) while it has one, projected by the host
   /// onto session rows and roster rows. Drives the row's side-chat mark.
   var sideChatSessionId: String? = nil
@@ -8639,6 +8810,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
       lhs.launchedBySessionId == rhs.launchedBySessionId,
       lhs.spawnKind == rhs.spawnKind,
+      lhs.settledSubagentCount == rhs.settledSubagentCount,
+      lhs.rescuedSubagentParent == rhs.rescuedSubagentParent,
       lhs.sideChatSessionId == rhs.sideChatSessionId,
       lhs.sideChatTurnsBehind == rhs.sideChatTurnsBehind,
       lhs.sideChatAnswering == rhs.sideChatAnswering,
@@ -8711,6 +8884,8 @@ extension TerminalSessionSummary {
     case orchestrationParentSessionId
     case launchedBySessionId
     case spawnKind
+    case settledSubagentCount
+    case rescuedSubagentParent
     case sideChatSessionId
     case sideChatTurnsBehind
     case sideChatAnswering
@@ -8779,6 +8954,8 @@ extension TerminalSessionSummary {
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     launchedBySessionId = try container.decodeIfPresent(String.self, forKey: .launchedBySessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
+    settledSubagentCount = try? container.decodeIfPresent(Int.self, forKey: .settledSubagentCount)
+    rescuedSubagentParent = try? container.decodeIfPresent(Bool.self, forKey: .rescuedSubagentParent)
     sideChatSessionId = try? container.decodeIfPresent(String.self, forKey: .sideChatSessionId)
     sideChatTurnsBehind = try? container.decodeIfPresent(Int.self, forKey: .sideChatTurnsBehind)
     sideChatAnswering = try? container.decodeIfPresent(Bool.self, forKey: .sideChatAnswering)
@@ -9137,6 +9314,7 @@ struct PrFile: Codable, Identifiable, Equatable {
 
 struct PrDetail: Codable, Equatable {
   var prId: String
+  var title: String? = nil
   var body: String?
   var assignees: [PrUser]
   var author: PrUser
@@ -9728,6 +9906,10 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
   var home: ExternalSessionHome?
   /// Size of the provider's session store entry on disk, when the host has it.
   var sizeBytes: Double?
+  /// In the list of one ended shell: how the host knows the session ran in it
+  /// ("output": the shell printed its text; "time": it started while the shell
+  /// was open). Nil in every other list, and from an older host.
+  var ranInTerminal: String?
 
   private enum CodingKeys: String, CodingKey {
     case provider
@@ -9747,6 +9929,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     case capabilities
     case home
     case sizeBytes
+    case ranInTerminal
   }
 
   init(
@@ -9818,6 +10001,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     // field, never the row.
     home = try? container.decodeIfPresent(ExternalSessionHome.self, forKey: .home)
     sizeBytes = try? container.decodeIfPresent(Double.self, forKey: .sizeBytes)
+    ranInTerminal = try? container.decodeIfPresent(String.self, forKey: .ranInTerminal)
     importedBefore = (try? container.decodeIfPresent(Bool.self, forKey: .importedBefore)) ?? false
   }
 }
@@ -11056,12 +11240,19 @@ struct WorkToolsBrowserTab: Codable, Identifiable, Equatable {
   var ownerChatSessionId: String?
   var recording: Bool
   var active: Bool
-  /// Why the agent handed this tab to a person on the desktop. Read-only here:
-  /// the sign-in has to happen in the real browser, so the phone can only say
-  /// that the lane is waiting on it.
+  /// Why the agent handed this tab to a person (a sign-in), while they have it.
   var handoffReason: String?
+  /// That hand-off's name, which `handBack` sends back. Nil from an older host.
+  var handoff: WorkToolsBrowserTabHandoff?
   /// An HTTP sign-in (Basic auth) the page waits on. Nil from an older host.
   var pendingHttpAuth: WorkToolsHttpAuthChallenge?
+}
+
+/// One hand-off of a tab: the chat that asked, and when. The desktop refuses a
+/// `handBack` that names an older one.
+struct WorkToolsBrowserTabHandoff: Codable, Equatable {
+  var chatSessionId: String
+  var startedAt: String
 }
 
 /// An HTTP sign-in (Basic or Digest auth, or a proxy) a desktop browser tab
@@ -11258,6 +11449,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
   case httpAuth(challengeId: String, username: String, password: String)
   /// Cancels the tab's pending HTTP sign-in: the page shows what the site sends without one.
   case cancelHttpAuth(challengeId: String)
+  /// The person is done with a tab the agent handed over for a sign-in.
+  case handBack(WorkToolsBrowserTabHandoff)
 
   var payload: [String: Any] {
     switch self {
@@ -11277,6 +11470,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
       return ["type": "httpAuth", "challengeId": challengeId, "username": username, "password": password]
     case .cancelHttpAuth(let challengeId):
       return ["type": "httpAuth", "challengeId": challengeId, "cancel": true]
+    case .handBack(let handoff):
+      return ["type": "handBack", "chatSessionId": handoff.chatSessionId, "startedAt": handoff.startedAt]
     }
   }
 }

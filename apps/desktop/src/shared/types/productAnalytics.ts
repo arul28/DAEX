@@ -30,6 +30,10 @@ export const PRODUCT_ANALYTICS_EVENTS = [
   // write-ahead log or the brain's own CPU), from the brain's five-minute
   // sample (`resourcePressureMonitor.ts`). Brain only; never accepted over IPC.
   "ade_resource_pressure",
+  // Active GitHub auth method snapshot, emitted once per process on first
+  // resolved GitHub status and again only when one of its four closed fields
+  // changes (`githubAuthTelemetry.ts`). Main/brain only; never accepted over IPC.
+  "ade_github_auth_resolved",
   // Computer use, per screen DAEX drives: rollups from `cuaProductAnalytics.ts`.
   // Main-process and brain only; never accepted over IPC.
   "cua_observe",
@@ -57,6 +61,132 @@ export const PRODUCT_ANALYTICS_EVENTS = [
 export type ProductAnalyticsEventName = (typeof PRODUCT_ANALYTICS_EVENTS)[number];
 export type ProductAnalyticsSurface = AdeUsageClientSurface;
 export type ProductAnalyticsPropertyValue = string | number | boolean | null;
+
+/** Closed active GitHub read auth methods (`ade_github_auth_resolved`). */
+export const GITHUB_AUTH_METHOD_VALUES = [
+  "account_app", "gh", "pat", "account_gh", "app", "environment", "none",
+] as const;
+export type GithubAuthMethodValue = (typeof GITHUB_AUTH_METHOD_VALUES)[number];
+
+/** Closed active GitHub write auth methods (`ade_github_auth_resolved`). */
+export const GITHUB_WRITE_METHOD_VALUES = [
+  "account_app", "gh", "pat", "account_gh", "environment", "none",
+] as const;
+export type GithubWriteMethodValue = (typeof GITHUB_WRITE_METHOD_VALUES)[number];
+
+/** Whether the active `gh` CLI token is expiring (`gh` 2.108+), or unknown. */
+export const GITHUB_GH_EXPIRING_VALUES = ["true", "false", "unknown"] as const;
+export type GithubGhExpiringValue = (typeof GITHUB_GH_EXPIRING_VALUES)[number];
+
+/** Active GitHub connect mode setting (`ade_github_auth_resolved`). */
+export const GITHUB_AUTH_CONNECT_MODE_VALUES = ["default", "cli_only"] as const;
+export type GithubAuthConnectModeValue = (typeof GITHUB_AUTH_CONNECT_MODE_VALUES)[number];
+
+/** Closed app-banner family slugs (`ade_feature_used`, feature `app_banner`). */
+export const APP_BANNER_ANALYTICS_IDS = [
+  "github-app-account",
+  "github-app-repo",
+  "github-cli",
+  "github-outage",
+  "github-git-transport",
+  "github-app-issues-permission",
+  "this-computer-offline",
+  "relay-offline",
+  "ai-provider",
+  "free-models",
+  "privacy-policy-updated",
+  "app-bundle-ownership",
+  "app-fallback",
+  "ade-cloud-pass-end",
+  "brain-down",
+  "brain-restart",
+  "brain-recovery",
+  "auto-update-staleness",
+  "auto-update-ready",
+  "update-transaction-failed",
+  "account-removed-from-account",
+  "this-computer-refused",
+  "project-directory-missing",
+  "project-transition-error",
+  "project-host-starting",
+  "elevated-desktop",
+  "remote-open-unreachable",
+  "clipboard-deeplink",
+  "cross-repo-pr",
+  "lane-deps-out-of-date",
+  "claude-mods-offer",
+  "quick-prompt-key-taken",
+  "archive-cleanup-reminder",
+  "deleted-chats-cleanup-reminder",
+  "web-owned-link",
+  "product-survey",
+  "project-move-old-copy",
+  "feature-tip",
+  "suggestion",
+  "other",
+] as const;
+export type AppBannerAnalyticsId = (typeof APP_BANNER_ANALYTICS_IDS)[number];
+
+/** Closed app-banner interaction kinds (`ade_feature_used`, feature `app_banner`). */
+export const APP_BANNER_ANALYTICS_ACTIONS = ["shown", "clicked", "dismissed"] as const;
+export type AppBannerAnalyticsAction = (typeof APP_BANNER_ANALYTICS_ACTIONS)[number];
+
+/** Closed app-banner tones matching `NoticeTone` (`ade_feature_used`, feature `app_banner`). */
+export const APP_BANNER_ANALYTICS_TONES = [
+  "error", "warning", "info", "success", "accent", "neutral",
+] as const;
+export type AppBannerAnalyticsTone = (typeof APP_BANNER_ANALYTICS_TONES)[number];
+
+/** Closed Focus Home landing gate states (`home_landing_seen`). */
+export const HOME_LANDING_GATE_MODES = ["open", "on", "unknown"] as const;
+export type HomeLandingGateMode = (typeof HOME_LANDING_GATE_MODES)[number];
+
+/** Closed Focus Home prompt destination categories (`home_prompt_*`). */
+export const HOME_PROMPT_DESTINATIONS = [
+  "new_hosted",
+  "new_local",
+  "existing_github",
+  "existing_daex",
+  "existing_local",
+  "personal",
+] as const;
+export type HomePromptDestination = (typeof HOME_PROMPT_DESTINATIONS)[number];
+
+/** Closed Focus Home checkout mode values (`home_prompt_*`). */
+export const HOME_CHECKOUT_MODES = ["primary", "new_lane"] as const;
+export type HomeCheckoutMode = (typeof HOME_CHECKOUT_MODES)[number];
+
+/** Closed Onboarding Tour trigger values (`onboarding_tour_*`). */
+export const TOUR_TRIGGERS = ["post_first_reply", "manual"] as const;
+export type TourTrigger = (typeof TOUR_TRIGGERS)[number];
+
+/** Closed Publish to GitHub storage kinds (`publish_*`). */
+export const PUBLISH_STORAGE_KINDS = ["daex", "local"] as const;
+export type PublishStorageKind = (typeof PUBLISH_STORAGE_KINDS)[number];
+
+/** Closed Publish to GitHub credential sources (`publish_*`). */
+export const PUBLISH_CREDENTIAL_SOURCES = ["account_app", "gh", "pat", "none"] as const;
+export type PublishCredentialSource = (typeof PUBLISH_CREDENTIAL_SOURCES)[number];
+
+/** Closed Publish to GitHub entry triggers (`publish_*`). */
+export const PUBLISH_TRIGGERS = ["dialog", "agent_card", "topbar"] as const;
+export type PublishTrigger = (typeof PUBLISH_TRIGGERS)[number];
+
+/** Closed Publish to GitHub failure categories (`publish_failed`). */
+export const PUBLISH_FAILURE_KINDS = [
+  "needs_approval",
+  "conflict",
+  "limit",
+  "network",
+  "cancelled",
+  "auth",
+  "other",
+] as const;
+export type PublishFailureKind = (typeof PUBLISH_FAILURE_KINDS)[number];
+
+/** Closed on-demand project copy outcomes (`project_copy`). */
+export const PROJECT_COPY_OUTCOMES = ["registered", "found", "clone", "failed"] as const;
+export type ProjectCopyOutcome = (typeof PROJECT_COPY_OUTCOMES)[number];
 
 const REPLAY_SESSION_ID_VALUE = /^[A-Za-z0-9_-]{8,128}$/;
 

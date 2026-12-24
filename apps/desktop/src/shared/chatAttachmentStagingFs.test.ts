@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentLimits";
 import {
   projectAttachmentsDir,
@@ -10,6 +10,7 @@ import {
   stageAttachmentBytes,
   stageAttachmentCopy,
   stagedAttachmentDestPath,
+  stagedPastedAttachmentPath,
   commitStagedAttachmentPart,
 } from "./chatAttachmentStagingFs";
 
@@ -71,6 +72,14 @@ describe("stagedAttachmentDestPath", () => {
     expect(path.dirname(stagedAttachmentDestPath(root, ".png"))).toBe(root);
   });
 
+  it("resolves valid pasted-text names inside the attachments dir and rejects others", () => {
+    const dir = path.join(os.tmpdir(), "ade-attachments-unit");
+    expect(stagedPastedAttachmentPath(dir, "pasted-1792109142144.txt"))
+      .toBe(path.join(path.resolve(dir), "pasted-1792109142144.txt"));
+    expect(stagedPastedAttachmentPath(dir, "../pasted-1792109142144.txt")).toBeNull();
+    expect(stagedPastedAttachmentPath(dir, "notes.txt")).toBeNull();
+  });
+
   it("throws instead of returning a destination outside the attachments directory", async () => {
     // Unreachable while the basename is a UUID, which is exactly the point:
     // this recheck is the tripwire for someone loosening that rule, so the only
@@ -101,10 +110,6 @@ describe("stageAttachmentBytes", () => {
       ".daex",
       "attachments",
     );
-  });
-
-  afterEach(async () => {
-    await fs.promises.rm(path.dirname(path.dirname(attachmentsDir)), { recursive: true, force: true });
   });
 
   it("writes the bytes under a UUID basename, creating the directory", async () => {
@@ -203,11 +208,6 @@ describe("stageAttachmentCopy", () => {
       "attachments",
     );
     sourceDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-stage-src-"));
-  });
-
-  afterEach(async () => {
-    await fs.promises.rm(path.dirname(path.dirname(attachmentsDir)), { recursive: true, force: true });
-    await fs.promises.rm(sourceDir, { recursive: true, force: true });
   });
 
   it("copies a file from outside the project and leaves the original in place", async () => {

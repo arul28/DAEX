@@ -15,11 +15,14 @@ function inlineSmallSvgs(limit = 12 * 1024): Plugin {
   return {
     name: "ade-inline-small-svgs",
     enforce: "pre",
-    async load(id) {
-      if (!id.endsWith(".svg")) return null;
-      const content = await fs.readFile(id);
-      if (content.length > limit) return null;
-      return `export default ${JSON.stringify(`data:image/svg+xml;base64,${content.toString("base64")}`)};`;
+    load: {
+      filter: { id: /\.svg$/ },
+      async handler(id) {
+        if (!id.endsWith(".svg")) return null;
+        const content = await fs.readFile(id);
+        if (content.length > limit) return null;
+        return `export default ${JSON.stringify(`data:image/svg+xml;base64,${content.toString("base64")}`)};`;
+      },
     },
   };
 }
@@ -52,9 +55,11 @@ export default defineConfig(({ mode }) => {
       allowedHosts: [".trycloudflare.com"],
       // The pricing facts come from the account directory's plan files
       // (`src/lib/cloudPricing.ts`), and the product names from the desktop
-      // app's brand file, both outside this app's folder.
-      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts"] },
+      // app's brand file, Gravity attribution names and plan cards, all outside this app's folder.
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts", "../desktop/src/shared/gravityAttribution.ts", "../desktop/src/shared/planCards"] },
     },
+    // The plan cards live in the desktop app's folder: their React is this app's, the only one its build installs.
+    resolve: { dedupe: ["react", "react-dom"] },
     build: { sourcemap: false },
     // The prerender (`scripts/prerender.mjs`) bundles the provider logos, which are SVG files imported from a package.
     ssr: { noExternal: ["@lobehub/icons-static-svg"] },

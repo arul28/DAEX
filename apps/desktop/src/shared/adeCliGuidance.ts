@@ -12,6 +12,7 @@ import {
 } from "./agentSkillRoots";
 import { CHAT_PROVIDER_IDS } from "./types/chat";
 import { SESSION_ACTIVITY_VALUES, type AgentSpawnLineage } from "./types/sessions";
+import type { CodeHostKind } from "./codeHost";
 
 /**
  * The bundled skill index every provider's prompt advertises.
@@ -65,10 +66,14 @@ export const adeDeprecatedAgentSkillAliases: ReadonlySet<string> = LEGACY_BUNDLE
 export const adeOutsideClientAgentSkills: ReadonlySet<string> = new Set(withLegacyAgentSkillNames(["daex-mcp-client"]));
 
 /** The names a prompt lists: no deprecated aliases, no outside-client skills, no skills withheld from this account. */
-export function adeAdvertisedAgentSkillNames(): string[] {
+export function adeAdvertisedAgentSkillNames(options?: { codeHostKind?: CodeHostKind }): string[] {
   const withheld = new Set(adeWithheldAgentSkills());
+  const omitPrWorkflows = options?.codeHostKind === "daex" || options?.codeHostKind === "local";
   return adeBundledAgentSkills.filter((name) =>
-    !adeDeprecatedAgentSkillAliases.has(name) && !adeOutsideClientAgentSkills.has(name) && !withheld.has(name));
+    !adeDeprecatedAgentSkillAliases.has(name)
+    && !adeOutsideClientAgentSkills.has(name)
+    && !withheld.has(name)
+    && !(omitPrWorkflows && name === "daex-pr-workflows"));
 }
 
 /**
@@ -345,7 +350,25 @@ export type AdeBootstrapGuidanceOptions = {
    * `mcp__computer_use` line here is a second copy and is left out.
    */
   computerUseDirectiveIncluded?: boolean;
+  /**
+   * Code host kind of the active project (resolved deterministically by the host).
+   * When `"daex"` or `"local"`, omits GitHub PR workflows and injects discrete
+   * non-GitHub storage, finish, and publish-to-GitHub guidance.
+   */
+  codeHostKind?: CodeHostKind;
 };
+
+/** Discrete 109-word storage guidance for DAEX-hosted projects. */
+export const ADE_DAEX_STORAGE_GUIDANCE =
+  "Project storage: DAEX keeps this project's Git repository; `origin` is private. Commit, then push with `daex git push --lane <lane>`. There are no pull requests, GitHub issues or checks: do not use `gh`, `daex prs` or a GitHub address. When the work is ready, test it, say what changed, and stop; the person adds it to the project in DAEX. If they ask you to land, ship or merge it, run `daex lanes finish <lane>`. Never print the origin address or its key. Do not mention where the project is stored unless asked or it blocks the task; then say DAEX keeps the code and Project settings can move it to GitHub.";
+
+/** Discrete storage guidance for local-only projects (no remote `origin`). */
+export const ADE_LOCAL_STORAGE_GUIDANCE =
+  "Project storage: this project stays local on this computer only (no remote `origin`). Commit locally in your lane. There are no pull requests, GitHub issues or checks: do not use `gh`, `daex prs` or a GitHub address. When the work is ready, test it, say what changed, and stop; the person adds it to the project in DAEX. If they ask you to land, ship or merge it, run `daex lanes finish <lane>`. Do not mention where the project is stored unless asked or it blocks the task; then say it stays local on this computer and Project settings can move it to GitHub.";
+
+/** One-line agent guidance for showing the in-chat Publish to GitHub card. */
+export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
+  "To move this project to GitHub when the person asks (or if repo size approaches 1 GB / 32 MiB per file), run `daex projects publish-github --reason \"<one line>\"` to show them an in-chat card.";
 
 /**
  * What to do when the work needs a system or hardware this machine lacks.
@@ -366,6 +389,12 @@ export function buildAdeBootstrapGuidance(
   skillRoots: readonly string[] = getAdeAgentSkillRootsForPrompt(),
   options: AdeBootstrapGuidanceOptions = {},
 ): string {
+  const isNonGithub = options.codeHostKind === "daex" || options.codeHostKind === "local";
+  const storageOrPrLines = options.codeHostKind === "daex"
+    ? [ADE_DAEX_STORAGE_GUIDANCE, ADE_PUBLISH_GITHUB_CARD_GUIDANCE]
+    : options.codeHostKind === "local"
+      ? [ADE_LOCAL_STORAGE_GUIDANCE, ADE_PUBLISH_GITHUB_CARD_GUIDANCE]
+      : ["PRs: open with `daex prs create`, rewrite text with `daex prs body`; `gh` skips proof upload and the lane link."];
   return [
     // External-session discovery recognizes DAEX's own ACP chats by this
     // heading, or the pre-rename "## ADE" (`discoverAcpShared.ts`).
@@ -374,7 +403,7 @@ export function buildAdeBootstrapGuidance(
     ...(options.nativeSkillListing
       ? ["Before a task in a DAEX area, read its `daex:daex-*` skill."]
       : [
-        `Skills: read the matching \`daex-*\` skill first: ${adeAdvertisedAgentSkillNames().map((name) => `\`${name}\``).join(", ")}.`,
+        `Skills: read the matching \`daex-*\` skill first: ${adeAdvertisedAgentSkillNames({ codeHostKind: options.codeHostKind }).map((name) => `\`${name}\``).join(", ")}.`,
         formatAdeAgentSkillRootsForPrompt(skillRoots),
         "No native skills? `daex skill list --text`, then `daex skill show <name> --text`.",
       ]),
@@ -390,8 +419,9 @@ export function buildAdeBootstrapGuidance(
     "Images in answers: to show an existing image file, such as a screenshot, run `daex proof attach <file>` and paste its `cite:` line; a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
-    // cited proof as links GitHub cannot show.
-    "PRs: open with `daex prs create`, rewrite text with `daex prs body`; `gh` skips proof upload and the lane link.",
+    // cited proof as links GitHub cannot show. For non-GitHub projects, replace
+    // with discrete storage, merge, and publish-to-GitHub guidance.
+    ...storageOrPrLines,
     ...(options.computerUseDirectiveIncluded
       ? []
       : ["`mcp__computer_use` drives the user's real screen: use it only on request, after `daex-computer-use`; never substitute `@oai/sky` via `node_repl`."]),
@@ -402,10 +432,12 @@ export function buildAdeBootstrapGuidance(
     adeOtherSystemGuidance(),
     // One default per scenario: same chat and lane, subagents for other
     // models, and one wake per thing waited on, so an agent never polls.
+    // A saved automation runs and spends credits without asking, so it is
+    // only ever the user's idea.
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
-    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; to wait on a PR use \`daex prs watch\`, on a terminal \`daex terminal watch\`, else \`daex chat scheduled-work create\`. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

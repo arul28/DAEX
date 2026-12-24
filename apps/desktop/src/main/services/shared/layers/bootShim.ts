@@ -207,6 +207,12 @@ function stripShebangAndBom(content: string): string {
   return code;
 }
 
+type NodeModuleResolveContext = {
+  parentURL?: string;
+  conditions?: string[];
+  importAttributes?: Record<string, string>;
+};
+
 type NodeModuleInternals = {
   _findPath?: (request: string, paths: string[], isMain: boolean) => string | false;
   isBuiltin?: (specifier: string) => boolean;
@@ -214,16 +220,130 @@ type NodeModuleInternals = {
   registerHooks?: (hooks: {
     resolve?: (
       specifier: string,
-      context: { parentURL?: string },
-      nextResolve: (specifier: string, context?: { parentURL?: string }) => unknown,
+      context: NodeModuleResolveContext,
+      nextResolve: (specifier: string, context?: NodeModuleResolveContext) => unknown,
     ) => unknown;
   }) => { deregister?: () => void };
 };
 
 const moduleInternals = Module as unknown as NodeModuleInternals;
 const LAYER_VM_SENTINEL = "__daex_verified_layer__";
+const LAYER_RESOLVE_ANCHOR_CJS = "__daex_layer_resolve__.cjs";
+const LAYER_RESOLVE_ANCHOR_MJS = "__daex_layer_resolve__.mjs";
 const dynamicImportLockedPathsByToken = new Map<string, readonly string[]>();
+type RegisteredLockedRootSet = {
+  readonly key: string;
+  readonly roots: readonly string[];
+  readonly canonicalRoots: readonly string[];
+};
+const registeredLockedRootSets: RegisteredLockedRootSet[] = [];
 let dynamicImportHookInstalled = false;
+let inLockedFallbackResolve = false;
+
+function registerLockedPathsSet(lockedPaths: readonly string[]): void {
+  if (lockedPaths.length === 0) return;
+  const canonicalRoots = lockedPaths.map((root) => canonicalizePathBestEffort(root));
+  const key = canonicalRoots.join("\0");
+  // Keep the most recently registered matching set at the tail so reverse
+  // iteration picks the active registration with zero hot-path allocations.
+  const existingIdx = registeredLockedRootSets.findIndex((entry) => entry.key === key);
+  if (existingIdx !== -1) {
+    registeredLockedRootSets.splice(existingIdx, 1);
+  }
+  registeredLockedRootSets.push({ key, roots: lockedPaths, canonicalRoots });
+}
+
+function isBarePackageSpecifier(specifier: string): boolean {
+  if (!specifier || specifier === "electron" || isNodeBuiltinSpecifier(specifier)) return false;
+  if (
+    specifier.startsWith("./")
+    || specifier.startsWith("../")
+    || specifier === "."
+    || specifier === ".."
+    || specifier.startsWith("#")
+  ) {
+    return false;
+  }
+  if (isAbsoluteOrDriveSpecifier(specifier)) return false;
+  // Reject URL schemes (`data:`, `http:`, `https:`, etc.) — bare npm package
+  // specifiers never contain a scheme prefix.
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(specifier)) return false;
+  return true;
+}
+
+function fileUrlToLocalPath(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "file:") return null;
+    parsed.search = "";
+    parsed.hash = "";
+    return fileURLToPath(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function findLockedPathsForParentPath(parentPath: string): readonly string[] | null {
+  if (registeredLockedRootSets.length === 0) return null;
+  const resolvedParent = path.resolve(parentPath);
+  for (let i = registeredLockedRootSets.length - 1; i >= 0; i -= 1) {
+    const set = registeredLockedRootSets[i]!;
+    for (const root of set.roots) {
+      if (pathIsWithinRoot(root, resolvedParent)) return set.roots;
+    }
+    for (const canonicalRoot of set.canonicalRoots) {
+      if (pathIsWithinRoot(canonicalRoot, resolvedParent)) return set.roots;
+    }
+  }
+  return null;
+}
+
+function isModuleNotFoundError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND";
+}
+
+function resolveInsideLockedRoots(
+  specifier: string,
+  lockedPaths: readonly string[],
+  context: NodeModuleResolveContext,
+  nextResolve: (specifier: string, context?: NodeModuleResolveContext) => unknown,
+  preferEsmOrder: boolean,
+): { url: string; shortCircuit: true; [key: string]: unknown } | null {
+  const tryAnchoredNextResolve = (): { url: string; shortCircuit: true; [key: string]: unknown } | null => {
+    const anchorFile = context.conditions?.includes("require") && !preferEsmOrder
+      ? LAYER_RESOLVE_ANCHOR_CJS
+      : LAYER_RESOLVE_ANCHOR_MJS;
+    for (const root of lockedPaths) {
+      try {
+        const anchorUrl = pathToFileURL(path.join(root, anchorFile)).href;
+        const nextContext: NodeModuleResolveContext = { ...context, parentURL: anchorUrl };
+        const candidate = nextResolve(specifier, nextContext) as { url?: unknown; [key: string]: unknown } | null | undefined;
+        if (candidate && typeof candidate.url === "string" && candidate.url.startsWith("file:")) {
+          const candidatePath = fileUrlToLocalPath(candidate.url);
+          if (candidatePath && isPathInsideAllowedRoots(candidatePath, [root])) {
+            return { ...candidate, url: candidate.url, shortCircuit: true };
+          }
+        }
+      } catch {
+        // Try next locked root.
+      }
+    }
+    return null;
+  };
+
+  const tryLockedExternal = (): { url: string; shortCircuit: true } | null => {
+    const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
+    if (resolvedExternal) {
+      return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
+    }
+    return null;
+  };
+
+  return preferEsmOrder
+    ? (tryAnchoredNextResolve() ?? tryLockedExternal())
+    : (tryLockedExternal() ?? tryAnchoredNextResolve());
+}
 
 function ensureLockedDynamicImportHook(): void {
   if (dynamicImportHookInstalled) return;
@@ -231,9 +351,73 @@ function ensureLockedDynamicImportHook(): void {
   dynamicImportHookInstalled = true;
   moduleInternals.registerHooks({
     resolve(specifier, context, nextResolve) {
-      const parentUrl = context?.parentURL;
-      if (!parentUrl || !parentUrl.includes(`/${LAYER_VM_SENTINEL}/`)) {
+      if (inLockedFallbackResolve) {
         return nextResolve(specifier, context);
+      }
+      const parentUrl = context?.parentURL;
+      if (!parentUrl) {
+        return nextResolve(specifier, context);
+      }
+      if (!parentUrl.includes(`/${LAYER_VM_SENTINEL}/`)) {
+        // Transitive dependency resolution across sibling locked shell roots
+        // (e.g., an unpacked package in `app.asar.unpacked/node_modules`
+        // requiring/importing a dep that lives in `app.asar/node_modules`):
+        // fast-path skip non-file parents, anchor probes, and non-bare specs.
+        if (
+          registeredLockedRootSets.length === 0
+          || !parentUrl.startsWith("file:")
+          || parentUrl.endsWith(`/${LAYER_RESOLVE_ANCHOR_CJS}`)
+          || parentUrl.endsWith(`/${LAYER_RESOLVE_ANCHOR_MJS}`)
+          || !isBarePackageSpecifier(specifier)
+        ) {
+          return nextResolve(specifier, context);
+        }
+        const parentPath = fileUrlToLocalPath(parentUrl);
+        const lockedPaths = parentPath ? findLockedPathsForParentPath(parentPath) : null;
+        if (!lockedPaths) {
+          return nextResolve(specifier, context);
+        }
+        const isRequire = Array.isArray(context?.conditions) && context.conditions.includes("require");
+        const isEsmImport = Array.isArray(context?.conditions) && context.conditions.includes("import") && !isRequire;
+        let firstError: unknown = null;
+        try {
+          const direct = nextResolve(specifier, context) as { url?: unknown } | null | undefined;
+          if (direct && typeof direct.url === "string") {
+            if (!direct.url.startsWith("file:")) {
+              return direct;
+            }
+            const directPath = fileUrlToLocalPath(direct.url);
+            // Only accept a direct resolution if it stayed strictly inside
+            // `lockedPaths` — reject any ancestor-walk hit (e.g. planted
+            // `Resources/node_modules` or `~/node_modules`).
+            if (directPath && isPathInsideAllowedRoots(directPath, lockedPaths)) {
+              return direct;
+            }
+          }
+        } catch (error) {
+          if (!isModuleNotFoundError(error)) {
+            throw error;
+          }
+          firstError = error;
+        }
+        // Fallback: resolve strictly inside the sibling locked roots (e.g. `app.asar/node_modules`).
+        inLockedFallbackResolve = true;
+        try {
+          const fallback = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, isEsmImport);
+          if (fallback) {
+            return fallback;
+          }
+        } finally {
+          inLockedFallbackResolve = false;
+        }
+        if (firstError) {
+          throw firstError;
+        }
+        const err = new Error(
+          `Cannot find module '${specifier}' within locked shell node_modules`,
+        ) as NodeJS.ErrnoException;
+        err.code = isRequire ? "MODULE_NOT_FOUND" : "ERR_MODULE_NOT_FOUND";
+        throw err;
       }
       const marker = `/${LAYER_VM_SENTINEL}/`;
       const markerIdx = parentUrl.indexOf(marker);
@@ -259,26 +443,14 @@ function ensureLockedDynamicImportHook(): void {
         err.code = "ERR_MODULE_NOT_FOUND";
         throw err;
       }
-      const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
-      if (resolvedExternal) {
-        return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
-      }
-      // Also support ESM-only packages with `package.json` `"exports"` maps by
-      // delegating to `nextResolve` anchored inside each locked root and
-      // verifying the resolved file stays strictly inside that root.
-      for (const root of lockedPaths) {
-        try {
-          const anchorUrl = pathToFileURL(path.join(root, "__daex_layer_resolve__.mjs")).href;
-          const candidate = nextResolve(specifier, { parentURL: anchorUrl }) as { url?: unknown } | null | undefined;
-          if (candidate && typeof candidate.url === "string" && candidate.url.startsWith("file:")) {
-            const candidatePath = fileURLToPath(candidate.url);
-            if (isPathInsideAllowedRoots(candidatePath, [root])) {
-              return { url: candidate.url, shortCircuit: true };
-            }
-          }
-        } catch {
-          // Try next locked root.
+      inLockedFallbackResolve = true;
+      try {
+        const resolved = resolveInsideLockedRoots(specifier, lockedPaths, context, nextResolve, false);
+        if (resolved) {
+          return resolved;
         }
+      } finally {
+        inLockedFallbackResolve = false;
       }
       const err = new Error(`Cannot dynamically import '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
       err.code = "ERR_MODULE_NOT_FOUND";
@@ -420,6 +592,7 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
   const moduleCache = new Map<string, NodeModule>();
   const layerToken = crypto.randomBytes(8).toString("hex");
   dynamicImportLockedPathsByToken.set(layerToken, lockedPaths);
+  registerLockedPathsSet(lockedPaths);
   ensureLockedDynamicImportHook();
 
   const loadRel = (relPath: string, parentModule: NodeModule | undefined): NodeModule => {

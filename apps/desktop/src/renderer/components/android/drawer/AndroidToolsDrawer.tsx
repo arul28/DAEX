@@ -39,6 +39,8 @@ export interface AndroidToolsDrawerProps {
   /** The packages ADE installed for the lane (`adeInstalledPackages`). */
   lanePackages?: readonly string[];
   onInsertDraft?: ((text: string) => void) | undefined;
+  /** A command reached the emulator (`noteDeviceInput`, from the pane's body). */
+  onDeviceInput?: (() => void) | undefined;
   className?: string;
 }
 
@@ -63,13 +65,14 @@ export function AndroidToolsDrawer({
   remoteMachineName = null,
   lanePackages = NO_PACKAGES,
   onInsertDraft,
+  onDeviceInput,
   className,
 }: AndroidToolsDrawerProps) {
   const pinRef = useRef<OpenProjectBinding | null>(pin);
   pinRef.current = pin;
-  const actions = useAndroidDrawerActions({ laneId, pinRef, visible });
+  const actions = useAndroidDrawerActions({ laneId, pinRef, visible, onDeviceInput });
   const group = useAndroidDrawerGroup(chatSessionId);
-  const ctx: AndroidDrawerContext = { laneId, pinRef, visible, actions, remoteMachineName, lanePackages, onInsertDraft };
+  const ctx: AndroidDrawerContext = { laneId, pinRef, visible, actions, remoteMachineName, lanePackages, onInsertDraft, onDeviceInput };
   const described = actions.error != null ? describeAndroidError(actions.error) : null;
 
   const card = (id: AndroidDrawerGroupId, body: React.ReactNode) => (

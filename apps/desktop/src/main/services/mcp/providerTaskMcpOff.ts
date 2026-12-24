@@ -254,9 +254,30 @@ function linkEntry(real: string, copy: string, isDir: boolean): void {
   }
 }
 
+function assertTargetNotLinked(targetPath: string): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to write or recurse through symlink/junction at ${targetPath}`);
+  }
+  if (stat.isFile() && stat.nlink > 1) {
+    throw new Error(`Refusing to overwrite hard-linked file at ${targetPath}`);
+  }
+}
+
 function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links: string[]): void {
+  assertTargetNotLinked(target);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   if (folder.source) {
+    const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const entryKeysLower = caseInsensitive
+      ? new Set(Object.keys(folder.entries).map((key) => key.toLowerCase()))
+      : null;
     let real: fs.Dirent[] = [];
     try {
       real = fs.readdirSync(folder.source, { withFileTypes: true });
@@ -264,7 +285,7 @@ function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     }
     for (const dirent of real) {
-      if (dirent.name in folder.entries) continue;
+      if (entryKeysLower ? entryKeysLower.has(dirent.name.toLowerCase()) : dirent.name in folder.entries) continue;
       const realPath = path.join(folder.source, dirent.name);
       const copyPath = path.join(target, dirent.name);
       let stat: fs.BigIntStats;
@@ -288,8 +309,13 @@ function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links
   }
   for (const [name, entry] of Object.entries(folder.entries)) {
     if ("omit" in entry) continue;
-    if ("text" in entry) writePrivateFile(path.join(target, name), entry.text);
-    else buildFolder(path.join(target, name), entry.dir, linked, links);
+    const entryPath = path.join(target, name);
+    if ("text" in entry) {
+      assertTargetNotLinked(entryPath);
+      writePrivateFile(entryPath, entry.text);
+    } else {
+      buildFolder(entryPath, entry.dir, linked, links);
+    }
   }
 }
 

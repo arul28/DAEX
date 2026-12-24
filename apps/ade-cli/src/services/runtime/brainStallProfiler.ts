@@ -41,6 +41,21 @@ const PROFILE_COOLDOWN_MS = 60 * 60_000;
 const PROFILE_SAMPLING_US = 2_000;
 /** A run of busy samples at least this long is a freeze, not ordinary work. */
 const MIN_RUN_MS = 1_000;
+/**
+ * A single wall-clock sample gap longer than this accounting for >90% of a
+ * non-native JS frame's time indicates an OS preemption/sleep/swap pause rather
+ * than JS code spinning the CPU (V8 samples every 2 ms while JS executes).
+ */
+const OS_PAUSE_SINGLE_DELTA_MS = 1_000;
+const OS_PAUSE_SINGLE_DELTA_SHARE = 0.9;
+/**
+ * Minimum major page faults during a 60 s profile before concentrating the
+ * fault rate onto a single freeze run (`summary.frozenMs`). Prevents a handful
+ * of unrelated faults spread across the minute (e.g. 5 faults + a 3 s CPU
+ * stall -> 50/30 s) from masking a real CPU freeze while still catching brief
+ * swap bursts (e.g. 42 faults in 4.68 s -> 269/30 s).
+ */
+const BURST_MIN_MAJOR_FAULTS = 15;
 /** Frames kept from the heaviest stack, leaf first. */
 const STACK_FRAMES_KEPT = 12;
 /** Frames the event's stack trace carries: enough to reach the ADE code that called in. */
@@ -66,6 +81,8 @@ type BrainStallProfileSummary = {
   frozenMs: number;
   runs: number;
   longestRunMs: number;
+  /** Largest single sample-to-sample wall-clock gap inside blamed runs (ms). */
+  maxSampleDeltaMs: number;
   /** The deepest ADE frame of the heaviest stack: the code to fix. */
   culprit: string | null;
   /** The frame the culprit was inside: `all` (SQLite), `readFileSync`, `spawnSync`, or ADE code itself. */
@@ -103,8 +120,10 @@ const FIXED_CAUSE_TITLES = {
   crypto: "hashing or crypto",
   network: "a network request",
   "worker-message": "a worker message",
+  "module-load": "loading a module",
   "node-internals": "Node's own code",
   "ade-code": `${BRAND.NAME} code`,
+  "os-pause": "an OS pause or preemption",
   unknown: "unknown code",
 } as const;
 
@@ -165,7 +184,10 @@ function packageOf(url: string): string | null {
   return match ? match[1]!.replace(/\\/g, "/") : null;
 }
 
+const MODULE_LOADER_NODE_MODULES = new Set(["module", "modules"]);
+
 function causeOfNodeModule(module: string, frames: readonly CallFrame[]): BrainStallCause {
+  if (MODULE_LOADER_NODE_MODULES.has(module)) return "module-load";
   if (module === "fs") return "file-system";
   if (module === "child_process") return "process-spawn";
   if (module === "os") return frames.some((frame) => frame.functionName === "networkInterfaces") ? "network-interfaces" : "os";
@@ -175,21 +197,41 @@ function causeOfNodeModule(module: string, frames: readonly CallFrame[]): BrainS
   return "node-internals";
 }
 
+/** Bounded, privacy-safe attribution key for module-load stalls (package name or stable function name, never a path). */
+function moduleLoadAttribution(frames: readonly CallFrame[], anchor: string | null): string | null {
+  for (const frame of frames.slice(0, TRACE_FRAMES_KEPT)) {
+    if (!isAdeFrame(frame)) continue;
+    const pkg = packageOf(frame.url);
+    if (pkg) return pkg.slice(0, 64);
+  }
+  if (!anchor) return null;
+  const trimmed = anchor.trim();
+  if (!trimmed || /[\\/:]/.test(trimmed)) return null;
+  return trimmed.slice(0, 64);
+}
+
 /**
  * What the heaviest stack was doing, read from the leaf outwards: the first
  * Node module on it before ADE's own code (a native call is named by the Node
  * function that made it), then node:sqlite's native methods, then whose
- * script the code is.
+ * script the code is. Node module-loader frames anywhere in the Node-internal
+ * prefix take precedence over leaf `fs` helpers (such as `internalModuleStat`)
+ * so cold ESM/CJS resolution stalls are attributed to module loading rather
+ * than collapsing into generic `file-system` or `node-internals` buckets.
  */
 function stallCause(frames: readonly CallFrame[]): BrainStallCause {
   const leaf = frames[0];
   if (!leaf) return "unknown";
   if (leaf.functionName === GARBAGE_COLLECTOR) return "garbage-collection";
+  let firstNodeModule: string | null = null;
   for (const frame of frames) {
     if (isAdeFrame(frame)) break;
     const module = nodeModuleOf(frame.url);
-    if (module) return causeOfNodeModule(module, frames);
+    if (!module) continue;
+    if (MODULE_LOADER_NODE_MODULES.has(module)) return "module-load";
+    firstNodeModule ??= module;
   }
+  if (firstNodeModule) return causeOfNodeModule(firstNodeModule, frames);
   if (!leaf.url && SQLITE_NATIVE_METHODS.has(leaf.functionName)) return "sqlite";
   const code = frames.find(isAdeFrame);
   if (!code) return "unknown";
@@ -223,7 +265,7 @@ function stallStackTrace(title: string, frames: readonly CallFrame[]): string | 
   return lines.length > 0 ? `AdeProblem: ${title}\n${lines.join("\n")}` : null;
 }
 
-function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfileSummary | null {
+export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfileSummary | null {
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   if (samples.length === 0) return null;
@@ -259,11 +301,17 @@ function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfile
   const blamed = nearMisses.length > 0 ? nearMisses : runs;
   // Time per leaf node and self time per frame, inside those runs only.
   const leafUs = new Map<number, number>();
+  const leafMaxDeltaUs = new Map<number, number>();
   const selfUs = new Map<string, number>();
+  let maxSampleDeltaUs = 0;
+  let blamedTotalUs = 0;
   for (const run of blamed) {
     for (let index = run.start; index < run.end; index += 1) {
       const id = samples[index]!;
       const us = Math.max(0, deltas[index + 1] ?? deltas[index] ?? 0);
+      blamedTotalUs += us;
+      if (us > maxSampleDeltaUs) maxSampleDeltaUs = us;
+      if (us > (leafMaxDeltaUs.get(id) ?? 0)) leafMaxDeltaUs.set(id, us);
       leafUs.set(id, (leafUs.get(id) ?? 0) + us);
       const node = byId.get(id);
       if (node && !NOT_A_CAUSE.has(node.callFrame.functionName)) {
@@ -287,17 +335,35 @@ function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStallProfile
   }
   const culpritFrame = frames.find(isAdeFrame) ?? null;
   const leafFrame = frames[0] ?? null;
-  const cause = stallCause(frames);
+  const rawCause = stallCause(frames);
+  const heaviestTotalUs = heaviest != null ? (leafUs.get(heaviest) ?? 0) : 0;
+  const heaviestMaxDeltaUs = heaviest != null ? (leafMaxDeltaUs.get(heaviest) ?? 0) : 0;
+  const singleGapOsPause = rawCause === "ade-code"
+    && leafFrame != null
+    && isAdeFrame(leafFrame)
+    && heaviestTotalUs > 0
+    && blamedTotalUs > 0
+    && heaviestMaxDeltaUs / 1_000 > OS_PAUSE_SINGLE_DELTA_MS
+    && heaviestMaxDeltaUs / heaviestTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE
+    && heaviestMaxDeltaUs / blamedTotalUs > OS_PAUSE_SINGLE_DELTA_SHARE;
+  const cause: BrainStallCause = singleGapOsPause ? "os-pause" : rawCause;
   const anchor = frames.slice(0, TRACE_FRAMES_KEPT).find((frame) => isAdeFrame(frame) && stableName(frame.functionName))?.functionName ?? null;
   // The cause alone for Node's and SQLite's work: the stack trace says which
-  // ADE code asked. ADE's own code and a package's are split by the anchor,
-  // since two of them freezing are two bugs.
-  const splitByAnchor = cause === "ade-code" || cause.startsWith("library:");
-  const fingerprint = ["brain-stall", cause, ...(splitByAnchor && anchor ? [anchor] : [])];
+  // ADE code asked. ADE's own code, a package's code, and Node module-loader
+  // stalls are split by a bounded, privacy-safe attribution key (originating
+  // package or stable caller function) so distinct freezes do not collapse into
+  // one opaque Sentry bucket.
+  const attributionKey = cause === "module-load"
+    ? moduleLoadAttribution(frames, anchor)
+    : (cause === "ade-code" || cause.startsWith("library:"))
+      ? anchor
+      : null;
+  const fingerprint = ["brain-stall", cause, ...(attributionKey ? [attributionKey] : [])];
   return {
     frozenMs: Math.round(runs.reduce((sum, run) => sum + run.ms, 0)),
     runs: runs.length,
     longestRunMs: Math.round(Math.max(...runs.map((run) => run.ms))),
+    maxSampleDeltaMs: Math.round(maxSampleDeltaUs / 1_000),
     culprit: culpritFrame ? frameLabel(culpritFrame) : null,
     leaf: leafFrame ? frameLabel(leafFrame) : null,
     leafName: leafFrame ? leafFrame.functionName || "(anonymous)" : null,
@@ -347,21 +413,34 @@ function usageNow(): UsageSample {
  * time. libuv counts every Windows fault as major, so Windows is never
  * judged memory-starved.
  */
-function machinePressure(start: UsageSample): MachinePressure {
-  const end = usageNow();
+function machinePressure(
+  start: UsageSample,
+  end: UsageSample,
+  summary: Pick<BrainStallProfileSummary, "frozenMs" | "runs"> | null,
+): MachinePressure {
   const windowMs = Math.max(1, end.atMs - start.atMs);
   const majorFaults = Math.max(0, end.majorFaults - start.majorFaults);
   const cpuMs = Math.max(0, end.cpuMs - start.cpuMs);
   const faultsMeaningful = process.platform !== "win32";
+  // When a single freeze run occurred during the 60 s profile with enough
+  // major faults to represent a real swap burst (not a handful of stray faults
+  // over the minute), judge against `summary.frozenMs` so brief swap bursts
+  // (e.g. 42 faults in 4.68 s = 269/30 s) are not diluted across 60 s of idle time.
+  const faultWindowMs = summary
+    && summary.runs === 1
+    && summary.frozenMs > 0
+    && majorFaults >= BURST_MIN_MAJOR_FAULTS
+    ? Math.min(windowMs, summary.frozenMs)
+    : windowMs;
   return {
     freezeCause: brainLoopFreezeCause({
       majorFaults: faultsMeaningful ? majorFaults : null,
       minorFaults: null,
       cpuMs,
-      windowMs,
+      windowMs: faultWindowMs,
       syncFsCallBlockedMs: null,
     }, BRAIN_LOOP_FREEZE_LIMITS),
-    majorFaultsPer30s: faultsMeaningful ? Math.round((majorFaults * 30_000) / windowMs) : null,
+    majorFaultsPer30s: faultsMeaningful ? Math.round((majorFaults * 30_000) / faultWindowMs) : null,
     cpuMs: Math.round(cpuMs),
   };
 }
@@ -423,7 +502,7 @@ export function createBrainStallProfiler(deps: {
 
   /** One Sentry issue for each cause the brain owns. */
   const report = (summary: BrainStallProfileSummary, pressure: MachinePressure | null) => {
-    if (pressure?.freezeCause === "memory") return;
+    if (pressure?.freezeCause === "memory" || summary.cause === "os-pause") return;
     const key = summary.fingerprint.join("|");
     if (reportedCauses.has(key)) return;
     reportedCauses.add(key);
@@ -441,6 +520,7 @@ export function createBrainStallProfiler(deps: {
         frozenMs: summary.frozenMs,
         runs: summary.runs,
         longestRunMs: summary.longestRunMs,
+        maxSampleDeltaMs: summary.maxSampleDeltaMs,
         stack: summary.stack,
         topFrames: summary.topFrames,
         freezeCause: pressure?.freezeCause ?? null,
@@ -459,8 +539,9 @@ export function createBrainStallProfiler(deps: {
       const stopped = (await post(target, "Profiler.stop")) as { profile?: BrainCpuProfile } | undefined;
       // Read after the stop: a freeze noted while it ran is in the profile.
       const sawStall = stallsInProfile > 0;
-      const pressure = usageAtStart ? machinePressure(usageAtStart) : null;
+      const usageAtEnd = usageAtStart ? usageNow() : null;
       const summary = stopped?.profile ? summarizeBrainStallProfile(stopped.profile) : null;
+      const pressure = usageAtStart && usageAtEnd ? machinePressure(usageAtStart, usageAtEnd, summary) : null;
       if (!summary) {
         deps.log("brain.stall_profile", { caught: false, profiledMs: PROFILE_MS, stallsInProfile, ...pressure });
         return;
@@ -473,13 +554,14 @@ export function createBrainStallProfiler(deps: {
         frozenMs: summary.frozenMs,
         runs: summary.runs,
         longestRunMs: summary.longestRunMs,
+        maxSampleDeltaMs: summary.maxSampleDeltaMs,
         cause: summary.cause,
         culprit: summary.culprit,
         leaf: summary.leaf,
         stack: summary.stack.join(" < "),
         topFrames: summary.topFrames.map((entry) => `${entry.frame} ${entry.ms}ms`).join(" | "),
       });
-      if (!reportable(summary) || disposed) return;
+      if (!reportable(summary) || pressure?.freezeCause === "memory" || summary.cause === "os-pause" || disposed) return;
       if (sawStall) {
         report(summary, pressure);
         return;

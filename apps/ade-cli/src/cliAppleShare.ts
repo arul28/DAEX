@@ -180,29 +180,41 @@ export function tryBuildAppleSharePlan(
     throw createUsageError("apple share: --cloud, --clean, --scheme, --configuration and --xcode are build options; a prebuilt .ipa is shared as it is.");
   }
   const dryRun = flags.dryRun === true;
+  const target = {
+    ...root,
+    ...lane,
+    ...(ipaPath ? { ipaPath } : {}),
+    ...(subPath ? { path: subPath.split(path.sep).join("/") } : {}),
+    ...(values.updateLink ? { updateLink: values.updateLink } : {}),
+    ...(values.manageKey ? { manageKey: values.manageKey } : {}),
+    ...(flags.preferCloud ? { preferCloud: true } : {}),
+    ...(flags.forceNewLink ? { forceNewLink: true } : {}),
+  };
+  if (dryRun) {
+    return {
+      label: "AppDrop iPhone share (dry run)",
+      // Its own read-only action: an older runtime that does not know it refuses
+      // it, where `shareApp` with an extra `dryRun` it ignores would publish.
+      // Only the target goes along. The action refuses any other field, and it
+      // builds nothing, so the build and publish options change no answer.
+      method: "shareDryRun",
+      formatter: "apple-share-dry-run",
+      payload: target,
+    };
+  }
   return {
-    label: dryRun ? "AppDrop iPhone share (dry run)" : "AppDrop iPhone share",
-    // Its own read-only action: an older runtime that does not know it refuses
-    // it, where `shareApp` with an extra `dryRun` it ignores would publish.
-    method: dryRun ? "shareDryRun" : "shareApp",
-    formatter: dryRun ? "apple-share-dry-run" : "apple-share",
-    ...(dryRun ? {} : { minTimeoutMs: timeouts.shareAppMs ?? null }),
+    label: "AppDrop iPhone share",
+    method: "shareApp",
+    formatter: "apple-share",
+    minTimeoutMs: timeouts.shareAppMs ?? null,
     payload: {
-      ...root,
-      ...lane,
-      ...(ipaPath ? { ipaPath } : {}),
-      ...(subPath ? { path: subPath.split(path.sep).join("/") } : {}),
+      ...target,
       ...(values.scheme ? { scheme: values.scheme } : {}),
       ...(values.configuration ? { configuration: values.configuration } : {}),
       ...(values.xcode ? { xcode: values.xcode } : {}),
       ...(values.label ? { label: values.label } : {}),
-      ...(values.updateLink ? { updateLink: values.updateLink } : {}),
-      ...(values.manageKey ? { manageKey: values.manageKey } : {}),
-      ...(flags.preferCloud ? { preferCloud: true } : {}),
       ...(flags.clean ? { clean: true } : {}),
-      ...(flags.forceNewLink ? { forceNewLink: true } : {}),
       ...(flags.force ? { force: true } : {}),
-      ...(dryRun ? { dryRun: true } : {}),
     },
   };
 }

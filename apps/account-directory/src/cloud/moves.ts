@@ -56,9 +56,11 @@ import {
   reportCloudFailure,
   statusChangeStatements,
   takeFromDeletes,
+  withBotLink,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { BRAND } from "../../../desktop/src/shared/brand";
 import { readUpdateChannel } from "./updates";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 
@@ -108,7 +110,7 @@ const WAKE_WAIT_MAX_MS = 10 * 60_000;
 const DELETE_CONFIRM_MAX_MS = 3 * 60_000;
 const DELETE_TRIES = 3;
 /** How often each wait looks again. */
-const IDLE_POLL_MS = 60_000;
+const IDLE_POLL_MS = 12_000;
 const JOIN_POLL_MS = 10_000;
 const APPROVAL_POLL_MS = 5_000;
 const WAKE_POLL_MS = 10_000;
@@ -254,6 +256,7 @@ export function moveRecordOf(job: JobRow): CloudMoveRecord {
     to: params.to,
     sizeId: sizeOf(params)?.tier ?? null,
     state: job.state as CloudMoveState,
+    step: job.step,
     message: job.message ?? "",
     approvalUrl: job.state === "needs_approval" ? job.approval_url : null,
     error: job.state === "failed" ? job.error : null,
@@ -593,7 +596,8 @@ async function serve(job: JobRow, ctx: JobContext, params: MoveParams): Promise<
   if (!facts.projects) {
     // Read while its ADE still runs; the pause below stops it.
     const listed = await tryExec(ctx, sourceId, PROJECTS_LIST_COMMAND, EXEC_MS);
-    if (!listed) throw new Error("DAEX couldn't read the old computer's projects.");
+    // Without the list the new computer does not know the projects, and never takes their settings over.
+    if (!listed || listed.exitCode !== 0) throw new Error("DAEX couldn't read the old computer's projects.");
     facts = { ...facts, projects: readProjectRoots(listed.stdout) };
   }
   // Noted before the pause: whatever happens next, an undo lets its ADE start again.
@@ -873,6 +877,15 @@ export async function handleMoveStart(request: Request, env: CloudEnv, source: C
   const timing = body.timing == null ? "now" : body.timing === "now" || body.timing === "idle" ? body.timing : null;
   if (!timing) return badRequest("That timing isn't one DAEX knows.");
   if (body.save != null && typeof body.save !== "boolean") return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  // A move copies /home/node without ~/.ade, which would drop a scout's chat and memory.
+  await withBotLink(env, source);
+  if (source.bot_id) {
+    return fail(
+      "bot_move_unsupported",
+      `A ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer can't move between Standard and Full yet. You can still resize it within its kind.`,
+      409,
+    );
+  }
   if (!(await machineLaunchMinVersion(env))) return fail(SERVER_MOVE_UNAVAILABLE, SERVER_MOVE_UNAVAILABLE_MESSAGE, 409);
   if ((source.type === "vm" ? "vm" : "default") === typeOf(to)) {
     return fail("already_that_kind", `It's already a ${kindLabel(to)}. Use Resize to change its size.`, 409);

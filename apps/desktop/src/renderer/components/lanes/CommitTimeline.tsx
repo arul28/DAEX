@@ -3,9 +3,10 @@ import type { GitCommitSummary, OpenProjectBinding } from "../../../shared/types
 import { CloudArrowUp, CloudCheck, CloudSlash, CloudX } from "@phosphor-icons/react";
 import { COLORS, MONO_FONT } from "./laneDesignTokens";
 import { Banner } from "../ui/notice";
-import { isSameListResult, laneGitListEpoch, readLaneGitListCache, readLaneRecentCommitsShared, writeLaneGitListCache } from "./laneGitListCache";
+import { laneGitListEpoch, readLaneGitListCache, readLaneRecentCommitsShared, writeLaneGitListCache } from "./laneGitListCache";
 import { AnchoredTooltip } from "../ui/AnchoredTooltip";
 import { extractError } from "../../lib/format";
+import { reuseStructurallyEqualValue } from "../../lib/stableIdentity";
 import { useGatedReadEffect } from "../app/pageReadGate";
 
 function formatTs(ts: string): string {
@@ -116,7 +117,7 @@ export function CommitTimeline({
       const next = [...rows].reverse();
       writeLaneGitListCache(cacheScope, epochAtStart, cacheBranchRef, { commits: next });
       if (!isCurrent()) return;
-      setCommits((prev) => (isSameListResult(prev, next) ? prev : next));
+      setCommits((prev) => reuseStructurallyEqualValue(next, prev));
     } catch (err) {
       if (!isCurrent()) return;
       setError(formatTimelineError(err));

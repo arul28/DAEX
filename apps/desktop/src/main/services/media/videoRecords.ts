@@ -12,11 +12,9 @@
  * the contract the renderer parses.
  */
 
-import {
-  VIDEO_RECORD_FLAG_KEYFRAME,
-  VIDEO_RECORD_HEADER_BYTES,
-  VIDEO_RECORD_MAGIC,
-} from "../../../shared/types/videoRecords";
+import { VIDEO_RECORD_HEADER_BYTES, VIDEO_RECORD_MAGIC } from "../../../shared/types/videoRecords";
+
+export { encodeVideoRecord } from "../../../shared/types/videoRecords";
 
 /** A record larger than this is not something either server sends. */
 export const MAX_VIDEO_RECORD_BYTES = 16 * 1024 * 1024;
@@ -26,26 +24,6 @@ export class VideoRecordFramingError extends Error {
     super(message);
     this.name = "VideoRecordFramingError";
   }
-}
-
-/**
- * Builds one framed record. The reader needs the length before the payload
- * because a chunked HTTP body has no message boundaries of its own.
- */
-export function encodeVideoRecord(
-  type: number,
-  payload: Uint8Array,
-  options: { keyframe?: boolean } = {},
-): Uint8Array {
-  const record = new Uint8Array(VIDEO_RECORD_HEADER_BYTES + payload.byteLength);
-  const view = new DataView(record.buffer);
-  view.setUint32(0, VIDEO_RECORD_MAGIC, false);
-  view.setUint8(4, type);
-  view.setUint8(5, options.keyframe ? VIDEO_RECORD_FLAG_KEYFRAME : 0);
-  view.setUint16(6, 0, false);
-  view.setUint32(8, payload.byteLength, false);
-  record.set(payload, VIDEO_RECORD_HEADER_BYTES);
-  return record;
 }
 
 export type VideoRecord = {

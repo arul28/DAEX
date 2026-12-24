@@ -15,6 +15,7 @@ import { forgetReadyAd, getReadyAd, prefetchTurnAd, rememberReadyAd, sponsoredSu
 import { SPONSORED_TURN_FRESH_MS, lastFinishedTurn, runningTurnMessages, sentMessageText, sentTurn, sponsoredDevice, turnStartedAt } from "./sponsoredTurn";
 import { evictOldest, hiddenSponsoredKeys, whyContextFor } from "./sponsoredView";
 import { useDocumentVisible, useSponsoredViewer } from "./useSponsoredViewer";
+import { captureCloudAds } from "../../../lib/cloudAdsAnalytics";
 import "./sponsored.css";
 
 export { turnOnSponsoredCards };
@@ -189,6 +190,8 @@ export type SponsoredReplySlotProps = {
   freeModelChat?: boolean;
   /** Pricing v3: the account's live or recently held cloud iPhone (`useCloudPhoneForAd`); else null. */
   phoneId?: string | null;
+  /** True when `instanceId` is a borrowed DAEX Cloud runner held by a local chat (tailors the `?` explainer). */
+  isRunner?: boolean;
   /** Optional chat title shown inside the "Why am I seeing this?" modal. */
   chatTitle?: string | null;
   /**
@@ -237,7 +240,7 @@ export function SponsoredReplySlot(props: SponsoredReplySlotProps) {
 }
 
 /** The chat's own cards: a reply's, and under timed cards a running turn's. */
-function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
+function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisible, freeModelChat = false, phoneId = null, isRunner = false, chatTitle = null, tailDetached = false, account }: SponsoredReplySlotProps & { sessionId: string; account: CloudAccountState | null }) {
   const sponsored = account?.sponsored;
   const cardRules = account?.sponsoredCards ?? null;
   // The Free plan's cards on this ADE Cloud computer: the Index still hears that someone watches it.
@@ -250,6 +253,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
       <SponsoredReplySlotOn
         instanceId={instanceId}
         phoneId={phoneId}
+        isRunner={isRunner}
         chatTitle={chatTitle}
         viewerInstanceId={cloudCardsOn ? instanceId : null}
         sessionId={sessionId}
@@ -280,6 +284,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
       <SponsoredReplySlotOn
         instanceId={instanceId}
         phoneId={phoneId}
+        isRunner={isRunner}
         chatTitle={chatTitle}
         viewerInstanceId={instanceId}
         sessionId={sessionId}
@@ -305,6 +310,7 @@ function SponsoredOwnSlot({ instanceId, sessionId, events, turnActive, paneVisib
   return (
     <SponsoredReplySlotOn
       instanceId={instanceId}
+      isRunner={isRunner}
       chatTitle={chatTitle}
       viewerInstanceId={instanceId}
       sessionId={sessionId}
@@ -339,6 +345,7 @@ function SponsoredReplySlotOn({
   format,
   pausedRecovery = false,
   phoneId = null,
+  isRunner = false,
   chatTitle = null,
   pricingV3 = false,
   adsNotice = null,
@@ -760,7 +767,12 @@ function SponsoredReplySlotOn({
 
   // The notice, shown: saved once (so cards and free Small follow on every machine), and kept on this reply.
   useEffect(() => {
-    if (!holds || showing !== "consent" || !told || !turnKey) return;
+    if (!holds || showing !== "consent" || !turnKey) return;
+    // Counted by the card on screen: Pricing v3's card is a notice only where ads start on, else the
+    // question; the old card is the notice while it shows (it stays after the account saves it).
+    const noticeCard = pricingV3 ? adsNotice?.view.startsOn === true : noticeShowing;
+    captureCloudAds(noticeCard ? { action: "ads_notice_shown", outcome: "starts_on" } : { action: "ads_question_shown", outcome: "ask_first" });
+    if (!told) return;
     if (!noticeTurns.has(turnKey)) {
       noticeTurns.set(turnKey, false);
       evictOldest(noticeTurns, ANSWER_CACHE_LIMIT);
@@ -768,7 +780,7 @@ function SponsoredReplySlotOn({
     }
     // Pricing v3 saves only the person's answer (`noticeSeen`), never the showing.
     if (!pricingV3) noteSponsoredNoticeShown();
-  }, [holds, showing, told, turnKey, pricingV3]);
+  }, [holds, showing, told, turnKey, pricingV3, adsNotice?.view.startsOn, noticeShowing]);
   const dismissNotice = () => {
     if (!turnKey) return;
     noticeTurns.set(turnKey, true);
@@ -791,8 +803,8 @@ function SponsoredReplySlotOn({
     void window.ade?.cloud?.sponsoredHide?.({ chatId: sessionId, turnId: timedAd.key }).catch(() => undefined);
   };
 
-  const replyWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, timed: false, chatTitle });
-  const timedWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, timed: true, chatTitle });
+  const replyWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, runner: isRunner, timed: false, chatTitle });
+  const timedWhy = whyContextFor({ freeModels: pausedRecovery, instanceId, phoneId, runner: isRunner, timed: true, chatTitle });
 
   let card: React.ReactNode = null;
   const gravityAd = ad?.ad.gravity;
@@ -802,7 +814,7 @@ function SponsoredReplySlotOn({
       card = <SponsoredInlineLine ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
     } else if (gravityAd && isGravityUrl(gravityAd.clickUrl)) {
       // Gravity's own renderer and design, in the card's place.
-      card = <SponsoredGravityCard ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand} onHide={hide} whyContext={replyWhy} />;
+      card = <SponsoredGravityCard ad={gravityAd} place={GRAVITY_PLACE[ad.format]} brand={ad.ad.brand} onHide={hide} whyContext={replyWhy} feedback={{ chatId: sessionId, turnId: ad.turnId }} />;
     } else if (ad.format === "above_prompt") {
       // An answer without Gravity's ad (an older account server): ADE's own card.
       card = <SponsoredDockCard ad={ad.ad} test={test} onHide={hide} whyContext={replyWhy} />;
@@ -813,7 +825,7 @@ function SponsoredReplySlotOn({
     const timedGravity = timedAd.ad.gravity;
     card = createPortal(
       timedGravity && isGravityUrl(timedGravity.clickUrl)
-        ? <SponsoredGravityCard ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand} onHide={hideTimed} whyContext={timedWhy} />
+        ? <SponsoredGravityCard ad={timedGravity} place="bottom_page" brand={timedAd.ad.brand} onHide={hideTimed} whyContext={timedWhy} feedback={{ chatId: sessionId, turnId: timedAd.key }} />
         : <SponsoredDockCard ad={timedAd.ad} test={test} onHide={hideTimed} whyContext={timedWhy} />,
       dock,
     );

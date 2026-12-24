@@ -2,10 +2,19 @@
 
 You can use any device on any of the person's machines: an iPhone simulator,
 an Android emulator, a screen (Mac, Windows or Linux Desktop), an app under
-App Control. Ask the person before you use another machine; say which and why.
+App Control.
+
+**iPhone, Android and Mac app work:** DAEX asks the person itself, on one card
+("Where should iPhone work run?"), and remembers the answer for you and your
+helpers. Just run the command; don't suggest a computer in chat. A refusal
+names the place they picked: use it. If it can't do the job, ask once with
+`daex devices ask ios --change --why "<reason>"` (or `android`, `mac`). While
+the card is open, leave that work alone and carry on with everything else.
+
+**Anything else on another machine:** ask the person first; say which and why.
 Ask once (`daex chat ask`), and put any step that needs their hands there
-(see **Limits** below) in the same question. Asking is the next step, not the
-end: once they say yes, do the work there yourself.
+(see **Limits** below) in the same question. Once they say yes, do the work
+there yourself.
 
 ## Find a device, pick it once
 
@@ -38,8 +47,9 @@ screen --text` (or `daex devices --json`) or `daex machines list --capabilities
 - **Per-machine states (`available`, `blocked`, `unsupported`, `unknown`):**
   covers **screen viewing**, **input/control** (including whether `--real`
   input is `direct`, `lease_required`, or `refused_remote`), and **desktop
-  streaming** across local Mac, Windows, Linux, DAEX Cloud Mac and DAEX Cloud
-  Linux from real status reported by each machine.
+  streaming** on Mac, Windows and Linux. DAEX Cloud computers report their
+  own screen capabilities only within their lane. From elsewhere, `devices`
+  omits them and `machines list --capabilities` shows `capabilities: null` for them.
 - **Treat `unknown` honestly:** offline/sleeping machines, online machines with
   no open DAEX project, older runtimes missing a status field, and remote
   Mac/Windows personal screen-sharing consent (readable only locally on that
@@ -47,7 +57,7 @@ screen --text` (or `daex devices --json`) or `daex machines list --capabilities
   capability is `unknown`.
 
 A device id is `<kind>@<source>`. Kinds: `ios`, `android`, `screen`, `app`.
-The source is `here`, or a machine's name or key. Each row says what the
+The source is `here`, another machine's name or key, or `cloud` (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat borrowed DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`; optional `--os linux|mac` and `--size small|medium|large|xlarge` — never target individual cloud-lane VMs, and never auto-start paid cloud compute without the person's ask or `@DAEX Cloud` tag). Each row says what the
 device needs first ("SDK missing there", "repository missing there: use
 --clone"). A machine that did not answer (asleep) is listed as such. Listing starts
 and copies nothing. An `ios` row is never the Mac's already-booted simulator:
@@ -75,7 +85,7 @@ reads use it as it is.
 | `--code as-is` | send nothing: run on whatever commit the copy is on (often older), not your files; stderr warns when it is not your HEAD |
 | `--code fresh` | throw away changes made there first |
 | `--clone` | the repository is missing there: clone it first |
-| `--no-code` | `daex shell` only: an empty folder for a command that needs no code |
+| `--no-code` | `daex shell` only: an empty folder for a command that needs no code (`-- <command>`, or `-c "<line>"` for shell syntax) |
 
 To use one of that machine's own lanes instead, `daex apple` and `daex android`
 take `--lane <lane there>`; `daex screen` and `daex app-control` refuse it.
@@ -93,6 +103,13 @@ Turn it off with `daex apple stop` or `daex android stop` (add `--machine
 `daex shell clean --machine <name>` deletes your code there and everything it
 held: its simulator session, emulator, screen and app. It names each folder it
 deleted (in every checkout of the repository there), or says nothing was there.
+
+A chat you started and that is done can leave code there too. Delete it by its
+id (`workCopy.laneId` in that chat's `--machine` answers):
+`daex shell clean remote-work-<id> --machine <name>`. Only that chat, a chat
+above it, or the person may. Work nobody pushed and a copy where a command still
+runs stay, each named with the reason, and the command exits 1. `--force`
+deletes unpushed work too.
 
 ## Limits
 

@@ -1,29 +1,13 @@
 import { BrowserRouter } from "react-router-dom";
-import { MotionConfig } from "framer-motion";
-import { SiteLayout } from "./layout/SiteLayout";
+import { AppContent } from "./AppShell";
 import { SiteRoutes } from "./SiteRoutes";
-import { pageTransition } from "../lib/motion";
-import { MarketingAnalyticsBridge } from "../components/MarketingAnalyticsBridge";
-import { InstallDialogProvider } from "../components/install/InstallDialogProvider";
 
-/** The site inside a router: the browser's (`App`) or the prerender's (`entry-server.tsx`). */
-export function AppContent() {
-  return (
-    <MotionConfig reducedMotion="user" transition={pageTransition}>
-      <MarketingAnalyticsBridge />
-      <InstallDialogProvider>
-        <SiteLayout>
-          <SiteRoutes />
-        </SiteLayout>
-      </InstallDialogProvider>
-    </MotionConfig>
-  );
-}
+export { AppContent };
 
 export function App() {
   return (
     <BrowserRouter>
-      <AppContent />
+      <AppContent routes={<SiteRoutes />} />
     </BrowserRouter>
   );
 }

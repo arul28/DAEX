@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   isDisallowedProjectRoot,
   recordLocalProjectDatabaseIdentity,
 } from "./projectRegistry";
+import { findProjectHome, openProjectHome } from "./projectHome";
 import { createTestDirectoryLink, removeTestTree } from "../../test/filesystem";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
@@ -33,6 +35,25 @@ afterEach(async () => {
   tempRoots.clear();
 });
 
+it("refuses recursive fixture cleanup outside owned roots, including through a linked parent", async () => {
+  // Even with the guard removed both targets are disposable empty directories.
+  const sibling = path.join(os.tmpdir(), `unowned-${randomUUID()}`);
+  const child = path.join(sibling, "child");
+  const link = path.join(makeTempRoot(), "linked");
+  fs.mkdirSync(sibling);
+  try {
+    fs.mkdirSync(child);
+    createTestDirectoryLink(sibling, link);
+    await expect(fs.promises.rm(path.join(link, "child"), { recursive: true, force: true }))
+      .rejects.toThrow("Refusing recursive test removal");
+    expect(() => fs.rmSync(child, { recursive: true, force: true })).toThrow("Refusing recursive test removal");
+    expect(fs.existsSync(child)).toBe(true);
+  } finally {
+    if (fs.existsSync(child)) fs.rmdirSync(child);
+    fs.rmdirSync(sibling);
+  }
+});
+
 describe("ProjectRegistry", () => {
   beforeEach(() => {
     spawnSyncMock.mockReset();
@@ -52,9 +73,22 @@ describe("ProjectRegistry", () => {
     legacy.setDisplayName(record.projectId, "My App");
     fs.mkdirSync(path.join(legacyHome, "project-data"), { recursive: true });
     fs.writeFileSync(path.join(legacyHome, "project-data", `${record.projectId}.json`), '{"dev":"1","ino":"2"}');
+    const settings = path.join(openProjectHome(record.rootPath, { known: true, machineDir: legacyHome }), "local.yaml");
     const current = new ProjectRegistry({ adeDir: currentHome, projectsPath: path.join(currentHome, "projects.json") } as any);
 
+    // Its settings cannot be copied now: it waits for the next start, and comes with them.
+    const inTheWay = path.join(currentHome, "project-data", path.basename(path.dirname(settings)));
+    fs.writeFileSync(settings, "version: 1\n");
+    fs.mkdirSync(path.dirname(inTheWay), { recursive: true });
+    fs.writeFileSync(inTheWay, "");
+    expect(current.importStrandedSiblingList()).toBe(0);
+    expect(current.findByRootPath(added)).toBeNull();
+    // Nor does it start without them when a person adds it meanwhile.
+    expect(() => current.add(added)).toThrow();
+    expect(current.findByRootPath(added)).toBeNull();
+    fs.rmSync(inTheWay);
     expect(current.importStrandedSiblingList()).toBe(1);
+    expect(fs.readFileSync(path.join(findProjectHome(record.rootPath, currentHome)!, "local.yaml"), "utf8")).toBe("version: 1\n");
     expect(current.findByRootPath(added)).toMatchObject({ displayName: "My App", catalogVisibility: "recent", registrationSource: "cli-explicit" });
     expect(fs.existsSync(path.join(currentHome, "project-data", `${record.projectId}.json`))).toBe(true);
     // Removed on purpose afterwards: the stale list never brings it back.
@@ -288,9 +322,14 @@ describe("ProjectRegistry", () => {
 
     expect(isDisallowedProjectRoot(homeDir)).toBe(true);
     expect(() => registry.add(homeDir)).toThrow(/Refusing to register/);
+    const file = path.join(homeDir, "archive.zip");
+    fs.writeFileSync(file, "not a directory");
+    for (const invalid of [homeDir, file, path.join(file, "nested"), path.join(homeDir, "missing")]) {
+      expect(() => registry.add(invalid)).toThrowError(expect.objectContaining({ adeExpected: "user" }));
+    }
 
     // A Windows profile seen from WSL looks like a project with a `.ade` folder.
-    const otherInstall = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-windows-profile`);
+    const otherInstall = makeTempRoot("ade-windows-profile-");
     fs.mkdirSync(path.join(otherInstall, ".ade"), { recursive: true });
     fs.writeFileSync(path.join(otherInstall, ".ade", "projects.json"), "{}\n");
     expect(() => registry.add(otherInstall)).toThrow(/Refusing to register/);
@@ -298,17 +337,12 @@ describe("ProjectRegistry", () => {
 
     // A DAEX Cloud Mac drive root (`~/drive`) holds template scripts in `.daex/{boot,env}.sh`
     // and the machine's own `ADE_HOME` at `.ade` — never a project root.
-    const cloudDrive = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-cloud-drive`);
-    try {
-      fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
-      expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
-      expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
-    } finally {
-      fs.rmSync(otherInstall, { recursive: true, force: true });
-      fs.rmSync(cloudDrive, { recursive: true, force: true });
-    }
+    const cloudDrive = makeTempRoot("ade-cloud-drive-");
+    fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
+    expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
+    expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
   });
 
   // Two brains with different device ids writing one project database corrupt
@@ -504,8 +538,11 @@ describe("ProjectRegistry", () => {
     });
     registry.add(projectRoot);
     // git's answer stands until a config file it reads changes; this one gains
-    // a config (no origin in it, so git is asked again).
-    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    // a quoted origin config (which needs git's own decoding, so git is asked again).
+    fs.writeFileSync(
+      path.join(projectRoot, ".git", "config"),
+      '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = "git@github.com:arul28/ADE.git"\n',
+    );
     spawnSyncMock.mockClear();
     spawnSyncMock.mockReturnValueOnce({
       status: 0,
@@ -516,6 +553,47 @@ describe("ProjectRegistry", () => {
 
     expect(spawnSyncMock).toHaveBeenCalledTimes(1);
     expect(updated.gitOriginUrl).toBe("git@github.com:arul28/ADE.git");
+  });
+
+  it("returns null without spawning git for a self-contained local-only repo when global gitconfig has no remote section", () => {
+    const homeDir = makeTempRoot("ade-project-registry-local-only-");
+    const projectRoot = path.join(homeDir, "LocalOnly");
+    const registryDir = path.join(homeDir, ".ade-runtime");
+    fs.mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    const prevHome = process.env.HOME;
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevSystem = process.env.GIT_CONFIG_SYSTEM;
+    const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    process.env.HOME = homeDir;
+    process.env.GIT_CONFIG_GLOBAL = path.join(homeDir, ".gitconfig");
+    process.env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+    delete process.env.GIT_CONFIG_SYSTEM;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Test\n");
+    try {
+      const registry = new ProjectRegistry({
+        adeDir: registryDir,
+        projectsPath: path.join(registryDir, "projects.json"),
+        secretsDir: path.join(registryDir, "secrets"),
+        sockDir: path.join(registryDir, "sock"),
+        socketPath: path.join(registryDir, "sock", "ade.sock"),
+        desktopBridgeSocketPath: path.join(registryDir, "sock", "desktop-bridge.sock"),
+        binDir: path.join(registryDir, "bin"),
+        runtimeDir: path.join(registryDir, "runtime"),
+      });
+      spawnSyncMock.mockClear();
+      const registered = registry.add(projectRoot);
+      expect(registered.gitOriginUrl).toBeNull();
+      expect(spawnSyncMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM; else process.env.GIT_CONFIG_SYSTEM = prevSystem;
+      if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+    }
   });
 
   it("lists the origin from the config file alone, for a project saved without one or with an origin that changed since", async () => {
@@ -705,8 +783,18 @@ describe("ProjectRegistry", () => {
           copy.projects.push({ projectId, rootPath, displayName: "theirs", addedAt: 1, lastOpenedAt: 1,
             gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "cli-explicit" });
           fs.writeFileSync(projectsPath, JSON.stringify(copy));
+          // As the real lock lets go: the name first, then the open file. The
+          // waiter opens the lock too, and Windows refuses the unlink meanwhile.
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              fs.unlinkSync(lockPath);
+              break;
+            } catch (error) {
+              if (attempt >= 200 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            }
+          }
           fs.closeSync(fd);
-          fs.unlinkSync(lockPath);
           process.exit(0);
         }, 300);
       `;

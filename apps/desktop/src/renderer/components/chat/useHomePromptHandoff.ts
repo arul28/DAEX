@@ -4,6 +4,7 @@ import type { AgentChatFileRef } from "../../../shared/types";
 import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
 import {
   claimHomePromptHandoff,
+  clearPendingHomeOperation,
   clearHomeSendCover,
   getHomeSendCover,
   HOME_PROMPT_HANDOFF_EVENT,
@@ -12,7 +13,10 @@ import {
   subscribeHomeSendCover,
   type HomePromptHandoff,
   type HomePromptHandoffTarget,
+  type HomePromptLaunch,
 } from "../../lib/homePromptHandoff";
+import { accountProjectListUserId } from "../../state/accountProjectListClient";
+import { whenChatLaunchTaken } from "../../state/chatLaunchStore";
 
 function matchesCurrentDestination(
   target: HomePromptHandoffTarget,
@@ -29,6 +33,23 @@ function matchesCurrentDestination(
     bindingKey: scope.bindingKey,
     accountProjectId: scope.accountProjectId,
   });
+}
+
+/** What Home picked for a DAEX Cloud start. `operationId` is the launch id, so a retry of the same send is the same launch. */
+export type HomeCloudLaunchOptions = {
+  readonly checkoutMode?: "primary";
+  readonly sizeId?: string;
+  readonly os?: "linux" | "mac";
+  readonly operationId?: string;
+};
+
+export function homeCloudLaunchOptions(launch: HomePromptLaunch, laneId: string | null | undefined): HomeCloudLaunchOptions {
+  return {
+    ...(!laneId?.trim() && launch.laneMode === "primary" ? { checkoutMode: "primary" as const } : {}),
+    ...(launch.cloudSizeId ? { sizeId: launch.cloudSizeId } : {}),
+    ...(launch.cloudOs ? { os: launch.cloudOs } : {}),
+    ...(launch.operationId ? { operationId: launch.operationId } : {}),
+  };
 }
 
 export function stripHomeHandoffAttachmentChips(text: string): string {
@@ -69,7 +90,8 @@ export function useHomePromptHandoff(args: {
   applyDraft: (text: string) => void;
   addAttachments: (attachments: readonly AgentChatFileRef[]) => void;
   focusComposer: () => void;
-  submit: () => void;
+  /** Sends the draft with what Home picked for it. The options go with this one send only. */
+  submit: (handoff: HomePromptHandoff) => void;
   /** Runs when Home handed off a Shell or Import shelf action instead of a chat prompt. */
   onOpenShell?: () => void;
   onOpenImport?: () => void;
@@ -79,6 +101,8 @@ export function useHomePromptHandoff(args: {
   coverAllowed: boolean;
   /** The pane draws a chat with its first message: the cover can lift. */
   chatShowing: boolean;
+  /** The chat it draws. */
+  shownSessionId: string | null;
   /** The pane shows why a send stopped (a failure or a hint): the cover lifts so it can be read. */
   stopped: boolean;
 }): HomePromptHandoff | null {
@@ -88,6 +112,9 @@ export function useHomePromptHandoff(args: {
   const cover = useSyncExternalStore(subscribeHomeSendCover, getHomeSendCover, getHomeSendCover);
   const dropCover = (id: string) => clearHomeSendCover(id);
 
+  // The send Home keeps open until its chat exists. The prompt left Home, but a
+  // launch that fails must still find the project it made.
+  const submittedOperationRef = useRef<string | null>(null);
   const [eventTick, setEventTick] = useState(0);
   const [pendingSubmit, setPendingSubmit] = useState<{
     handoff: HomePromptHandoff;
@@ -138,6 +165,7 @@ export function useHomePromptHandoff(args: {
 
     if (!applied) {
       dropCover(handoff.id);
+      handoff.onLaunchRejected?.("launch_not_applied");
       current.focusComposer();
       return;
     }
@@ -171,6 +199,7 @@ export function useHomePromptHandoff(args: {
     if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.handoff.text)) {
       setPendingSubmit(null);
       dropCover(pendingSubmit.handoff.id);
+      pendingSubmit.handoff.onLaunchRejected?.(args.sendBlockedReason);
       current.focusComposer();
       return undefined;
     }
@@ -197,11 +226,14 @@ export function useHomePromptHandoff(args: {
         if (!latest.launchMatches(handoff)
           || (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(handoff.text))) {
           dropCover(handoff.id);
+          handoff.onLaunchRejected?.(latest.sendBlockedReason ?? "launch_mismatch");
           latest.focusComposer();
           return;
         }
         setHomeSendCoverPhase(handoff.id, "submitted");
-        latest.submit();
+        latest.submit(handoff);
+        submittedOperationRef.current = handoff.launch.operationId ?? null;
+        handoff.onLaunchAccepted?.();
       });
     });
     return () => {
@@ -221,12 +253,22 @@ export function useHomePromptHandoff(args: {
     args.accountProjectId,
   ]);
 
-  // Once sent, the cover lifts when the chat draws the prompt itself. Leaving
-  // draft mode is too early: the draft still shows until the chat paints.
-  const submittedId = cover?.phase === "submitted" ? cover.handoff.id : null;
+  // Once sent, the cover lifts when the matching project's chat draws the
+  // prompt itself. Scoped via `coverMatches` so parked warm surfaces showing
+  // unrelated chats cannot prematurely clear another project's send cover.
+  const coverMatchesTarget = Boolean(cover && args.coverMatches(cover.handoff.target));
+  const submittedId = coverMatchesTarget && cover?.phase === "submitted" ? cover.handoff.id : null;
   useEffect(() => {
     if (submittedId && (args.chatShowing || args.stopped)) clearHomeSendCover(submittedId);
   }, [args.chatShowing, args.stopped, submittedId]);
 
-  return cover && args.coverAllowed && args.coverMatches(cover.handoff.target) ? cover.handoff : null;
+  useEffect(() => {
+    const operationId = submittedOperationRef.current;
+    if (!operationId || !args.chatShowing || !args.shownSessionId) return;
+    submittedOperationRef.current = null;
+    const userId = accountProjectListUserId();
+    whenChatLaunchTaken(args.shownSessionId, () => clearPendingHomeOperation(userId, operationId));
+  }, [args.chatShowing, args.shownSessionId]);
+
+  return coverMatchesTarget && args.coverAllowed && cover ? cover.handoff : null;
 }

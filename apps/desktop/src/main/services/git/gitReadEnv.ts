@@ -12,6 +12,19 @@
  */
 export const GIT_READ_ENV = { GIT_OPTIONAL_LOCKS: "0" } as const;
 
+/** A project-scoped read must use its cwd, even when launched from a Git hook.
+ * Keep Git's configuration overrides, including legitimate URL rewrites. */
+export const GIT_PROJECT_ENV = {
+  GIT_DIR: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_INDEX_FILE: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_NAMESPACE: undefined,
+  GIT_PREFIX: undefined,
+} as const;
+
 /**
  * Env for a git command whose messages ADE parses. It makes git print English
  * on any locale and leaves the rest of the user's locale alone: `LC_ALL=C`
@@ -48,6 +61,9 @@ export const GIT_CONFIG_OVERRIDE_ARGS = [
   // into the output, so a signed commit's first file path or message picks up
   // a "Good signature" line. `%G?`-style format fields still work.
   "-c", "log.showSignature=false",
+  // We decode commit messages as UTF-8. Git would otherwise recode them to
+  // the user's log (or commit) encoding before writing them to the pipe.
+  "-c", "i18n.logOutputEncoding=UTF-8",
   // These reshape diff text that ADE parses. A blank context line must keep its
   // leading space, submodules must stay a one-line entry, paths must stay
   // relative to the repo root, and no escape codes. An explicit `--relative` or

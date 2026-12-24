@@ -34,7 +34,30 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   (the app then offers the `/device` page).
 - `GET /device/callback` exchanges the Clerk code and holds the token pair
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
-  request declared a `machine_key`) or the code expires.
+  request declared a `machine_key`) or the code expires. The code of a DAEX
+  Cloud computer's join is only for the account that owns the computer
+  (`approvalOf`, asked again at `/device/token`); another account gets
+  a button that signs in with a different one (`prompt=login`), on the same code.
+
+## Owner feedback sweeps
+
+Run `node scripts/cloud-owner.mjs ledger-pull --all --json` with owner credentials
+to page through unresolved reports from the last seven days. Use
+`--include-resolved` for history or `--status resolved` for closed reports only.
+The owner endpoint `POST /cloud/owner/ledger` accepts `includeResolved: true` on
+`pull` and returns `resolvedAt` (epoch milliseconds) and `resolvedNote`.
+
+Use `ledger-resolve --key lost-row --before 2026-12-17T00:00:00Z --note "Fixed in PR 123"`
+to close older reports across accounts. Repeat `--key` or `--entry user_id:session_id:key`
+to match any of up to 100 selectors combined. The optional exclusive cutoff applies
+to all matches. **Using --before alone selects every older report.** The API action
+`resolve` takes `keys`, `entries` (objects with `userId`, `sessionId`, `key`),
+`before` (ISO or epoch milliseconds), `note` (200 characters) and `reopen`.
+Use `--reopen` to clear resolution and return closed reports to open.
+Resolution preserves report order and retention. Owner closures survive
+same-session retries. Reopening ignores status updates dated at or before the
+reopen time. A newer report can change a client-only resolution, and a new
+session can report the same issue again.
 
 ## Which install a machine row is
 
@@ -435,7 +458,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus a signed-in `layerOffer` on `darwin` / `win32` from the answering pin: a named ring's own pin, or the `default` pin (unassigned accounts, and named rings that fall back to `default`) for accounts whose stable SHA-256 bucket (`<appId>:<track>:layer-rollout:<userId>` mod 100) is under the track's `layerRolloutPercent` (100 on beta, 0 on stable unless set). Always `null` for signed-out callers, the upstream feed, halts, and revocations. |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
@@ -443,7 +466,7 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
 | `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
 | `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for `founder` only) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Into `default` an offer is refused. |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, `darwin`/`win32` fast-layer offers on any ring (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs for beta `default` and `founder`, and `release-sync-rings.yml` for stable `default`) moves a ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Beta `default` takes offers like any ring: once it is pinned, `set-layer-offer beta default <v> --auto` graduates every signed-in Beta account with no ring of its own (and named rings that fall back to `default` for a platform) to fast layers; `clear-layer-offer beta default --no-auto`, `revoke <v>` or `halt --track beta` each turn them off in one command. Stable `default` takes offers too, but serves them only to `policy --track stable --layer-percent N` of signed-in accounts (0 by default; `POST /updates/admin/policy` `layerRolloutPercent`); publishing a Stable release runs `release-sync-rings.yml` (`sync-auto-ring stable default <V>`). |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -455,7 +478,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
   `429`, `5xx` or timeout serves the last good (`2xx`) copy and rests that URL
   for a jittered 30 s–5 min, never shorter than GitHub's `Retry-After` (up to
-  an hour). A kept `404` answers only while fresh. Revocations,
+  an hour). A `429`'s rest is shared through the colo's Cache API, so a new
+  isolate does not ask again, and one URL's `429` is reported once an hour per
+  colo; other failures rest only the isolate that saw them. A kept `404`
+  answers only while fresh. Revocations,
   halts and the account's ring are checked against the kept body on every
   read, so a revoked build is never served from the cache. With no copy, the
   feed answers `503 upstream_busy` with `Retry-After` for a `429` and while
@@ -489,7 +515,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `>= 2` failing accounts and `>= 10%` of the accounts that reported the
     version on one platform (distinct accounts, so one account cannot trip it
     by registering machines; `brake_founder_single_failure` trips on any
-    failing machine of the owner-assigned founder ring); promote `founder ->
+    failing machine of the owner-assigned founder ring). The same thresholds
+    also apply to fast-layer check-ins alone, so at a partial
+    `layer_rollout_percent` healthy full updates of that release cannot hide a
+    layer-only failure. Promote `founder ->
     friends` at 2 healthy founder machines after a 2 h soak and `friends ->
     default` at 5 healthy friends machines after 6 h, with zero failing
     machines anywhere for that version.
@@ -510,12 +539,12 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
     (refusing if the source pin or a halt changed since the checks). A target
     pin marked `auto_layer_offer` takes the source pin's layer offer (checked
-    inside the write, keeping the mark); every other pin's offer is cleared,
-    and `default` never gets an offer or a mark. The healthy count is
+    inside the write, keeping the mark); every other pin's offer is cleared. The healthy count is
     across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
-    `policy --track beta --auto-brake on --auto-promote on ...`, and
+    `policy --track beta --auto-brake on --auto-promote on ...`
+    (`--layer-percent 0..100` sets the default ring's fast-layer share), and
     `evaluate --track beta [--apply]`; `status` shows the policy and
     auto-brake alerts.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
@@ -694,7 +723,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and code redeem: a friend's invite or a promo code, one per account (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -986,6 +1015,14 @@ least 30 days old, one free plan per GitHub account).
   in force, so `hours` reaches it too; `phone` sets the account's place on
   the iPhone beta list.
   Every change goes to `cloud_owner_log`.
+- **Promo codes.** `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`
+  (`scripts/cloud-owner.mjs promo`): makes a code or changes its amount, its
+  switch or its cap, and lists every code with its uses. No deploy. Don't make
+  a code that another one starts with (`FREE` beside `FREECLOUD`): the sign-in
+  box takes a valid code as soon as typing pauses. Before a rollback to a
+  Worker from before 0127, switch every code off. That Worker's account
+  deletions leave the promo rows, so once the new one is back, run the
+  deletion again for each account that has a promo row and a `deleted_at`.
 - **The iPhone beta list.** `POST /cloud/owner/phone-beta` `{ "email": "…" }`
   or `{ "userId": "user_…" }` adds an account (an email is looked up in Clerk
   once; the row keeps the id, and the address for the owner's reading). An
@@ -1070,9 +1107,9 @@ headers `authorization, content-type`.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /cloud/launches` | web, phone, desktop | Starts a launch (`CloudLaunchStartRequest`). `project` may be `{ accountProjectId }`; `lane` and `sizeId` may be left out (a new lane named from the first message, Small). |
-| `GET /cloud/launches?active=1` | web, phone | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
-| `GET /cloud/launches/:id/messages` | web, phone, the computer | The launch's messages in order. Row 1 is the first message. |
-| `POST /cloud/launches/:id/messages` | web, phone | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
+| `GET /cloud/launches?active=1` | web, phone, desktop | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
+| `GET /cloud/launches/:id/messages` | web, phone, desktop, the computer | The launch's messages in order. Row 1 is the first message. |
+| `POST /cloud/launches/:id/messages` | web, phone, desktop | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
 | `POST /cloud/launches/:id/messages/:msg/claim` | the computer | Takes one queued message to send (`{ claimId }`). 409 `message_taken` otherwise. |
 | `PUT /cloud/launches/:id/messages/:msg` | the computer | Says the claimed message was sent, or not. |
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
@@ -1117,9 +1154,9 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
 | `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane. A PUT with an older `checkedAt` answers `kept: false`. | |
-| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, and each lane's file and folder names. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files. A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
+| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files. A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
-| `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
+| `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
 | `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. One fixed set of indexed reads, no provider call. | |
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
@@ -1219,7 +1256,7 @@ online.
 
 | Route | What it does | Errors |
 | --- | --- | --- |
-| `GET/PUT /cloud/limits` (`limits.ts`) | The agent limits from the account vault. PUT takes `{ limits, ifRevision }` and writes conditionally. | 409 `limits_changed`, `limits_unreadable` |
+| `GET/PUT /cloud/limits` (`alwaysAllow.ts`) | The always-allow rules from the account vault (an older app's agent limits only pass through). PUT takes `{ limits, ifRevision }` and writes conditionally. | 409 `limits_changed`, `limits_unreadable` |
 | `GET /cloud/account-secrets?kind=&origin=` (`accountSecrets.ts`) | Saved secret names and times, never a value. Only the kinds `secret`, `provider_api_key`, `provider_key`, `integration` and `project_secret`. | |
 | `GET /cloud/cto?origin=` (`ctoCopy.ts`) | The CTO account copy (at most 1 MB decoded, notes 20,000 characters, 50 routines). | `cloud.cto_copy_unreadable` in the log |
 | `POST /cloud/integrations/linear/query` (`integrations.ts`) | Fixed Linear documents only, with the account's Linear sign-in. The server renews a sign-in made with ADE's own Linear app (`linearRenewal.ts`, migration `0041`, off with `CLOUD_LINEAR_RENEWAL=0`). | 409 `linear_renewing`, `linear_needs_renewal`, `linear_not_connected` |
@@ -1275,7 +1312,11 @@ answer `free_models_off`.
 
 DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
 GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
-the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`).
+the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`),
+and directly serves all offered OpenRouter-backed models for viewers in
+`GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (default `GB,AU`)
+without calling Gravity Inference (still enforcing consent v2+, the GitHub
+lock, Gravity ads meter, and the daily bar).
 It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
 call Gravity refuses under an older yes gets the
@@ -1506,6 +1547,25 @@ another machine of the same account.
 - When the owner starts a move, the owner's account email goes to the guest,
   so the guest's computer can share the new lane back.
 
+## Texting a scout
+
+`/cloud/scout-texts` (`src/cloud/scoutTexts.ts`, `src/cloud/photon.ts`): an
+account texts one scout over Photon's shared iMessage lines. How it works:
+[`docs/features/bots/README.md`](../../docs/features/bots/README.md#texting-a-scout).
+
+- Off until the var `SCOUT_TEXTS` is set (`all`, or user ids with commas).
+  `SCOUT_TEXTS_SEATS` caps the people (25).
+- `SCOUT_CALL_CARDS` = `on` puts the scout's call address and a “Call in DAEX”
+  link on the contact card it texts. Leave it off until the iPhone app that
+  opens call links is out: an older app lands on a broken link. A card already
+  saved on a phone never changes.
+- Secrets: `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET` (the
+  destination's `whsec_…`, shown once when it is made). Also needs the
+  `WEBHOOK_RELAY` binding and `CLOUD_CHAT_MASTER_KEY`.
+- The Photon destination: this Worker's `/cloud/scout-texts/webhook`, API
+  version `2026-07-01`, events `message.received` and `message.updated`. Ping it
+  after a change: `POST /v1/projects/{id}/webhooks/destinations/{id}/pings`.
+
 ## Account projects
 
 The account keeps a list of its projects (`src/accountProjects`, tables in
@@ -1515,6 +1575,7 @@ GitHub repository. A copy is one folder of that repository on one machine.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `GET /account/projects?since=<cursor>` | phone, web, brain | Projects that changed after `since`. No `since`, or an old one, gives the whole list with `reset: true`. |
+| `GET /account/projects/changes?since=<cursor>` | phone, web, brain | Waits for a change. It answers `{ cursor }` at once when the cursor is not `since` or a change comes, else after 45 s. |
 | `POST /account/projects` | phone, web, brain | An explicit add. It returns the existing project when the account has it, and brings back a removed one. |
 | `POST /account/projects/:id/remove` | phone, web, brain | Removes the project. The row stays as a tombstone. The machines keep their folders. |
 | `PUT /account/projects/copies` | brain only | Replaces all copies of one machine in one request. A browser Origin is refused. |
@@ -1556,17 +1617,31 @@ the field out of the heartbeat answer and goes to Sentry as
 `account_project.heartbeat_cursor_failed`. A Clerk `user.deleted` deletes
 every row of the account.
 
+The wait (`src/accountProjects/changes.ts`) must cost nothing while nothing
+changes. The Worker holds the request and the 45 s timer: Cloudflare does not
+bill a Worker for time. The account's `ProjectChanges` object holds one
+hibernating WebSocket for each wait, and Cloudflare does not bill an object
+that can hibernate. A timer, a pending promise or `socket.accept()` in that
+class makes each wait billed again. The number to look at is the object
+duration (GB-seconds) of `ade-account-directory-production`. The Worker reads
+the cursor again after its socket opens, so a change in that gap is not lost.
+There is a limit on open waits for each account (`MAX_WAITS`). Past it, and
+when the object goes away, the answer is a 503 and the app asks again later.
+
 ## GitHub App sign-in
 
 The account holds one ADE GitHub App sign-in (`src/githubApp`, tables in
-migration 0029, shapes in `src/githubApp/contract.ts`). This Worker keeps the
-refresh token sealed and renews the access token. Clients get the access
-token only. The refresh token and the client secret never leave the Worker.
+migration 0029 + 1-step account auth columns in migration 0128, shapes in
+`src/githubApp/contract.ts`). This Worker keeps the refresh token sealed and
+renews the access token. Clients get the access token only. The refresh token
+and the client secret never leave the Worker.
 
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes), exchanges the code, then asks the person to confirm (`POST`, 10 minutes), unless the GitHub user is the one Clerk verified for the account (below). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
+| `POST /github/app/auth/start` | web, phone (unauthenticated) | Starts 1-step "Continue with GitHub" (`src/githubApp/accountAuthRoutes.ts`): creates a `flow_kind = 'account_auth'` row, returns `authorizeUrl` (`install` or `authorize` mode) + `redeemSecret`. Requires a trusted web `returnTo` or iOS scheme; IP rate-limited. |
+| `POST /github/app/auth/redeem` | web, phone (unauthenticated) | Atomically claims a confirmed `account_auth` row matching both `redeemSecret` and the callback's one-time `callbackCode`, resolves/creates the Clerk account (`src/githubApp/clerkAccountAuth.ts`, blocking 2FA bypass and locked accounts), mints a single-use Clerk sign-in ticket, saves the `github_app_grants` row, and returns the ticket. IP rate-limited. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes; a GitHub limit gives it back, below), exchanges the code. For `connect`, asks the person to confirm (`POST`, 10 minutes) unless the GitHub user is Clerk-verified for the account. For `account_auth`, seals the GitHub tokens under `status = 'confirming'` (cleaned up by cron if abandoned) and redirects ONLY to the verified client target with a one-time `code` (`callbackCode`). Desktop and CLI get a page; the phone gets `ade://github/connected?...` or `ade://github/auth?...`; the web gets its `returnTo` with `githubSignIn`/`githubAuth`, `status`, `setup`, and (for `account_auth`) `code`. |
 | `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |
@@ -1618,7 +1693,17 @@ Which GitHub page a connect opens (`connectMode`):
 - Each step is one server-side `ade_github_app_connect` (`started`,
   `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
   callback is a Sentry warning tagged with its kind, client, connect mode and
-  setup action, never a code, state or token.
+  setup action, never a code, state or token. A person who presses Cancel, at
+  GitHub or on the confirm page, is only logged (`sign_in_cancelled`).
+- GitHub can limit the code exchange (429), since every Worker shares its
+  addresses. A wait of up to 5 s is waited out in the callback, then the code
+  is exchanged once more. For a longer one, or a second 429, the sign-in goes
+  back to `pending` and every client's browser gets a "GitHub is temporarily
+  busy" page. Its Try again button loads the same address, so the state and
+  GitHub's unused code (good for 10 minutes) finish the sign-in. A wait of over
+  9 minutes, or more than 10 tries, ends the sign-in as failed. Each wait is
+  logged (`sign_in_waits_for_github`); Sentry hears of five sign-ins that had to
+  wait within an hour, at most once every 30 minutes.
 
 Renewal with one writer:
 
@@ -1652,6 +1737,23 @@ base64) turn the routes on. Without them every bearer route answers 503
 `github_app_not_configured` and nothing else changes. The vars
 `GITHUB_WEB_BASE_URL` and `GITHUB_API_BASE_URL` let a local run point at a
 fake GitHub.
+
+### The second sign-in: DAEX Upstream
+
+[DAEX Upstream](../../docs/features/ade-cloud/upstream.md) opens pull requests
+in projects that did not install the App, so it has an OAuth app of its own
+(`UPSTREAM_GITHUB_APP`, scope `public_repo`, tables in migration 0148). It uses
+the same code: the state, the confirm page, the sealed tokens, the one writer
+for a renewal and the cron. The differences:
+
+- Vars and secret: `UPSTREAM_GITHUB_CLIENT_ID`,
+  `UPSTREAM_GITHUB_CALLBACK_ORIGIN` and the secret
+  `UPSTREAM_GITHUB_CLIENT_SECRET`. Its only callback is
+  `GET|POST /github/upstream/callback`.
+- The routes for a client are under `/cloud/upstream/github`
+  (`src/cloud/upstreamGithubAccount.ts`).
+- `POST /cloud/upstream/github/token` needs a `repo`, answers only for a
+  project the account has a task in, and refuses a request from a browser.
 
 ## Sign-up analytics
 
@@ -1700,7 +1802,8 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks and referrals, and the
+`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
+codes (with the hashes of the computers the account was seen on), and the
 computers' usage and cost rows for the cost report. The `cloud_accounts` row
 stays under the account ID, marked deleted, so the minute cron deletes a
 computer whose create was still running.

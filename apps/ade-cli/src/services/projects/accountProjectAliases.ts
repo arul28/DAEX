@@ -7,7 +7,7 @@ import {
   type RepositoryLookupFact,
 } from "../../../../desktop/src/shared/repositoryAliases";
 import { ACCOUNT_PROJECT_FRESH_PROOF_MS, accountProjectStatePath, readAccountProjectState } from "./accountProjectSync";
-import { resolveMachineAdeLayout } from "./machineLayout";
+import { resolveMachineAdeDir } from "./machineLayout";
 
 /**
  * This computer's side of `shared/repositoryAliases.ts`: the account's
@@ -40,7 +40,7 @@ let factsCache: AccountProjectFactsCache | null = null;
  * write, whatever its size.
  */
 function factsOnThisComputer(): AccountProjectFacts | null {
-  const adeDir = resolveMachineAdeLayout().adeDir;
+  const adeDir = resolveMachineAdeDir();
   const file = accountProjectStatePath(adeDir);
   let stat: fs.Stats;
   try {

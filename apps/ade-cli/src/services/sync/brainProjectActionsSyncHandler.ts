@@ -1,3 +1,4 @@
+import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import fs from "node:fs";
 import {
@@ -5,6 +6,7 @@ import {
   botChatPayload,
   botsRemoteCommandDescriptors,
   isBotChatPayload,
+  botActionNeedsConnection,
   isBotScreenStreamAction,
   isBotsSyncAction,
   runBotsRemoteCommand,
@@ -140,7 +142,7 @@ import {
   parseHelloPayload,
   parsePairingRequestPayload,
 } from "./syncHelloProtocol";
-import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer } from "./syncRemoteCommandService";
+import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer, isLiveSessionCommand } from "./syncRemoteCommandService";
 import { isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import {
@@ -161,6 +163,19 @@ import {
   machineUpdateRemoteCommandDescriptors,
   runMachineUpdateRemoteCommand,
 } from "./machineUpdateRemoteCommands";
+import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
+
+const CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION = "cloud.respondExternalApproval" as const;
+const CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR: SyncRemoteCommandDescriptor = {
+  action: CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION,
+  scope: "runtime",
+  policy: {
+    viewerAllowed: false,
+    controllerAllowed: true,
+    queueable: false,
+    readOnly: false,
+  },
+};
 import {
   ACCOUNT_AUTH_TRANSIENT_IDENTITY_GRACE_MS,
   buildSyncHostHelloOkPayload,
@@ -168,7 +183,9 @@ import {
   createTerminalInputDedupeLedger,
   isRuntimeHostPairingRecord,
   isConcurrentReadEnvelope,
-  isSyncHostRecoveryPairingRecord,
+  isLiveVoiceCallEnvelope,
+  canManageSyncHost,
+  copyCommandDescriptors,
   MAX_CONCURRENT_PEER_READS,
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
@@ -227,6 +244,8 @@ type BrainProjectActionsSyncHandlerArgs = {
   subscribeDroppedDevices?: (listener: (deviceId: string) => void) => () => void;
   /** A phone typed into a terminal here: use that keeps an ADE Cloud computer awake. */
   onRemoteUse?: (use: { action: string; args: unknown } | "terminal_input") => void;
+  /** A person saved a file by a command that this ingress ran. */
+  onRemoteFileWrite?: () => void;
   /**
    * Lane sharing: gives a guest's socket to an open project's host (the
    * shared listener's router). Absent: a guest is refused here, as before.
@@ -407,12 +426,6 @@ export function recoveryAnalyticsSurface(
     default:
       return "api";
   }
-}
-
-function canManageSyncHost(peer: BrainPeerState): boolean {
-  return peer.authKind === "paired"
-    && (isRuntimeHostPairingRecord(peer.pairingRecord)
-      || isSyncHostRecoveryPairingRecord(peer.pairingRecord));
 }
 
 /**
@@ -624,11 +637,10 @@ export function createBrainProjectActionsSyncHandler(
   const accountSecretsDir = args.secretsDir;
   const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({
     secretsDir: accountSecretsDir,
-    projectRoots: () => [],
     logger: args.logger,
   });
   const getAccountAttestationConfig = args.getAccountAttestationConfig ?? (() =>
-    getSharedAccountAttestationConfig({ secretsDir: accountSecretsDir }));
+    getSharedAccountAttestationConfig());
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
   let accountAuthorizationUserId: string | null = null;
@@ -782,12 +794,43 @@ export function createBrainProjectActionsSyncHandler(
         : { userId: null, ownerUnknown };
     }
   };
+  const hasUnexpiredAccountLease = (
+    status: ReturnType<typeof readExplicitAccountStatus>,
+  ): boolean =>
+    status.userId != null
+    && !status.retained
+    && status.expiresAtMs != null
+    && Number.isFinite(status.expiresAtMs)
+    && status.expiresAtMs > Date.now();
+  const resolveAccountLeaseForHello = async (): Promise<{
+    userId: string | null;
+    ownerUnknown: boolean;
+  }> => {
+    const initialStatus = readExplicitAccountStatus();
+    applyExplicitAccountUserIdFromStatus(initialStatus);
+    const ownerUserId = initialStatus.userId;
+    if (!ownerUserId) return { userId: null, ownerUnknown: initialStatus.ownerUnknown };
+    if (initialStatus.retained) {
+      return { userId: ownerUserId, ownerUnknown: initialStatus.ownerUnknown };
+    }
+    if (hasUnexpiredAccountLease(initialStatus)) {
+      if (accountAuthorizationContinuityUserId !== ownerUserId) {
+        seedAccountContinuity(ownerUserId, initialStatus.expiresAtMs);
+      }
+      if (initialStatus.expiresAtMs! - Date.now() <= 2 * 60_000) {
+        void getAccountLeaseUserId().catch(() => undefined);
+      }
+      return { userId: ownerUserId, ownerUnknown: false };
+    }
+    return await getAccountLeaseUserId();
+  };
   const captureAccountAuthorization = async (): Promise<{
     userId: string;
     generation: number;
   } | null> => {
-    const { userId } = await getAccountLeaseUserId();
-    return userId ? { userId, generation: accountAuthorizationGeneration } : null;
+    const { userId } = await resolveAccountLeaseForHello();
+    if (!userId) return null;
+    return { userId, generation: accountAuthorizationGeneration };
   };
   const verifyRelayAccountProof = async (
     token: string | null | undefined,
@@ -1074,6 +1117,7 @@ export function createBrainProjectActionsSyncHandler(
     router: args.projectCommandRouter,
     send,
     onRosterDirty: () => rosterFanout.markDirty(),
+    onRemoteFileWrite: args.onRemoteFileWrite,
     // Beside the brain's other sync stores (pairings, pin).
     ledgerPath: path.join(args.secretsDir, "sync-brain-command-ledger.json"),
     logger: args.logger,
@@ -1436,6 +1480,17 @@ export function createBrainProjectActionsSyncHandler(
             failCommand(error);
           }
         };
+        if (COPY_ACTIONS.some((name) => name === action)) {
+          const execute = args.projectCatalogProvider.copyCommand;
+          if (!execute || !canManageSyncHost(peer)) {
+            rejectCommand("forbidden_command", "Connect as the owner of this computer.");
+            break;
+          }
+          const frozen = (action === "projects.ensureCopy" || action === "projects.executeCopy") ? cloudFreezeRefusal() : null;
+          if (frozen) { rejectCommand(frozen.code ?? "computer_deleting", frozen.message); break; }
+          await runAcceptedCommand(() => execute(action, commandArgs as Record<string, unknown>));
+          break;
+        }
         if (action === SYNC_HOST_DIAGNOSE_ACTION || action === SYNC_HOST_RECOVER_ACTION) {
           const authorized = canManageSyncHost(peer);
           if (action === SYNC_HOST_RECOVER_ACTION && !authorized) {
@@ -1676,6 +1731,36 @@ export function createBrainProjectActionsSyncHandler(
           }
           break;
         }
+        if (action === CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION) {
+          const rejection = evaluateRemoteCommandPolicy({
+            action,
+            descriptor: CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR,
+            peer: { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null },
+            requestedProjectId: null,
+            hostProjectId: null,
+          });
+          if (rejection) {
+            args.logger.warn("sync_brain.cloud_external_approval_refused", {
+              action,
+              code: rejection.code,
+              peerDeviceId: peer.metadata?.deviceId ?? null,
+              peerDeviceType: peer.pairingRecord?.peerDeviceType ?? null,
+            });
+            rejectCommand(rejection.code, rejection.message);
+            break;
+          }
+          await runAcceptedCommand(async () => {
+            const payloadArgs = (commandArgs ?? {}) as Record<string, unknown>;
+            const id = typeof payloadArgs.id === "string" ? payloadArgs.id.trim() : "";
+            const decision = payloadArgs.decision;
+            if (!id) throw new Error("cloud.respondExternalApproval requires id.");
+            if (decision !== "accept" && decision !== "decline" && decision !== "cancel") {
+              throw new Error("cloud.respondExternalApproval requires decision (accept, decline, or cancel).");
+            }
+            return cloudExternalApprovalBroker.respond(id, { decision, byPerson: true });
+          });
+          break;
+        }
         if (isBotsSyncAction(action) && args.bots) {
           // DAEX Scouts: runtime-scoped, the same gate and handler the project
           // host runs. Who is the person's own device is the pairing record's word.
@@ -1715,7 +1800,13 @@ export function createBrainProjectActionsSyncHandler(
             botsHost(),
             action,
             (commandArgs ?? {}) as Record<string, unknown>,
-            { ...(controller ? { controller: true } : {}), ...(macDesktopStream ? { macDesktopStream } : {}) },
+            {
+              ...(controller ? { controller: true } : {}),
+              ...(macDesktopStream ? { macDesktopStream } : {}),
+              ...(botActionNeedsConnection(action) ? { connectionId: peer.screenConnectionId } : {}),
+              // As the project host names it: one device is one device on both.
+              attachmentOwner: JSON.stringify([null, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
+            },
           ));
           break;
         }
@@ -1765,7 +1856,7 @@ export function createBrainProjectActionsSyncHandler(
         const envelopeProjectId = optionalString(envelope.projectId);
         if (routedCommands.wantsCommand(payload, envelopeProjectId)) {
           // Noted before the project's own door (`syncRemoteCommandService.ts`), as on the project host.
-          args.onRemoteUse?.({ action, args: commandArgs });
+          args.onRemoteUse?.({ action, args: isLiveSessionCommand(action) ? {} : commandArgs });
           const routedPayload = payload ?? { commandId, action, args: commandArgs };
           const requestId = envelope.requestId;
           const runRouted = async (): Promise<void> => {
@@ -1784,7 +1875,9 @@ export function createBrainProjectActionsSyncHandler(
           // all earlier work. One serial chain made a client's chat history
           // wait behind every startup read before it: one slow read (a Cursor
           // repository list) held a browser's chat link for 14 s.
-          if (isConcurrentReadEnvelope(envelope)) {
+          if (isLiveVoiceCallEnvelope(envelope)) {
+            void runRouted().catch(logRoutedFailure);
+          } else if (isConcurrentReadEnvelope(envelope)) {
             const read = peer.commandWriteBarrier
               .catch(() => {})
               .then(async () => {
@@ -2296,6 +2389,7 @@ export function createBrainProjectActionsSyncHandler(
             detachSocketForHandoff(ws);
             clearInterval(chatSubscriptionPump);
             clearInterval(chatTailTimer);
+            routedCommands.releasePeer(peer);
             chatSubscriptions.releasePeer(peer);
             brainPeerWireOptionsBySocket.delete(ws);
             peers.delete(peer);
@@ -2459,7 +2553,7 @@ export function createBrainProjectActionsSyncHandler(
               }
               const pairingOwner = optionalString(authenticatedPairingRecord.accountOwnerUserId);
               if (pairingOwner) {
-                const { userId: currentOwner, ownerUnknown } = await getAccountLeaseUserId();
+                const { userId: currentOwner, ownerUnknown } = await resolveAccountLeaseForHello();
                 if (!isPeerCurrent(lifecycleGeneration)) return true;
                 // Unknown ownership is not a mismatch — `null` there means
                 // "no answer", not "nobody".
@@ -2614,6 +2708,7 @@ export function createBrainProjectActionsSyncHandler(
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const brain = brainMetadata();
           const personalDescriptors = [
+            ...(args.projectCatalogProvider.copyCommand && canManageSyncHost(peer) ? copyCommandDescriptors() : []),
             ...personalChatCommandDescriptors(args.personalChatScope),
             ...(args.bots ? botsRemoteCommandDescriptors() : []),
           ];
@@ -2645,6 +2740,15 @@ export function createBrainProjectActionsSyncHandler(
           const machineDesktopEnabled = Boolean(getProcessMachineDesktopHost())
             && machineDesktopCallerRefusal({ pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null }) === null;
           const machineDesktopDescriptors = machineDesktopEnabled ? machineDesktopRemoteCommandDescriptors() : [];
+          const cloudApprovalDescriptors = !evaluateRemoteCommandPolicy({
+            action: CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION,
+            descriptor: CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR,
+            peer: { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null },
+            requestedProjectId: null,
+            hostProjectId: null,
+          })
+            ? [CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR]
+            : [];
           const negotiatedCompression = negotiateSyncApplicationCompression(hello.compression);
           const chunkedEnvelopes = hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true;
           const binaryEnvelopes = hello.peer.capabilities?.includes(SYNC_BINARY_ENVELOPES_CAPABILITY) === true;
@@ -2672,6 +2776,7 @@ export function createBrainProjectActionsSyncHandler(
               ...machineUpdateDescriptors.map((entry) => entry.action),
               ...machineStatsDescriptors.map((entry) => entry.action),
               ...machineDesktopDescriptors.map((entry) => entry.action),
+              ...cloudApprovalDescriptors.map((entry) => entry.action),
             ],
             remoteCommandDescriptors: [
               ...personalDescriptors,
@@ -2679,6 +2784,7 @@ export function createBrainProjectActionsSyncHandler(
               ...machineUpdateDescriptors,
               ...machineStatsDescriptors,
               ...machineDesktopDescriptors,
+              ...cloudApprovalDescriptors,
             ],
             machineDesktopEnabled,
             localCommandDescriptors: [],
@@ -2890,6 +2996,15 @@ export function createBrainProjectActionsSyncHandler(
         acknowledgeMachineDesktopFrame(peer, envelope.payload);
         return;
       }
+      if (peer.authenticated && isLiveVoiceCallEnvelope(envelope)) {
+        void handleAuthenticatedEnvelope(peer, envelope, () => isPeerCurrent(lifecycleGeneration)).catch((error) => {
+          args.logger.warn("sync_brain.envelope_failed", {
+            error: error instanceof Error ? error.message : String(error),
+            peerDeviceId: peer.metadata?.deviceId ?? null,
+          });
+        });
+        return;
+      }
       enqueueEnvelope(envelope, lifecycleGeneration);
     });
     ws.on("error", (error) => {
@@ -2930,6 +3045,7 @@ export function createBrainProjectActionsSyncHandler(
       peer.pendingPairingCommitSecret = null;
       clearInterval(chatSubscriptionPump);
       clearInterval(chatTailTimer);
+      routedCommands.releasePeer(peer);
       chatSubscriptions.releasePeer(peer);
       peer.pendingTerminalSnapshots.clear();
       terminalStreams.releasePeer(peer);

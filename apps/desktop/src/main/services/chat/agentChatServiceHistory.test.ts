@@ -28,6 +28,8 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
+import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/chatTranscriptRows";
+import { transcriptEntriesFromEnvelopes } from "./chatTranscriptEntries";
 
 describe("createAgentChatService", () => {
   // --------------------------------------------------------------------------
@@ -1808,6 +1810,89 @@ describe("createAgentChatService", () => {
       return envelopes;
     };
 
+    it("opens the complete streamed reply across a command and preserves standalone Markdown line breaks", async () => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const rows = seedTurnFixture(id);
+      const final = { type: "text", turnId: "turn-2", itemId: "answer", phase: "final_answer" } as const;
+      rows[2]!.event = { ...final, messageId: "before", phase: "commentary", text: "Working" };
+      rows[3]!.event = { ...final, messageId: "before", text: "- One" };
+      rows[4]!.event = { type: "command", command: "pwd", cwd: "/repo", output: "/repo", status: "completed", itemId: "other", turnId: "turn-2" };
+      rows[5]!.event = { ...final, messageId: "after", text: "\n" };
+      rows[6]!.event = { ...final, messageId: "after", text: "- Two" };
+      rows[7]!.event = { ...final, messageId: "after", text: "." };
+      const options = { maxEvents: 2, maxBytes: 8192, separatePinnedEvents: true };
+      const exact = await service.getChatEventHistory(id, options);
+      expect(exact.events.map((row) => row.sequence)).toEqual([7, 8]);
+      // The count cut can land on text or on the intervening command itself.
+      for (const maxEvents of [2, 4]) {
+        const opened = await service.getChatEventHistory(id, { ...options, maxEvents, includeLeadingMessage: true });
+        expect(opened.events.map((row) => row.sequence)).toEqual([4, 5, 6, 7, 8]);
+        const replies = collapseChatTranscriptEvents(opened.events).flatMap(({ event }) => event.type === "text" ? [event.text] : []);
+        expect(replies).toEqual(["- One\n- Two."]);
+        expect(transcriptEntriesFromEnvelopes(id, opened.events).map(({ text }) => text)).toEqual(replies);
+        expect(opened.pinnedEvents?.map((row) => row.sequence)).toEqual([1]);
+        expect(opened.hasOlderHistory).toBe(true);
+      }
+    });
+
+    it("extends includeLeadingMessage past a single maxBytes tail and across interleaved telemetry/reasoning so scenes never clip", async () => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-opus" });
+      const transcript = path.join(tmpRoot, "transcripts", `${id}.chat.jsonl`);
+      const makeText = (sequence: number, text: string, messageId = "m-scene"): AgentChatEventEnvelope => ({
+        sessionId: id,
+        timestamp: `2026-09-23T10:00:${String(sequence).padStart(2, "0")}.000Z`,
+        sequence,
+        event: { type: "text", text, turnId: "turn-scene", messageId },
+      });
+      const envelopes: AgentChatEventEnvelope[] = [
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T09:59:00.000Z",
+          sequence: 1,
+          event: { type: "user_message", text: "Compare the three shapes", turnId: "turn-scene" },
+        },
+        makeText(2, `Intro.\n\n\`\`\`scene\n<div class="cards">${"a".repeat(900)}`),
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T10:00:03.000Z",
+          sequence: 3,
+          event: { type: "tokens", inputTokens: 100, outputTokens: 50, turnId: "turn-scene" },
+        },
+        makeText(4, `ud iPhone.">Build shape B</button></div><style>${"b".repeat(900)}</style>`),
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T10:00:05.000Z",
+          sequence: 5,
+          event: { type: "reasoning", text: "finishing", turnId: "turn-scene" },
+        },
+        makeText(6, `<script>ade.ready();</script>\n\`\`\`\n\nThree ways out.`),
+      ];
+      fs.writeFileSync(transcript, envelopes.map((entry) => `${JSON.stringify(entry)}\n`).join(""), "utf8");
+      vi.mocked(parseAgentChatTranscript).mockImplementation((text) => String(text)
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as AgentChatEventEnvelope));
+
+      // `maxBytes: 1_500` is smaller than the full scene reply (~2.6 KB), so a
+      // single-budget disk tail read would slice off sequence 2 (` ```scene `).
+      // `includeLeadingMessage: true` must read past 1x maxBytes and cross
+      // interleaved `tokens` / `reasoning` events to keep sequence 2 intact.
+      const opened = await service.getChatEventHistory(id, {
+        maxEvents: 3,
+        maxBytes: 1_500,
+        includeLeadingMessage: true,
+      });
+      expect(opened.events.map((entry) => entry.sequence)).toEqual([2, 3, 4, 5, 6]);
+      const joined = opened.events
+        .filter((entry) => entry.event.type === "text")
+        .map((entry) => (entry.event as { text: string }).text)
+        .join("");
+      expect(joined).toContain("```scene");
+      expect(joined).toContain("Three ways out.");
+    });
+
     it("cuts a byte-capped snapshot at the turn boundary and reports old approvals separately", async () => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
@@ -2048,6 +2133,12 @@ describe("createAgentChatService", () => {
       ]);
       expect(page.startOffset).toBe(0);
       expect(page.hasMore).toBe(false);
+
+      const largeChild = { ...subagentEnvelope, event: { type: "text", text: "x".repeat(128_000) } };
+      fs.appendFileSync(transcriptFile, JSON.stringify(largeChild) + "\n");
+      const snapshot = await service.getChatEventHistory(session.id, { maxBytes: 4096 });
+      expect(snapshot.events.map((entry) => entry.sequence)).toEqual([1]);
+      expect(snapshot.tailEndOffset).toBe(fs.statSync(transcriptFile).size);
     });
 
     it("answers a window around a sequence and the newer page after it, with cursors both ways", async () => {

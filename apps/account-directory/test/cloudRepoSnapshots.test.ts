@@ -19,12 +19,11 @@ import {
   type CloudRepoSnapshotList,
 } from "../src/cloud/contract";
 import { runCloudJobs, type CloudJobDeps } from "../src/cloud/jobs";
-import { createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
+import { CloudProviderError, createCloudProvider, type CloudSnapshotTemplate } from "../src/cloud/provider";
 import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
   enqueueRepoSnapshotBuild,
-  isSnapshotBaseCompatible,
   sweepRepoSnapshots,
 } from "../src/cloud/repoSnapshots";
 import {
@@ -37,6 +36,7 @@ import {
 import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { hostedCloudProject } from "./hostedCloudFixture";
 import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -339,6 +339,51 @@ async function snapshotJobDriver(h: Awaited<ReturnType<typeof setupHarness>>, la
 }
 
 describe("Agent37 per-repo cloud snapshots", () => {
+  it("builds an owner-only hosted snapshot and retires it atomically on direct publication", async () => {
+    const h = await setupHarness();
+    const project = await hostedCloudProject(h.env, OWNER_A, Date.now());
+    const launch = (userId: string, origin: string, accountProjectId?: string) =>
+      h.req(userId, "POST", CLOUD_PATHS.launches, h.launchBody(crypto.randomUUID(), { project: { origin, accountProjectId } }));
+    expect((await launch(OWNER_B, project.remote)).status).toBe(404);
+    expect((await launch(OWNER_A, project.remote.replace("git.", "git-dev."))).status).toBe(404);
+    expect((await launch(OWNER_A, project.remote.replace("git.", "other."))).status).toBe(400);
+    const cold = await launch(OWNER_A, project.remote, project.id);
+    expect(cold.status).toBe(201);
+    const { instanceId } = await cold.json() as CloudLaunchRecord;
+    const refresh = (userId: string, repoOrigin: string) => h.req(userId, "POST", CLOUD_PATHS.snapshots + "/refresh",
+      { instanceId, repoOrigin, lockfileChanged: true });
+    expect((await refresh(OWNER_B, project.remote)).status).toBe(404);
+    expect(await (await refresh(OWNER_A, project.published)).json()).toMatchObject({ queued: false });
+    const build = await refresh(OWNER_A, project.remote);
+    expect(build.status).toBe(202);
+    const { snapshotId } = await build.json() as { snapshotId: string };
+    let tick = Date.now();
+    for (let i = 0; i < 6; i++) {
+      for (const tpl of h.state.templates.values()) tpl.status = "ready";
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+    const snapshot = () => h.rows("select repo_key, status, snapshot_name from cloud_repo_snapshots where id = ?", snapshotId)[0];
+    expect(snapshot()).toMatchObject({ repo_key: project.origin, status: "ready" });
+    const template = snapshot()!.snapshot_name;
+    expect((await launch(OWNER_A, project.origin)).status).toBe(201);
+    expect(h.state.creates.at(-1)?.template).toBe(template);
+
+    // The same address on another account must survive both the switch and the sweep.
+    h.exec(`insert into cloud_repo_snapshots (id, user_id, repo_key, instance_type, snapshot_name, base_template_version,
+      disk_gb, status, last_used_at, created_at, updated_at)
+      values ('other', ?, ?, 'default', 'other-template', 'ade@170', 8, 'ready', ?, ?, ?)`, OWNER_B, project.published, tick, tick, tick);
+    await project.publish();
+    expect(snapshot()?.status).toBe("deleting");
+    expect(await (await refresh(OWNER_A, project.remote)).json()).toMatchObject({ queued: false });
+    const published = await launch(OWNER_A, project.remote, project.id);
+    expect(await published.json()).toMatchObject({ projectOrigin: project.published, snapshot: { used: false } });
+    expect(h.state.creates.at(-1)?.template).toBe("ade@170");
+    await sweepRepoSnapshots(h.env, h.provider, tick);
+    expect(h.state.deletedTemplates).toEqual([template]);
+    expect(h.rows("select user_id, status from cloud_repo_snapshots")).toEqual([{ user_id: OWNER_B, status: "ready" }]);
+  });
+
   it("enforces strict cross-account isolation and ignores client-supplied template names", async () => {
     const h = await setupHarness();
     const snapIdA = "aaaa1111-1111-4111-8111-111111111111";
@@ -459,15 +504,28 @@ describe("Agent37 per-repo cloud snapshots", () => {
     const snapAfter = h.rows("select status from cloud_repo_snapshots where id = ?", "snap_a_warm")[0];
     expect(snapAfter?.status).toBe("failed");
 
-    // VM-compat floor: raising `snapshot_min_template_build` past a ready snapshot's base sends launches cold.
+    // A snapshot carries the DAEX it was made on: one release later, or after the channel moved back to an
+    // earlier image, a launch starts cold on the channel's own image and is told a new snapshot is coming.
     h.exec("update cloud_repo_snapshots set status = 'ready' where id = ?", "snap_a_warm");
-    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
-    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
-    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
-    // A lower D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates template drift Stable does not.
-    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
+    for (const [i, current] of ["ade@171", "ade@169"].entries()) {
+      h.exec("update cloud_settings set value = ? where key = 'template_version'", current);
+      const res = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(`22222222-2222-4222-8222-22222222223${i}`));
+      expect((await res.json() as CloudLaunchRecord).snapshot).toEqual({ used: false, eligible: true, buildQueued: true });
+      expect(h.state.creates.at(-1)!.template).toBe(current);
+      expect((h.state.creates.at(-1)!.env as Record<string, string>)[CLOUD_SNAPSHOT_ENV.used]).toBeUndefined();
+    }
+    h.exec("update cloud_settings set value = 'ade@170' where key = 'template_version'");
+
+    // Headroom bump: a 3.5 GB snapshot captured on a 4 GB disk boots onto an 8 GB disk directly
+    // (Agent 37 extends the filesystem on create) instead of starting near-full with ~400 MB free.
+    h.exec(
+      "update cloud_repo_snapshots set status = 'ready', disk_gb = 4, size_bytes = ? where id = ?",
+      Math.round(3.5 * 1024 ** 3),
+      "snap_a_warm",
+    );
+    const tightRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222244"));
+    expect(tightRes.status).toBe(201);
+    expect((h.state.creates.at(-1)!.resources as { disk: number }).disk).toBe(8);
   });
 
   it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {
@@ -513,8 +571,9 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
     // Negative gate test on refresh: failed clean-room gate MUST delete fork, NEVER call snapshot,
     // and preserve the prior ready snapshot's status, revision, base_template_version, and disk_gb!
+    // It is minutes after the first build: a new DAEX remakes the snapshot without the one-hour wait.
+    const goodExec = h.state.execResult;
     h.state.execResult = { exit_code: 1, stdout: "scrub: GATE FAILED: ~/.ade leaked machine-id", stderr: "" };
-    tick += 2 * 60 * 60_000;
     const refresh = await enqueueRepoSnapshotBuild(h.env, {
       userId: OWNER_A,
       sourceInstanceId: srcId,
@@ -542,6 +601,30 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(preserved?.revision).toBe(1);
     expect(preserved?.base_template_version).toBe("ade@170");
     expect(preserved?.disk_gb).toBe(8);
+
+    // A release while a snapshot is being made: it is never published, and its fork goes.
+    h.state.execResult = goodExec;
+    const outrun = await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A,
+      sourceInstanceId: srcId,
+      repoOrigin: "github.com/acme/webapp",
+      instanceType: "default",
+      region: "us-west",
+      channel: "stable",
+      baseTemplateVersion: "ade@170",
+      diskGb: 8,
+      now: tick,
+      forceRefresh: true,
+    });
+    expect(outrun.queued).toBe(true);
+    h.exec("update cloud_settings set value = 'ade@171' where key = 'template_version'");
+    for (let i = 0; i < 4; i += 1) {
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+    expect(h.state.snapshots).toHaveLength(1);
+    expect(h.state.deletedInstances).toContain(h.state.forks[2]!.id);
+    expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", queued.snapshotId)[0]).toEqual({ status: "ready", revision: 1 });
 
     // Account deletion cleans up all snapshots for OWNER_A.
     await deleteCloudAccount(h.env, OWNER_A);
@@ -707,6 +790,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
       const script = buildSnapshotScrubScript({
+        expectedOrigin: "https://github.com/acme/webapp.git",
         homeDir: home,
         entrypointPath: entrypoint,
         gateWaitSeconds: 0,
@@ -719,6 +803,11 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(parsed.lockfileFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(parsed.branch).toBe("main");
       expect(parsed.leanPrimary).toBe(true);
+      const marker = ".daex/snapshot-provenance.json";
+      expect(JSON.parse(fs.readFileSync(path.join(repo, marker), "utf8"))).toEqual({
+        commitSha: git("rev-parse", "HEAD").trim(), originUrl: "https://github.com/acme/webapp.git",
+      });
+      expect(git("status", "--porcelain", "--", marker)).toBe("");
 
       expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
       for (const secretPath of [
@@ -846,6 +935,24 @@ describe("Agent37 per-repo cloud snapshots", () => {
     },
   );
 
+  it("an outage of the provider reaches Sentry at the third failed tick in a row, not at each one", async () => {
+    const h = await setupHarness();
+    const sweep = (minute: number, listInstances: () => Promise<CloudInstance[]>) =>
+      sweepRepoSnapshots(h.env, { ...h.provider, listInstances }, NOW + minute * 60_000);
+    const down = (status: number) => async () => { throw new CloudProviderError("Agent 37 is down.", "provider_error", status); };
+    // Two failed ticks, one that works, two more: nothing. The third in a row is the outage.
+    await sweep(0, down(503));
+    await sweep(10, down(429));
+    await sweep(20, async () => []);
+    await sweep(30, down(502));
+    await sweep(40, down(500));
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalled();
+    await sweep(50, down(503));
+    expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.repo_snapshot_provider_orphan_scan_failed", expect.objectContaining({
+      tags: expect.objectContaining({ failure_code: "provider_error", provider: "agent37" }),
+    })]]);
+  });
+
   it("alerts Sentry via reportCloudFailure on scrub gate & fork delete failures, stays quiet on user-deleted cancel, and tags ade_cloud_action with cloud_snapshot", async () => {
     const h = await setupHarness();
     h.state.posthogEvents = [];
@@ -902,15 +1009,25 @@ describe("Agent37 per-repo cloud snapshots", () => {
       "cloud.repo_snapshot_scrub_gate_failed",
       expect.objectContaining({
         fingerprint: ["cloud.repo_snapshot_scrub_gate_failed"],
-        tags: expect.objectContaining({ area: "cloud", failure_code: "missing_snapshot_hold" }),
+        tags: expect.objectContaining({
+          area: "cloud",
+          failure_code: "missing_snapshot_hold",
+          failure_reason: "missing_snapshot_hold",
+        }),
       }),
     );
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalledWith("cloud.job_failed", expect.anything());
 
-    // 3. Scrub gate failure exit 3 + fork delete failure alert Sentry with closed tags (after 1h throttle window).
+    // 3. Scrub gate failure exit 3 + fork delete failure alert Sentry with closed leak-class tags,
+    //    NEVER raw paths or matched secret filenames, and NEVER fire a duplicate cloud.job_failed (ADE-WORKERS-1G).
     jobClock += 2 * 60 * 60_000;
     sentryClock += 2 * 60 * 60_000;
     sentryCaptureMessageMock.mockClear();
-    h.state.execResult = { exit_code: 3, stdout: "scrub: GATE FAILED: ade=[secrets] brain=[] leak=[]", stderr: "" };
+    h.state.execResult = {
+      exit_code: 3,
+      stdout: "scrub: GATE FAILED: ade=[secrets] brain=[] leak=[repo/apps/stealth-secret/.env.production ]",
+      stderr: "SECRET_VALUE=super-sensitive",
+    };
     const q3 = await enqueueRepoSnapshotBuild(h.env, {
       userId: OWNER_A,
       sourceInstanceId: srcId,
@@ -934,9 +1051,26 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
       "cloud.repo_snapshot_scrub_gate_failed",
       expect.objectContaining({
-        tags: expect.objectContaining({ area: "cloud", failure_code: "gate_failed" }),
+        tags: expect.objectContaining({
+          area: "cloud",
+          failure_code: "gate_failed",
+          failure_reason: "multiple",
+        }),
+        extra: { gateCategories: ["ade_dir", "repo_env"] },
       }),
     );
+    expect(sentryCaptureMessageMock).not.toHaveBeenCalledWith("cloud.job_failed", expect.anything());
+    const sentrySerialized = JSON.stringify(sentryCaptureMessageMock.mock.calls);
+    expect(sentrySerialized).not.toContain("stealth-secret");
+    expect(sentrySerialized).not.toContain(".env.production");
+    expect(sentrySerialized).not.toContain("super-sensitive");
+    const failedSnap = await h.env.DB.prepare("select error from cloud_repo_snapshots where id = ?")
+      .bind(q3.snapshotId)
+      .first<{ error: string | null }>();
+    expect(failedSnap?.error).toContain("ade_dir");
+    expect(failedSnap?.error).toContain("repo_env");
+    expect(failedSnap?.error).not.toContain("stealth-secret");
+    expect(failedSnap?.error).not.toContain(".env.production");
     expect(sentryCaptureMessageMock).toHaveBeenCalledWith(
       "cloud.repo_snapshot_fork_delete_failed",
       expect.objectContaining({
@@ -1122,6 +1256,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
     const tick = NOW + 3 * 60 * 60_000;
     d.clock.now = tick;
     h.state.snapshotFailures = [{ status: 504, code: "timeout", publish: true }];
+    h.exec("update cloud_settings set value = 'ade@171' where key = 'template_version'");
     const refresh = await enqueue("ade@171");
     await runAt(tick);
     await runAt(tick + 1_000);

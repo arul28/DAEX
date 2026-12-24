@@ -4,16 +4,18 @@ import type {
   AgentChatEventEnvelope,
   AgentChatEventHistoryPage,
 } from "../../../../desktop/src/shared/types";
-import { parseAgentChatTranscriptAsync } from "../../../../desktop/src/shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscriptAsync } from "../../../../desktop/src/shared/chatTranscript";
 import {
   readHistoryFileRange,
   readHistoryFileSize,
   resolveReadableHistoryPath,
 } from "../../../../desktop/src/main/services/storage/historyCompression";
 import {
-  readTranscriptHistoryPage,
+  readParentTranscriptPage,
   readTranscriptHistoryPageBeforeSequence,
+  scanTranscriptPendingInputEnvelopesBeforeOffset,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
+import { resolvePreWindowUnresolvedApprovals } from "../../../../desktop/src/shared/chatPendingInputRetention";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { runWithAbortSignal } from "./abortSignal";
 import { readTurnAlignedTranscriptTail } from "./chatLogResume";
@@ -77,6 +79,7 @@ export async function readTranscriptTailSnapshot(
   maxBytes: number,
   signal?: AbortSignal,
   knownSize?: number,
+  sessionIdFilter?: string,
 ): Promise<{
   events: AgentChatEventEnvelope[];
   transcriptSize: number;
@@ -109,7 +112,7 @@ export async function readTranscriptTailSnapshot(
     const raw = out.subarray(sliceStart).toString("utf8");
     const tailStartOffset = start + sliceStart;
     return {
-      events: await parseAgentChatTranscriptAsync(raw, { signal }),
+      events: (await parseAgentChatTranscriptAsync(raw, { signal, sessionIdFilter })).filter(isParentVisibleTranscriptEnvelope),
       transcriptSize: size,
       truncated: tailStartOffset > 0,
       tailStartOffset,
@@ -162,6 +165,8 @@ export async function readFileBackedChatSnapshot(args: {
   sessionId: string;
   maxBytes: number;
   chatLogV2: boolean;
+  /** Leave out open cards from before the bytes this read covers (`peerKeepsPinnedEventsApart`). */
+  omitOlderPinnedEvents?: boolean;
   knownSize?: number;
   signal?: AbortSignal;
   logger: Pick<Logger, "warn">;
@@ -176,12 +181,18 @@ export async function readFileBackedChatSnapshot(args: {
           transcriptPath,
           sessionId,
           maxBytes,
+          omitOlderPinnedEvents: args.omitOlderPinnedEvents === true,
           ...(signal ? { signal } : {}),
         }),
         signal,
         "Sync operation aborted.",
       );
-      return { ...aligned, hasOlderHistory: aligned.tailStartOffset > 0 };
+      return {
+        ...aligned,
+        events: aligned.events.filter(isParentVisibleTranscriptEnvelope),
+        pinnedEvents: aligned.pinnedEvents.filter(isParentVisibleTranscriptEnvelope),
+        hasOlderHistory: aligned.tailStartOffset > 0,
+      };
     } catch (error) {
       signal?.throwIfAborted();
       // Fall back to the plain tail below.
@@ -192,33 +203,74 @@ export async function readFileBackedChatSnapshot(args: {
     }
   }
   const tail = await runWithAbortSignal(
-    () => readTranscriptTailSnapshot(transcriptPath, maxBytes, signal, knownSize),
+    () => readTranscriptTailSnapshot(transcriptPath, maxBytes, signal, knownSize, sessionId),
     signal,
     "Sync operation aborted.",
   );
+  const retainPreTailForPlainSnapshot = async (
+    snapshot: { events: AgentChatEventEnvelope[]; tailStartOffset: number; transcriptSize: number; truncated: boolean },
+    hasOlderHistory: boolean,
+  ): Promise<FileBackedChatSnapshot> => {
+    if (snapshot.tailStartOffset <= 0 || (args.chatLogV2 && args.omitOlderPinnedEvents)) {
+      return { ...snapshot, pinnedEvents: [], hasOlderHistory };
+    }
+    const preTail = await runWithAbortSignal(
+      () => scanTranscriptPendingInputEnvelopesBeforeOffset({
+        transcriptPath,
+        sessionId,
+        beforeOffset: snapshot.tailStartOffset,
+        ...(signal ? { signal } : {}),
+      }),
+      signal,
+      "Sync operation aborted.",
+    ).then(
+      (result) => result.envelopes,
+      (error) => {
+        if (signal?.aborted) throw error;
+        args.logger.warn(`${args.logPrefix}.chat_pre_tail_pending_input_scan_failed`, {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return [];
+      },
+    );
+    const surviving = resolvePreWindowUnresolvedApprovals(preTail, snapshot.events)
+      .filter(isParentVisibleTranscriptEnvelope);
+    return args.chatLogV2
+      ? {
+          ...snapshot,
+          events: snapshot.events,
+          pinnedEvents: surviving,
+          hasOlderHistory,
+        }
+      : {
+          ...snapshot,
+          events: surviving.length > 0 ? [...surviving, ...snapshot.events] : snapshot.events,
+          pinnedEvents: [],
+          hasOlderHistory,
+        };
+  };
   if (tail.events.length === 0 && tail.tailStartOffset > 0) {
-    // The newest row is larger than the budget, so the byte tail held no
-    // complete row. Send that row (the pager finds its start) rather than an
-    // empty snapshot, which blanks a chat that has history.
-    const page = await readTranscriptHistoryPage({
+    // The byte tail held no complete parent row. Page past any private
+    // output to the newest visible row, even if it exceeds the budget.
+    const page = await readParentTranscriptPage({
       transcriptPath,
       sessionId,
       beforeOffset: tail.transcriptSize,
       maxBytes,
       ...(signal ? { signal } : {}),
     });
-    if (page.envelopes.length > 0) {
-      return {
+    return await retainPreTailForPlainSnapshot(
+      {
         events: page.envelopes,
-        pinnedEvents: [],
         transcriptSize: tail.transcriptSize,
-        truncated: page.startOffset > 0,
+        truncated: page.hasMore,
         tailStartOffset: page.startOffset,
-        hasOlderHistory: page.startOffset > 0,
-      };
-    }
+      },
+      page.hasMore,
+    );
   }
-  return { ...tail, pinnedEvents: [], hasOlderHistory: tail.tailStartOffset > 0 };
+  return await retainPreTailForPlainSnapshot(tail, tail.tailStartOffset > 0);
 }
 
 /**
@@ -241,10 +293,11 @@ export async function readSubscribedTranscriptHistoryPage(args: {
       transcriptPath,
       sessionId: args.sessionId,
       beforeSequence: args.beforeSequence,
+      isVisible: isParentVisibleTranscriptEnvelope,
       maxBytes: args.maxBytes,
       ...(args.signal ? { signal: args.signal } : {}),
     })
-    : await readTranscriptHistoryPage({
+    : await readParentTranscriptPage({
       transcriptPath,
       sessionId: args.sessionId,
       beforeOffset: args.beforeOffset,
@@ -253,12 +306,12 @@ export async function readSubscribedTranscriptHistoryPage(args: {
     });
   return {
     sessionId: args.sessionId,
-    events: read.envelopes,
+    events: read.envelopes.filter(isParentVisibleTranscriptEnvelope),
     startOffset: read.startOffset,
     // Per-row locations, so a later `chat_tool_result` for a row on this page
     // can be answered by an exact read instead of a scan that may not reach
     // back this far.
-    envelopeStartOffsets: read.envelopeStartOffsets,
+    envelopeStartOffsets: read.envelopeStartOffsets.filter((_, index) => isParentVisibleTranscriptEnvelope(read.envelopes[index]!)),
     hasMore: read.hasMore,
     sessionFound: true,
   };
@@ -278,6 +331,8 @@ export async function readChatTranscriptEventsSince(
   nextOffset: number;
   nextScanOffset: number | null;
   droppedOversizedRecordBytes: number | null;
+  reachedEof: boolean;
+  readFailed?: boolean;
 }> {
   let fh: fs.promises.FileHandle | null = null;
   try {
@@ -293,6 +348,7 @@ export async function readChatTranscriptEventsSince(
         nextOffset: size,
         nextScanOffset: null,
         droppedOversizedRecordBytes: null,
+        reachedEof: true,
       };
     }
     const normalizedScanOffset = scanOffset == null
@@ -305,6 +361,7 @@ export async function readChatTranscriptEventsSince(
         nextOffset: durableStart,
         nextScanOffset: normalizedScanOffset,
         droppedOversizedRecordBytes: null,
+        reachedEof: normalizedScanOffset == null,
       };
     }
 
@@ -323,6 +380,7 @@ export async function readChatTranscriptEventsSince(
           nextOffset: durableStart,
           nextScanOffset: readStart + bytesRead,
           droppedOversizedRecordBytes: null,
+          reachedEof: false,
         };
       }
       const firstRecordEnd = readStart + firstNewline + 1;
@@ -352,13 +410,16 @@ export async function readChatTranscriptEventsSince(
             nextOffset: durableStart,
             nextScanOffset: normalizedScanOffset,
             droppedOversizedRecordBytes: null,
+            reachedEof: false,
           };
         }
+        const nextOffset = durableStart + completeSlice.length;
         return {
-          events: await parseAgentChatTranscriptAsync(completeSlice.toString("utf8")),
-          nextOffset: durableStart + completeSlice.length,
+          events: (await parseAgentChatTranscriptAsync(completeSlice.toString("utf8"))).filter(isParentVisibleTranscriptEnvelope),
+          nextOffset,
           nextScanOffset: null,
           droppedOversizedRecordBytes: null,
+          reachedEof: nextOffset === size,
         };
       }
 
@@ -367,13 +428,15 @@ export async function readChatTranscriptEventsSince(
       // warning, and recover at its newline; later complete rows still flow.
       const firstCompleteOffset = firstNewline + 1;
       const completeSlice = readSlice.subarray(firstCompleteOffset, lastNewline + 1);
+      const nextOffset = readStart + lastNewline + 1;
       return {
         events: completeSlice.length > 0
-          ? await parseAgentChatTranscriptAsync(completeSlice.toString("utf8"))
+          ? (await parseAgentChatTranscriptAsync(completeSlice.toString("utf8"))).filter(isParentVisibleTranscriptEnvelope)
           : [],
-        nextOffset: readStart + lastNewline + 1,
+        nextOffset,
         nextScanOffset: null,
         droppedOversizedRecordBytes: firstRecordBytes,
+        reachedEof: nextOffset === size,
       };
     }
 
@@ -389,16 +452,19 @@ export async function readChatTranscriptEventsSince(
         // ceiling is then re-read and delivered intact.
         nextScanOffset: hitReadBound ? readStart + bytesRead : null,
         droppedOversizedRecordBytes: null,
+        reachedEof: false,
       };
     }
 
     const completeSlice = readSlice.subarray(0, lastNewline + 1);
     const raw = completeSlice.toString("utf8");
+    const nextOffset = durableStart + completeSlice.length;
     return {
-      events: await parseAgentChatTranscriptAsync(raw),
-      nextOffset: durableStart + completeSlice.length,
+      events: (await parseAgentChatTranscriptAsync(raw)).filter(isParentVisibleTranscriptEnvelope),
+      nextOffset,
       nextScanOffset: null,
       droppedOversizedRecordBytes: null,
+      reachedEof: nextOffset === size,
     };
   } catch {
     return {
@@ -406,6 +472,8 @@ export async function readChatTranscriptEventsSince(
       nextOffset: Math.max(0, startOffset),
       nextScanOffset: scanOffset,
       droppedOversizedRecordBytes: null,
+      reachedEof: false,
+      readFailed: true,
     };
   } finally {
     await fh?.close().catch(() => {});

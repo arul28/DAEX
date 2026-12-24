@@ -64,6 +64,7 @@ const ADOPT_RETRY_ATTEMPTS = 20;
 const HOME_RECHECK_MAX_AGE_MS = 15_000;
 
 type Logger = {
+  error?: (event: string, meta?: Record<string, unknown>) => void;
   info?: (event: string, meta?: Record<string, unknown>) => void;
   warn: (event: string, meta?: Record<string, unknown>) => void;
 };
@@ -195,8 +196,8 @@ export type CtoAccountCopyServiceArgs = {
     >>;
   /** The CTO thread's tail and routines, read when a copy is written. */
   readSources: () => Promise<CtoAccountCopySources>;
-  /** Re-creates routines on this machine's CTO thread, replacing the ones it had. Null: the thread doesn't exist yet. */
-  replaceRoutines: (routines: CtoAccountCopyRoutine[]) => Promise<boolean>;
+  /** A move replaces old routines. A recovery key makes retries additive. False until a thread exists. */
+  replaceRoutines: (routines: CtoAccountCopyRoutine[], recoveryKey?: string) => Promise<boolean>;
   /** Imports the moved scout's full conversation transcript into this home's chat session. */
   importConversation?: (args: {
     copy: CtoAccountCopy;
@@ -208,6 +209,7 @@ export type CtoAccountCopyServiceArgs = {
   /** Is the CTO's thread running anything? A late restore waits for it to settle. */
   threadIsBusy?: () => Promise<boolean>;
   /** How a move here landed, for product analytics (`ctoHomeProductAnalytics.ts`). */
+  onRecovery?: (outcome: "completed" | "failed") => void;
   onMoveLanded?: (outcome: "completed" | "kept" | "failed") => void;
   logger: Logger;
   now?: () => number;
@@ -246,6 +248,9 @@ function portableIdentity(identity: CtoIdentity): Record<string, unknown> {
   };
 }
 
+// Apply the same ceiling in both directions, even for highly repetitive input.
+const MAX_COPY_BYTES = 2_000_000;
+
 /**
  * The copy as one vault value, under the relay's ceiling; null when even the
  * memory alone does not fit. `skillsLeftOut`: the skills did not fit and the
@@ -258,8 +263,9 @@ export function encodeCtoAccountCopy(copy: CtoAccountCopy): { value: string; ski
   // fits. The story (at most 12k) goes only when no tail is left to cut, and
   // the skills last.
   for (let attempt = 0; attempt < 16; attempt += 1) {
-    const encoded = `${ENCODED_PREFIX}${gzipSync(Buffer.from(JSON.stringify(candidate), "utf8")).toString("base64")}`;
-    if (encoded.length <= CTO_ACCOUNT_COPY_MAX_CHARS) {
+    const bytes = Buffer.from(JSON.stringify(candidate), "utf8");
+    const encoded = bytes.length <= MAX_COPY_BYTES ? `${ENCODED_PREFIX}${gzipSync(bytes).toString("base64")}` : null;
+    if (encoded && encoded.length <= CTO_ACCOUNT_COPY_MAX_CHARS) {
       return { value: encoded, skillsLeftOut: Boolean(copy.skills?.length) && candidate.skills === undefined };
     }
     if (candidate.tail) {
@@ -284,7 +290,7 @@ export function encodeCtoAccountCopy(copy: CtoAccountCopy): { value: string; ski
 export function decodeCtoAccountCopy(value: string | null | undefined): CtoAccountCopy | null {
   if (!value || !value.startsWith(ENCODED_PREFIX)) return null;
   try {
-    const parsed = JSON.parse(gunzipSync(Buffer.from(value.slice(ENCODED_PREFIX.length), "base64")).toString("utf8")) as Partial<CtoAccountCopy>;
+    const parsed = JSON.parse(gunzipSync(Buffer.from(value.slice(ENCODED_PREFIX.length), "base64"), { maxOutputLength: MAX_COPY_BYTES }).toString("utf8")) as Partial<CtoAccountCopy>;
     if (parsed?.v !== 1 || typeof parsed.ownerDeviceId !== "string" || !parsed.ownerDeviceId.trim()) return null;
     const fallbackChain = parseFallbackChainInput(parsed.fallbackChain);
     return {
@@ -388,9 +394,31 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const now = () => args.now?.() ?? Date.now();
   const ctoDir = path.join(args.adeDir, "cto");
   const carriedTailPath = path.join(ctoDir, "carried-conversation.json");
+  /**
+   * Set while a move's routines still wait for a CTO thread. Only that it is
+   * there counts: the routines themselves are read from the account's copy
+   * (`carriedRoutines`). It still lists them for an older DAEX on this computer.
+   */
   const carriedRoutinesPath = path.join(ctoDir, "carried-routines.json");
   /** The last copy from another machine this one took: its owner and when it was saved. */
   const takenCopyPath = path.join(ctoDir, "account-copy-taken.json");
+  type RecoveryProgress = { savedAt: string; owner: string; completed: string[]; conversation?: CtoConversationImportResult };
+  const recoveryPath = path.join(ctoDir, "account-copy-recovery.json");
+  let recoveryHeld = false;
+  let reportedHold = false;
+  const hold = (cause: "unreadable" | "partial" | "interrupted" | "invalid_work" | "busy"): void => {
+    recoveryHeld = true;
+    if (reportedHold || cause === "busy") return;
+    reportedHold = true;
+    // Only the category leaves this service. The logging bridge groups by
+    // event name and the analytics policy rate limits each outcome.
+    if (cause === "invalid_work" || cause === "interrupted") {
+      logger.error?.("cto.account_copy_recovery_failed", { cause });
+    } else {
+      logger.warn("cto.account_copy_recovery_held", { cause });
+    }
+    args.onRecovery?.("failed");
+  };
   let lastWrittenHash: string | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saving: Promise<void> | null = null;
@@ -448,7 +476,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * the old one), and the revision of the row at the current address, which
    * a write there must name.
    */
-  const readCopyRow = (): { copy: CtoAccountCopy | null; revision: string | null } => {
+  const readCopyRow = (): { copy: CtoAccountCopy | null; revision: string | null; unreadable?: boolean } => {
     const scope = args.repoScope();
     if (!scope || !args.vault) return { copy: null, revision: null };
     const vault = args.vault;
@@ -463,14 +491,19 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         if (candidate === scope) revision = row?.revision ?? null;
         const value = row && !row.deleted ? vault.get(candidate, CTO_ACCOUNT_COPY_VAULT_KIND, key) : null;
         const found = decodeCtoAccountCopy(value);
+        if (row && !row.deleted && !found) return { copy: null, revision, unreadable: true };
         if (found && (!copy || found.savedAt > copy.savedAt)) copy = found;
       }
       return { copy, revision };
     } catch (error) {
       logger.warn("cto.account_copy_read_failed", { error: error instanceof Error ? error.message : String(error) });
-      return { copy: null, revision: null };
+      return { copy: null, revision: null, unreadable: true };
     }
   };
+
+  /** The routines a move brought that wait for a CTO thread, from the account's copy; null when none wait. */
+  const carriedRoutines = (): CtoAccountCopyRoutine[] | null =>
+    fs.existsSync(carriedRoutinesPath) ? readCopyRow().copy?.routines ?? null : null;
 
   /** The story as it travels: its summary only (turns a move carried here ride in the tail). */
   const readPortableStory = (): CtoAccountCopyStory | null => {
@@ -516,7 +549,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       skills: skillsTravel() ? readAllSkills() : undefined,
       undone: args.ctoMemory.readUndone(),
       // Routines a move brought that have no CTO thread to land on yet.
-      routines: readJson<{ routines?: CtoAccountCopyRoutine[] }>(carriedRoutinesPath)?.routines ?? sources.routines,
+      routines: carriedRoutines() ?? sources.routines,
       tail,
       story: readPortableStory(),
       ...(sources.fallbackChain ? { fallbackChain: sources.fallbackChain } : {}),
@@ -548,7 +581,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
 
   const readRulesForCopy = (): string | undefined => {
     const rulesPath = path.join(ctoDir, "RULES.md");
-    return readableOrMissing(rulesPath, () => fs.readFileSync(rulesPath)) ? args.ctoMemory.readRules() : undefined;
+    try {
+      return fs.readFileSync(rulesPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return args.ctoMemory.readRules();
+      logger.warn("cto.account_copy_unreadable", { part: "RULES.md" });
+      return undefined;
+    }
   };
 
   const readAllSkills = (): Array<{ name: string; text: string }> | undefined => {
@@ -566,13 +605,72 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     return skills;
   };
 
+  /**
+   * A reset can leave this device as home with a brand new cto directory.
+   * Clearing notes, rules or work in the editor writes an empty file. Losing
+   * the files is different. Never replace surviving edits with an older copy.
+   */
+  const memoryLoss = (copy: CtoAccountCopy, local: CtoAccountCopy): "empty" | "partial" | "resume" | null => {
+    const expected: Array<[string, boolean]> = [
+      ["MEMORY.md", Boolean(copy.projectNotes.trim() && !local.projectNotes.trim())],
+      ["RULES.md", Boolean(copy.rules?.trim() && !local.rules?.trim())],
+      ["open-work.json", Boolean(copy.openWork && !local.openWork)],
+      ["story.json", Boolean(copy.story && !local.story)],
+      ["learning/undone.json", Boolean(copy.undone?.length && !local.undone?.length)],
+      ["skills", skillsTravel() && Boolean(copy.skills?.length && !local.skills?.length)],
+    ];
+    const present = (name: string) => fs.statSync(path.join(ctoDir, name), { throwIfNoEntry: false }) != null;
+    if (fs.statSync(recoveryPath, { throwIfNoEntry: false })) {
+      const pending = readJson<RecoveryProgress>(recoveryPath);
+      return Array.isArray(pending?.completed) && pending.savedAt === copy.savedAt && pending.owner === copy.ownerDeviceId
+        ? "resume" : "partial";
+    }
+    // A read error can also present as empty text. An intentional clear
+    // writes an empty file, whereas an unreadable file must hold the save.
+    if (copy.rules && local.rules === undefined) return "partial";
+    if (copy.openWork && !local.openWork && present("open-work.json")) return "partial";
+    if (copy.projectNotes && !local.projectNotes && present("MEMORY.md")
+      && fs.statSync(path.join(ctoDir, "MEMORY.md")).size > 0) return "partial";
+    const missing = expected.some(([name, required]) => required && !present(name));
+    const newChat = copy.sourceChat && copy.sourceChat.sessionId !== local.sourceChat?.sessionId;
+    if (copy.undone?.length && !local.undone?.length && present("learning/undone.json")) {
+      const undone = readJson<{ items?: unknown }>(path.join(ctoDir, "learning/undone.json"));
+      if (!Array.isArray(undone?.items) || undone.items.length) return "partial";
+    }
+    if (!missing) {
+      const lostChat = (newChat && (copy.tail || copy.routines.length)) || (copy.tail && !local.tail);
+      if (!lostChat) return null;
+      const taken = readTakenRecord();
+      if (taken?.savedAt === copy.savedAt && sameDevice(taken.ownerDeviceId, copy.ownerDeviceId)) return null;
+    }
+    if (expected.some(([name]) => present(name))) return "partial";
+    if (!present(".") || local.routines.length || (copy.sourceChat && !newChat)) return "partial";
+    return "empty";
+  };
+
   const saveNow = async (reason: string): Promise<void> => {
     const scope = args.repoScope();
     const self = me();
     if (!scope || !args.vault || !self || disposed) return;
     const home = readHome();
     if (!homeIsHere(home)) return;
-    const existing = readCopyRow();
+    let existing = readCopyRow();
+    const routinesWaited = !existing.copy && !existing.unreadable && fs.existsSync(carriedRoutinesPath);
+    if (routinesWaited) {
+      // Routines wait for a CTO thread, and the copy that lists them is not on
+      // this computer now. A save would write a copy without them: ask the
+      // account first. When it holds no copy, nothing waits.
+      if (await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS) !== "ready") {
+        logger.info?.("cto.account_copy_routines_wait", { reason });
+        return;
+      }
+      existing = readCopyRow();
+      if (!existing.copy && !existing.unreadable) fs.rmSync(carriedRoutinesPath, { force: true });
+    }
+    if (existing.unreadable) {
+      hold("unreadable");
+      return;
+    }
     if (existing.copy && !sameDevice(existing.copy.ownerDeviceId, self)) {
       // With no home chosen yet, two machines could each think they are it:
       // write only over our own copy, never over another machine's.
@@ -592,7 +690,46 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         lastWrittenHash = null;
       }
     }
-    if (!(await writeCopyIfChanged(scope, existing, reason))) return;
+    // The copy that lists them can come after the thread opened without them, with this save or with the account's own sync.
+    await applyCarriedRoutines();
+    const local = await build();
+    if (!local || disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope) return;
+    if (local.openWork != null) {
+      try {
+        if (!Array.isArray(JSON.parse(local.openWork)?.items)) return hold("invalid_work");
+      } catch {
+        return hold("invalid_work");
+      }
+    }
+    if (existing.copy && sameDevice(existing.copy.ownerDeviceId, self)) {
+      const loss = memoryLoss(existing.copy, local);
+      if (loss) {
+        if (loss === "partial") return hold("partial");
+        recoveryHeld = true;
+        if (await args.threadIsBusy?.().catch(() => true)) return hold("busy");
+        const current = readCopyRow();
+        if (disposed || !homeIsHere(readHome()) || me() !== self || args.repoScope() !== scope
+          || memoryLoss(existing.copy, local) !== loss || current.revision !== existing.revision
+          || current.copy?.savedAt !== existing.copy.savedAt || current.copy.ownerDeviceId !== existing.copy.ownerDeviceId) return;
+        // A failed restore can leave files behind. Keep saves blocked across
+        // restarts until the whole restore succeeds, including the conversation.
+        const progress = loss === "resume" ? readJson<RecoveryProgress>(recoveryPath)
+          : { savedAt: existing.copy.savedAt, owner: existing.copy.ownerDeviceId, completed: [] };
+        if (!progress || progress.owner !== existing.copy.ownerDeviceId || progress.savedAt !== existing.copy.savedAt) return hold("partial");
+        if (loss === "empty") writeJson(recoveryPath, progress);
+        if (!(await restore(existing.copy, home, null, progress))) return hold("interrupted");
+        fs.rmSync(recoveryPath, { force: true });
+        recoveryHeld = reportedHold = false;
+        args.onRecovery?.("completed");
+        lastWrittenHash = null;
+        archiveSync.save(scope, self, home, reason);
+        logger.info?.("cto.account_copy_recovered", { reason, savedAt: existing.copy.savedAt });
+        return;
+      }
+    }
+    if (!writeCopyIfChanged(scope, existing, local, reason)) return;
+    if (reportedHold) args.onRecovery?.("completed");
+    recoveryHeld = reportedHold = false;
     archiveSync.save(scope, self, home, reason);
   };
 
@@ -601,13 +738,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
    * account holds another machine's. False when it couldn't be written: the
    * archive then waits for the next save.
    */
-  const writeCopyIfChanged = async (
+  const writeCopyIfChanged = (
     scope: string,
     existing: { copy: CtoAccountCopy | null; revision: string | null },
+    copy: CtoAccountCopy,
     reason: string,
-  ): Promise<boolean> => {
-    const copy = await build();
-    if (!copy || !args.vault) return false;
+  ): boolean => {
+    if (!args.vault) return false;
     const { savedAt: _savedAt, ...stable } = copy;
     const hash = createHash("sha256").update(JSON.stringify(stable)).digest("hex");
     if (hash === lastWrittenHash && existing.copy && sameDevice(existing.copy.ownerDeviceId, copy.ownerDeviceId)) return true;
@@ -695,9 +832,15 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   const isTakenForCurrentHome = (): boolean => {
     const home = readHome();
     if (!home || !home.deviceId || !homeIsHere(home)) return true;
-    if (takenForMove(home)) return true;
-    const { copy } = readCopyRow();
-    return !copy || sameDevice(copy.ownerDeviceId, me());
+    if (recoveryHeld || !moveInLanded() || fs.existsSync(recoveryPath)) return false;
+    const { copy, unreadable } = readCopyRow();
+    if (unreadable) return false;
+    if (takenForMove(home) || !copy) return true;
+    if (!sameDevice(copy.ownerDeviceId, me())) return false;
+    // Ask the host to await adoption before starting a new introduction.
+    return !(copy.projectNotes && !fs.existsSync(path.join(ctoDir, "MEMORY.md")))
+      && !(copy.rules && !fs.existsSync(path.join(ctoDir, "RULES.md")))
+      && !(copy.openWork && !fs.existsSync(path.join(ctoDir, "open-work.json")));
   };
 
   /**
@@ -744,6 +887,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
 
   const routineHoldReason = (): string | null => {
     if (!homeIsHereNow()) return "The CTO lives on another computer now, and its routines run there.";
+    if (fs.existsSync(recoveryPath)) return "Routines will resume when recovery finishes.";
     if (!moveInLanded()) return "The CTO is still arriving from its old home; its routines run once it has.";
     return null;
   };
@@ -761,16 +905,32 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
   };
 
-  /** Puts routines from a copy on this machine's CTO thread, now or once it exists. */
-  const applyCarriedRoutines = async (): Promise<void> => {
-    const pending = readJson<{ routines?: CtoAccountCopyRoutine[] }>(carriedRoutinesPath);
-    if (!pending || !Array.isArray(pending.routines)) return;
-    const applied = await args.replaceRoutines(pending.routines).catch((error: unknown) => {
+  /**
+   * Puts routines from a copy on this machine's CTO thread, now or once it
+   * exists. Only the move itself replaces the ones of an earlier stay here.
+   * Later the thread may have ones made since: they stay, and the carried ones
+   * it lacks are added.
+   */
+  const addCarriedRoutines = async (moving: boolean): Promise<void> => {
+    const same = (a: CtoAccountCopyRoutine, b: CtoAccountCopyRoutine) => a.prompt === b.prompt && a.cron === b.cron
+      && (a.timeZone ?? null) === (b.timeZone ?? null) && (a.check ?? null) === (b.check ?? null);
+    try {
+      const routines = carriedRoutines();
+      if (!routines) return;
+      const here = moving ? [] : (await args.readSources()).routines;
+      const applied = await args.replaceRoutines(
+        routines.filter((routine) => !here.some((made) => same(made, routine))),
+        // A key adds instead of replacing. New each time: what an earlier try added is in `here`.
+        ...(moving ? [] : [`late:${new Date(now()).toISOString()}`]),
+      );
+      if (applied) fs.rmSync(carriedRoutinesPath, { force: true });
+    } catch (error) {
       logger.warn("cto.account_copy_routines_failed", { error: error instanceof Error ? error.message : String(error) });
-      return false;
-    });
-    if (applied) fs.rmSync(carriedRoutinesPath, { force: true });
+    }
   };
+  // One after another: a save and an opened thread at once would both add them.
+  let routinesAdding: Promise<void> = Promise.resolve();
+  const applyCarriedRoutines = (moving = false): Promise<void> => (routinesAdding = routinesAdding.then(() => addCarriedRoutines(moving)));
 
   /**
    * Takes a copy onto this machine. Returns null when the notes or open work couldn't
@@ -781,7 +941,17 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     copy: CtoAccountCopy,
     home: CtoHomeMachineRecord | null,
     fromHome?: CtoAdoptFromHomeHint | null,
+    progress?: RecoveryProgress,
   ): Promise<CtoConversationImportResult | null> => {
+    // A reset may be interrupted between any two file writes. Resume only
+    // missing steps so an edit made during the interruption survives.
+    const done = (step: string) => progress?.completed.includes(step);
+    const markDone = (step: string) => {
+      if (!progress) return;
+      progress.completed.push(step);
+      writeJson(recoveryPath, progress);
+    };
+    if (done("memory")) return finishRestore(copy, home, fromHome, progress);
     // The backups travel as the CTO chat's fallback chain; a copy from an
     // older build carries its backup list instead, which becomes that chain.
     const { fallbackModels: legacyBackups, ...portable } = copy.identity;
@@ -794,9 +964,10 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (identity.modelPreferences && localPrefs?.instanceId && localPrefs.provider === identity.modelPreferences.provider) {
       identity.modelPreferences = { ...identity.modelPreferences, instanceId: localPrefs.instanceId };
     }
-    if (Object.keys(identity).length) {
+    if (Object.keys(identity).length && !done("identity")) {
       try {
         args.ctoState.updateIdentity(identity);
+        markDone("identity");
       } catch (error) {
         logger.warn("cto.account_copy_identity_failed", { error: error instanceof Error ? error.message : String(error) });
         // Not taken without its main model: the staged chain is checked
@@ -806,9 +977,10 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     }
     // The chain is staged only once the main model it is checked against is
     // saved: an adoption between the two would read the old main model.
-    if (carriedChain) {
+    if (carriedChain && !done("chain")) {
       try {
         args.ctoState.setPendingFallbackChain(carriedChain);
+        markDone("chain");
       } catch (error) {
         logger.warn("cto.account_copy_fallback_chain_failed", { error: error instanceof Error ? error.message : String(error) });
         // Not taken without its chain: the next try restores the same copy.
@@ -830,11 +1002,15 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       ["rules", () => { if (copy.rules !== undefined) args.ctoMemory.writeNotes("rules", copy.rules); }],
       ["skills", () => {
         if (!copy.skills || !skillsTravel()) return;
-        const keep = new Set(copy.skills.map((skill) => skill.name));
-        for (const local of args.ctoMemory.listSkills()) {
-          if (!keep.has(local.name)) args.ctoMemory.deleteSkillAsPerson(local.name);
+        const local = args.ctoMemory.listSkills();
+        if (!progress) {
+          const keep = new Set(copy.skills.map((skill) => skill.name));
+          for (const skill of local) if (!keep.has(skill.name)) args.ctoMemory.deleteSkillAsPerson(skill.name);
         }
-        for (const skill of copy.skills) args.ctoMemory.writeSkillText({ name: skill.name, text: skill.text });
+        for (const skill of copy.skills) {
+          if (progress && local.some((item) => item.name === skill.name)) continue;
+          args.ctoMemory.writeSkillText({ name: skill.name, text: skill.text });
+        }
       }],
       // After the rules and skills: writing those forgives undone entries
       // they match, and the copy's list is the one that holds.
@@ -845,10 +1021,17 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       // after a restore without it would put this machine's story in the account.
       ["story", () => args.ctoMemory.writeStory?.(storyAfterMove(copy, new Date(now()).toISOString()))],
     ];
+    const files: Record<string, string> = {
+      project_notes: "MEMORY.md", open_work: "open-work.json", rules: "RULES.md",
+      story: "story.json", undone: "learning/undone.json",
+    };
     let complete = true;
     for (const [step, run] of steps) {
+      if (done(step)) continue;
       try {
-        run();
+        // A write could have landed just before the marker update failed.
+        if (!progress || !files[step] || !fs.statSync(path.join(ctoDir, files[step]), { throwIfNoEntry: false })) run();
+        markDone(step);
       } catch (error) {
         complete = false;
         logger.warn("cto.account_copy_restore_step_failed", { step, error: error instanceof Error ? error.message : String(error) });
@@ -865,9 +1048,19 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       restoredAt: new Date(now()).toISOString(),
       tail: copy.tail,
     });
-    writeJson(carriedRoutinesPath, { routines: copy.routines });
-    let imported: CtoConversationImportResult = { outcome: "none", imported: 0, totalEvents: 0 };
-    if (args.importConversation) {
+    if (!progress) writeJson(carriedRoutinesPath, { routines: copy.routines });
+    markDone("memory");
+    return finishRestore(copy, home, fromHome, progress);
+  };
+
+  const finishRestore = async (
+    copy: CtoAccountCopy,
+    home: CtoHomeMachineRecord | null,
+    fromHome: CtoAdoptFromHomeHint | null | undefined,
+    progress?: RecoveryProgress,
+  ): Promise<CtoConversationImportResult | null> => {
+    let imported: CtoConversationImportResult = progress?.conversation ?? { outcome: "none", imported: 0, totalEvents: 0 };
+    if (args.importConversation && !progress?.conversation) {
       try {
         imported = await args.importConversation({ copy, home, fromHome });
         // Once the full verbatim transcript lives in this home's chat session,
@@ -888,12 +1081,26 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       const expectedConversation = !confirmedEmptySource
         && Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId || copy.tail.trim());
       if (imported.outcome === "none" && expectedConversation) {
-        logger.warn("cto.account_copy_transcript_missing_retry", {
-          hasSourceChat: Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId),
-          tailChars: copy.tail.length,
-        });
-        return null;
+        // A wiped local home has no remote peer to retry. Keep the raw
+        // carried tail available even when it contains no parseable turns.
+        if (!progress || copy.sourceChat?.cloudInstanceId || home?.cloudInstanceId || args.cloudInstanceId?.() || isAdeCloudComputer()) {
+          logger.warn("cto.account_copy_transcript_missing_retry", {
+            hasSourceChat: Boolean(copy.sourceChat?.sessionId || fromHome?.sessionId),
+            tailChars: copy.tail.length,
+          });
+          return null;
+        }
+        logger.warn("cto.account_copy_local_transcript_unavailable", { hasTail: Boolean(copy.tail) });
       }
+      if (progress) {
+        progress.conversation = imported;
+        writeJson(recoveryPath, progress);
+      }
+    }
+    if (progress && copy.routines.length) {
+      // Keep the recovery marker until every routine lands. It holds the
+      // scheduler and prevents an incomplete list from replacing the copy.
+      if (!await args.replaceRoutines(copy.routines, copy.savedAt).catch(() => false)) return null;
     }
     writeJson(takenCopyPath, {
       ownerDeviceId: copy.ownerDeviceId,
@@ -905,7 +1112,13 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       ...(imported.sourceMachineKey ? { sourceMachineKey: imported.sourceMachineKey } : {}),
       ...(imported.sourceSessionId ? { sourceSessionId: imported.sourceSessionId } : {}),
     });
-    await applyCarriedRoutines();
+    if (!progress) {
+      // A whole copy from another machine landed: a recovery this machine broke off before has nothing left to do.
+      fs.rmSync(recoveryPath, { force: true });
+      if (reportedHold) args.onRecovery?.("completed");
+      recoveryHeld = reportedHold = false;
+      await applyCarriedRoutines(true);
+    }
     await args.startFreshThread?.().catch((error: unknown) => {
       logger.warn("cto.account_copy_fresh_thread_failed", { error: error instanceof Error ? error.message : String(error) });
     });
@@ -939,9 +1152,21 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   /**
    * This machine is the CTO's home now. Agree with the account's home record,
    * take the CTO from the copy when another machine wrote it last, then write
-   * the copy as the home.
+   * the copy as the home. Serialized so two callers never run concurrently: a
+   * second call waits for the first and then runs with its own hint.
    */
-  const adopt = async (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
+  let adopting: Promise<unknown> | null = null;
+  const adopt = (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
+    const prev = adopting;
+    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() => adoptOnce(input));
+    const tracked = run.finally(() => {
+      if (adopting === tracked) adopting = null;
+    });
+    adopting = tracked;
+    return run;
+  };
+
+  const adoptOnce = async (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
     const scope = args.repoScope();
     if (scope && args.settings && !args.readBotHome && isCtoHomeMachineRecord(input.home)) {
       try {
@@ -963,7 +1188,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
       : null;
     // The copy the old home wrote last, not this machine's cached one.
     const synced = await withTimeout(args.vault.sync(), SYNC_TIMEOUT_MS);
-    if (synced !== "ready") {
+    const { copy, unreadable } = readCopyRow();
+    if (synced !== "ready" || unreadable) {
       // Writing now could replace the CTO the old home left in the account
       // with this machine's older one. The first save after the account
       // answers takes that copy instead (`saveNow`); CTO turns and routines
@@ -978,7 +1204,6 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     moveInPendingFor = null;
     const effectiveFromHome = input.fromHome ?? matchingPendingHint;
     pendingAdoptFromHome = null;
-    const { copy } = readCopyRow();
     if (!copy || sameDevice(copy.ownerDeviceId, self)) {
       // Even when no vault copy from another machine exists yet (for example a
       // move right after the first cloud turn before the vault synced), pull
@@ -989,7 +1214,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         || Boolean(effectiveFromHome.cloudInstanceId)
         || Boolean(effectiveFromHome.machineKey)
       );
-      if (fromOtherDevice && args.importConversation) {
+      // What this move brought here already: a second call (a cloud computer
+      // makes two) may still get the full conversation after a tail, but never
+      // holds the turns for it.
+      const taken = readTakenRecord();
+      const landedForMove = currentHome && taken?.forChosenAt === currentHome.chosenAt ? taken.transcript : null;
+      if (fromOtherDevice && args.importConversation && landedForMove !== "full") {
         // Never let a self-owned copy's `ownerDeviceId` or `sourceChat` shadow
         // the mover's `fromHome` hint (otherwise the transfer would pull from
         // this device instead of the scout's previous home).
@@ -1035,7 +1265,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
           && imported?.outcome === "none"
           && !imported.confirmedEmpty
           && Boolean(effectiveFromHome?.sessionId);
-        if (importFailed || unconfirmedNone) {
+        if ((importFailed || unconfirmedNone) && landedForMove !== "tail") {
           moveInPendingFor = currentChosenAt;
           recordPendingHint(effectiveFromHome);
           if (!input.fromRetryTimer) retryAdoptLater();
@@ -1044,6 +1274,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         }
       }
       await save("adopt");
+      if (recoveryHeld) {
+        moveInPendingFor = currentChosenAt;
+        if (!input.fromRetryTimer) retryAdoptLater();
+        args.onMoveLanded?.("failed");
+        return { restored: false, fromName: null, savedAt: null };
+      }
       args.onMoveLanded?.(imported && imported.imported > 0 ? "completed" : "kept");
       return {
         restored: Boolean(imported && imported.imported > 0),
@@ -1135,7 +1371,8 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     if (synced !== "ready" || disposed) return false;
     await save("adopt_retry");
     const home = readHome();
-    const { copy } = readCopyRow();
+    const { copy, unreadable } = readCopyRow();
+    if (unreadable || recoveryHeld) return false;
     // Landed, the move moved on (another home), or there is nothing left to take.
     if (!home || home.chosenAt !== moveInPendingFor || !copy || sameDevice(copy.ownerDeviceId, me()) || takenForMove(home)) {
       moveInPendingFor = null;
@@ -1175,7 +1412,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
     routineHoldReason,
     carriedTail,
     dropCarriedTail,
-    applyCarriedRoutines,
+    applyCarriedRoutines: () => applyCarriedRoutines(),
     isTakenForCurrentHome,
     takenRecord: readTakenRecord,
     dispose,

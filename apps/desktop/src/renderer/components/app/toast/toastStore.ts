@@ -43,8 +43,10 @@ export type ToastInput = Omit<ToastCardModel, "tone" | "title"> & {
    * has to wait for the commit, so the render path reports it rather than the
    * queue path guessing. Re-fires when a toast is replaced in place with a new
    * callback, which is what makes a repeated notice acknowledge again.
+   * Return a cleanup function for subscriptions that should only run while
+   * the card is visible.
    */
-  onRendered?: () => void;
+  onRendered?: () => void | (() => void);
 };
 
 export type Toast = Omit<ToastInput, "id" | "tone" | "durationMs"> & {

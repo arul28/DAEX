@@ -1,4 +1,4 @@
-import React, { useCallback, useContext, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -16,7 +16,6 @@ import {
   parseProofCompareBlock,
   PROOF_COMPARE_FENCE_LANGUAGE,
 } from "../../../shared/proofCitation";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
 import { ChatExternalLink, RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
@@ -41,7 +40,7 @@ import { TranscriptChip } from "./ChipText";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
 import { WorkspacePathLink } from "./WorkspacePathLink";
-import { openScoutTranscriptLink, useScoutTranscriptLinks } from "./chatPrProjectOpen";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { chipFromDeeplinkTarget, isKnownDeeplinkTarget } from "../../../shared/chips";
 import { parseDeeplink } from "../../../shared/deeplinks";
 import {
@@ -54,6 +53,149 @@ import {
 /* ── Markdown renderer ── */
 
 type MarkdownComponents = React.ComponentProps<typeof ReactMarkdown>["components"];
+
+/**
+ * Per-block runtime flags read inside the memoized `components.code` override.
+ *
+ * Keeping these in a context instead of `components`'s `useMemo` dependency
+ * list lets `components` keep a stable object & function-component identity
+ * when `sceneStreaming`, `sceneLive`, `sceneAnswer`, `runnableCode`, or
+ * `sceneScopeKey` change — so React updates `<SceneFrame>` / `<HighlightedCode>`
+ * in place instead of unmounting and reloading live scene iframes at turn end,
+ * fence close, or scene reply.
+ */
+type MarkdownCodeRuntime = {
+  sceneScopeKey?: string;
+  sceneAnswer: string | null;
+  sceneLive?: boolean;
+  sceneStreaming: boolean;
+  runnableCode: boolean;
+  previewMarkdownFences: boolean;
+  settledHasStreamingMermaid: boolean;
+  streamingMermaidBodyRef: React.RefObject<string | null>;
+  onOpenWorkspacePath?: (path: string | WorkspacePathLocation) => void;
+};
+
+const EMPTY_MERMAID_REF: React.RefObject<string | null> = { current: null };
+const MarkdownCodeRuntimeContext = createContext<MarkdownCodeRuntime>({
+  sceneAnswer: null,
+  sceneStreaming: false,
+  runnableCode: false,
+  previewMarkdownFences: false,
+  settledHasStreamingMermaid: false,
+  streamingMermaidBodyRef: EMPTY_MERMAID_REF,
+});
+
+/**
+ * The link that a code span sits in. Its file name must not become a second
+ * link there: the outer link owns the click, the icon and the download.
+ */
+const EnclosingLinkContext = createContext<"file" | "site" | null>(null);
+
+function MarkdownCodeElement({
+  className,
+  children,
+  neu,
+  bubble,
+  thought,
+  openWorkspacePath,
+}: {
+  className?: string;
+  children?: React.ReactNode;
+  neu: boolean;
+  bubble: boolean;
+  thought: boolean;
+  openWorkspacePath: (path: WorkspacePathLocation) => void;
+}) {
+  const {
+    sceneScopeKey,
+    sceneAnswer,
+    sceneLive,
+    sceneStreaming,
+    runnableCode,
+    previewMarkdownFences,
+    streamingMermaidBodyRef,
+    onOpenWorkspacePath,
+  } = useContext(MarkdownCodeRuntimeContext);
+  const enclosingLink = useContext(EnclosingLinkContext);
+  const text = String(children ?? "");
+  // remark-math hands formulas over as code with these classes.
+  const classes = typeof className === "string" ? className.split(/\s+/) : [];
+  if (classes.includes("language-math")) {
+    return <MathFormula tex={text} display={classes.includes("math-display")} />;
+  }
+  const isBlock = /\n/.test(text) || (typeof className === "string" && className.length > 0);
+  const workspacePath = isBlock || enclosingLink ? null : inlineCodeWorkspacePath(text);
+  const language = typeof className === "string"
+    ? (className.match(/language-([^\s]+)/)?.[1] ?? "text")
+    : "text";
+  if (isBlock && language === PROOF_COMPARE_FENCE_LANGUAGE) {
+    const block = parseProofCompareBlock(text);
+    // A block that names no pair renders as the code it is.
+    if (block) return <ProofCompareFigure block={block} />;
+  }
+  // Scenes are not gated on a render context: any agent may draw, and the
+  // sandbox rather than the caller is what makes that safe.
+  if (isBlock && language === SCENE_FENCE_LANGUAGE) {
+    // Per FENCE, not per row: two scenes in one message are two pictures,
+    // and a shared key made them overwrite each other's still.
+    return (
+      <SceneFrame
+        source={text}
+        scopeKey={sceneScopeKey ? sceneScopeKeyFor(sceneScopeKey, text) : null}
+        answeredText={sceneAnswer}
+        live={sceneLive}
+        streaming={sceneStreaming}
+      />
+    );
+  }
+  // Replies draw their diagrams; a fence in the user's own message stays the
+  // source they wrote (and a diagram has no background that suits the
+  // accent bubble). Tool calls render elsewhere and are untouched.
+  const isStreamingMermaid = isBlock && language === "mermaid" && !bubble && text.trimEnd() === streamingMermaidBodyRef.current;
+  if (isBlock && language === "mermaid" && !bubble && !isStreamingMermaid) {
+    return (
+      <MermaidDiagram
+        source={text}
+        variant="chat"
+        renderCode={(code) => <HighlightedCode code={code} language="mermaid" />}
+      />
+    );
+  }
+  if (isBlock && previewMarkdownFences && MARKDOWN_FENCE_LANGUAGE.test(language)) {
+    return <MarkdownFenceBlock code={text} streaming={Boolean(sceneLive)} onOpenWorkspacePath={onOpenWorkspacePath} />;
+  }
+  return isBlock ? (
+    <HighlightedCode
+      code={text}
+      language={language}
+      streaming={isStreamingMermaid}
+      runnable={runnableCode && !sceneLive && !bubble && !thought}
+    />
+  ) : workspacePath ? (
+    <WorkspacePathLink code neutral={neu} copyText={text.trim()} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
+      {children}
+    </WorkspacePathLink>
+  ) : enclosingLink === "file" ? (
+    <code dir="auto" className="font-mono text-[length:calc(var(--chat-font-size)*11/14)]">{children}</code>
+  ) : (
+    <code
+      // Isolated, so an identifier inside a right-to-left sentence keeps
+      // its own order and does not reorder the words around it.
+      dir="auto"
+      className={
+        neu
+          // Wrap at the token, not inside it: `break-all` split identifiers
+          // mid-word ("technic|alDetail"). `anywhere` breaks only a token
+          // too long for a line of its own.
+          ? "whitespace-normal [overflow-wrap:anywhere] rounded-md border border-(color:--chat-ink)/[0.1] bg-(color:--chat-inline-code-bg) px-1.5 py-0.5 font-mono text-[length:calc(var(--chat-font-size)*11/14)] text-(color:--chat-ink)/90"
+          : "whitespace-normal [overflow-wrap:anywhere] rounded-md border border-(color:--chat-ink)/[0.08] bg-(color:--chat-inline-code-bg) px-1.5 py-0.5 font-mono text-[length:calc(var(--chat-font-size)*11/14)] text-fg/90 [[data-theme=light]_&]:text-fg"
+      }
+    >
+      {children}
+    </code>
+  );
+}
 
 /** A hast node, as react-markdown hands it to a component override. */
 type MarkdownNode = { type?: string; tagName?: string; properties?: Record<string, unknown>; children?: MarkdownNode[] };
@@ -414,25 +556,44 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   const settledHasStreamingMermaid = Boolean(settledOpenFence?.language === "mermaid" && streamingMermaidBody !== null);
   const chromeTint = useChatChromeTint();
   const neu = bubble || chromeTint === "neutral";
+  const onOpenWorkspacePathRef = useRef(onOpenWorkspacePath);
+  onOpenWorkspacePathRef.current = onOpenWorkspacePath;
   const openWorkspacePath = useCallback((path: WorkspacePathLocation) => {
-    onOpenWorkspacePath?.(path);
-  }, [onOpenWorkspacePath]);
+    onOpenWorkspacePathRef.current?.(path);
+  }, []);
   // A `localhost` link in this reply means the chat's machine.
-  const runtimePin = useChatRuntimeScope().pin;
+  const runtimePin = useChatRuntimeScope().homePin;
   // The map below must not depend on the chat's scope. Its entries are
   // component types, so a new map remounts every element of the body; a chat
   // switch settles the lane one render after the rows mount, and that remounted
   // every reply it had just drawn. A link reads the pin when clicked, an inline
   // image reads the scope itself (`ScopedChatInlineMedia`).
-  const runtimePinRef = useRef(runtimePin);
-  runtimePinRef.current = runtimePin;
-  // A scout's transcript: a PR link opens its project's PRs tab, and on the
-  // Scouts tab (no browser pane there) a page opens in the system browser.
-  const scoutLinks = useScoutTranscriptLinks();
-  const scoutLinksRef = useRef(scoutLinks);
-  scoutLinksRef.current = scoutLinks;
+  // `openChatLink` keeps its identity, so the map below may hold it.
+  const openChatLink = useChatLinkOpener();
   // Right-click on a link: copy it, or send it to a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);
+  const onLinkContextMenuRef = useRef(onLinkContextMenu);
+  onLinkContextMenuRef.current = onLinkContextMenu;
+  const codeRuntime = useMemo<MarkdownCodeRuntime>(() => ({
+    sceneScopeKey,
+    sceneAnswer,
+    sceneLive,
+    sceneStreaming,
+    runnableCode,
+    previewMarkdownFences,
+    settledHasStreamingMermaid,
+    streamingMermaidBodyRef,
+    onOpenWorkspacePath,
+  }), [
+    sceneScopeKey,
+    sceneAnswer,
+    sceneLive,
+    sceneStreaming,
+    runnableCode,
+    previewMarkdownFences,
+    settledHasStreamingMermaid,
+    onOpenWorkspacePath,
+  ]);
   // Lanes, chats, models and the rest that this reply names. The lookup only
   // changes identity when an id or name changes, so settled bodies stay memoized.
   const entityLookup = useThreadEntityLookup();
@@ -573,83 +734,17 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     pre: ({ children }) => (
       <>{children}</>
     ),
-    code: ({ className, children }) => {
-      const text = String(children ?? "");
-      // remark-math hands formulas over as code with these classes.
-      const classes = typeof className === "string" ? className.split(/\s+/) : [];
-      if (classes.includes("language-math")) {
-        return <MathFormula tex={text} display={classes.includes("math-display")} />;
-      }
-      const isBlock = /\n/.test(text) || (typeof className === "string" && className.length > 0);
-      const workspacePath = isBlock ? null : inlineCodeWorkspacePath(text);
-      const language = typeof className === "string"
-        ? (className.match(/language-([^\s]+)/)?.[1] ?? "text")
-        : "text";
-      if (isBlock && language === PROOF_COMPARE_FENCE_LANGUAGE) {
-        const block = parseProofCompareBlock(text);
-        // A block that names no pair renders as the code it is.
-        if (block) return <ProofCompareFigure block={block} />;
-      }
-      // Scenes are not gated on a render context: any agent may draw, and the
-      // sandbox rather than the caller is what makes that safe.
-      if (isBlock && language === SCENE_FENCE_LANGUAGE) {
-        // Per FENCE, not per row: two scenes in one message are two pictures,
-        // and a shared key made them overwrite each other's still.
-        return (
-          <SceneFrame
-            source={text}
-            scopeKey={sceneScopeKey ? sceneScopeKeyFor(sceneScopeKey, text) : null}
-            answeredText={sceneAnswer}
-            live={sceneLive}
-            streaming={sceneStreaming}
-          />
-        );
-      }
-      // Replies draw their diagrams; a fence in the user's own message stays the
-      // source they wrote (and a diagram has no background that suits the
-      // accent bubble). Tool calls render elsewhere and are untouched.
-      const isStreamingMermaid = isBlock && language === "mermaid" && !bubble && text.trimEnd() === streamingMermaidBodyRef.current;
-      if (isBlock && language === "mermaid" && !bubble && !isStreamingMermaid) {
-        return (
-          <MermaidDiagram
-            source={text}
-            variant="chat"
-            renderCode={(code) => <HighlightedCode code={code} language="mermaid" />}
-          />
-        );
-      }
-      if (isBlock && previewMarkdownFences && MARKDOWN_FENCE_LANGUAGE.test(language)) {
-        return <MarkdownFenceBlock code={text} streaming={Boolean(sceneLive)} onOpenWorkspacePath={onOpenWorkspacePath} />;
-      }
-      return isBlock ? (
-        <HighlightedCode
-          code={text}
-          language={language}
-          streaming={isStreamingMermaid}
-          runnable={runnableCode && !sceneLive && !bubble && !thought}
-        />
-      ) : workspacePath ? (
-        <WorkspacePathLink code neutral={neu} copyText={text.trim()} onOpen={() => openWorkspacePath(workspacePath)}>
-          {children}
-        </WorkspacePathLink>
-      ) : (
-        <code
-          // Isolated, so an identifier inside a right-to-left sentence keeps
-          // its own order and does not reorder the words around it.
-          dir="auto"
-          className={
-            neu
-              // Wrap at the token, not inside it: `break-all` split identifiers
-              // mid-word ("technic|alDetail"). `anywhere` breaks only a token
-              // too long for a line of its own.
-              ? "whitespace-normal [overflow-wrap:anywhere] rounded-md border border-(color:--chat-ink)/[0.1] bg-(color:--chat-inline-code-bg) px-1.5 py-0.5 font-mono text-[length:calc(var(--chat-font-size)*11/14)] text-(color:--chat-ink)/90"
-              : "whitespace-normal [overflow-wrap:anywhere] rounded-md border border-(color:--chat-ink)/[0.08] bg-(color:--chat-inline-code-bg) px-1.5 py-0.5 font-mono text-[length:calc(var(--chat-font-size)*11/14)] text-fg/90 [[data-theme=light]_&]:text-fg"
-          }
-        >
-          {children}
-        </code>
-      );
-    },
+    code: ({ className, children }) => (
+      <MarkdownCodeElement
+        className={className}
+        neu={neu}
+        bubble={bubble}
+        thought={thought}
+        openWorkspacePath={openWorkspacePath}
+      >
+        {children}
+      </MarkdownCodeElement>
+    ),
     [THREAD_ENTITY_TAG]: ({ node, children }: { node?: unknown; children?: React.ReactNode }) => (
       <ThreadEntityNode
         node={node}
@@ -669,7 +764,9 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     ),
     a: ({ children, href }) => {
       // Antigravity's own Swarm UI link: DAEX draws the swarm as its team board.
-      if (isSwarmBoardLink(href)) return <SwarmBoardLink>{children}</SwarmBoardLink>;
+      if (isSwarmBoardLink(href)) {
+        return <SwarmBoardLink><EnclosingLinkContext.Provider value="site">{children}</EnclosingLinkContext.Provider></SwarmBoardLink>;
+      }
       // An `ade://` link is a typed pointer (a lane, a PR, a chat). Draw it as
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;
@@ -682,8 +779,8 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       const workspacePath = resolveWorkspacePathFromHref(href);
       if (workspacePath) {
         return (
-          <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} onOpen={() => openWorkspacePath(workspacePath)}>
-            {children}
+          <WorkspacePathLink code={false} neutral={neu} copyText={workspacePath.path} workspacePath={workspacePath} onOpen={() => openWorkspacePath(workspacePath)}>
+            <EnclosingLinkContext.Provider value="file">{children}</EnclosingLinkContext.Provider>
           </WorkspacePathLink>
         );
       }
@@ -700,50 +797,47 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           rel="noreferrer"
           onClick={(event) => {
             event.preventDefault();
-            if (
-              scoutLinksRef.current.scout
-              && typeof href === "string"
-              && openScoutTranscriptLink(href, { onScoutsTab: scoutLinksRef.current.onScoutsTab, runtimePin: runtimePinRef.current })
-            ) return;
-            openUrlInAdeBrowser(href, { runtimePin: runtimePinRef.current });
+            openChatLink(href, event);
           }}
-          onContextMenu={(event) => onLinkContextMenu(event, href)}
+          onContextMenu={(event) => onLinkContextMenuRef.current(event, href)}
           className={
             neu
               ? "text-(color:--chat-ink)/85 underline decoration-(color:--chat-ink)/28 underline-offset-2 transition-colors hover:text-(color:--chat-ink) hover:decoration-(color:--chat-ink)/45"
               : "text-accent underline decoration-accent/30 underline-offset-2 transition-colors hover:text-accent/80 hover:decoration-accent/50"
           }
         >
-          {children}
+          <EnclosingLinkContext.Provider value="site">{children}</EnclosingLinkContext.Provider>
         </ChatExternalLink>
       );
     },
-  }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);
+  }), [neu, openWorkspacePath, bubble, thought, openChatLink]);
 
   return (
-    <div
-      className={cn(
-        "ade-prose-themed min-w-0 max-w-full break-words",
-        thought
-          ? "ade-thought-text text-[length:calc(var(--chat-font-size)*12/14)] leading-[1.65]"
-          : bubble
-            ? "ade-bubble-prose text-[length:var(--chat-font-size)] leading-[1.7]"
-            : "text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.8]",
-        neu ? "text-(color:--chat-ink)/92" : "text-fg/96",
-      )}
-    >
-      {pieces
-        // Keyed by position: pieces are only ever appended. They skip the parse
-        // cache like the tail: each mounts once, and a long reply's pieces
-        // would push other chats' trees out of it.
-        ? pieces.map((segment, index) => (
-          <SettledMarkdownSegment key={index} markdown={segment} components={components} remarkPlugins={tailRemarkPlugins} math={math} />
-        ))
-        : <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />}
-      {openFenceTail
-        ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
-        : mathTail ? <MarkdownBody markdown={mathTail} source={tailMarkdown ?? ""} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
-      {linkContextMenu}
-    </div>
+    <MarkdownCodeRuntimeContext.Provider value={codeRuntime}>
+      <div
+        className={cn(
+          "ade-prose-themed min-w-0 max-w-full break-words",
+          thought
+            ? "ade-thought-text text-[length:calc(var(--chat-font-size)*12/14)] leading-[1.65]"
+            : bubble
+              ? "ade-bubble-prose text-[length:var(--chat-font-size)] leading-[1.7]"
+              : "text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.8]",
+          neu ? "text-(color:--chat-ink)/92" : "text-fg/96",
+        )}
+      >
+        {pieces
+          // Keyed by position: pieces are only ever appended. They skip the parse
+          // cache like the tail: each mounts once, and a long reply's pieces
+          // would push other chats' trees out of it.
+          ? pieces.map((segment, index) => (
+            <SettledMarkdownSegment key={index} markdown={segment} components={components} remarkPlugins={tailRemarkPlugins} math={math} />
+          ))
+          : <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />}
+        {openFenceTail
+          ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
+          : mathTail ? <MarkdownBody markdown={mathTail} source={tailMarkdown ?? ""} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
+        {linkContextMenu}
+      </div>
+    </MarkdownCodeRuntimeContext.Provider>
   );
 });

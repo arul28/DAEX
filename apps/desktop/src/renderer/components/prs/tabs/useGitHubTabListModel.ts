@@ -21,7 +21,7 @@ import {
   countGitHubItemsByState,
   githubCoordKey,
   matchesFilter,
-  matchesListFiltersLocally,
+  createLocalPrFilter,
   mergeGitHubListItems,
   reconcileLinkedPrState,
   type GitHubFilter,
@@ -145,6 +145,7 @@ export function useGitHubTabListModel({
     return tiers;
   }, [displayedItems, prsByIdMap, prsByCoordinateMap, sort]);
   const filteredItems = React.useMemo(() => {
+    const matchesLocal = localListFilters && createLocalPrFilter(localListFilters, viewerLogin);
     const matchesSearch = (item: GitHubPrListItem) =>
       searchMatchesText || !query
       || item.title.toLowerCase().includes(query)
@@ -153,7 +154,7 @@ export function useGitHubTabListModel({
       || String(item.githubPrNumber).includes(query);
     const matches = listSourceItems.filter((item) => matchesFilter(item, filter)
       && matchesSearch(item)
-      && (!localListFilters || matchesListFiltersLocally(item, localListFilters, viewerLogin)));
+      && (!matchesLocal || matchesLocal(item)));
     // A live search ignores blocked tiers and retains the historical newest-first order.
     return sortGitHubRows(matches, query ? null : blockedTierByItemId);
   }, [blockedTierByItemId, filter, listSourceItems, localListFilters, query, searchMatchesText, viewerLogin]);

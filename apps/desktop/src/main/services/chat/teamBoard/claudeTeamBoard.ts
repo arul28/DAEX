@@ -332,6 +332,10 @@ export async function readClaudeTeamBoard(args: {
   cwd: string | null;
   configHomes: ReadonlyArray<string | null>;
   cursor: TeamBoardCursor | null;
+  /** When the process that runs the teammates opened (ms): one cut off before that works no more. */
+  activeSince: number;
+  /** The lead is the chat itself: it works while a turn runs. */
+  leadWorking: boolean;
 }): Promise<TeamBoardSnapshot | null> {
   for (const configHome of args.configHomes) {
     const leadTranscript = await resolveClaudeSdkTranscriptPathAsync(args.claudeSessionId, args.cwd, configHome);
@@ -373,7 +377,7 @@ export async function readClaudeTeamBoard(args: {
       name: LEAD_NAME,
       role: "lead",
       model: null,
-      state: config ? "working" : "retired",
+      state: config ? (args.leadWorking ? "working" : "waiting") : "retired",
       lead: true,
       color: null,
       lastActivityAt: null,
@@ -386,7 +390,7 @@ export async function readClaudeTeamBoard(args: {
       if (config && liveNames.has(mate.name)) {
         const run = await teammateState(mate.transcript);
         if (run) {
-          state = run.state;
+          state = run.state === "working" && (run.atMs ?? 0) >= args.activeSince ? "working" : "waiting";
           atMs = run.atMs;
         }
       } else {

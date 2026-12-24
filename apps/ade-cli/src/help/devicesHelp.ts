@@ -21,12 +21,15 @@ export const DEVICES_HELP = `${ADE_BANNER}
 
   The list reads only: it starts, prompts, grants and copies nothing, and
   exposes no personal screen contents. Each row says what the device is, its
-  state (off, on, in use by a chat) and what it needs first ("Android SDK
-  missing there", "repository missing there: --clone"). When screens are
-  included (default or --kind screen), it also prints a per-machine capability
-  summary (and \`machines\` array in --json) for screen viewing, input/control
-  and desktop streaming, distinguishing agent lane screens from personal
-  screens and reporting \`unknown\` when status is missing or local-only.
+  state (off, on, in use by a chat) and what it needs first (such as a missing
+  Android SDK or repository).
+  For a missing GitHub or DAEX private repo, add --clone to the build command.
+  Use --clone-dir <path> to pick a parent on that computer instead of its default Projects folder.
+  When screens are included (default or --kind screen), it also prints a
+  per-machine capability summary (and \`machines\` array in --json) for screen
+  viewing, input/control and desktop streaming, distinguishing agent lane
+  screens from personal screens and reporting \`unknown\` when status is missing
+  or local-only.
   A machine that did not answer is a row saying so. A machine that cannot run
   a kind is not listed for it (iPhone simulators run on a Mac).
 

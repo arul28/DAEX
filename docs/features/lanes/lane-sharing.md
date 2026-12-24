@@ -20,7 +20,7 @@ this page explains how the code meets them.
 
 | File | Owns |
 |---|---|
-| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, sealed guest relay tokens, D1 Clerk cache, grant rows; `links.ts` share links, join requests, GitHub-bound invites and guest wakes. |
+| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, sealed guest relay tokens, D1 Clerk cache, grant rows; `links.ts` share links, join requests, GitHub-bound invites and guest wakes; `guestPush.ts` privacy-safe non-blocking guest push notifications. |
 | `apps/desktop/src/shared/laneShareRights.ts` | Rights type, parser, presets, risk, agent ceiling, display name. |
 | `apps/desktop/src/shared/types/laneShare.ts`, `laneShareDirectory.ts`, `laneShareGuestDirectory.ts` | Contracts, directory shapes, the guest's account calls. |
 | `apps/desktop/src/shared/laneShareMove.ts`, `messageAuthor.ts` | Move trust rules and payload; host-stamped message author. |
@@ -31,11 +31,11 @@ this page explains how the code meets them.
 | `apps/ade-cli/src/services/sync/laneShareMoveService.ts` | Moving a chat. |
 | `apps/desktop/src/main/services/lanes/laneShareRightsStore.ts` | Host rights and counters (two local-only tables). |
 | `apps/desktop/src/main/services/chat/laneShareMoveChat.ts`, `laneShareMoveTransfer.ts` | Landing a moved chat; bundle bytes. |
-| `apps/desktop/src/renderer/components/laneShare/`, `guest/` | Owner UI (`LaneShareHeaderButton.tsx` Share button and popover, `LaneSharePanel.tsx`, `LaneShareCustomPane.tsx`, `LaneShareLinkLanding.tsx`); guest connection, store, shelf, page, chat pane, welcome, ask for more, wake, move. |
+| `apps/desktop/src/renderer/components/laneShare/`, `guest/` | Owner UI (`LaneShareHeaderButton.tsx` Share button and popover, `LaneSharePanel.tsx`, `LaneShareLinkBar.tsx`, `LaneShareAddPeople.tsx`, `LaneShareCustomPane.tsx`, `LaneShareLinkLanding.tsx`, `SharingSettingsPage.tsx`, `SharingRequestsSection.tsx`); guest connection, store, shelf, page, chat pane, welcome, ask for more, wake, move. |
 | `apps/desktop/src/renderer/webclient/sync/relayReady.ts` | Relay ready handshake for browser sockets. |
-| `apps/ade-cli/src/services/sync/syncRemoteCommandService.ts` | The phone's `laneShare.*` sync commands. |
-| `apps/ios/ADE/Models/LaneShareModels.swift`, `Services/SyncService+LaneShare.swift` | Phone: rights mirror, presets and risk; calls to the lane's machine, header status. |
-| `apps/ios/ADE/Views/Lanes/LaneShareSheet.swift`, `Views/Settings/SettingsSharingPage.swift` | Phone: share sheet (requests, people, link), person page, More options, header mark; Settings › Sharing with requests. |
+| `apps/ade-cli/src/services/sync/syncRemoteCommandService.ts` | The phone's `laneShare.*` sync commands (including `receiverGithub` invites and controller-only `moveReceive*` / `movePack*`). |
+| `apps/ios/ADE/Models/LaneShareModels.swift`, `LaneShareGuestModels.swift`, `Services/SyncService+LaneShare.swift`, `LaneShareGuestDirectoryClient.swift`, `LaneShareGuestConnection.swift`, `LaneShareGuestProtocol.swift`, `LaneShareGuestStore.swift`, `LaneShareGuestStore+Move.swift`, `LaneShareGuestStore+Tools.swift` | Phone: owner rights/presets/risk and machine commands; guest directory client, ephemeral P-256 DPoP WebSocket connection, live guest session store, tools, and Move Chat runner. |
+| `apps/ios/ADE/Views/Lanes/LaneShareSheet.swift`, `LaneShareSheetModel.swift`, `LaneShareRows.swift`, `Views/Lanes/Guest/`, `Views/Settings/SettingsSharingPage.swift` | Phone: owner share sheet (requests, access level, invite, people, link), person screen, Settings › Sharing; native guest link pass, live guest lane screen (chats, composer, transcript, sheets, tools drawer, Move Chat). |
 
 ## Gotchas
 
@@ -125,12 +125,12 @@ change anything on the host.
 - **Record and notice:** rows store `created_by`; surfaces show "Made by an agent". A new agent share shows the owner a sticky toast once with **Remove** and **View** (`laneShareAgentNotice.tsx`).
 - **Requests and links:** an agent may list requests (`daex lanes share --requests`) and read or copy the lane's knock link (`daex lanes share --link`); approving, denying, making a one-use link or resetting the link is person-only.
 - **CLI:** `daex lanes share --lane <lane>` lists; `--add <email>` makes a Watch share; `--remove <email|grant id>` stops one. `--access` takes only `watch`.
-- **DAEX MCP:** a read-only connection can only list (the command policy allows only the list form, and the runtime refuses `create`/`revoke` for MCP sessions under `cto`).
+- **DAEX MCP:** full-access connections only (read-only connections cannot see or call the typed `lane_share` tool or run `lanes share` / `lane_share.*` actions). Full-access `lane_share` exposes plain-text `list`, `create_watch` (Watch-only ceiling, agent caller class), and `revoke`.
 - Changing `laneShare.defaultRights` is person-only.
 
 ### Surfaces
 
-- **Share button** (`LaneShareHeaderButton.tsx`): always in the chat header and in the header of every non-primary lane. Unshared it is a quiet borderless `UserPlus` icon button; shared it shows the guests' faces (a ring for who is here now) and an accent dot when requests are open.
+- **Share button** (`LaneShareHeaderButton.tsx`): always in the chat header and in every lane's header, including the main checkout (`primary` lane, which shows an inline amber warning when agent work / Collaborate is enabled). Unshared it is a quiet borderless `UserPlus` icon button; shared it shows the guests' faces (a ring for who is here now) and an accent dot when requests are open.
 - **Share popover** (`LaneSharePanel.tsx`): requests on top when present (Let in as a role, Give a role, Deny; a Collaborate ask says what it allows); the `View | Feedback | Collaborate` access level first (governs both invites and the link, updating a live knock link in place); add people by email or GitHub; the compact link row (`Ask to join · <role>` / `One-time · <role>`, Copy link, Copy with a note, Reset, Turn off); on a cloud lane "Allow guests to wake"; and People (only when someone has access — face, name, Here now / last seen / invite time left, role menu, ••• with Customize, Resend, Move this chat, Remove with a 6-second truncated Undo row).
 - **Customize** (`LaneShareCustomPane.tsx`, `LaneShareRightsPanel.tsx`): one person's exact rights over the popover, live risk, the end date and "Or when the pull request merges".
 - **Link landing** (`LaneShareLinkLanding.tsx`, `/shared?link=…`): who invited you to which lane with which role; Request access with an optional note, or Join for a one-use link; then the waiting state (hiding the empty "Shared with me" sidebar when the visitor has no other received shares). When the owner opens their own share link (`isOwner`), the directory includes `ownerLaneId` and `ownerMachineKey` (omitted for non-owners) and the page jumps straight to that lane on its owning computer.

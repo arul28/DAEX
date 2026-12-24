@@ -41,9 +41,24 @@ import type {
   RemoteRuntimeConnectionSnapshot,
   RemoteRuntimeConnectionState,
   RemoteRuntimeConnectionStatus,
+  SettledSessionCursor,
   TerminalSessionSummary,
 } from "../../shared/types";
-import { buildOptimisticChatSessionSummary, isChatToolType } from "../lib/sessions";
+import {
+  isSettledCursorStrictlyOlder,
+  mergeSessionsByStartedAtDesc,
+  oldestSettledSessionCursor,
+  settledCursorOfRow,
+  settledRoomFor,
+} from "../../shared/sessionPagination";
+import { readWorkHistoryPage, type WorkHistoryCursor } from "../lib/workHistoryPage";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import {
+  buildOptimisticChatSessionSummary,
+  isChatToolType,
+  MAX_HYDRATED_SESSIONS_PER_SCOPE,
+  touchLruMapEntry,
+} from "../lib/sessions";
 import {
   checkoutSlotId,
   machineIdForBinding,
@@ -103,6 +118,7 @@ import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
+import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { useStableBinding } from "./laneMachineRouting";
@@ -116,6 +132,7 @@ import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
 /**
@@ -233,11 +250,12 @@ const FOREIGN_SESSION_LIMIT = 200;
  * blinked in and out of the Work list. Older brains ignore the cap and return
  * the plain newest page of `FOREIGN_SESSION_LIMIT`.
  */
-const FOREIGN_SETTLED_SESSION_LIMIT = 40;
+const FOREIGN_SETTLED_SESSION_LIMIT = 60;
 const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
   limit: FOREIGN_SESSION_LIMIT,
   settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
   includeArchived: false,
+  excludeSettledSubagents: true,
 };
 /**
  * The page a brain gets once it has shown it ignores `settledLimit` (more
@@ -257,6 +275,138 @@ const pendingForeignOptimisticSessionsByBinding = new Map<
   string,
   Map<string, PendingForeignOptimisticSession>
 >();
+/**
+ * Sessions hydrated on demand (for example an older settled chat opened from
+ * the Lanes tab or via "Open parent thread") that fell outside the bounded
+ * foreign page (`FOREIGN_SETTLED_SESSION_LIMIT`). Kept per binding in LRU
+ * order so periodic cross-machine polls do not evict an actively viewed chat.
+ */
+const hydratedForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+/**
+ * Older Work rows explicitly paged in by the user ("Load older") beyond the
+ * initial 200/60 page — both settled-only rows and supplemental `workPage`
+ * history rows (settled or unsettled). Kept append-only with no arbitrary cap
+ * so periodic background refreshes never re-fetch historical pages.
+ */
+const olderSettledForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+type ForeignSettledPagingEntry = {
+  machineId: string;
+  machineName: string;
+  binding: OpenProjectBinding;
+  hasMore: boolean;
+  loading: boolean;
+  loadingToken?: number;
+  /** True while the settled-only track can page older settled rows. */
+  settledEligible: boolean;
+  /** True once settled-only paging has run for this binding. */
+  settledPaged: boolean;
+  exhausted: boolean;
+  cursor: SettledSessionCursor | null;
+  /** True when a full first page (>=200) requires supplemental `workPage` history. */
+  workHistoryActive: boolean;
+  /** True once `readWorkHistoryPage` has run for this binding. */
+  workHistoryPaged: boolean;
+  workHistoryExhausted: boolean;
+  workHistoryCursor: WorkHistoryCursor | null;
+};
+let foreignSettledLoadingTokenSeq = 0;
+const foreignSettledPagingByMachineId = new Map<string, ForeignSettledPagingEntry>();
+const inFlightForeignPagingDropsByToken = new Map<number, { bindingKey: string; droppedIds: Set<string> }>();
+const foreignSettledPagingListeners = new Set<() => void>();
+let foreignSettledPagingSnapshot: { hasMore: boolean; loading: boolean } = { hasMore: false, loading: false };
+
+function hasMoreSettledTrack(
+  entry: Pick<ForeignSettledPagingEntry, "settledEligible" | "exhausted" | "cursor">,
+): boolean {
+  return entry.settledEligible && !entry.exhausted && entry.cursor != null;
+}
+
+function hasMoreWorkHistoryTrack(
+  entry: Pick<ForeignSettledPagingEntry, "workHistoryActive" | "workHistoryExhausted">,
+): boolean {
+  return entry.workHistoryActive && !entry.workHistoryExhausted;
+}
+
+function computeForeignPagingHasMore(
+  entry: Pick<
+    ForeignSettledPagingEntry,
+    "settledEligible" | "exhausted" | "cursor" | "workHistoryActive" | "workHistoryExhausted"
+  >,
+): boolean {
+  return hasMoreWorkHistoryTrack(entry) || hasMoreSettledTrack(entry);
+}
+
+function noteForeignSessionDroppedDuringPaging(bindingKey: string, sessionIds: readonly string[]): void {
+  if (inFlightForeignPagingDropsByToken.size === 0 || sessionIds.length === 0) return;
+  for (const tracker of inFlightForeignPagingDropsByToken.values()) {
+    if (tracker.bindingKey !== bindingKey) continue;
+    for (const sessionId of sessionIds) tracker.droppedIds.add(sessionId);
+  }
+}
+
+function isForeignPagingEntryActive(entry: ForeignSettledPagingEntry): boolean {
+  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+  if (!slice || slice.online !== true) return false;
+  if (slice.binding && slice.binding.key !== entry.binding.key) return false;
+  if (runtime.scope.tabBinding && runtime.scope.tabBinding.key === entry.binding.key) return false;
+  const activeMachineId = runtime.scope.boundTargetId ?? (runtime.scope.scopeKey != null ? THIS_MACHINE_ID : null);
+  if (activeMachineId && entry.machineId === activeMachineId) return false;
+  return true;
+}
+
+function isPagingRequestCurrent(
+  machineId: string,
+  requestedBindingKey: string,
+  requestToken: number,
+): boolean {
+  const latest = foreignSettledPagingByMachineId.get(machineId);
+  return !!latest && latest.binding.key === requestedBindingKey
+    && latest.loadingToken === requestToken && isForeignPagingEntryActive(latest);
+}
+
+function emitForeignSettledPagingChange(): void {
+  let hasMore = false;
+  let loading = false;
+  for (const entry of foreignSettledPagingByMachineId.values()) {
+    if (!isForeignPagingEntryActive(entry)) continue;
+    if (entry.hasMore) hasMore = true;
+    if (entry.loading) loading = true;
+  }
+  if (
+    foreignSettledPagingSnapshot.hasMore === hasMore
+    && foreignSettledPagingSnapshot.loading === loading
+  ) {
+    return;
+  }
+  foreignSettledPagingSnapshot = { hasMore, loading };
+  for (const listener of foreignSettledPagingListeners) listener();
+}
+
+function clearForeignSettledPagingState(): void {
+  olderSettledForeignSessionsByBinding.clear();
+  foreignSettledPagingByMachineId.clear();
+  emitForeignSettledPagingChange();
+}
+
+function subscribeForeignSettledPaging(listener: () => void): () => void {
+  foreignSettledPagingListeners.add(listener);
+  return () => {
+    foreignSettledPagingListeners.delete(listener);
+  };
+}
+
+export function useForeignSettledPagingState(): { hasMore: boolean; loading: boolean } {
+  return useSyncExternalStore(
+    subscribeForeignSettledPaging,
+    () => foreignSettledPagingSnapshot,
+    () => foreignSettledPagingSnapshot,
+  );
+}
+
+registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => {
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
+});
 
 const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
 
@@ -591,6 +741,7 @@ function rebuildGlobalRetainedByBindingKey(): void {
 }
 
 function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
+  const previousByBindingKey = slot.byBindingKey;
   const slices = slot.machinesById.size === 0
     ? EMPTY_RETAINED_SLICES
     : Array.from(slot.machinesById.values());
@@ -607,7 +758,21 @@ function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
   slot.slices = slices;
   slot.byBindingKey = byBindingKey;
   slot.laneIdBySessionId = laneIdBySessionId;
-  rebuildGlobalRetainedByBindingKey();
+  // Incrementally patch `retainedByBindingKey` instead of clearing & rebuilding across every slot.
+  let needsFullRebuild = false;
+  for (const oldKey of previousByBindingKey.keys()) {
+    if (!byBindingKey.has(oldKey)) {
+      needsFullRebuild = true;
+      break;
+    }
+  }
+  if (needsFullRebuild) {
+    rebuildGlobalRetainedByBindingKey();
+  } else {
+    for (const [bindingKey, entry] of byBindingKey) {
+      retainedByBindingKey.set(bindingKey, entry);
+    }
+  }
 }
 
 function findExistingRetainedSlot(
@@ -789,9 +954,9 @@ function useRetainedScopeInputs(enabled: boolean): {
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
   const { projectStateKey, projectBinding } = useRetainedScopeInputs(true);
-  return useRootAppStore((state) => (
+  return useSlicesWithoutUpstream(useRootAppStore((state) => (
     reconcileRetainedSlot(state, projectStateKey, resolveRepoKeyForScope(projectStateKey, projectBinding)).slices
-  ));
+  )));
 }
 
 function machineEntryForBindingKey(
@@ -977,6 +1142,24 @@ export function useSessionsForPin(
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
 }
 
+/** What `useLanesForPin` and `useSessionsForPin` answer, read once: for a click, not for a render. */
+export function readMachineRowsForPin(
+  tabState: AppState,
+  pin: OpenProjectBinding | null | undefined,
+): { lanes: LaneSummary[] | null; sessions: TerminalSessionSummary[] | null } {
+  if (!pin) return { lanes: null, sessions: null };
+  const entry = machineEntryForBinding(rootAppStoreApi.getState(), pin);
+  return {
+    lanes: (pin.key === tabState.projectBinding?.key ? tabState.lanes : null)
+      ?? entry?.lanes
+      ?? tabState.laneCacheByProject[laneCacheKeyForPin(pin)]?.lanes
+      ?? EMPTY_LANES,
+    sessions: entry?.sessions
+      ?? tabState.sessionsCacheByProject[projectStateKeyForBinding(pin)]
+      ?? EMPTY_SESSIONS,
+  };
+}
+
 const NOOP_STORE_SUBSCRIBE = () => () => {};
 
 /** Look up a session by id across all cross-machine / DAEX Cloud project slices. */
@@ -1028,44 +1211,102 @@ export function useCrossMachineSessionById(sessionId: string | null): TerminalSe
  * "orphaned session" named by the raw lane UUID. Chats and CLI/shell sessions
  * both reach this through {@link seedCrossMachineOptimisticSession}.
  */
-export function seedCrossMachineOptimisticSession(
+function insertSessionByStartedAtDesc(
+  sessions: readonly TerminalSessionSummary[],
+  inserted: TerminalSessionSummary,
+): TerminalSessionSummary[] {
+  const without = sessions.filter((candidate) => candidate.id !== inserted.id);
+  const insertedMs = Date.parse(inserted.startedAt);
+  if (!Number.isFinite(insertedMs)) return [...without, inserted];
+  const index = without.findIndex((candidate) => {
+    const candidateMs = Date.parse(candidate.startedAt);
+    return !Number.isFinite(candidateMs) || insertedMs >= candidateMs;
+  });
+  if (index === -1) return [...without, inserted];
+  return [...without.slice(0, index), inserted, ...without.slice(index)];
+}
+
+function projectForeignSessionIntoSlice(
   session: TerminalSessionSummary,
   binding: OpenProjectBinding,
-): void {
+  options: { forceOnline: boolean; prepend: boolean },
+): TerminalSessionSummary {
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
-  const machineId = existing?.machineId ?? (
-    binding.kind === "remote" ? binding.targetId : THIS_MACHINE_ID
-  );
+  const machineId = existing?.machineId ?? unionSlotIdForBinding(binding);
   const machineName = existing?.machineName ?? (
     binding.kind === "remote" ? binding.runtimeName : THIS_MACHINE_NAME
   );
   // The caller resolved the lane name against the ACTIVE binding's lane list,
   // which by construction does not contain a foreign lane — so it fell back to
   // the raw id. The owning slice is the only list that can name it.
-  const optimistic = session.laneName.trim() && session.laneName !== session.laneId
+  const normalized = session.laneName.trim() && session.laneName !== session.laneId
     ? session
     : {
         ...session,
         laneName: existing?.lanes.find((lane) => lane.id === session.laneId)?.name
           ?? session.laneName,
       };
-  const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key) ?? new Map();
-  pending.set(session.id, { session: optimistic, createdAtMs: Date.now() });
-  pendingForeignOptimisticSessionsByBinding.set(binding.key, pending);
+  const existingSessions = existing?.sessions ?? [];
+  const nextSessions = options.prepend
+    ? [normalized, ...existingSessions.filter((candidate) => candidate.id !== normalized.id)]
+    : insertSessionByStartedAtDesc(existingSessions, normalized);
   store.mergeCrossMachineLanes({
     machineId,
     machineName,
     targetId: binding.kind === "remote" ? binding.targetId : null,
     projectId: binding.kind === "remote" ? binding.projectId : null,
     binding,
-    online: true,
-    sessions: [
-      optimistic,
-      ...(existing?.sessions ?? []).filter((candidate) => candidate.id !== session.id),
-    ],
+    ...(options.forceOnline || !existing ? { online: true } : {}),
+    sessions: nextSessions,
     error: null,
   });
+  return normalized;
+}
+
+export function seedCrossMachineOptimisticSession(
+  session: TerminalSessionSummary,
+  binding: OpenProjectBinding,
+): void {
+  const optimistic = projectForeignSessionIntoSlice(session, binding, { forceOnline: true, prepend: true });
+  const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key) ?? new Map();
+  pending.set(optimistic.id, { session: optimistic, createdAtMs: Date.now() });
+  pendingForeignOptimisticSessionsByBinding.set(binding.key, pending);
+}
+
+/**
+ * Retain a foreign session fetched on demand (e.g. an older settled parent
+ * chat outside the periodic `settledLimit` page) inside its owning machine's
+ * slice so Work can open it and keep it open across later union polls.
+ */
+export function retainCrossMachineHydratedSession(
+  session: TerminalSessionSummary,
+  binding: OpenProjectBinding,
+): void {
+  const hydrated = projectForeignSessionIntoSlice(session, binding, { forceOnline: false, prepend: false });
+  let bucket = hydratedForeignSessionsByBinding.get(binding.key);
+  if (!bucket) {
+    bucket = new Map();
+    hydratedForeignSessionsByBinding.set(binding.key, bucket);
+  }
+  touchLruMapEntry(bucket, hydrated.id, hydrated, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+}
+
+function evictCrossMachineHydratedSessions(
+  binding: OpenProjectBinding,
+  sessionIds: readonly string[],
+): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, sessionIds);
+  const bucket = hydratedForeignSessionsByBinding.get(binding.key);
+  if (bucket?.size) {
+    for (const sessionId of sessionIds) bucket.delete(sessionId);
+    if (bucket.size === 0) hydratedForeignSessionsByBinding.delete(binding.key);
+  }
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (older?.size) {
+    for (const sessionId of sessionIds) older.delete(sessionId);
+    if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
+  }
 }
 
 /**
@@ -1083,11 +1324,21 @@ export function patchCrossMachineSessionsPinned(
   const held = pendingForeignPinsByBinding.get(binding.key) ?? new Map();
   const expiresAtMs = Date.now() + FOREIGN_PENDING_PIN_TTL_MS;
   const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
   for (const id of sessionIds) {
     held.set(id, { pinned, expiresAtMs, writing });
     const entry = optimistic?.get(id);
     if (entry && Boolean(entry.session.pinned) !== pinned) {
       optimistic?.set(id, { ...entry, session: { ...entry.session, pinned } });
+    }
+    const hydratedRow = hydrated?.get(id);
+    if (hydratedRow && Boolean(hydratedRow.pinned) !== pinned) {
+      hydrated?.set(id, { ...hydratedRow, pinned });
+    }
+    const olderRow = older?.get(id);
+    if (olderRow && Boolean(olderRow.pinned) !== pinned) {
+      older?.set(id, { ...olderRow, pinned });
     }
   }
   pendingForeignPinsByBinding.set(binding.key, held);
@@ -1155,15 +1406,26 @@ export function seedCrossMachineOptimisticChatSession(
   );
 }
 
-/** Removes a foreign optimistic row after a successful pinned delete. */
+/** Removes a foreign optimistic or hydrated row after a successful pinned delete. */
 export function cancelCrossMachineOptimisticChatSession(
   binding: OpenProjectBinding,
   sessionId: string,
 ): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, [sessionId]);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   pending?.delete(sessionId);
   if (pending && pending.size === 0) {
     pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  }
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  hydrated?.delete(sessionId);
+  if (hydrated && hydrated.size === 0) {
+    hydratedForeignSessionsByBinding.delete(binding.key);
+  }
+  const older = olderSettledForeignSessionsByBinding.get(binding.key);
+  older?.delete(sessionId);
+  if (older && older.size === 0) {
+    olderSettledForeignSessionsByBinding.delete(binding.key);
   }
   const store = rootAppStoreApi.getState();
   const existing = machineEntryForBinding(store, binding);
@@ -1176,30 +1438,96 @@ export function cancelCrossMachineOptimisticChatSession(
   }
 }
 
-/** Retains foreign optimistic rows across stale in-flight list responses. */
+/** Retains foreign optimistic and on-demand hydrated rows across periodic list responses. */
 export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  options: {
+    isFullFirstPage?: boolean;
+    previousSessions?: readonly TerminalSessionSummary[];
+    machineId?: string;
+  } = {},
 ): TerminalSessionSummary[] {
   const sessions = applyPendingForeignPins(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
-  if (!pending?.size) return sessions;
-  const authoritativeIds = new Set(sessions.map((session) => session.id));
-  const retained: TerminalSessionSummary[] = [];
-  for (const [sessionId, entry] of pending) {
-    if (authoritativeIds.has(sessionId)) {
-      pending.delete(sessionId);
-    } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
-      pending.delete(sessionId);
-    } else {
-      retained.push(entry.session);
+  const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+  let older = olderSettledForeignSessionsByBinding.get(binding.key);
+  const pagingEntry = options.machineId
+    ? foreignSettledPagingByMachineId.get(options.machineId)
+    : undefined;
+  // Mixed history already retains every overlap by ID. The settled-only
+  // cursor starts below the head, so retain settled rows pushed past that
+  // boundary on a later refresh as well.
+  const pagedSettled = pagingEntry?.binding.key === binding.key && pagingEntry.settledPaged;
+  if (!pending?.size && !hydrated?.size && !older?.size && !pagedSettled) return sessions;
+  const authoritativeById = new Map(sessions.map((session) => [session.id, session] as const));
+  if (pagedSettled && options.isFullFirstPage && options.previousSessions?.length) {
+    const cutoff = oldestSettledSessionCursor(sessions);
+    const settledCount = sessions.reduce((count, row) => count + (row.settledAt ? 1 : 0), 0);
+    if (cutoff && (sessions.length >= FOREIGN_SESSION_LIMIT || settledCount >= FOREIGN_SETTLED_SESSION_LIMIT)) {
+      for (const row of options.previousSessions) {
+        if (!row.settledAt || row.archivedAt || authoritativeById.has(row.id) || older?.has(row.id)
+          || hydrated?.has(row.id) || pending?.has(row.id) || !isSettledCursorStrictlyOlder(settledCursorOfRow(row), cutoff)) continue;
+        if (!older) {
+          older = new Map();
+          olderSettledForeignSessionsByBinding.set(binding.key, older);
+        }
+        older.set(row.id, row);
+      }
     }
   }
-  if (pending.size === 0) {
-    pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+  const retainedOptimistic: TerminalSessionSummary[] = [];
+  const retainedHydrated: TerminalSessionSummary[] = [];
+  const retainedIds = new Set<string>();
+  if (pending?.size) {
+    for (const [sessionId, entry] of pending) {
+      if (authoritativeById.has(sessionId)) {
+        pending.delete(sessionId);
+      } else if (nowMs - entry.createdAtMs > FOREIGN_OPTIMISTIC_SESSION_TTL_MS) {
+        pending.delete(sessionId);
+      } else {
+        retainedOptimistic.push(entry.session);
+        retainedIds.add(sessionId);
+      }
+    }
+    if (pending.size === 0) {
+      pendingForeignOptimisticSessionsByBinding.delete(binding.key);
+    }
   }
-  return retained.length > 0 ? [...retained, ...sessions] : sessions;
+  if (hydrated?.size) {
+    for (const [sessionId, entry] of hydrated) {
+      const authoritative = authoritativeById.get(sessionId);
+      if (authoritative) {
+        // Refresh the retained snapshot so it stays fresh if it later drops past the settled cap.
+        hydrated.set(sessionId, authoritative);
+      } else if (!retainedIds.has(sessionId)) {
+        retainedHydrated.push(entry);
+        retainedIds.add(sessionId);
+      }
+    }
+  }
+  if (older?.size) {
+    for (const [sessionId, entry] of older) {
+      const authoritative = authoritativeById.get(sessionId);
+      if (authoritative) {
+        // Keep the retained snapshot fresh rather than dropping it so a row
+        // that temporarily re-enters a full head does not vanish if later
+        // pushed back past the head cutoff.
+        older.set(sessionId, authoritative);
+      } else if (!retainedIds.has(sessionId)) {
+        retainedHydrated.push(entry);
+        retainedIds.add(sessionId);
+      }
+    }
+    if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
+  }
+  const merged = retainedHydrated.length > 0
+    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignPins(binding, retainedHydrated, nowMs))
+    : sessions;
+  return retainedOptimistic.length > 0
+    ? [...applyPendingForeignPins(binding, retainedOptimistic, nowMs), ...merged]
+    : merged;
 }
 
 /** `refs/heads/x`, `x`, and `  x  ` are the same branch (matches laneDivergence). */
@@ -1235,6 +1563,22 @@ function crossMachineLaneOrderInput(row: CrossMachineLaneRow): WorkLaneOrderInpu
     pinned: false,
   };
 }
+
+const laneIdSetCache = new WeakMap<readonly LaneSummary[], Set<string>>();
+function getLaneIdSetForMachine(lanes: readonly LaneSummary[]): Set<string> {
+  let cached = laneIdSetCache.get(lanes);
+  if (!cached) {
+    cached = new Set(lanes.map((lane) => lane.id));
+    laneIdSetCache.set(lanes, cached);
+  }
+  return cached;
+}
+
+type CachedMachineLaneRows = {
+  cloudResting: boolean;
+  rows: CrossMachineLaneRow[];
+};
+const uncollidedMachineRowsCache = new WeakMap<CrossMachineMachineLanes, CachedMachineLaneRows>();
 
 /**
  * Builds the union rows: this machine's lanes plus every machine slice held in
@@ -1312,13 +1656,18 @@ export function buildCrossMachineLaneRows(input: {
   // the session would vanish from the sidebar entirely — worse than the
   // duplicate this dedupe exists to remove. A machine that reports the chat
   // itself owns it over a saved copy (`claimSessionsLiveFirst`).
-  const laneIdsByMachineId = new Map(entries.map((entry) => [entry.machineId, new Set(entry.lanes.map((lane) => lane.id))]));
+  const laneIdsByMachineId = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    laneIdsByMachineId.set(entry.machineId, getLaneIdSetForMachine(entry.lanes));
+  }
   const sessionsByMachineId = new Map<string, Map<string, TerminalSessionSummary[]>>();
+  const claimedCountByMachineId = new Map<string, number>();
   for (const { entry, session } of claimSessionsLiveFirst(entries, {
     claimed: input.localSessionIds ?? [],
     laneFilter: (owner, laneId) => laneIdsByMachineId.get(owner.machineId)?.has(laneId) === true,
   })) {
     const laneId = session.laneId!;
+    claimedCountByMachineId.set(entry.machineId, (claimedCountByMachineId.get(entry.machineId) ?? 0) + 1);
     let sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
     if (!sessionsByLaneId) {
       sessionsByLaneId = new Map();
@@ -1340,22 +1689,46 @@ export function buildCrossMachineLaneRows(input: {
       && !isSavedChatsMachineId(entry.machineId)
       && !isCloudConnectionTarget(entry.machineId)
     ) continue;
+    // Fast path: when every valid session in `entry` survived dedupe uncollided
+    // (the common case for unchanged foreign machines), reuse the cached
+    // `CrossMachineLaneRow[]` for this exact `entry` reference in O(lanes).
+    const laneIdSet = laneIdsByMachineId.get(entry.machineId)!;
+    let eligibleSessionCount = 0;
+    for (let i = 0; i < entry.sessions.length; i += 1) {
+      const s = entry.sessions[i]!;
+      if (s.id && s.laneId && laneIdSet.has(s.laneId)) eligibleSessionCount += 1;
+    }
+    const uncollided = (claimedCountByMachineId.get(entry.machineId) ?? 0) === eligibleSessionCount;
+    if (uncollided) {
+      const cached = uncollidedMachineRowsCache.get(entry);
+      if (cached && cached.cloudResting === cloudResting) {
+        for (let i = 0; i < cached.rows.length; i += 1) rows.push(cached.rows[i]!);
+        continue;
+      }
+    }
     const sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
+    const machineRows: CrossMachineLaneRow[] = [];
+    const isThisMachine = machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID;
     for (const lane of entry.lanes) {
-      rows.push({
+      const row: CrossMachineLaneRow = {
         lane,
         machineId: entry.machineId,
         machineName: entry.machineName,
         online: entry.online,
         ...(cloudResting ? { cloudResting: true } : {}),
         ...(entry.computerGone === true ? { computerGone: true } : {}),
-        isThisMachine: machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID,
+        isThisMachine,
         isActiveBinding: false,
         sessions: sessionsByLaneId?.get(lane.id) ?? [],
         targetId: entry.targetId,
         projectId: entry.projectId,
         binding: entry.binding ?? null,
-      });
+      };
+      machineRows.push(row);
+      rows.push(row);
+    }
+    if (uncollided) {
+      uncollidedMachineRowsCache.set(entry, { cloudResting, rows: machineRows });
     }
   }
   return rows;
@@ -1859,6 +2232,8 @@ onKeptSlicesForgotten(() => {
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
   clearRetainedSlots();
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
   sessionFeeds.forgetUnlistedChats();
   runtime.laneReadAtMsByMachineId.clear();
   runtime.laneStatusReadAtMsByMachineId.clear();
@@ -2013,11 +2388,319 @@ function foreignSessionListArgs(machineId: string): ListSessionsArgs {
     : FOREIGN_SESSION_LIST_ARGS;
 }
 
-function noteForeignSessionPage(machineId: string, sessions: readonly TerminalSessionSummary[]): void {
-  if (runtime.legacySessionPageMachineIds.has(machineId)) return;
+function noteForeignSessionPage(
+  machineId: string,
+  sessions: readonly TerminalSessionSummary[],
+  binding?: OpenProjectBinding,
+  machineName?: string,
+): void {
   let settled = 0;
   for (const session of sessions) if (session.settledAt) settled += 1;
-  if (settled > FOREIGN_SETTLED_SESSION_LIMIT) runtime.legacySessionPageMachineIds.add(machineId);
+  if (!runtime.legacySessionPageMachineIds.has(machineId) && settled > FOREIGN_SETTLED_SESSION_LIMIT) {
+    runtime.legacySessionPageMachineIds.add(machineId);
+  }
+  if (!binding) return;
+  const isLegacy = runtime.legacySessionPageMachineIds.has(machineId);
+  const unsettled = sessions.length - settled;
+  const expectedSettledRoom = settledRoomFor(FOREIGN_SETTLED_SESSION_LIMIT, FOREIGN_SESSION_LIMIT, unsettled);
+  const settledPageWasFull = !isLegacy && expectedSettledRoom > 0 && settled >= expectedSettledRoom;
+  const totalPageWasFull = !isLegacy && sessions.length >= FOREIGN_SESSION_LIMIT;
+  const existing = foreignSettledPagingByMachineId.get(machineId);
+  const sameBinding = existing != null && existing.binding.key === binding.key;
+  const preserveWorkHistory = !isLegacy && sameBinding && existing.workHistoryPaged;
+  const workHistoryActive = totalPageWasFull || preserveWorkHistory;
+
+  if (isLegacy || (!settledPageWasFull && !workHistoryActive)) {
+    if (sameBinding) {
+      foreignSettledPagingByMachineId.set(machineId, {
+        ...existing,
+        binding,
+        machineName: machineName ?? existing.machineName,
+        settledEligible: false,
+        workHistoryActive: false,
+        hasMore: false,
+      });
+      emitForeignSettledPagingChange();
+    } else if (existing) {
+      foreignSettledPagingByMachineId.delete(machineId);
+      emitForeignSettledPagingChange();
+    }
+    return;
+  }
+
+  const firstPageSettledCursor = settledPageWasFull ? oldestSettledSessionCursor(sessions) : null;
+  if (sameBinding) {
+    const keepSettledProgress = existing.exhausted || existing.settledPaged;
+    const settledEligible = settledPageWasFull
+      || (expectedSettledRoom === 0 && existing.settledEligible && !existing.exhausted && existing.cursor != null);
+    const cursor = keepSettledProgress
+      ? (existing.cursor ?? firstPageSettledCursor)
+      : (firstPageSettledCursor ?? existing.cursor);
+    const next: ForeignSettledPagingEntry = {
+      ...existing,
+      binding,
+      machineName: machineName ?? existing.machineName,
+      settledEligible,
+      cursor,
+      workHistoryActive,
+      hasMore: false,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
+  } else {
+    const next: ForeignSettledPagingEntry = {
+      machineId,
+      machineName: machineName ?? machineId,
+      binding,
+      hasMore: false,
+      loading: false,
+      settledEligible: settledPageWasFull,
+      settledPaged: false,
+      exhausted: false,
+      cursor: firstPageSettledCursor,
+      workHistoryActive,
+      workHistoryPaged: false,
+      workHistoryExhausted: false,
+      workHistoryCursor: null,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
+  }
+  emitForeignSettledPagingChange();
+}
+
+function retainWorkHistoryOverlap(
+  machineId: string,
+  binding: OpenProjectBinding,
+  overlap: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): void {
+  if (overlap.length === 0) return;
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || existingSlice.binding.key === binding.key);
+  const liveById = sliceMatchesBinding
+    ? new Map(existingSlice.sessions.map((session) => [session.id, session] as const))
+    : null;
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  for (const row of overlap) {
+    if (row.archivedAt || droppedDuringRequest.has(row.id)) continue;
+    if (!olderBucket) {
+      olderBucket = new Map();
+      olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+    }
+    if (!olderBucket.has(row.id)) {
+      olderBucket.set(row.id, liveById?.get(row.id) ?? row);
+    }
+  }
+}
+
+function mergeOlderForeignSessions(
+  machineId: string,
+  binding: OpenProjectBinding,
+  incoming: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): TerminalSessionSummary[] {
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || existingSlice.binding.key === binding.key);
+  const existingIds = new Set<string>();
+  if (sliceMatchesBinding) {
+    for (const session of existingSlice.sessions) existingIds.add(session.id);
+  }
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (olderBucket) {
+    for (const sessionId of olderBucket.keys()) existingIds.add(sessionId);
+  }
+  const newlyAdded = incoming.filter(
+    (session) => !session.archivedAt && !droppedDuringRequest.has(session.id) && !existingIds.has(session.id),
+  );
+  if (newlyAdded.length === 0) return newlyAdded;
+  if (!olderBucket) {
+    olderBucket = new Map();
+    olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+  }
+  const pinnedAdded = applyPendingForeignPins(binding, newlyAdded, Date.now());
+  for (const row of pinnedAdded) {
+    olderBucket.set(row.id, row);
+  }
+  if (sliceMatchesBinding) {
+    store.mergeCrossMachineLanes({
+      machineId,
+      machineName: existingSlice.machineName,
+      sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, pinnedAdded),
+    });
+  }
+  return pinnedAdded;
+}
+
+/**
+ * Loads the next page of older Work sessions from every online foreign machine
+ * that still has more history beyond its initial page — via supplemental
+ * `workPage` history when the first page hit the total cap (>=200), or
+ * settled-only paging when below it.
+ */
+export async function loadMoreForeignSettledSessions(): Promise<void> {
+  const listSessions = window.ade?.sessions?.list;
+  if (!isAdeAvailable(listSessions)) return;
+  const candidates = [...foreignSettledPagingByMachineId.values()].filter(
+    (entry) => entry.hasMore && !entry.loading && computeForeignPagingHasMore(entry) && isForeignPagingEntryActive(entry),
+  );
+  if (candidates.length === 0) return;
+  await Promise.all(
+    candidates.map(async (entry) => {
+      const current = foreignSettledPagingByMachineId.get(entry.machineId);
+      if (
+        !current
+        || current.loading
+        || !current.hasMore
+        || !computeForeignPagingHasMore(current)
+        || !isForeignPagingEntryActive(current)
+      ) {
+        return;
+      }
+      const requestedBinding = current.binding;
+      const requestedBindingKey = requestedBinding.key;
+      const requestedMachineName = current.machineName;
+      const withoutDeleted = (rows: TerminalSessionSummary[]) => (
+        requestedBinding.kind === "remote" ? withoutDeletesWaiting(requestedBinding.targetId, rows) : rows
+      );
+      const requestToken = ++foreignSettledLoadingTokenSeq;
+      const droppedDuringRequest = new Set<string>();
+      inFlightForeignPagingDropsByToken.set(requestToken, {
+        bindingKey: requestedBindingKey,
+        droppedIds: droppedDuringRequest,
+      });
+      foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true, loadingToken: requestToken });
+      emitForeignSettledPagingChange();
+      try {
+        const timeoutMs = requestedBinding.kind === "remote"
+          ? machineReadTimeoutMs(requestedBinding.targetId, "light")
+          : MACHINE_READ_TIMEOUT_MS;
+        let activeEntry = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (!activeEntry || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+
+        let runSettledFallback = false;
+        if (hasMoreWorkHistoryTrack(activeEntry)) {
+          const knownIds = new Set<string>();
+          const initialSlice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+          if (initialSlice && (!initialSlice.binding || initialSlice.binding.key === requestedBindingKey)) {
+            for (const session of initialSlice.sessions) knownIds.add(session.id);
+          }
+          const existingOlder = olderSettledForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingOlder) {
+            for (const sessionId of existingOlder.keys()) knownIds.add(sessionId);
+          }
+          const existingHydrated = hydratedForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingHydrated) {
+            for (const sessionId of existingHydrated.keys()) knownIds.add(sessionId);
+          }
+          const existingPending = pendingForeignOptimisticSessionsByBinding.get(requestedBindingKey);
+          if (existingPending) {
+            for (const sessionId of existingPending.keys()) knownIds.add(sessionId);
+          }
+          const page = await readWorkHistoryPage({
+            before: activeEntry.workHistoryCursor,
+            knownIds,
+            read: async (args) => {
+              if (!isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) {
+                return [];
+              }
+              const raw = await withTimeout(
+                trackMachineCall(
+                  entry.machineId,
+                  listSessions(args, requestedBinding, { authoritative: true }),
+                ),
+                timeoutMs,
+                `session.list work history on ${requestedMachineName}`,
+              );
+              return decodeForeignSessions(raw);
+            },
+          });
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          if (!page.repeated) {
+            retainWorkHistoryOverlap(entry.machineId, requestedBinding, withoutDeleted(page.overlap), droppedDuringRequest);
+          }
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(page.rows), droppedDuringRequest);
+          const workHistoryExhausted = page.next == null;
+          const workHistoryCursor = page.next ?? latest.workHistoryCursor;
+          const settledExhausted = latest.exhausted || (workHistoryExhausted && !page.repeated);
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            workHistoryPaged: true,
+            workHistoryExhausted,
+            workHistoryCursor,
+            exhausted: settledExhausted,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          if (workHistoryExhausted && page.repeated && hasMoreSettledTrack(updated)) {
+            // An older host that supports `settledBefore` but ignores `workPage`
+            // repeated its head page; fall back immediately to settled-only
+            // paging so older settled rows remain reachable.
+            foreignSettledPagingByMachineId.set(entry.machineId, updated);
+            activeEntry = updated;
+            runSettledFallback = true;
+          } else {
+            foreignSettledPagingByMachineId.set(entry.machineId, { ...updated, loading: false });
+            return;
+          }
+        }
+
+        if (runSettledFallback || hasMoreSettledTrack(activeEntry)) {
+          const requestedCursor = activeEntry.cursor;
+          if (!requestedCursor) return;
+          const raw = await withTimeout(
+            trackMachineCall(
+              entry.machineId,
+              listSessions(
+                {
+                  limit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  includeArchived: false,
+                  excludeSettledSubagents: true,
+                  settledOnly: true,
+                  settledBefore: requestedCursor,
+                },
+                requestedBinding,
+                { authoritative: true },
+              ),
+            ),
+            timeoutMs,
+            `session.list older settled on ${requestedMachineName}`,
+          );
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(decoded), droppedDuringRequest);
+          const pageOldestCursor = oldestSettledSessionCursor(decoded);
+          const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
+          const nextCursor = advanced ? pageOldestCursor : requestedCursor;
+          const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT;
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            loading: false,
+            settledPaged: true,
+            exhausted,
+            cursor: nextCursor,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          foreignSettledPagingByMachineId.set(entry.machineId, updated);
+        }
+      } catch {
+        // Handled by finally: releases loading if this request still owns the slot.
+      } finally {
+        inFlightForeignPagingDropsByToken.delete(requestToken);
+        const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (latest && latest.loading && latest.loadingToken === requestToken) {
+          foreignSettledPagingByMachineId.set(entry.machineId, { ...latest, loading: false });
+        }
+        emitForeignSettledPagingChange();
+      }
+    }),
+  );
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -2291,9 +2974,9 @@ async function readMachine(
     // Cancellation: a scope change or a newer snapshot bumped the generation
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
-    const sessions = decodeForeignSessions(sessionsAnswer.result);
+    const listed = decodeForeignSessions(sessionsAnswer.result);
+    const sessions = withoutDeletesWaiting(targetId, listed);
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions);
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
     // A chat is rendered under its lane, so a chat launched on a lane this
@@ -2323,6 +3006,7 @@ async function readMachine(
       || (connForKey ? cloudConnectionMachineKey(connForKey.target.id) : null)
       || savedChatsMachineKey(machineId)
       || null;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId,
       machineName,
@@ -2340,11 +3024,18 @@ async function readMachine(
       // Same retention contract as lanes: a PR read that failed or was not due
       // this tick omits the key, so the machine keeps what it last reported.
       ...(prResult ? { prs: prResult } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: sessionsAnswer.full,
+        previousSessions: sessionsAnswer.full ? latestSliceSessions : undefined,
+        machineId,
+      }),
       error: null,
     });
-    // Only a full page can say a launched chat is absent from it.
+    // Only a full page can say a launched chat is absent from it, and paging
+    // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
+      // The page as it was read: one hidden delete must not make a full page look like the last one.
+      noteForeignSessionPage(machineId, listed, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {
@@ -2465,7 +3156,6 @@ async function readThisMachine(
       lanesDue ? readPrs() : null,
     ]);
     if (generation !== runtime.generation) return;
-    noteForeignSessionPage(slotId, sessions);
     sessionFeeds.noteListedSessions(slotId, sessions);
     const lanes = await resolveLaneCadence(
       slotId,
@@ -2480,6 +3170,7 @@ async function readThisMachine(
     // off-cadence catch-up, so a slow PR read never holds back lanes and chats.
     const prs = duePrs ?? (lanes && !lanesDue ? await readPrs() : null);
     if (generation !== runtime.generation) return;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[slotId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId: slotId,
       machineName: THIS_MACHINE_NAME,
@@ -2489,9 +3180,14 @@ async function readThisMachine(
       online: true,
       ...(lanes ? { lanes } : {}),
       ...(prs ? { prs } : {}),
-      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: true,
+        previousSessions: latestSliceSessions,
+        machineId: slotId,
+      }),
       error: null,
     });
+    noteForeignSessionPage(slotId, sessions, binding, THIS_MACHINE_NAME);
     noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
   } catch (error) {
     if (generation !== runtime.generation) return;
@@ -2626,14 +3322,14 @@ function bindingForUnionSlot(slotId: string, targets: readonly UnionReadTarget[]
 }
 
 /** The normal read of one union slot (its session page, its lanes when due), whichever kind of slot it is. */
-function readUnionSlot(slotId: string, generation: number): void {
+async function readUnionSlot(slotId: string, generation: number): Promise<void> {
   const target = resolveReadTargets().find((candidate) => candidate.slotId === slotId);
   if (target) {
-    void readUnionTarget(target, generation, "identity", "full");
+    await readUnionTarget(target, generation, "identity", "full");
     return;
   }
   const binding = bindingForUnionSlot(slotId);
-  if (binding?.kind === "local") void readThisMachine(binding, generation, "identity", slotId);
+  if (binding?.kind === "local") await readThisMachine(binding, generation, "identity", slotId);
 }
 
 /** The copies whose event feeds the union holds: every slot it reads, but the tab's own copy (`retargetTabFeed`). */
@@ -2665,6 +3361,9 @@ const sessionFeeds = createSessionFeeds({
       machineName,
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions),
     });
+  },
+  onSessionsDropped: (binding, sessionIds) => {
+    evictCrossMachineHydratedSessions(binding, sessionIds);
   },
   callInFlight: (machineId) => machineCallsInFlight.has(machineId),
   trackCall: trackMachineCall,
@@ -3155,6 +3854,15 @@ function applyReachability(): void {
       forgetLaneReads(machineId);
       runtime.unresolvedLaneIdsByMachineId.delete(machineId);
       runtime.legacySessionPageMachineIds.delete(machineId);
+      const pagingEntry = foreignSettledPagingByMachineId.get(machineId);
+      const forgottenBindingKey = pagingEntry?.binding.key
+        ?? store.crossMachineLanesByMachineId[machineId]?.binding?.key;
+      if (forgottenBindingKey) {
+        olderSettledForeignSessionsByBinding.delete(forgottenBindingKey);
+      }
+      if (pagingEntry) {
+        foreignSettledPagingByMachineId.delete(machineId);
+      }
     }
     store.dropCrossMachineLanes(forgotten);
   }
@@ -3162,6 +3870,7 @@ function applyReachability(): void {
   const dimmed = Object.entries(store.crossMachineLanesByMachineId).some(([machineId, entry]) =>
     entry.online && machineIdOfSlot(machineId) !== THIS_MACHINE_ID && !reachableIds.has(machineId) && !forgotten.includes(machineId));
   store.setCrossMachineMachinesOnline(reachable);
+  emitForeignSettledPagingChange();
   // Reconnecting: held through a drop (inside its redial floor, still online),
   // or dimmed past the floor while this app still redials it fast. Both are
   // listed with what they last sent, marked as not current; a machine given
@@ -3723,7 +4432,7 @@ function connectWokenCloudComputer(targetId: string, machineKey: string): void {
 }
 
 /** Forgets every per-machine record. Used by teardown and by scope changes. */
-function resetMachineTracking(): void {
+function resetMachineTracking(options: { preserveSessionHistory?: boolean } = {}): void {
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -3748,7 +4457,27 @@ function resetMachineTracking(): void {
   runtime.laneStatusReadAtMsByMachineId.clear();
   runtime.unresolvedLaneIdsByMachineId.clear();
   runtime.legacySessionPageMachineIds.clear();
+  if (!options.preserveSessionHistory) {
+    hydratedForeignSessionsByBinding.clear();
+    clearForeignSettledPagingState();
+  }
   runtime.connectionsReadSignature = null;
+}
+
+/** Whether two sync scopes refer to the same repository (e.g. a rebind across machines). */
+function isSameRepoScope(prev: CrossMachineLaneScope, next: CrossMachineLaneScope): boolean {
+  if (prev.scopeKey == null || next.scopeKey == null) return false;
+  if (prev.scopeKey === next.scopeKey) return true;
+  const prevAccountProjectId = prev.repoAccountProjectId?.trim() || null;
+  const nextAccountProjectId = next.repoAccountProjectId?.trim() || null;
+  if (prevAccountProjectId && nextAccountProjectId) return prevAccountProjectId === nextAccountProjectId;
+  const prevOrigin = prev.repoOriginUrl ?? resolveBoundRepoOriginUrl(prev);
+  const nextOrigin = next.repoOriginUrl ?? resolveBoundRepoOriginUrl(next);
+  const prevRepoKey = prevOrigin ? cachedGitRemoteIdentity(prevOrigin) : null;
+  const nextRepoKey = nextOrigin ? cachedGitRemoteIdentity(nextOrigin) : null;
+  if (prevRepoKey && nextRepoKey && prevRepoKey === nextRepoKey) return true;
+  if (prevOrigin && nextOrigin && sameRepositoryNow(prevOrigin, nextOrigin)) return true;
+  return false;
 }
 
 /**
@@ -3864,6 +4593,7 @@ function attach(): void {
     if (state.crossMachineLanesByMachineId === lastSlices) return;
     lastSlices = state.crossMachineLanesByMachineId;
     syncCloudTurnWatch();
+    emitForeignSettledPagingChange();
     // What a project switch back, or the next launch, shows before these machines answer.
     rememberUnionSlices();
   }));
@@ -3962,7 +4692,7 @@ function detach(): void {
     clearTimeout(runtime.refreshTimer);
     runtime.refreshTimer = null;
   }
-  resetMachineTracking();
+  resetMachineTracking({ preserveSessionHistory: true });
   runtime.refreshQueued = false;
   runtime.refreshQueuedStatus = false;
   runtime.refreshInFlight = false;
@@ -4065,11 +4795,42 @@ export async function confirmForeignLaneDeleted(machineId: string, laneId: strin
   }
 }
 
+/** Everyone who uses the union now, oldest first. `front`: a page over the project tabs, with a repository of its own. */
+let scopeHolders: readonly { scope: CrossMachineLaneScope; front: boolean }[] = [];
+
+function frontScopeHolder(): (typeof scopeHolders)[number] | null {
+  return scopeHolders.filter((holder) => holder.front).at(-1) ?? null;
+}
+
 /**
  * Starts (or joins) the union sync for a repo scope. Ref-counted: many mounted
- * consumers share ONE set of subscriptions and one fetch path.
+ * consumers share ONE set of subscriptions and one fetch path, on the scope of
+ * the newest. A `front` consumer keeps its scope until it stops: the shell
+ * reads for the project tab behind it all the time, and starts at any moment.
  */
-export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => void {
+export function startCrossMachineLaneSync(ownScope: CrossMachineLaneScope, options: { front?: boolean } = {}): () => void {
+  const holder = { scope: ownScope, front: options.front === true };
+  scopeHolders = [...scopeHolders, holder];
+  joinScope(frontScopeHolder()?.scope ?? ownScope);
+  return () => {
+    if (!scopeHolders.includes(holder)) return;
+    scopeHolders = scopeHolders.filter((entry) => entry !== holder);
+    runtime.refCount = scopeHolders.length;
+    if (runtime.refCount === 0) {
+      detach();
+      return;
+    }
+    if (!holder.front) return;
+    // After this commit: an effect that only restarts, or the tab that comes in front, starts its own first.
+    queueMicrotask(() => {
+      const next = frontScopeHolder() ?? scopeHolders.at(-1);
+      if (next && !sameScope(runtime.scope, next.scope)) joinScope(next.scope);
+    });
+  };
+}
+
+/** Points the shared runtime at a scope, for everyone in `scopeHolders`. */
+function joinScope(scope: CrossMachineLaneScope): void {
   const scopeChanged = !sameScope(runtime.scope, scope);
   if (scopeChanged) {
     const preserveExistingIntent = runtime.scope.scopeKey === scope.scopeKey;
@@ -4085,7 +4846,8 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // The new scope does wipe every machine slice, though, so a deadline carried
     // over from the old one could hide a machine with no grace at all the moment
     // it reappears here.
-    resetMachineTracking();
+    const preserveSessionHistory = isSameRepoScope(runtime.scope, scope);
+    resetMachineTracking({ preserveSessionHistory });
     keptReadClocks = null;
     resetSliceFreshness();
     refusedLocalCopyKeys.clear();
@@ -4095,15 +4857,17 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // Every kept slice comes in offline; `applyReachability` decides from the
     // live snapshot which machines are reachable.
     seedKeptSlices(scope, resolveRefillIntendedMachineIds(resolveReadTargets(), preserveExistingIntent));
+    emitForeignSettledPagingChange();
     takeSavedSeedPending();
   }
   runtime.scope = scope;
-  runtime.refCount += 1;
-  if (runtime.refCount === 1) attach();
+  const first = runtime.refCount === 0;
+  runtime.refCount = scopeHolders.length;
+  if (first) attach();
   else if (scopeChanged) retargetTabFeed();
   // The saved copy came back while the union was detached on this same scope.
   if (!scopeChanged && takeSavedSeedPending()) seedKeptSlices(scope, undefined, { savedOnly: true });
-  if (scopeChanged || runtime.refCount === 1) {
+  if (scopeChanged || first) {
     scheduleRefresh("status");
     // Before a first connection snapshot every saved computer would look deleted.
     if (connectionSnapshotSeen) {
@@ -4111,10 +4875,6 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
       connectUnpairedRunningCloudLanes();
     }
   }
-  return () => {
-    runtime.refCount = Math.max(0, runtime.refCount - 1);
-    if (runtime.refCount === 0) detach();
-  };
 }
 
 /** Test seam — the sync engine is a module singleton. */
@@ -4128,9 +4888,13 @@ export function resetCrossMachineLaneSyncForTest(): void {
   keptReadClocks = null;
   resetSliceFreshness();
   runtime.refCount = 0;
+  scopeHolders = [];
   forgetKeptSlices();
   runtime.connections = [];
   pendingForeignOptimisticSessionsByBinding.clear();
+  hydratedForeignSessionsByBinding.clear();
+  inFlightForeignPagingDropsByToken.clear();
+  clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();
   clearRetainedSlots();
   projectListReadAtMs.clear();
@@ -4154,9 +4918,10 @@ export function resetCrossMachineLaneSyncForTest(): void {
  * without deriving any rows. Every surface that shows other machines' lanes
  * (Work, Lanes, Files) mounts this while visible; the runtime below keeps ONE
  * set of subscriptions and one bounded refresh across all of them, so a second
- * consumer adds no reads.
+ * consumer adds no reads. `front`: the surface covers the project tabs and has a
+ * repository of its own, so no surface of a tab behind it may take the sync.
  */
-export function useCrossMachineLaneSync(active = true): void {
+export function useCrossMachineLaneSync(active = true, front = false): void {
   const projectBinding = useAppStore((state) => state.projectBinding);
   const tabBinding = useStableBinding(projectBinding);
   // Read by the identity effect below, which restarts only on the binding's ids.
@@ -4391,7 +5156,7 @@ export function useCrossMachineLaneSync(active = true): void {
     () => {
       if (!active) return undefined;
       if (repoOriginUrl === undefined) {
-        rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
+        if (!frontScopeHolder()) rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
         return undefined;
       }
       return startCrossMachineLaneSync({
@@ -4404,9 +5169,9 @@ export function useCrossMachineLaneSync(active = true): void {
         thisMachineBinding,
         thisMachineOtherBindings,
         tabBinding,
-      });
+      }, { front });
     },
-    [active, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
+    [active, front, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
   );
 }
 
@@ -4449,7 +5214,7 @@ export function useCrossMachineLaneUnion(
   }, [localSessions]);
   const localLanes = useAppStore((state) => state.lanes);
   const projectBinding = useAppStore((state) => state.projectBinding);
-  const rawMachines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const rawMachines = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachineLanesByMachineId));
   // A settle, snooze or wake pressed on another machine's row reads on its card
   // and menu at once, as it does in the filing (`sessionLifecycleOptimism`).
   const decorateLifecycle = useLifecycleRowDecorator();

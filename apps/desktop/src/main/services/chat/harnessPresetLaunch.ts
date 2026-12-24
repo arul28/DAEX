@@ -71,6 +71,7 @@ import {
 } from "../../../shared/harnessCredentialProviders";
 import type { ApiCredentialSummary } from "../../../shared/types/apiCredentials";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
+import { noteLentLoginUse } from "../tools/agentToolDemand";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { isBaseProviderInstance } from "../../../shared/types/providerInstances";
 import { codexConfigHome as defaultCodexHome } from "../shared/providerConfigHomes";
@@ -571,6 +572,7 @@ export function resolveHarnessPresetPlan(
       const readConnection = deps.readProxyConnection ?? defaultReadProxyConnection(adeHome);
       const connection = readConnection(subscriptionProvider, borrowedInstanceId);
       if (!connection || "reason" in connection) return loginUnavailable(connection);
+      if (writeConfig) noteLentLoginUse(subscriptionProvider);
       const built = runRouteBuild(writeConfig, () => buildSubscriptionRouteLaunch({
         harness,
         provider: subscriptionProvider,
@@ -602,6 +604,7 @@ export function resolveHarnessPresetPlan(
     const readConnection = deps.readProxyConnection ?? defaultReadProxyConnection(adeHome);
     const connection = readConnection(subscriptionProvider, borrowedInstanceId);
     if (!connection || "reason" in connection) return loginUnavailable(connection);
+    if (writeConfig) noteLentLoginUse(subscriptionProvider);
     let proxy: ProxySubscriptionEnvironment;
     try {
       proxy = proxyEnvForSubscription(

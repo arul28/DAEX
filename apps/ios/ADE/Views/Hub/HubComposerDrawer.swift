@@ -2,8 +2,8 @@ import SwiftUI
 
 // The hub's bottom "type to vibecode" composer. The box pinned to the bottom of
 // the hub IS the real composer — focusing it raises the keyboard and expands
-// the full new-chat controls in place (Project ▸ Lane destination, Chat/CLI
-// switch, model/mode/dictation row) directly above the keyboard, mirroring the
+// the full new-chat controls in place (the project and Run on pills, then the
+// model/access/Chat-or-CLI row) directly above the keyboard, mirroring the
 // in-project new-chat composer (`WorkNewChatScreen`). Collapsing the keyboard
 // hides the controls but keeps the draft text and every setting; send works
 // from the minimized box too. On send it creates the chat IN THE CHOSEN
@@ -67,6 +67,8 @@ struct HubInlineComposer: View {
   /// through the account server, with no computer of its own linked yet.
   @ObservedObject var cloudLaunches = AccountCloudLaunchStore.shared
   @ObservedObject var cloudStore = AccountCloudStore.shared
+  /// The message being sent: every layout of this composer reads the same one.
+  @ObservedObject var liveSelection = HubComposerLiveSelection.shared
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
 
@@ -81,15 +83,22 @@ struct HubInlineComposer: View {
   // the provider/model onChange handlers don't reset runtimeMode on first
   // layout — same gotcha the in-project new-chat screen guards against).
   @State var provider: String = "claude"
-  // A new cloud lane's computer (`CloudComputerSegment`): Linux at Small until
+  // A new cloud lane's computer (the Run on sheet's sizes): Linux at Small until
   // picked, then kept for this run with the destination (`HubComposerLiveSelection`).
   @State private var cloudMac = false
   @State private var cloudSizeId = cloudDefaultStartSizeId
   /// The person chose `cloudSizeId` in the menu: the start says `picked`.
   @State private var cloudSizePicked = false
-  /// The New computer sheet is open. Held here, not in the pill, so a pose
-  /// change that draws the pill again keeps it open.
-  @State private var cloudComputerMenuOpen = false
+  /// The Run on sheet is open. Held here, not in the pill, so a pose change
+  /// that draws the pill again keeps it open.
+  @State private var runOnPresented = false
+  /// An offline computer of the Run on sheet that is being connected, and one
+  /// that did not answer.
+  @State private var connectingMachineKey: String?
+  @State private var unreachableMachineKey: String?
+  /// Goes up with every project, lane or computer the person picks. A
+  /// connection that ends after a newer pick changes nothing.
+  @State private var destinationSelectionGeneration = 0
   /// The DAEX Free Models sheet the first message of a DAEX Cloud chat opened.
   @State var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
   /// This layout's own composer: the open DAEX Free Models question it
@@ -125,9 +134,14 @@ struct HubInlineComposer: View {
   @State var selectedLaneId: String = ""
   /// The machine of the picked project when it is not the primary one.
   @State var pickedMachineKey: String?
+  /// The picked computer has no copy of the project: Send copies it there
+  /// first. `pickedProjectId` is the account project's id meanwhile.
+  @State private var copyFirst: WorkCopyFirstPick?
+  /// The copy Send asks the person to confirm. The message stays in the box.
+  @State private var copySheet: WorkCopyFirstPick?
   /// A send to another machine is switching the primary and then sending:
   /// the roster refreshes this causes must not reset the chosen destination.
-  @State private var holdsDestination = false
+  @State var holdsDestination = false
 
   // UI / flow.
   @State private var draft: String = ""
@@ -136,22 +150,24 @@ struct HubInlineComposer: View {
   @State private var launchIssues: [WorkLaunchIssue] = []
   @State private var linearIssuePickerPresented = false
   @State private var githubIssuePickerPresented = false
-  @State private var composerTextHeight: CGFloat = 28
   @State var busy: Bool = false
   @State var errorMessage: String?
+  @State var errorIsGitHubHold: Bool = false
   @State private var modelPickerPresented = false
-  @State private var destinationPickerPresented = false
-  /// The picker opens as a sheet when the popover has no room above.
-  @State private var destinationPickerAsSheet = false
+  @State private var placePresented = false
+  /// The picked project's icon, as the place sheet shows it: a copy on a
+  /// computer can have one where DAEX Cloud has none.
+  @State private var placeIcon: String?
   @State private var addProjectPresented = false
+  /// The place sheet closed to open the sheet that adds a project.
+  @State private var addProjectAfterPlace = false
+  /// A session import, on the lane it starts from.
+  @State private var importTarget: HubImportTarget?
   @State private var presentedPicker: WorkComposerPicker?
   @EnvironmentObject private var dictationController: DictationController
   private var isDictating: Bool {
     dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
   }
-  // Global top edge of the destination control, so the picker popover can size
-  // itself to the room above it (and never overflow the top of the screen).
-  @State private var destinationControlTopY: CGFloat = 0
   @State private var composerFocused: Bool = false
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
 
@@ -184,12 +200,16 @@ struct HubInlineComposer: View {
       _pickedProjectId = State(initialValue: projectId)
       _selectedLaneId = State(initialValue: live.laneId)
       _pickedMachineKey = State(initialValue: live.machineKey)
-      _destinationPickerPresented = State(initialValue: live.pickerOpen)
+      _copyFirst = State(initialValue: live.copyFirst)
+      _copySheet = State(initialValue: live.copySheet)
+      _placePresented = State(initialValue: live.placeOpen)
       _cloudMac = State(initialValue: live.cloudMac)
       _cloudSizeId = State(initialValue: live.cloudSizeId)
       _cloudSizePicked = State(initialValue: live.cloudSizePicked)
-      _cloudComputerMenuOpen = State(initialValue: live.computerMenuOpen)
+      _runOnPresented = State(initialValue: live.runOnOpen)
       _modelPickedByPerson = State(initialValue: live.modelPickedByPerson)
+      _launchIssues = State(initialValue: live.launchIssues)
+      _composerFocused = State(initialValue: live.isFocused)
       _resumedFreeModelsQuestion = State(initialValue: live.freeModelsQuestion)
       // DAEX Cloud's free default is never saved as the model: it comes from here.
       if let free = live.cloudFreeDefaultPick {
@@ -201,10 +221,11 @@ struct HubInlineComposer: View {
         _reasoningEffort = State(initialValue: "")
         _codexFastMode = State(initialValue: false)
       }
-    } else if let dest = HubInlineComposer.loadLastDestination() {
-      restoredProjectId = dest.projectId
-      _pickedProjectId = State(initialValue: dest.projectId)
-      _selectedLaneId = State(initialValue: dest.laneId)
+    } else if let kept = live.keptPick {
+      restoredProjectId = kept.projectId
+      _pickedProjectId = State(initialValue: kept.projectId)
+      _selectedLaneId = State(initialValue: kept.laneId)
+      _pickedMachineKey = State(initialValue: kept.machineKey)
     }
     // Restore the last explicitly chosen Chat/CLI interface for the restored
     // destination project (shared per-project store with the in-project New Chat
@@ -229,7 +250,12 @@ struct HubInlineComposer: View {
   /// (not derived from focus) so every change happens inside a spring
   /// transaction instead of snapping with the focus flip.
   private var isExpanded: Bool {
-    expanded || isDictating || modelPickerPresented || destinationPickerPresented || presentedPicker != nil
+    expanded || isDictating || holdsSheet
+  }
+
+  /// One of the composer's own sheets owns the screen.
+  private var holdsSheet: Bool {
+    modelPickerPresented || placePresented || runOnPresented || importTarget != nil || copySheet != nil || presentedPicker != nil
   }
 
   /// Collapses the panel, keeping the draft text and all settings.
@@ -249,6 +275,7 @@ struct HubInlineComposer: View {
   }
 
   var pickedProject: MobileProjectSummary? {
+    if let copyFirst { return hubAccountCloudSummary(copyFirst.project) }
     if pickedAccountCloud { return accountCloudProject.map(hubAccountCloudSummary) }
     if pickedMachineKey != nil { return pickedRemoteProject?.asRemoteMachineProjectSummary }
     return syncService.projects.first { $0.id == pickedProjectId }
@@ -271,22 +298,11 @@ struct HubInlineComposer: View {
   }
 
   private var selectedLaneName: String {
-    if isAutoCreateLane { return pickedAccountCloud ? "New lane on \(Brand.cloudName)" : "New lane" }
+    if isAutoCreateLane { return "New lane" }
     if let lane = lanesForPickedProject.first(where: { $0.id == selectedLaneId }) {
       return lane.displayName
     }
     return selectedLaneId.isEmpty ? "Select lane" : selectedLaneId
-  }
-
-  private var selectedLaneTint: Color {
-    guard let lane = lanesForPickedProject.first(where: { $0.id == selectedLaneId }) else {
-      return ADEColor.textMuted
-    }
-    return LaneColorPalette.displayColor(forHex: lane.color)
-  }
-
-  private var selectedLaneEmoji: String? {
-    lanesForPickedProject.first(where: { $0.id == selectedLaneId })?.emoji
   }
 
   /// Fast mode only applies to in-app chat sessions on fast-tier models. The
@@ -309,21 +325,27 @@ struct HubInlineComposer: View {
       && !modelId.isEmpty
       // Send stays off while ADE Cloud can't take this start (the web's rule).
       && cloudPick.sendRefusal == nil
+      && !awaitsPickedPlace
   }
 
+  /// DAEX Cloud takes the files with the start itself, so it needs no computer.
   private var attachmentsAvailable: Bool {
-    syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
+    pickedAccountCloud || syncService.supportsViewerRemoteAction("chat.saveTempAttachment")
   }
 
   var canUploadAttachments: Bool {
     // Another machine's project: that machine is checked once it is primary.
     if pickedMachineKey != nil { return true }
     return attachmentsAvailable
-      && syncService.connectionState == .connected
+      && syncService.presentedLink.showsLive
   }
 
+  /// A start runs here, or another layout of this composer has one that is
+  /// not accepted yet.
+  private var isSending: Bool { busy || liveSelection.isSubmitting }
+
   private var canSend: Bool {
-    workChatInputCanSend(
+    !liveSelection.isSubmitting && workChatInputCanSend(
       text: draft,
       attachments: attachments,
       baseEnabled: canStart,
@@ -333,11 +355,48 @@ struct HubInlineComposer: View {
 
   // MARK: Body
 
-  // The body is split in four parts: one modifier chain this long made the
+  // The body is split in five parts: one modifier chain this long made the
   // type checker give up on older Xcode releases.
   var body: some View {
-    destinationObservers(selectionObservers(composerChrome))
-    .cloudComputerMenuSheet(isPresented: $cloudComputerMenuOpen, choice: cloudPick.choice)
+    accountObservers(destinationObservers(selectionObservers(composerChrome)))
+    .sheet(isPresented: $placePresented, onDismiss: {
+      // One sheet at a time: the add-project sheet opens once this one is gone.
+      if addProjectAfterPlace {
+        addProjectAfterPlace = false
+        addProjectPresented = true
+      } else {
+        composerFocused = true
+      }
+    }) { placeSheet }
+    .workRunOnSheet(
+      isPresented: $runOnPresented,
+      computer: cloudPick.choice,
+      onDismiss: {
+        unreachableMachineKey = nil
+        composerFocused = true
+      },
+      rows: { runOnRows },
+      onPick: pickRunOn
+    )
+    .workCopyFirstSheet($copySheet, onCopied: copyIsReady)
+    .sheet(item: $importTarget) { target in
+      NavigationStack {
+        WorkImportSessionScreen(
+          lane: target.lane,
+          lanes: target.lanes,
+          onCliImported: { session in
+            finishImport(target, sessionId: session.id, laneId: session.laneId, isCli: true, provider: session.toolType)
+          },
+          onChatImported: { chat in
+            finishImport(target, sessionId: chat.sessionId, laneId: chat.laneId, isCli: false, provider: chat.provider)
+          }
+        )
+      }
+      .environmentObject(syncService)
+    }
+    .onChange(of: expanded) { _, isOpen in
+      if isOpen { composerFocused = true }
+    }
     .workCloudFreeModelsAsk($cloudFreeModelsAsk)
     .sheet(isPresented: $addProjectPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
@@ -350,6 +409,10 @@ struct HubInlineComposer: View {
         currentCodexFastMode: codexFastMode,
         cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
         lanes: lanesForPickedProject.map { $0.asLaneSummary() },
+        // The Hub can have no open project: the models come from the picked one.
+        catalogProject: pickedMachineKey == nil
+          ? pickedProject.map { SyncCatalogProject(id: $0.id, rootPath: $0.rootPath) }
+          : nil,
         isBusy: false,
         currentCopilotContextTier: copilotContextTier,
         currentCopilotAutoTier: copilotAutoTier,
@@ -359,6 +422,9 @@ struct HubInlineComposer: View {
         },
         // ADE Cloud lists its own models, never the connected machine's.
         cloudCatalog: pickedAccountCloud ? (cloudLaunches.catalog ?? .pending) : nil,
+        // Another computer picked: its models, never the connected one's.
+        freeModelsMachine: pickedCatalogMachine,
+        catalogMachine: pickedCatalogMachine,
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           // The person's pick: saved, and DAEX Cloud's free default leaves it alone.
           modelPickedByPerson = true
@@ -392,48 +458,60 @@ struct HubInlineComposer: View {
     }
   }
 
+  /// The computer the picker reads its models from.
+  private var pickedCatalogMachine: WorkFreeModelsMachine {
+    guard let key = copyFirst?.candidate.fleetKey ?? pickedMachineKey, !pickedAccountCloud, key != syncService.focusedMachineKey else { return .automatic }
+    return machineFleet.connection(for: key).map { .host($0) } ?? .unreachable
+  }
+
   /// The panel, its gestures, draft persistence and the keyboard rule.
   private var composerChrome: some View {
     VStack(spacing: 12) {
       if isExpanded {
-        // A new lane on DAEX Cloud: the computer joins the destination
-        // pill as its right part; its shape and price on one line under it.
-        destinationPill
+        startPills
           .transition(.move(edge: .bottom).combined(with: .opacity))
-        if let choice = cloudPick.choice {
-          CloudComputerLine(choice: choice)
-            .padding(.horizontal, 4)
-            .animation(.snappy(duration: 0.2), value: cloudSizeId)
-            .animation(.snappy(duration: 0.2), value: cloudMac)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
-        if !isDictating {
-          WorkSessionTypeSwitcher(selection: $sessionMode, onUserSelect: { mode in
-            WorkNewSessionModePreferences.save(mode, projectId: pickedProjectId)
-          })
-            .frame(maxWidth: .infinity, alignment: .center)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
       }
-      if errorMessage == nil, let refusal = cloudPick.sendRefusal {
-        // Why Send is off, above the composer as the web's label says it.
-        Text(refusal)
-          .font(.caption)
-          .foregroundStyle(ADEColor.warningText)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 4)
+      if errorMessage == nil, let refusal = cloudStartRefusal ?? cloudPick.sendRefusal {
+        VStack(alignment: .leading, spacing: 8) {
+          // Why Send is off, above the composer as the web's label says it.
+          Text(refusal)
+            .font(.caption)
+            .foregroundStyle(ADEColor.warningText)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if cloudStartRefusal != nil, isCloudGitHubHoldActive {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
+              errorMessage = nil
+              errorIsGitHubHold = false
+            }
+          }
+        }
+        .padding(.horizontal, 4)
       }
       if let errorMessage {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.caption)
-            .foregroundStyle(ADEColor.dangerText)
-          Text(errorMessage)
-            .font(.footnote)
-            .fixedSize(horizontal: false, vertical: true)
-            .foregroundStyle(ADEColor.dangerText)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.caption)
+              .foregroundStyle(ADEColor.dangerText)
+            Text(errorMessage)
+              .font(.footnote)
+              .fixedSize(horizontal: false, vertical: true)
+              .foregroundStyle(ADEColor.dangerText)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          if errorIsGitHubHold || isCloudGitHubHoldActive {
+            GitHubAuthRecoveryControls(
+              forCloudLaunch: true,
+              connectAccessibilityIdentifier: "Cloud.ConnectGitHub"
+            ) {
+              self.errorMessage = nil
+              self.errorIsGitHubHold = false
+            }
+          }
         }
         .padding(10)
         .background(ADEColor.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -469,6 +547,7 @@ struct HubInlineComposer: View {
       onDismiss: { composerFocused = true }
     )
     .onChange(of: composerFocused) { _, focused in
+      liveSelection.isFocused = focused
       if focused { withAnimation(hubComposerSpring) { expanded = true } }
     }
     .onChange(of: expanded) { _, nowExpanded in
@@ -485,9 +564,7 @@ struct HubInlineComposer: View {
     // outside still collapses it.
     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
       guard expanded,
-            !modelPickerPresented,
-            !destinationPickerPresented,
-            presentedPicker == nil,
+            !holdsSheet,
             !isDictating else { return }
       // The text view reports a resign in `textViewDidEndEditing`, which can
       // land just after this notification; read focus on the next turn.
@@ -515,16 +592,28 @@ struct HubInlineComposer: View {
       pickCloudModelIfNeeded()
     }
     .onChange(of: cloudFreeDefaultPick) { _, _ in rememberLiveSelection() }
+    // The account's list loaded empty, or its first project arrived.
+    .onChange(of: canStartNewProject) { _, _ in reconcileDestination() }
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
+    .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
       guard mode == .cli else { return }
       launchIssues.removeAll { $0.githubRef != nil }
     }
+    // A start that failed, here or in the layout before this one: its message
+    // comes back to the composer on screen.
+    .onChange(of: liveSelection.failedSubmissionId, initial: true) { _, failed in
+      if failed != nil { takeFailedSubmission() }
+    }
+    // The layout before this one held this destination while its start ran.
+    .onChange(of: liveSelection.isSubmitting) { _, submitting in
+      if !submitting { reconcileDestination() }
+    }
   }
 
   /// Keeps the destination (project, lane, machine, DAEX Cloud computer) and
-  /// an open picker honest as the selection or the account changes.
+  /// an open picker honest as the selection changes.
   private func destinationObservers<Content: View>(_ content: Content) -> some View {
     content
     // A pose change builds this composer again in another layout; these keep
@@ -540,19 +629,40 @@ struct HubInlineComposer: View {
       // Issue links name things on the previous machine (Work's rule).
       launchIssues.removeAll()
     }
-    .onChange(of: destinationPickerPresented) { _, _ in rememberLiveSelection() }
+    .onChange(of: copyFirst) { _, _ in rememberLiveSelection() }
+    .onChange(of: copySheet) { _, _ in rememberLiveSelection() }
+    .onChange(of: placePresented) { _, _ in rememberLiveSelection() }
+    .onChange(of: "\(pickedMachineKey ?? "")|\(pickedProjectId)|\(syncService.rosterRevision)|\(isExpanded)", initial: true) { _, _ in
+      // Built from the whole list, so read once per change, not per keystroke.
+      if isExpanded { placeIcon = pickedEntry?.iconDataUrl ?? pickedProject?.iconDataUrl }
+    }
     .onChange(of: cloudMac) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudSizeId) { _, _ in rememberLiveSelection() }
     .onChange(of: cloudSizePicked) { _, _ in rememberLiveSelection() }
-    .onChange(of: cloudComputerMenuOpen) { _, _ in rememberLiveSelection() }
+    .onChange(of: runOnPresented) { _, _ in rememberLiveSelection() }
+  }
+
+  /// Keeps the destination honest as the account changes. Apart from
+  /// `destinationObservers`: one chain of both is too long for Swift to type-check.
+  private func accountObservers<Content: View>(_ content: Content) -> some View {
+    content
     // Projects/lanes can appear or vanish while the hub sits open (reconnects,
     // roster refreshes) — keep the persisted destination honest against them.
     .onChange(of: syncService.rosterRevision) { _, _ in reconcileDestination() }
     .onChange(of: syncService.projects.map(\.id)) { _, _ in reconcileDestination() }
     .onChange(of: machineFleet.machines) { _, _ in reconcileDestination() }
+    .onChange(of: machineFleet.hasReadPairings) { _, _ in reconcileDestination() }
+    .onChange(of: accountProjects.phase) { _, _ in reconcileDestination() }
+    .onChange(of: syncService.presentedLink.showsLive) { _, live in if live { reconcileDestination() } }
     .onChange(of: accountProjects.removedProjects.map(\.id)) { _, _ in reconcileDestination() }
     // A project added to the account (or read late) is the ADE Cloud pick when there is no primary.
     .onChange(of: accountProjects.liveProjects.map(\.id)) { _, _ in reconcileDestination() }
+    .onChange(of: cloudStore.account?.needsGitHubForFreeCredits) { _, needsGitHub in
+      if needsGitHub != true, errorIsGitHubHold {
+        errorMessage = nil
+        errorIsGitHubHold = false
+      }
+    }
     // No saved pick: the connected computer's own launch defaults fill the model.
     .task(id: "\(syncService.connectionState == .connected)|\(pickedMachineKey ?? "")") { await fillModelFromComputerIfNeeded() }
   }
@@ -563,482 +673,452 @@ struct HubInlineComposer: View {
     }
   }
 
-  // MARK: Combined destination control (Project ▸ Lane)
+  // MARK: The two start pills
 
-  /// The destination capsule. It floats over the list behind the scrim, so it
-  /// sits on the solid kit surface rather than a translucent track. A new
-  /// lane on DAEX Cloud adds the computer as its right part.
-  private var destinationPill: some View {
-    CloudJoinedPill(computer: cloudPick.choice, textSize: 13, pillHeight: 36, growsFrom: .trailing, computerDisabled: busy) {
-      destinationControl
-    }
-  }
-
-  private var destinationControl: some View {
-    Button {
-      // With the keyboard up on a short screen (a Duo held open, landscape)
-      // the room above the control is less than the picker's smallest height,
-      // and a popover there opened its Project section above the top edge.
-      // A sheet holds the same picker then.
-      destinationPickerAsSheet = destinationControlTopY > 0
-        && destinationControlTopY - 64 < Self.destinationPickerMinHeight
-      destinationPickerPresented = true
-    } label: {
-      HStack(spacing: 7) {
-        HubProjectIcon(iconDataUrl: pickedProject?.iconDataUrl, isActive: false, size: 18)
-
-        Text(hubComposerDestinationTitle(
-          projectName: pickedAccountProject?.name ?? pickedProject?.displayName,
-          machineName: pickedAccountCloud ? ADECloudMachine.name : pickedRemoteMachine?.name
-        ))
-          .font(.system(size: 13.5, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-
-        Image(systemName: "chevron.right")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(ADEColor.textMuted)
-
-        laneTag
-
-        Spacer(minLength: 4)
-
-        // Joined with the computer, the pill's one chevron is the computer's.
-        if !joinsCloudComputer {
-          Image(systemName: "chevron.up.chevron.down")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(ADEColor.textMuted)
-        }
-      }
-      .padding(.leading, 12)
-      .padding(.trailing, !joinsCloudComputer ? 12 : 7)
-      .frame(minHeight: !joinsCloudComputer ? 36 : 44)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(CloudPillZonePressStyle(edge: !joinsCloudComputer ? .both : .leading, pillHeight: 36))
-    // Measured directly: the preference this used did not reach this view in
-    // every layout (it read 0 in the Duo's open pose), so the picker fell
-    // back to a fixed height taller than the room above it.
-    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { top in
-      destinationControlTopY = top
-    }
-    // Fixed while a send runs: it switches machines to reach this destination.
-    .disabled(busy)
-    .accessibilityLabel("Destination")
-    .accessibilityValue("\(pickedProject?.displayName ?? "No project"), \(selectedLaneName)")
-    .accessibilityHint("Choose the project and lane for this chat.")
-    .popover(
-      isPresented: Binding(
-        get: { destinationPickerPresented && !destinationPickerAsSheet },
-        set: { destinationPickerPresented = $0 }
+  private var startPills: some View {
+    WorkStartPills(
+      place: .init(
+        project: destinationTitle,
+        iconDataUrl: placeIcon,
+        lane: startsNewProject || pickedProjectId.isEmpty ? nil : selectedLaneName,
+        isNewProject: startsNewProject
       ),
-      attachmentAnchor: .rect(.bounds),
-      arrowEdge: .bottom
-    ) {
-      destinationPicker
-        .frame(width: 320, height: destinationPickerHeight)
-        .presentationCompactAdaptation(.popover)
-    }
-    .sheet(
-      isPresented: Binding(
-        get: { destinationPickerPresented && destinationPickerAsSheet },
-        set: { destinationPickerPresented = $0 }
-      )
-    ) {
-      destinationPicker
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-    .onChange(of: destinationPickerPresented) { _, presented in
-      // Presenting the popover can resign the text field; bring the keyboard
-      // back when it closes so the flow stays continuous.
-      if !presented { composerFocused = true }
-    }
-  }
-
-  @ViewBuilder
-  private var laneTag: some View {
-    if isAutoCreateLane {
-      HStack(spacing: 4) {
-        Image(systemName: "sparkles")
-          .font(.system(size: 10, weight: .semibold))
-        Text("New lane")
-          .font(.system(size: 12.5, weight: .medium))
-          .lineLimit(1)
-      }
-      .foregroundStyle(ADEColor.textSecondary)
-    } else {
-      HStack(spacing: 5) {
-        if let selectedLaneEmoji, !selectedLaneEmoji.isEmpty {
-          Text(selectedLaneEmoji)
-            .font(.system(size: 11))
-        } else {
-          Circle().fill(selectedLaneTint).frame(width: 7, height: 7)
-        }
-        Text(selectedLaneName)
-          .font(.system(size: 12.5, weight: .medium))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-      }
-    }
-  }
-
-  private static let destinationPickerMinHeight: CGFloat = 240
-
-  /// The picker fills the room between the destination control and the top of
-  /// the screen (minus a small margin) so it never overflows and clips a
-  /// project — the two sections then split that height evenly. Falls back to a
-  /// device fraction until the control's position has been measured.
-  private var destinationPickerHeight: CGFloat {
-    let deviceCap = min(UIScreen.main.bounds.height * 0.62, 560)
-    guard destinationControlTopY > 0 else { return min(deviceCap, 320) }
-    let available = destinationControlTopY - 64
-    return max(Self.destinationPickerMinHeight, min(deviceCap, available))
-  }
-
-  private var destinationPicker: some View {
-    VStack(spacing: 0) {
-      sectionLabel("Project")
-      ScrollView {
-        LazyVStack(spacing: 2) {
-          if let entries = composerEntries {
-            // Signed in: each account project once, then its computers.
-            if entries.isEmpty {
-              if machineFleet.composerDestinationMachines.isEmpty && syncService.connectionState != .connected {
-                // No computer and no project yet: point at the one way in.
-                addProjectPickerRow
-              } else {
-                emptyPickerRow("No projects on a connected computer")
-              }
-            }
-            ForEach(entries) { entry in
-              entryRow(entry)
-            }
-          } else {
-            let machines = machineFleet.composerDestinationMachines
-            if !machines.isEmpty {
-              HubComposerMachineHeader(name: syncService.focusedMachineDisplayName)
-            }
-            if syncService.projects.isEmpty {
-              emptyPickerRow("No projects on this computer")
-            } else {
-              ForEach(syncService.projects) { project in
-                projectRow(project)
-              }
-            }
-            ForEach(machines) { machine in
-              HubComposerMachineHeader(name: machine.name)
-              ForEach(machine.projects, id: \.projectId) { project in
-                projectRow(project.asRemoteMachineProjectSummary, machineKey: machine.machineKey)
-              }
-            }
-          }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-      }
-      .frame(maxHeight: .infinity)
-
-      Divider().overlay(ADEKit.rule)
-
-      sectionLabel("Lane")
-      ScrollView {
-        LazyVStack(spacing: 2) {
-          if pickedMachineIsCloud {
-            // A new lane on ADE Cloud gets its own computer, through the account.
-            if let accountCopy = accountCloudCopy {
-              newCloudLaneRow(accountCopy)
-            }
-            // ADE Cloud is one machine: the lanes of each of its computers.
-            ForEach(cloudLaneChoices) { choice in
-              laneRow(choice.lane, copy: choice.copy)
-            }
-          } else {
-            autoCreateLaneRow
-            ForEach(lanesForPickedProject) { lane in
-              laneRow(lane)
-            }
-          }
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 4)
-        .padding(.bottom, 12)
-      }
-      .frame(maxHeight: .infinity)
-    }
-    .frame(maxWidth: 640)
-    .padding(.top, destinationPickerAsSheet ? 12 : 0)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .adeAtmosphericBackground(.sheet)
-  }
-
-  private func sectionLabel(_ text: String) -> some View {
-    Text(text)
-      .font(.subheadline.weight(.semibold))
-      .foregroundStyle(ADEColor.textPrimary)
-      .accessibilityAddTraits(.isHeader)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, 16)
-      .padding(.top, 12)
-      .padding(.bottom, 4)
-  }
-
-  private var addProjectPickerRow: some View {
-    VStack(spacing: 10) {
-      Text("Add a repository to start a chat")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-      Button {
-        destinationPickerPresented = false
-        addProjectPresented = true
-      } label: {
-        Label("Add project", systemImage: "plus")
-          .font(.footnote.weight(.semibold))
-      }
-      .buttonStyle(.borderedProminent)
-      .tint(ADEColor.accent)
-      .accessibilityIdentifier("hub-composer-add-project")
-    }
-    .frame(maxWidth: .infinity)
-    .padding(12)
-  }
-
-  private func emptyPickerRow(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(ADEColor.textSecondary)
-      .multilineTextAlignment(.center)
-      .frame(maxWidth: .infinity)
-      .padding(12)
-  }
-
-  /// The composer's projects when the account lists them: each account
-  /// project once with its live copies (the primary's and every live
-  /// computer's), then the folders that are not on the account. Nil when the
-  /// account does not decide the projects (signed out, an older server).
-  private var composerEntries: [HubComposerProjectEntry]? {
-    guard let resolver = syncService.accountProjectResolver() else { return nil }
-    let account = AccountService.shared
-    let liveById = Dictionary(
-      accountProjects.liveProjects.map { ($0.id, $0) },
-      uniquingKeysWith: { first, _ in first }
+      runOn: pickedMachineIsCloud
+        ? .init(name: "Cloud", symbol: ADECloudMachine.symbol, detail: cloudPick.choice?.label)
+        : .init(
+          name: pickedMachineName,
+          symbol: copyFirst?.candidate.symbol
+            ?? machineSymbol(machineKey: pickedMachineKey ?? syncService.focusedMachineKey, name: pickedMachineName),
+          isLive: copyFirst.map(\.candidate.isLive) ?? (pickedMachineKey != nil || syncService.presentedLink.showsLive)
+        ),
+      // Fixed while a send runs: it switches machines to reach this destination.
+      disabled: isSending,
+      onPlace: { placePresented = true },
+      onRunOn: { runOnPresented = true }
     )
-    var copies: [(copy: HubComposerCopy, accountProject: AccountProject?)] = []
-    func add(_ copy: HubComposerCopy) {
-      let id = syncService.accountProjectId(forCheckout: copy.project, onMachine: copy.machineKey, resolver: resolver)
-      // A folder of a project removed from ADE: the Hub hides its card, so
-      // the picker does not offer it either (`removedFromAccount`).
-      if let id, resolver.removedIds.contains(id) { return }
-      copies.append((copy, id.flatMap { liveById[$0] }))
-    }
-    let primaryName = syncService.focusedMachineDisplayName
-    let primaryAccountKey = account.machine(forFleetKey: syncService.focusedMachineKey)?.machineKey
-    let primaryIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
-    // An unreachable primary can't take a chat: only the other machines and
-    // ADE Cloud are offered until it is back.
-    for project in syncService.connectionState == .connected ? syncService.projects : [] {
-      add(HubComposerCopy(
-        machineKey: nil, machineName: primaryName, accountMachineKey: primaryAccountKey,
-        project: project, isCloud: primaryIsCloud
-      ))
-    }
-    for machine in machineFleet.composerDestinationMachines {
-      let accountKey = account.machine(forFleetKey: machine.machineKey)?.machineKey
-      let isCloud = syncService.isCloudFleetKey(machine.machineKey)
-      for rosterProject in machine.projects {
-        add(HubComposerCopy(
-          machineKey: machine.machineKey,
-          machineName: isCloud ? ADECloudMachine.name : machine.name,
-          accountMachineKey: accountKey,
-          project: rosterProject.asRemoteMachineProjectSummary,
-          isCloud: isCloud
-        ))
+  }
+
+  private var destinationTitle: String? {
+    if startsNewProject { return hubNewProjectTitle }
+    return pickedAccountProject?.shownName ?? pickedProjectName
+  }
+
+  private var pickedProjectName: String? {
+    if let pickedProject { return pickedProject.displayName }
+    guard let kept = liveSelection.keptPick, kept.projectId == pickedProjectId else { return nil }
+    return kept.projectName
+  }
+
+  private var pickedMachineName: String {
+    copyFirst?.candidate.name ?? pickedRemoteMachine?.name ?? syncService.focusedMachineDisplayName
+  }
+
+  // MARK: Project and lane
+
+  private var placeSheet: some View {
+    let entries = startsNewProject ? [] : composerEntries
+    return WorkStartPlaceSheet(
+      projects: entries.map { entry in
+        WorkStartPlaceProject(
+          id: entry.id, name: entry.name, iconDataUrl: entry.iconDataUrl,
+          isSelected: isPicked(entry)
+        )
+      },
+      lanes: placeLanes,
+      startsNewProject: startsNewProject,
+      onPickProject: { id in
+        guard let entry = entries.first(where: { $0.id == id }), let copy = hubComposerDefaultCopy(entry) else { return }
+        pick(copy)
+      },
+      onPickLane: pickLane,
+      onOpenProject: {
+        addProjectAfterPlace = true
+        placePresented = false
+      }
+    )
+  }
+
+  /// Where in the picked project the chat can start.
+  private var placeLanes: [WorkStartPlaceLane] {
+    guard !startsNewProject, !pickedProjectId.isEmpty else { return [] }
+    guard pickedMachineIsCloud else {
+      return [.new(isSelected: isAutoCreateLane)] + lanesForPickedProject.map { lane in
+        .existing(lane.asLaneSummary(), isSelected: lane.id == selectedLaneId)
       }
     }
-    // ADE Cloud is in every "Run on" list: each project on the account can
-    // start there, through the account server, linked computer or not.
-    if account.isSignedIn {
-      for project in accountProjects.liveProjects {
-        copies.append((HubComposerCopy(
-          machineKey: ADECloudMachine.id,
-          machineName: ADECloudMachine.name,
-          accountMachineKey: nil,
-          project: hubAccountCloudSummary(project),
-          isCloud: true
-        ), project))
-      }
+    // A new lane on DAEX Cloud gets its own computer, through the account.
+    // DAEX Cloud is one machine: the lanes of each of its computers follow.
+    let new: [WorkStartPlaceLane] = accountCloudCopy == nil ? [] : [.new(isSelected: pickedAccountCloud && isAutoCreateLane)]
+    return new + cloudLaneChoices.map { choice in
+      .existing(
+        choice.lane.asLaneSummary(), id: choice.id,
+        isSelected: choice.lane.id == selectedLaneId && (choice.copy.map(isPicked) ?? true)
+      )
     }
-    return hubComposerProjectEntries(copies)
+  }
+
+  /// A pick by the person: a connection still in progress no longer decides
+  /// the destination.
+  private func noteDestinationPick() {
+    destinationSelectionGeneration &+= 1
+    connectingMachineKey = nil
+    unreachableMachineKey = nil
+  }
+
+  /// Where the person put the box, for as long as they do not move it: it comes
+  /// back here after its computer was away, and after the app was quit.
+  func keepPick() {
+    guard copyFirst == nil, !pickedProjectId.isEmpty else { return }
+    liveSelection.movedToCloud = false
+    saveLastDestination(projectId: pickedProjectId, laneId: selectedLaneId)
+  }
+
+  private func pickLane(_ id: String) {
+    noteDestinationPick()
+    defer { keepPick() }
+    if id == workAutoCreateLaneSentinelId {
+      if pickedMachineIsCloud, let accountCloudCopy { move(to: accountCloudCopy) }
+      selectedLaneId = workAutoCreateLaneSentinelId
+    } else if pickedMachineIsCloud {
+      guard let choice = cloudLaneChoices.first(where: { $0.id == id }) else { return }
+      if let copy = choice.copy { move(to: copy) }
+      selectedLaneId = choice.lane.id
+    } else {
+      selectedLaneId = id
+    }
+  }
+
+  private var composerEntries: [HubComposerProjectEntry] {
+    hubComposerEntries(syncService: syncService, fleet: machineFleet, isPicked: isPicked)
+  }
+
+  private var pickedEntry: HubComposerProjectEntry? {
+    composerEntries.first(where: isPicked)
+  }
+
+  private func isPicked(_ entry: HubComposerProjectEntry) -> Bool {
+    if let copyFirst { return entry.accountProjectId == copyFirst.project.id }
+    return entry.copies.contains(where: isPicked)
   }
 
   private func isPicked(_ copy: HubComposerCopy) -> Bool {
-    copy.project.id == pickedProjectId && copy.machineKey == pickedMachineKey
+    copyFirst == nil && copy.project.id == pickedProjectId && copy.machineKey == pickedMachineKey
   }
 
   /// The account project of the current pick (one lookup, not the list).
   private var pickedAccountProject: AccountProject? {
+    if let copyFirst { return copyFirst.project }
     if pickedAccountCloud { return accountCloudProject }
     return pickedProject.flatMap { syncService.accountProject(forCheckout: $0, onMachine: pickedMachineKey) }
   }
 
-  private func pick(_ copy: HubComposerCopy) {
+  private func move(to copy: HubComposerCopy) {
     guard !isPicked(copy) else { return }
+    copyFirst = nil
     pickedMachineKey = copy.machineKey
     pickedProjectId = copy.project.id
+  }
+
+  /// `keepsNewLane`: another computer of the same project, where "New lane"
+  /// means the same thing.
+  private func pick(_ picked: HubComposerCopy, keepsNewLane: Bool = false) {
+    noteDestinationPick()
+    defer { keepPick() }
+    var copy = picked
+    // DAEX Cloud as the computer means a new lane there. Its one row can
+    // stand for a linked cloud computer, which only has its own lane.
+    if picked.isCloud, let accountCopy = composerEntries
+      .first(where: { $0.copies.contains(picked) })?
+      .copies.first(where: { $0.machineKey == ADECloudMachine.id }) {
+      copy = accountCopy
+    }
+    guard !isPicked(copy) else {
+      if pickedAccountCloud { selectedLaneId = workAutoCreateLaneSentinelId }
+      return
+    }
+    let newLane = keepsNewLane && isAutoCreateLane
+    move(to: copy)
     // Switching projects resets only that project's lane selection.
-    selectedLaneId = defaultLaneId(forProjectId: copy.project.id)
+    selectedLaneId = newLane ? workAutoCreateLaneSentinelId : defaultLaneId(forProjectId: copy.project.id)
   }
 
-  /// Keep the same columns when the selection moves or a second line appears.
-  private func destinationLabel<Icon: View>(
-    _ title: String, selected: Bool, machine: String? = nil, branch: String? = nil,
-    @ViewBuilder icon: () -> Icon
-  ) -> some View {
-    HStack(spacing: 9) {
-      icon().frame(width: 22, height: 22)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(title)
-          .font(.subheadline.weight(selected ? .semibold : .regular))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-        if let machine {
-          Text(machine)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-        }
-        if let branch, !branch.isEmpty {
-          HStack(spacing: 4) {
-            Image(systemName: "arrow.branch")
-              .font(.system(size: 10, weight: .medium))
-            Text(branch)
-              .font(.adeMono(11.5))
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
-          .foregroundStyle(ADEColor.textSecondary)
-        }
+  // MARK: Run on
+
+  /// DAEX Cloud, then the project's copy on each computer: the connected ones
+  /// and the ones a tap connects.
+  private var runOnRows: [WorkRunOnRow] {
+    if startsNewProject { return [cloudRunOnRow(isOffered: true)] }
+    guard let entry = pickedEntry else { return [] }
+    let copies = hubComposerDestinationCopies(entry.copies, isPicked: isPicked)
+    let computers = copies.filter { !$0.isCloud }
+    let offline = offlineMachines(of: entry)
+    return [cloudRunOnRow(isOffered: copies.contains(where: \.isCloud))]
+      + computers.map { copy in
+        WorkRunOnRow(
+          id: copy.id,
+          name: copy.machineName,
+          symbol: machineSymbol(machineKey: copy.machineKey ?? syncService.focusedMachineKey, name: copy.machineName),
+          detail: hubComposerFolderLabel(copy, among: computers) ?? "Connected",
+          isSelected: isPicked(copy)
+        )
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      Image(systemName: "checkmark")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.accentText)
-        .frame(width: 18)
-        .opacity(selected ? 1 : 0)
-        .accessibilityHidden(!selected)
+      + offline.map { machine in
+        WorkRunOnRow(
+          id: machine.machineKey,
+          name: machine.name,
+          symbol: machineSymbol(machineKey: machine.machineKey, name: machine.name),
+          detail: connectingMachineKey == machine.machineKey
+            ? "Connecting\u{2026}"
+            : unreachableMachineKey == machine.machineKey ? "Can\u{2019}t reach it right now" : "Not connected. Tap to connect.",
+          isDisabled: connectingMachineKey != nil,
+          warns: unreachableMachineKey == machine.machineKey,
+          staysOpen: true
+        )
+      }
+      + workCopyFirstRows(
+        copyFirstMachines(of: entry),
+        beside: computers.map(\.machineName) + offline.map(\.name),
+        pickedId: copyFirst?.candidate.id
+      )
+  }
+
+  /// The computers a copy of the project can go to first.
+  private func copyFirstMachines(of entry: HubComposerProjectEntry) -> [StartOnCandidate] {
+    guard let project = accountProjects.liveProjects.first(where: { $0.id == entry.accountProjectId }) else { return [] }
+    let listed = entry.copies.compactMap { $0.machineKey ?? syncService.focusedMachineKey }
+      + offlineMachines(of: entry).map(\.machineKey)
+    return workCopyFirstMachines(for: project, syncService: syncService, listed: Set(listed))
+  }
+
+  private func cloudRunOnRow(isOffered: Bool) -> WorkRunOnRow {
+    let refusal = isOffered ? cloudStore.startRefusal(pickedAccountCloud ? cloudPick.startSize : .unknown) : nil
+    let detail: String? = if !isOffered {
+      AccountService.shared.showsSignedIn ? "This project is only on your computer." : "Sign in to use \(Brand.cloudName)."
+    } else if let refusal {
+      refusal
+    } else if !pickedMachineIsCloud {
+      "A new lane on its own computer"
+    } else {
+      // A new lane reads its computer's size; a lane there has its own.
+      isAutoCreateLane ? nil : "In \(selectedLaneName)"
     }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 7)
-    .frame(minHeight: 44)
-    .background(
-      selected ? ADEColor.accent.opacity(0.09) : Color.clear,
-      in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+    return WorkRunOnRow(
+      id: ADECloudMachine.id, name: ADECloudMachine.name, symbol: ADECloudMachine.symbol,
+      detail: detail, isCloud: true, isSelected: pickedMachineIsCloud, isDisabled: !isOffered, warns: refusal != nil,
+      staysOpen: true
     )
-    .contentShape(Rectangle())
   }
 
-  /// One project, named by the account; when chosen and on more than one
-  /// computer, its computers follow as chips (project first, then Start on).
-  @ViewBuilder
-  private func entryRow(_ entry: HubComposerProjectEntry) -> some View {
-    let isSelected = entry.copies.contains(where: isPicked)
-    let destinations = hubComposerDestinationCopies(entry.copies, isPicked: isPicked)
-    Button {
-      guard !isSelected else { return }
-      let last = entry.accountProjectId.flatMap { StartOnMemory.lastMachine(for: $0) }
-      let mains = entry.accountProjectId.flatMap { id in
-        accountProjects.liveProjects.first { $0.id == id }?.copies.filter(\.isMain)
-      } ?? []
-      if let copy = hubComposerDefaultCopy(entry, lastAccountMachineKey: last, mainCopies: mains) { pick(copy) }
-    } label: {
-      let only = destinations.count == 1 ? destinations.first : nil
-      let machine = only?.machineKey == nil ? nil : only?.machineName
-      destinationLabel(entry.name, selected: isSelected, machine: machine) {
-        HubProjectIcon(iconDataUrl: entry.iconDataUrl, isActive: isSelected)
-      }
-    }
-    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
-    .accessibilityAddTraits(isSelected ? .isSelected : [])
-    if isSelected, destinations.count > 1 {
-      HubComposerStartOnChips(copies: destinations, isSelected: isPicked, onPick: pick)
-    }
-  }
-
-  /// `machineKey`: the project's machine when it is not the primary one.
-  private func projectRow(_ project: MobileProjectSummary, machineKey: String? = nil) -> some View {
-    let isSelected = project.id == pickedProjectId && machineKey == pickedMachineKey
-    return Button {
-      guard !isSelected else { return }
-      pickedMachineKey = machineKey
-      pickedProjectId = project.id
-      // Switching projects resets only that project's lane selection.
-      selectedLaneId = defaultLaneId(forProjectId: project.id)
-    } label: {
-      destinationLabel(project.displayName, selected: isSelected) {
-        HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: isSelected)
-      }
-    }
-    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
-    .accessibilityAddTraits(isSelected ? .isSelected : [])
-  }
-
-  private var newLaneIcon: some View {
-    Image(systemName: "sparkles")
-      .font(.system(size: 14, weight: .medium))
-      .foregroundStyle(ADEColor.textSecondary)
-  }
-
-  private func newCloudLaneRow(_ copy: HubComposerCopy) -> some View {
-    let selected = pickedAccountCloud && isAutoCreateLane
-    return Button {
-      if !isPicked(copy) {
-        pickedMachineKey = copy.machineKey
-        pickedProjectId = copy.project.id
-      }
-      selectedLaneId = workAutoCreateLaneSentinelId
-      destinationPickerPresented = false
-    } label: {
-      destinationLabel("New lane on \(Brand.cloudName)", selected: selected) { newLaneIcon }
-    }
-    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
-    .accessibilityAddTraits(selected ? .isSelected : [])
-  }
-
-  private var autoCreateLaneRow: some View {
-    Button {
-      selectedLaneId = workAutoCreateLaneSentinelId
-      destinationPickerPresented = false
-    } label: {
-      destinationLabel("New lane", selected: isAutoCreateLane) { newLaneIcon }
-    }
-    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
-    .accessibilityAddTraits(isAutoCreateLane ? .isSelected : [])
-  }
-
-  /// `copy`: the ADE Cloud computer the lane is on, picked with the lane.
-  private func laneRow(_ lane: RemoteRosterLane, copy: HubComposerCopy? = nil) -> some View {
-    let isSelected = lane.id == selectedLaneId && (copy.map(isPicked) ?? true)
-    let tint = LaneColorPalette.displayColor(forHex: lane.color)
-    let branch = normalizedPrBranchName(lane.branchRef)
-    return Button {
-      if let copy, !isPicked(copy) {
-        pickedMachineKey = copy.machineKey
-        pickedProjectId = copy.project.id
-      }
-      selectedLaneId = lane.id
-      destinationPickerPresented = false
-    } label: {
-      destinationLabel(lane.displayName, selected: isSelected, branch: branch) {
-        if let emoji = lane.emoji, !emoji.isEmpty {
-          Text(emoji).font(.system(size: 15))
-        } else {
-          Circle().fill(tint).frame(width: 9, height: 9)
+  /// The person's own computers that hold the project and are not connected.
+  private func offlineMachines(of entry: HubComposerProjectEntry) -> [MachineFleet.Machine] {
+    guard entry.accountProjectId != nil, let resolver = syncService.accountProjectResolver() else { return [] }
+    return machineFleet.machines.filter { machine in
+      machine.state != .live && machine.machineKey != syncService.focusedMachineKey
+        && !syncService.isCloudFleetKey(machine.machineKey)
+        && machine.projects.contains { project in
+          syncService.accountProjectId(
+            forCheckout: project.asRemoteMachineProjectSummary, onMachine: machine.machineKey, resolver: resolver
+          ) == entry.accountProjectId
         }
+    }
+  }
+
+  private func pickRunOn(_ row: WorkRunOnRow) {
+    guard let entry = pickedEntry else { return }
+    noteDestinationPick()
+    if row.isCloud {
+      if let copy = entry.copies.first(where: \.isCloud) { pick(copy) }
+    } else if let copy = entry.copies.first(where: { $0.id == row.id }) {
+      pick(copy, keepsNewLane: true)
+    } else if let project = accountProjects.liveProjects.first(where: { $0.id == entry.accountProjectId }),
+              let candidate = copyFirstMachines(of: entry).first(where: { workCopyFirstRowId($0) == row.id }) {
+      pickCopyFirst(candidate, of: project)
+    } else {
+      connect(machineKey: row.id, projectEntryId: entry.id)
+    }
+  }
+
+  /// A computer without the project: a new lane there, once Send copied the
+  /// project to it.
+  private func pickCopyFirst(_ candidate: StartOnCandidate, of project: AccountProject) {
+    copyFirst = WorkCopyFirstPick(
+      project: project, candidate: candidate, accountUserId: accountProjects.activeUserId
+    )
+    pickedMachineKey = candidate.fleetKey ?? candidate.accountMachineKey
+    pickedProjectId = project.id
+    selectedLaneId = workAutoCreateLaneSentinelId
+  }
+
+  /// The project is on the picked computer: waits (bounded) until that
+  /// computer lists the folder, then sends to it. A changed account, project
+  /// or pick sends nothing, and the message stays in the box.
+  private func copyIsReady(_ pick: WorkCopyFirstPick, folder: MobileProjectSummary, phoneKey: String) {
+    // A pose change built the composer again: its own sheet finds the folder.
+    guard liveSelection.layoutId == layoutId else { return }
+    copySheet = nil
+    let generation = destinationSelectionGeneration
+    @MainActor func isCurrent() -> Bool {
+      copyFirst == pick && pick.isCurrent && generation == destinationSelectionGeneration
+        && liveSelection.layoutId == layoutId && !liveSelection.isSubmitting
+    }
+    errorMessage = nil
+    busy = true
+    Task { @MainActor in
+      let root = syncNormalizedProjectRootScope(folder.rootPath)
+      @MainActor func listedId() -> String? {
+        func matches(_ id: String, _ path: String?) -> Bool {
+          id == folder.id || (root != nil && syncNormalizedProjectRootScope(path) == root)
+        }
+        if phoneKey == syncService.focusedMachineKey {
+          return syncService.projects.first { matches($0.id, $0.rootPath) }?.id
+        }
+        return machineFleet.machine(for: phoneKey)?.projects.first { matches($0.projectId, $0.rootPath) }?.projectId
+      }
+      let deadline = Date().addingTimeInterval(20)
+      while isCurrent(), listedId() == nil, Date() < deadline {
+        try? await Task.sleep(for: .milliseconds(400))
+      }
+      busy = false
+      guard isCurrent() else {
+        errorMessage = "The project or the computer changed, so nothing was sent. Pick a computer, then send again."
+        return
+      }
+      guard let projectId = listedId() else {
+        errorMessage = "\(pick.candidate.name) has the project, but it does not list it yet. Send again in a moment."
+        return
+      }
+      copyFirst = nil
+      pickedMachineKey = phoneKey == syncService.focusedMachineKey ? nil : phoneKey
+      pickedProjectId = projectId
+      selectedLaneId = workAutoCreateLaneSentinelId
+      keepPick()
+      guard canSend else {
+        errorMessage = "The project is copied. Check where the chat starts, then send your message."
+        return
+      }
+      dispatch()
+    }
+  }
+
+  /// Connects a computer of the Run on sheet, then picks the project there.
+  private func connect(machineKey: String, projectEntryId: String) {
+    guard connectingMachineKey == nil else { return }
+    noteDestinationPick()
+    let generation = destinationSelectionGeneration
+    connectingMachineKey = machineKey
+    Task { @MainActor in
+      let live = await machineFleet.connect(machineKey: machineKey)
+      // Another project, lane or computer was picked meanwhile, or the message
+      // was sent: that choice stays.
+      guard generation == destinationSelectionGeneration else { return }
+      connectingMachineKey = nil
+      guard let entry = pickedEntry, entry.id == projectEntryId else { return }
+      if live, let copy = entry.copies.first(where: { $0.machineKey == machineKey }) {
+        pick(copy, keepsNewLane: true)
+      } else {
+        unreachableMachineKey = machineKey
       }
     }
-    .buttonStyle(ADEKitRowButtonStyle(shape: .sidebar))
-    .accessibilityAddTraits(isSelected ? .isSelected : [])
+  }
+
+  // MARK: Chat, CLI, shell, import
+
+  private var startModeMenu: WorkStartModeMenu {
+    WorkStartModeMenu(
+      mode: sessionMode,
+      disabled: isSending,
+      onSelect: { mode in
+        sessionMode = mode
+        WorkNewSessionModePreferences.save(mode, projectId: pickedProjectId)
+      },
+      shell: .init(
+        blocked: pickedAccountCloud ? "Pick a computer first" : isAutoCreateLane || selectedLaneId.isEmpty ? "Pick a lane first" : nil,
+        action: { startOnPickedComputer(startShell) }
+      ),
+      importSession: .init(
+        blocked: pickedMachineIsCloud || copyFirst != nil || pickedProjectId.isEmpty ? "Pick a computer first" : nil,
+        action: { startOnPickedComputer(openImport) }
+      )
+    )
+  }
+
+  /// Runs `start` with the picked project on the primary machine.
+  private func startOnPickedComputer(_ start: @escaping (MobileProjectSummary) async -> Void) {
+    guard !isSending else { return }
+    noteDestinationPick()
+    errorMessage = nil
+    holdsDestination = true
+    busy = true
+    Task { @MainActor in
+      defer {
+        holdsDestination = false
+        busy = false
+      }
+      if let key = pickedMachineKey, key != syncService.focusedMachineKey {
+        guard await focusPickedMachine(key) else { return }
+        busy = true
+      }
+      guard let project = pickedProject else { return }
+      await start(project)
+    }
+  }
+
+  private func startShell(in project: MobileProjectSummary) async {
+    let laneName = selectedLaneName
+    do {
+      let result = try await syncService.startShellSession(
+        laneId: selectedLaneId,
+        targetProjectId: project.id,
+        targetProjectRootPath: project.rootPath
+      )
+      saveLastDestination(projectId: project.id, laneId: selectedLaneId)
+      ADEHaptics.success()
+      collapse()
+      onCreated(HubCreatedChat(
+        projectId: project.id, projectRootPath: project.rootPath, projectName: project.displayName,
+        laneName: laneName, sessionId: result.sessionId, isCli: true, provider: "shell"
+      ))
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  /// The import browser reads the active project, so the picked one becomes it.
+  private func openImport(in project: MobileProjectSummary) async {
+    await syncService.openProjectForHubChat(project)
+    // The computer can name the project by another id once it is open: its
+    // folder says it is the same one.
+    let root = syncNormalizedProjectRootScope(project.rootPath)
+    if let active = syncService.activeProject,
+       active.id == project.id || (root != nil && syncNormalizedProjectRootScope(active.rootPath) == root) {
+      pickedProjectId = active.id
+      keepPick()
+    }
+    let lanes = lanesForPickedProject.map { $0.asLaneSummary() }
+    guard syncService.activeProjectId == pickedProjectId,
+          let lane = lanes.first(where: { $0.id == selectedLaneId }) ?? workNewChatPrimaryLane(lanes) else {
+      errorMessage = "Can\u{2019}t open \(project.displayName) right now."
+      return
+    }
+    importTarget = HubImportTarget(project: project, lane: lane, lanes: lanes)
+  }
+
+  private func finishImport(_ target: HubImportTarget, sessionId: String, laneId: String, isCli: Bool, provider: String?) {
+    // Imported on another computer: the toast opens it through that one.
+    let remote = workParseRemoteLaneId(laneId)
+    let repo = remote.flatMap { syncService.remoteLaneRepo(machineKey: $0.machineKey) }
+    let id = remote?.laneId ?? laneId
+    let laneName = (repo?.lanes.first { $0.id == id }?.displayName) ?? target.lanes.first { $0.id == id }?.displayName
+    importTarget = nil
+    collapse()
+    onCreated(HubCreatedChat(
+      projectId: repo?.projectId ?? target.project.id,
+      projectRootPath: repo?.rootPath ?? target.project.rootPath,
+      projectName: target.project.displayName,
+      laneName: laneName ?? target.lane.displayName,
+      sessionId: sessionId, isCli: isCli, provider: provider, machineKey: remote?.machineKey
+    ))
   }
 
   // MARK: Composer card
@@ -1074,26 +1154,24 @@ struct HubInlineComposer: View {
         }
       },
       field: {
-        WorkPlainComposerTextView(
-          text: $draft,
-          isFocused: Binding(
-            get: { composerFocused },
-            set: { composerFocused = $0 }
-          ),
-          measuredHeight: $composerTextHeight,
-          placeholder: "Type to vibecode…",
-          acceptsPastedImages: attachmentsAvailable,
-          onPasteImages: { images in
-            workChatInputPasteImages(images, into: $attachments)
-          }
-        )
-        .frame(height: composerTextHeight)
-        .frame(
-          height: collapsed
-            ? min(composerTextHeight, workComposerFoldedFieldHeight(lineHeight: workComposerBodyFont().lineHeight))
-            : composerTextHeight,
-          alignment: .top
-        )
+        // Its own height, cut to one whole line while folded, so folding a
+        // long draft does not lay the text out again.
+        WorkComposerFoldedFieldLayout(collapsed: collapsed) {
+          WorkPlainComposerTextView(
+            text: $draft,
+            isFocused: Binding(
+              get: { composerFocused },
+              set: { composerFocused = $0 }
+            ),
+            placeholder: startsNewProject
+              ? "What do you want to build?"
+              : pickedProjectName.map { "Ask anything about \($0)\u{2026}" } ?? "Ask anything\u{2026}",
+            acceptsPastedImages: attachmentsAvailable,
+            onPasteImages: { images in
+              workChatInputPasteImages(images, into: $attachments, reserved: liveSelection.reservedAttachmentCount)
+            }
+          )
+        }
         .clipped()
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(minHeight: 44)
@@ -1103,13 +1181,13 @@ struct HubInlineComposer: View {
           presentedPicker: $presentedPicker,
           draft: $draft,
           attachments: $attachments,
-          canCompose: !busy,
+          canCompose: !isSending,
           attachmentsAvailable: attachmentsAvailable,
           onDictate: { dictationCoordinator.requestStart() },
           draftsAvailable: syncService.canInvokeRemoteAction("chat.listDrafts"),
           scheduleAvailable: syncService.canInvokeRemoteAction("chat.createDraft"),
           scope: WorkDraftScope(
-            projectId: pickedProjectId.isEmpty ? nil : pickedProjectId
+            projectId: pickedProjectId.isEmpty || startsNewProject ? nil : pickedProjectId
           ),
           provider: provider,
           modelId: modelId,
@@ -1146,7 +1224,8 @@ struct HubInlineComposer: View {
           modeLabel: workRuntimeModeLabel(provider: provider, mode: runtimeMode, surface: sessionMode.runtimeModeSurface),
           fastModeEnabled: codexFastMode,
           onOpenModelPicker: { modelPickerPresented = true },
-          onSelectMode: { runtimeMode = $0 }
+          onSelectMode: { runtimeMode = $0 },
+          startMode: startModeMenu
         )
         .layoutPriority(-1)
 
@@ -1163,8 +1242,8 @@ struct HubInlineComposer: View {
 
         if !isDictating {
           ADEComposerSendButton(
-            enabled: canSend && !busy,
-            sending: busy,
+            enabled: canSend && !isSending,
+            sending: isSending,
             accessibilityLabelText: "Start chat",
             disabledAccessibilityLabel: "Enter a message to start"
           ) {
@@ -1179,6 +1258,7 @@ struct HubInlineComposer: View {
 
   @MainActor
   private func onAppearSetup() {
+    liveSelection.layoutId = layoutId
     if runtimeMode.isEmpty {
       runtimeMode = workDefaultRuntimeMode(provider: provider)
     }
@@ -1187,6 +1267,9 @@ struct HubInlineComposer: View {
     // send ended with it, unsent. Ask again here with the same message.
     if let question = resumedFreeModelsQuestion {
       resumedFreeModelsQuestion = nil
+      // That layout's send can still end: it no longer owns this message.
+      liveSelection.discardSubmission()
+      errorMessage = nil
       draft = question.text
       attachments = question.attachments
       launchIssues = question.issues
@@ -1196,11 +1279,10 @@ struct HubInlineComposer: View {
 
   @MainActor
   private func dispatch() {
-    let outgoingAttachments = workChatInputReadyAttachments(attachments)
-    guard canSend else {
-      // A tap during a switch is refused (`busy`) and must not release the
-      // hold; the re-entry after a switch that cannot send does release it.
-      if !busy { holdsDestination = false }
+    guard canSend else { return }
+    // The copy is confirmed first; the message stays here until it is there.
+    if let copyFirst {
+      copySheet = copyFirst
       return
     }
     // A folder of a project removed from ADE while the composer was open.
@@ -1209,19 +1291,46 @@ struct HubInlineComposer: View {
       reconcileDestination()
       return
     }
-    // Another machine's project: make that machine primary first, before the
-    // draft is cleared, then send as usual.
+    noteDestinationPick()
+    // The shared store holds the message, on disk too, until the start is
+    // accepted. A pose change can build this composer again meanwhile, and a
+    // failure gives the message to whichever composer is on screen then.
+    let submissionId = liveSelection.begin(
+      owner: layoutId,
+      text: draft,
+      attachments: attachments,
+      issues: launchIssues,
+      hostedRequestId: startsNewProject ? HubNewProjectRequest.id(forPrompt: draft) : nil,
+      checkoutMode: sendsFirstProjectMessage ? "primary" : nil
+    )
+    collapse()
+    draft = ""
+    attachments.removeAll()
+    launchIssues.removeAll()
+    // Another machine's project: make that machine primary first, then start.
     if let key = pickedMachineKey, key != syncService.focusedMachineKey, !pickedAccountCloud {
       holdsDestination = true
-      // Set before the task runs, so a second tap cannot start a second switch.
       busy = true
       Task {
         guard await focusPickedMachine(key) else {
           holdsDestination = false
+          liveSelection.fail(submissionId, message: errorMessage)
           return
         }
-        dispatch()
+        launch(submissionId)
       }
+      return
+    }
+    launch(submissionId)
+  }
+
+  /// Starts the held message on the picked destination, whose computer is the
+  /// primary one by now.
+  @MainActor
+  private func launch(_ submissionId: UUID) {
+    // Gone after a sign-out: nothing starts for the next account.
+    guard let submission = liveSelection.submission(submissionId) else {
+      holdsDestination = false
       return
     }
     // The computer this send starts on, saved as the project's next default
@@ -1230,25 +1339,32 @@ struct HubInlineComposer: View {
       AccountService.shared.machine(forFleetKey: pickedMachineKey ?? syncService.focusedMachineKey)
         .map { (machine: $0.machineKey, project: project.id) }
     }
-    let restoredDraft = draft
-    let restoredAttachments = attachments
-    let outgoingIssues = launchIssues
-    collapse()
-    draft = ""
-    attachments.removeAll()
-    launchIssues.removeAll()
-    // Drop the persisted draft synchronously — the collapse must not race the
-    // 400ms autosave debounce and leave the just-sent text behind.
-    WorkComposerDraftStore.clear(WorkComposerDraftStore.hubNewChatKey)
     Task {
-      let started = await submit(opener: restoredDraft, attachments: outgoingAttachments, issues: outgoingIssues)
+      let started = await submit(submission)
       holdsDestination = false
-      if started, let remembered { StartOnMemory.remember(remembered.machine, for: remembered.project) }
-      if !started {
-        draft = restoredDraft
-        attachments = restoredAttachments
-        launchIssues = outgoingIssues
+      if started {
+        if let remembered { StartOnMemory.remember(remembered.machine, for: remembered.project) }
+        liveSelection.accept(submissionId)
+      } else {
+        liveSelection.fail(submissionId, message: errorMessage, isGitHubHold: errorIsGitHubHold)
       }
+    }
+  }
+
+  /// Puts a message that did not start back in this composer, before anything
+  /// the person typed after it, with the reason.
+  @MainActor
+  private func takeFailedSubmission() {
+    guard let (failed, restored) = liveSelection.takeFailed(
+      before: .init(text: draft, attachments: attachments)
+    ) else { return }
+    draft = restored.text
+    attachments = restored.attachments
+    launchIssues = failed.issues + launchIssues.filter { issue in !failed.issues.contains { $0.id == issue.id } }
+    let limit = workChatInputLimitMessage(restored.attachments)
+    if failed.failure?.message != nil || limit != nil {
+      errorMessage = [failed.failure?.message, limit].compactMap { $0 }.joined(separator: " ")
+      errorIsGitHubHold = failed.failure?.isGitHubHold ?? false
     }
   }
 
@@ -1265,6 +1381,7 @@ struct HubInlineComposer: View {
     let laneId = selectedLaneId
     busy = true
     errorMessage = nil
+    errorIsGitHubHold = false
     onMachineSwitch(true)
     defer { onMachineSwitch(false) }
     let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userMessage)
@@ -1289,6 +1406,7 @@ struct HubInlineComposer: View {
     pickedMachineKey = nil
     pickedProjectId = project.id
     selectedLaneId = laneId
+    keepPick()
     return true
   }
 
@@ -1389,8 +1507,15 @@ struct HubInlineComposer: View {
   /// account project's id.
   var pickedAccountCloud: Bool { pickedMachineKey == ADECloudMachine.id }
 
-  /// A new DAEX Cloud lane: the computer joins the destination pill.
-  private var joinsCloudComputer: Bool { pickedAccountCloud && isAutoCreateLane }
+  /// Upfront DAEX Cloud start refusal when DAEX Cloud is selected (e.g. free credits held for GitHub).
+  private var cloudStartRefusal: String? {
+    pickedAccountCloud ? cloudStore.startRefusal(cloudPick.startSize) : nil
+  }
+
+  /// True when DAEX Cloud is selected and blocked by the free-credits GitHub hold.
+  var isCloudGitHubHoldActive: Bool {
+    pickedAccountCloud && cloudStore.isBlockedByFreeCreditsGitHubHold(cloudPick.startSize)
+  }
 
   /// What DAEX Cloud's pick means for this start (`NewChatCloudPick`).
   var cloudPick: NewChatCloudPick {
@@ -1402,15 +1527,37 @@ struct HubInlineComposer: View {
       mac: $cloudMac,
       sizeId: $cloudSizeId,
       sizePicked: $cloudSizePicked,
-      menuOpen: $cloudComputerMenuOpen,
       cloudStore: cloudStore,
       cloudLaunches: cloudLaunches
     )
   }
 
+  /// The first message makes a new private project and starts it on DAEX Cloud.
+  var startsNewProject: Bool { pickedAccountCloud && pickedProjectId == hubNewProjectId }
+
+  /// The message starts a new project's main checkout: either this send makes
+  /// the project, or an earlier send confirmed creating this exact project and
+  /// its launch failed before starting.
+  private var sendsFirstProjectMessage: Bool {
+    if startsNewProject { return true }
+    return pickedAccountCloud && isAutoCreateLane
+      && HubNewProjectRequest.isConfirmedCreatedProject(pickedProjectId, forPrompt: draft)
+  }
+
+  /// The signed-in account's list loaded and holds nothing that can start
+  /// now, and no computer offers a project.
+  private var canStartNewProject: Bool {
+    guard AccountService.shared.isSignedIn, accountProjects.governsHub, accountProjects.hasList,
+          cloudProjects.isEmpty else { return false }
+    let isRemoved = removedFromAccount()
+    return syncService.projects.allSatisfy { isRemoved($0, nil) } && composerEntries.isEmpty
+  }
+
+  private var cloudProjects: [AccountProject] { hubComposerCloudProjects(accountProjects) }
+
   var accountCloudProject: AccountProject? {
     guard pickedAccountCloud else { return nil }
-    return accountProjects.liveProjects.first { $0.id == pickedProjectId }
+    return cloudProjects.first { $0.id == pickedProjectId }
   }
 
   private struct CloudLaneChoice: Identifiable {
@@ -1422,9 +1569,9 @@ struct HubInlineComposer: View {
 
   /// The picked project's lanes on every ADE Cloud computer (each holds one),
   /// so ADE Cloud lists as one machine; a pick routes to the lane's computer.
-  /// Signed out (no account entries): the picked computer's lanes.
+  /// With no cloud copy: the picked computer's lanes.
   private var cloudLaneChoices: [CloudLaneChoice] {
-    let cloudCopies = composerEntries?
+    let cloudCopies = composerEntries
       .first { $0.copies.contains(where: isPicked) }?
       .copies.filter(\.isCloud) ?? []
     guard !cloudCopies.isEmpty else {
@@ -1447,11 +1594,14 @@ struct HubInlineComposer: View {
   /// The cloud lanes of one account project, from the account's ADE Cloud
   /// computers (each holds one lane), newest name order.
   private func accountCloudLanes(accountProjectId: String) -> [RemoteRosterLane] {
-    guard let project = accountProjects.liveProjects.first(where: { $0.id == accountProjectId }) else { return [] }
-    let origin = "\(project.host)/\(project.owner)/\(project.name)".lowercased()
+    guard let project = accountProjects.liveProjects.first(where: { $0.id == accountProjectId }),
+          let origin = project.canonicalCloudOrigin else { return [] }
     var seen = Set<String>()
     return syncService.cloudServerInstances.compactMap { instance -> RemoteRosterLane? in
-      guard instance.projectOrigin == origin, let id = instance.laneId, seen.insert(id).inserted else { return nil }
+      guard let instanceOrigin = instance.projectOrigin.map(AccountProject.normalizeCloudOrigin),
+            instanceOrigin == origin,
+            let id = instance.laneId,
+            seen.insert(id).inserted else { return nil }
       return RemoteRosterLane(id: id, name: instance.laneName ?? "Lane", laneType: "worktree", branchRef: instance.laneBranch)
     }
     .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -1459,7 +1609,7 @@ struct HubInlineComposer: View {
 
   /// The account-server ADE Cloud destination of the picked project.
   private var accountCloudCopy: HubComposerCopy? {
-    composerEntries?
+    composerEntries
       .first { $0.copies.contains(where: isPicked) }?
       .copies.first { $0.machineKey == ADECloudMachine.id }
   }
@@ -1488,8 +1638,10 @@ struct HubInlineComposer: View {
   }
 
   /// Primary lane for a project (or its first lane); falls back to the
-  /// auto-create sentinel when the project has no synced lanes yet.
+  /// auto-create sentinel when the project has no synced lanes yet. DAEX
+  /// Cloud always starts a new lane: its lanes belong to other work.
   private func defaultLaneId(forProjectId id: String) -> String {
+    if pickedAccountCloud { return workAutoCreateLaneSentinelId }
     let lanes = lanes(forProjectId: id)
     if let primary = lanes.first(where: { ($0.laneType ?? "") == "primary" }) {
       return primary.id
@@ -1497,13 +1649,9 @@ struct HubInlineComposer: View {
     if let first = lanes.first {
       return first.id
     }
-    if pickedAccountCloud { return workAutoCreateLaneSentinelId }
     return pickedMachineIsCloud ? "" : workAutoCreateLaneSentinelId
   }
 
-  /// Reconciles the (possibly persisted) destination against the live project +
-  /// lane lists: keep a still-valid choice, else fall back to the active project
-  /// (then first) and that project's primary/first lane.
   /// A test for folders of projects removed from ADE, built once for a pass.
   /// The picker hides them, so the composer neither keeps nor sends to one.
   private func removedFromAccount() -> (MobileProjectSummary, String?) -> Bool {
@@ -1514,12 +1662,72 @@ struct HubInlineComposer: View {
     }
   }
 
+  /// The picked project is on another computer, or on ADE Cloud, and what this
+  /// phone knows of those is still loading (right after a launch).
+  private var awaitsPickedPlace: Bool {
+    guard pickedMachineKey != nil, copyFirst == nil, !startsNewProject else { return false }
+    return pickedAccountCloud
+      ? accountCloudProject == nil && accountProjects.phase == .loading
+      : pickedRemoteProject == nil && !machineFleet.hasReadPairings
+  }
+
+  /// The box left the person's pick, or its computer, only because that was
+  /// away (a launch, a lost link): back to it once a chat can start there.
+  private func returnToKeptPick(isRemoved: (MobileProjectSummary, String?) -> Bool) {
+    let live = syncService.presentedLink.showsLive ? syncService.projects.filter { !isRemoved($0, nil) } : []
+    if let kept = liveSelection.keptPick {
+      let key = kept.machineKey == syncService.focusedMachineKey ? nil : kept.machineKey
+      let isHere: Bool
+      if key == ADECloudMachine.id {
+        isHere = cloudProjects.contains { $0.id == kept.projectId }
+      } else if let key {
+        isHere = machineFleet.machine(for: key)?.projects.contains {
+          $0.projectId == kept.projectId && !isRemoved($0.asRemoteMachineProjectSummary, key)
+        } ?? false
+      } else {
+        isHere = live.contains { $0.id == kept.projectId }
+      }
+      if isHere {
+        pickedMachineKey = key
+        pickedProjectId = kept.projectId
+        if kept.laneId == workAutoCreateLaneSentinelId
+            || lanesForPickedProject.contains(where: { $0.id == kept.laneId }) {
+          selectedLaneId = kept.laneId
+        }
+        liveSelection.movedToCloud = false
+        return
+      }
+    }
+    if liveSelection.movedToCloud, !live.isEmpty {
+      liveSelection.movedToCloud = false
+      pickedMachineKey = nil
+      pickedProjectId = ""
+    }
+  }
+
+  /// Reconciles the (possibly persisted) destination against the live project +
+  /// lane lists: keep a still-valid choice, else fall back to the active project
+  /// (then first) and that project's primary/first lane.
   private func reconcileDestination() {
-    guard !holdsDestination else { return }
+    guard !holdsDestination, !liveSelection.isSubmitting(outside: layoutId) else { return }
+    if let copyFirst {
+      // Kept while the account has the project; the copy itself decides the rest.
+      if copyFirst.isCurrent { return }
+      self.copyFirst = nil
+      copySheet = nil
+      pickedMachineKey = nil
+      pickedProjectId = ""
+    }
     let isRemoved = removedFromAccount()
+    returnToKeptPick(isRemoved: isRemoved)
+    if awaitsPickedPlace { return }
     if let picked = pickedProject, isRemoved(picked, pickedMachineKey) {
       pickedMachineKey = nil
       pickedProjectId = ""
+    }
+    if startsNewProject, canStartNewProject {
+      selectedLaneId = workAutoCreateLaneSentinelId
+      return
     }
     if pickedAccountCloud {
       // ADE Cloud through the account: kept while the project is on it.
@@ -1547,13 +1755,14 @@ struct HubInlineComposer: View {
         pickedProjectId = ""
       }
     }
-    let projects = syncService.connectionState == .connected
+    // A return to the app dials again: that must not move the pick.
+    let projects = syncService.presentedLink.showsLive
       ? syncService.projects.filter { !isRemoved($0, nil) }
       : []
     guard !projects.isEmpty else {
       // No primary to start on (none, or it is unreachable): ADE Cloud,
       // for the open project when the account has it.
-      let live = accountProjects.liveProjects
+      let live = cloudProjects
       let active = syncService.activeProject
       let openProject = active?.accountProjectId.flatMap { id in live.first { $0.id == id } }
         ?? active.flatMap { active in
@@ -1563,8 +1772,16 @@ struct HubInlineComposer: View {
           }
         }
       if let project = openProject ?? live.first {
+        liveSelection.movedToCloud = true
         pickedMachineKey = ADECloudMachine.id
         pickedProjectId = project.id
+        selectedLaneId = workAutoCreateLaneSentinelId
+        return
+      }
+      if canStartNewProject {
+        liveSelection.movedToCloud = true
+        pickedMachineKey = ADECloudMachine.id
+        pickedProjectId = hubNewProjectId
         selectedLaneId = workAutoCreateLaneSentinelId
         return
       }
@@ -1592,38 +1809,55 @@ struct HubInlineComposer: View {
     live.projectId = pickedProjectId
     live.laneId = selectedLaneId
     live.machineKey = pickedMachineKey
-    live.pickerOpen = destinationPickerPresented
+    live.copyFirst = copyFirst
+    live.copySheet = copySheet
+    live.placeOpen = placePresented
     live.cloudMac = cloudMac
     live.cloudSizeId = cloudSizeId
     live.cloudSizePicked = cloudSizePicked
-    live.computerMenuOpen = cloudComputerMenuOpen
+    live.runOnOpen = runOnPresented
     live.cloudFreeDefaultPick = cloudFreeDefaultPick
     live.modelPickedByPerson = modelPickedByPerson
+    live.launchIssues = launchIssues
   }
 
-  // MARK: Last-destination persistence (App Group)
-
-  private struct HubLastDestination: Codable, Equatable {
-    var projectId: String
-    var laneId: String
-  }
-
-  /// Removed on sign-out with the account's other stores (`AccountService.publishSignedOut`).
-  static let lastDestinationKey = "ade.hub.lastDestination.v1"
-
-  private static func loadLastDestination() -> HubLastDestination? {
-    guard let data = ADESharedContainer.defaults.data(forKey: lastDestinationKey) else { return nil }
-    return try? JSONDecoder().decode(HubLastDestination.self, from: data)
-  }
-
+  /// A start was accepted there.
   func saveLastDestination(projectId: String, laneId: String) {
     let trimmed = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
-    let dest = HubLastDestination(projectId: trimmed, laneId: laneId)
-    guard let data = try? JSONEncoder().encode(dest) else { return }
-    ADESharedContainer.defaults.set(data, forKey: HubInlineComposer.lastDestinationKey)
+    liveSelection.keptPick = HubComposerPick(
+      projectId: trimmed,
+      laneId: laneId,
+      machineKey: pickedMachineKey,
+      projectName: pickedProject?.displayName
+    )
   }
 
+}
+
+/// Where the person last chose, in the Hub's message box, to start a chat.
+struct HubComposerPick: Codable, Equatable {
+  var projectId: String
+  var laneId: String
+  /// Nil: the open computer. Also in a pick an older version saved.
+  var machineKey: String?
+  var projectName: String?
+
+  /// Removed on sign-out with the account's other stores (`AccountService.publishSignedOut`).
+  static let defaultsKey = "ade.hub.lastDestination.v1"
+
+  static func load() -> HubComposerPick? {
+    ADESharedContainer.defaults.data(forKey: defaultsKey)
+      .flatMap { try? JSONDecoder().decode(HubComposerPick.self, from: $0) }
+  }
+
+  static func save(_ pick: HubComposerPick?) {
+    guard let pick, let data = try? JSONEncoder().encode(pick) else {
+      ADESharedContainer.defaults.removeObject(forKey: defaultsKey)
+      return
+    }
+    ADESharedContainer.defaults.set(data, forKey: defaultsKey)
+  }
 }
 
 // MARK: - File-private helpers (mirror the private new-chat-screen helpers)
@@ -1656,24 +1890,49 @@ private func hubPrettyModelName(_ model: String) -> String {
 /// The Hub composer's destination while the app runs. Each pose lays the Hub
 /// out in its own container, so the composer is built again on a fold or an
 /// unfold; it reads this, and the project, lane, machine, a new DAEX Cloud
-/// lane's computer and an open picker or New computer sheet stay as the
-/// person left them. A send saves the lasting default (`HubLastDestination`).
+/// lane's computer and an open project or Run on sheet stay as the person
+/// left them. `keptPick` is the part that outlives the app.
+///
+/// It also holds the message being sent (`WorkPendingSubmissionStore`), for the
+/// same reason: the start can outlive the layout that sent it.
 @MainActor
-final class HubComposerLiveSelection {
+final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   static let shared = HubComposerLiveSelection()
+
+  private init() {
+    super.init(
+      heldKey: WorkComposerDraftStore.hubPendingSubmissionKey,
+      draftKey: WorkComposerDraftStore.hubNewChatKey
+    )
+  }
+
+  /// The person's pick, on disk too (`HubComposerPick`).
+  var keptPick = HubComposerPick.load() {
+    didSet { if keptPick != oldValue { HubComposerPick.save(keptPick) } }
+  }
+  /// The box is on DAEX Cloud only because no computer was reachable.
+  var movedToCloud = false
   /// Nil until the person (or a restore) picks a project in this run.
   var projectId: String?
   var laneId = ""
   var machineKey: String?
-  var pickerOpen = false
+  var copyFirst: WorkCopyFirstPick?
+  var copySheet: WorkCopyFirstPick?
+  /// The newest layout of the composer: only it acts on a copy that ended.
+  var layoutId: UUID?
+  var placeOpen = false
   var cloudMac = false
   var cloudSizeId = cloudDefaultStartSizeId
   var cloudSizePicked = false
-  var computerMenuOpen = false
+  var runOnOpen = false
   /// The free model DAEX Cloud's free default put the composer on (never saved as the model).
   var cloudFreeDefaultPick: String?
   /// The person picked a model in the composer: the free default leaves it alone.
   var modelPickedByPerson = false
+  var launchIssues: [WorkLaunchIssue] = []
+  /// The keyboard is up for the composer: the next pose keeps it up. Off when
+  /// the Hub goes away.
+  var isFocused = false
   /// The DAEX Free Models question a DAEX Cloud send opened, with its message,
   /// while it waits for an answer. A pose change ends the layout's send (its
   /// sheet goes, answering nothing); the next layout asks again with the same
@@ -1690,33 +1949,38 @@ final class HubComposerLiveSelection {
 
   /// Every pick back to its first value: the account left, and its projects,
   /// machines, DAEX Cloud computers and answers are not the next account's.
+  /// New Chat's kept picks, its message being sent and a first message's
+  /// project id go with them.
   func reset() {
+    discardSubmission()
+    WorkNewChatPendingSubmission.shared.discardSubmission()
+    HubNewProjectRequest.clearAll()
+    WorkNewChatPoseCarry.shared.clearAll()
+    keptPick = nil
+    movedToCloud = false
     projectId = nil
     laneId = ""
     machineKey = nil
-    pickerOpen = false
+    copyFirst = nil
+    copySheet = nil
+    placeOpen = false
     cloudMac = false
     cloudSizeId = cloudDefaultStartSizeId
     cloudSizePicked = false
-    computerMenuOpen = false
+    runOnOpen = false
     cloudFreeDefaultPick = nil
     modelPickedByPerson = false
+    launchIssues = []
+    isFocused = false
     freeModelsQuestion = nil
   }
 }
 
-/// The account project as the composer's project row for its ADE Cloud copy.
-private func hubAccountCloudSummary(_ project: AccountProject) -> MobileProjectSummary {
-  var summary = MobileProjectSummary(
-    id: project.id,
-    displayName: project.name,
-    repoOwner: project.owner,
-    repoName: project.name,
-    defaultBaseRef: project.defaultBranch,
-    laneCount: 0,
-    isAvailable: true,
-    isCached: false
-  )
-  summary.accountProjectId = project.id
-  return summary
+/// A session import opened from the composer: its project, on the primary
+/// machine by then, and the lane the scan starts from.
+struct HubImportTarget: Identifiable {
+  let id = UUID()
+  let project: MobileProjectSummary
+  let lane: LaneSummary
+  let lanes: [LaneSummary]
 }

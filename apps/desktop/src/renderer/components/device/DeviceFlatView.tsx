@@ -3,9 +3,10 @@
 // mapping, keyboard forwarding from a focused `role="application"` surface,
 // and (round 5 §V1) the `rotation`/`sideways` handling that draws the raw
 // PORTRAIT framebuffer inside a transposed landscape box.
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type WheelEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type WheelEvent } from "react";
 import type { DeviceOrientation } from "../../../shared/types/deviceOrientation";
 import { cn } from "../ui/cn";
+import { noteDeviceInput } from "./deviceInputSignal";
 
 /**
  * The flat presenter: the decoded canvas, centred and `object-contain`, plus
@@ -378,7 +379,9 @@ export function DeviceFlatView({
     return { ...box, scale: contentSize.width / box.width, rotation };
   }, [box, contentSize, rotation]);
 
-  useEffect(() => {
+  // Before the paint: the host places the picture by this, and a turn painted
+  // a frame late is the picture on its side.
+  useLayoutEffect(() => {
     onGeometryChange?.(geometry);
   }, [geometry, onGeometryChange]);
 
@@ -429,6 +432,7 @@ export function DeviceFlatView({
     // owns, which used to take the whole gesture with it and leave the device
     // looking dead to anything that did not hold a real mouse.
     draggingRef.current = true;
+    noteDeviceInput(event.currentTarget);
     onDeviceInput({ phase: "begin", ...point });
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -444,6 +448,7 @@ export function DeviceFlatView({
     if (!interactive || !draggingRef.current) return;
     const point = toDevicePoint(event);
     if (!point) return;
+    noteDeviceInput(event.currentTarget, { continuous: true });
     onDeviceInput({ phase: "move", ...point });
   }, [interactive, onDeviceInput, toDevicePoint]);
 
@@ -474,13 +479,16 @@ export function DeviceFlatView({
       ctrlKey: event.ctrlKey,
       altKey: event.altKey,
     });
-    if (sent) event.preventDefault();
+    if (!sent) return;
+    event.preventDefault();
+    noteDeviceInput(event.currentTarget);
   }, [interactive, onDeviceKey]);
 
   const handleWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
     if (!interactive || !onDeviceScroll) return;
     const point = toDevicePoint(event);
     if (!point) return;
+    noteDeviceInput(event.currentTarget, { continuous: true });
     onDeviceScroll({ ...point, deltaX: event.deltaX, deltaY: event.deltaY });
   }, [interactive, onDeviceScroll, toDevicePoint]);
 
@@ -488,7 +496,6 @@ export function DeviceFlatView({
     <div
       ref={containerRef}
       data-device-flat-view=""
-      data-device-picture=""
       className={cn(
         "relative h-full w-full min-h-0 min-w-0 overflow-hidden outline-none",
         interactive && "focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent",

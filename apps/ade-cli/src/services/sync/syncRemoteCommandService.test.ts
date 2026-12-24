@@ -1,3 +1,4 @@
+import { createWorkToolShowRequests } from "../workTools/workToolShowRequests";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ import {
 } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import {
   createSyncRemoteCommandService,
+  isLiveSessionCommand,
+  ShowConnection,
   evaluateRemoteCommandPolicy,
   SyncRemoteCommandResultTooLargeError,
 } from "./syncRemoteCommandService";
@@ -166,6 +169,71 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("requires a live controller and the brain token for remote voice mutations", async () => {
+    const stopGeminiVoice = vi.fn();
+    const stopCodexRealtime = vi.fn();
+    const startCodexRealtime = vi.fn();
+    const syncGeminiVoiceState = vi.fn();
+    const { service } = createService({
+      agentChatService: { stopGeminiVoice, stopCodexRealtime, startCodexRealtime, syncGeminiVoiceState },
+    });
+    for (const action of [
+      "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
+      "chat.getCodexRealtimeState", "chat.stopCodexRealtime",
+    ]) {
+      expect(service.getDescriptor(action)?.policy).toMatchObject({ viewerAllowed: false, controllerAllowed: true, queueable: false });
+      const payload = makePayload(action, { sessionId: "s", controller: true, name: "read", callId: "c" });
+      await expect(service.execute(payload)).rejects.toThrow(/voice request/);
+      await expect(service.execute(payload, { controller: true })).rejects.toThrow(/Missing voice/);
+    }
+    expect(stopGeminiVoice).not.toHaveBeenCalled();
+    expect(stopCodexRealtime).not.toHaveBeenCalled();
+    // OpenAI's parser rejects an offer whose last CRLF was trimmed.
+    const sdp = "v=0\r\ns=-\r\n";
+    await service.execute(makePayload("chat.startCodexRealtime", { sessionId: "s", sdp }), { controller: true });
+    expect(startCodexRealtime).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s", sdp }));
+    // Phones already shipped mark "talking, no words yet" with a blank; refusing it ended their calls.
+    await service.execute(makePayload("chat.syncGeminiVoiceState", { sessionId: "s", token: "t", userSpokeText: " " }), { controller: true });
+    expect(syncGeminiVoiceState).toHaveBeenCalledWith(expect.objectContaining({ userSpokeText: " " }));
+    const stop = { sessionId: "s", token: "t", endReason: "idle_timeout" };
+    await service.execute(makePayload("chat.stopCodexRealtime", stop), { controller: true });
+    expect(stopCodexRealtime).toHaveBeenCalledWith(expect.objectContaining(stop));
+    await expect(service.execute(makePayload("chat.stopCodexRealtime", { ...stop, endReason: "x" }), { controller: true }))
+      .rejects.toThrow(/stop reason/);
+  });
+
+  it("keeps every voice call command out of the replay ledger, a scout's included", () => {
+    expect(isLiveSessionCommand("chat.getCodexRealtimeState")).toBe(true);
+    expect(isLiveSessionCommand("bots.call", { method: "chat.syncGeminiVoiceState" })).toBe(true);
+    expect(isLiveSessionCommand("bots.call", { method: "chat.send" })).toBe(false);
+  });
+
+  it("restricts show acknowledgements to the socket that received the pending request", async () => {
+    const show = createWorkToolShowRequests({ emitEvent: () => {} });
+    const { service } = createService({ workToolsStateService: { subscribeShowRequests: show.subscribeShowRequests.bind(show) } });
+    const connection = new ShowConnection();
+    const ids: string[] = [];
+    const showSink = { projectId: "p", connection, send: (event: { request: { requestId: string } }) => {
+      ids.push(event.request.requestId);
+      return true;
+    } };
+    const subscribe = makePayload("workTools.subscribeShow", { subscriptionId: "sub" });
+    const context = { controller: true, showSink };
+    await service.execute(subscribe, context);
+    const result = show.show({ surface: "browser", chatSessionId: "s" });
+    const other = { ...context, showSink: { ...showSink, connection: new ShowConnection() } };
+    await service.execute(subscribe, other);
+    expect(ids).toHaveLength(1);
+    const ack = makePayload("workTools.acknowledgeShow", { subscriptionId: "sub", requestId: ids[0], status: "shown" });
+    expect(await service.execute(ack, other)).toEqual({ ok: false });
+    expect(await service.execute(ack, context)).toEqual({ ok: true });
+    expect((await result).status).toBe("shown");
+    expect(await service.execute(ack, context)).toEqual({ ok: false });
+    connection.dispose();
+    other.showSink.connection.dispose();
+    show.dispose();
+  });
+
   it("keeps usage triggers off viewer summaries even when the request claims controller access", async () => {
     const getTurnUsageSummary = vi.fn().mockResolvedValue({ turns: 1, recent: [{ turnId: "t", trigger: "pr_watch" }] });
     const { service } = createService({ usageTrackingService: { getTurnUsageSummary } });
@@ -1039,6 +1107,42 @@ describe("lane share guest command policy", () => {
     const serializedConfig = JSON.stringify(result.projectConfig);
     expect(serializedConfig).not.toContain("sk-ant-secret-123");
     expect(serializedConfig).not.toContain("sk-openai-secret-456");
+  });
+});
+
+describe("lanes.getDetail", () => {
+  it("neither lists nor counts the CTO's chat and the terminal it opened", async () => {
+    const row = (id: string, toolType: string, chatSessionId: string | null = null) =>
+      ({ id, laneId: "lane-1", toolType, chatSessionId, status: "running", runtimeState: "running" });
+    const { service } = createService({
+      laneService: { getSummary: vi.fn().mockResolvedValue({ id: "lane-1" }), getStateSnapshot: vi.fn().mockReturnValue(null) },
+      sessionService: {
+        list: vi.fn().mockReturnValue([row("shell-1", "shell"), row("cto-chat", "claude-chat"), row("cto-shell", "shell", "cto-chat")]),
+        listHiddenChatIds: vi.fn().mockReturnValue(["cto-chat"]),
+      },
+    });
+    expect(await service.execute(makePayload("lanes.getDetail", { laneId: "lane-1" })))
+      .toMatchObject({ sessions: [{ id: "shell-1" }], runtime: { sessionCount: 1, runningCount: 1 } });
+  });
+});
+
+describe("work.getSession", () => {
+  // DAEX Web lists Work from these replies, and no list returns these chats.
+  it.each([
+    { chat: "running", status: "running", summary: true },
+    { chat: "closed", status: "completed", summary: true },
+    { chat: "unreadable", status: "running", summary: false },
+  ])("says whose chat a $chat scout chat is", async ({ status, summary }) => {
+    const marker = { identityKey: "cto", botId: "scout-1" };
+    const chat = { sessionId: "scout-chat", laneId: "lane-1", provider: "codex", status: "idle", ...marker };
+    const { service } = createService({
+      sessionService: { get: vi.fn().mockReturnValue({ id: "scout-chat", laneId: "lane-1", toolType: "codex-chat", status }) },
+      agentChatService: {
+        getSessionSummary: vi.fn().mockResolvedValue(summary ? chat : null),
+        getHiddenChatMarker: vi.fn().mockResolvedValue(marker),
+      },
+    });
+    expect(await service.execute(makePayload("work.getSession", { sessionId: "scout-chat" }))).toMatchObject(marker);
   });
 });
 

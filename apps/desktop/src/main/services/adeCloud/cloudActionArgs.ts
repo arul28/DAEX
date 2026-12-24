@@ -30,6 +30,7 @@ export function readApproval(args: Record<string, unknown>): CloudApproval {
     by: "agent",
     chatSessionId: typeof raw.chatSessionId === "string" && raw.chatSessionId.trim() ? raw.chatSessionId.trim() : null,
     ...(raw.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
+    ...(raw.viaCli === true ? { viaCli: true } : {}),
     ...(raw.automation === true ? { automation: true } : {}),
   };
 }

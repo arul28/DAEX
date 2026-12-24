@@ -199,7 +199,8 @@ extension WorkRootListScreen {
       for session in targets {
         group.addTask {
           do {
-            try await syncService.deleteChatSession(sessionId: session.id)
+            // The question before this said it is permanent.
+            try await syncService.deleteChatSession(sessionId: session.id, permanent: true)
             return (session.id, true)
           } catch {
             return (session.id, false)

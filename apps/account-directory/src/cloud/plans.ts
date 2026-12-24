@@ -173,6 +173,8 @@ export const tierOf = (size: Pick<CloudSize, "tier"> | null): CloudTierId | "oth
 export const DISK_ON_CREATE_GB = 4;
 /** Disk grows in steps of this many GB. */
 export const DISK_STEP_GB = 4;
+/** Minimum free disk headroom when booting from a per-repo warm snapshot. */
+export const SNAPSHOT_MIN_HEADROOM_GB = 2;
 
 /**
  * Pure: the disk a new computer starts at. 4 GB, or the disk this
@@ -187,6 +189,30 @@ export function setupStartDiskGb(size: Pick<CloudSize, "diskMaxGb">, rememberedG
     Math.floor(size.diskMaxGb / DISK_STEP_GB) * DISK_STEP_GB,
   );
   return wanted > DISK_ON_CREATE_GB ? wanted : DISK_ON_CREATE_GB;
+}
+
+/**
+ * Pure: the disk a snapshot-born computer starts at.
+ *
+ * Agent 37 lets a create from a snapshot request any `resources.disk` >= the
+ * snapshot's own disk and extends the filesystem on first boot with no restart.
+ * When the snapshot's stored bytes (`sizeBytes`) leave less than
+ * `SNAPSHOT_MIN_HEADROOM_GB` free on `snapshot.diskGb` (e.g. a 3.5 GB repo on a
+ * 4 GB disk boots already in `critical` pressure), step up in `DISK_STEP_GB`
+ * increments within `size.diskMaxGb` while never shrinking below `snapshot.diskGb`.
+ */
+export function snapshotStartDiskGb(
+  size: Pick<CloudSize, "diskMaxGb">,
+  snapshot: { diskGb: number; sizeBytes?: number | null },
+): number {
+  const rawDiskGb = typeof snapshot.diskGb === "number" && Number.isFinite(snapshot.diskGb)
+    ? snapshot.diskGb
+    : DISK_ON_CREATE_GB;
+  const floorGb = Math.max(DISK_ON_CREATE_GB, Math.round(rawDiskGb));
+  if (typeof snapshot.sizeBytes !== "number" || !Number.isFinite(snapshot.sizeBytes) || snapshot.sizeBytes <= 0) {
+    return floorGb;
+  }
+  return Math.max(floorGb, setupStartDiskGb(size, snapshot.sizeBytes / 1024 ** 3 + SNAPSHOT_MIN_HEADROOM_GB));
 }
 
 /**
@@ -404,4 +430,38 @@ export function freePeriodFor(now: number): { start: number; end: number } {
     start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
     end: Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1),
   };
+}
+
+/** Adds `months` UTC calendar months to `anchorMs`, clamping to the target month's last day (Jan 31 -> Feb 28/29 -> Mar 31). */
+function addUtcMonths(anchorMs: number, months: number): number {
+  const anchor = new Date(anchorMs);
+  const totalMonths = anchor.getUTCFullYear() * 12 + anchor.getUTCMonth() + months;
+  const year = Math.floor(totalMonths / 12);
+  const month = ((totalMonths % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const day = Math.min(anchor.getUTCDate(), lastDay);
+  return Date.UTC(
+    year,
+    month,
+    day,
+    anchor.getUTCHours(),
+    anchor.getUTCMinutes(),
+    anchor.getUTCSeconds(),
+    anchor.getUTCMilliseconds(),
+  );
+}
+
+/**
+ * The monthly period holding `now`, anchored on `anchorMs` (like a monthly
+ * Stripe subscription: granted on the 18th, renews on the 18th each month).
+ */
+export function monthlyPeriodFor(anchorMs: number, now: number): { start: number; end: number } {
+  const base = Number.isFinite(anchorMs) && anchorMs > 0 ? anchorMs : now;
+  if (now < base) return { start: base, end: addUtcMonths(base, 1) };
+  const anchorDate = new Date(base);
+  const nowDate = new Date(now);
+  let months = Math.max(0, (nowDate.getUTCFullYear() - anchorDate.getUTCFullYear()) * 12 + (nowDate.getUTCMonth() - anchorDate.getUTCMonth()));
+  while (months > 0 && addUtcMonths(base, months) > now) months -= 1;
+  while (addUtcMonths(base, months + 1) <= now) months += 1;
+  return { start: addUtcMonths(base, months), end: addUtcMonths(base, months + 1) };
 }

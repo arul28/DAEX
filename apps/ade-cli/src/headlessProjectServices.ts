@@ -13,12 +13,17 @@ import {
   type HeadlessLinearDeps,
   type HeadlessLinearServices,
 } from "./headlessLinearServices";
+import { localAccountProjectId } from "../../desktop/src/main/services/projects/accountProjectMetadata";
+import { getDefaultDaexGitTokenClient } from "../../desktop/src/main/services/codeHosts/daexGitTokenClient";
+import { resolveAccountProjectIdByDaexSlug } from "./services/projects/accountProjectSync";
+import { ProjectRegistry } from "./services/projects/projectRegistry";
+import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 
 export function createHeadlessLinearServices(
   args: HeadlessLinearDeps,
 ): HeadlessLinearServices {
   const automationSecretService = createAutomationSecretServiceImpl({
-    adeDir: args.adeDir,
+    settingsDir: args.settingsDir,
     logger: args.logger,
   });
   const linearCredentialService =
@@ -39,7 +44,20 @@ export function createHeadlessLinearServices(
       getAccountVault: args.getAccountVault,
       getAccountUserId: args.getAccountUserId,
       getAccountDirectoryBaseUrl: args.getAccountDirectoryBaseUrl,
+      getMachineKey: args.getMachineKey,
+      resolveAccountProjectId: (daexSlug) => {
+        const uid = args.getAccountUserId?.();
+        if (!uid) return null;
+        if (!daexSlug) {
+          const record = new ProjectRegistry().findByRootPath(args.projectRoot);
+          if (record?.accountProjectUserId === uid && record.accountProjectId) return record.accountProjectId;
+          return localAccountProjectId(resolveMachineAdeDir(), uid, args.getMachineKey?.(), args.projectRoot);
+        }
+        return getDefaultDaexGitTokenClient()?.resolveProjectIdBySlug(daexSlug)
+          ?? resolveAccountProjectIdByDaexSlug(resolveMachineAdeDir(), uid, daexSlug);
+      },
       getAccountSetting: args.getAccountSetting,
+      productAnalyticsService: args.productAnalyticsService,
     },
   );
   const linearClient = createLinearClientImpl({

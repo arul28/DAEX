@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { deeplinkToNavigationTarget, handleDeeplinkUrl, registerAdeProtocolHandler } from "./protocolHandler";
+import {
+  deeplinkToNavigationTarget,
+  handleDeeplinkUrl,
+  hasStableProtocolHandler,
+  isAdeDeeplinkArg,
+  registerAdeProtocolHandler,
+} from "./protocolHandler";
 
 /**
  * The single-instance branch of `registerAdeProtocolHandler` reads Electron's
@@ -399,5 +405,187 @@ describe("registerAdeProtocolHandler single-instance lock", () => {
     expect(electronMock.exit).toHaveBeenCalledWith(0);
     expect(electronMock.whenReady).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("claims only daex/ade on Stable and never steals daex-beta/ade-beta", async () => {
+    registerAdeProtocolHandler({
+      dispatch: vi.fn(),
+      claimAsDefault: true,
+      channel: null,
+    });
+    await Promise.resolve();
+    expect(electronMock.setAsDefaultProtocolClient.mock.calls.map((call) => call[0])).toEqual([
+      "ade",
+      "daex",
+    ]);
+  });
+
+  it("claims beta schemes immediately and claims fallback daex/ade asynchronously when Beta runs without Stable", async () => {
+    let resolveStableCheck!: (present: boolean) => void;
+    const stableCheckPromise = new Promise<boolean>((resolve) => {
+      resolveStableCheck = resolve;
+    });
+    const hasStableHandler = vi.fn(() => stableCheckPromise);
+
+    registerAdeProtocolHandler({
+      dispatch: vi.fn(),
+      claimAsDefault: false,
+      channel: "beta",
+      hasStableHandler,
+    });
+
+    // Synchronously at startup: only beta schemes are claimed, and the Stable check has not blocked boot.
+    expect(electronMock.setAsDefaultProtocolClient.mock.calls.map((call) => call[0])).toEqual([
+      "ade-beta",
+      "daex-beta",
+    ]);
+    expect(hasStableHandler).not.toHaveBeenCalled();
+
+    // After app.whenReady() resolves, the async Stable check runs and claims daex/ade when Stable is absent.
+    resolveStableCheck(false);
+    await vi.waitFor(() => {
+      expect(electronMock.setAsDefaultProtocolClient.mock.calls.map((call) => call[0])).toEqual([
+        "ade-beta",
+        "daex-beta",
+        "ade",
+        "daex",
+      ]);
+    });
+    expect(hasStableHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it("claims only beta schemes and skips daex/ade asynchronously when Stable is present", async () => {
+    const log = vi.fn();
+    registerAdeProtocolHandler({
+      dispatch: vi.fn(),
+      log,
+      claimAsDefault: false,
+      channel: "beta",
+      hasStableHandler: async () => true,
+    });
+    expect(electronMock.setAsDefaultProtocolClient.mock.calls.map((call) => call[0])).toEqual([
+      "ade-beta",
+      "daex-beta",
+    ]);
+    await vi.waitFor(() => {
+      expect(log).toHaveBeenCalledWith("deeplink.scheme_skipped", {
+        scheme: "daex",
+        channel: "beta",
+        reason: "stable_present",
+      });
+    });
+    expect(electronMock.setAsDefaultProtocolClient.mock.calls.map((call) => call[0])).toEqual([
+      "ade-beta",
+      "daex-beta",
+    ]);
+  });
+
+  it("detects Stable handlers asynchronously across Windows, macOS, and Linux", async () => {
+    // Windows: existing Stable exe in HKCU -> Stable present.
+    await expect(hasStableProtocolHandler({
+      platform: "win32",
+      currentExecPath: String.raw`C:\Users\u\AppData\Local\Programs\ADE Beta\ADE Beta.exe`,
+      queryWindowsRegistry: async (key) => key.startsWith("HKCU")
+        ? '    (Default)    REG_SZ    "C:\\Users\\u\\AppData\\Local\\Programs\\ADE\\ADE.exe" "%1"'
+        : null,
+      pathExists: (p) => p.toLowerCase().endsWith(String.raw`\ade\ade.exe`),
+    })).resolves.toBe(true);
+
+    // Windows: HKCU points to Beta itself -> treat Stable as absent so Beta keeps daex://.
+    await expect(hasStableProtocolHandler({
+      platform: "win32",
+      currentExecPath: String.raw`C:\Users\u\AppData\Local\Programs\ADE Beta\ADE Beta.exe`,
+      queryWindowsRegistry: async () => '    (Default)    REG_SZ    "C:\\Users\\u\\AppData\\Local\\Programs\\ADE Beta\\ADE Beta.exe" "%1"',
+      pathExists: () => true,
+    })).resolves.toBe(false);
+
+    // Windows: stale handler whose exe no longer exists -> Stable absent.
+    await expect(hasStableProtocolHandler({
+      platform: "win32",
+      currentExecPath: String.raw`C:\Users\u\AppData\Local\Programs\ADE Beta\ADE Beta.exe`,
+      queryWindowsRegistry: async () => '    (Default)    REG_SZ    "C:\\Deleted\\ADE.exe" "%1"',
+      pathExists: () => false,
+    })).resolves.toBe(false);
+
+    // Windows: transient reg.exe error / timeout -> logs deeplink.stable_check_failed and fails safe (true).
+    const winLog = vi.fn();
+    await expect(hasStableProtocolHandler({
+      platform: "win32",
+      currentExecPath: String.raw`C:\Users\u\AppData\Local\Programs\ADE Beta\ADE Beta.exe`,
+      queryWindowsRegistry: async () => ({ ok: false, error: "reg_killed:SIGTERM" }),
+      log: winLog,
+    })).resolves.toBe(true);
+    expect(winLog).toHaveBeenCalledWith(
+      "deeplink.stable_check_failed",
+      expect.objectContaining({ platform: "win32", error: "reg_killed:SIGTERM" }),
+    );
+
+    // macOS: Stable bundle present vs absent, plus custom-path Stable via protocol registration.
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: (p) => p === "/Applications/DAEX.app",
+    })).resolves.toBe(true);
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: () => false,
+      getApplicationNameForProtocol: () => "DAEX.app",
+    })).resolves.toBe(true);
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: () => false,
+      getApplicationNameForProtocol: () => "DAEX Beta.app",
+    })).resolves.toBe(false);
+    await expect(hasStableProtocolHandler({
+      platform: "darwin",
+      homeDir: "/Users/u",
+      currentExecPath: "/Applications/DAEX Beta.app/Contents/MacOS/DAEX Beta",
+      pathExists: () => false,
+      getApplicationNameForProtocol: () => "",
+    })).resolves.toBe(false);
+
+    // Linux: Stable desktop entries (including ade-desktop.desktop) present vs absent, and read errors are logged.
+    await expect(hasStableProtocolHandler({
+      platform: "linux",
+      homeDir: "/home/u",
+      env: { CHROME_DESKTOP: "daex-beta.desktop" },
+      pathExists: (p) => p.endsWith("daex.desktop"),
+    })).resolves.toBe(true);
+    await expect(hasStableProtocolHandler({
+      platform: "linux",
+      homeDir: "/home/u",
+      env: { CHROME_DESKTOP: "daex-beta.desktop" },
+      pathExists: (p) => p.endsWith("ade-desktop.desktop"),
+    })).resolves.toBe(true);
+    const linuxLog = vi.fn();
+    await expect(hasStableProtocolHandler({
+      platform: "linux",
+      homeDir: "/home/u",
+      env: { CHROME_DESKTOP: "daex-beta.desktop" },
+      pathExists: () => {
+        throw new Error("EACCES");
+      },
+      log: linuxLog,
+    })).resolves.toBe(false);
+    expect(linuxLog).toHaveBeenCalledWith(
+      "deeplink.stable_check_failed",
+      expect.objectContaining({ platform: "linux", error: "EACCES" }),
+    );
+  });
+
+  it("recognizes and dispatches daex-beta:// and ade-beta:// deeplinks", () => {
+    expect(isAdeDeeplinkArg(`daex-beta://lane/${UUID}`)).toBe(true);
+    expect(isAdeDeeplinkArg(`ade-beta://lane-share/ls_${"a".repeat(32)}`)).toBe(true);
+    const dispatch = vi.fn();
+    handleDeeplinkUrl(`daex-beta://lane/${UUID}`, "open-url", dispatch);
+    expect(dispatch).toHaveBeenCalledWith({
+      source: "deeplink:open-url",
+      target: { kind: "lane", laneId: UUID, envelope: null },
+    });
   });
 });

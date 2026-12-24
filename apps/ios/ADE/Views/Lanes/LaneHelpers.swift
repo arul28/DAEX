@@ -62,7 +62,7 @@ func laneListFilteredSnapshots(
 }
 
 func parseLaneTimestamp(_ rawValue: String) -> Date? {
-  cachedISO8601Formatter.date(from: rawValue) ?? cachedISO8601FormatterNoFractional.date(from: rawValue)
+  RemoteRosterTimestamp.parseDate(rawValue)
 }
 
 func laneListSortSnapshots(_ lhs: LaneListSnapshot, _ rhs: LaneListSnapshot) -> Bool {
@@ -253,6 +253,23 @@ struct LanePrTag: Equatable {
   var headBranch: String
   var updatedAt: String
   var stack: GitHubPrStackMembership? = nil
+}
+
+extension PrNavigationRequest {
+  /// The pull request a lane tag names: its row when the tag or the sender
+  /// (`prId`) knows one, and its GitHub address for a phone without that row.
+  init(tag: LanePrTag, prId: String? = nil, laneId: String?) {
+    guard let row = nonEmptyTrimmed(tag.prId) ?? nonEmptyTrimmed(prId) else {
+      self.init(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
+      return
+    }
+    self.init(
+      prId: row,
+      prNumber: tag.githubPrNumber,
+      laneId: nonEmptyTrimmed(laneId),
+      githubUrl: tag.githubUrl
+    )
+  }
 }
 
 /// Common ordering signal shared by both PR sources so a single comparator ranks
@@ -661,21 +678,9 @@ func devicePresenceSymbol(for devices: [DeviceMarker]) -> String {
   return "rectangle.on.rectangle"
 }
 
-private let cachedISO8601Formatter: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return f
-}()
-
 private let cachedRelativeDateFormatter: RelativeDateTimeFormatter = {
   let f = RelativeDateTimeFormatter()
   f.unitsStyle = .abbreviated
-  return f
-}()
-
-private let cachedISO8601FormatterNoFractional: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime]
   return f
 }()
 

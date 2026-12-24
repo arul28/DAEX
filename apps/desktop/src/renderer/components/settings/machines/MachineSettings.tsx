@@ -1,3 +1,4 @@
+import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AndroidLogo,
@@ -43,7 +44,7 @@ import { BRAND } from "../../../../shared/brand";
 import {
   ACCOUNT_MACHINE_REMOVE_CONFIRM_LABEL,
   THIS_COMPUTER_REMOVE_CONFIRM,
-  accountMachineRemovalConfirmBody,
+  ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
   localMachineRemoveConfirmBody,
@@ -80,6 +81,7 @@ export function MachineSettings({
 }) {
   const { openMachine, openTab } = useSettingsMachines();
   const isThis = scope.isThisMachine;
+  const computers = useAdeCloudLaneComputers();
   // Reachable through its own brain: pinned calls (or unpinned on the tab's own machine).
   const reach = machineSectionAvailable("routed", scope);
   // The machine's own values (providers, restarts, update track, shell, load,
@@ -115,6 +117,9 @@ export function MachineSettings({
       {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
       <MachineOnThisComputer scope={scope} machine={machine} isMac={mac} />
 
+      {!(machine && isAdeCloudProjectMachine(machine, computers)) &&
+        <DefaultProjectsFolderRow key={scope.machineId} machineName={name} online={isThis || scope.online}
+          targetId={isThis ? null : connection?.target.id ?? scope.machineId} />}
       <MachineGroup title="Updates">
         <MachineRow icon={<ArrowsClockwise size={14} />} title="Version"
           control={machine ? <SingleMachineUpdateRow machine={machine} name={name} /> : <RowValue>Unknown</RowValue>} />
@@ -361,17 +366,7 @@ function MachineRemoveSection({
     if (canRemoveAccount && accountMachineKey) {
       const confirmed = await confirmDialog({
         title: accountMachineRemoveConfirmTitle(name),
-        message: accountMachineRemovalConfirmBody({
-          machineKey: accountMachineKey,
-          deviceId,
-          name,
-          customName: null,
-          platform: null,
-          deviceType: null,
-          reachableEndpoints: [],
-          lastSeenAt: null,
-          online: scope.online,
-        }),
+        message: ACCOUNT_MACHINE_REMOVE_CONFIRM_BODY,
         children: scoutWarning
           ? <Banner layout="inline" model={{ id: "machine-remove-scouts", tone: "warning", title: scoutWarning }} />
           : undefined,
@@ -633,7 +628,7 @@ function ContinueRow({ scope, reach }: { scope: SettingsMachinePage; reach: bool
     } finally {
       setSaving(false);
     }
-  }, [scope.pin, setValue]);
+  }, [scope.pin, scope.isThisMachine, scope.machineName, setValue]);
   return (
     <MachineRow
       icon={<Robot size={14} />}

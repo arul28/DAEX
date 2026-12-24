@@ -61,9 +61,10 @@ import { BottomDrawerSection } from "./BottomDrawerSection";
 import { GoalCard, type GoalCardProps } from "./GoalCard";
 import { ChatSubagentGlyph, chatSubagentColor, chatSubagentDisplayName, resolveKnownSubagentProvider } from "./chatSubagentIdentity";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
-import { selfHealBackgroundSnapshots, paneRowChildSessionId } from "./chatPaneSelfHeal";
+import { selfHealBackgroundSnapshots, paneRowChildSessionId, resolveSubagentDisplayStatus, type SubagentDisplayStatus } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
+import { useChatEventWaitRows } from "./useChatEventWaitRows";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatSubagentRows } from "./chatSubagentRoster";
 import { ChatShellsSection, ChatTerminalsReadNotice } from "./ChatShellsSection";
@@ -676,8 +677,10 @@ function PaneScalableSection<T>({
  * violet ring/tint, nothing more.
  */
 
-const STATUS_LABEL: Record<ChatSubagentSnapshot["status"], string> = {
+const STATUS_LABEL: Record<SubagentDisplayStatus, string> = {
   running: "running",
+  standby: "standing by",
+  paused: "paused",
   completed: "done",
   failed: "failed",
   stopped: "stopped",
@@ -685,20 +688,21 @@ const STATUS_LABEL: Record<ChatSubagentSnapshot["status"], string> = {
 
 // Elapsed-time chip for the right rail — duration only (no tool/token noise),
 // so the compact row stays scannable.
-function elapsedText(snapshot: ChatSubagentSnapshot, nowMs?: number): string | null {
+function elapsedText(snapshot: ChatSubagentSnapshot, displayStatus: SubagentDisplayStatus, nowMs?: number): string | null {
+  if (displayStatus === "standby") return null;
   const elapsedStartAt = snapshot.elapsedStartAt === null
     ? null
     : snapshot.elapsedStartAt ?? snapshot.startedAt;
-  if (snapshot.status === "running" && !elapsedStartAt) return null;
+  if (displayStatus === "running" && !elapsedStartAt) return null;
   const startedAt = Date.parse(elapsedStartAt ?? "");
   const updatedAt = Date.parse(snapshot.updatedAt);
-  const liveElapsedMs = snapshot.status === "running" && Number.isFinite(startedAt) && typeof nowMs === "number"
+  const liveElapsedMs = displayStatus === "running" && Number.isFinite(startedAt) && typeof nowMs === "number"
     ? Math.max(0, nowMs - startedAt)
     : null;
   const elapsedMs = liveElapsedMs
     ?? snapshot.usage?.durationMs
     ?? Math.max(0, updatedAt - startedAt);
-  if (snapshot.status === "running") {
+  if (displayStatus === "running") {
     const formatted = formatDurationMs(elapsedMs);
     return formatted === "--" ? null : formatted;
   }
@@ -935,16 +939,22 @@ function BackgroundCommandRow({
   snapshot: ChatScheduledWorkSnapshot;
   onStop?: (snapshot: ChatScheduledWorkSnapshot) => void;
 }) {
+  const { machineRests } = useChatRuntimeScope();
   const [expanded, setExpanded] = useState(false);
   // Masked before the label cuts it: a background command can carry a key.
   const rawCommand = redactCommandLine((snapshot.title || snapshot.prompt || snapshot.summary || "").trim());
   const label = backgroundCommandLabel(rawCommand) || rawCommand || "Background command";
   const cwd = backgroundCommandCwd(rawCommand);
-  const isRunning = snapshot.status === "running" || snapshot.status === "fired";
+  const rawRunning = snapshot.status === "running" || snapshot.status === "fired";
+  const isPausedBySleep = rawRunning && machineRests;
+  const isRunning = rawRunning && !machineRests;
   const nowMs = usePaneClock(isRunning);
-  const duration = backgroundDurationLabel(snapshot, nowMs);
+  const duration = backgroundDurationLabel(
+    isPausedBySleep ? { ...snapshot, status: "paused" } : snapshot,
+    isRunning ? nowMs : undefined,
+  );
   const isProblem = snapshot.status === "failed" || snapshot.status === "missed";
-  const isMuted = snapshot.status === "completed" || snapshot.status === "cancelled" || snapshot.status === "stopped";
+  const isMuted = snapshot.status === "completed" || snapshot.status === "cancelled" || snapshot.status === "stopped" || isPausedBySleep;
 
   return (
     <div className="rounded-md transition-colors duration-150 hover:bg-fg/[0.035]">
@@ -973,7 +983,7 @@ function BackgroundCommandRow({
               !isRunning && !isProblem && !isMuted && "text-fg/45",
             )}
           >
-            {SCHEDULE_STATUS_LABEL[snapshot.status]}
+            {isPausedBySleep ? "paused" : SCHEDULE_STATUS_LABEL[snapshot.status]}
           </span>
           <span className="min-w-[38px] whitespace-nowrap text-right font-mono text-[10px] text-fg/35">{duration ?? ""}</span>
         </span>
@@ -1133,13 +1143,23 @@ function SubagentRow({
     ? compactSidebarModelLabel(modelAttribution.label, rowProvider, name)
     : null;
   const color = chatSubagentColor(snapshot.agentId ?? snapshot.taskId);
-  const isRunning = snapshot.status === "running";
-  const isCompleted = snapshot.status === "completed";
-  const isStopped = snapshot.status === "stopped";
-  const isFailed = snapshot.status === "failed";
   const [filesOpen, setFilesOpen] = useState(false);
-  const { pin, sessionId: scopeSessionId } = useChatRuntimeScope();
-  const canMessage = isRunning && onMessage != null && !isSpawnedChat && !isSyntheticWorkflowAgent(snapshot);
+  const { pin, sessionId: scopeSessionId, machineRests, computerGone, runtimeAlive: scopeRuntimeAlive } = useChatRuntimeScope();
+  const displayStatus = resolveSubagentDisplayStatus({
+    status: snapshot.status,
+    standby: snapshot.standby,
+    childSessionId: snapshot.childSessionId,
+    childMachineName: snapshot.childMachineName,
+    runtimeAlive: scopeRuntimeAlive,
+    machineRests,
+    computerGone,
+  });
+  const isRunning = displayStatus === "running";
+  const isPassive = displayStatus === "standby" || displayStatus === "paused";
+  const isCompleted = displayStatus === "completed";
+  const isStopped = displayStatus === "stopped";
+  const isFailed = displayStatus === "failed";
+  const canMessage = (isRunning || displayStatus === "standby") && onMessage != null && !isSpawnedChat && !isSyntheticWorkflowAgent(snapshot);
   const [messageOpen, setMessageOpen] = useState(false);
   const [messageDraft, setMessageDraft] = useState("");
   const [messageSending, setMessageSending] = useState(false);
@@ -1168,8 +1188,8 @@ function SubagentRow({
     }
   }, [messageDraft, messageSending, onMessage, pinKey, scopeSessionId, snapshot]);
   const nowMs = usePaneClock(isRunning);
-  const time = elapsedText(snapshot, nowMs);
-  const statusLabel = needsYou ? "needs you" : STATUS_LABEL[snapshot.status];
+  const time = elapsedText(snapshot, displayStatus, isRunning ? nowMs : undefined);
+  const statusLabel = needsYou ? "needs you" : STATUS_LABEL[displayStatus];
   const runningLabelTint = category === "background"
     ? "text-cyan-100/90"
     : "text-[color:var(--color-accent-bright,#C4B5FD)]";
@@ -1231,7 +1251,7 @@ function SubagentRow({
         <ChatSubagentGlyph
           id={snapshot.agentId ?? snapshot.taskId}
           color={color}
-          status={snapshot.status}
+          status={displayStatus}
           needsYou={needsYou}
           provider={rowProvider}
           agentType={snapshot.agentType}
@@ -1245,9 +1265,9 @@ function SubagentRow({
               "min-w-0 truncate font-sans text-[12.5px] leading-[1.35]",
               isRunning && runningLabelTint,
               isFailed && "text-rose-200/85",
-              isCompleted && "text-fg/55",
+              (isCompleted || isPassive) && "text-fg/55",
               isStopped && "text-fg/45",
-              !isRunning && !isFailed && !isCompleted && !isStopped && "text-fg/75",
+              !isRunning && !isFailed && !isCompleted && !isStopped && !isPassive && "text-fg/75",
             )}
             title={name}
           >
@@ -1756,6 +1776,7 @@ export function ChatSubagentsPanel({
   // The chat's filed subagents (the Work list leaves them out) and the child
   // chats its rows name, from the sessions of the machine it runs on.
   const scope = useChatRuntimeScope();
+  const waitRows = useChatEventWaitRows(scope.machineRests ? null : sessionId, scope.pin);
   // Self-healed first, so every count, cap, grouping and label below reads the
   // truthful status rather than a "running" the event stream never closed.
   const { rows: healedSnapshots, childById, managedChildIds } = useChatSubagentRows(
@@ -1769,12 +1790,17 @@ export function ChatSubagentsPanel({
   // a run whose runtime died must not stay "Active" with a live Stop.
   const workflowTaskIds = useMemo(() => workflowRunTaskIds(healedSnapshots), [healedSnapshots]);
   const workflowRunningCount = useMemo(
-    () => healedSnapshots.filter((snap) => snap.taskType === "local_workflow" && snap.status === "running").length,
-    [healedSnapshots],
+    () => healedSnapshots.filter((snap) => snap.taskType === "local_workflow" && resolveSubagentDisplayStatus({
+      status: snap.status,
+      standby: snap.standby,
+      childSessionId: paneRowChildSessionId(snap),
+      machineRests: scope.machineRests,
+    }) === "running").length,
+    [healedSnapshots, scope.machineRests],
   );
   const healedBackgroundItems = useMemo(
-    () => selfHealBackgroundSnapshots(backgroundItems, { runtimeAlive }),
-    [backgroundItems, runtimeAlive],
+    () => selfHealBackgroundSnapshots(backgroundItems, { runtimeAlive, computerGone: scope.computerGone }),
+    [backgroundItems, runtimeAlive, scope.computerGone],
   );
 
   const { subagents, managed, runningCount, completedCount, bgRunningCount } = useMemo(() => {
@@ -1802,10 +1828,17 @@ export function ChatSubagentsPanel({
       const managedChildId = paneRowChildSessionId(snap);
       if (managedChildId != null && managedChildIds.has(managedChildId)) managedList.push(snap);
       else list.push(snap);
-      if (snap.status === "running") {
+      const displayStatus = resolveSubagentDisplayStatus({
+        status: snap.status,
+        standby: snap.standby,
+        childSessionId: managedChildId,
+        childMachineName: snap.childMachineName,
+        machineRests: scope.machineRests,
+      });
+      if (displayStatus === "running") {
         running += 1;
         if (snap.background) bgRunning += 1;
-      } else if (snap.status === "completed") {
+      } else if (displayStatus === "completed") {
         completed += 1;
       }
     }
@@ -1818,7 +1851,7 @@ export function ChatSubagentsPanel({
       completedCount: completed,
       bgRunningCount: bgRunning,
     };
-  }, [healedSnapshots, managedChildIds, workflowTaskIds]);
+  }, [healedSnapshots, managedChildIds, scope.machineRests, workflowTaskIds]);
 
   const [expandedFinishedIds, setExpandedFinishedIds] = useState<Set<string>>(() => new Set());
   const annotatedSubagents = useMemo(() => annotateSubagentTree(subagents), [subagents]);
@@ -2095,23 +2128,38 @@ export function ChatSubagentsPanel({
     (snap.childSessionId != null && childById.get(snap.childSessionId)?.phase === "needs_you")
     || (waitingSubagentKeys?.has(subagentAgentKey(snap) ?? snap.taskId) ?? false);
   const subagentNeedsYouCount = subagentGroups.active.filter(subagentNeedsYou).length;
-  const subagentRunningCount = subagentGroups.active.filter((item) => item.status === "running" && !subagentNeedsYou(item)).length;
-  const subagentFailedCount = subagentGroups.active.filter((item) => item.status === "failed").length;
+  const subagentDisplayOf = (item: ChatSubagentSnapshot) => resolveSubagentDisplayStatus({
+    status: item.status,
+    standby: item.standby,
+    childSessionId: item.childSessionId,
+    childMachineName: item.childMachineName,
+    runtimeAlive,
+    machineRests: scope.machineRests,
+    computerGone: scope.computerGone,
+  });
+  const subagentRunningCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "running" && !subagentNeedsYou(item)).length;
+  const subagentStandbyCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "standby" && !subagentNeedsYou(item)).length;
+  const subagentPausedCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "paused" && !subagentNeedsYou(item)).length;
+  const subagentFailedCount = subagentGroups.active.filter((item) => subagentDisplayOf(item) === "failed").length;
   const subagentHintParts = compactPaneHint([
     { count: subagentRunningCount, text: "running" },
     { count: subagentNeedsYouCount, text: subagentNeedsYouCount === 1 ? "needs you" : "need you" },
+    { count: subagentStandbyCount, text: "standing by" },
+    { count: subagentPausedCount, text: "paused" },
     { count: subagentFailedCount, text: "failed" },
   ]);
   const managedNeedsYouCount = managedGroups.active.filter(subagentNeedsYou).length;
   const managedHintParts = compactPaneHint([
-    { count: managedGroups.active.filter((item) => item.status === "running" && !subagentNeedsYou(item)).length, text: "running" },
+    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "running" && !subagentNeedsYou(item)).length, text: "running" },
     { count: managedNeedsYouCount, text: managedNeedsYouCount === 1 ? "needs you" : "need you" },
-    { count: managedGroups.active.filter((item) => item.status === "failed").length, text: "failed" },
+    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "standby" && !subagentNeedsYou(item)).length, text: "standing by" },
+    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "paused" && !subagentNeedsYou(item)).length, text: "paused" },
+    { count: managedGroups.active.filter((item) => subagentDisplayOf(item) === "failed").length, text: "failed" },
   ]);
-  const backgroundRunningCount = backgroundGroups.active.filter((item) => item.status === "running").length;
+  const backgroundRunningCount = scope.machineRests ? 0 : backgroundGroups.active.filter((item) => item.status === "running").length;
   const backgroundFailedCount = backgroundGroups.active.filter((item) => item.status === "failed").length;
-  const scheduleRunningCount = scheduleGroups.active.filter((item) => item.status === "running").length;
-  const shellRunningCount = shells.filter((shell) => shell.status === "running").length;
+  const scheduleRunningCount = scope.machineRests ? 0 : scheduleGroups.active.filter((item) => item.status === "running").length;
+  const shellRunningCount = scope.machineRests ? 0 : shells.filter((shell) => shell.status === "running").length;
   const scheduleFailedCount = scheduleGroups.active.filter((item) => item.status === "failed").length;
 
   const stickyHeaders = variant === "pane";
@@ -2125,7 +2173,7 @@ export function ChatSubagentsPanel({
   const hasScheduled = scheduleItems.length > 0;
   const hasWatches = terminalWatches.length > 0;
   const hasTerminalsReadFailure = Boolean(shellsLoadFailure || terminalWatchesLoadFailure);
-  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
+  const hasAnything = Boolean(waitRows || teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
     || hasTerminalsReadFailure || hasWatches || hasBackground || hasScheduled;
   const retryTerminalsRead = () => {
     if (shellsLoadFailure) onRetryShells?.();
@@ -2319,6 +2367,7 @@ export function ChatSubagentsPanel({
         />
       ) : null}
 
+      {waitRows}
       {/* ── Schedule (schedule kinds only) ───────────────────────── */}
       {hasScheduled ? (
         <PaneScalableSection

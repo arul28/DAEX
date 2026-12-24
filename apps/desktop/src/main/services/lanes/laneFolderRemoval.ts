@@ -1,16 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
+import { runGitOrThrow } from "../git/git";
+import { GIT_TREE_WRITE_TIMEOUT_MS } from "../git/gitTimeouts";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { pathsEqual } from "../shared/pathCompare";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
+import { sameFolder } from "../shared/sameFolder";
 import {
   deletingTrashName,
   isInUseError,
   removeTrashInBackground,
   sweepDeletingTrash,
 } from "../shared/deletingTrash";
+import { reapLaneFolderProcesses } from "../processes/laneFolderProcessReaper";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -89,8 +93,45 @@ export async function removeWorktreeDirectoryWithRecovery(targetPath: string): P
   }
 }
 
+/**
+ * Remove a checkout nobody keeps (a failed create, an orphan): its folder, and
+ * Git's record of it alone, locked or not.
+ *
+ * On Windows `git worktree remove` never gets a folder that exists: Git for
+ * Windows follows a junction in it (a linked `node_modules`) and empties what
+ * it points to. Given a folder that is gone it only drops the record and,
+ * unlike `git worktree prune`, keeps the record of every other worktree whose
+ * folder is missing right now (one on an unplugged drive).
+ */
+export async function removeWorktreeCheckout(target: string, projectRoot: string): Promise<void> {
+  const git = (args: string[], timeoutMs = 30_000) => runGitOrThrow(["worktree", ...args], { cwd: projectRoot, timeoutMs });
+  // Read first: the delete can take the folder's `.git` pointer and then stop.
+  const record = findOwnWorktreeRecord(target, projectRoot);
+  if (process.platform !== "win32") {
+    try {
+      await git(["remove", "--force", "--force", target], GIT_TREE_WRITE_TIMEOUT_MS);
+      if (!fs.existsSync(target)) return;
+    } catch {
+      // Not a worktree (any more).
+    }
+    // What is left of the folder goes below.
+  }
+  try {
+    await removeWorktreeDirectoryWithRecovery(target);
+  } catch (error) {
+    // A file is still held open. Drop the record of the half-deleted folder, so its branch is free.
+    await git(["unlock", target]).catch(() => undefined);
+    if (record) await removeWorktreeRecord(record);
+    throw error;
+  }
+  // It also fails when Git has no record, which is the state wanted here.
+  await git(["remove", "--force", "--force", target]).catch((error: unknown) => {
+    if (record && fs.existsSync(record)) throw error;
+  });
+}
+
 /** A lane folder renamed aside (see `shared/deletingTrash`), removed without waiting. */
-export function removeLaneTrashInBackground(trashPath: string, logger: Logger): void {
+export function removeLaneTrashInBackground(trashPath: string, logger: Pick<Logger, "info" | "warn">): void {
   removeTrashInBackground(trashPath, {
     remove: removeWorktreeDirectoryWithRecovery,
     logger,
@@ -99,13 +140,58 @@ export function removeLaneTrashInBackground(trashPath: string, logger: Logger): 
 }
 
 /** Finish removing renamed-aside lane folders an earlier run did not get to. */
-export function sweepLaneDeletingTrash(parentDir: string, logger: Logger): Promise<void> {
+export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "info" | "warn">, accept?: (name: string) => boolean): Promise<void> {
   return sweepDeletingTrash(parentDir, {
+    accept,
     // A folder Git still has metadata for was never pruned — its move back
     // failed, or Git kept a locked worktree. That checkout is not trash.
-    keep: gitAdminDirStillExists,
-    removeInBackground: (trashPath) => removeLaneTrashInBackground(trashPath, logger),
+    keep: async (trashPath) => await gitAdminDirStillExists(trashPath) && !(await recordTakenByNewerCheckout(trashPath)),
+    removeInBackground: (trashPath) => {
+      void reapLaneFolderProcesses(trashPath, { logger })
+        .catch((error) => {
+          logger.warn("lane.delete.trash_process_reap_failed", {
+            trashPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => removeLaneTrashInBackground(trashPath, logger));
+    },
   });
+}
+
+/**
+ * A brain that stopped while it removed a deleted lane's folder left the rest
+ * of it, renamed aside. Notes what is in these folders now and, `delayMs`
+ * later, removes such leftovers among it: never a folder a delete moved aside
+ * since, which that delete finishes (or the spare pool takes). One folder
+ * after the other, so a drive that doesn't answer holds one read, not all of
+ * them. Returns what cancels it.
+ */
+export function sweepLaneTrashLeftBefore(parentDirs: readonly string[], delayMs: number, logger: Pick<Logger, "info" | "warn">): () => void {
+  let cancelled = false;
+  let lastRead: Promise<unknown> = Promise.resolve();
+  const left = [...new Set(parentDirs.map((parentDir) => path.resolve(parentDir)))].map((dir) => {
+    const names: Promise<ReadonlySet<string>> = lastRead
+      .then(() => nonAsarFs.promises.readdir(dir))
+      .then((found) => new Set(found), () => new Set<string>());
+    lastRead = names;
+    return { dir, names };
+  });
+  const timer = setTimeout(() => void (async () => {
+    for (const { dir, names } of left) {
+      // A slow drive can still be reading.
+      const before = await names;
+      if (cancelled) return;
+      await sweepLaneDeletingTrash(dir, logger, (name) => before.has(name));
+    }
+  })().catch((error: unknown) => {
+    logger.warn("lane.delete.trash_sweep_failed", { error: error instanceof Error ? error.message : String(error) });
+  }), delayMs);
+  timer.unref?.();
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
 }
 
 export async function gitAdminDirStillExists(checkoutPath: string): Promise<boolean> {
@@ -120,6 +206,26 @@ export async function gitAdminDirStillExists(checkoutPath: string): Promise<bool
   const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(pointer)?.[1];
   if (!gitdir) return true;
   return fs.existsSync(path.resolve(checkoutPath, gitdir));
+}
+
+/**
+ * Whether the record this trash folder points at is a newer checkout's: Git
+ * gives a checkout made again in the old place the record name the old one had.
+ */
+async function recordTakenByNewerCheckout(trashPath: string): Promise<boolean> {
+  const adminDirOf = async (folder: string): Promise<string | null> => {
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(await fs.promises.readFile(path.join(folder, ".git"), "utf8"))?.[1];
+    return gitdir ? path.resolve(folder, gitdir) : null;
+  };
+  try {
+    const adminDir = await adminDirOf(trashPath);
+    if (!adminDir) return false;
+    const recorded = path.resolve(adminDir, (await fs.promises.readFile(path.join(adminDir, "gitdir"), "utf8")).trim());
+    const holder = path.dirname(recorded);
+    return !sameFolder(holder, trashPath) && sameFolder(await adminDirOf(holder), adminDir);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -169,11 +275,13 @@ const FOLDER_RELEASE_POLL_MS = 500;
  */
 export async function moveLaneFolderAsideWhenReleased(
   target: string,
-  options: { waitMs?: number } = {},
+  options: { waitMs?: number; beforeRename?: () => Promise<void> } = {},
 ): Promise<string> {
   const trashPath = path.join(path.dirname(target), deletingTrashName(path.basename(target)));
   const deadline = Date.now() + (options.waitMs ?? FOLDER_RELEASE_WAIT_MS);
   for (;;) {
+    // A busy folder may have changed while waiting for a handle to close.
+    if (options.beforeRename) await options.beforeRename();
     try {
       await fs.promises.rename(target, trashPath);
       return trashPath;
@@ -187,21 +295,21 @@ export async function moveLaneFolderAsideWhenReleased(
 
 /**
  * Turn a rename aside into a removal. Moves the worktree folder
- * aside (`moveAside`; null when it could not, with nothing changed), has git
- * prune its now-missing record, and confirms git no longer lists it. When git
- * kept the record (a locked worktree, a failed prune, or no way to tell), the
- * folder goes back where it was so it stays a working checkout.
+ * aside (`moveAside`; null when it could not, with nothing changed), drops
+ * git's record of it, and confirms git no longer lists it. When git kept the
+ * record (a locked worktree, a failed drop, or no way to tell), the folder
+ * goes back where it was so it stays a working checkout.
  *
  * Returns the trash path, which the caller removes; or a null trash path with
  * the folder in its place, and `keptReason` when it had been moved and came
  * back. Throws when the folder could not be moved back.
  */
-export async function moveWorktreeAsideAndPrune(
+export async function moveWorktreeAsideAndUnregister(
   target: string,
   opts: {
     moveAside: (target: string) => Promise<string | null>;
-    /** Null when the prune succeeded, else what git said. */
-    prune: () => Promise<string | null>;
+    /** Drop git's record of `target` alone. Null when it is gone, else why it was kept. */
+    dropRecord: () => Promise<string | null>;
     /** Whether git still lists `target` as a worktree; null when it could not tell. */
     isListed: () => Promise<boolean | null>;
   },
@@ -210,7 +318,7 @@ export async function moveWorktreeAsideAndPrune(
   if (!trashPath) return { trashPath: null };
   let keptReason: string | null = null;
   try {
-    keptReason = await opts.prune();
+    keptReason = await opts.dropRecord();
     if (keptReason === null) {
       const listed = await opts.isListed();
       // Unknown counts as listed: the folder goes back.
@@ -282,7 +390,7 @@ export function findOwnWorktreeRecord(folder: string, projectRoot: string): stri
 export async function removeWorktreeRecord(adminDir: string): Promise<string | null> {
   if (fs.existsSync(path.join(adminDir, "locked"))) return "Git has this worktree locked.";
   try {
-    await fs.promises.rm(adminDir, { recursive: true, force: true });
+    await fs.promises.rm(adminDir, { recursive: true, force: true, maxRetries: 3 });
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);

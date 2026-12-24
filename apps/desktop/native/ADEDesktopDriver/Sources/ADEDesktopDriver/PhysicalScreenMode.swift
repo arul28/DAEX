@@ -587,10 +587,7 @@ final class PhysicalScreenSession: NSObject {
     }
 
     private static func realDisplays() -> [CGDirectDisplayID] {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).filter { id in
+        OneScreenMode.onlineDisplays().filter { id in
             !VirtualDisplayIdentity.isADEDisplay(id)
                 // The copies in a mirror set show the same picture.
                 && CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay
@@ -1192,10 +1189,11 @@ final class PhysicalScreenSession: NSObject {
         }
     }
 
+    /// Unread counts as more than one: the check for a single display is the lenient one.
     private func onlineDisplayCount() -> Int {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return 2 }
+        let count = OneScreenMode.onlineDisplays().count
+        guard count > 0 else { return 2 }
         // A verified mirror pair is one input surface. Other lane displays still count.
-        return Int(count) - (fit?.route.valid == true ? 1 : 0)
+        return count > 1 && fit?.route.valid == true ? count - 1 : count
     }
 }

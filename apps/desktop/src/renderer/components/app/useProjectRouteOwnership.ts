@@ -22,15 +22,20 @@ export function serializeProjectRoute(location: Pick<Location, "pathname" | "sea
   return `${pathname}${location.search ?? ""}${location.hash ?? ""}`;
 }
 
-/** The route a project remembers for a location: no one-shot external file. */
+/** Asks for something once (a file from outside, a voice call): never brought back with a remembered route. */
+const ONE_SHOT_PARAMS_BY_PATH: Readonly<Record<string, readonly string[]>> = {
+  "/files": ["externalPath", "externalOpen"],
+  "/work": ["call"],
+};
+
+/** The route a project remembers for a location, without its one-shot params. */
 export function serializeStoredProjectRoute(location: Pick<Location, "pathname" | "search" | "hash">): string | null {
   const route = serializeProjectRoute(location);
   if (!route) return null;
-  if (location.pathname !== "/files") return route;
+  const oneShot = ONE_SHOT_PARAMS_BY_PATH[location.pathname] ?? [];
   const params = new URLSearchParams(location.search ?? "");
-  if (!params.has("externalPath") && !params.has("externalOpen")) return route;
-  params.delete("externalPath");
-  params.delete("externalOpen");
+  if (!oneShot.some((key) => params.has(key))) return route;
+  for (const key of oneShot) params.delete(key);
   const search = params.toString();
   return `${location.pathname}${search ? `?${search}` : ""}${location.hash ?? ""}`;
 }

@@ -188,7 +188,7 @@ describe.skipIf(!LIVE)("cross-machine agents, live, two brains in one process", 
         dispose: async () => {},
         disposeAll: async () => {},
       };
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [record.rootPath] });
+      const bridge = createAgentMachineBridge({ appVersion: "test" });
       const cross = createCrossScopeChats({
         projectRegistry: registry,
         scopeRegistry,
@@ -517,7 +517,7 @@ describe.skipIf(!LIVE)("cross-machine agents, live, two brains in one process", 
       sh(A.projectRoot, "git add unpushed.txt && git commit -qm unpushed");
       const notOnOrigin = await cli(["shell", "start", "--machine", "Machine B", "--discard", "--wait", "--text", "--", "true"]);
       console.log("[xm-shell] not on origin", notOnOrigin.status, notOnOrigin.stderr.slice(-400));
-      expect(notOnOrigin.stderr + notOnOrigin.stdout).toContain("Push it first");
+      expect(notOnOrigin.stderr + notOnOrigin.stdout).toContain("not on origin");
       sh(A.projectRoot, "git reset -q --hard HEAD~1");
 
       const cleaned = await cli(["shell", "clean", "--machine", "Machine B", "--text"]);

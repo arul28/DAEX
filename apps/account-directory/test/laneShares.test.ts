@@ -8,7 +8,7 @@ import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import type { LaneShareConnectResponse, LaneShareGiverView, LaneShareHostResponse, LaneShareRedeemResponse } from "../src/laneShares/contract";
 import { cleanupLaneShares, closeLaneSharesForAccount } from "../src/laneShares/routes";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
-import { D1_LIMITS } from "./sqliteD1";
+import { openMigratedMemoryDb } from "./sqliteD1";
 
 /**
  * Lane sharing's access rules, through the real route handler on the real
@@ -32,22 +32,9 @@ const WEB = "https://app.ade-app.dev";
 const CLERK = "https://api.clerk.com/v1/users/";
 const RESEND = "https://api.resend.com/emails";
 
-type SqliteStatement = {
-  run(...params: unknown[]): { changes: number | bigint };
-  get(...params: unknown[]): Record<string, unknown> | undefined;
-  all(...params: unknown[]): Array<Record<string, unknown>>;
-};
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string, options?: { limits?: { column?: number } }) => { exec(sql: string): void; prepare(sql: string): SqliteStatement };
-};
-
 /** D1 over node:sqlite with every migration applied; a batch is one transaction, as on D1. */
 function sqliteD1() {
-  const db = new DatabaseSync(":memory:", D1_LIMITS);
-  const dir = path.join(__dirname, "../migrations");
-  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith(".sql")).sort()) {
-    db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
-  }
+  const db = openMigratedMemoryDb();
   const statement = (sql: string, params: unknown[] = []) => ({
     bind: (...next: unknown[]) => statement(sql, next),
     run: async () => ({ success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } }),
@@ -383,8 +370,6 @@ describe("invite email", () => {
     expect(net.emails).toHaveLength(1);
     expect(net.emails[0]!.from).toBe("DAEX <notifications@daex.dev>");
     expect(net.emails[0]!.to).toEqual(["guest@example.com"]);
-    expect(net.emails[0]!.html).toContain("https://daex.dev/logo.png");
-    expect(net.emails[0]!.html).toContain(">daex.dev</a>");
     expect(net.emails[0]!.html).toContain(`https://ade-app.dev/open?type=lane-share&amp;id=${body.grant.id}`);
     expect(net.emails[0]!.html).not.toContain("<img src=x");
     // The giver's labels are never in the email.

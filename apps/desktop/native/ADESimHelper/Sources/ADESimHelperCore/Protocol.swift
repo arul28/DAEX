@@ -97,11 +97,30 @@ public struct FinishedRecording: Equatable, Sendable {
     }
 }
 
+/// Isolated encoder/server slot on one device's shared zero-copy capture engine.
+/// `local` serves desktop viewers at full fidelity; `remote` serves phones/web
+/// with independent HEVC/downscale/bitrate pacing so WAN stalls never disturb Mac views.
+public enum StreamProfile: String, Equatable, Hashable, Sendable {
+    case local
+    case remote
+}
+
 /// One NDJSON line from ADE on stdin.
 public enum SimHelperCommand: Equatable, Sendable {
     case listDevices(id: String)
-    case captureStart(id: String, udid: String, fps: Int, scale: Double, bitrateKbps: Int?)
-    case captureStop(id: String, udid: String)
+    case captureStart(
+        id: String,
+        udid: String,
+        fps: Int,
+        scale: Double,
+        bitrateKbps: Int?,
+        profile: StreamProfile = .local,
+        codec: String? = nil,
+        maxLongEdge: Int? = nil
+    )
+    case captureStop(id: String, udid: String, profile: StreamProfile? = nil)
+    /// Ask an active stream encoder to emit an IDR immediately without tearing down VTCompressionSession.
+    case forceKeyframe(id: String, udid: String, profile: StreamProfile? = nil)
     case touch(id: String, udid: String, phase: TouchPhase, point: DevicePoint)
     case multiTouch(id: String, udid: String, phase: TouchPhase, first: DevicePoint, second: DevicePoint)
     case swipe(id: String, udid: String, start: DevicePoint, end: DevicePoint, durationMs: Int, checkEffect: Bool = false)
@@ -110,18 +129,29 @@ public enum SimHelperCommand: Equatable, Sendable {
     case key(id: String, udid: String, phase: KeyPhase, usage: Int)
     /// `paceMs`: the pause between keys a running recording asked for, so a
     /// video shows typing; 0 keeps the shortest gap the keyboard takes.
-    case type(id: String, udid: String, text: String, paceMs: Int = 0)
+    case type(id: String, udid: String, text: String, paceMs: Int = 0, clear: Bool = false)
     /// `space` is the anchor's and the delta's.
     case scroll(id: String, udid: String, deltaX: Double, deltaY: Double, anchor: DevicePoint?, space: PointSpace, checkEffect: Bool = false)
     case orientation(id: String, udid: String, value: Int)
-    /// A foldable's pose: one of `DevicePosture.poses`, or a raw hinge angle in degrees (0–180).
-    case posture(id: String, udid: String, pose: String?, angle: Double?)
+    /// A foldable's pose: one of `DevicePosture.poses`, or a raw hinge angle in degrees (0–180),
+    /// with an optional physical orientation applied atomically in the same turn.
+    case posture(id: String, udid: String, pose: String?, angle: Double?, orientationValue: Int? = nil)
+    /// Where a person's hinge is right now. The newest one wins; `id` is empty
+    /// when the sender wants no reply. `pose` names the preset it came to rest on.
+    /// Without an angle it only turns the phone, and the hinge stays where it is
+    /// or goes on to where it was sent.
+    case hingeLive(id: String, udid: String, angle: Double?, orientationValue: Int?, pose: String?)
+    /// A person's finger, as timed samples. `id` as in `hingeLive`.
+    case touchLive(id: String, udid: String, batch: LiveTouchBatch)
     /// The hinge angle, physical orientation and which display is active.
     case postureGet(id: String, udid: String)
     case axDescribe(id: String, udid: String)
     case axFind(id: String, udid: String, query: [String: String])
     case inputFrame(id: String, udid: String, before: String?, timeoutMs: Int? = nil, settleMs: Int? = nil)
+    case tap(id: String, udid: String, point: DevicePoint, checkEffect: Bool = true, count: Int = 1)
     case checkedTap(id: String, udid: String, point: DevicePoint)
+    case settle(id: String, udid: String, quietMs: Int, timeoutMs: Int, waitForChange: Bool)
+    case watchFrame(id: String, udid: String, sinceHash: Int?, sinceSeq: UInt64?, timeoutMs: Int, settleMs: Int)
     /// The one element at a point (screen space, the tree's own points) and
     /// its children: a cheap re-read of a field after typing, no tree walk and
     /// no grid probe.
@@ -129,7 +159,7 @@ public enum SimHelperCommand: Equatable, Sendable {
     /// The element with keyboard focus in the frontmost app, or none.
     case axFocused(id: String, udid: String)
     case axFrontmost(id: String, udid: String)
-    case screenshot(id: String, udid: String, path: String)
+    case screenshot(id: String, udid: String, path: String, ifUnchangedHash: Int? = nil, ifUnchangedSeq: UInt64? = nil)
     case recordStart(
         id: String,
         udid: String,
@@ -153,25 +183,31 @@ public enum SimHelperCommand: Equatable, Sendable {
     public var id: String {
         switch self {
         case let .listDevices(id): return id
-        case let .captureStart(id, _, _, _, _): return id
-        case let .captureStop(id, _): return id
+        case let .captureStart(id, _, _, _, _, _, _, _): return id
+        case let .captureStop(id, _, _): return id
+        case let .forceKeyframe(id, _, _): return id
         case let .touch(id, _, _, _): return id
         case let .multiTouch(id, _, _, _, _): return id
         case let .swipe(id, _, _, _, _, _): return id
         case let .touchPath(id, _, _, _, _, _): return id
         case let .button(id, _, _): return id
         case let .key(id, _, _, _): return id
-        case let .type(id, _, _, _): return id
+        case let .type(id, _, _, _, _): return id
         case let .scroll(id, _, _, _, _, _, _): return id
         case let .orientation(id, _, _): return id
-        case let .posture(id, _, _, _): return id
+        case let .posture(id, _, _, _, _): return id
+        case let .hingeLive(id, _, _, _, _): return id
+        case let .touchLive(id, _, _): return id
         case let .postureGet(id, _): return id
         case let .inputFrame(id, _, _, _, _): return id
+        case let .tap(id, _, _, _, _): return id
+        case let .settle(id, _, _, _, _): return id
+        case let .watchFrame(id, _, _, _, _, _): return id
         case let .axDescribe(id, _), let .axFind(id, _, _), let .checkedTap(id, _, _): return id
         case let .axHit(id, _, _, _): return id
         case let .axFocused(id, _): return id
         case let .axFrontmost(id, _): return id
-        case let .screenshot(id, _, _): return id
+        case let .screenshot(id, _, _, _, _): return id
         case let .recordStart(id, _, _, _, _, _, _): return id
         case let .recordStop(id, _): return id
         case let .overlayTap(id, _, _): return id
@@ -185,30 +221,55 @@ public enum SimHelperCommand: Equatable, Sendable {
     public var udid: String? {
         switch self {
         case .listDevices, .quit: return nil
-        case let .captureStart(_, udid, _, _, _): return udid
-        case let .captureStop(_, udid): return udid
+        case let .captureStart(_, udid, _, _, _, _, _, _): return udid
+        case let .captureStop(_, udid, _): return udid
+        case let .forceKeyframe(_, udid, _): return udid
         case let .touch(_, udid, _, _): return udid
         case let .multiTouch(_, udid, _, _, _): return udid
         case let .swipe(_, udid, _, _, _, _): return udid
         case let .touchPath(_, udid, _, _, _, _): return udid
         case let .button(_, udid, _): return udid
         case let .key(_, udid, _, _): return udid
-        case let .type(_, udid, _, _): return udid
+        case let .type(_, udid, _, _, _): return udid
         case let .scroll(_, udid, _, _, _, _, _): return udid
         case let .orientation(_, udid, _): return udid
-        case let .posture(_, udid, _, _): return udid
+        case let .posture(_, udid, _, _, _): return udid
+        case let .hingeLive(_, udid, _, _, _): return udid
+        case let .touchLive(_, udid, _): return udid
         case let .postureGet(_, udid): return udid
         case let .inputFrame(_, udid, _, _, _): return udid
+        case let .tap(_, udid, _, _, _): return udid
+        case let .settle(_, udid, _, _, _): return udid
+        case let .watchFrame(_, udid, _, _, _, _): return udid
         case let .axDescribe(_, udid), let .axFind(_, udid, _), let .checkedTap(_, udid, _): return udid
         case let .axHit(_, udid, _, _): return udid
         case let .axFocused(_, udid): return udid
         case let .axFrontmost(_, udid): return udid
-        case let .screenshot(_, udid, _): return udid
+        case let .screenshot(_, udid, _, _, _): return udid
         case let .recordStart(_, udid, _, _, _, _, _): return udid
         case let .recordStop(_, udid): return udid
         case let .overlayTap(_, udid, _): return udid
         case let .overlayText(_, udid, _, _): return udid
         case let .deviceReset(_, udid): return udid
+        }
+    }
+
+    /// True for read-only frame observation commands (`settle`, `watch-frame`)
+    /// that wait for UI quiescence or changes and must not block subsequent
+    /// mutating input or device-reset commands on the same device.
+    public var isNonBlockingObserver: Bool {
+        switch self {
+        case .settle, .watchFrame: return true
+        default: return false
+        }
+    }
+
+    /// True for live input, which is handed over as it is read instead of
+    /// waiting its turn in the device's command chain.
+    public var isLiveInput: Bool {
+        switch self {
+        case .hingeLive, .touchLive: return true
+        default: return false
         }
     }
 }
@@ -228,6 +289,11 @@ public enum SimHelperParseFailure: Error, Equatable, Sendable {
 }
 
 public enum SimHelperCommandParser {
+    /// Far more than a sender collects between two sends.
+    static let maxLiveSamples = 512
+    /// A day. Keeps a nonsense time from overflowing the player's clock.
+    static let maxLiveGestureMs = 86_400_000.0
+
     /// Parse one NDJSON line.
     ///
     /// Returns `.success` for a command this build implements, `.failure` with
@@ -265,6 +331,13 @@ public enum SimHelperCommandParser {
             }
             return value
         }
+        func orientationValue() throws -> Int? {
+            guard let raw = number("orientationValue") else { return nil }
+            guard raw.isFinite, (1...4).contains(raw.rounded()) else {
+                throw Invalid.message("`orientationValue` must be a UIDeviceOrientation between 1 and 4.")
+            }
+            return Int(raw.rounded())
+        }
         func pointSpace() throws -> PointSpace {
             guard let raw = dictionary["space"] else { return .frame }
             guard let name = raw as? String, let space = PointSpace(rawValue: name) else {
@@ -277,6 +350,19 @@ public enum SimHelperCommandParser {
         }
 
         do {
+            func clampedInt(_ key: String, default fallback: Int, min lower: Int, max upper: Int) -> Int {
+                guard let raw = number(key), raw.isFinite else { return fallback }
+                let bounded = Swift.max(Double(lower), Swift.min(Double(upper), raw))
+                return Int(bounded.rounded())
+            }
+            func safeUInt64(_ key: String, min lower: UInt64 = 0) throws -> UInt64? {
+                guard let value = dictionary[key], !(value is NSNull) else { return nil }
+                guard let raw = number(key), raw.isFinite, raw >= Double(lower), raw <= 9_007_199_254_740_991 else {
+                    throw Invalid.message("`\(key)` must be a safe non-negative integer.")
+                }
+                return UInt64(raw.rounded())
+            }
+
             switch type {
             case "list-devices":
                 return .success(.listDevices(id: id))
@@ -305,10 +391,61 @@ public enum SimHelperCommandParser {
                     }
                     bitrateKbps = Int(raw)
                 }
-                return .success(.captureStart(id: id, udid: udid, fps: fps, scale: scale, bitrateKbps: bitrateKbps))
+                let profile: StreamProfile
+                if let rawProfile = dictionary["profile"] as? String {
+                    guard let parsed = StreamProfile(rawValue: rawProfile) else {
+                        throw Invalid.message("`profile` must be local or remote.")
+                    }
+                    profile = parsed
+                } else {
+                    profile = .local
+                }
+                var codec: String?
+                if let rawCodec = (dictionary["codec"] as? String)?.lowercased(), !rawCodec.isEmpty {
+                    guard rawCodec == "h264" || rawCodec == "hevc" else {
+                        throw Invalid.message("`codec` must be h264 or hevc.")
+                    }
+                    codec = rawCodec
+                }
+                var maxLongEdge: Int?
+                if let rawEdge = number("maxLongEdge") {
+                    guard rawEdge.isFinite, rawEdge >= 320, rawEdge <= 4096 else {
+                        throw Invalid.message("`maxLongEdge` must be between 320 and 4096.")
+                    }
+                    maxLongEdge = Int(rawEdge.rounded())
+                }
+                return .success(.captureStart(
+                    id: id,
+                    udid: udid,
+                    fps: fps,
+                    scale: scale,
+                    bitrateKbps: bitrateKbps,
+                    profile: profile,
+                    codec: codec,
+                    maxLongEdge: maxLongEdge
+                ))
 
             case "capture-stop":
-                return .success(.captureStop(id: id, udid: try requireUdid()))
+                let udid = try requireUdid()
+                var profile: StreamProfile?
+                if let rawProfile = dictionary["profile"] as? String {
+                    guard let parsed = StreamProfile(rawValue: rawProfile) else {
+                        throw Invalid.message("`profile` must be local or remote.")
+                    }
+                    profile = parsed
+                }
+                return .success(.captureStop(id: id, udid: udid, profile: profile))
+
+            case "force-keyframe":
+                let udid = try requireUdid()
+                var profile: StreamProfile?
+                if let rawProfile = dictionary["profile"] as? String {
+                    guard let parsed = StreamProfile(rawValue: rawProfile) else {
+                        throw Invalid.message("`profile` must be local or remote.")
+                    }
+                    profile = parsed
+                }
+                return .success(.forceKeyframe(id: id, udid: udid, profile: profile))
 
             case "touch":
                 let udid = try requireUdid()
@@ -416,7 +553,8 @@ public enum SimHelperCommandParser {
                     throw Invalid.message("`text` is required for type.")
                 }
                 let paceMs = max(0, min(200, Int(number("paceMs") ?? 0)))
-                return .success(.type(id: id, udid: udid, text: text, paceMs: paceMs))
+                let clear = (dictionary["clear"] as? NSNumber)?.boolValue ?? false
+                return .success(.type(id: id, udid: udid, text: text, paceMs: paceMs, clear: clear))
 
             case "scroll":
                 let udid = try requireUdid()
@@ -460,7 +598,35 @@ public enum SimHelperCommandParser {
                         throw Invalid.message("posture needs `pose`, or an `angle` between 0 and 180.")
                     }
                 }
-                return .success(.posture(id: id, udid: udid, pose: pose, angle: pose == nil ? angle : nil))
+                return .success(.posture(
+                    id: id,
+                    udid: udid,
+                    pose: pose,
+                    angle: pose == nil ? angle : nil,
+                    orientationValue: try orientationValue()
+                ))
+
+            case "hinge-live":
+                let udid = try requireUdid()
+                let pose = (dictionary["pose"] as? String)?.lowercased()
+                if let pose, !DevicePosture.poses.contains(pose) {
+                    throw Invalid.message("`pose` must be one of closed, open, laptop, book, tent.")
+                }
+                let turn = try orientationValue()
+                // A pose is its own angle; a sensor may read a little past an end.
+                var angle = pose.flatMap(DevicePosture.angle(ofPose:))
+                let namesAngle = dictionary["angle"].map { !($0 is NSNull) } ?? false
+                if angle == nil, namesAngle || turn == nil { angle = try requireNumber("angle") }
+                return .success(.hingeLive(
+                    id: id,
+                    udid: udid,
+                    angle: angle.map { min(180, max(0, $0)) },
+                    orientationValue: turn,
+                    pose: pose
+                ))
+
+            case "touch-live":
+                return .success(.touchLive(id: id, udid: try requireUdid(), batch: try liveTouchBatch(dictionary)))
 
             case "posture-get":
                 return .success(.postureGet(id: id, udid: try requireUdid()))
@@ -475,8 +641,41 @@ public enum SimHelperCommandParser {
                     timeoutMs: timeoutMs,
                     settleMs: settleMs
                 ))
+            case "tap":
+                let checkEffect = (dictionary["checkEffect"] as? NSNumber)?.boolValue ?? true
+                let count = clampedInt("count", default: 1, min: 1, max: 3)
+                return .success(.tap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y"), checkEffect: checkEffect, count: count))
+
             case "checked-tap":
                 return .success(.checkedTap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y")))
+
+            case "settle":
+                let udid = try requireUdid()
+                let quietMs = clampedInt("quietMs", default: FrameSettler.defaultQuietMs, min: FrameSettler.minQuietMs, max: FrameSettler.maxQuietMs)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
+                let waitForChange = (dictionary["waitForChange"] as? NSNumber)?.boolValue ?? false
+                return .success(.settle(
+                    id: id,
+                    udid: udid,
+                    quietMs: quietMs,
+                    timeoutMs: timeoutMs,
+                    waitForChange: waitForChange
+                ))
+
+            case "watch-frame":
+                let udid = try requireUdid()
+                let sinceHash = (dictionary["sinceHash"] as? String).flatMap { Int($0) }
+                let sinceSeq = try safeUInt64("sinceSeq", min: 0)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
+                let settleMs = clampedInt("settleMs", default: 0, min: 0, max: FrameSettler.maxQuietMs)
+                return .success(.watchFrame(
+                    id: id,
+                    udid: udid,
+                    sinceHash: sinceHash,
+                    sinceSeq: sinceSeq,
+                    timeoutMs: timeoutMs,
+                    settleMs: settleMs
+                ))
 
             case "ax-find":
                 guard let query = dictionary["query"] as? [String: String], !query.isEmpty,
@@ -504,7 +703,15 @@ public enum SimHelperCommandParser {
                 guard let path = dictionary["path"] as? String, !path.isEmpty else {
                     throw Invalid.message("`path` is required for screenshot.")
                 }
-                return .success(.screenshot(id: id, udid: udid, path: path))
+                let ifUnchangedHash = (dictionary["ifUnchangedHash"] as? String).flatMap { Int($0) }
+                let ifUnchangedSeq = try safeUInt64("ifUnchangedSeq", min: 1)
+                return .success(.screenshot(
+                    id: id,
+                    udid: udid,
+                    path: path,
+                    ifUnchangedHash: ifUnchangedHash,
+                    ifUnchangedSeq: ifUnchangedSeq
+                ))
 
             case "record-start":
                 let udid = try requireUdid()
@@ -563,10 +770,54 @@ public enum SimHelperCommandParser {
                 return .failure(.unknownCommand(id: id, type: type))
             }
         } catch let Invalid.message(message) {
+            // Live input asks for a reply by sending an id.
+            if id.isEmpty, type == "hinge-live" || type == "touch-live" { return .failure(.unusable) }
             return .failure(.invalid(id: id, message: message))
         } catch {
             return .failure(.invalid(id: id, message: String(describing: error)))
         }
+    }
+
+    private static func liveTouchBatch(_ dictionary: [String: Any]) throws -> LiveTouchBatch {
+        func integer(_ key: String, in range: ClosedRange<Double>) -> Int? {
+            guard let raw = (dictionary[key] as? NSNumber)?.doubleValue, range.contains(raw) else { return nil }
+            return Int(raw)
+        }
+        guard let gesture = integer("g", in: 0...9_007_199_254_740_991) else {
+            throw Invalid.message("`g` must be a non-negative integer.")
+        }
+        guard let phase = (dictionary["p"] as? String).flatMap(LiveTouchPhase.init(rawValue:)) else {
+            throw Invalid.message("`p` must be begin, move, end or cancel.")
+        }
+        let rows = dictionary["s"] as? [[Any]] ?? []
+        guard rows.count <= maxLiveSamples else {
+            throw Invalid.message("`s` cannot exceed \(maxLiveSamples) samples.")
+        }
+        // A lift may come without a last position; nothing else means anything without one.
+        guard !rows.isEmpty || phase == .end || phase == .cancel else {
+            throw Invalid.message("`s` needs at least one sample.")
+        }
+        var prevMs = 0.0
+        let samples = try rows.map { row -> LiveTouchSample in
+            let values = row.compactMap { ($0 as? NSNumber)?.doubleValue }
+            guard values.count == row.count, values.count == 3 || values.count == 5,
+                  values.allSatisfy(\.isFinite), (prevMs...maxLiveGestureMs).contains(values[0]) else {
+                throw Invalid.message("Each sample must be monotonic [dtMs, x, y] or [dtMs, x, y, x2, y2].")
+            }
+            prevMs = values[0]
+            // Clamped, not refused: a drag that runs off the edge is a real one.
+            let fractions = values.dropFirst().map { min(1, max(0, $0)) }
+            return LiveTouchSample(
+                atMs: values[0],
+                points: stride(from: 0, to: fractions.count, by: 2).map { CGPoint(x: fractions[$0], y: fractions[$0 + 1]) }
+            )
+        }
+        return LiveTouchBatch(
+            gesture: gesture,
+            phase: phase,
+            screenID: integer("scr", in: 1...255).map(UInt32.init),
+            samples: samples
+        )
     }
 
     private enum Invalid: Error {
@@ -611,7 +862,12 @@ public enum SimHelperEvent: @unchecked Sendable {
     public var payload: [String: Any] {
         switch self {
         case let .ready(pid):
-            return ["type": "ready", "protocol": SimHelperProtocol.version, "pid": Int(pid)]
+            return [
+                "type": "ready",
+                "protocol": SimHelperProtocol.version,
+                "pid": Int(pid),
+                "capabilities": ["multiTap", "clearType", "streamProfiles", "forceKeyframe", "hevc", "liveHinge", "liveTouch"],
+            ]
         case let .ok(id, payload):
             var line: [String: Any] = ["type": "ok", "id": id]
             for (key, value) in payload { line[key] = value }

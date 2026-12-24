@@ -18,7 +18,7 @@ import {
   Qwen,
   XAI,
   ZAI,
-} from "@lobehub/icons";
+} from "../../lib/lobeIcons";
 import {
   parseDynamicCursorModelRef,
   parseDynamicDroidModelRef,

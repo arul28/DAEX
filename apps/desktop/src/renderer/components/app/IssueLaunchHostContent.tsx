@@ -165,10 +165,13 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
         : "";
       void copyLaunchPromptToClipboard(lastPrompt);
     }
+    const launchProjectScopeKey = projectBinding?.key?.trim() || projectRoot?.trim() || null;
     const creatingPlaceholders = entries
       .filter(({ config }) => !config.existingLaneId)
       .map(({ issue }) => ({ issueId: launchIssueIdentity(issue), tracker: issue.tracker, name: issue.laneName }));
-    if (creatingPlaceholders.length) rememberCreatingIssues({ issues: creatingPlaceholders });
+    if (creatingPlaceholders.length) {
+      rememberCreatingIssues({ issues: creatingPlaceholders, projectScopeKey: launchProjectScopeKey });
+    }
 
     updateStates(() => {
       const next = new Map<string, BatchLaunchItemState>();
@@ -230,7 +233,7 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
     }, {
       onItem: (issueId, patch) => {
         if (patch.laneId) {
-          clearCreatingIssue(issueId);
+          clearCreatingIssue(issueId, launchProjectScopeKey);
           batchMachineByLaneIdRef.current.set(patch.laneId, machine);
         }
         const earlyOutcome = patch.sessionId ? batchAgentReadinessRef.current.registerSession(issueId, patch.sessionId) : null;
@@ -244,7 +247,7 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
       },
     }).finally(() => batchAgentReadinessRef.current.finishRegistration());
 
-    for (const issueId of result.failedIssueIds) clearCreatingIssue(issueId);
+    for (const issueId of result.failedIssueIds) clearCreatingIssue(issueId, launchProjectScopeKey);
     if (pin) requestCrossMachineLanesForMachine(machine.machineId);
     else {
       // This host sits in AppShell, above the project's AppStoreProvider, so
@@ -259,7 +262,11 @@ export function IssueLaunchHostContent({ initialRequest }: { initialRequest?: Pe
       ]).catch(() => undefined);
     }
     if (!pin && (result.createdLaneIds.length || result.createdSessionIds.length)) {
-      rememberLaunchedLanes({ laneIds: result.createdLaneIds, sessionIds: result.createdSessionIds });
+      rememberLaunchedLanes({
+        laneIds: result.createdLaneIds,
+        sessionIds: result.createdSessionIds,
+        projectScopeKey: launchProjectScopeKey,
+      });
     }
   }, [launchPromptClipboardEnabled, projectBinding, projectRoot, refreshLanes, updateStates]);
 

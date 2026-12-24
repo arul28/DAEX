@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 /**
  * The parts of every provider sign-in, in the three places one runs: the
  * Settings and first-setup sheet (`ProviderSignInSheet`), the chat card that
@@ -224,26 +225,17 @@ export function SignInSheetDialog({
 export function SignInAccountNote({ providerLabel, expectedAccount }: { providerLabel: string; expectedAccount: string | null | undefined }) {
   const account = expectedAccount?.trim() || null;
   return (
-    <div role="note">
-      <Banner
-        layout="inline"
-        // A note to read, not news: no live region.
-        announce={false}
-        model={account
-          ? {
-            id: "sign-in-account-note",
-            tone: "warning",
-            icon: <UserFocus size={14} weight="bold" />,
-            title: `Sign in as ${account}.`,
-            detail: `Your browser can be on another account. Check the name on ${providerLabel}'s page before you approve.`,
-          }
-          : {
-            id: "sign-in-account-note",
-            tone: "warning",
-            icon: <UserFocus size={14} weight="bold" />,
-            title: `Check the account on ${providerLabel}'s page before you approve.`,
-          }}
-      />
+    // A quiet line to read, not a box and not news: no frame, no live region.
+    <div role="note" className="flex items-start gap-2 text-[12px] leading-[18px] text-muted-fg">
+      <UserFocus size={14} aria-hidden className="mt-[2px] shrink-0" />
+      <span className="min-w-0 [overflow-wrap:anywhere] [text-wrap:pretty]">
+        {account ? (
+          <>
+            <span className="font-semibold text-fg">Sign in as {account}.</span>
+            {` Your browser can be on another account. Check the name on ${providerLabel}'s page before you approve.`}
+          </>
+        ) : `Check the account on ${providerLabel}'s page before you approve.`}
+      </span>
     </div>
   );
 }
@@ -403,6 +395,7 @@ export function SignInCodePanel({
   codeTestId?: string;
 }) {
   const { copy, isCopied } = useCopyToClipboard();
+  const streamerMode = useStreamerMode();
   const [codeCopiedByOpen, setCodeCopiedByOpen] = useState(false);
   const [showQr, setShowQr] = useState(false);
   const openRef = useRef<HTMLButtonElement | null>(null);
@@ -421,8 +414,9 @@ export function SignInCodePanel({
         <div className="ade-sis-code-row" data-testid={codeTestId}>
           <button
             type="button"
+            data-streamer-private=""
             className="ade-sis-code"
-            aria-label={`One-time code ${deviceCode}. Copy it.`}
+            aria-label={streamerMode ? "Copy one-time code" : `One-time code ${deviceCode}. Copy it.`}
             title="Copy the code"
             onClick={() => void copy(deviceCode, "code")}
           >
@@ -446,14 +440,14 @@ export function SignInCodePanel({
           <button type="button" className="ade-sis-button" onClick={() => void copy(url, "link")}>
             {isCopied("link") ? <Check size={13} /> : <Copy size={13} />} {isCopied("link") ? "Copied" : "Copy link"}
           </button>
-          {deviceCode ? (
+          {deviceCode && !streamerMode ? (
             <button type="button" className="ade-sis-button" aria-pressed={showQr} onClick={() => setShowQr((shown) => !shown)}>
               <QrCode size={13} /> {showQr ? "Hide QR" : "QR"}
             </button>
           ) : null}
         </div>
       ) : null}
-      {url && deviceCode && showQr ? (
+      {url && deviceCode && showQr && !streamerMode ? (
         <div className="ade-sis-qr">
           <AdeQrCodeTile value={url} title={`Sign-in link for ${host ?? "the sign-in page"}`} size={132} style={{ padding: 10 }} />
           <span className="ade-sis-qr-note">Scan it with your phone to open the page there, then enter the code.</span>
@@ -504,6 +498,7 @@ export function SignInPasteBox({
           id={id}
           ref={inputRef}
           className="ade-sis-input"
+          data-streamer-private=""
           value={value}
           placeholder={placeholder}
           autoComplete="off"
@@ -575,29 +570,75 @@ export function SignInSuccess({
 }
 
 /**
+ * What went wrong, as plain lines with no frame: for the chat card, which is
+ * a frame already and holds the actions in its footer.
+ */
+function SignInPlainProblem({
+  title,
+  detail,
+  tone = "crit",
+  live = true,
+  children,
+}: {
+  title: string;
+  detail?: string | null;
+  tone?: "crit" | "neutral";
+  live?: boolean;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div role={live ? (tone === "crit" ? "alert" : "status") : undefined} className="flex items-start gap-2 text-[12px] leading-[18px]">
+      <WarningCircle size={15} weight="fill" aria-hidden className={`mt-[1.5px] shrink-0 ${tone === "crit" ? "text-error" : "text-muted-fg"}`} />
+      <div className="flex min-w-0 flex-col items-start gap-[2px] [overflow-wrap:anywhere] [text-wrap:pretty]">
+        <span className="text-[13px] font-semibold text-fg">{title}</span>
+        {detail ? <span className="text-muted-fg">{detail}</span> : null}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** "Copy details for support" as a quiet line, not a full-width button. */
+function CopyReportLine({ report }: { report: string }) {
+  const { copy, copied } = useCopyToClipboard();
+  return (
+    <button
+      type="button"
+      className="mt-[4px] inline-flex items-center gap-[5px] rounded-[4px] text-muted-fg underline-offset-2 hover:text-fg hover:underline"
+      onClick={() => void copy(report)}
+    >
+      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+      {copied ? "Copied" : "Copy details for support"}
+    </button>
+  );
+}
+
+/**
  * The sign-in finished on another account than the one ADE expected: "This
  * is B, not A", then Keep B or Try again. The new login is already saved;
- * Keep accepts it, Try again runs the sign-in once more.
+ * Keep accepts it, Try again runs the sign-in once more. `plain`: the words
+ * alone, for the chat card, whose footer has the two buttons.
  */
 export function SignInMismatch({
   expected,
   actual,
-  onKeep,
-  onTryAgain,
+  ...rest
 }: {
   expected: string;
   actual: string;
-  onKeep: () => void;
-  onTryAgain: () => void;
-}) {
+} & ({ plain: true } | { plain?: false; onKeep: () => void; onTryAgain: () => void })) {
+  const title = `This is ${actual}, not ${expected}.`;
+  const detail = `The browser approved another account. Keep it, or sign in again with ${expected}.`;
+  if (rest.plain) return <SignInPlainProblem title={title} detail={detail} />;
+  const { onKeep, onTryAgain } = rest;
   return (
     <Banner
       layout="inline"
       model={{
         id: "sign-in-mismatch",
         tone: "error",
-        title: `This is ${actual}, not ${expected}.`,
-        detail: `The browser approved another account. Keep it, or sign in again with ${expected}.`,
+        title,
+        detail,
         actions: [
           { label: "Try again", onClick: onTryAgain, variant: "primary" },
           { label: `Keep ${actual}`, onClick: onKeep, variant: "secondary" },
@@ -621,6 +662,7 @@ export function SignInFailure({
   report,
   tone = "crit",
   live = true,
+  plain = false,
   children,
 }: {
   title: string;
@@ -630,9 +672,19 @@ export function SignInFailure({
   tone?: "crit" | "neutral";
   /** False when the caller already wraps it in a live region. */
   live?: boolean;
+  /** No frame: for the chat card, which is a frame already. */
+  plain?: boolean;
   /** Extra lines under the cause (the account it had before). */
   children?: React.ReactNode;
 }) {
+  if (plain) {
+    return (
+      <SignInPlainProblem title={title} detail={detail} tone={tone} live={live}>
+        {children}
+        {report ? <CopyReportLine report={report} /> : null}
+      </SignInPlainProblem>
+    );
+  }
   const extra = children || report ? (
     <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       {children}

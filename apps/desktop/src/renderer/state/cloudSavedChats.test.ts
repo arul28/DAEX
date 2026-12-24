@@ -507,6 +507,34 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       env({ type: "status", turnStatus: "started", turnId: "t2", silentTurn: true }),
       env({ type: "text", text: "background note", turnId: "t2" }),
     ])).toBe(false);
+    // Turnless out-of-turn ACP background wakeups and late trailing events for an ended turn are not cut-short replies.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "failed", turnId: "t1" }),
+      env({ type: "text", text: "Individual quota reached. Resets in 4m30s." }),
+    ])).toBe(false);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "late chunk", turnId: "t1" }),
+    ])).toBe(false);
+    // A new turn's work (distinct turnId or new user message) after a prior done IS cut short.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "started next turn", turnId: "t2" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "user_message", text: "continue" }),
+      env({ type: "text", text: "working on it" }),
+    ])).toBe(true);
+    // An unfinished silent turn must not mask a real cut-short turn after it, and tool_call counts as turn work.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "status", turnStatus: "started", turnId: "t-silent", silentTurn: true }),
+      env({ type: "user_message", text: "real follow-up" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "tool_call", itemId: "tc-1", tool: "Read", args: {}, turnId: "t2" }),
+    ])).toBe(true);
   });
 
   it("opens a cloud chat that just fell asleep directly from the saved copy without waiting for wake and seeds the disk cache", async () => {
@@ -598,5 +626,52 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     expect(result).toEqual({ delivered: true });
     expect(pinFor).toHaveBeenCalledTimes(1);
     expect(messageSubagent).toHaveBeenCalledWith({ sessionId: "chat-1", taskId: "task-1", text: "Keep going" }, wokenPin);
+  });
+
+  it("routes sends through the new computer during a move handoff and downgrades transient errors to status notices", async () => {
+    const { shownChatNotice } = await import("../components/chat/chatNotice");
+    const { REMOTE_TARGET_NOT_FOUND_MESSAGE } = await import("../../shared/types/remoteRuntime");
+    const row = { chatId: "chat-moved", machineKey: "mk-old", laneId: "lane-moved", provider: "antigravity", model: "gemini" } as CloudSavedChatRow;
+    replaceSavedChatLocations([{
+      pinKey: PIN.key,
+      location: { machineKey: "mk-old", readMachineKey: "mk-old", chatId: "chat-moved", machineId: "env-cloud", computerGone: true, row },
+    }]);
+    const queueSend = vi.fn(async () => "sent" as const);
+    const send = vi.fn(async () => { throw new Error(REMOTE_TARGET_NOT_FOUND_MESSAGE); });
+    const api = withSavedChatReads({ send } as unknown as AgentChatApi, {} as never, () => false, {
+      pinFor: async () => null,
+      reached: () => {},
+      queueSend,
+      movedMachineKeyFor: () => "mk-new",
+    });
+
+    await expect(api.send({ sessionId: "chat-moved", text: "continue", clientSendId: "s-moved" }, PIN)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue" }),
+    );
+
+    // Direct send hitting REMOTE_TARGET_NOT_FOUND_MESSAGE right after old computer removal also queues to mk-new.
+    replaceSavedChatLocations([]);
+    replaceCloudConnectionTargets([]);
+    queueSend.mockClear();
+    await expect(api.send({ sessionId: "chat-moved", text: "continue 2", clientSendId: "s-moved-2" }, { ...PIN, hostname: "inst-old" } as OpenProjectBinding)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue 2" }),
+    );
+
+    // Transient or gone-target errors during an active/recent handoff render as a calm status notice, not red failure.
+    const downgraded = shownChatNotice(
+      { kind: "failure", message: REMOTE_TARGET_NOT_FOUND_MESSAGE },
+      true,
+      false,
+      "Approval Flow",
+      { toLabel: "X-Large" },
+    );
+    expect(downgraded).toEqual({
+      kind: "status",
+      message: "Connecting to X-Large… Your chat stays here and reconnects automatically.",
+    });
   });
 });

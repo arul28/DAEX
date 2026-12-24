@@ -349,6 +349,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
   };
 
   const deleteOne = async (ref: ArchiveItemRef, lanes: LaneArchiveIndex, force: boolean): Promise<void> => {
+    // Gone already: a chat selected with the subagent it takes along deletes both.
+    if ((ref.kind === "chat" || ref.kind === "shell") && ref.id && !deps.sessionService.get(ref.id)) return;
     await requireArchived(ref, lanes);
     if (ref.kind === "lane") {
       const teardownEnv = await buildLaneEnvTeardown(deps, ref.id, { includeArchived: true });
@@ -381,6 +383,8 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
     const result: ArchiveActionResult = { done: [], failed: [] };
     const lanes = laneArchiveIndex();
     for (const ref of args.items) {
+      // A chat's delete never waits by itself: without a pause, some hundred of them block DAEX until its watchdog restarts it.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       try {
         await run(ref, lanes);
         result.done.push({ kind: ref.kind, id: ref.id });

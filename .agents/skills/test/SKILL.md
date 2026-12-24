@@ -5,6 +5,19 @@ description: 'Prove the new code works: enforce the logging/PostHog ground truth
 
 # /test — Test Suite Steward
 
+## Before running tests
+
+Check the effective temporary directory in the same shell as the test command.
+
+```bash
+node -e "console.log(require('os').tmpdir())"
+node scripts/check-test-temp.mjs || exit 1
+```
+
+Keep TMPDIR (Windows TEMP and TMP) outside every project and worktree. Use an authorized scratch directory such as `/Volumes/Dev/scratch/<lane>/tmp` on the Dev drive. When writes are confined to the checkout, use isolated CI. Never bypass the check.
+
+A lane path may resolve to the parent repository. Create fixtures with `fs.mkdtempSync` or `fs.promises.mkdtemp` and keep the original directory for cleanup. Never recursively delete paths from a registry, command output, environment variable or inferred parent. To simulate a missing project, rename the fixture you created.
+
 ## Linux desktop evidence
 
 Classify Linux desktop and headless separately. Run existing focused tests once
@@ -72,7 +85,16 @@ CI (`node scripts/check-test-hygiene.mjs`) mechanically ratchets and blocks new:
 2. `no-over-mocked-test` — files where `vi.mock(` count exceeds `expect(` count;
 3. `no-dom-render-test` — `@vitest-environment jsdom`/`happy-dom`, `@testing-library/react`, `renderToStaticMarkup`, or `renderToString` tests;
 4. `no-wall-clock-sleep` — wall-clock `setTimeout` promise sleeps or `sleep(` waits in tests;
-5. `no-skipped-test` — committed `it.skip`/`test.skip`/`describe.skip`/`it.todo`/`test.todo`/`.only` blocks (use `skipIf` only for real OS/capability gates).
+5. `no-skipped-test` — committed `it.skip`/`test.skip`/`describe.skip`/`it.todo`/`test.todo`/`.only` blocks (use `skipIf` only for real OS/capability gates);
+6. `no-tsx-test-file` — React component render suites (`*.test.tsx`);
+7. `no-splinter-test-file` — 1–2 test splinter files instead of extending an existing contract suite;
+8. `no-kitchen-sink-test` — bloated `>1,500`-line test files;
+9. `no-ios-ui-or-sleep-test` — SwiftUI hosting/presentation tests or `Task.sleep`/`Thread.sleep` waits in `apps/ios/ADETests`.
+
+**Decision order (stop at the first match):**
+1. **10ms static invariant first:** If the bug class is structural (missing schema bump, missing wiring, forbidden import, bundle mismatch), enforce it in `scripts/check-repo-invariants.mjs` or ESLint — zero runtime cost and 100% coverage forever.
+2. **Upgraded/dirty-state or real-seam contract test:** Add or extend a test ONLY if it guards one of the six critical classes below through the public seam — and for persistence/schema/config changes, exercise *yesterday's upgraded user state*, not just a pristine empty DB.
+3. **Zero new tests (default):** Decline PR review-bot (CodeRabbit/Greptile) or agent requests to add unit tests outside those six classes in one line: `"No test: <reason>; validated by <how>."`
 
 In addition, enforce this bright-line **Allowed vs. Never write these** split:
 
@@ -370,6 +392,36 @@ cd apps/desktop && npx vitest run <file>
 
 Fix until passing before moving to the next.
 
+### 3e. Run the CLI against a throwaway project
+
+An agent shell carries its own project, lane and chat (`ADE_PROJECT_ROOT`,
+`ADE_WORKSPACE_ROOT`, `ADE_LANE_ID`, `ADE_CHAT_SESSION_ID`) and the installed
+brain's socket. A `daex` run in a fixture folder uses those, not the fixture, and
+writes to the real project (inside another repository it says so once on stderr). Clear them, and give the
+fixture its own home, project and socket:
+
+```bash
+node scripts/check-test-temp.mjs || exit 1
+F="$(node -e 'console.log(require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "ade-fixture-")))')" || exit 1
+S="$F/brain.sock"            # Windows: S=//./pipe/ade-fixture-<lane>
+mkdir -p "$F/home" "$F/project" && git -C "$F/project" init -q
+fx() {
+  env -u ADE_PROJECT_ROOT -u ADE_WORKSPACE_ROOT -u ADE_LANE_ID -u ADE_CHAT_SESSION_ID \
+    -u DAEX_PROJECT_ROOT -u DAEX_WORKSPACE_ROOT -u DAEX_LANE_ID -u DAEX_CHAT_SESSION_ID \
+    -u DAEX_RPC_SOCKET_PATH -u DAEX_RPC_URL -u DAEX_HOME \
+    -u ADE_RPC_SOCKET_PATH -u ADE_RPC_URL ADE_HOME="$F/home" \
+    node apps/ade-cli/dist/cli.cjs "$@"   # this lane's build, not the installed daex
+}
+fx --role cto serve --no-sync --socket "$S" > "$F/brain.log" 2>&1 &   # the brain, in the background
+fx --socket "$S" --project-root "$F/project" projects add "$F/project" --text
+fx --socket "$S" --project-root "$F/project" lanes list --text
+```
+
+- `--socket`, `--role` and `--project-root` go before the command (`serve` also
+  takes its own `--socket`, the one it listens on).
+- When done, stop that brain by its own PID (check its command line names your
+  socket first), then delete `$F`. Never stop a `daex` you did not start.
+
 ---
 
 ## Parity Passes (4–8)
@@ -495,10 +547,29 @@ Step 4: Apply required iOS updates
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 
-Step 5: Validate what you touched
-- At minimum: `xcrun swiftc -parse <changed swift files>` when a full Xcode
-  build/test run is unavailable.
-- Prefer an iOS build/test when the local simulator/runtime environment supports it.
+Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or test iOS)
+- GitHub Actions PR CI has zero iOS jobs (only `ios-testflight.yml` archives
+  asynchronously after desktop betas). Green PR CI proves nothing about Swift
+  changes, and `xcrun swiftc -parse` is syntax-only and NEVER counts as
+  validation.
+- Whenever the branch touches `apps/ios/`, compile the iOS app with Xcode on a
+  Mac (`daex apple` or `xcodebuild build-for-testing` with `-derivedDataPath`
+  on `/Volumes/Dev` or the lane's simulator cache) and confirm the build
+  succeeds.
+- Whenever the diff touches non-UI iOS logic (`Models/`, `Services/`, sync,
+  CRR/SQLite, auth/pairing, wire decoding, or `ADETests/`), find and run the
+  existing `ADETests` suites that cover the changed logic (not only modified
+  test files — e.g. changing `MobileUsageQuotaSnapshot` requires running
+  `UsageQuotaAccountDecodingTests`) via `-only-testing:ADETests/<Suite>` with
+  `-parallel-testing-enabled NO`, and confirm every required suite **passes**.
+  If changed logic spans multiple areas or no narrower suite can be reliably
+  identified, run the full `ADETests` target and note any uncovered area in the
+  report.
+- On Windows or Linux, follow **Another machine before "unverified"**: list
+  machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
+  naming the Mac and why), and run the Xcode build and relevant `ADETests`
+  there with `--machine`. If no Mac is reachable, report Mobile validation as
+  `blocked — iOS changes not compiled on a Mac`, never PASS.
 
 Step 6: Judge the screen, then prove it (required for every new or changed
 iPhone screen, sheet, menu, card or dialog on this branch)
@@ -529,10 +600,17 @@ Report:
 - Validation run and any environment limitations
 ```
 
-**Proof gate.** `/test` does not report Mobile as PASS while a changed iPhone
-or web screen has no screenshot in the proof drawer. "NOT PROVEN" rows go to
-the summary as **blocked**, and `/ship` does not merge over them unless the
-user accepts each one by name.
+**Proof & Mac-build gate.** `/test` does not report Mobile as PASS while:
+- any `apps/ios/` edit has not passed an Xcode build on a Mac (plus passing
+  `ADETests` suites covering any changed non-UI logic, falling back to full
+  `ADETests` when no narrower suite can be identified) — GitHub PR CI does not
+  build or test iOS; or
+- a changed iPhone or web screen has no screenshot in the proof drawer.
+
+Uncompiled `apps/ios/` changes and failing required `ADETests` stay **blocked**
+and `/ship` never merges over them. "NOT PROVEN" screens also go to the summary
+as **blocked**, and `/ship` does not merge over them unless the user accepts
+each one by name.
 
 ---
 

@@ -2,12 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { ArrowCounterClockwise, ArrowSquareOut, Cube, Pause, Play } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
 import { revealLabel } from "../../../../lib/platform";
-import { isWebClientMode } from "../../../../lib/webClientMode";
 import { plainErrorText } from "../../../../lib/plainError";
 import { base64ToBytes } from "../../../../lib/base64";
 import { formatBytes } from "../../../../../shared/formatting";
 import { BRAND } from "../../../../../shared/brand";
-import { runPathActionHere } from "../../pathOnThisComputer";
+import { canRunPathActionsHere, runPathActionHere } from "../../pathOnThisComputer";
 import { streamFileBytes } from "../streamBytes";
 import { extensionOf } from "../viewerRegistry";
 import type { PinnedFilesApi } from "../pinnedFilesApi";
@@ -212,7 +211,7 @@ export function Model3dViewer({ files, workspaceId, rootPath, pathPin, tab, cont
             <ArrowCounterClockwise size={14} />
           </button>
         ) : null}
-        {isWebClientMode() ? null : (
+        {!canRunPathActionsHere(pathPin) ? null : (
           <button type="button" onClick={() => openExternally("finder")} title={revealLabel} aria-label={revealLabel} className="rounded p-1 hover:bg-fg/5" style={{ color: COLORS.textMuted }}>
             <ArrowSquareOut size={14} />
           </button>
@@ -235,7 +234,7 @@ export function Model3dViewer({ files, workspaceId, rootPath, pathPin, tab, cont
             <div className="max-w-md text-sm" style={{ color: state.status === "error" ? COLORS.textMuted : COLORS.textDim }}>
               {state.status === "loading" ? `Loading ${tab.title}…` : state.message}
             </div>
-            {state.status === "error" && !isWebClientMode() ? (
+            {state.status === "error" && canRunPathActionsHere(pathPin) ? (
               <button
                 type="button"
                 onClick={() => openExternally("default")}

@@ -9,7 +9,7 @@ import {
 } from "../../../shared/cliLaunch";
 import type { AgentChatLaunchCliArgs, AgentChatLaunchCliResult } from "../../../shared/types/chat";
 import type { createLaneService } from "../lanes/laneService";
-import { cloudMacCliGuidance, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, isAdeCloudComputer, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import type { createPtyService } from "../pty/ptyService";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
@@ -25,7 +25,7 @@ import { markFeatureFound } from "../onboarding/featureFound";
 type LaneServiceForCliLaunch = Pick<
   ReturnType<typeof createLaneService>,
   "getLaneWorktreePath" | "getLaneBaseAndBranch"
->;
+> & Partial<Pick<ReturnType<typeof createLaneService>, "getArchivedCloudComputerLane" | "getCloudComputerLane" | "getPrimaryLane">>;
 
 type PtyServiceForCliLaunch = Pick<ReturnType<typeof createPtyService>, "create">;
 
@@ -84,7 +84,7 @@ export async function launchAgentChatCli(
   arg: AgentChatLaunchCliArgs,
   deps: AgentChatCliLaunchDeps,
 ): Promise<AgentChatLaunchCliResult> {
-  const laneId = typeof arg?.laneId === "string" ? arg.laneId.trim() : "";
+  const laneId = laneForNewWork(deps.laneService, typeof arg?.laneId === "string" ? arg.laneId : "");
   if (!laneId) throw new Error("agentChat.launchCli requires a laneId.");
   const provider = arg?.provider;
   if (!provider) throw new Error("agentChat.launchCli requires a provider.");

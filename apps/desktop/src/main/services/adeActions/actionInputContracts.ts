@@ -30,6 +30,8 @@ const providerContextProviderInput = PROVIDER_CONTEXT_PROVIDER_IDS.map((value) =
  * A new CTO-facing action without an entry here fails `ctoDomainCoverage.test`.
  */
 export type AdeActionInputContract = {
+  /** Public fields, before the RPC server adds caller identity and routing. */
+  publicKeys?: readonly string[];
   description?: string;
   input?: string;
   example?: string;
@@ -37,6 +39,20 @@ export type AdeActionInputContract = {
 
 type AdeActionInputContractTable =
   Partial<Record<AdeActionDomain, Partial<Record<string, AdeActionInputContract>>>>;
+
+/** One field list for discovery and dispatch. A trailing ? marks an optional field. */
+function deviceInput(fields: Record<string, string>, description?: string, example?: string): AdeActionInputContract {
+  return {
+    input: `object { ${Object.entries(fields).map(([key, type]) => `${key}: ${type}`).join(", ")} }`,
+    publicKeys: Object.keys(fields).map((key) => key.replace(/\?$/, "")),
+    ...(description && { description }),
+    ...(example && { example }),
+  };
+}
+
+function appleInput(fields: Record<string, string>, description?: string, example?: string): AdeActionInputContract {
+  return deviceInput({ "laneId?": "string", ...fields }, description, example);
+}
 
 const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   cto_state: {
@@ -277,9 +293,16 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex integrations status --text",
     },
   },
+  project_publish: {
+    request: {
+      description: "Show an in-chat Publish to GitHub card for a DAEX-hosted or local-only project. Returns {published: false, reason: \"already_github\"} immediately if the project is already on GitHub; otherwise waits for the person to approve or decline and publishes all branches and tags seamlessly when approved.",
+      input: "object { reason: string, name?: string, owner?: string, isPrivate?: boolean, timeoutMs?: number }",
+      example: "daex projects publish-github --reason \"Share this project on GitHub and enable pull requests\"",
+    },
+  },
   cloud: {
     status: {
-      description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, label, kind, cpu, memoryGb, hoursRate, usesHours, isDefault}], defaultSize (null when unreadable), agents {unattendedSpend, newComputersPerDay, newComputersToday, newComputersLeftToday, sizesAllowed, preset, setting}, message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
+      description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, label, kind, cpu, memoryGb, hoursRate, usesHours, isDefault}], defaultSize (null when unreadable), message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
       input: "no input",
       example: "daex cloud status --text",
     },
@@ -294,7 +317,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud hours --text",
     },
     referral: {
-      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite is entered in Settings › Account, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
+      description: `The account's DAEX Cloud invite link and what it earned: {code, link, friendsJoined, rewardsPaid, rewardsLeft, rewardLimit, rewardMilli, hoursEarnedMilli, canEnterCode, enterCodeUntil, hasReferrer, referredState, promo: {code, milli, state: pending | paid | refused} | null, creditScale}. A friend who enters the link gets rewardMilli's worth of credits, and so does this account when the friend's first chat runs on DAEX Cloud (${CLOUD_REFERRAL_REWARD_LIMIT} invites at most). A friend's invite or a promo code (one per account) is entered in Settings › Account, never from the CLI. Milli values are thousandths of a Medium-hour; credits are milli / 1000 x creditScale (10 under Pricing v3, else 1).`,
       input: "no input",
       example: "daex cloud invite --text",
     },
@@ -304,8 +327,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud phone-provider revyl",
     },
     invite_redeem: {
-      description: `Enter a friend's DAEX Cloud invite for this account: the invite link or its 8-character code. Once per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
-      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare code) }",
+      description: `Enter a code for this account: a friend's DAEX Cloud invite (the link or its 8-character code) or a promo code. One of either per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
+      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare invite or promo code) }",
       example: "App only: Settings › Account (desktop or phone). A terminal is refused.",
     },
     update: {
@@ -313,33 +336,23 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { machine: string }",
       example: "daex cloud update \"android vm\"",
     },
-    create: {
-      description: "Make a DAEX Cloud computer, signed in to the account. With a DAEX desktop attached its window approves the sign-in; otherwise the person approves from a link DAEX posts in your chat (the command waits up to 10 minutes). Costs credits. An agent never makes one alone: it asks the person on a card in its chat (a full-auto chat too), and with nobody to ask (an automation run, a DAEX MCP app) the answer is no. Agents start a lane instead (lane_launch, daex chat create --machine cloud --size <size>). Refused before any card when the account is out of credits, uses all its computers or has a full disk (status's canStartLane sentence). Returns the machine {instanceId, machineKey, name, joined}; with background: true, returns {requestId} at once to read with make_status.",
-      input: "object { kind?: \"box\" | \"vm\" (vm is a full computer: Android and Docker), shape?: \"small\" | \"medium\" | \"large\" | \"x-large\" or \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\", name?: string, background?: boolean }",
-      example: "daex cloud create --kind vm --shape 4x8 --name \"android vm\"",
-    },
     limits: {
-      description: "What agents may do on DAEX Cloud: {unattendedSpend, machinesPerDay, maxShape, allowMacStart, alwaysAllow, preset: ask | balanced | hands_off | custom}. Attended agents ask in their chat unless covered by a saved alwaysAllow rule.",
+      description: "Who may start a DAEX Cloud computer without asking: {alwaysAllow: [{id, scope: chat | scout | project | all, os: linux | mac | iphone, …}]}, the rules the person saved on approval cards. Everyone else's new computer asks the person first.",
       input: "none",
-      example: "daex cloud limits --text",
+      example: "daex cloud always-allowed --text",
     },
     set_limits: {
-      description: "Change what agents may do: a level in `preset` (ask, balanced, hands_off), or single limits. Loosening any limit asks the person; an unattended agent is refused. Only a person's own click in DAEX can grant or widen alwaysAllow rules.",
-      input: "object { preset?: \"ask\" | \"balanced\" | \"hands_off\", unattendedSpend?: boolean, machinesPerDay?: number (0-100), maxShape?: \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\", allowMacStart?: boolean, alwaysAllow?: array }",
-      example: "daex cloud limits balanced",
+      description: "Save the always-allow rules, the whole list. Only the person's own click in DAEX adds one (on an approval card); anyone may take one away.",
+      input: "object { alwaysAllow: array (the rules to keep, as cloud.limits returns them) }",
+      example: "daex actions run cloud.set_limits --input-json '{\"alwaysAllow\":[]}'",
     },
     health: {
-      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
+      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null, signedOut?: true (it lost its DAEX sign-in: computer_sign_in)}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
       input: "object { machine: string (name, id or machine key) }",
       example: "daex cloud health \"android vm\" --text",
     },
-    make_status: {
-      description: "A create, copy or move started with background: true: {stage, message, approvalUrl (the sign-in link to open while it waits for the person), done, result, error}.",
-      input: "object { requestId: string }",
-      example: "daex --role agent actions run cloud.make_status --input-json '{\"requestId\":\"…\"}' --json",
-    },
     lane_launch: {
-      description: "Start a new lane on DAEX Cloud: this brain makes one new computer for the lane alone, joins it to the account, gets the GitHub repository there, then starts the chat there (chat.startLaunch on that computer, same launch id). Returns at once with {launch, machine, approvalUrl, madeByChat}; read progress with lane_launch_status. The same launch id again answers that launch (a failed one goes on from its failed step), never a second computer. Refused before any card when the account is out of credits, uses all its computers or has a full disk, with status's canStartLane sentence. Costs hours: asks the person in your chat first, within the agent limits for unattended chats. The lane starts from the pushed copy of its branch. cloud.os \"mac\" starts a DAEX Cloud Mac instead (one size, no sizeId; only where status's catalog offers a Mac): it always asks the person on a card, a full-auto chat too, and an automation run or a DAEX MCP app is refused. Without os it is Linux, whatever the person saved for their own new lanes.",
+      description: "Start a new lane on DAEX Cloud: this brain makes one new computer for the lane alone, joins it to the account, gets the GitHub repository there, then starts the chat there (chat.startLaunch on that computer, same launch id). Returns at once with {launch, machine, approvalUrl, madeByChat}; read progress with lane_launch_status. The same launch id again answers that launch (a failed one goes on from its failed step), never a second computer. Refused before any card when the account is out of credits, uses all its computers or has a full disk, with status's canStartLane sentence. Costs hours: asks the person first, a full-auto chat too, unless a saved always-allow rule covers it (a person-saved automation runs without stopping to ask; an agent-saved automation does not). The lane starts from the pushed copy of its branch. cloud.os \"mac\" starts a DAEX Cloud Mac instead (one size, no sizeId; only where status's catalog offers a Mac): it asks the person on a card the same way. Without os it is Linux, whatever the person saved for their own new lanes.",
       input: "object { launch: chat launch args (kind \"chat\", launchId, prompt, chat, laneConfig?) with cloud: { sizeId?: \"small\" | \"medium\" | \"large\" | \"xlarge\", os?: \"linux\" | \"mac\" }, originUrl: string (the project's git origin) }",
       example: "daex chat create --machine cloud --size medium --provider codex --model openai/gpt-5.6-sol --prompt \"…\"",
     },
@@ -357,6 +370,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "The person's answer to an agent's tier_request card, from their own client on the chat's machine, and how the change they said yes to ended, from the DAEX that ran it (person only; an agent never answers its own card). Reads the card from the chat, marks it answered for every surface and tells the agent once in DAEX's words: at once when the person keeps the size (answer dismiss), a note for its next turn at a yes, and when the change ends (outcome online, failed or cancelled). Answers { answered, toldAgent }.",
       input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string }",
       example: "The chat's tier request card in DAEX (Keep the size, Change size)",
+    },
+    runner_status: {
+      description: "Read-only: list borrowed DAEX Cloud runners owned by the calling chat (never wakes any computer). Answers { chatSessionId, runners }.",
+      input: "object { chatSessionId?: string }",
+      example: "daex cloud runner status --text",
+    },
+    runner_ensure: {
+      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the thread before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
+      input: "object { os?: \"linux\" | \"mac\", size?: \"auto\" | \"small\" | \"medium\" | \"large\" | \"xlarge\", projectOrigin?: string, name?: string }",
+      example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
+    },
+    runner_stop: {
+      description: "Sleep/stop (or delete when delete: true) the calling chat's borrowed DAEX Cloud runner(s).",
+      input: "object { instanceId?: string, delete?: boolean }",
+      example: "daex cloud runner stop",
     },
     recommend: {
       description: "On a DAEX Cloud computer, ask Gravity's Index (DAEX's ad partner) for a tool or service the person needs right now, such as a hosted database or an email API. Call it only for a real, current need the person has, never to fill a gap or for something already set up. The account server decides whether there is a pick (DAEX Cloud Free, the person's yes to sponsored cards, someone watching). A pick shows in your chat as a Sponsored card; it installs nothing. Answers { shown, pick, message }: follow `message`. Install or set up the pick only if the person asks. With no card (a CLI session), say it once in your reply, starting with \"Sponsored:\".",
@@ -393,20 +421,15 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { machine: string }",
       example: "daex cloud wake \"android vm\"",
     },
+    computer_sign_in: {
+      description: "Give a DAEX Cloud machine a new DAEX sign-in when it lost its own (status shows signedOut: true). An asleep machine wakes first. DAEX on it restarts, so running work there stops. Asks the person first. Refused for a machine that is not signed out. Takes up to a few minutes.",
+      input: "object { machine: string }",
+      example: "daex cloud sign-in \"android vm\"",
+    },
     resize: {
       description: "Change a DAEX Cloud machine's size (same type). It restarts: files stay, running work stops. Asks the person first.",
       input: "object { machine: string, shape: \"small\" | \"medium\" | \"large\" | \"x-large\" or \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\" }",
       example: "daex cloud resize \"android vm\" --shape 4x16",
-    },
-    copy: {
-      description: "Copy a DAEX Cloud machine into a new one with the same files (repos, lanes, installed dependencies), signed in as a new machine: a fresh machine for a lane, from a warm one. A big disk takes minutes. Asks the person first; an agent with nobody to ask is refused (agents start lanes instead).",
-      input: "object { machine: string, name?: string, shape?: string }",
-      example: "daex cloud copy \"supabase-stack 9d77\" --name \"lane copy\"",
-    },
-    move: {
-      description: "Move a DAEX Cloud machine to the other type (box to VM or back), keeping every repo, lane and chat: makes the new machine, copies the home folder, deletes the old one. Docker data and running processes don't move. Asks the person first; an agent with nobody to ask is refused. To move one chat and its lane to another computer, use daex chat move.",
-      input: "object { machine: string, to: \"box\" | \"vm\", shape?: string }",
-      example: "daex cloud move \"my box\" --to vm",
     },
     delete: {
       description: "Delete a DAEX Cloud machine and remove it from the account. Its files are gone for good. Asks the person first; a full-auto chat may delete only a machine it made itself.",
@@ -459,7 +482,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud chats read <chat id> --text",
     },
     saved_chat_delete: {
-      description: "Delete one saved chat from DAEX Cloud for good. Refused while the chat's computer still runs it. Asks the person first, as a delete.",
+      description: "Delete one DAEX Cloud chat with no wake. It leaves every list now; an asleep computer moves its own copy to Recently deleted when it next wakes. With the computer deleted, the saved copy goes for good. Asks the person first, as a delete.",
       input: "object { chatId: string, machineKey?: string }",
       example: "daex cloud chats delete <chat id>",
     },
@@ -723,7 +746,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes action acknowledgeDependencyStatus --input-json '{\"lockfiles\":[\"Gemfile.lock\"]}'",
     },
     listTemplates: {
-      description: "List this machine's lane templates for the project. Templates live in this machine's local.yaml (in the project's data folder) and never sync; add --machine to read another machine's.",
+      description: "List the project's lane templates. They follow your account per repository; signed out, or with no Git remote, they stay on this computer.",
       input: "none",
       example: "daex lanes templates list --text",
     },
@@ -733,18 +756,18 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates show ade-lane --json",
     },
     getDefaultTemplate: {
-      description: "Read the id of the template every new lane on this machine runs, or null.",
+      description: "Read the id of the template every new lane of the project runs, or null.",
       input: "none",
       example: "daex lanes templates default --text",
     },
     setDefaultTemplate: {
-      description: "Choose the template every new lane on this machine runs. Pass null to stop running one.",
+      description: "Choose the template every new lane of the project runs. Pass null to stop running one.",
       input: "object { templateId: string | null }",
       example: "daex lanes templates default ade-lane",
     },
     saveTemplate: {
       description:
-        "Create or replace a lane template on this machine. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
+        "Create or replace a lane template of the project. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
         + "without a shell, in its cwd), mountPoints, copyPaths (from the main checkout), setupScript "
         + "(shell commands; injectPrimaryPath sets $PRIMARY_WORKTREE_PATH). setupScript.steps replaces the flat command lists: "
         + "phase \"background\" steps run after the blocking ones while a new-lane agent already works, and consecutive steps with the same group run at the same time. Each command may run 20 minutes.",
@@ -760,7 +783,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates apply ade-lane --lane <lane> --text",
     },
     deleteTemplate: {
-      description: "Delete a lane template on this machine.",
+      description: "Delete a lane template of the project.",
       input: "object { templateId: string }",
       example: "daex lanes templates delete ade-lane",
     },
@@ -775,8 +798,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes reclaim-preview lane-123 --text",
     },
     archiveAndReclaim: {
-      description: "Archive a lane and remove only its DAEX-managed local worktree and generated data. The lane, branch, chat, and metadata remain.",
-      input: "object { laneId: string, confirmation: \"RECLAIM\", forceDirty?: boolean }",
+      description: "Archive a lane and remove only its DAEX-managed local worktree and generated data. The lane, branch, chat, and metadata remain. For ignored files pass ignoredFilesReview from the preview after review.",
+      input: "object { laneId: string, confirmation: \"RECLAIM\", forceDirty?: boolean, ignoredFilesReview?: string }",
       example: "daex lanes archive-and-reclaim lane-123 --confirm RECLAIM --text",
     },
     cloudStartBranch: {
@@ -793,6 +816,16 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Restore an archived lane and safely recreate its managed worktree when it was reclaimed.",
       input: "object { laneId: string }",
       example: "daex lanes unarchive lane-123 --text",
+    },
+    finish: {
+      description: "Safely merge a lane into the default branch off-worktree via git merge-tree (non-force push, returns conflict files without touching main on overlap).",
+      input: "object { laneId: string, commitMessage?: string, autoCommit?: boolean }",
+      example: "daex lanes finish lane-123 --json",
+    },
+    undoFinish: {
+      description: "Non-destructively undo a prior lane merge on the default branch via a revert commit (never rewrites main history).",
+      input: "object { laneId: string, mergeCommitSha?: string }",
+      example: "daex lanes undo-finish lane-123 --json",
     },
   },
   chat: {
@@ -881,10 +914,35 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { sessionId: string, itemId: string, decision?: \"accept\" | \"accept_for_session\" | \"decline\" | \"cancel\" (default decline: send accept to answer a question), answers?: { [questionId]: string | string[] } (option values or free text; \"selection\" for a model pick), responseText?: string (free answer, or the reason for a decline) }",
       example: "daex chat respond chat-123 --option 2   (or: daex actions run chat.respondToInput --input-json '{\"sessionId\":\"chat-123\",\"itemId\":\"item-1\",\"decision\":\"accept\",\"answers\":{\"q1\":\"staging\"}}')",
     },
+    getDevicePick: {
+      description: "Where one kind of device work runs for a chat: the person's pick, how far it reaches, and every place it could run with its price.",
+      input: "object { sessionId: string, kind: \"ios\" | \"android\" | \"mac\" }",
+      example: "daex actions run chat.getDevicePick --input-json '{\"sessionId\":\"chat-123\",\"kind\":\"ios\"}'",
+    },
+    askDevicePick: {
+      description: "Ask the person where one kind of device work runs. Answers at once with a saved pick; `change` asks for another place when that one can't do it, and needs `why`. The card doesn't stop other work, and a late answer arrives in the chat by itself.",
+      input: "object { sessionId: string, kind: \"ios\" | \"android\" | \"mac\", change?: boolean, why?: string }",
+      example: "daex devices ask ios --change --why \"Mac Studio has no Xcode\"",
+    },
     clearAsk: {
       description: "Take back a \"Needs you\" hand this chat raised with `daex chat ask`. Clears only the agent-raised marker: a hand the user raised, the turn-end inference, and a provider question card are left alone. Use it when you asked and then kept working anyway, so the row stops claiming it is blocked on the user.",
       input: "object { sessionId: string }",
       example: "daex chat ask --clear",
+    },
+    createEventWait: {
+      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for merge-only waits without cron or saved rules.",
+      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
+      example: "daex prs watch 12,13 --on merge --base main",
+    },
+    listEventWaits: {
+      description: "Inspect active one-time event waits and partial matches.",
+      input: "object { sessionId?: string, includeHistory?: boolean }",
+      example: "daex chat event-waits",
+    },
+    cancelEventWait: {
+      description: "Cancel a pending event wait by id.",
+      input: "object { sessionId?: string, id: string }",
+      example: "daex chat event-waits --cancel <id>",
     },
     createScheduledWork: {
       description: "Create durable scheduled work for an eligible chat or tracked provider CLI session. Use delaySeconds or runAt for one-shot wakeups; five-field cron uses the DAEX brain machine's local timezone.",
@@ -964,8 +1022,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getChatEventHistoryPage --input-json '{\"sessionId\":\"chat-123\",\"beforeOffset\":4096,\"maxBytes\":65536}' --json",
     },
     openBundle: {
-      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, and slash commands in one round trip.",
-      input: "object { sessionId: string, laneId?: string, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, provider?: string }",
+      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending thread comments in one round trip.",
+      input: "object { sessionId: string, laneId?: string, includeLeadingMessage?: boolean, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, includeThreadComments?: boolean, provider?: string }",
       example: "daex actions run chat.openBundle --input-json '{\"sessionId\":\"chat-123\",\"maxEvents\":1000,\"includeAiStatus\":true}' --json",
     },
     sendMessage: {
@@ -1087,17 +1145,37 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "Start a Codex realtime voice conversation on a chat from a renderer WebRTC offer. "
         + "The session uses the signed-in ChatGPT account and is CTO-only.",
-      input: "object { sessionId: string, sdp: string, preferences?: CodexVoicePreferences | null }",
+      input: "object { sessionId: string, sdp: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null }",
     },
     stopCodexRealtime: {
       description: "Stop the current Codex realtime voice conversation for a chat. CTO-only.",
-      input: "object { sessionId: string, token?: string }",
+      input: "object { sessionId: string, token?: string, endReason?: string, error?: string | null }",
     },
     getCodexRealtimeState: {
       description:
         "Read the current Codex voice state and live captions for the renderer. "
         + "Captions contain spoken words, so this read is CTO-only.",
       input: "object { sessionId: string, token: string }",
+    },
+    startGeminiVoice: {
+      description:
+        "Start a DAEX Voice (Gemini Live 1) session on a chat, returning the prepared system prompt, "
+        + "curated tool declarations, and recent history for WebRTC setup. CTO-only.",
+      input: "object { sessionId: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null, openSurfaces?: string[], timeZone?: string }",
+    },
+    executeGeminiVoiceTool: {
+      description:
+        "Execute one curated read-only, navigation, surface-look, or chat-handoff tool call from an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, callId: string, name: string, arguments?: Record<string, unknown> }",
+    },
+    syncGeminiVoiceState: {
+      description:
+        "Sync live transcript lines and drain queued narration/status updates for an active DAEX Voice session. CTO-only.",
+      input: "object { sessionId: string, token: string, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }>, userSpokeText?: string, modelSpoke?: boolean }",
+    },
+    stopGeminiVoice: {
+      description: "Stop the current DAEX Voice (Gemini Live 1) session and write its post-call summary card. CTO-only.",
+      input: "object { sessionId: string, token?: string, endReason?: string, error?: string | null, transcriptLines?: Array<{ role: \"user\" | \"assistant\", text: string }> }",
     },
     launchCli: {
       description: "Start a tracked provider CLI session in a lane and type the kickoff prompt into it (what the phone's New CLI does). "
@@ -1108,10 +1186,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     handoffSession: {
       description:
-        "Hand a chat to a different model. \"brief\" writes a summary and starts a fresh thread (any lane in the project); "
-        + "\"fork\" carries the full transcript and must stay in the source lane. "
+        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh thread; "
+        + "\"fork\" carries the full transcript (using the provider's native fork on the same provider and lane, "
+        + "or portable transcript replay when switching provider or lane). Both modes accept targetLaneId (any active lane in the project) "
+        + "and throughTurnId (cut off later turns on a chat). "
         + "The source may be an agent CLI session too: it hands off into a new chat, and an empty targetModelId keeps the CLI's model.",
-      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
+      input: "object { sourceSessionId: string, targetModelId: string, mode?: \"brief\" | \"fork\", targetLaneId?: string | null, throughTurnId?: string | null, handoffNote?: string | null, reasoningEffort?: string | null }",
       example: "daex actions run chat.handoffSession --input-json '{\"sourceSessionId\":\"chat-123\",\"targetModelId\":\"openai/gpt-5.6-sol\",\"mode\":\"brief\"}' --json",
     },
     startSideChat: {
@@ -1270,7 +1350,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run automations.get --input-json '{\"id\":\"nightly-review\"}' --text",
     },
     saveRule: {
-      description: "Create or update one automation rule from a draft. An existing id updates in place; provenance fields travel with the draft and default to origin \"user\".",
+      description: "Create or update one automation rule from a draft. Only when the person asked for the automation: its runs never stop to ask, and they can start cloud computers. An existing id updates in place; provenance fields travel with the draft and default to origin \"user\".",
       input: "object { draft: AutomationRuleDraft (id?, name, enabled, mode, triggers, execution, prompt?, origin?: \"user\" | \"cto\" | \"chat-menu\", scope?: { sessionId, sessionTitle }, originRequest?, oneShot?, maxRuns?), confirmations?: string[] }",
       example: "daex actions run automations.saveRule --input-json '{\"draft\":{\"name\":\"Hand off on limit\",\"enabled\":true,\"mode\":\"monitor\",\"triggers\":[{\"type\":\"session.limit_reached\",\"sessionId\":\"chat-123\"}],\"origin\":\"chat-menu\",\"oneShot\":true,\"maxRuns\":3,\"execution\":{\"kind\":\"built-in\",\"builtIn\":{\"actions\":[{\"type\":\"handoff\",\"targetModelId\":\"openai/gpt-5.6-sol\",\"targetLaneMode\":\"same\"}]}}}}' --text",
     },
@@ -1405,20 +1485,153 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   project_config: {
     get: {
-      description: "Read the project's DAEX configuration: shared config, local overrides, and the merged effective result.",
+      description: "Read the project's DAEX configuration: this computer's settings file (`local`; `daex settings path` prints where it is) and the merged effective result with the account's values. `shared` is always empty.",
       input: "no input",
       example: "daex actions run project_config.get --json",
     },
   },
+  cloud_phone: {
+    installApp: deviceInput({ appPath: "string", "launch?": "boolean", "slot?": "string", "needs?": "string[]" },
+      "Upload and install a prebuilt simulator .app on the cloud iPhone."),
+    launch: deviceInput({ root: "string", "path?": "string", "scheme?": "string", "configuration?": "string", "env?": "object", "clean?": "boolean", "xcode?": "string", "slot?": "string", "needs?": "string[]" },
+      "Build and launch the selected project on the cloud iPhone."),
+    runTests: deviceInput({ root: "string", "path?": "string", "scheme?": "string", "only?": "string", "slot?": "string" },
+      "Run the selected project's tests on the cloud iPhone."),
+  },
   ios_simulator: {
+    claim: appleInput({ "ignoreOwnership?": "boolean", "force?": "boolean" }),
+    attachToChatSession: {
+      description: "Attach or detach the running simulator from a desktop chat.",
+      input: "argsList: [chatSessionId: string | null, callerChatSessionId?: string | null, options?: { takeOver?: boolean, laneId?: string | null }]",
+    },
+    deviceList: appleInput({ "installed?": "boolean", "disk?": "boolean", "runtimes?": "boolean" }),
+    deviceCreate: appleInput({ "runtime?": "string", "deviceType?": "string", "from?": "string", "name?": "string", "extra?": "boolean" }),
+    deviceAttach: appleInput({ simulator: "string" }),
+    deviceStart: appleInput({ "udid?": "string", "create?": "{ sourceUdid?: string; runtime?: string; deviceType?: string }" }),
+    deviceStop: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean" }),
+    deviceDetach: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean", "keep?": "boolean" }),
+    devicePromote: appleInput({ device: "string", "ignoreOwnership?": "boolean" }),
+    deviceDelete: appleInput({ "udid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean" }),
+    deviceCleanup: appleInput({ "powerOffIdle?": "boolean" }),
+    deviceLease: appleInput({ "holder?": "string", "ttlMs?": "number", "waitMs?": "number", "deviceUdid?": "string", "token?": "string", "distinct?": "boolean" }),
+    deviceLeaseRelease: appleInput({ "token?": "string", "deviceUdid?": "string" }),
+    deviceLeaseStatus: appleInput({ "deviceUdid?": "string" }),
+    getAutoRecord: appleInput({}),
+    setAutoRecord: appleInput({ "enabled?": "boolean" }),
+    runtimeList: appleInput({}),
+    runtimeInstall: appleInput({ "version?": "string", "platform?": "string" }),
+    runtimeInstallCancel: appleInput({}),
+    derivedDataList: appleInput({ "measure?": "boolean" }),
+    setPosture: appleInput({ "deviceUdid?": "string", "pose?": "AppleDevicePose", "angle?": "number", "follow?": "boolean" }),
+    getPosture: appleInput({ "deviceUdid?": "string" }),
+    getDuoModel: appleInput({}),
+    duoAppStoreScreenshots: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "proof?": "boolean" }),
+    addDuoSkill: appleInput({ "projectRoot?": "string" }),
+    requestRender: appleInput({ request: "AppleRenderRequestSpec" }),
+    renderAck: appleInput({ requestId: "string" }),
+    renderComplete: appleInput({ requestId: "string", "filed?": "number", "error?": "string", "proofArtifactIds?": "string[]" }),
+    runTests: appleInput({ "projectRoot?": "string", "targetId?": "string", "scheme?": "string", "projectPath?": "string", "testPlan?": "string", "onlyTesting?": "string[]", "skipTesting?": "string[]", "buildOnly?": "boolean", "timeoutMs?": "number" }),
+    release: appleInput({ "projectRoot?": "string", "path?": "string", "scheme?": "string", "workspace?": "string", "project?": "string", "configuration?": "string", "bundleId?": "string", "teamId?": "string", "team?": "string", "buildNumber?": "string", "install?": "boolean", "exportOnly?": "boolean", "testflight?": "boolean", "dryRun?": "boolean", "outDir?": "string", "clean?": "boolean" }),
+    expoPreview: appleInput({ "projectRoot?": "string", "path?": "string", "deviceUdid?": "string", "mode?": "\"auto\" | \"expo-go\" | \"build\"", "port?": "number", "install?": "boolean", "reinstall?": "boolean", "force?": "boolean", "openDrawer?": "boolean", "physicalPreview?": "boolean", "watchOnPhone?": "boolean" }),
+    expoPreviewStatus: appleInput({}),
+    expoPreviewStop: appleInput({ "all?": "boolean" }),
+    expoSkillsSync: appleInput({ "projectRoot?": "string", "path?": "string" }),
+    scaffoldStarter: appleInput({ template: "string", targetDir: "string", "name?": "string", "bundleIdPrefix?": "string", "projectRoot?": "string" }),
+    startStream: appleInput({ "deviceUdid?": "string", "fps?": "number", "scaleFactor?": "number", "compressionQuality?": "number", "bitrateKbps?": "number", "localViewer?": "boolean", "boot?": "boolean" }),
+    stopStream: appleInput({ "localViewer?": "boolean" }),
+    getStreamStatus: appleInput({}),
+    frame: appleInput({ "deviceUdid?": "string", "outPath?": "string" }),
+    settle: appleInput({ "ignoreOscillating?": "boolean", "deviceUdid?": "string", "quietMs?": "number", "timeoutMs?": "number", "waitForChange?": "boolean" }),
+    watchFrame: appleInput({ "deviceUdid?": "string", "sinceHash?": "string", "sinceSeq?": "number", "timeoutMs?": "number", "settleMs?": "number" }),
+    launch: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "projectPath?": "string", "scheme?": "string", "build?": "boolean", "mode?": "IosSimulatorLaunchMode", "keepSimulatorInBackground?": "boolean", "force?": "boolean", "environment?": "Record<string, string>", "arguments?": "string[]", "configuration?": "string", "openDrawer?": "boolean", "watchOnPhone?": "boolean", "reuseInstalledBuild?": "boolean", "codeFromDevServer?": "boolean" }, "Launch a simulator app. Supply appBundlePath for a prebuilt .app or projectPath for an Xcode project inside the workspace."),
+    installApp: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "targetId?": "string", "bundleId?": "string", "appBundlePath?": "string", "configuration?": "string", "build?": "boolean", "launch?": "boolean", "arguments?": "string[]" },
+      "Install a prebuilt .app with appBundlePath inside the workspace. Omit it to build the default lane Xcode project or targetId. Set build to false to reuse the last build.",
+      "daex actions run ios_simulator.installApp --arg appBundlePath=build/Example.app --json",
+    ),
+    relaunchApp: appleInput({ "deviceUdid?": "string", bundleId: "string", "arguments?": "string[]" }),
+    terminateApp: appleInput({ "deviceUdid?": "string", bundleId: "string" }),
+    uninstallApp: appleInput({ "deviceUdid?": "string", bundleId: "string", "force?": "boolean" }),
+    getAppState: appleInput({ "deviceUdid?": "string", bundleId: "string" }),
+    getForegroundApp: appleInput({ "deviceUdid?": "string", "waitMs?": "number" }),
+    openUrl: appleInput({ "deviceUdid?": "string", url: "string" }),
+    tap: appleInput({ x: "number", y: "number", "deviceUdid?": "string", "count?": "number" }),
+    longPress: appleInput({ "deviceUdid?": "string", x: "number", y: "number", "durationMs?": "number" }),
+    typeText: appleInput({ "deviceUdid?": "string", text: "string" }),
+    pressKey: appleInput({ "deviceUdid?": "string", key: "string", "modifiers?": "string[]" }),
+    drag: appleInput({ "deviceUdid?": "string", startX: "number", startY: "number", endX: "number", endY: "number", "durationMs?": "number", "delta?": "number" }),
+    swipe: appleInput({ "deviceUdid?": "string", startX: "number", startY: "number", endX: "number", endY: "number", "durationMs?": "number", "delta?": "number" }),
+    scroll: appleInput({ "deviceUdid?": "string", direction: "AppleScrollDirection", "amount?": "number", "anchorX?": "number", "anchorY?": "number" }),
+    touch: appleInput({ "deviceUdid?": "string", phase: "\"begin\" | \"move\" | \"end\"", x: "number", y: "number", "second?": "{ x: number; y: number }", "space?": "HelperPointSpace" }),
+    touchPath: appleInput({ "deviceUdid?": "string", points: "IosSimulatorTouchPathPoint[]", "durationMs?": "number" }),
+    pressButton: appleInput({ "deviceUdid?": "string", name: "AppleHardwareButtonName" }),
+    rotate: appleInput({ "deviceUdid?": "string", orientation: "AppleDeviceOrientation" }),
+    selectPoint: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", x: "number", y: "number" }),
+    windowLayout: appleInput({ "deviceUdid?": "string", "action?": "AppleWindowLayoutAction", "width?": "number", "height?": "number", "x?": "number", "y?": "number" }),
+    getInspectorSnapshot: appleInput({ "deviceUdid?": "string" }),
+    inspectPoint: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", x: "number", y: "number", "includeScreenshot?": "boolean" }),
+    findElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery" }),
+    tapElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "holdMs?": "number", "count?": "number" }),
+    fillElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", text: "string", "focusFirst?": "boolean" }),
+    scrollToElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "direction?": "AppleScrollDirection", "maxSteps?": "number" }),
+    waitForElement: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery", "timeoutMs?": "number", "state?": "\"visible\" | \"gone\"" }),
+    assertVisible: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", query: "IosSimulatorElementQuery" }),
+    getDeviceSettings: appleInput({ "deviceUdid?": "string" }),
+    setAppearance: appleInput({ "deviceUdid?": "string", appearance: "IosSimulatorAppearance" }),
+    setContentSize: appleInput({ "deviceUdid?": "string", contentSize: "IosSimulatorContentSize" }),
+    setAccessibilityOption: appleInput({ "deviceUdid?": "string", option: "IosSimulatorAccessibilityOption", enabled: "boolean" }),
+    setLocation: appleInput({ "deviceUdid?": "string", latitude: "number", longitude: "number" }),
+    clearLocation: appleInput({ "deviceUdid?": "string" }),
+    setPermission: appleInput({ "deviceUdid?": "string", "bundleId?": "string", service: "IosSimulatorPrivacyService", action: "IosSimulatorPrivacyAction" }),
+    sendPushNotification: appleInput({ "deviceUdid?": "string", bundleId: "string", "payload?": "Record<string, unknown>", "title?": "string", "body?": "string" }),
+    setStatusBar: appleInput({ "deviceUdid?": "string", "time?": "string", "dataNetwork?": "string", "wifiBars?": "number", "cellularBars?": "number", "batteryLevel?": "number", "batteryState?": "\"charging\" | \"charged\" | \"discharging\"" }),
+    clearStatusBar: appleInput({ "deviceUdid?": "string" }),
+    startEventLog: appleInput({ "deviceUdid?": "string", bundleId: "string", "subsystem?": "string", "process?": "string", "force?": "boolean" }),
+    stopEventLog: appleInput({ "force?": "boolean" }),
+    getEventLog: appleInput({ "deviceUdid?": "string", "sinceId?": "number", "limit?": "number" }),
+    screenshot: appleInput({ "copyToCallerPath?": "string", "includeDataUrl?": "boolean", "deviceUdid?": "string", "projectRoot?": "string", "outPath?": "string", "proof?": "boolean", "caption?": "string" }),
+    captureProofBundle: appleInput({ "deviceUdid?": "string", "projectRoot?": "string", "outDir?": "string", "caption?": "string", "includeElements?": "boolean", "logRowLimit?": "number", "proof?": "boolean" }),
+    recordStart: appleInput({ "projectRoot?": "string", "overlays?": "boolean", "label?": "string", "keepIdle?": "boolean", "plain?": "boolean", "zoom?": "boolean", "maxSeconds?": "number" }),
+    recordStop: appleInput({ "projectRoot?": "string", "keep?": "boolean", "discard?": "boolean", "proof?": "boolean" }),
+    recordList: appleInput({ "projectRoot?": "string" }),
+    recordDelete: appleInput({ "projectRoot?": "string", id: "string", "force?": "boolean", "allowProof?": "boolean" }),
+    recordingsTotalBytes: appleInput({}),
+    getPreviewCapability: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    listPreviewTargets: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    resolvePreviewMatch: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string" }),
+    ensurePreviewWorkspace: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "openIfNeeded?": "boolean", "timeoutMs?": "number" }),
+    renderCurrentPreview: appleInput({ "projectRoot?": "string", "sourceFile?": "string", "sourceLine?": "number", "elementLabel?": "string", "componentId?": "string", "tabIdentifier?": "string", "timeoutSec?": "number" }),
+    renderPreview: appleInput({ "projectRoot?": "string", sourceFilePath: "string", "previewDefinitionIndexInFile?": "number", "tabIdentifier?": "string", "timeoutSec?": "number", "manageXcode?": "boolean" }),
+    openPreviewWorkspace: appleInput({ "projectRoot?": "string" }),
+    shutdown: appleInput({ "force?": "boolean", "ignoreOwnership?": "boolean", "expectedChatSessionId?": "string" }),
+    openDevice: appleInput({ "deviceUdid?": "string", "openWindow?": "boolean", "force?": "boolean" }),
+    closeDevice: appleInput({ "deviceUdid?": "string", "force?": "boolean", "ignoreOwnership?": "boolean", "shutdownDevice?": "boolean" }),
+    getDeviceSession: appleInput({}),
+    listPhysicalDevices: appleInput({}),
+    runOnPhysicalDevice: appleInput({ "path?": "string", "target?": "string", "appPath?": "string", "bundleId?": "string", "projectRoot?": "string", "projectPath?": "string", "scheme?": "string", "configuration?": "string", "teamId?": "string", "installOnly?": "boolean", "rememberDevice?": "boolean" }),
+    expoCheckPhysicalCompat: appleInput({ "projectRoot?": "string", "path?": "string", "projectSdkMajor?": "number" }),
+    expoTunnelStart: appleInput({ "port?": "number", "projectRoot?": "string", "path?": "string", "requireRunning?": "boolean", "metroPid?": "number" }),
+    expoTunnelStop: appleInput({}),
+    shareApp: appleInput({ "projectRoot?": "string", "ipaPath?": "string", "path?": "string", "preferCloud?": "boolean", "updateLink?": "string", "manageKey?": "string", "forceNewLink?": "boolean", "scheme?": "string", "configuration?": "string", "clean?": "boolean", "xcode?": "string", "label?": "string", "force?": "boolean", "dryRun?": "boolean" }),
+    shareDryRun: appleInput({ "projectRoot?": "string", "ipaPath?": "string", "path?": "string", "preferCloud?": "boolean", "updateLink?": "string", "manageKey?": "string", "forceNewLink?": "boolean" }),
+    shareRevoke: appleInput({ "projectRoot?": "string", "link?": "string", "all?": "boolean", "forget?": "boolean", "dryRun?": "boolean" }),
+    shareCrashes: appleInput({ "projectRoot?": "string", "link?": "string", "manageKey?": "string" }),
+    shareCrashesDownload: appleInput({ "projectRoot?": "string", "link?": "string", "manageKey?": "string", "outDir?": "string" }),
+    deviceDeleteInstalled: appleInput({ udid: "string", confirmedByUser: "true", "projectRoot?": "string" }),
+    runtimeDelete: appleInput({ id: "string", simulators: "AppleRuntimeSimulatorDisposition", "confirmedByUser?": "boolean" }),
+    runtimePrune: appleInput({ simulators: "AppleRuntimeSimulatorDisposition", "confirmedByUser?": "boolean" }),
+    derivedDataDelete: appleInput({ paths: "string[]", confirmedByUser: "true" }),
+    xcodeRunFirstLaunch: appleInput({ "confirmedByUser?": "boolean" }),
+    attachRenderProof: appleInput({ "projectRoot?": "string", dataUrl: "string", "title?": "string" }),
+    expoSendToPhone: appleInput({ "previewId?": "string" }),
     getStatus: {
       description: "Read the iOS simulator session status: which device is claimed, by which chat, and what is running.",
       input: "no input",
       example: "daex actions run ios_simulator.getStatus --json",
     },
     plan: {
+      publicKeys: ["intent", "ask", "path", "projectRoot", "cwd", "targetPreference", "laneId", "planId", "timeoutMs", "change"],
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, projectRoot?: string, cwd?: string, targetPreference?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {
@@ -1427,23 +1640,27 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run ios_simulator.getPlanPreferences --json",
     },
     setPlanPreference: {
-      description: "Save a synced Apple routing preference (user-only: desktop device picker or human question card; refused to agents).",
-      input: "object { slot: string, value: string, laneId?: string, label?: string, writer?: 'device-picker' | 'question-card' | 'plan-ask-card' }",
+      publicKeys: ["slot", "value", "laneId", "label", "writer"],
+      description: "Save a synced Apple routing preference (user-only: desktop device picker, human question card or Settings; refused to agents).",
+      input: "object { slot: string, value: string, laneId?: string, label?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearPlanPreference: {
+      publicKeys: ["slot", "laneId", "writer"],
       description: "Clear a synced Apple routing preference (user-only; refused to agents).",
-      input: "object { slot: string, laneId?: string }",
+      input: "object { slot: string, laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     setSpendConsent: {
+      publicKeys: ["resource", "capMinutesPerDay", "expiresAt", "laneId", "writer"],
       description: "Grant a capped, expiring Cloud spend consent for Apple targets (user-only; refused to agents).",
-      input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string }",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', capMinutesPerDay?: number, expiresAt?: string, laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     clearSpendConsent: {
+      publicKeys: ["resource", "laneId", "writer"],
       description: "Revoke a saved Cloud spend consent for Apple targets (user-only; refused to agents).",
-      input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string }",
+      input: "object { resource: 'cloud_iphone' | 'cloud_mac', laneId?: string, writer: 'device-picker' | 'question-card' | 'plan-ask-card' | 'settings' }",
       example: "Desktop/Web UI only (refused to agents).",
     },
     listDevices: {
@@ -1519,6 +1736,22 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
   },
   android_emulator: {
+    scrollToElement: deviceInput({ laneId: "string", query: "object", "direction?": "string", "maxSteps?": "number" },
+      "Scroll toward a matching element on the lane's emulator."),
+    touchPath: deviceInput({ laneId: "string", points: "Array<{ x: number, y: number, atMs?: number }>", "durationMs?": "number" },
+      "Draw a continuous touch path with at least two points."),
+    settle: deviceInput({ laneId: "string", "quietMs?": "number", "timeoutMs?": "number", "pollMs?": "number" },
+      "Wait for the emulator screen to stop changing."),
+    startStream: deviceInput({ laneId: "string", "maxSize?": "number", "bitRateBps?": "number", "maxFps?": "number", "remoteViewer?": "boolean" },
+      "Start streaming the lane's emulator to a viewer."),
+    stopStream: deviceInput({ laneId: "string", "remoteViewer?": "boolean" }, "Stop streaming to a viewer."),
+    sendTouch: deviceInput({ laneId: "string", events: "object[]" }, "Send live viewer touch events."),
+    deleteDevice: deviceInput({ avdName: "string" }, "Delete the named Android virtual device."),
+    setDeviceColor: deviceInput({ laneId: "string", colorId: "string" }, "Set the device frame color."),
+    renderAck: deviceInput({ requestId: "string" }, "Acknowledge a render request."),
+    renderComplete: deviceInput({ requestId: "string", "error?": "string" }, "Finish a render request."),
+    attachRenderProof: deviceInput({ laneId: "string", "requestId?": "string", dataUrl: "string", "title?": "string" },
+      "Attach a rendered image as proof."),
     getSdkSetupPlan: {
       description: "Read what an Android SDK install would add on this machine: each part with its size, the licences, the free disk and acceleration. Reads Google's repository.",
       input: "object { sdkRoot?: string, includeAndroidCli?: boolean }",
@@ -1526,7 +1759,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installSdk: {
       description: "Start the guided Android SDK install. User-only: the DAEX desktop app sends it (the setup card, or Settings › Android devices); an agent and a terminal are refused. Every licence the install needs must be named in acceptedLicenseIds; surface names where the user accepted them. Progress arrives as android.sdk.install events.",
-      input: "object { acceptedLicenseIds: string[], sdkRoot?: string, includeAndroidCli?: boolean, surface?: \"setup-card\" | \"settings\" }",
+      ...deviceInput({ acceptedLicenseIds: "string[]", "sdkRoot?": "string", "includeAndroidCli?": "boolean", "surface?": "\"setup-card\" | \"settings\"" }),
       example: "Desktop app only: the setup card, or Settings › Android devices. A terminal is refused.",
     },
     cancelSdkInstall: {
@@ -1552,7 +1785,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installSystemImage: {
       description: "Download and install one system image on the guided install's job (one install per machine; progress as android.sdk.install events; cancelSdkInstall stops it). User-only: the DAEX desktop app sends it from the device picker's System images; an agent and a terminal are refused. The image's licence must be named in acceptedLicenseIds.",
-      input: "object { id: string, acceptedLicenseIds: string[], laneId?: string }",
+      ...deviceInput({ id: "string", acceptedLicenseIds: "string[]", "laneId?": "string" }),
       example: "Desktop app only: the device picker's System images. A terminal is refused.",
     },
     removeSystemImage: {
@@ -1575,12 +1808,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "Make a new AVD for the lane from a hardware profile and hold it. Boots it unless start is false. systemImage defaults to the newest installed image for the host ABI. "
         + "extra true makes it one of the lane's extra devices beside its own (at most 2 by default, ANDROID_EXTRA_DEVICE_LIMIT past that): the lane keeps its device, and the extra is reached with device on start, stop, releaseDevice, installApp and launchApp.",
-      input: "object { laneId: string, profileId: string, catalogId?: string, colorId?: string, systemImage?: string, displayName?: string, start?: boolean, extra?: boolean }",
+      ...deviceInput({ laneId: "string", profileId: "string", "catalogId?": "string", "colorId?": "string", "systemImage?": "string", "displayName?": "string", "start?": "boolean", "extra?": "boolean" }),
       example: "daex android device-create --catalog pixel-10 --extra --json",
     },
     attachDevice: {
       description: "Hold an existing AVD (one no other lane holds) for the lane. Boots it unless start is false.",
-      input: "object { laneId: string, avdName: string, start?: boolean }",
+      ...deviceInput({ laneId: "string", avdName: "string", "start?": "boolean" }),
       example: "daex android device-attach --avd Pixel_9_API_36 --json",
     },
     start: {
@@ -1589,12 +1822,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
         + "When adb refuses the device (ANDROID_ADB_UNAUTHORIZED), DAEX restarts the adb server itself if no other device uses it; restartAdb restarts it even then, "
         + "and only the person may ask for that (an agent's restartAdb is refused): an agent asks the person to press \"Restart adb and start\" in the Android pane, or to run daex android start --restart-adb in a terminal on that machine. "
         + "device names one of the lane's extra devices to boot beside the lane's device instead (the same memory guard).",
-      input: "object { laneId: string, force?: boolean, restartAdb?: boolean, device?: string }",
+      ...deviceInput({ laneId: "string", "force?": "boolean", "restartAdb?": "boolean", "device?": "string" }),
       example: "daex android start --json",
     },
     stop: {
       description: "Stop the lane's emulator, if DAEX started it. The lane keeps its AVD. device names one of the lane's extra devices to stop instead.",
-      input: "object { laneId: string, device?: string }",
+      ...deviceInput({ laneId: "string", "device?": "string" }),
       example: "daex android stop --json",
     },
     setKeepRunning: {
@@ -1624,7 +1857,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tap: {
       description: "Tap one point on the lane's emulator, in device pixels (the screenshot's pixels). An agent's input starts an automatic recording when none runs (noRecord: true for this call only; so do every input action's).",
-      input: "object { laneId: string, x: number, y: number, noRecord?: boolean }",
+      input: "object { laneId: string, x: number, y: number, count?: number, noRecord?: boolean }",
       example: "daex android tap 540 1200 --json",
     },
     swipe: {
@@ -1655,7 +1888,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     relaunchApp: {
       description: "Force-stop an app and start it again (its launcher activity, or the named one), with new launch arguments and intent extras when given.",
-      input: "object { laneId: string, packageName: string, activity?: string, arguments?: string[], extras?: Array<{ key: string, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value: string }> }",
+      ...deviceInput({ laneId: "string", packageName: "string", "activity?": "string", "arguments?": "string[]", "extras?": "Array<{ key: string, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value: string }>" }),
       example: "daex android relaunch --package com.example.app --extra debug=true --json",
     },
     getAppState: {
@@ -1701,27 +1934,27 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     installApp: {
       description: "Install an app on the lane's emulator: an APK inside the lane's folder, or the project's Gradle build (gradlew :<module>:install<Variant>, module app and variant debug by default). DAEX remembers the package, so a lane release can remove it. device names one of the lane's extra devices to install on instead (booted first when off).",
-      input: "object { laneId: string, apkPath?: string, gradle?: { module?: string, variant?: string }, device?: string }",
+      ...deviceInput({ laneId: "string", "apkPath?": "string", "gradle?": "boolean | { module?: string, variant?: string }", "device?": "string" }),
       example: "daex android install --gradle --module app --variant debug --json",
     },
     runInstrumentationTests: {
       description: "Run the lane app's instrumentation tests on the lane's emulator (gradlew :<module>:connected<Variant>AndroidTest, module app and variant debug by default), one class or one method when asked. Answers with the counts and each failure, from the JUnit XML (or Gradle's output). Refused when the emulator is not booted.",
-      input: "object { laneId: string, gradle?: { module?: string, variant?: string }, className?: string, method?: string }",
+      ...deviceInput({ laneId: "string", "gradle?": "boolean | { module?: string, variant?: string }", "className?": "string", "method?": "string" }),
       example: "daex android test --class com.example.LoginTest --json",
     },
     launchApp: {
       description: "Start an app's launcher activity (or the named one) and wait for it to draw. With apkPath or gradle it installs first. device names one of the lane's extra devices to install and start on (booted first when off, through the RAM guard).",
-      input: "object { laneId: string, packageName?: string, activity?: string, apkPath?: string, gradle?: { module?, variant? }, device?: string, arguments?: string[], extras?: Array<{ key, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value }> }",
+      ...deviceInput({ laneId: "string", "packageName?": "string", "activity?": "string", "apkPath?": "string", "gradle?": "boolean | { module?: string, variant?: string }", "device?": "string", "arguments?": "string[]", "extras?": "Array<{ key, type: \"string\" | \"int\" | \"long\" | \"float\" | \"bool\", value }>" }),
       example: "daex android launch --package com.example.app --json",
     },
     terminateApp: {
       description: "Force-stop an app on the lane's emulator.",
-      input: "object { laneId: string, packageName: string }",
+      ...deviceInput({ laneId: "string", packageName: "string" }),
       example: "daex android terminate --package com.example.app --json",
     },
     uninstallApp: {
       description: "Remove an app from the lane's emulator. On an AVD the lane attached (the user's own), only a package DAEX installed there.",
-      input: "object { laneId: string, packageName: string }",
+      ...deviceInput({ laneId: "string", packageName: "string" }),
       example: "daex android uninstall --package com.example.app --json",
     },
     openUrl: {
@@ -1756,7 +1989,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     tapElement: {
       description: "Find one element and tap its centre. holdMs makes it a long press.",
-      input: "object { laneId: string, query: { ref?, identifier?, label?, text?, role?, index? }, holdMs?: number }",
+      input: "object { laneId: string, query: { ref?, identifier?, label?, text?, role?, index? }, holdMs?: number, count?: number }",
       example: "daex android tap-element --text Continue --json",
     },
     fillElement: {
@@ -1856,12 +2089,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     listComposePreviews: {
       description: "List the Jetpack Compose @Preview functions of a Gradle module in the lane (module app by default), through Google's Android CLI. Needs no emulator. all adds the previews of the modules it depends on.",
-      input: "object { laneId: string, module?: string, all?: boolean }",
+      ...deviceInput({ laneId: "string", "module?": "string", "all?": "boolean" }),
       example: "daex android preview list --module app --json",
     },
     renderComposePreviews: {
       description: "Render Jetpack Compose @Preview functions of a Gradle module in the lane to PNG, with no emulator (Google's Android CLI and layoutlib). Every preview of the module (up to 24) when fqns is empty. Each image is filed as proof in the calling chat unless proof is false; inline adds each PNG as a data: URL.",
-      input: "object { laneId: string, module?: string, fqns?: string[], chatSessionId?: string, proof?: boolean, inline?: boolean }",
+      ...deviceInput({ laneId: "string", "module?": "string", "fqns?": "string[]", "proof?": "boolean", "inline?": "boolean" }),
       example: "daex android preview --module app --fqn com.example.ui.GreetingKt.GreetingPreview --json",
     },
     setPermission: {
@@ -1997,13 +2230,20 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   "external-sessions": {
     list: {
-      description: "List provider-native CLI sessions found outside DAEX.",
-      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit? }",
+      description:
+        "List provider-native CLI sessions found outside DAEX. With `recover: true`, list instead the Claude, Codex and "
+        + "Antigravity sessions DAEX started in this project that no chat holds any more; with `parentSessionId` and one "
+        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import. "
+        + "With `ranInTerminal: true`, `sessionId` names a plain DAEX shell and the list has only the sessions a person ran in it by hand.",
+      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId?, ranInTerminal?: boolean }",
       example: "daex actions run external-sessions.list --input-json '{\"scope\":\"project\",\"limit\":20}' --text",
     },
     import: {
-      description: "Import an outside provider CLI session into a DAEX lane as a CLI terminal or chat.",
-      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId? }",
+      description:
+        "Import an outside provider CLI session into a DAEX lane as a CLI terminal or chat. With `recover: true`, bring "
+        + "back a session that a `recover` list returned, as a chat: a session a chat already holds returns that chat, a "
+        + "subagent links to its parent's chat, and mode `fork` never changes the original log.",
+      input: "object { provider, sessionId, laneId, target: \"cli\" | \"chat\", mode: \"resume\" | \"fork\", model?, permissionMode?, accountId?, recover?: boolean, repairClippedMessages?: { chatSessionId, digest? } }",
       example: "daex actions run external-sessions.import --input-json '{\"provider\":\"codex\",\"sessionId\":\"thread-id\",\"laneId\":\"lane-1\",\"target\":\"cli\",\"mode\":\"resume\"}' --text",
     },
     getDetail: {

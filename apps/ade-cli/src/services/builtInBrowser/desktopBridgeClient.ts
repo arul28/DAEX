@@ -8,6 +8,7 @@ import {
   ELEVATED_DESKTOP_TITLE,
   MAX_BROWSER_WAIT_TIMEOUT_MS,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
+import { BUILT_IN_BROWSER_RUNTIME_STATUS_METHOD } from "../../../../desktop/src/shared/types/builtInBrowserRuntimeStatus";
 import {
   isBuiltInBrowserBridgeServedMethod,
   isBuiltInBrowserDesktopBridgeMethod,
@@ -37,14 +38,47 @@ import { markExpected } from "../../../../desktop/src/shared/expectedError";
  */
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const STATUS_PROBE_TIMEOUT_MS = 3_500;
 const CONNECT_TIMEOUT_MS = 3_000;
+/**
+ * Status/discovery methods that must fail fast instead of hanging for 30s.
+ * `getStatusForRuntime` is the read behind each open chat's Tools poll. A phone's
+ * later requests wait behind that poll, so a hung desktop must not hold it.
+ */
+const STATUS_PROBE_METHODS = new Set(["getStatus", "listTabsForAgent", BUILT_IN_BROWSER_RUNTIME_STATUS_METHOD]);
 /** Ceiling for a login handoff wait. The service's own cap, imported not copied. */
 const MAX_HANDOFF_WAIT_MS = MAX_HANDOFF_TIMEOUT_MS;
+
+export function isBuiltInBrowserStatusProbeMethod(method: string): boolean {
+  return STATUS_PROBE_METHODS.has(method);
+}
+
+/**
+ * A bridge call exceeded its deadline without a response from Desktop.
+ *
+ * Kept distinct from `DesktopBridgeUnavailableError` (socket absent/refused)
+ * and `JsonRpcResponseError` (Desktop answered with an application error) so
+ * status/discovery callers can surface `timed_out` cleanly without tearing
+ * down a healthy shared bridge socket carrying live operations.
+ */
+export class DesktopBridgeTimeoutError extends Error {
+  readonly method: string;
+  readonly timeoutMs: number;
+  readonly timedOut = true as const;
+
+  constructor(method: string, timeoutMs: number, message: string) {
+    super(message);
+    this.name = "DesktopBridgeTimeoutError";
+    this.method = method;
+    this.timeoutMs = timeoutMs;
+  }
+}
 
 async function raceWithTimeout<T>(
   operation: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
+  makeError: (message: string) => Error = (message) => new Error(message),
 ): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<T>((_, reject) => {
@@ -53,7 +87,7 @@ async function raceWithTimeout<T>(
     // night a `getStatus` "timed out"), libuv runs due timers BEFORE it polls
     // sockets, so an answer that arrived during the stall lost to the timer.
     // `setImmediate` runs after the poll phase: a reply already waiting wins.
-    timeoutId = setTimeout(() => setImmediate(() => reject(new Error(timeoutMessage))), timeoutMs);
+    timeoutId = setTimeout(() => setImmediate(() => reject(makeError(timeoutMessage))), timeoutMs);
   });
   try {
     return await Promise.race([operation, timeout]);
@@ -112,9 +146,14 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
   socketPath: string;
   projectRoot?: string | null;
   logger: Logger;
+  /** Optional override for status/discovery probe deadline (defaults to 3.5s). */
+  statusTimeoutMs?: number;
 }): BuiltInBrowserDesktopBridgeClient {
   const { socketPath, logger } = args;
   const projectRoot = args.projectRoot?.trim() || null;
+  const statusTimeoutMs = typeof args.statusTimeoutMs === "number" && Number.isFinite(args.statusTimeoutMs) && args.statusTimeoutMs > 0
+    ? Math.floor(args.statusTimeoutMs)
+    : STATUS_PROBE_TIMEOUT_MS;
   let client: JsonRpcClient | null = null;
   let connecting: Promise<JsonRpcClient> | null = null;
   let disposed = false;
@@ -217,12 +256,45 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     };
   };
 
-  async function callBridge(method: string, params?: unknown, retried = false): Promise<unknown> {
-    // A headless machine fails here with `DesktopBridgeUnavailableError`, the
-    // one class `remoteBrowserForwarder` forwards on.
-    const c = await ensureClient();
+  async function callBridge(
+    method: string,
+    params?: unknown,
+    retried = false,
+    existingDeadlineMs?: number,
+  ): Promise<unknown> {
+    const isStatusProbe = isBuiltInBrowserStatusProbeMethod(method);
     const requestParams = withRuntimeScope(params);
-    const timeoutMs = bridgeCallTimeoutMs(method, requestParams);
+    const timeoutMs = isStatusProbe ? statusTimeoutMs : bridgeCallTimeoutMs(method, requestParams);
+    const deadlineMs = existingDeadlineMs ?? (Date.now() + timeoutMs);
+    const tabHint = typeof requestParams.tabId === "string" && requestParams.tabId.trim()
+      ? ` (tab ${requestParams.tabId.trim()})`
+      : "";
+    const timeoutMessage = `Desktop browser bridge call ${method}${tabHint} timed out after ${timeoutMs}ms.`;
+    if (isStatusProbe && Date.now() >= deadlineMs) {
+      throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);
+    }
+    // A headless machine fails here with `DesktopBridgeUnavailableError`, the
+    // one class `remoteBrowserForwarder` forwards on. For status/discovery
+    // probes, enforce one absolute deadline across connect + response (and any
+    // closed-socket retry) so a stalled Desktop never blocks `browser status`
+    // past `statusTimeoutMs`.
+    const c = isStatusProbe
+      ? await raceWithTimeout(
+        ensureClient().catch((error) => {
+          if (
+            error instanceof DesktopBridgeUnavailableError
+            && /timed out connecting to desktop browser bridge/i.test(error.message)
+          ) {
+            throw new DesktopBridgeTimeoutError(method, timeoutMs, error.message);
+          }
+          throw error;
+        }),
+        Math.max(1, deadlineMs - Date.now()),
+        timeoutMessage,
+        (message) => new DesktopBridgeTimeoutError(method, timeoutMs, message),
+      )
+      : await ensureClient();
+    const remainingMs = isStatusProbe ? Math.max(1, deadlineMs - Date.now()) : timeoutMs;
     // Keep the inner JsonRpcClient timer strictly past the poll-aware outer
     // `raceWithTimeout` deadline (and at least its 120s default) so a queued
     // reply after an event-loop stall always wins while long waits (>120s)
@@ -231,17 +303,25 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     try {
       return await raceWithTimeout(
         c.request(`built_in_browser.${method}`, requestParams, { timeoutMs: rpcTimeoutMs }),
-        timeoutMs,
-        `Desktop browser bridge call ${method} timed out after ${timeoutMs}ms.`,
+        remainingMs,
+        timeoutMessage,
+        (message) => new DesktopBridgeTimeoutError(method, timeoutMs, message),
       );
     } catch (error) {
       // The desktop answered with an error (a bad selector, a missing
-      // element): the socket is fine. Anything else drops the connection so
+      // element): the socket is fine. A status/discovery probe timing out also
+      // leaves an established shared socket intact so concurrent live browser
+      // operations are not torn down. Anything else drops the connection so
       // the next call reconnects.
       const message = error instanceof Error ? error.message : String(error);
-      if (!(error instanceof JsonRpcResponseError) || OLD_DESKTOP_AUTH_REFUSAL.test(message)) drop(error);
+      const keepSharedSocket = (error instanceof JsonRpcResponseError && !OLD_DESKTOP_AUTH_REFUSAL.test(message))
+        || (isStatusProbe && error instanceof DesktopBridgeTimeoutError);
+      if (!keepSharedSocket) drop(error);
       if (!retried && isClosedSocketError(error)) {
-        return await callBridge(method, params, true);
+        if (isStatusProbe && Date.now() >= deadlineMs) {
+          throw new DesktopBridgeTimeoutError(method, timeoutMs, timeoutMessage);
+        }
+        return await callBridge(method, params, true, isStatusProbe ? deadlineMs : undefined);
       }
       if (OLD_DESKTOP_AUTH_REFUSAL.test(message)) {
         throw new Error(OLD_DESKTOP_MESSAGE);
@@ -287,6 +367,7 @@ function readFiniteTimeoutMs(params: unknown): number | null {
 }
 
 export function bridgeCallTimeoutMs(method: string, params: unknown): number {
+  if (isBuiltInBrowserStatusProbeMethod(method)) return STATUS_PROBE_TIMEOUT_MS;
   if (method === "stopRecording") return DEMO_RECORDING_STOP_TIMEOUT_MS + REQUEST_TIMEOUT_MS;
   if (method === "wait" || method === "settle") {
     const requested = readFiniteTimeoutMs(params);
@@ -356,13 +437,18 @@ export async function probeDesktopBridge(args: {
   if (desktopBridgeSocketMissing(args.socketPath)) {
     return { attached: false, kind: "unreachable", reason: `the ${BRAND.NAME} desktop app is not running on this machine` };
   }
+  const deadlineMs = Date.now() + timeoutMs;
   let client: JsonRpcClient | null = null;
   const connecting = JsonRpcClient.connect(args.socketPath);
   try {
-    client = await raceWithTimeout(connecting, timeoutMs, `Timed out reaching the ${BRAND.NAME} desktop app's bridge.`);
+    client = await raceWithTimeout(
+      connecting,
+      Math.max(1, deadlineMs - Date.now()),
+      `Timed out reaching the ${BRAND.NAME} desktop app's bridge.`,
+    );
     await raceWithTimeout(
       client.request("built_in_browser.authenticate", {}),
-      timeoutMs,
+      Math.max(1, deadlineMs - Date.now()),
       `Timed out reaching the ${BRAND.NAME} desktop app's bridge.`,
     );
     return { attached: true };

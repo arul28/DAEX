@@ -1,14 +1,14 @@
 import { useEffect, useRef } from "react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { buildHandoffLaunchJobsScopeKey, handoffJobLikelyMaterialized } from "../../lib/handoffLaunchJobs";
-import { listSessionsCached } from "../../lib/sessionListCache";
+import { listSessionsCached, WORK_SESSION_LIST_QUERY } from "../../lib/sessionListCache";
 import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, selectActiveProjectStateKey, useAppStore, workViewStoreForProject } from "../../state/appStore";
 import { buildCrossMachineLaneRows, setCrossMachineReadWhileHidden, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { createDeskMemory, focusDesk } from "./notchFocusDesk";
 import { notchEventFor } from "./notchEvents";
-import { DESK_SESSION_LIMIT, onTabSessionsRead } from "./notchWatch";
+import { onTabSessionsRead } from "./notchWatch";
 
 const SETTLE_MS = 250;
 
@@ -127,7 +127,7 @@ export function NotchDeskFeed(): null {
     const readTab = async (): Promise<void> => {
       if (!pin) return;
       try {
-        const sessions = await listSessionsCached({ limit: DESK_SESSION_LIMIT }, undefined, pin);
+        const sessions = await listSessionsCached(WORK_SESSION_LIST_QUERY, undefined, pin);
         if (stopped) return;
         tabSessions = sessions.filter((session) => !session.archivedAt);
       } catch {

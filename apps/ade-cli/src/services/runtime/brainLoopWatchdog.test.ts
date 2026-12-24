@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { summarizeBrainStallProfile } from "./brainStallProfiler";
 import {
   BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
   BRAIN_LOOP_WATCHDOG_LAST_WEDGE_FILE,
@@ -753,5 +754,47 @@ describe("brainLoopWatchdog", () => {
     } finally {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }
+  });
+
+  it("attributes Node ESM/CJS module-loader stalls to module-load with a bounded, privacy-safe fingerprint", () => {
+    const buildProfile = (frames: Array<{ functionName: string; url: string }>) => {
+      const ordered = [...frames].reverse();
+      const nodes: Array<{ id: number; callFrame: { functionName: string; url: string; lineNumber: number; columnNumber: number }; children?: number[] }> = [
+        { id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: 0, columnNumber: 0 }, children: [2] },
+      ];
+      ordered.forEach((frame, index) => {
+        const id = index + 2;
+        const isLeaf = index === ordered.length - 1;
+        nodes.push({
+          id,
+          callFrame: { functionName: frame.functionName, url: frame.url, lineNumber: 1, columnNumber: 1 },
+          ...(isLeaf ? {} : { children: [id + 1] }),
+        });
+      });
+      const leafId = nodes.length;
+      return {
+        nodes,
+        samples: Array.from({ length: 500 }, () => leafId),
+        timeDeltas: Array.from({ length: 500 }, () => 5_000),
+      };
+    };
+
+    const esm = summarizeBrainStallProfile(buildProfile([
+      { functionName: "internalModuleStat", url: "node:internal/fs/utils" },
+      { functionName: "defaultResolve", url: "node:internal/modules/esm/resolve" },
+      { functionName: "finalizeResolution", url: "node:internal/modules/esm/resolve" },
+      { functionName: "loadJose", url: "file:///Users/secret/app/dist/lazy-chunk.cjs" },
+    ]));
+    expect(esm?.cause).toBe("module-load");
+    expect(esm?.fingerprint).toEqual(["brain-stall", "module-load", "loadJose"]);
+    expect(esm?.fingerprint.join("|")).not.toContain("/Users/secret");
+
+    const pkg = summarizeBrainStallProfile(buildProfile([
+      { functionName: "Module._load", url: "node:internal/modules/cjs/loader" },
+      { functionName: "init", url: "file:///Users/secret/node_modules/@modelcontextprotocol/sdk/dist/index.js" },
+      { functionName: "connectMcp", url: "file:///Users/secret/app/dist/bootstrap.cjs" },
+    ]));
+    expect(pkg?.cause).toBe("module-load");
+    expect(pkg?.fingerprint).toEqual(["brain-stall", "module-load", "@modelcontextprotocol/sdk"]);
   });
 });

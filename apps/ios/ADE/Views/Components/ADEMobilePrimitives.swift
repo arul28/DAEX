@@ -90,3 +90,26 @@ extension View {
     adeNavigationZoomTransition(id: scope?.id(.container), in: scope?.namespace)
   }
 }
+
+/// An issue's title. GitHub and Linear draw `code` in a title as code; so does
+/// DAEX (desktop `IssueTitleText.tsx`).
+func issueTitleText(_ title: String) -> Text {
+  var drawn = AttributedString()
+  var rest = Substring(title)
+  while let open = rest.firstIndex(of: "`") {
+    let start = rest.index(after: open)
+    guard let close = rest[start...].firstIndex(of: "`") else { break }
+    // An empty pair is two plain characters; the second can still open a pair.
+    guard close > start else {
+      drawn += AttributedString(rest[..<start])
+      rest = rest[start...]
+      continue
+    }
+    drawn += AttributedString(rest[..<open])
+    var code = AttributedString(rest[start..<close])
+    code.inlinePresentationIntent = .code
+    drawn += code
+    rest = rest[rest.index(after: close)...]
+  }
+  return Text(drawn + AttributedString(rest))
+}

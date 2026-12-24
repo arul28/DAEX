@@ -3,7 +3,7 @@ import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
 import type {
-  CloudAgentLimits,
+  CloudAlwaysAllow,
   CloudMachineActionArgs,
   CloudMachineActionResult,
   CloudMachinesResult,
@@ -11,14 +11,14 @@ import type {
 } from "../../../shared/adeCloud";
 import type { CloudSignInStatus } from "../../../shared/cloudSignIns";
 import { createWebCloudBilling, type CloudBillingAccountClient } from "./cloudBilling";
-import { createWebCloudCopies } from "./cloudCopies";
 import { createWebCloudMoves } from "./cloudMoves";
 import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { projectPinOnMachine } from "../../lib/machineConnect";
 import { savedChatProofResultOf, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
+import { inBotsScope, scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra } from "./types";
 import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
-import type { CloudAgentLimitsState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudAlwaysAllowState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
 import { launchFreeModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
@@ -30,7 +30,6 @@ import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
-import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { personActiveWithin } from "../../state/sponsoredPresence";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
@@ -88,14 +87,13 @@ function personIsHere(): boolean {
  * server too (`/cloud/instances/:id/...`), as the desktop's main process
  * sends them (`cloudMachines.ts`), so they need no computer of the person's.
  * A chat on a new computer starts there as well (`POST /cloud/launches`,
- * `accountCloudLaunches.ts`).
+ * `cloudChatLaunches.ts`).
  *
  * The life of a lane's computer goes through the account server too
  * (`laneLife`): the work check, push all work, delete lane, free it (the
  * server runs the free), and a size change in place (run in this tab,
  * `cloudLaneLifeWeb.ts`). A move to the other kind runs on the server, so
- * the web starts and follows it (`cloudMoves.ts`). So does a copy of a
- * computer (`cloudCopies.ts`).
+ * the web starts and follows it (`cloudMoves.ts`).
  *
  * What only the desktop app can do stays out, so each caller's own guard
  * hides it: saving a key or a Claude pass. The account's cloud sign-ins
@@ -128,15 +126,54 @@ function machinesResultOf(value: unknown): CloudMachinesResult | null {
   };
 }
 
+const CLOUD_ACCESS_READ_CACHE_TTL_MS = 30_000;
+
+const cloudAccessCacheScopes = new WeakMap<AdapterInfra["commands"], { userId: string | null; wired: boolean }>();
+
+function wireCloudAccessCacheInvalidation(
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  accountClient: Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
+  userId: string | null,
+): void {
+  let scope = cloudAccessCacheScopes.get(infra.commands);
+  if (!scope) {
+    scope = { userId, wired: false };
+    cloudAccessCacheScopes.set(infra.commands, scope);
+  }
+  if (scope.userId !== userId) {
+    scope.userId = userId;
+    infra.commands.invalidateCache(["cloud.read"]);
+  }
+  if (scope.wired) return;
+  scope.wired = true;
+  let lastReadiness = infra.client.getStatus().readiness;
+  const offClient = infra.client.subscribe((status) => {
+    if (status.readiness === lastReadiness) return;
+    lastReadiness = status.readiness;
+    infra.commands.invalidateCache(["cloud.read"]);
+  });
+  const offSession = accountClient.onSessionCleared?.(() => {
+    scope.userId = null;
+    infra.commands.invalidateCache(["cloud.read"]);
+  });
+  infra.addDispose?.(() => {
+    offClient();
+    offSession?.();
+  });
+}
+
 /**
  * Whether ADE Cloud lets the account in: the account server's answer, or,
  * when the server can't be reached, the connected computer's.
  */
 async function readCloudAccess(
-  infra: Pick<AdapterInfra, "client" | "commands">,
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
   billing: ReturnType<typeof createWebCloudBilling>,
+  accountClient: Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
   accountUserId: () => string | null,
 ): Promise<CloudAccessIpcAnswer> {
+  const userId = accountUserId();
+  wireCloudAccessCacheInvalidation(infra, accountClient, userId);
   const serverAnswer = await billing.accessAnswerCached().catch(() => null);
   const direct = serverAnswer?.enabled ?? null;
   // A failed server read is "unknown", never "blocked": the store keeps ADE Cloud shown.
@@ -150,7 +187,11 @@ async function readCloudAccess(
   // The computer's answer also carries its sign-in end warning; the server decides `enabled`.
   // A computer that drops mid-read leaves the server's answer standing.
   try {
-    const answer = await infra.commands.call<CloudAccessIpcAnswer>("cloud.read", { action: "access" }, { fallback: { enabled: false }, retainLastRead: false });
+    const answer = await infra.commands.call<CloudAccessIpcAnswer>(
+      "cloud.read",
+      { action: "access" },
+      { fallback: { enabled: false }, retainLastRead: false, cacheTtlMs: CLOUD_ACCESS_READ_CACHE_TTL_MS },
+    );
     if (direct == null) {
       return { ...answer, enabled: answer?.enabled === true, state: answer?.enabled === true ? "on" : "unknown", reason: null, account: accountUserId() };
     }
@@ -165,12 +206,12 @@ async function readCloudAccess(
 
 /** `window.ade.cloudAccess` for the web app: the account server's yes or no, no computer needed. */
 export function createWebCloudAccessNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands">,
-  accountClient: CloudBillingAccountClient,
+  infra: Pick<AdapterInfra, "client" | "commands"> & Partial<Pick<AdapterInfra, "addDispose">>,
+  accountClient: CloudBillingAccountClient & Partial<Pick<BrowserAccountClient, "onSessionCleared">>,
 ): NonNullable<Window["ade"]["cloudAccess"]> {
   const billing = createWebCloudBilling(accountClient);
   return {
-    read: () => readCloudAccess(infra, billing, () => accountClient.getSnapshot().userId ?? null),
+    read: () => readCloudAccess(infra, billing, accountClient, () => accountClient.getSnapshot().userId ?? null),
     // Read again when this tab's connection changes: a computer that comes online adds its sign-in warning.
     onChanged: (cb) => {
       let readiness = infra.client.getStatus().readiness;
@@ -195,6 +236,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
       update: (id) => api.update(id),
+      signIn: (id, ask) => api.signInComputer(id, ask),
     }, instanceId, args);
     return result ?? { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
   } catch (error) {
@@ -222,7 +264,7 @@ const keptLaneUnsupported = (): Error =>
   markExpected(new Error(`${BRAND.NAME} on that computer can't take a kept lane yet. Update ${BRAND.NAME} there, then try again.`), "user");
 
 export function createWebCloudNamespace(
-  infra: Pick<AdapterInfra, "client" | "commands">,
+  infra: Pick<AdapterInfra, "client" | "commands" | "state"> & Partial<Pick<AdapterInfra, "addDispose">>,
   accountClient: CloudBillingAccountClient
     & WebCloudApiHost
     & Partial<Pick<
@@ -234,6 +276,7 @@ export function createWebCloudNamespace(
       | "directoryMachinesEpoch"
       | "hasBootstrapCloudBundle"
       | "isSessionLeaseCurrent"
+      | "onSessionCleared"
     >>,
 ): NonNullable<Window["ade"]["cloud"]> {
   const { client, commands } = infra;
@@ -269,17 +312,14 @@ export function createWebCloudNamespace(
     moving: (instanceId) => moves.moving(instanceId),
     teller,
   });
-  const copies = createWebCloudCopies(cloudApi);
   const moves = createWebCloudMoves(cloudApi, { resizeInPlace: (args) => resizes.start(args), resizing: (instanceId) => resizes.isLive(instanceId), teller });
   /** A computer of the account answers on this connection. */
   const computerOnline = () => client.getStatus().readiness === "ready";
 
-  const access = async (): Promise<boolean> => (await readCloudAccess(infra, billing, () => accountClient.getSnapshot().userId ?? null)).enabled;
+  const access = async (): Promise<boolean> => (await readCloudAccess(infra, billing, accountClient, () => accountClient.getSnapshot().userId ?? null)).enabled;
 
   /** The computers the last account-only list showed, and for whom (`withUnconfirmed`). */
   let shownComputers: { userId: string | null; byId: Map<string, CloudInstance> } | null = null;
-  /** Whether the connected computer's last list returned browser-scoped `sponsored`/`pricing` for this user. */
-  let lastOnlineAdsCheck: { userId: string | null; needed: boolean } | null = null;
   type PrefetchedAccountRead = {
     promise: Promise<CloudMachinesResult["account"] | null>;
     lease: ReturnType<NonNullable<BrowserAccountClient["captureSessionLease"]>>;
@@ -415,9 +455,8 @@ export function createWebCloudNamespace(
    * Ads follow where this browser is (its country, its Global Privacy
    * Control), so the page reads them itself: a computer's answer says where
    * that computer is, and an older computer's brain may omit `pricing`,
-   * `sponsoredCards`, or `freeModels` altogether. Always read the browser's
-   * own `/cloud/account` so `sponsored`, `pricing`, `sponsoredCards`, and
-   * `freeModels` stay fresh and accurate for this browser's country.
+   * `sponsoredCards`, `freeModels`, or `upstream` altogether. Always read the
+   * browser's own `/cloud/account` so they stay fresh and accurate.
    * A failed read shows no ads: no `sponsored`, no `sponsoredCards`, and the
    * computer's prices with ads not offered.
    */
@@ -439,6 +478,7 @@ export function createWebCloudNamespace(
         pricing,
         sponsoredCards: own?.sponsoredCards,
         freeModels: own?.freeModels ?? account.freeModels,
+        upstream: own ? own.upstream : account.upstream,
       },
     };
   };
@@ -446,14 +486,11 @@ export function createWebCloudNamespace(
   const listMachines = async (): Promise<CloudMachinesResult | null> => {
     if (!(await access())) return null;
     if (!computerOnline()) return await accountOnly();
-    const userId = accountClient.getSnapshot().userId ?? null;
-    // Only overlap the browser's `/cloud/account` read with the online RPC when
+    // Overlap the browser's `/cloud/account` read with the online RPC whenever
     // no startup bootstrap bundle is waiting (so a fallback to `accountOnly`
-    // keeps its seeded bundle intact) and this account is known to return
-    // browser-scoped `sponsored`/`pricing` fields.
-    const shouldPrefetchAccount = !(accountClient.hasBootstrapCloudBundle?.())
-      && lastOnlineAdsCheck?.userId === userId
-      && lastOnlineAdsCheck.needed === true;
+    // keeps its seeded bundle intact). `isPrefetchedAccountFresh` guards the
+    // read against concurrent writes and session switches.
+    const shouldPrefetchAccount = !(accountClient.hasBootstrapCloudBundle?.());
     const ownAccountRead: PrefetchedAccountRead | undefined = shouldPrefetchAccount
       ? {
           lease: accountClient.captureSessionLease?.() ?? null,
@@ -466,20 +503,20 @@ export function createWebCloudNamespace(
       answer = await commands.call<unknown>(
         "cloud.read",
         { action: "list", args: { detail: "full" } },
-        { idempotent: false, authoritative: true },
+        { fallback: null, idempotent: true, authoritative: true, retainLastRead: false },
       );
     } catch (error) {
-      // A brain too old to have the command leaves the plan and hours to the server.
-      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly(ownAccountRead);
-      throw error;
+      // The account is the server's, so a computer that can't answer never hides it: a brain too old
+      // to have the command, a computer without the project this tab last opened, a drop mid-read.
+      if (!(error instanceof UnsupportedRemoteCommandError)) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : null;
+        forwardSignalToSentry("web.cloud_list_computer_failed", { code }, "cloud_list_computer_failed", "info");
+      }
+      return await accountOnly(ownAccountRead);
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
     if (!fromComputer) return await accountOnly(ownAccountRead);
-    lastOnlineAdsCheck = {
-      userId,
-      needed: true,
-    };
     return await withOwnAds(fromComputer, ownAccountRead);
   };
 
@@ -615,7 +652,9 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
+            ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
           });
         case "freeLane":
           return await life.freeLane({ instanceId: needInstance() });
@@ -635,6 +674,8 @@ export function createWebCloudNamespace(
           return resizes.has(jobId) ? resizes.cancel(jobId) : await moves.cancelJob(args);
         case "retryJob":
           return resizes.has(jobId) ? resizes.retry(jobId) : await moves.retryJob(args);
+        case "promoteJobNow":
+          return resizes.has(jobId) ? resizes.promoteNow(jobId) : null;
         case "dismissJob":
           return resizes.has(jobId) ? resizes.dismiss(jobId) : await moves.dismissJob(args);
         default:
@@ -688,7 +729,9 @@ export function createWebCloudNamespace(
     // An account-answered pin (a saved chat read from the account) has no machine to tell.
     answerTierRequest: async (pin, args) => {
       if (isAccountAnsweredPin(pin)) throw markExpected(new Error(`This chat's computer isn't connected, so ${BRAND.NAME} can't tell its agent. Open the chat once its computer is awake.`), "environment");
-      if (!commands.hasAction("cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      const scoutChat = inBotsScope(infra);
+      if (!commands.hasAction(scoutChat ? "bots.toolCall" : "cloud.write")) throw markExpected(new Error(`${BRAND.NAME} on that computer can't take this answer yet. Update ${BRAND.NAME} there, then try again.`), "user");
+      if (scoutChat) return await scoutAwareToolCommands(infra).call<{ answered: boolean; toldAgent: boolean }>("cloud.answerTierRequest", { ...args }, { idempotent: false });
       return await commands.call<{ answered: boolean; toldAgent: boolean }>("cloud.write", { action: "tier_request_answer", args }, { idempotent: false });
     },
     // A kept lane moved to one of the person's computers, run by that computer's brain in the
@@ -745,6 +788,11 @@ export function createWebCloudNamespace(
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to update saved chats.`);
         return await api.settleSavedChats(machineKey, chatIds, settled);
       },
+      edit: async ({ machineKey, sessionIds, edit }) => {
+        const api = webAccountCloudApi(accountClient);
+        if (!api) throw new Error(`Sign in to ${BRAND.NAME} to change saved chats.`);
+        return await api.editSavedSessions(machineKey, sessionIds, edit);
+      },
       // Straight from the account with the person's token: a picture is no read for a connected machine to relay.
       readProof: async ({ machineKey, chatId, artifactId }) => {
         // A failed read throws (the caller remembers only "none saved"); a 404 is null.
@@ -761,25 +809,24 @@ export function createWebCloudNamespace(
         cb();
       });
     },
-    // A connected computer answers for the account. With none, the account
-    // server does (`GET/PUT /cloud/limits`). The Settings card sends
-    // `ifRevision` itself (`CloudAgentLimitsCard`); this path is last-writer-wins.
+    // The always-allow rules. A connected computer answers for the account. With
+    // none, the account server does (`GET/PUT /cloud/limits`). The Settings card
+    // sends `ifRevision` itself (`CloudAlwaysAllowCard`); this path is last-writer-wins.
     getAgentLimits: async () => {
       if (commands.hasAction("cloud.read")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.read", { action: "limits" }, { fallback: null, retainLastRead: false });
       }
       const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "limits" });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
-    setAgentLimits: async (limits) => {
+    setAgentLimits: async ({ alwaysAllow }) => {
       if (commands.hasAction("cloud.write")) {
-        return await commands.call<CloudAgentLimits | null>("cloud.write", { action: "set_limits", args: limits }, { idempotent: false });
+        return await commands.call<CloudAlwaysAllow | null>("cloud.write", { action: "set_limits", args: { alwaysAllow } }, { idempotent: false });
       }
-      const { fallback: _fallback, ...value } = limits;
-      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: value } });
+      const answer = await runAdeCloudAccountCall(webAccountCloudApi(accountClient), { call: "saveLimits", update: { limits: { alwaysAllow } } });
       if (!answer.ok) throw new Error(answer.message);
-      return (answer.result as CloudAgentLimitsState | null)?.limits ?? null;
+      return (answer.result as CloudAlwaysAllowState | null)?.limits ?? null;
     },
     // The saved ADE Cloud keys and Claude passes, as names and states only (no key). An older brain has no
     // such read: then the sign-ins card shows the account's sign-ins without them.
@@ -793,10 +840,6 @@ export function createWebCloudNamespace(
     },
     // No push from the host: the page reads it again on open and after its own writes.
     onCloudSignInChanged: () => () => undefined,
-    // A copy runs on ADE's server (`cloudCopies.ts`) and reports as the desktop's does.
-    copyMachine: copies.copyMachine,
-    onCreateProgress: copies.onCreateProgress,
-    cancelCreate: copies.cancelCreate,
     // The plan and Stripe's pages, from this browser (`cloudBilling.ts`). The page reads the account again after each.
     openCheckout: (plan, cleanup) => billing.openCheckout(plan, cleanup),
     openBillingPortal: () => billing.openBillingPortal(),
@@ -840,6 +883,9 @@ export function createWebCloudNamespace(
     sponsoredHide: async (input) => {
       await webAccountCloudApi(accountClient)?.sponsoredHide(input).catch(() => undefined);
     },
+    sponsoredFeedback: async (input) => {
+      await webAccountCloudApi(accountClient)?.sponsoredFeedback(input).catch(() => undefined);
+    },
     sponsoredAd: async (input) => {
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };
@@ -880,32 +926,18 @@ export function createWebCloudNamespace(
 }
 
 /**
- * `window.ade.cloudLaunches` for the web app: a chat on ADE Cloud started
- * straight from the account server (`POST /cloud/launches`), with no
- * computer of the person's own. The first message is stored with the launch,
- * so the tab may close. Account-level: no pin, and never the tab's machine.
+ * `window.ade.cloudLaunches` for the web app: the account's own provider
+ * sign-ins and models on the account server, read with no computer of the
+ * person's own. Account-level: no pin. The launches themselves are
+ * `window.ade.chatLaunch` (`cloudChatLaunches.ts`), as on the desktop.
  */
-export function createWebCloudLaunchesNamespace(
-  accountClient: WebCloudApiHost & Partial<Pick<BrowserAccountClient, "getSnapshot">>,
-): AccountCloudLaunchesBridge {
+export function createWebCloudLaunchesNamespace(accountClient: WebCloudApiHost): AccountCloudLaunchesBridge {
   const api = () => {
     const client = webAccountCloudApi(accountClient);
     if (!client) throw new Error("Account sign-in isn't configured for this web client.");
     return client;
   };
   return {
-    // The account server took the launch: a DAEX Cloud chat started with no computer of the person's own.
-    start: async (launch) => {
-      const started = await api().startLaunch(launch);
-      captureWebPreConnectStep("cloud_started", accountClient.getSnapshot?.().userId ?? null);
-      return started;
-    },
-    uploadFile: (launchId, fileId, bytes, contentType) => api().uploadLaunchFile(launchId, fileId, bytes, contentType),
-    status: (launchId) => api().launchStatus(launchId),
-    active: () => api().activeLaunches(),
-    cancel: (launchId, options) => api().cancelLaunch(launchId, options),
-    messages: (launchId) => api().launchMessages(launchId),
-    addMessage: (launchId, message) => api().addLaunchMessage(launchId, message),
     signIns: () => api().accountSignIns(),
     saveSignIn: (signInId, key) => api().saveAccountSignIn(signInId, key),
     removeSignIn: (signInId) => api().removeAccountSignIn(signInId),

@@ -12,6 +12,7 @@ import {
   createService,
   fs,
   installClaudeResponseFixture,
+  installRealTranscriptParser,
   mapPermissionToClaude,
   mapPermissionToCodex,
   mockState,
@@ -669,6 +670,7 @@ describe("createAgentChatService", () => {
     });
 
     it("hydrates requestedCwd, cursorConfigValues, and awaitingInput from persisted summaries", async () => {
+      installRealTranscriptParser();
       const { service, sessionService } = createService();
       sessionService.create({
         sessionId: "restored-cursor-session",
@@ -677,6 +679,24 @@ describe("createAgentChatService", () => {
         title: "Restored Cursor chat",
         startedAt: "2026-03-25T00:00:00.000Z",
       });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, "restored-cursor-session.jsonl"),
+        `${JSON.stringify({
+          sessionId: "restored-cursor-session",
+          timestamp: "2026-03-25T00:00:03.000Z",
+          sequence: 1,
+          event: {
+            type: "approval_request",
+            itemId: "cursor-card-1",
+            kind: "tool_call",
+            description: "Allow command",
+            turnId: "turn-1",
+          },
+        })}\n`,
+        "utf8",
+      );
 
       writePersistedChatState("restored-cursor-session", {
         version: 2,
@@ -706,12 +726,14 @@ describe("createAgentChatService", () => {
             notes: "mobile",
           },
           awaitingInput: true,
+          pendingInputItemId: "cursor-card-1",
           requestedCwd: "apps/ios/ADE",
         }),
       ]);
     });
 
     it("keeps lifecycle projection when one session's scheduled-work summary is malformed", async () => {
+      installRealTranscriptParser();
       let brokenSessionId = "";
       const scheduledWorkScheduler = {
         start: vi.fn(async () => undefined),
@@ -723,6 +745,8 @@ describe("createAgentChatService", () => {
         refreshGlobalPause: vi.fn(async () => undefined),
         list: vi.fn(() => []),
         isSessionPaused: vi.fn(() => false),
+        waitingForResume: vi.fn(() => []),
+        takeUntoldWaiting: vi.fn(() => []),
         nextWakeAt: vi.fn((sessionId: string) => {
           if (sessionId === brokenSessionId) throw new Error("malformed scheduled-work row");
           return null;
@@ -746,6 +770,24 @@ describe("createAgentChatService", () => {
         provider: "claude",
         model: "sonnet",
       });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(transcriptDir, `${broken.id}.jsonl`),
+        `${JSON.stringify({
+          sessionId: broken.id,
+          timestamp: "2026-03-25T00:00:03.000Z",
+          sequence: 1,
+          event: {
+            type: "approval_request",
+            itemId: "broken-card-1",
+            kind: "tool_call",
+            description: "Approve check",
+            turnId: "turn-1",
+          },
+        })}\n`,
+        "utf8",
+      );
       writePersistedChatState(broken.id, {
         ...readPersistedChatState(broken.id),
         awaitingInput: true,
@@ -1863,23 +1905,40 @@ describe("createAgentChatService", () => {
     });
 
     /**
-     * Droid can hand back a DIFFERENT session id on a re-ready of a runtime
-     * that otherwise survived — same handle, new conversation on the other end.
-     * Nothing else watches the id, so nothing else would notice.
+     * Direct `createSession` enforces the same live-redirect eligibility rule
+     * as `ensureIdentitySession` and `updateSession`, AND a pre-existing
+     * rehydrated Droid CTO session still re-stages its immutable prefix when
+     * Droid hands back a DIFFERENT session id on a re-ready.
      */
-    it("re-stages the CTO's immutable prefix when Droid re-readies onto a new session id", async () => {
+    it("refuses direct createSession CTO on Droid and re-stages prefix if a legacy Droid CTO re-readies onto a new session id", async () => {
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
-      const { service } = createService({ ctoStateService, ctoMemoryService });
-      const session = await service.createSession({
+      const { service: firstService, sessionService } = createService({ ctoStateService, ctoMemoryService });
+      await expect(firstService.createSession({
         laneId: "lane-1",
         provider: "droid",
         model: "custom:claude-sonnet-5-thinking-32000",
         modelId: "droid/custom:claude-sonnet-5-thinking-32000",
         identityKey: "cto",
+      })).rejects.toThrow("steer a live turn");
+
+      // Rehydrate a pre-existing legacy Droid CTO session to verify Droid's
+      // session-id rotation still re-stages the CTO prefix.
+      const base = await firstService.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
       });
+      writePersistedChatState(base.id, {
+        ...readPersistedChatState(base.id),
+        identityKey: "cto",
+      });
+      firstService.forceDisposeAll();
+
+      const { service } = createService({ ctoStateService, ctoMemoryService, sessionService });
       const turn = async (text: string): Promise<string> => {
         const before = mockState.droidPromptCalls.length;
-        await service.sendMessage({ sessionId: session.id, text });
+        await service.sendMessage({ sessionId: base.id, text });
         await vi.waitFor(() => {
           expect(mockState.droidPromptCalls.length).toBeGreaterThan(before);
         });
@@ -2753,6 +2812,13 @@ describe("CTO quiet turns (noReply and react)", () => {
       .filter((envelope) => envelope.event.type === "user_message_reaction" && envelope.event.turnId === "turn-5")
       .map((envelope) => (envelope.event as Extract<AgentChatEvent, { type: "user_message_reaction" }>).emoji);
     expect(turn5Reactions).toEqual(["👍"]);
+
+    // A question that lands while the model is already reacting still gets its answer.
+    await service.sendMessage({ sessionId: session.id, text: "Remember the blue one" }, { awaitDispatch: true });
+    await service.steer({ sessionId: session.id, text: "And what is left?" });
+    expect(service.reactToCtoMessage({ sessionId: session.id, emoji: "👍" })).toMatchObject({ reacted: true, note: expect.any(String) });
+    await completeCodexTurn(events, "turn-6", "One PR.");
+    expect(textOf(events, "turn-6")).toBe("One PR.");
 
     // Every client's completion chime reads the quiet ending off the `done` itself.
     const quietOf = (turnId: string) => events.find((envelope) => envelope.event.type === "done" && envelope.event.turnId === turnId)

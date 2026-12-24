@@ -87,8 +87,9 @@ the change.
   each project's `.ade/ade.db` read-only so no project boots.
 - `attachmentUploadService.ts` — HTTP attachment upload tickets.
 - `deviceRegistryService.ts` — the `devices` table and `sync_cluster_state`.
-- `syncHostSingleton.ts`, `syncHostStartupLoop.ts`, `syncHostRecovery.ts` — the
-  machine-wide host lease, startup retries, and `sync.diagnoseHost` /
+- `syncHostSingleton.ts`, `syncHostProcess.ts`, `syncHostStartupLoop.ts`,
+  `syncHostRecovery.ts` — the machine-wide host lease, telling a brain from any
+  other process on a sync port, startup retries, and `sync.diagnoseHost` /
   `sync.recoverHost`.
 - `hostInstanceGuard.ts` — keeps a copied DAEX home (a forked cloud box) from
   coming up as the machine it was copied from.
@@ -118,6 +119,7 @@ the change.
   (no-project) chats on both ingress paths.
 - `apps/ade-cli/src/services/account/` — account session, directory, publisher:
   `accountAuthService.ts`, `accountSessionRotationJournal.ts`,
+  `accountUnsavedSession.ts`,
   `accountAttestationVerifier.ts`, `accountMachinePublisherService.ts`,
   `accountMachineDirectoryService.ts`, `hardwareAnchor.ts`,
   `machinePairingRepair.ts`, `machinePairingAutoRecovery.ts`,
@@ -308,6 +310,22 @@ The relay tunnel and the directory publisher gate on the lease.
 `SYNC_HOST_AUTHORITY_RELEASE_GRACE_MS` (5 s) because a project switch stops the
 old host before starting the new one.
 
+#### Taking over from a stale brain
+
+A brain can hold a sync port with no lock file, so acquiring the lease also
+scans the listeners on 8787–8999 (macOS and Windows). `syncHostProcess.ts`
+decides which are brains from the **launched program**: the app or CLI
+executable, or Node running the CLI's script, with `serve` as its command. A
+path or an argument never counts: every lane lives under `/.ade/worktrees/`, so
+a dev server there (`workerd serve`, `vite serve`) names `.ade` too.
+
+The installed service brain stops a same-channel stale owner and starts sync at
+once. It does so at most three times (`MAX_STALE_OWNER_TAKEOVERS`) before sync
+starts. After that something is restarting the owner: the brain logs
+`sync.host_takeover_suspended` with the owner's pid, port and command line,
+leaves it running, and retries every 30 seconds until it exits. Takeovers are
+allowed again 30 minutes after the last one.
+
 #### Two DAEX apps on one computer
 
 One machine has one sync host. A second app (Stable and Alpha, each with its own
@@ -398,10 +416,10 @@ together.
 | Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket | All connected devices |
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
-| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key | Every signed-in client |
+| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key; lane templates of two computers are joined by template (`laneTemplateRow.ts`), and those that don't fit in 16,000 characters stay on their computer with a notice | Every signed-in client |
 | Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Every computer; iPhone through its own routes |
 | Cloud lanes' chats, CLI copies, Git summaries | Account server | Every client, no computer awake |
-| `.ade/local.yaml`, `.ade/local.secret.yaml` | Never | — |
+| `local.yaml`, `local.secret.yaml` (in DAEX's home) | Never as files; most keys of `local.yaml` are account settings | — |
 | Worktrees, PTYs, caches, transcripts, artifacts, sockets, machine secrets | Never | — |
 | Analytics ids and consent | Never (paired-client consent is per socket) | — |
 | PR detail bodies (`pull_request_snapshots`) | Desktops replicate; phones fetch via `prs.refresh` | — |
@@ -513,7 +531,10 @@ listener. The phone pairs once and stays on the same port across switches.
    (`sync.host_project_missing`).
 
 The viewer draft (`sync-peer-draft.json`) records the `projectSiteId` that made
-it; other projects ignore it.
+it. Another project uses it only when its own cluster row names the same
+machine, and then dials the address in the draft. A project whose cluster row
+names a machine this computer has no saved connection to does not dial: it
+hosts itself.
 
 ### Switching on the open socket
 
@@ -695,6 +716,17 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
 - iOS keeps **Unpair from this phone…** only for a pairing with no account
   row (the phone's own list is its only list). It drops the pairing and hides
   it with `HiddenMachineStore`; nothing changes on the account.
+- A computer that leaves the phone, by any of these or a sign-out, stops
+  sending it alerts of its own, even while it is off. `push.registerDevice`
+  and `push.getStatus` answer with that computer's key on the push relay
+  (`relayMachineKey`); `MachineAlertRemovals` keeps it and calls `POST /machines/:key/leave` on the
+  relay, again on each launch and foreground until it is confirmed. A computer
+  on an older version sends no key, so the phone asks it with
+  `push.unregisterDevice` while still connected. The computer drops the phone
+  from its own list when the relay answers `not_registered`, and drops the
+  alerts of any phone whose pairing it revokes (`onSyncPairingsRevoked`).
+  Alerts that reach the phone through the account are the account's: Unpair
+  does not change them.
 
 The forgotten state. A heartbeat from a forgotten key answers `200` with the
 echoed record plus `forgotten: true, forgottenAt` and writes nothing; a
@@ -801,7 +833,10 @@ decides; the computers only carry it out.
    register call that hands it the wipe. It refuses the
    caller's own key (`cannot_wipe_self`) and a DAEX Cloud computer
    (`cloud_computer`; Delete in DAEX Cloud erases its disk). The confirm dialog
-   copy is `machineWipeConfirmBody` (`shared/machineWipe.ts`).
+   copy is `machineWipeConfirmBody` (`shared/machineWipe.ts`). The iPhone asks
+   with a sheet (`SettingsMachineWipeSheet`) that shows the same
+   `MACHINE_WIPE_REMOVES` and `MACHINE_WIPE_KEEPS` lists;
+   `check-repo-invariants.mjs` keeps the two equal.
 2. The machine gate reads, in its one statement, whether the caller's account
    has an unfinished wipe on the registering key. If so the register answers
    `403 machine_revoked` with `wipe: { nonce }`, before the account-deleted
@@ -1025,12 +1060,14 @@ callers must keep the path inside the project.
   (`MOBILE_SYNC_HEARTBEAT_MISS_LIMIT`).
 - **Cursors** are per host database (`remoteDbVersionBySite` keyed by
   `serverDbSiteId`), so switching hosted projects neither replays nor skips. A
-  batch never splits rows of one `db_version`.
+  batch never splits rows of one `db_version`, except a step over 1 MB: that
+  goes out in parts of whole rows, and only the last part moves the cursor.
 - **Acks.** Batches stay pending until `changeset_ack`; after six failures the
   sender rebuilds from the same `fromDbVersion` with smaller windows (host down
   to 16 rows / 16 KB; iOS down to one row / 4 KB). A phone more than 5,000
   versions behind with ack and chunk support gets one compact `catchup` batch
-  (≤10,000 rows / 4 MiB).
+  (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
+  normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
   entries, plus a persisted journal) so a retry after reconnect does not run
   twice.
@@ -1039,7 +1076,7 @@ callers must keep the path inside the project.
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. |
+| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |
@@ -1075,7 +1112,7 @@ answered. Details: [command budgets](remote-commands.md#command-budgets).
 
 `work.listExternalSessions`, `work.getExternalSessionDetail` (120-event pages)
 and `work.importExternalSession` (queueable; `target: "cli"` or `"chat"`) are
-viewer-allowed. The runtime does discovery, validation and resume on the host;
+viewer-allowed; the phone and DAEX Web use them. The runtime does discovery, validation and resume on the host;
 the controller never reads provider files. The phone reaches only the one sync
 host on the shared port, so mobile testing needs the feature on that host. See
 [External Session Import](../terminals-and-sessions/external-session-import.md).

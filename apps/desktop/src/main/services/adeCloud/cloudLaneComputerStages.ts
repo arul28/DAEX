@@ -1,16 +1,31 @@
 import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, cloudCatalogOf, readCloudComputerLimitDetail } from "../../../shared/adeCloud";
-import { isFreeModelId } from "../../../shared/freeModels";
-import { isChatLaunchCloudStageId } from "../../../shared/chatLaunch";
+import { cloudCatalogOf } from "../../../shared/adeCloud";
+import {
+  CLOUD_LAUNCH_BRAIN_STAGE_IDS,
+  cloudLaunchAgentBegan,
+  cloudLaunchComputerWords,
+  cloudLaunchFailureSentence,
+  cloudLaunchOnSignIn,
+  cloudLaunchRefusalOf,
+  cloudServerLaunchRequestOf,
+  CREATE_IN_PROGRESS_POLL_MS,
+  CREATE_IN_PROGRESS_WAIT_MS,
+  isCloudLaunchCloned,
+  isCloudLaunchStartRetryable,
+  SERVER_LAUNCH_BIND_WAIT_MS,
+  SERVER_LAUNCH_POLL_MS,
+  SERVER_LAUNCH_SLOW_POLL_MS,
+  showCloudLaunchRecord,
+  takeCloudLaunchSize,
+} from "../../../shared/cloudLaunchCard";
 import { cloudTier, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaunchAppArgs, cloudLaunchLaneFields } from "../../../shared/cloudLaneLaunch";
+import { CLOUD_LAUNCH_CONTENT_TYPES, CLOUD_LAUNCH_TOO_BIG_MESSAGE } from "../../../shared/cloudLaneLaunch";
 import { createCloudApiClient, CloudApiError } from "../../../shared/cloudApiClient";
 import type {
   AgentChatFileRef,
-  ChatLaunchCloudRefusal,
   ChatLaunchCloudStageId,
   ChatLaunchSnapshot,
   ChatLaunchStage,
@@ -18,29 +33,26 @@ import type {
   ChatLaunchStageStatus,
   RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
-import { CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, CLOUD_MAC_SHAPE, cloudAutoSizeSentence } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED } from "../../../../../account-directory/src/cloud/contract";
 import type {
   CloudLaunchAttachment,
   CloudLaunchRecord,
-  CloudLaunchStage,
   CloudServerLaunchRequest,
 } from "../../../../../account-directory/src/cloud/contract";
 import { getErrorMessage } from "../shared/utils";
-import { launchPermissionWord } from "../../../shared/permissionLadder";
 import { CloudCreateCancelled, waitForCloudAccountRow } from "./cloudMachineCreator";
+import {
+  createDesktopApprovalController,
+  desktopApprovalJoinDetail,
+  jwtSubject,
+  type DesktopApprovalController,
+} from "./cloudLaunchDesktopApproval";
 import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
-  CREATE_IN_PROGRESS_POLL_MS,
-  CREATE_IN_PROGRESS_WAIT_MS,
   LaunchCancelled,
   LaunchCancelledOnServer,
   LaunchStepError,
-  SERVER_LAUNCH_POLL_MS,
-  SERVER_LAUNCH_SLOW_POLL_MS,
-  SERVER_LAUNCH_BIND_WAIT_MS,
-  clip,
   githubClone,
-  isFinished,
   type CloudLaneLaunchDeps,
   type Logger,
 } from "./cloudLaneLaunchSteps";
@@ -49,17 +61,15 @@ import { launchFileName } from "./cloudLaunchFileCopies";
 import type { CloudProvider } from "./cloudProvider";
 import { BRAND } from "../../../shared/brand";
 
-/** The server's stage for the provider sign-in step (`SIGN_IN_STAGE` in the computer's ade-cli); the card has no row for it. */
-const SIGN_IN_STAGE_ID = "sign_in";
-
 /**
  * The computer half of an ADE Cloud lane launch (`cloudLaneLaunchService.ts`),
  * run by ADE's server launcher (`/cloud/launches`, docs/features/ade-cloud/
  * README.md): this app sends the launch, and the server makes
  * the computer with a one-time join key in its env. The new computer signs
  * itself in to the account, clones the repository, starts the launch on its
- * own brain (same launch id and lane id) and posts its stages. No device
- * approval from here, ever.
+ * own brain (same launch id and lane id) and posts its stages. If the computer
+ * ever falls back to `needs_approval`, desktop silently approves the code via
+ * `/device/approve` and its hidden ticket window (`cloudLaunchDesktopApproval.ts`).
  *
  * This side shows the server's stages on the `computer`, `join` and `clone`
  * rows (then the brain's rows the computer reports), and once the computer
@@ -79,39 +89,19 @@ export type CloudLaneStageHandle = {
     status: ChatLaunchStageStatus,
     patch?: Partial<Omit<ChatLaunchStage, "id" | "status">>,
   ) => void;
-  finishStage: (record: CloudLaneLaunchRecord, id: ChatLaunchCloudStageId, detail: string | null) => void;
+  /** Logs a computer's row that finished. */
+  noteFinished: (record: CloudLaneLaunchRecord, id: ChatLaunchCloudStageId) => void;
+  nowIso: () => string;
   publish: (record: CloudLaneLaunchRecord, options?: { persist?: boolean }) => void;
   persist: (record: CloudLaneLaunchRecord) => void;
   assertActive: (record: CloudLaneLaunchRecord, signal: AbortSignal) => void;
 };
 
-/** The server's no that a later ask gets past: no answer, a busy server, a create still in flight. */
-const retryableStart = (error: unknown): boolean =>
-  error instanceof CloudApiError && (error.status === 0 || error.status === 429 || error.status >= 500 || error.code === "create_in_progress");
-
-const CONTENT_TYPES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".heic": "image/heic",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".csv": "text/csv",
-};
-
 function contentTypeOf(file: AgentChatFileRef, readPath: string): string {
-  const known = CONTENT_TYPES[path.extname(readPath).toLowerCase()];
+  const known = CLOUD_LAUNCH_CONTENT_TYPES[path.extname(readPath).toLowerCase()];
   if (known) return known;
   return file.type === "image" ? "image/png" : "application/octet-stream";
 }
-
-/** The rows the computer's brain runs after the clone, in order: the server's record carries them once it reports them. */
-const BRAIN_STAGE_IDS = ["fetch", "checkout", "environment", "agent"] as const satisfies readonly ChatLaunchStageId[];
-const STAGE_STATUSES: ReadonlySet<string> = new Set<ChatLaunchStageStatus>(["pending", "running", "done", "skipped", "warning", "failed"]);
 
 /** After the hand-off, how often the size is read from the server while the brain says setup moved the computer up. */
 const SIZE_REFRESH_MIN_MS = 60_000;
@@ -122,17 +112,21 @@ export function createCloudLaneComputerStages(
   env: { logger: Logger; sleep: (ms: number) => Promise<void> },
 ) {
   const { logger, sleep } = env;
-  const { stageOf, setStage, finishStage, publish, persist, assertActive } = handle;
+  const { stageOf, setStage, noteFinished, publish, persist, assertActive } = handle;
 
   const providerClient = async (): Promise<CloudProvider> => await deps.creator.client();
 
   /** ADE's server launcher for this account, or a plain sentence why there is none. */
-  const launcher = () => {
+  const launcher = (onToken?: (token: string | null) => void) => {
     const baseUrl = deps.creator.directoryBaseUrl();
     if (!baseUrl) throw new LaunchStepError(`${BRAND.NAME}'s account service isn't set up on this computer, so it can't add a computer to your account.`);
     return createCloudApiClient({
       baseUrl,
-      accessToken: (options) => deps.creator.getAccountToken(options),
+      accessToken: async (options) => {
+        const token = await deps.creator.getAccountToken(options);
+        onToken?.(token);
+        return token;
+      },
       ...(deps.creator.fetch ? { fetch: deps.creator.fetch } : {}),
     });
   };
@@ -148,15 +142,8 @@ export function createCloudLaneComputerStages(
     }
     return record.tier;
   };
-  const tierWords = (tier: CloudTier | null): string | null => (tier ? `${tier.label} · ${tier.cpu} CPU, ${tier.memoryGb} GB` : null);
   /** The computer row's words: its size, and why it is bigger than the size asked for. */
-  const computerWords = (record: CloudLaneLaunchRecord): string | null => {
-    // A DAEX Cloud Mac has one shape, and no size note.
-    if (record.snapshot.cloud.os === "mac") return `Mac · ${CLOUD_MAC_SHAPE.cpu} CPU, ${CLOUD_MAC_SHAPE.memoryGb} GB`;
-    const words = tierWords(record.tier);
-    const note = record.snapshot.cloud.sizeNote?.trim();
-    return note ? (words ? `${words}. ${note}` : note) : words;
-  };
+  const computerWords = (record: CloudLaneLaunchRecord): string | null => cloudLaunchComputerWords(record.snapshot.cloud, record.tier);
 
   /**
    * The server started a default Small at Medium (this repository's setup
@@ -164,10 +151,9 @@ export function createCloudLaneComputerStages(
    * real size, so the card, a Retry and the status read say Medium, and why.
    */
   const adoptServerSize = async (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): Promise<void> => {
-    if (!server.sizeId || server.sizeId === record.snapshot.cloud.sizeId) return;
-    logger.info("cloud_lane_launch.size_changed_on_server", { launchId: record.snapshot.launchId, from: record.snapshot.cloud.sizeId, to: server.sizeId, why: server.autoSize?.why ?? null });
-    record.snapshot.cloud.sizeId = server.sizeId;
-    record.snapshot.cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;
+    const from = record.snapshot.cloud.sizeId;
+    if (!takeCloudLaunchSize(record.snapshot, server)) return;
+    logger.info("cloud_lane_launch.size_changed_on_server", { launchId: record.snapshot.launchId, from, to: server.sizeId, why: server.autoSize?.why ?? null });
     record.tier = null;
     await resolveTier(record);
     persist(record);
@@ -219,14 +205,15 @@ export function createCloudLaneComputerStages(
    * (`record.serverFiles`): a resumed or retried start names the same ones.
    */
   const uploadFiles = async (record: CloudLaneLaunchRecord, api: ReturnType<typeof launcher>): Promise<CloudLaunchAttachment[]> => {
-    const local = (record.launch.chat?.message.attachments ?? []).filter((file) => file.type !== "image-url");
+    const local = (record.launch.chat?.message.attachments ?? record.launch.attachments ?? []).filter((file) => file.type !== "image-url");
     if (!local.length) return [];
     const sent = (record.serverFiles ??= {});
     const out: CloudLaunchAttachment[] = [];
     for (const [index, file] of local.entries()) {
+      const intent = file.type === "file" && file.intent === "user_prompt" ? ("user_prompt" as const) : undefined;
       const known = sent[file.path];
       if (known) {
-        out.push(known);
+        out.push(intent && !known.intent ? { ...known, intent } : known);
         continue;
       }
       const readPath = record.localCopies?.[file.path] ?? file.path;
@@ -236,7 +223,13 @@ export function createCloudLaneComputerStages(
         const fileId = `f${index}-${record.snapshot.launchId.slice(0, 8)}`;
         const contentType = contentTypeOf(file, readPath);
         const uploaded = await api.uploadLaunchFile(record.snapshot.launchId, fileId, new Uint8Array(bytes), contentType);
-        const attachment: CloudLaunchAttachment = { fileId, name, contentType, sizeBytes: uploaded.sizeBytes };
+        const attachment: CloudLaunchAttachment = {
+          fileId,
+          name,
+          contentType,
+          sizeBytes: uploaded.sizeBytes,
+          ...(intent ? { intent } : {}),
+        };
         sent[file.path] = attachment;
         persist(record);
         out.push(attachment);
@@ -249,53 +242,28 @@ export function createCloudLaneComputerStages(
 
   /** The launch as the server takes it: its facts, and this app's own args for a computer that reads them. */
   const serverRequestOf = (record: CloudLaneLaunchRecord, files: CloudLaunchAttachment[], retry: boolean): CloudServerLaunchRequest => {
-    const launch = record.launch;
-    const snapshot = record.snapshot;
-    const create = launch.chat?.create;
-    const kind = snapshot.kind;
     const madeByChat = record.madeByChat ?? null;
     const madeByAgent = record.madeByAgent ?? (madeByChat ? "chat" : null);
-    const appArgs = cloudLaunchAppArgs(launch);
-    // Started from the facts alone, the chat would lose its issue or run looser than the pick.
-    if (!appArgs) {
-      logger.warn("cloud_lane_launch.app_args_too_big", { launchId: snapshot.launchId });
-      throw new LaunchStepError(CLOUD_LAUNCH_TOO_BIG_MESSAGE);
-    }
-    return {
-      launchId: snapshot.launchId,
-      // A CLI launch goes as the lane (`cli` stays in `launch.kind`): a server or computer before it runs the lane alone.
-      kind: kind === "cli" ? "lane" : kind,
-      sizeId: snapshot.cloud.sizeId as CloudServerLaunchRequest["sizeId"],
-      // A Mac has one size: `sizeId` still goes (the server ignores it) and the choice is `picked`.
-      ...(snapshot.cloud.os === "mac"
-        ? { os: "mac" as const }
-        : snapshot.cloud.sizeChoice ? { sizeChoice: snapshot.cloud.sizeChoice } : {}),
-      project: { origin: record.project.identity },
-      lane: { id: snapshot.laneId, ...cloudLaunchLaneFields(snapshot.laneName, launch.laneConfig) },
-      ...(kind === "chat" && create && launch.chat
-        ? {
-          chat: {
-            provider: create.provider,
-            modelId: create.modelId ?? create.model,
-            ...(create.reasoningEffort ? { effort: create.reasoningEffort } : {}),
-            // From every access field, not the generic word alone: the computer writes this as the chat's mode.
-            permissions: launchPermissionWord(create),
-            ...(create.fastMode ? { fast: true } : {}),
-            prompt: launch.chat.message.text,
-            ...(files.length ? { attachments: files } : {}),
-          },
-        }
-        : {}),
+    const request = cloudServerLaunchRequestOf(record.launch, record.snapshot, {
+      files,
       madeBy: madeByAgent ? { kind: "agent", agent: madeByAgent, chatSessionId: madeByChat } : { kind: "person" },
       channel: deps.updateChannel?.() === "beta" ? "beta" : "stable",
-      launch: appArgs,
-      ...(retry ? { retry: true } : {}),
-    };
+      retry,
+    });
+    if (!request) {
+      logger.warn("cloud_lane_launch.app_args_too_big", { launchId: record.snapshot.launchId });
+      throw new LaunchStepError(CLOUD_LAUNCH_TOO_BIG_MESSAGE);
+    }
+    return request;
   };
 
   /** Starts (or, the same id again, reads) the launch on the server, asking again while a create is in flight. */
-  const startOnServer = async (record: CloudLaneLaunchRecord, signal: AbortSignal): Promise<CloudLaunchRecord> => {
-    const api = launcher();
+  const startOnServer = async (
+    record: CloudLaneLaunchRecord,
+    signal: AbortSignal,
+    onToken?: (token: string | null) => void,
+  ): Promise<CloudLaunchRecord> => {
+    const api = launcher(onToken);
     if (!(await deps.creator.getAccountToken())) throw new LaunchStepError(`Sign in to ${BRAND.NAME} on this computer first. The new computer joins your account.`);
     const files = await uploadFiles(record, api);
     assertActive(record, signal);
@@ -313,7 +281,7 @@ export function createCloudLaneComputerStages(
       } catch (error) {
         assertActive(record, signal);
         waitUntil ??= Date.now() + CREATE_IN_PROGRESS_WAIT_MS;
-        if (retryableStart(error) && Date.now() < waitUntil) {
+        if (isCloudLaunchStartRetryable(error) && Date.now() < waitUntil) {
           logger.info("cloud_lane_launch.server_start_again", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
           await sleep(CREATE_IN_PROGRESS_POLL_MS);
           continue;
@@ -322,134 +290,38 @@ export function createCloudLaneComputerStages(
         if (error instanceof CloudApiError && error.status >= 400 && error.status < 500) {
           // All the plan's computers in use: the card offers the three ways out (`CloudComputerLimitDetail`).
           // An outside agent on Free: the agent's tool passes the server's sentence on as its error.
-          const refusal: ChatLaunchCloudRefusal | null = error.code === CLOUD_COMPUTER_LIMIT_CODE
-            ? { code: CLOUD_COMPUTER_LIMIT_CODE, computerLimit: readCloudComputerLimitDetail(error.detail) }
-            : error.code === CLOUD_OUTSIDE_AGENT_FREE_CODE ? { code: CLOUD_OUTSIDE_AGENT_FREE_CODE } : null;
-          throw new LaunchStepError(error.message, refusal);
+          const { refusal, fix } = cloudLaunchRefusalOf(error);
+          throw new LaunchStepError(error.message, refusal, false, fix);
         }
         throw error;
       }
     }
   };
 
-  /**
-   * The server's rows on this app's card: what the computer reported, else
-   * what the launch's state says. Past the clone, the computer's brain reports
-   * its own rows (fetch, checkout, environment, agent) here too, so the card
-   * moves while this app still pairs and finds the launch there. The brain's
-   * snapshot at the hand-off replaces them all; it is never behind what it
-   * reported, so no row goes back.
-   */
-  const showServerRecord = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): void => {
-    const reported = new Map<string, CloudLaunchStage>(server.stages.map((stage) => [stage.id, stage]));
-    const show = (id: ChatLaunchStageId, status: ChatLaunchStageStatus, detail: string | null, error: string | null = null) => {
-      const row = stageOf(record, id);
-      if (!row) return;
-      if (row.status === status && (row.detail ?? null) === detail && (row.error ?? null) === error) return;
-      if (status === "done" && isChatLaunchCloudStageId(id)) {
-        finishStage(record, id, detail);
-        return;
-      }
-      if (row.status !== status) {
-        // A row the 3 s read never saw running starts where the row before it ended, not now (0 s).
-        const before = record.snapshot.stages[record.snapshot.stages.indexOf(row) - 1];
-        const startedAt = row.status === "pending" && status !== "running" && before?.endedAt ? { startedAt: before.endedAt } : {};
-        setStage(record, id, status, { detail, error, ...startedAt });
-      } else {
-        row.detail = detail;
-        row.error = error;
-      }
-      publish(record, { persist: status !== "running" });
-    };
-    const repository = record.project.identity.replace(/^github\.com\//i, "");
-    const state = server.state;
-    // Someone used the computer meanwhile (a terminal, another chat): the card's Cancel says that work goes too.
-    const inUse = server.computerInUse === true;
-    if ((record.snapshot.cloud.computerInUse === true) !== inUse) {
-      if (inUse) record.snapshot.cloud.computerInUse = true;
-      else delete record.snapshot.cloud.computerInUse;
-      publish(record, { persist: false });
-    }
-    const snap = server.snapshot ?? null;
-    if (JSON.stringify(record.snapshot.cloud.snapshot ?? null) !== JSON.stringify(snap)) {
-      if (snap) record.snapshot.cloud.snapshot = snap;
-      else delete record.snapshot.cloud.snapshot;
-      publish(record, { persist: false });
-    }
-    // The person moved the chat to a free model in its sign-in step: the launch shows the model that answers.
-    // Only the shown model: a Retry still sends the first choice, and the server keeps the move.
-    const movedTo = server.request?.chat?.modelId;
-    if (movedTo && isFreeModelId(movedTo) && record.snapshot.modelId !== movedTo) {
-      record.snapshot.modelId = movedTo;
-      publish(record);
-    }
-    const computerMade = Boolean(server.instanceId) && state !== "making";
-    // A Mac waits in the server's queue, then starts: the row says the server's sentence while it does.
-    const macWaiting = !computerMade && server.os === "mac" ? server.mac?.message?.trim() || null : null;
-    show("computer", computerMade ? "done" : "running", macWaiting ?? computerWords(record));
-    if (!computerMade) return;
-    // Waiting on a sign-in comes after the join: the computer is in the account already.
-    const joined = state === "joined" || state === "waiting_for_sign_in" || state === "running" || state === "done" || reported.get("join")?.status === "done";
-    if (!joined) {
-      const approval = state === "needs_approval" ? server.approval : null;
-      if (approval?.url) record.snapshot.cloud.approvalUrl = approval.url;
-      else delete record.snapshot.cloud.approvalUrl;
-      show("join", "running", approval ? `Approve "${record.computerName}" joining your account: open ${approval.url} on your phone or in a browser signed in to ${BRAND.NAME}.` : null);
-      return;
-    }
-    delete record.snapshot.cloud.approvalUrl;
-    show("join", "done", null);
-    const clone = reported.get("clone");
-    show("clone", clone?.status === "done" ? "done" : "running", clone?.detail?.trim() || repository);
-    // The computer waits for the chat's provider sign-in: the card shows the link and code.
-    const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
-    const signIn = waiting
-      ? {
-        label: waiting.label,
-        url: waiting.url,
-        userCode: waiting.userCode,
-        reason: waiting.reason,
-        jobId: waiting.jobId ?? null,
-        needsPastedCode: waiting.needsPastedCode === true,
-        provider: waiting.provider ?? null,
-        expiresAt: waiting.expiresAt ?? null,
-        freeModel: waiting.freeModel ?? null,
-        ownComputer: waiting.ownComputer === true,
-        charge: waiting.charge ?? null,
-      }
-      : null;
-    if (JSON.stringify(record.snapshot.cloud.signIn ?? null) !== JSON.stringify(signIn)) {
-      if (signIn) record.snapshot.cloud.signIn = signIn;
-      else delete record.snapshot.cloud.signIn;
-      publish(record, { persist: false });
-    }
-    // The brain's rows show once its launch reports them (it lists every row it has).
-    if (clone?.status !== "done" || !BRAIN_STAGE_IDS.some((id) => reported.has(id))) return;
-    for (const id of BRAIN_STAGE_IDS) {
-      const row = stageOf(record, id);
-      if (!row) continue;
-      const stage = reported.get(id);
-      // A row this app guessed that the brain doesn't have (no environment to set up for this lane).
-      if (!stage) {
-        if (row.status === "pending") show(id, "skipped", null);
-        continue;
-      }
-      if (!STAGE_STATUSES.has(stage.status)) continue;
-      const status = stage.status as ChatLaunchStageStatus;
-      // Never back: a row shown finished stays so until the hand-off's snapshot.
-      if (isFinished(row) && !isFinished({ status })) continue;
-      const failure = stage.status === "failed" || stage.status === "warning" ? stage.error?.trim() || null : null;
-      show(id, status, stage.detail?.trim() || null, failure);
-    }
+  /** The server's record on this app's card (`showCloudLaunchRecord`), written down when a row settled. */
+  const showServerRecord = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord, desktopApproval: DesktopApprovalController): void => {
+    const shown = showCloudLaunchRecord(
+      record.snapshot,
+      server,
+      {
+        computerName: record.computerName,
+        computer: computerWords(record),
+        approval: ({ userCode, url }) => {
+          const phase = desktopApproval.phaseFor(userCode);
+          // This app approves the code itself, or did: no raw /device link and no Approve button for it.
+          if (phase && phase !== "browser_fallback") return { detail: desktopApprovalJoinDetail(phase, record.computerName), url: null };
+          return deps.creator.approveInWindow ? { detail: "Confirm this computer joining your account.", url } : null;
+        },
+      },
+      handle.nowIso,
+    );
+    if (shown.changed) publish(record, { persist: shown.settled });
+    for (const id of shown.finished) noteFinished(record, id);
   };
 
   /** The sentence for a launch the server or its computer ended, from the computer's own words when it has them. */
-  const serverFailure = (server: CloudLaunchRecord, onSignIn: boolean): LaunchStepError => {
-    // A launch that ended in its sign-in step says whether its wait was charged (the server's `endNote`).
-    const note = server.endNote ? ` ${server.endNote}` : "";
-    const failed = server.stages.find((stage) => stage.status === "failed");
-    return new LaunchStepError(`${clip(server.error ?? failed?.error ?? "The new computer couldn't start the lane.", 400)}${note}`, null, onSignIn);
-  };
+  const serverFailure = (server: CloudLaunchRecord, onSignIn: boolean): LaunchStepError =>
+    new LaunchStepError(cloudLaunchFailureSentence(server), null, onSignIn);
 
   /** Pairs and connects, retrying while the computer's account row and relay route come up. */
   const pairAndConnect = (record: CloudLaneLaunchRecord, machineKey: string, signal: AbortSignal): Promise<string> =>
@@ -464,10 +336,6 @@ export function createCloudLaneComputerStages(
       timedOutEvent: "cloud_lane_launch.connect_timed_out",
       logFields: { launchId: record.snapshot.launchId },
     });
-
-  /** The computer's project is there once its clone is done (or the launch went on past it). */
-  const isCloned = (server: CloudLaunchRecord): boolean =>
-    server.state !== "joined" || server.stages.some((stage) => stage.id === "clone" && stage.status === "done");
 
   /**
    * One pass of finding the launch on the computer, run beside the server's
@@ -492,7 +360,7 @@ export function createCloudLaneComputerStages(
     let wakeUp: () => void = () => undefined;
     const pass: BindPass = {
       abort,
-      afterClone: isCloned(current()),
+      afterClone: isCloudLaunchCloned(current()),
       outcome: null,
       done: Promise.resolve(),
       wake: new Promise<void>((resolve) => { wakeUp = resolve; }),
@@ -531,7 +399,11 @@ export function createCloudLaneComputerStages(
     if (!stageOf(record, "computer")?.startedAt) setStage(record, "computer", "running", { detail: null });
     publish(record);
     await resolveTier(record);
-    let server = await startOnServer(record, signal);
+    let startToken: string | null = null;
+    let ownerAccountId: string | null = deps.creator.getAccountUserId?.() ?? null;
+    let server = await startOnServer(record, signal, (token) => { startToken = token; });
+    // Bind approval to the account that authenticated `startOnServer` (JWT `sub` wins over live status if an account switch raced).
+    ownerAccountId = jwtSubject(startToken) ?? ownerAccountId ?? deps.creator.getAccountUserId?.() ?? null;
     adoptServerOrigin(record, server);
     await adoptServerSize(record, server);
     /** When the clone was done: the time to find the launch there counts from it, not from the join (a clone can take minutes). */
@@ -539,6 +411,18 @@ export function createCloudLaneComputerStages(
     let lastProgress = Date.now();
     const current = () => server;
     let bind: BindPass | null = null;
+    const desktopApproval = createDesktopApprovalController({
+      launchId,
+      computerName: record.computerName,
+      creator: deps.creator,
+      logger,
+      sleep,
+      signal,
+      onUpdate: () => {
+        lastProgress = Date.now();
+        showServerRecord(record, current(), desktopApproval);
+      },
+    });
     /** A finished pass: its snapshot, else null for another pass. A failure past the clone ends the launch, as it always did. */
     const takeBindPass = (): ChatLaunchSnapshot | null => {
       const pass = bind;
@@ -560,16 +444,18 @@ export function createCloudLaneComputerStages(
             // A pass for the old computer stops before its facts are cleared.
             if (bind) await stopBindPass(bind);
             bind = null;
+            desktopApproval.reset();
             // A Retry began again on a new computer (the server deleted the failed one): nothing of the old one is kept.
             try {
               deps.forgetMachineConnections?.({ machineKey: record.snapshot.cloud.machineKey, instanceId: earlier });
             } catch (error) {
               logger.warn("cloud_lane_launch.connection_left", { launchId, error: getErrorMessage(error) });
             }
+            delete record.snapshot.cloud.approvalUrl;
             record.snapshot.cloud.machineKey = null;
             record.snapshot.cloud.binding = null;
             record.targetId = null;
-            for (const id of ["join", "clone", ...BRAIN_STAGE_IDS] as const) setStage(record, id, "pending");
+            for (const id of ["join", "clone", ...CLOUD_LAUNCH_BRAIN_STAGE_IDS] as const) setStage(record, id, "pending");
           }
           record.snapshot.cloud.instanceId = server.instanceId;
           deps.onComputerCreated?.();
@@ -577,10 +463,10 @@ export function createCloudLaneComputerStages(
           persist(record);
         }
         // Read before the record is shown: a launch the server ended clears its sign-in.
-        const endedOnSignIn = record.snapshot.cloud.signIn != null
-          || server.stages.some((stage) => stage.id === SIGN_IN_STAGE_ID && (stage.status === "running" || stage.status === "failed"));
-        showServerRecord(record, server);
-        if (server.state === "failed" && record.snapshot.cloud.instanceId && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending")) {
+        const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
+        desktopApproval.sync(server, ownerAccountId);
+        showServerRecord(record, server, desktopApproval);
+        if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
           // of a server that leaves a started launch as it is.
@@ -601,7 +487,7 @@ export function createCloudLaneComputerStages(
         if (server.state === "waiting_for_sign_in") clonedAt = null;
         const signedIn = server.state === "joined" || server.state === "running" || server.state === "done";
         if (signedIn && record.snapshot.cloud.instanceId) {
-          if (isCloned(server)) clonedAt ??= Date.now();
+          if (isCloudLaunchCloned(server)) clonedAt ??= Date.now();
           const snapshot = takeBindPass();
           if (snapshot) return snapshot;
           bind ??= startBindPass(record, current, signal);
@@ -619,18 +505,28 @@ export function createCloudLaneComputerStages(
         const ready = signingIn ? null : takeBindPass();
         if (ready) return ready;
         const before = server.updatedAt;
-        server = await launcher().launchStatus(launchId).catch((error: unknown) => {
+        let statusToken: string | null = null;
+        let statusReadSucceeded = false;
+        server = await launcher((token) => { statusToken = token; }).launchStatus(launchId).then((next) => {
+          statusReadSucceeded = true;
+          return next;
+        }).catch((error: unknown) => {
           // A read that didn't land is read again; the server's own refusal ends the launch here.
           if (error instanceof CloudApiError && error.status === 404) throw new LaunchStepError(`${BRAND.CLOUD_NAME} no longer has this launch. Cancel it and send again.`);
           logger.info("cloud_lane_launch.server_read_failed", { launchId, error: getErrorMessage(error) });
           return server;
         });
+        if (statusReadSucceeded) {
+          // `GET /cloud/launches/:id` succeeds only for the launch's owning account: bind approval to that subject.
+          ownerAccountId = jwtSubject(statusToken) ?? deps.creator.getAccountUserId?.() ?? ownerAccountId;
+        }
         if (server.updatedAt !== before) lastProgress = Date.now();
         adoptServerOrigin(record, server);
         await adoptServerSize(record, server);
       }
     } finally {
-      // Nothing of a pass outlives the launch's run here (a cancel, a failure, the hand-off).
+      // Nothing of a pass or approval window outlives the launch's run here (a cancel, a failure, the hand-off).
+      desktopApproval.stop();
       if (bind) await stopBindPass(bind);
     }
   };
@@ -656,7 +552,7 @@ export function createCloudLaneComputerStages(
       persist(record);
       assertActive(record, signal);
       // The computer clones the repository itself; its project shows once the clone is done.
-      while (!isCloned(current())) {
+      while (!isCloudLaunchCloned(current())) {
         await sleep(SERVER_LAUNCH_POLL_MS);
         assertActive(record, signal);
       }
@@ -696,7 +592,10 @@ export function createCloudLaneComputerStages(
     options: { deleteComputer?: boolean } = {},
   ): Promise<"cancelled" | "kept" | "started" | "unreached" | "owed"> => {
     try {
-      const answer = await launcher().cancelLaunch(record.snapshot.launchId, { deleteComputer: options.deleteComputer === true });
+      const answer = await launcher().cancelLaunch(record.snapshot.launchId, {
+        deleteComputer: options.deleteComputer === true,
+        computerId: record.snapshot.cloud.instanceId,
+      });
       // A launch cancelled in its sign-in step: the card says what the wait cost (none from an earlier try).
       record.snapshot.cloud.endNote = answer?.endNote ?? null;
       if (answer?.keptComputerId) {

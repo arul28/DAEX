@@ -4,20 +4,23 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
-import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, PERSON_TOOL_EVENT_TYPES, chatSeatOwnerId, botsScopePersonToolRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
 import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
+import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import type { BrainKeepAwakeService } from "./services/power/brainKeepAwakeService";
 import { brainPingReply } from "./services/runtime/brainLoopWatchdog";
 import { CHAT_LAUNCH_KINDS } from "../../desktop/src/shared/types/chatLaunch";
 import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllowed, machineScopeRefusalMessage } from "../../desktop/src/shared/machineScope";
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
-import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/projectCopyPlan";
 import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
@@ -63,10 +66,12 @@ import type {
   SearchQueryResult,
   SearchResultItem,
 } from "../../desktop/src/shared/types";
-import type { BufferedEvent } from "./eventBuffer";
+import { getSerializedBufferedEventJson, type BufferedEvent } from "./eventBuffer";
 import {
   isHighVolumeRuntimeEvent,
+  passesChatEventFilter,
   passesPtyDataFilter,
+  readChatEventFilter,
   readPtyDataIds,
   runtimeEventFrameLaneId,
 } from "./runtimeEventVolume";
@@ -77,6 +82,7 @@ import type { MachineUpdateAndRestartDeps } from "./services/runtime/machineUpda
 import {
   JsonRpcError,
   JsonRpcErrorCode,
+  withPreSerializedJson,
   type JsonRpcHandler,
   type JsonRpcNotifyOptions,
   type JsonRpcRequest,
@@ -84,6 +90,9 @@ import {
 import { createConnectionFrameDemand } from "./connectionFrameDemand";
 import { readAppControlFrameDemand } from "../../desktop/src/shared/appControlFrameDemand";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
+import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
+import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { readAccountProjectListForRpc } from "./services/projects/accountProjectSync";
 import { setAccountProjectMainCheckout } from "./services/projects/accountProjectMain";
 import { peekSharedUsageTrackingService } from "../../desktop/src/main/services/usage/sharedUsageTracking";
@@ -115,7 +124,10 @@ import {
   type ProjectRegistrationIntent,
   type ProjectRegistrationSource,
 } from "./services/projects/projectRegistry";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
+import { addProjectFolder } from "./services/projects/renamedFolder";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -123,10 +135,13 @@ import type { AndroidEmulatorEvent } from "../../desktop/src/shared/types/androi
 import type { AndroidMachineSettingsService } from "../../desktop/src/main/services/android/androidMachineSettingsService";
 import { PersonalChatScope } from "./services/personalChats/personalChatScope";
 import { readRuntimeBusyFacts, readRuntimePrWatchSnapshots, summarizeRuntimeActivity, summarizeRuntimeUpdateImpact } from "./services/runtime/runtimeWorkSummary";
-import type { CloudBusyFacts } from "./services/power/cloudKeepAwake";
+import type { CloudBusyFacts, HoldCloudWork } from "./services/power/cloudKeepAwake";
 import { readSessionToolTypeFromDisk } from "./services/sync/rosterBuilder";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
-import { querySearchIndexReadOnly } from "../../desktop/src/main/services/search/searchIndexQuery";
+import { mapWithLimit } from "./services/remoteMcp/remoteMcpRunSlots";
+import { parseSearchQuery } from "../../desktop/src/main/services/search/searchQueryParser";
+import { rankQueryText, searchResultTier } from "../../desktop/src/main/services/search/searchRanking";
+import { effectiveSearchKinds, querySearchIndexReadOnly } from "../../desktop/src/main/services/search/searchIndexQuery";
 import type { ProviderStatusReport } from "../../desktop/src/main/services/ai/providerStatusProbe";
 import { PROVIDER_STATUS_CACHE_TTL_MS } from "../../desktop/src/main/services/ai/providerStatusDetails";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
@@ -179,7 +194,6 @@ import {
   getSharedAccountAttestationConfig,
   getSharedAccountDirectoryBaseUrl,
   getSharedAccountAuthService,
-  registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
 import {
   AccountMachineDirectoryService,
@@ -194,7 +208,7 @@ import {
   readRelayEnabledArg,
   setMachineRelayEnabled,
 } from "./services/sync/machineConnectionRoutes";
-import { selectAccountMachine, shouldIgnoreDevelopmentAccountDirectoryUrl } from "../../desktop/src/shared/accountDirectory";
+import { selectAccountMachine } from "../../desktop/src/shared/accountDirectory";
 import { addProjectToAccount, type AccountProjectAddAnswer } from "./services/projects/accountProjectAdd";
 import type { LaneShareDirectoryAccess } from "./services/sync/laneShareGrantService";
 import { buildAccountMachineSnapshot, findMachineByMentionId } from "../../desktop/src/shared/accountMachineSnapshot";
@@ -216,7 +230,10 @@ import {
   isRemoteBrainCallerClientName,
   parseForeignCallerSessionId,
 } from "../../desktop/src/shared/runtimeClientNames";
-import type { AgentMachineBridge } from "./services/account/agentMachineBridge";
+import type { AgentMachineBridge, MachineCallRequest } from "./services/account/agentMachineBridge";
+import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
+import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { mayDeleteRemoteWorkCopy, parentSessionLookup, REMOTE_WORK_COPY_NOT_YOURS, remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import type { CrossScopeChats } from "./services/chat/crossScopeChats";
 import {
   externalChatContext,
@@ -240,10 +257,9 @@ import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { brainStartedAgoMs, readMachineAutomaticInstall, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
-import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
-import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { snapshotNotUpdated, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
@@ -267,6 +283,12 @@ type RuntimeEventSubscription = {
    * `runtimeEvents.setPtyDataFilter` changes it; personal-chat streams have none.
    */
   ptyDataFilter?: { ids: Set<string> | null };
+  /**
+   * The chat sessions whose streaming deltas this subscription sends, or null
+   * for all (fail-open wildcard). Lifecycle/attention edges always pass.
+   * `runtimeEvents.setChatEventFilter` changes it.
+   */
+  chatEventFilter?: { ids: Set<string> | null };
 };
 
 function decodeSearchQueryResult(
@@ -405,6 +427,7 @@ export function createProviderStatusService(options: {
 }
 
 export type MultiProjectRpcHandlerOptions = {
+  localProjectSocket?: boolean;
   serverVersion: string;
   /**
    * The paired device a sync-channel peer authenticated as, or null for a
@@ -454,7 +477,7 @@ export type MultiProjectRpcHandlerOptions = {
    * changes, machine-level), and `bots.subscribeChatEvents` (one scout's chat
    * events, for a page watching it). Absent: no scouts on this runtime.
    */
-  bots?: Pick<BotHostRouter, "call" | "list" | "subscribe"> & Partial<Pick<BotHostRouter, "resolve" | "port" | "subscribeChat" | "adoptChat" | "notifyFromChat" | "available">> | null;
+  bots?: Pick<BotHostRouter, "call" | "list" | "subscribe"> & Partial<Pick<BotHostRouter, "resolve" | "port" | "subscribeChat" | "adoptChat" | "notifyFromChat" | "textFromChat" | "textingFromChat" | "available">> | null;
   /**
    * DAEX Scouts: the host the phone's and the web client's `bots.*` sync
    * commands use. `bots.screenStop` here runs that same command for the
@@ -520,8 +543,15 @@ export type MultiProjectRpcHandlerOptions = {
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
   /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). */
   drainCloudMessages?: (() => Promise<unknown>) | null;
+  /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
+  readCloudBusyState?: (() => Promise<{
+    busy: boolean;
+    reasons: string[];
+    waitingOnPerson?: boolean;
+    updatedAt: number;
+  }>) | null;
   /** On a cloud computer: keeps it awake while `run` works (a first clone), and counts the end as use. */
-  holdCloudWork?: (<T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>) | null;
+  holdCloudWork?: HoldCloudWork | null;
   /** `ade providers sign-in --remote` and its code and status companions (remoteProviderSignIn.ts). */
   remoteProviderSignIn?: import("./services/account/remoteProviderSignIn").RemoteProviderSignIn | null;
   keepAwakeService?: Pick<
@@ -556,6 +586,7 @@ export type MultiProjectRpcHandlerOptions = {
   productAnalyticsService?: AccountAnalyticsIdentity & {
     /** Present on the real service; records the account sign-in funnel. */
     capture?(input: ProductAnalyticsCapture): unknown;
+    captureInternal?(input: ProductAnalyticsCapture): unknown;
   };
   getAccountDirectoryHealth?: () => SyncAccountDirectoryHealth;
   /** Truthful sync status for a brain hosting (or not hosting) sync with no project scope. */
@@ -653,7 +684,6 @@ export type MultiProjectRpcHandlerOptions = {
       cliSessions: number;
     } | null;
   };
-  registerAccountConfigRoot?: typeof registerAccountConfigProjectRoot;
   reconcileAccountOwnership?: typeof reconcileAccountOwnedMachineTrust;
 };
 
@@ -714,6 +744,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
+  const waitingOnPersonTurns = parts.reduce((total, part) => total + (part.waitingOnPersonTurns ?? 0), 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
   const activeAgentCliSessions = parts.reduce(
     (total, part) => total + (part.activeAgentCliSessions ?? 0),
@@ -725,6 +756,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   const activeRecordings = parts.reduce((total, part) => total + (part.activeRecordings ?? 0), 0);
   const idle =
     activeAgentTurns === 0
+    && waitingOnPersonTurns === 0
     && activeWorkSessions === 0
     && laneSetups === 0
     && watchedTerminals === 0
@@ -792,6 +824,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   return {
     idle,
     activeAgentTurns,
+    ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
     ...(laneSetups > 0 ? { laneSetups } : {}),
@@ -1014,6 +1047,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
 const RUNTIME_METHODS = new Set([
   "chats.locate",
   "chats.foreignMachine",
+  "chats.browserHandoff",
   "machines.call",
   "machines.list",
   "machines.deliverWake",
@@ -1036,6 +1070,7 @@ const RUNTIME_METHODS = new Set([
   "cloud.workState",
   "cloud.saveForRest",
   "cloud.drainMessages",
+  "cloud.busyState",
   "providers.remoteSignInStart",
   "providers.remoteSignInStatus",
   "providers.remoteSignInCode",
@@ -1066,9 +1101,12 @@ const RUNTIME_METHODS = new Set([
   "bots.screenStop",
   "bots.route",
   "bots.ask",
+  "bots.text",
+  "bots.texting",
   "botsRegistry.call",
   "machineInfo.get",
   "machine.bootIdentity",
+  "machine.diagnostics",
   "machine.updateAndRestart",
   "machine.switchUpdateTrack",
   "machine.reportPowerTransition",
@@ -1093,7 +1131,9 @@ const RUNTIME_METHODS = new Set([
   "projects.getDetail",
   "projects.getWorkSummary",
   "projects.inspectPath",
+  ...COPY_ACTIONS,
   "projects.getDefaultParentDir",
+  "projects.validateDestination",
   "projects.getHandoffStoragePreflight",
   "projects.create",
   "projects.clone",
@@ -1101,6 +1141,7 @@ const RUNTIME_METHODS = new Set([
   "runtimeEvents.subscribe",
   "runtimeEvents.unsubscribe",
   "runtimeEvents.setPtyDataFilter",
+  "runtimeEvents.setChatEventFilter",
   "appControl.setFrameDemand",
   "sync.switchHost",
   "sync.getStatus",
@@ -1168,7 +1209,7 @@ function readOptionalString(value: unknown): string | undefined {
 }
 
 /**
- * Icon writes go through `.ade/local.yaml`, which would recreate a project
+ * Icon writes go through `local.yaml`, which would recreate a project
  * folder that was moved, deleted or unplugged.
  */
 function assertProjectFolderPresent(rootPath: string): void {
@@ -1245,7 +1286,11 @@ function readCreateProjectInput(
       "projects.create requires parentDir.",
     );
   // Raw: createLocalProject reads it (absent is blank, unknown is refused).
-  return { name, parentDir, template: params.template as CreateProjectInput["template"] };
+  try {
+    return { name, parentDir, template: params.template as CreateProjectInput["template"], ...projectSyncOptions(params) };
+  } catch (error) {
+    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, (error as Error).message);
+  }
 }
 
 /** What a clone says about its account add: the project, or why it is not on the account. */
@@ -1260,7 +1305,7 @@ async function readCloneProjectInput(
   fallbackParentDir: () => Promise<string>,
 ): Promise<CloneProjectInput> {
   const url = readOptionalString(params.url);
-  // No folder named (`ade projects clone`, ADE MCP's projects_clone): beside the other projects.
+  // A missing parent uses the target's default Projects folder.
   const parentDir = readOptionalString(params.parentDir) ?? await fallbackParentDir();
   const name = readOptionalString(params.name);
   const githubAuthHeader = readOptionalString(params.githubAuthHeader);
@@ -1387,7 +1432,7 @@ function withLentMachineServices(runtime: AdeRuntime, lend: (runtime: AdeRuntime
   return scoped;
 }
 
-async function createMachineProjectScaffoldService() {
+async function createMachineProjectScaffoldService(cloneUrl?: string) {
   const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
   const account = getMachineAccountStores(machineProjectLogger);
   const githubService = createHeadlessGitHubService(
@@ -1399,7 +1444,7 @@ async function createMachineProjectScaffoldService() {
     },
   );
   const userId = account.accountUserId();
-  if (userId) {
+  if (userId && !isDaexHostedRemote(cloneUrl)) {
     // Recorded before the awaits, so a sign-in as another account meanwhile purges it.
     machineGithubTokenUserId = userId;
     await account.vault.sync({ maxAgeMs: MACHINE_GITHUB_VAULT_MAX_AGE_MS }).catch((err) => {
@@ -1418,6 +1463,7 @@ async function createMachineProjectScaffoldService() {
   return createProjectScaffoldService({
     logger: machineProjectLogger,
     githubService: githubService as never,
+    getDaexGitTokenClient: () => cliGitTokenClient(getSharedAccountAuthService({ logger: machineProjectLogger }), machineProjectLogger),
   });
 }
 
@@ -1610,7 +1656,7 @@ function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, c
  * with it: measured, a dev brain answering a lane list every 3 s started 24
  * such processes a minute. An answer is reused while the same signature the
  * in-process resolver trusts still holds (the folders it scans, the project's
- * `.ade/local.yaml` icon setting, the icon file itself). Past its age limit
+ * `local.yaml` icon setting, the icon file itself). Past its age limit
  * an answer whose signature still holds is served while one worker re-checks
  * in the background, so a list never waits on a cold worker for an icon it
  * already has. The stats are async: a project on a dead network mount must
@@ -1655,7 +1701,7 @@ async function projectIconSignature(rootPath: string, sourcePath: string | null)
     rootPath,
     path.join(rootPath, "apps"),
     path.join(rootPath, "packages"),
-    path.join(resolveProjectAdeDir(rootPath), "local.yaml"),
+    projectSettingsFile(rootPath) ?? "",
     ...(sourcePath ? [sourcePath] : []),
   ];
   return (await Promise.all(watched.map(statStamp))).join("|");
@@ -1773,15 +1819,14 @@ async function decorateProjectWithIcon<T extends { rootPath: string; gitOriginUr
   const name = projectRecords?.name(record) ?? null;
   const named = name && typeof record.displayName === "string" ? { ...record, displayName: name } : record;
   if (decision?.use === "record") return { ...named, icon: decision.icon };
-  return {
-    ...named,
-    icon: await resolveIconBeforeDeadline(
-      resolveRemoteProjectIconInWorker,
-      record.rootPath,
-      SINGLE_ICON_RESOLVE_BUDGET_MS,
-      projectIconRecordRequest(record, decision, projectRecords),
-    ),
-  };
+  const icon = await resolveIconBeforeDeadline(
+    resolveRemoteProjectIconInWorker,
+    record.rootPath,
+    SINGLE_ICON_RESOLVE_BUDGET_MS,
+    projectIconRecordRequest(record, decision, projectRecords),
+  );
+  projectRecords?.detect(record, icon.dataUrl);
+  return { ...named, icon };
 }
 
 /** The worker mode for a project whose record did not settle its icon. */
@@ -1843,7 +1888,8 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
       projectIconRecordRequest(record, decisions.get(index) ?? null, projectRecords),
     )));
     for (const [offset, icon] of resolved.entries()) {
-      const { index } = pending[offset];
+      const { index, record } = pending[offset];
+      projectRecords?.detect(record, icon.dataUrl);
       const iconBytes = icon.dataUrl
         ? Buffer.byteLength(icon.dataUrl, "utf8")
         : 0;
@@ -1864,22 +1910,8 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
   }));
 }
 
-/**
- * Where a new project goes by default: beside the most recently opened
- * project whose folder still exists, outside the temp folder (a registry
- * keeps deleted test projects there), else `~/Projects`.
- */
-async function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
-  const recent = [...projectRegistry.list()].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-  // Only a project whose own folder is there (so its parent is too): a
-  // deleted project's parent may be a folder nobody uses any more. Checked
-  // off the event loop, under the same budget as the project list.
-  const states = await readProjectFolderStates(recent);
-  const beside = recent
-    .filter((_record, index) => states[index] === "present")
-    .map((record) => path.dirname(record.rootPath))
-    .find((parent) => !isInsideTempFolder(parent));
-  return beside ?? path.join(os.homedir(), "Projects");
+function defaultParentDir(projectRegistry: ProjectRegistry): Promise<string> {
+  return getDefaultFolder(path.dirname(projectRegistry.path));
 }
 
 async function inspectHandoffStorage(params: Record<string, unknown>) {
@@ -2112,6 +2144,15 @@ function forwardedToolAction(method: string, params: Record<string, unknown>): {
   return { domain, action };
 }
 
+/** The device action an `ade/actions/call` sent to another machine runs. */
+function forwardedDeviceWork(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
+  if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
+  const { domain, action } = params.arguments;
+  return typeof domain === "string" && typeof action === "string" && isDevicePickDomain(domain)
+    ? { domain, action }
+    : null;
+}
+
 /** The tool mark each kind of work on another machine lights (`sessionToolUseRecord.ts`). */
 const REMOTE_WORK_TOOL: Record<NonNullable<ReturnType<typeof remoteWorkCallKind>>, SessionToolUseTool> = {
   shell: "machine",
@@ -2151,14 +2192,6 @@ function omitProjectId(
 
 
 /**
- * Set a repository up on this machine for another machine's agent
- * (`ade chat create --machine <here> --clone`). The same rules as a
- * cross-machine handoff's destination: GitHub only (cloned from its canonical
- * URL, never the caller's, so no credential travels), the default projects
- * folder, the storage preflight, this machine's own Git credentials, and the
- * clone service's rollback on failure. An already registered checkout wins.
- */
-/**
  * A registry record as an RPC answer (`services/projects/publicProjectRecord`).
  * The signed-in account is read only for a linked record, unless the caller
  * passes it (a list reads it once).
@@ -2187,52 +2220,37 @@ async function sameRepositoryCheckout(records: readonly ProjectRecord[], identit
   return records.find((record) => record.projectId === picked?.projectId);
 }
 
+function readCloneDir(params: Record<string, unknown>): string | undefined {
+  if (params.cloneDir === undefined) return undefined;
+  const dir = readOptionalString(params.cloneDir);
+  if (!dir || dir.includes("\0")) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "cloneDir needs a folder on the target machine.");
+  return dir;
+}
+
+/** Only the target plans the folder and authenticates the canonical GitHub or DAEX URL. */
 async function cloneRepositoryForRemoteAgent(
   projectRegistry: ProjectRegistry,
   originUrl: string | undefined,
   cloneIntoFolder: (input: CloneProjectInput, beforeClone?: () => Promise<void>) => Promise<CloneProjectResult>,
+  cloneDir?: string,
+  name?: string,
+  /** Also runs `cloneIntoFolder` on a folder that is here already (a saved copy, `setUpRepositoryOnThisMachine`). */
+  refreshFound = false,
 ): Promise<ProjectRecord> {
-  // The origin comes from another machine: never start ssh for its host.
   const identity = peerGitRemoteIdentity(originUrl);
-  const match = identity ? /^github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(identity) : null;
-  if (!identity || !match) {
-    throw new JsonRpcError(
-      JsonRpcErrorCode.invalidParams,
-      "Only GitHub repositories can be set up automatically on another machine. Clone it there by hand.",
-    );
-  }
-  // A person's agent asked for this repository here, so it is listed with the
-  // machine's projects (the web and phone catalogs show only those), as a clone
-  // from the desktop is. An earlier agent clone was registered hidden.
+  if (!identity) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Choose a shared repository.");
   const asked: ProjectRegistrationIntent = { catalogVisibility: "recent", registrationSource: "cli-explicit" };
-  // Its main folder first, under any address the account's project list joins
-  // to it (a rename), so a renamed repository is never cloned a second time
-  // beside the checkout already here. Signed out: the same address only.
-  const records = projectRegistry.list();
-  const existing = await sameRepositoryCheckout(records, identity)
-    ?? records.find((record) => gitRemoteIdentity(record.gitOriginUrl ?? null) === identity);
-  if (existing) {
-    return existing.catalogVisibility === "recent"
-      ? existing
-      : projectRegistry.setCatalogVisibilityByRootPath(existing.rootPath, asked.catalogVisibility, asked.registrationSource) ?? existing;
-  }
-  const repoName = match[2]!;
-  const parentDir = await defaultParentDir(projectRegistry);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const result = await cloneIntoFolder(
-    { url: `https://github.com/${match[1]}/${repoName}.git`, parentDir, name: repoName },
-    // Only a real clone needs the preflight: it refuses any folder already there.
-    async () => {
-      const preflight = await inspectHandoffStorage({ parentDir, repoName });
-      if (preflight.blockingErrors.length) {
-        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, `Can't set up ${identity} here: ${preflight.blockingErrors.join(" ")}`);
-      }
-    },
-  );
+  const service = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(), logger: machineProjectLogger,
+    clone: (input) => cloneIntoFolder(input, async () => {
+      const preflight = await inspectHandoffStorage({ parentDir: input.parentDir, repoName: input.name });
+      if (preflight.blockingErrors.length) throw new Error(preflight.blockingErrors.join(" "));
+    }),
+    ...(refreshFound ? { refresh: cloneIntoFolder } : {}),
+  });
+  const result = await service.legacy({ url: "https://" + identity, parentDir: cloneDir ?? "", name });
   return projectRegistry.add(result.rootPath, asked);
 }
-
-type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
 
 /**
  * A clone into this machine's projects folder with no project open. A second
@@ -2256,7 +2274,7 @@ function machineCloneIntoFolder(
     return result;
   };
   return async (input: CloneProjectInput, beforeClone?: () => Promise<void>): Promise<CloneProjectResult> =>
-    await (await createMachineProjectScaffoldService()).cloneRepository(input, {
+    await (await createMachineProjectScaffoldService(input.url)).cloneRepository(input, {
       reuseExistingCheckout: true,
       beforeClone,
       wrapClone: whileFirstCloneHeld,
@@ -2269,7 +2287,7 @@ function machineCloneIntoFolder(
 /**
  * `machines.cloneForAgent`'s work, for this machine's own brain: a new cloud
  * computer of a server launch sets its lane's repository up at boot, with the
- * same rules (GitHub only, its canonical URL, this machine's own Git
+ * same rules (GitHub or DAEX, its canonical URL, this machine's own Git
  * sign-in, an existing checkout wins). That launch asks for a partial clone
  * (`partialClone`), which only a DAEX Cloud computer makes. `freshClone`:
  * this call ran the clone (not a checkout that was here already).
@@ -2292,7 +2310,12 @@ export async function setUpRepositoryOnThisMachine(
       snapshotSync: options.snapshotSync ?? null,
       onSnapshotSync: (delta) => { snapshotSyncResult = delta; },
     }),
+    undefined,
+    undefined,
+    Boolean(options.snapshotSync),
   );
+  // The folder was a project here already (a stop right after it became one, another device's copy): nobody knows how new it is.
+  if (options.snapshotSync && !freshClone && !snapshotSyncResult) snapshotSyncResult = snapshotNotUpdated("the folder was registered before the update");
   return { ...record, freshClone, ...(snapshotSyncResult ? { snapshotSync: snapshotSyncResult } : {}) };
 }
 
@@ -2326,18 +2349,17 @@ export function createMultiProjectRpcRequestHandler(
 } {
   const projectRegistry = options.projectRegistry ?? new ProjectRegistry();
   const projectRecords = options.projectRecords ?? null;
-  const registerAccountConfigRoot = options.registerAccountConfigRoot
-    ?? registerAccountConfigProjectRoot;
-  const registerAccountProjects = (): void => {
-    for (const project of projectRegistry.list({ skipOrigins: true })) {
-      registerAccountConfigRoot(project.rootPath);
-    }
-  };
-  registerAccountProjects();
   const cloneIntoFolder = machineCloneIntoFolder(options.holdCloudWork ?? null);
-  const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService({
-    projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
+  const copyAnalytics = options.productAnalyticsService?.captureInternal
+    ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.captureInternal?.(input); } }
+    : options.productAnalyticsService?.capture
+      ? { captureInternal: (input: ProductAnalyticsCapture) => { void options.productAnalyticsService?.capture?.(input); } }
+      : null;
+  const copies = createProjectCopyService({
+    registry: projectRegistry, user: () => getMachineAccountStores(machineProjectLogger).accountUserId(),
+    clone: cloneIntoFolder, analytics: copyAnalytics, logger: machineProjectLogger,
   });
+  const accountAuthService = options.accountAuthService ?? getSharedAccountAuthService();
   const reconcileAccountOwnership = options.reconcileAccountOwnership
     ?? reconcileAccountOwnedMachineTrust;
   const currentAccountOwnerUserId = (): string | null => {
@@ -2348,9 +2370,7 @@ export function createMultiProjectRpcRequestHandler(
   const accountMachineDirectory = (): AccountMachineDirectoryService =>
     new AccountMachineDirectoryService(accountAuthService, {
       appVersion: options.serverVersion,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     });
   /** The account directory with this computer's account token, as the copy sync reaches it. */
   const accountProjectDirectoryAccess: LaneShareDirectoryAccess = {
@@ -2358,12 +2378,7 @@ export function createMultiProjectRpcRequestHandler(
       if (!accountAuthService.getStatus().signedIn) return null;
       return (await accountAuthService.getAccessToken(tokenOptions)).trim() || null;
     },
-    getDirectoryBaseUrl: () => {
-      const configured = getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      });
-      return shouldIgnoreDevelopmentAccountDirectoryUrl(configured, process.env) ? undefined : configured;
-    },
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
   };
   /** Puts a registered project on the signed-in account (`projects.addToAccount`, `projects.clone`). */
   const addRegisteredProjectToAccount = (record: ProjectRecord): Promise<AccountProjectAddAnswer> =>
@@ -2448,6 +2463,7 @@ export function createMultiProjectRpcRequestHandler(
   const foreignHandlerKey = (projectId: ProjectId, foreignSessionId: string): string =>
     `${projectId}\u0000${foreignSessionId}`;
   const eventSubscriptions = new Map<string, RuntimeEventSubscription>();
+  const connectionAbort = new AbortController();
   /**
    * Set by `handler.dispose`. Both subscribe paths await before registering, so
    * without this a subscription created during teardown would be registered
@@ -2593,23 +2609,32 @@ export function createMultiProjectRpcRequestHandler(
     projectId: ProjectId | null,
     event: BufferedEvent,
     eventEpoch: string,
+    preBuiltEnvelope?: { prefix: string; suffix: string },
   ): void => {
-    const params = {
+    if (!notifier) return;
+    const scope = projectId == null ? "personal" : "project";
+    // Reuse `EventBuffer`'s cached serialized event JSON so fan-out across N
+    // subscribed clients does not re-stringify the same event N times.
+    const eventJson = getSerializedBufferedEventJson(event);
+    const paramsJson = preBuiltEnvelope
+      ? `${preBuiltEnvelope.prefix}${eventJson}${preBuiltEnvelope.suffix}`
+      : `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":${JSON.stringify(scope)},"event":${eventJson},"eventEpoch":${JSON.stringify(eventEpoch)}}`;
+    const params = withPreSerializedJson({
       subscriptionId,
       projectId,
-      scope: projectId == null ? "personal" : "project",
+      scope,
       event,
       eventEpoch,
-    };
+    }, paramsJson);
     // A frame is skipped for a client that is behind; the newest skipped frame
     // of each lane follows once it catches up.
     if (isHighVolumeRuntimeEvent(event)) {
-      notifier?.("runtime/event", params, {
+      notifier("runtime/event", params, {
         droppable: true,
         supersedeKey: `${subscriptionId}:${runtimeEventFrameLaneId(event) ?? ""}`,
       });
     } else {
-      notifier?.("runtime/event", params);
+      notifier("runtime/event", params);
     }
   };
 
@@ -2672,6 +2697,7 @@ export function createMultiProjectRpcRequestHandler(
       const scope = await scopeFor(projectId, requestedBy);
       const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
+        localProjectSocket: options.localProjectSocket && !options.peerDeviceId && !scope.machineScope,
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
       });
@@ -2817,7 +2843,7 @@ export function createMultiProjectRpcRequestHandler(
   };
 
   const orderedProjectRecords = (preferredProjectId: ProjectId) => {
-    const records = projectRegistry.list();
+    const records = projectRegistry.list({ skipOrigins: true });
     return [
       ...records.filter((record) => record.projectId === preferredProjectId),
       ...records
@@ -2882,7 +2908,7 @@ export function createMultiProjectRpcRequestHandler(
     | { status: "unavailable"; entry: string };
 
   /**
-   * Answers a chat search for one project whose runtime is not loaded, from its
+   * Answers a search for one project whose runtime is not loaded, from its
    * index file. A project with no index yet has no indexed chats, so it is
    * searched with no hits. A project whose folder is gone, or whose index this
    * build cannot read, is unavailable; the index is rebuilt when the project is
@@ -2890,7 +2916,7 @@ export function createMultiProjectRpcRequestHandler(
    */
   const searchUnloadedProjectIndex = (
     record: ProjectRecordForSearch,
-    query: { query: string; laneId: string | null },
+    query: { query: string; laneId: string | null; kinds: SearchDocKind[]; limit: number; includeExactTotals: boolean },
   ): UnloadedProjectSearch => {
     // A refused project's folder is not read here, on the brain's thread.
     if (scopeRegistry.isOpenBlocked(record.projectId)) {
@@ -2905,9 +2931,10 @@ export function createMultiProjectRpcRequestHandler(
     const indexed = querySearchIndexReadOnly({
       cacheDir: resolveAdeLayout(record.rootPath).cacheDir,
       query: query.query,
-      kinds: ["chat"],
+      kinds: query.kinds,
       laneId: query.laneId,
-      limit: 200,
+      includeExactTotals: query.includeExactTotals,
+      limit: query.limit,
     });
     if (indexed.status === "unusable") {
       return {
@@ -2944,10 +2971,25 @@ export function createMultiProjectRpcRequestHandler(
     actionEnvelope: Record<string, unknown>;
     queryArgs: Record<string, unknown>;
   }): Promise<unknown> => {
+    const globalSearch = args.queryArgs.allProjects === true;
+    if (globalSearch) {
+      // The client name selects the surface, it does not confer authority.
+      // Require the same server-clamped role as other machine-wide reads.
+      // Never fall back to booting a project on a denied palette request.
+      const identity = callerIdentity();
+      const name = callerClientName();
+      const desktop = name === DESKTOP_CLIENT_NAMES.remote ||
+        (name === DESKTOP_CLIENT_NAMES.local && !options.peerDeviceId);
+      if (!desktop || options.runtimeProfile === "embedded" || identity?.role !== "cto"
+          || callerIdentityIsAgent(identity) || !callerHasRoleAtLeast(callerRole(), "cto")) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Project-wide search requires an authorized desktop connection.");
+      }
+    }
+    const query = typeof args.queryArgs.query === "string" ? args.queryArgs.query : "";
     const explicitKinds = Array.isArray(args.queryArgs.kinds)
       ? args.queryArgs.kinds.filter((kind): kind is SearchDocKind => typeof kind === "string")
       : null;
-    if (explicitKinds && !explicitKinds.includes("chat")) {
+    if (!globalSearch && explicitKinds && !explicitKinds.includes("chat")) {
       const entry = await getProjectHandler(args.preferredProjectId);
       return entry.handler({
         ...args.request,
@@ -2969,45 +3011,78 @@ export function createMultiProjectRpcRequestHandler(
         return 0;
       }
     })();
-    const records = orderedProjectRecords(args.preferredProjectId);
-    const buckets: SearchResultItem[][] = [];
+    const parsed = parseSearchQuery(query);
+    const kinds = effectiveSearchKinds({ query, kinds: explicitKinds ?? undefined }, parsed);
+    const filter = globalSearch && typeof args.queryArgs.projectFilter === "string"
+      ? args.queryArgs.projectFilter.trim().toLowerCase() : "";
+    const records = orderedProjectRecords(args.preferredProjectId).filter((record) =>
+      !globalSearch || (!parsed.invalidFilters.length && kinds.length > 0 &&
+        (!filter || record.projectId === filter || record.displayName.toLowerCase().includes(filter))));
+    const projectHits: SearchResultItem[] = [];
+    const source = globalSearch ? args.queryArgs.paletteSource : undefined;
+    const liveKinds = kinds.filter((kind) => {
+      const indexed = kind === "chat" || kind === "terminal" || kind === "pr" || kind === "commit" || kind === "branch";
+      return kind !== "project" && (source === "index" ? indexed : source === "live" ? !indexed : true);
+    });
+    const searchNames = globalSearch && source !== "live" && kinds.includes("project") && !parsed.lane && !parsed.sinceIso
+      && !parsed.sessionId && !args.queryArgs.laneId;
+    const terms = [...parsed.terms, ...parsed.phrases].map((term) => term.toLowerCase());
+    // One look-ahead row distinguishes an exact page from a continuation.
+    // Beyond the existing per-project cap, resultsTruncated signals narrowing.
+    const perProject = globalSearch ? Math.min(200, requestedLimit + offset + 1) : 200;
+
     const totals: Partial<Record<SearchDocKind, number>> = {};
     const unavailableProjects: string[] = [];
     let baseResponse: Record<string, unknown> | null = null;
     let firstError: unknown = null;
     let resultsTruncated = false;
 
-    for (const record of records) {
+    // Overlap slow file lookups across ready runtimes, but keep a ceiling on
+    // simultaneous searches. Index reads stay serial to yield between DBs.
+    // mapWithLimit preserves registry order even when the last project wins.
+    const parallelism = source === "live" ? 4 : 1;
+    const responses = await mapWithLimit(records, parallelism, async (record): Promise<SearchResultItem[] | null> => {
       const isPreferred = record.projectId === args.preferredProjectId;
       try {
-        // The caller's project and projects whose runtime is already loaded
-        // answer through their own search service. Every other project is
-        // answered from its index file, so a search never loads a runtime per
-        // registered project and the brain's event loop stays responsive.
-        if (!isPreferred && !scopeRegistry.getIfBooted(record.projectId)) {
+        if (searchNames && !scopeRegistry.isOpenBlocked(record.projectId) &&
+            terms.every((term) => record.displayName.toLowerCase().includes(term)) && fs.existsSync(record.rootPath)) {
+          projectHits.push({
+            kind: "project", id: `project:${record.projectId}`, title: record.displayName,
+            projectName: record.displayName, projectRoot: record.rootPath, projectId: record.projectId,
+            laneId: null, laneName: null, sessionId: null, deepLink: "", snippet: record.rootPath,
+            updatedAt: new Date(record.lastOpenedAt).toISOString(), matchRanges: [],
+          });
+        }
+        if (globalSearch && kinds.every((kind) => kind === "project")) return null;
+        // Even the preferred project may be cold when searching from Home.
+        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId)
+          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId);
+        if (cold) {
+          if (source === "live") return null;
           await yieldToEventLoop();
           const unloaded = searchUnloadedProjectIndex(record, {
-            query: typeof args.queryArgs.query === "string" ? args.queryArgs.query : "",
+            query,
+            kinds: globalSearch ? kinds : ["chat"],
+            includeExactTotals: !globalSearch,
+            limit: perProject,
             laneId: typeof args.queryArgs.laneId === "string" ? args.queryArgs.laneId : null,
           });
           if (unloaded.status === "unavailable") {
             unavailableProjects.push(unloaded.entry);
-            continue;
+            return null;
           }
           resultsTruncated ||= unloaded.truncated;
-          buckets.push(unloaded.items);
           for (const [kind, count] of Object.entries(unloaded.totalByKind)) {
             totals[kind as SearchDocKind] = (totals[kind as SearchDocKind] ?? 0) + count;
           }
-          continue;
+          return unloaded.items;
         }
+        if (globalSearch && !liveKinds.length) return null;
         const entry = await getProjectHandler(record.projectId);
         const projectQueryArgs: Record<string, unknown> = {
           ...args.queryArgs,
-          ...(isPreferred
-            ? {}
-            : { kinds: ["chat"] }),
-          limit: 200,
+          ...(globalSearch ? { kinds: liveKinds } : isPreferred ? {} : { kinds: ["chat"] }),
+          limit: perProject,
         };
         delete projectQueryArgs.cursor;
         delete projectQueryArgs.callerScope;
@@ -3021,7 +3096,7 @@ export function createMultiProjectRpcRequestHandler(
             },
           },
         });
-        if (!isRecord(response) || !isRecord(response.result)) continue;
+        if (!isRecord(response) || !isRecord(response.result)) return null;
         if (isPreferred) baseResponse = response;
         const result = decodeSearchQueryResult(response.result);
         resultsTruncated ||= result.nextCursor != null;
@@ -3031,26 +3106,35 @@ export function createMultiProjectRpcRequestHandler(
           projectName: record.displayName,
           projectRoot: record.rootPath,
         }));
-        buckets.push(projectResults);
         for (const [kind, count] of Object.entries(result.totalByKind)) {
           totals[kind as SearchDocKind] = (totals[kind as SearchDocKind] ?? 0) + count;
         }
+        return projectResults;
       } catch (error) {
         firstError ??= error;
         unavailableProjects.push(record.displayName);
+        return null;
       }
-    }
-    if (!buckets.length && firstError) throw firstError;
+    });
+    const buckets = responses.filter((items): items is SearchResultItem[] => items !== null);
+    if (!buckets.length && !projectHits.length && firstError) throw firstError;
+    if (projectHits.length) totals.project = projectHits.length;
 
     // Preserve each project's relevance order while preventing one project
     // from burying every other project's top chat hit.
-    const interleaved: SearchResultItem[] = [];
+    const interleaved: SearchResultItem[] = [...projectHits];
     const maxBucketLength = Math.max(0, ...buckets.map((bucket) => bucket.length));
     for (let index = 0; index < maxBucketLength; index += 1) {
       for (const bucket of buckets) {
         const item = bucket[index];
         if (item) interleaved.push(item);
       }
+    }
+    if (globalSearch) {
+      // Stable ties retain the interleaved order and prefer the active copy.
+      const needle = rankQueryText(parsed);
+      const tier = new Map(interleaved.map((item) => [item, searchResultTier(item, needle)]));
+      interleaved.sort((a, b) => tier.get(b)! - tier.get(a)!);
     }
     const page = interleaved.slice(offset, offset + requestedLimit);
     const nextCursor = offset + requestedLimit < interleaved.length
@@ -3060,7 +3144,7 @@ export function createMultiProjectRpcRequestHandler(
       results: page,
       totalByKind: totals,
       nextCursor,
-      projectsSearched: buckets.length,
+      projectsSearched: globalSearch ? records.length - unavailableProjects.length : buckets.length,
       ...(unavailableProjects.length ? { projectsUnavailable: unavailableProjects } : {}),
       ...(resultsTruncated ? { resultsTruncated: true } : {}),
     };
@@ -3080,17 +3164,17 @@ export function createMultiProjectRpcRequestHandler(
   };
 
   /**
-   * A scout's screen events (`mac_desktop_event`) for the person's client
-   * watching it through the bots scope's pin, live only: nothing else the
-   * scope does (its chats) rides this feed, and no replay. Never boots the
-   * scope.
+   * The events of a scout's tools (`PERSON_TOOL_EVENT_TYPES`: its screen, a
+   * take-over) for the person's client showing them through the bots scope's
+   * pin, live only: nothing else the scope does (its chats) rides this feed,
+   * and no replay. Never boots the scope.
    */
-  const subscribeBotsScopeScreenEvents = async () => {
+  const subscribeBotsScopeToolEvents = async () => {
     const { runtime, person } = await botsScopeCaller();
     if (!person) {
       throw new JsonRpcError(
         JsonRpcErrorCode.policyDenied,
-        `Only your own ${BRAND.NAME} can watch a ${BRAND.BOT_NOUN}'s screen.`,
+        `Only your own ${BRAND.NAME} can use a ${BRAND.BOT_NOUN}'s tools.`,
         { kind: "session_scope_denied", method: "runtimeEvents.subscribe", callerSessionId: callerChatSessionId() },
       );
     }
@@ -3098,7 +3182,7 @@ export function createMultiProjectRpcRequestHandler(
     const eventEpoch = runtime.eventBuffer.epoch();
     const unsubscribe = runtime.eventBuffer.subscribe((event) => {
       const payload = event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : null;
-      if (payload?.type === "mac_desktop_event") emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
+      if (PERSON_TOOL_EVENT_TYPES.has(payload?.type)) emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
     });
     if (disposed) {
       unsubscribe();
@@ -3127,7 +3211,7 @@ export function createMultiProjectRpcRequestHandler(
         "runtimeEvents.subscribe requires projectId.",
       );
     }
-    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeScreenEvents();
+    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeToolEvents();
     const category =
       params.category == null ? null : readEventCategory(params.category);
     if (params.category != null && !category) {
@@ -3147,22 +3231,29 @@ export function createMultiProjectRpcRequestHandler(
     const includeHighVolumeEvents = params.includeHighVolumeEvents === true;
     // Terminal output only for the terminals the client shows (null: all).
     const ptyDataFilter = { ids: readPtyDataIds(params.ptyDataIds) };
+    // Streaming chat deltas only for sessions the client shows/retains (null: all).
+    const chatEventFilter = { ids: readChatEventFilter(params.chatSessionIds) };
     // The machine scope (a computer's own settings) streams its runtime's
     // events the same way (`scopeFor`); it has no App Control frames.
     const scope = await scopeFor(projectId);
     const subscriptionId = `runtime-events-${nextSubscriptionId++}`;
     const eventEpoch = scope.runtime.eventBuffer.epoch();
+    const preBuiltEnvelope = {
+      prefix: `{"subscriptionId":${JSON.stringify(subscriptionId)},"projectId":${JSON.stringify(projectId)},"scope":"project","event":`,
+      suffix: `,"eventEpoch":${JSON.stringify(eventEpoch)}}`,
+    };
     const shouldForward = (event: BufferedEvent): boolean => {
       if (category && event.category !== category) return false;
       // Skipped, never queued: the frame after this one is already a better
       // picture of the same screen, so a dropped frame costs nothing and a
       // buffered one costs the transport.
       if (!includeHighVolumeEvents && isHighVolumeRuntimeEvent(event)) return false;
-      return passesPtyDataFilter(event, ptyDataFilter.ids);
+      return passesPtyDataFilter(event, ptyDataFilter.ids)
+        && passesChatEventFilter(event, chatEventFilter.ids);
     };
     const unsubscribe = scope.runtime.eventBuffer.subscribe((event) => {
       if (shouldForward(event))
-        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch);
+        emitRuntimeEvent(subscriptionId, projectId, event, eventEpoch, preBuiltEnvelope);
     });
     // Same race as the personal path below: `scopeRegistry.get` is awaited
     // above, and a connection that closed during it has already drained the
@@ -3190,6 +3281,7 @@ export function createMultiProjectRpcRequestHandler(
         releaseLegacyFrameDemand?.();
       },
       ptyDataFilter,
+      chatEventFilter,
     });
 
     const replayResult = replay
@@ -3346,6 +3438,27 @@ export function createMultiProjectRpcRequestHandler(
     const filter = eventSubscriptions.get(subscriptionId)?.ptyDataFilter;
     if (!filter) return { applied: false };
     filter.ids = readPtyDataIds(params.ptyDataIds);
+    return { applied: true };
+  };
+
+  /**
+   * Changes which chat sessions' streaming deltas a subscription sends.
+   * Lifecycle/meta/attention edges always pass; passing null fails open.
+   */
+  const setRuntimeEventChatEventFilter = (params: Record<string, unknown>) => {
+    const subscriptionId =
+      typeof params.subscriptionId === "string"
+        ? params.subscriptionId.trim()
+        : "";
+    if (!subscriptionId) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "runtimeEvents.setChatEventFilter requires subscriptionId.",
+      );
+    }
+    const filter = eventSubscriptions.get(subscriptionId)?.chatEventFilter;
+    if (!filter) return { applied: false };
+    filter.ids = readChatEventFilter(params.chatSessionIds);
     return { applied: true };
   };
 
@@ -3804,9 +3917,10 @@ export function createMultiProjectRpcRequestHandler(
   /**
    * Who is asking the bots scope: refuses another machine's agents and
    * brains, and a computer that hosts no scout (never boots it). `person` is
-   * the person's own client: no chat and the trusted role, on this computer
-   * or over one of their computers' paired links (the desktop watching a
-   * scout's screen from anywhere); it may only watch and stop a screen.
+   * the person's own app: no chat and the trusted role, on this computer or
+   * over one of their computers' paired links; it gets a scout's tools only
+   * (`botsScopePersonToolRefusal`). A shell with no chat may be an agent's, so
+   * it is not the person here.
    */
   const botsScopeCaller = async (): Promise<{ runtime: AdeRuntime; callerChat: string | null; scoutChat: boolean; person: boolean }> => {
     const clientName = callerClientName();
@@ -3819,7 +3933,10 @@ export function createMultiProjectRpcRequestHandler(
     }
     const callerChat = callerChatSessionId();
     const scoutChat = Boolean(callerChat && runtime.sessionService.get(callerChat));
-    const person = !callerChat && !callerIdentityIsAgent(callerIdentity()) && callerHasRoleAtLeast(callerRole(), "cto");
+    const person = !callerChat
+      && !callerIdentityIsAgent(callerIdentity())
+      && callerHasRoleAtLeast(callerRole(), "cto")
+      && isDesktopClientName(clientName);
     return { runtime, callerChat, scoutChat, person };
   };
 
@@ -3834,9 +3951,12 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
     if (!scoutChat) {
-      // The person's client: a scout's screen to watch or stop, and nothing else here.
+      // The person's client: a scout's screen, browser and take-overs, and nothing else here.
       const envelope = method === "ade/actions/call" && params.name === "run_ade_action" ? safeParams(params.arguments) : null;
-      const refusal = botsScopePersonScreenRefusal(envelope, (botId) => options.botsScopeRuntime?.hostsScout(botId) === true);
+      const refusal = botsScopePersonToolRefusal(envelope, {
+        hostsScout: (botId) => options.botsScopeRuntime?.hostsScout(botId) === true,
+        hasChat: (sessionId) => Boolean(sessionId && runtime.sessionService.get(sessionId)),
+      });
       if (refusal) {
         throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal, { kind: "session_scope_denied", method, callerSessionId: null });
       }
@@ -3902,6 +4022,7 @@ export function createMultiProjectRpcRequestHandler(
           // (`REMOTE_CALLER_PARAM`). A caller must not send them to a runtime
           // that would silently ignore the claim.
           agentRemoteCallers: true,
+          agentCloneDestination: true,
           // `machines.deliverWake` reads `wake.notice` ("the child waits on
           // the user") as a notice, not as a finished turn. A sender skips
           // notices to a runtime without this.
@@ -3921,6 +4042,10 @@ export function createMultiProjectRpcRequestHandler(
           // (send only these terminals' output), and
           // `runtimeEvents.setPtyDataFilter` changes the list of a subscription.
           ptyDataFilter: true,
+          // `runtimeEvents.subscribe` takes `chatSessionIds` and
+          // `runtimeEvents.setChatEventFilter` changes a subscription's list
+          // (always forwarding lifecycle/attention edges).
+          chatEventFilter: true,
           // `ade/actions/call` takes `backgroundJob: { id, waitMs }`: a long
           // action runs once per id, and a call sent again joins it.
           backgroundActionJobs: true,
@@ -4006,7 +4131,10 @@ export function createMultiProjectRpcRequestHandler(
     // agents may ask: a brain that started before the computer woke kept its
     // memory; one that started after booted cold.
     if (method === "machine.bootIdentity") {
+      // A resumed brain can answer reads before it accepts the first write.
+      // Observe the same guard as remote work, without lifting it on a probe.
       return {
+        workRefusal: cloudDeleteFreezeRefusal(),
         version: options.serverVersion,
         buildHash: trimmedEnvOrNull("ADE_RUNTIME_BUILD_HASH") ?? computeRuntimeBuildHash(),
         pid: process.pid,
@@ -4015,6 +4143,38 @@ export function createMultiProjectRpcRequestHandler(
         platform: process.platform,
         readAt: Date.now(),
       };
+    }
+
+    // Compact, already-redacted diagnostic report from this brain for another
+    // machine's "Report this error to DAEX…" / Settings report. Owner-only
+    // (`cto` role, non-agent, non-remote-brain caller); `projectId` is resolved
+    // strictly through `projectRegistry` so callers can never read arbitrary paths.
+    if (method === "machine.diagnostics") {
+      if (
+        !callerHasRoleAtLeast(callerRole(), "cto")
+        || callerIdentityIsAgent(callerIdentity())
+        || isRemoteBrainCallerClientName(callerClientName())
+      ) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "machine.diagnostics requires the cto role.",
+        );
+      }
+      const params = safeParams(request.params);
+      const projectId = typeof params.projectId === "string" && params.projectId.trim()
+        ? params.projectId.trim()
+        : null;
+      const projectRecord = projectId ? projectRegistry.getFollowingMoves(projectId) : null;
+      const openBlocked = projectRecord ? scopeRegistry.isOpenBlocked(projectRecord.projectId) : false;
+      const projectRoot = projectRecord && !openBlocked ? projectRecord.rootPath : null;
+      const { buildRemoteDiagnosticReportResponse } = await import("./commands/reportIssue");
+      return await buildRemoteDiagnosticReportResponse({
+        serverVersion: options.serverVersion,
+        projectRoot,
+        skipProjectFallback: openBlocked,
+        surface: params.surface,
+        maxBytes: params.maxBytes,
+      });
     }
 
     if (method === "runtime/info" || method === "machineInfo.get") {
@@ -4123,23 +4283,6 @@ export function createMultiProjectRpcRequestHandler(
           `account.${action} requires the cto role.`,
         );
       }
-      // Account auth commands connect with autoRegisterProject:false, so the
-      // invoking project may not be in projects.json. Register its root only as
-      // an account-config source (WITHOUT projects.add) so login and durable-token
-      // creation can resolve that project's CLERK_* secrets after a brain restart.
-      if (action === "startLogin" || action === "startDeviceLogin" || action === "createToken") {
-        const accountArgs = isRecord(params.args) ? params.args : {};
-        const accountProjectRoot =
-          typeof accountArgs.projectRoot === "string" ? accountArgs.projectRoot.trim() : "";
-        if (accountProjectRoot) {
-          // Prioritize the invoking project's root so its CLERK_* secrets win
-          // over any project registered earlier in a multi-project brain.
-          registerAccountConfigRoot(accountProjectRoot, undefined, {
-            prioritize: true,
-          });
-        }
-      }
-      registerAccountProjects();
       if (action === "showMachine") {
         // Read-only and open to every role on purpose: `ade machines show` is
         // how a chat agent reads a machine the user @-mentioned. It returns
@@ -4629,6 +4772,7 @@ export function createMultiProjectRpcRequestHandler(
         identity: callerIdentity(),
         clientName: callerClientName(),
         peerDeviceId: options.peerDeviceId ?? null,
+        signal: connectionAbort.signal,
       }, options.machineAccountDomains);
     }
 
@@ -4695,6 +4839,12 @@ export function createMultiProjectRpcRequestHandler(
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
       return await options.drainCloudMessages();
     }
+    // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
+    // staleness, zero exec overhead). Returns null on non-cloud brains.
+    if (method === "cloud.busyState") {
+      if (!options.readCloudBusyState) return null;
+      return await options.readCloudBusyState();
+    }
 
     if (method === "keepAwake.call") {
       // The same rule as the project `keep_awake` actions: every one is
@@ -4717,7 +4867,9 @@ export function createMultiProjectRpcRequestHandler(
         case "getSnapshot":
           return await keepAwake.getSnapshot();
         case "setLevel":
-          return await keepAwake.setLevel(args.level);
+          return args.allowOnBattery !== undefined
+            ? await keepAwake.setLevel(args.level, { allowOnBattery: args.allowOnBattery })
+            : await keepAwake.setLevel(args.level);
         case "migrateLegacyPreference":
           return await keepAwake.migrateLegacyPreference(args.level);
         case "fixSystemSleep":
@@ -5219,6 +5371,29 @@ export function createMultiProjectRpcRequestHandler(
       return unsubscribeRuntimeEvents(params);
     }
 
+    // `daex scouts text`: the scout the person texts writes to them first, and
+    // `daex scouts texting`: any scout checks or sets up texting. The chat is
+    // this connection's own claim, and only that scout's chat may.
+    if (method === "bots.text" || method === "bots.texting") {
+      const clientName = callerClientName();
+      const chat = callerChatSessionId();
+      if (!options.bots?.textFromChat || !options.bots.textingFromChat) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `${BRAND.BOTS_NAME} aren't available on this runtime.`);
+      if (isAgentRemoteClientName(clientName) || isRemoteBrainCallerClientName(clientName) || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "A request from another machine can't use a scout's texting.");
+      }
+      const refused = method === "bots.texting"
+        ? `Run this from the ${BRAND.BOT_NOUN}'s own chat, or ask that ${BRAND.BOT_NOUN} to: ${BRAND.CLI} ${BRAND.BOTS_NOUN} ask <name> --text "…".`
+        : `Only the ${BRAND.BOT_NOUN} the person texts can text them. To reach their phone another way: ${BRAND.CLI} notify --title "…".`;
+      if (!chat) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, refused);
+      try {
+        const answer = method === "bots.texting" ? await options.bots.textingFromChat(chat, params) : await options.bots.textFromChat(chat, params);
+        if (answer) return answer;
+      } catch (error) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, error instanceof Error ? error.message : String(error));
+      }
+      throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, refused);
+    }
+
     // DAEX Scouts for this computer's terminals and DAEX MCP (`daex scouts`,
     // `bots_ask`). `bots.route`: one call on the scout's HOME, wherever that
     // is (the caller's own policy first; another computer then applies its
@@ -5317,7 +5492,7 @@ export function createMultiProjectRpcRequestHandler(
         throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "machines.cloneForAgent is for another machine's agents.");
       }
       return publicProjectRecord(await decorateProjectWithIcon(
-        await cloneRepositoryForRemoteAgent(projectRegistry, readOptionalString(params.originUrl), cloneIntoFolder),
+        await cloneRepositoryForRemoteAgent(projectRegistry, readOptionalString(params.originUrl), cloneIntoFolder, readCloneDir(params), readOptionalString(params.name)),
         projectRecords,
       ));
     }
@@ -5347,6 +5522,41 @@ export function createMultiProjectRpcRequestHandler(
           if (scope?.runtime.sessionService.get(sessionId)) return scope.runtime;
         }
         return null;
+      };
+      /**
+       * The chat here whose work copy on another machine `laneId` names, once
+       * `requester` may delete it: that chat, one above it, or the person.
+       * Looks in every scope open here (projects, personal chats, scouts) and
+       * never boots one.
+       */
+      const deletableCopyOwner = async (laneId: string | null, requester: string | null): Promise<string> => {
+        if (!laneId) {
+          throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Name the code to delete by its id: remote-work-<id>.");
+        }
+        const others = await Promise.all([
+          options.personalChatScope?.bootedRuntime?.().catch(() => null) ?? null,
+          options.botsScopeRuntime?.bootedRuntime().catch(() => null) ?? null,
+        ]);
+        const runtimes = [
+          ...await mapBootedProjectRuntimes({ projectRegistry, scopeRegistry }, (runtime) => runtime),
+          ...others.filter((runtime): runtime is AdeRuntime => runtime != null),
+        ];
+        for (const runtime of runtimes) {
+          const owner = await runtime.agentChatService?.findRemoteWorkCopyOwner(laneId) ?? null;
+          if (!owner) continue;
+          if (mayDeleteRemoteWorkCopy({
+            person: botsPersonCaller().userClient,
+            callerChatSessionId: requester,
+            nearestChatSessionId: owner.sessionId,
+            parentSessionIdFor: parentSessionLookup(runtimes),
+          })) return owner.sessionId;
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, REMOTE_WORK_COPY_NOT_YOURS, { code: "copy_not_yours" });
+        }
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          `No chat open on this computer has code with the id ${laneId} on another one. It may already be deleted; if not, delete it on the computer that holds it, or in Settings › Your computers.`,
+          { code: "copy_not_found" },
+        );
       };
       const bridge = options.agentMachineBridge ?? null;
       if (!bridge) {
@@ -5389,21 +5599,62 @@ export function createMultiProjectRpcRequestHandler(
       }
       // The caller's chat is this connection's own claim, exactly the trust
       // every local `ade` call already carries; never a request field.
-      const callerChat = callerChatSessionId();
-      const located = callerChat
+      const requester = callerChatSessionId();
+      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      // Deleting a copy by its id goes there as its owner's own release, so
+      // that machine needs no say in who is above whom here, and its record
+      // of the copy is the one cleared after.
+      const copyDelete = remoteWorkCopyDeleteRequest(forwardMethod, forwardParams);
+      const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester) : requester;
+      if (copyDelete) {
+        forwardParams = {
+          name: "release_remote_work_copy",
+          arguments: { laneId: copyDelete.laneId, keepUnsynced: !copyDelete.force },
+        };
+      }
+      // Device work waits for the person's pick, kept with the chat: its project is opened to read it.
+      const work = callerChat ? forwardedDeviceWork(forwardMethod, forwardParams) : null;
+      let located = callerChat
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
-      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      if (work && callerChat && !located && options.crossScopeChats) {
+        const hint = await options.crossScopeChats.findChat?.(callerChat).catch(() => null) ?? null;
+        if (hint) {
+          located = await options.crossScopeChats.locateChat(callerChat, { boot: true, hint }).catch(() => null) ?? null;
+        }
+      }
       // Take over / hand back: a tool the person holds is refused to the
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
       if (callerChat && toolCall) {
-        const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const laneId = located ? chatSeatOwnerId(located.runtime, callerChat) : null;
         const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
         if (hold) {
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
+      const loadDeviceWorkFor = async () => (await import("../../desktop/src/main/services/adeActions/registry")).deviceWorkFor;
+      // Where iPhone, Android and Mac app work runs is the person's pick: an
+      // agent's work on another computer waits for it (`services/devicePicks`).
+      // Fail closed when the chat's project/picks cannot be loaded.
+      const authorizeDeviceWork: MachineCallRequest["authorize"] | undefined = work && callerChat
+        ? async (target) => {
+          const kind = devicePickKindOfAction(work.domain, work.action, target.onMac);
+          if (!kind) return;
+          if (!located) {
+            throw new Error("DAEX couldn't verify where this chat's device work is allowed to run. Ask the person first.");
+          }
+          const deviceWorkFor = await loadDeviceWorkFor();
+          await deviceWorkFor(located.runtime).picks.authorize({
+            kind,
+            chatSessionId: callerChat,
+            laneId: null,
+            target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
+            why: devicePickReasonOfAction(work.action),
+            approved: target.ownRunner,
+          });
+        }
+        : undefined;
       const parentSlot = childParentSlot(forwardMethod, forwardParams);
       // A child this chat starts there gets a token that machine must hand
       // back with every report; only that report is accepted here.
@@ -5482,12 +5733,14 @@ export function createMultiProjectRpcRequestHandler(
           },
           timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           clone: params.clone === true,
+          cloneDir: readCloneDir(params),
           // `--no-wake`: a sleeping cloud computer stays asleep. True: a lookup of a command that does
           // work there (`commandStartsComputer`) may start it too. Unset: only work starts one.
           ...(typeof params.wake === "boolean" ? { wake: params.wake } : {}),
           // A start this call made: the caller hears how long it waits (`daex … --machine` prints it).
           onWakeProgress: (progress) => notifier?.("machines/wakeProgress", progress),
           onSend: startRemoteUse,
+          ...(authorizeDeviceWork ? { authorize: authorizeDeviceWork } : {}),
         });
         // Bookkeeping for the chat's views: the call already ran there, so a
         // failure here is logged and never turns it into a failed call.
@@ -5519,8 +5772,9 @@ export function createMultiProjectRpcRequestHandler(
         // `ade shell clean --machine`: the copy (and its lane, shells and
         // devices) is gone there, so the chat's record drops them; the
         // machine entry stays.
-        if (callerChat && forwardMethod === "ade/actions/call" && forwardParams.name === "release_remote_work_copy"
-          && remoteActionResult(answer.result)?.released === true) {
+        const released = forwardParams.name === "release_remote_work_copy" ? remoteActionResult(answer.result) : null;
+        const allReleased = released?.released === true && !(Array.isArray(released.kept) && released.kept.length > 0);
+        if (callerChat && forwardMethod === "ade/actions/call" && allReleased) {
           try {
             located?.runtime.agentChatService?.noteRemoteWorkCleaned({ sessionId: callerChat, machineKey: answer.machine.machineKey });
           } catch (error) {
@@ -5574,8 +5828,20 @@ export function createMultiProjectRpcRequestHandler(
           }
         }
         return answer;
-      } catch (error) {
+      } catch (caught) {
         settleRemoteUse(false);
+        let error: unknown = caught;
+        // The computer the person picked is gone or off: they are asked for another one.
+        const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
+        if (work && callerChat && located && lost) {
+          const kind = devicePickKindOfAction(work.domain, work.action, true);
+          if (kind) {
+            const deviceWorkFor = await loadDeviceWorkFor();
+            error = await deviceWorkFor(located.runtime).picks.askInstead({
+              kind, chatSessionId: callerChat, laneId: null, target: machinePlace(machine), named: machine, why: devicePickReasonOfAction(work.action),
+            }).catch((failed: unknown) => failed) ?? caught;
+          }
+        }
         const code = isRecord(error) && typeof error.code === "string" ? error.code : null;
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidRequest,
@@ -5679,6 +5945,32 @@ export function createMultiProjectRpcRequestHandler(
       };
     }
 
+    // This computer's desktop holds the browser and this brain holds the
+    // chats: a tab handed to the person for a sign-in, and its hand-back, put
+    // the card and the raised hand in the chat that asked. Never boots a
+    // project: the chat that asked is running.
+    if (method === "chats.browserHandoff") {
+      // By client name too: a shell with no chat can be an agent's.
+      if (!callerHasRoleAtLeast(callerRole(), "cto") || callerIdentityIsAgent(callerIdentity())
+        || !isDesktopClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Only the DAEX app reports a browser hand-off.");
+      }
+      const { createBuiltInBrowserHandoffSessionListener, readBuiltInBrowserHandoffEvent } =
+        await import("../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoffSession");
+      const event = readBuiltInBrowserHandoffEvent(params.event);
+      if (!event) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chats.browserHandoff requires a hand-off event.");
+      const located = await options.crossScopeChats?.locateChat(event.handoff.requestedByChatSessionId!, { boot: false }) ?? null;
+      if (!located) return { delivered: false };
+      createBuiltInBrowserHandoffSessionListener({
+        getLogger: () => machineProjectLogger,
+        resolveServices: () => ({
+          sessionService: located.runtime.sessionService,
+          agentChatService: located.runtime.agentChatService ?? null,
+        }),
+      })(event);
+      return { delivered: true };
+    }
+
     // The account machine a `remote:<device>:<chat>` caller came from, as
     // that machine stamped it (`RemoteCallerClaim.machineKey`) when it called
     // here. The `<device>` segment is the caller's per-pairing sync id, which
@@ -5700,10 +5992,10 @@ export function createMultiProjectRpcRequestHandler(
      * (`project.name` in the account settings store), so every machine of the
      * account shows it; with none, it is this machine's only.
      */
-    const withRequestedDisplayName = (record: ProjectRecord, name: ProjectRecordNamedValue | null): ProjectRecord => {
+    const withRequestedDisplayName = async (record: ProjectRecord, name: ProjectRecordNamedValue | null): Promise<ProjectRecord> => {
       if (!name) return record;
       const renamed = projectRegistry.setDisplayName(record.projectId, name.name);
-      projectRecords?.writeName(renamed ?? record, name);
+      await projectRecords?.saveName(renamed ?? record, name);
       // No registry row left to rename: the answer still names what was asked.
       return renamed ? { ...record, ...renamed } : { ...record, displayName: name.name };
     };
@@ -5751,6 +6043,12 @@ export function createMultiProjectRpcRequestHandler(
       if (botsStateRoot && isBotsScopeRoot(rootPath, botsStateRoot)) {
         return { projectId: BOTS_SCOPE_PROJECT_ID, rootPath: botsStateRoot, displayName: BRAND.BOTS_NAME };
       }
+      // A lane's folder is found by its files, so a drive that does not answer
+      // would make a project look like none. The CLI's call waits, and an
+      // agent's command goes on when the drive answers.
+      if (params.requireRegistered === true && await whenStorageAnswers(rootPath, { timeoutMs: HELD_SEND_LIMIT_MS }) === "timeout") {
+        assertStorageAnswering(rootPath);
+      }
       // The CLI's lookup of the folder it runs in: a folder no person added is
       // refused, never registered (`daex projects add` is the explicit way).
       if (params.requireRegistered === true && !projectRegistry.findByRootPath(rootPath)) {
@@ -5761,7 +6059,7 @@ export function createMultiProjectRpcRequestHandler(
         );
       }
       const requestedName = readRequestedProjectDisplayName(params);
-      const added = withRequestedDisplayName(projectRegistry.add(rootPath, readProjectRegistrationIntent(params)), requestedName);
+      const added = await withRequestedDisplayName(await addProjectFolder(projectRegistry, rootPath, readProjectRegistrationIntent(params)), requestedName);
       // A caller that only needs the project id (the desktop opening a project)
       // asks for no icon: resolving one starts a worker process, and a cold one
       // held every project open for up to its 750 ms budget. Every other
@@ -5789,7 +6087,7 @@ export function createMultiProjectRpcRequestHandler(
       // the project list included); only a new folder is registered here.
       const record = known
         ?? projectRegistry.findByRootPath(folder)
-        ?? projectRegistry.add(folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+        ?? await addProjectFolder(projectRegistry, folder, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
       const answer = await addRegisteredProjectToAccount(record);
       if (!answer.ok) throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, answer.message, { code: answer.code });
       return answer;
@@ -5972,6 +6270,11 @@ export function createMultiProjectRpcRequestHandler(
           `Could not set the project icon: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
+      if (projectRecords?.linked(project)) {
+        const icon = await resolveIconBeforeDeadline(resolveRemoteProjectIconInWorker, project.rootPath, ICON_WRITE_RESOLVE_BUDGET_MS);
+        await projectRecords.saveIcon(project, icon.dataUrl);
+        return icon;
+      }
       if (projectRecords?.isShared(project)) {
         // The worker shrinks the new icon for the shared record (off this
         // event loop); every machine of the account shows it next.
@@ -6003,7 +6306,7 @@ export function createMultiProjectRpcRequestHandler(
       if (projectRecords?.isShared(project)) {
         // Every machine goes back to the icon it detects and drops its own
         // override; the "no icon" value stops one bringing its old one back.
-        projectRecords.writeNoIcon(project);
+        await projectRecords.removeIcon(project);
         clearProjectIconOverride(project.rootPath);
         forgetProjectIconAnswer(project.rootPath);
         return await resolveIconBeforeDeadline(
@@ -6022,6 +6325,7 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
 
+    if (COPY_ACTIONS.some((action) => action === method)) return copies.command(method, params);
     if (method === "projects.browseDirectories") {
       return await browseProjectDirectories(readProjectBrowseInput(params));
     }
@@ -6072,6 +6376,11 @@ export function createMultiProjectRpcRequestHandler(
       return await inspectHandoffStorage(params);
     }
 
+    if (method === "projects.validateDestination") {
+      const { validateProjectDestination } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
+      return validateProjectDestination(readCreateProjectInput(params));
+    }
+
     if (method === "projects.create") {
       const result =
         await (await createMachineProjectScaffoldService()).createLocalProject(
@@ -6090,9 +6399,9 @@ export function createMultiProjectRpcRequestHandler(
       const input = await readCloneProjectInput(params, () => defaultParentDir(projectRegistry));
       // Checked before the clone: a bad name must not leave a clone behind.
       const requestedName = readRequestedProjectDisplayName(params);
-      const result = await cloneIntoFolder(input);
+      const result = await copies.legacy({ ...input, parentDir: readOptionalString(params.parentDir) ? input.parentDir : "" });
       const record = publicProjectRecord(await decorateProjectWithIcon(
-        withRequestedDisplayName(projectRegistry.add(
+        await withRequestedDisplayName(projectRegistry.add(
           result.rootPath,
           readProjectRegistrationIntent(params),
         ), requestedName),
@@ -6126,6 +6435,10 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "runtimeEvents.setPtyDataFilter") {
       return setRuntimeEventPtyDataFilter(params);
+    }
+
+    if (method === "runtimeEvents.setChatEventFilter") {
+      return setRuntimeEventChatEventFilter(params);
     }
 
     if (method === "appControl.setFrameDemand") {
@@ -6393,6 +6706,12 @@ export function createMultiProjectRpcRequestHandler(
         `Method ${method} requires params.projectId.`,
       );
     }
+    // Check the transport before opening a project. A paired client cannot
+    // become this desktop by sending its name in the initialize request.
+    if ((method === "desktop.importT3History" || method === "desktop.forkT3History") && (options.peerDeviceId || callerClientName() !== DESKTOP_CLIENT_NAMES.local
+        || callerIdentityIsAgent(callerIdentity()) || callerIdentity()?.remoteMcpConnectionId)) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Chat import requires the local desktop.");
+    }
     if (projectId === MACHINE_SCOPE_PROJECT_ID) return await routeMachineScopeCall(request, params);
     if (projectId === BOTS_SCOPE_PROJECT_ID) return await routeBotsScopeCall(request, params);
     // A call that names the repository it means runs only in a checkout this
@@ -6432,6 +6751,16 @@ export function createMultiProjectRpcRequestHandler(
       ? actionEnvelope.action
       : null;
     const actionArgs = actionEnvelope ? safeParams(actionEnvelope.args) : {};
+
+    if (foreignCaller && actionDomain === "chat" && actionName === "armWait" && actionArgs.callerSessionId != null) {
+      if (actionArgs.callerSessionId !== claimField(params, "chatSessionId")) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "A remote chat can arm a wait only as itself.");
+      }
+      forwardedParams = {
+        ...forwardedParams,
+        arguments: { ...actionEnvelope, args: { ...actionArgs, callerSessionId: foreignCaller } },
+      };
+    }
 
     // The target project caps a chat this call starts or reconfigures at the
     // calling chat's own level, parent or not (`--no-parent`, `chat update`).
@@ -6541,6 +6870,7 @@ export function createMultiProjectRpcRequestHandler(
         noteUserClientClosed("remote", sources);
       }
     }
+    connectionAbort.abort();
     for (const subscription of eventSubscriptions.values()) {
       subscription.unsubscribe();
     }

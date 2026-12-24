@@ -186,6 +186,7 @@ final class AccessibilityBridge: NSObject {
             remainingElements: &remainingElements,
             truncatedBy: &truncatedBy,
             depth: 0,
+            placement: placement,
             recordContext: placement.enabled,
             search: search
         ) else {
@@ -220,19 +221,26 @@ final class AccessibilityBridge: NSObject {
         //    technique as idb's processRemoteContent path.
         // Hidden siblings can outrank the first walked match. Preserve
         // discovery for partial collections, hollow bars and sparse trees.
-        let needsGrid = gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame)
+        // Only an enabled, actionable, in-bounds exact accessibilityIdentifier
+        // match skips grid hit-testing.
+        let exactIdHit = gridSkipSearch?.foundExactIdentifier == true
+        let needsGrid = !exactIdHit && (gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame))
+        // A placed window is already in picture coordinates. Convert the
+        // final screen point (including its offset) back to the panel once.
+        let gridProbe = screenTurn.map { turn in { turn.toFrame($0) } }
+            ?? Self.panelProbe(orientation: displayOrientation, screen: displaySize, fallback: screenFrame)
         if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
             // framebuffer for the hit-test; a foldable's panel keeps its own
             // probe space (`probeToFrame`).
-            let rigid = screenTurn
+            let panelGrid = screenTurn == nil && !placement.enabled
             let discovered = discoverByGrid(
                 token: token,
                 bounds: screenFrame,
                 displayId: displayId,
-                toFrame: rigid == nil ? Self.probeToFrame(orientation: displayOrientation, bounds: screenFrame) : { $0 },
-                toProbe: rigid.map { turn in { turn.toFrame($0) } } ?? { $0 },
+                toFrame: panelGrid ? Self.probeToFrame(orientation: displayOrientation, bounds: screenFrame) : { $0 },
+                toProbe: panelGrid ? { $0 } : gridProbe,
                 coverage: &coverage,
                 visited: &visited,
                 remainingElements: &remainingElements,
@@ -257,7 +265,7 @@ final class AccessibilityBridge: NSObject {
                     bounds: screenFrame.offsetBy(dx: shift.x, dy: shift.y),
                     displayId: displayId,
                     toFrame: { $0 },
-                    toProbe: screenTurn.map { turn in { turn.toFrame($0) } } ?? { $0 },
+                    toProbe: gridProbe,
                     coverage: &coverage,
                     visited: &visited,
                     remainingElements: &remainingElements,
@@ -291,7 +299,7 @@ final class AccessibilityBridge: NSObject {
     /// `/appstate` SSE clients (the SpringBoard log stream is edge-triggered
     /// so a fresh subscriber sees nothing until the user re-foregrounds an
     /// app). Throws when SpringBoard hasn't surfaced an app yet.
-    func frontmostApp(udid: String) throws -> [String: Any] {
+    func frontmostApp(udid: String, displayId: UInt32) throws -> [String: Any] {
         try ensureLoaded()
 
         guard let device = FrameCapture.findSimDevice(udid: udid) else {
@@ -312,7 +320,7 @@ final class AccessibilityBridge: NSObject {
             throw AccessibilityError.translatorUnavailable
         }
         let frontmost = unsafeBitCast(frontmostIMP, to: FrontmostFunc.self)
-        guard let translation = frontmost(translator, frontmostSel, 0, token as NSString) as? NSObject else {
+        guard let translation = frontmost(translator, frontmostSel, displayId, token as NSString) as? NSObject else {
             throw AccessibilityError.noFrontmostApplication
         }
         translation.setValue(token, forKey: "bridgeDelegateToken")
@@ -413,7 +421,10 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
-        let step: CGFloat = 32
+        // 44 pt matches Apple HIG's minimum tappable target size (44x44 pt),
+        // cutting coarse XPC hit-tests nearly in half vs 32 pt while hollow
+        // bars still receive a 22 pt half-step refinement pass below.
+        let step: CGFloat = 44
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
@@ -452,7 +463,7 @@ final class AccessibilityBridge: NSObject {
             // relative to its window until it is placed, or, SpringBoard's,
             // in the framebuffer's points.
             if currentTurn?.isTurned == true || placement?.enabled == true, isSystemElement(element) {
-                frame = currentTurn?.toScreen(frame) ?? frame
+                frame = placement?.systemFrame(frame) ?? currentTurn?.toScreen(frame) ?? frame
             } else if let placement, placement.enabled,
                let offset = placement.offset(context: Self.contextId(of: element), frame: frame, seed: point) {
                 frame = frame.offsetBy(dx: offset.x, dy: offset.y)
@@ -629,10 +640,10 @@ final class AccessibilityBridge: NSObject {
         let system = (currentTurn?.isTurned == true || placement?.enabled == true || recordContext)
             && isSystemElement(element)
         if system {
-            frame = currentTurn?.toScreen(frame) ?? frame
-        } else if recordContext, let context = Self.contextId(of: element) {
+            frame = placement?.systemFrame(frame) ?? currentTurn?.toScreen(frame) ?? frame
+        } else if recordContext {
             // Placed after the walk (`placeTree`).
-            dict["ADEContext"] = Int(context)
+            if let context = Self.contextId(of: element) { dict["ADEContext"] = Int(context) }
         } else if let placement, placement.enabled {
             let context = Self.contextId(of: element)
             // Kept until the end of the read, so the grabber check can move it too.
@@ -653,7 +664,9 @@ final class AccessibilityBridge: NSObject {
         ]
 
         // Role → "type" with the AX prefix stripped, matching SimulatorBridge.
-        let rawRole = stringValue(element, key: "accessibilityRole")
+        // Prefer direct NSAccessibilityElement accessors over dynamic KVC when available.
+        let axElement = element as? NSAccessibilityElement
+        let rawRole: String? = axElement?.accessibilityRole()?.rawValue ?? stringValue(element, key: "accessibilityRole")
         let role: String
         if let r = rawRole, r.hasPrefix(Self.axPrefix) {
             role = String(r.dropFirst(Self.axPrefix.count))
@@ -662,8 +675,9 @@ final class AccessibilityBridge: NSObject {
         }
         dict["type"] = role
 
-        dict["AXLabel"] = stringValue(element, key: "accessibilityLabel") ?? NSNull()
-        let rawValue = element.value(forKey: "accessibilityValue")
+        let labelVal: String? = axElement.flatMap { stringValue($0.accessibilityLabel()) } ?? stringValue(element, key: "accessibilityLabel")
+        dict["AXLabel"] = labelVal ?? NSNull()
+        let rawValue: Any? = axElement != nil ? axElement!.accessibilityValue() : element.value(forKey: "accessibilityValue")
         dict["AXValue"] = stringValue(rawValue) ?? NSNull()
         // ADE patch: the app's own words for an adjustable value ("0:29 of
         // 0:49", "50%"). A SwiftUI slider's AXValue is a number, NaN when the
@@ -675,13 +689,23 @@ final class AccessibilityBridge: NSObject {
            element.responds(to: NSSelectorFromString("accessibilityValueDescription")) {
             dict["AXValueDescription"] = stringValue(element, key: "accessibilityValueDescription") ?? NSNull()
         }
-        dict["AXUniqueId"] = stringValue(element, key: "accessibilityIdentifier") ?? NSNull()
-        dict["role_description"] = stringValue(element, key: "accessibilityRoleDescription") ?? ""
-        dict["enabled"] = boolValue(element, key: "accessibilityEnabled") ?? true
+        let uniqueIdVal: String? = axElement.flatMap { stringValue($0.accessibilityIdentifier()) } ?? stringValue(element, key: "accessibilityIdentifier")
+        dict["AXUniqueId"] = uniqueIdVal ?? NSNull()
+        let roleDescVal: String? = axElement.flatMap { stringValue($0.accessibilityRoleDescription()) } ?? stringValue(element, key: "accessibilityRoleDescription")
+        dict["role_description"] = roleDescVal ?? ""
+        dict["enabled"] = axElement?.isAccessibilityEnabled() ?? boolValue(element, key: "accessibilityEnabled") ?? true
 
         if let search {
-            if !search.found, frame.width > 0, frame.height > 0, search.matches(dict) {
-                search.found = true
+            if frame.width > 0, frame.height > 0 {
+                let inVisibleBounds = !scanOnly
+                    && frame.maxX > 0 && frame.maxY > 0
+                    && (currentTurn == nil || frame.intersects(CGRect(origin: .zero, size: currentTurn!.screen)))
+                if inVisibleBounds, !search.foundExactIdentifier, search.matchesExactIdentifier(dict) {
+                    search.foundExactIdentifier = true
+                    search.found = true
+                } else if !search.found, search.matches(dict) {
+                    search.found = true
+                }
             }
             if scanOnly, frame.width > 0, frame.height > 0,
                search.extraMatches.count < AccessibilitySearch.maxExtraMatches,
@@ -876,9 +900,17 @@ struct AccessibilityCoverage {
         !hasVisibleLeaves(in: bounds) || !contentRects.isEmpty || !hollowKeys.isEmpty
     }
 
+    func hasHollowBars() -> Bool {
+        !hollowKeys.isEmpty
+    }
+
+    func isInHollowBar(at point: CGPoint) -> Bool {
+        barRects.contains { $0.contains(point) && isHollow($0) }
+    }
+
     func needsDiscovery(at point: CGPoint) -> Bool {
         contentRects.contains { $0.contains(point) }
-            || barRects.contains { $0.contains(point) && isHollow($0) }
+            || isInHollowBar(at: point)
     }
 
     /// Add a known-leaf rect — point-in-rect checks will skip XPC for any

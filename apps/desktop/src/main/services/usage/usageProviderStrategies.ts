@@ -20,6 +20,12 @@ export type UsageProviderPollContext = {
    * only then or on a person's Refresh.
    */
   onScreen?: boolean;
+  /**
+   * No person pressed Refresh and DAEX has not run the provider lately
+   * (`mayAskProviderInBackground`). The reader answers from the credential on
+   * disk and sends no request.
+   */
+  localOnly?: boolean;
 };
 
 export type FreshUsageProviderPollResult = {

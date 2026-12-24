@@ -1,5 +1,10 @@
 # Scheduled work and drafts
 
+For a GitHub or Linear event or a one-time private webhook, use
+`daex chat wait-event <event>` or MCP `waitForEvent`, then end your turn.
+For example, `daex prs watch 12,13 --on merge --base main` waits for both.
+Do not schedule repeated checks for a connected event. See **daex-webhooks**.
+
 ## Scheduled work
 
 To make a message arrive in a chat later as if the user sent it, use
@@ -23,7 +28,10 @@ waits for the provider's visible composer boundary, or resumes the same ended
 CLI session before sending the prompt. Both survive brain restarts, and
 recurring schedules expire seven days after creation. Users can pause chat jobs
 in Chat Info or all scheduled work in Settings; CLI-owned jobs remain
-manageable through these commands and the Settings recovery list.
+manageable through these commands and the Settings recovery list. Jobs that came
+with a project copied from another computer show `Made on another computer` and
+stay paused until the person resumes them; do not resume or recreate them on
+your own.
 
 Prefer a relative one-shot whenever the intent is "wake me in N minutes":
 `--in 12m` in the typed CLI or `delaySeconds: 720` in the action. This avoids

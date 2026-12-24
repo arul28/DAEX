@@ -7,6 +7,7 @@ import {
   applyChatLaunchEvent,
   chatLaunchAckMark,
   chatLaunchBindingKey,
+  chatLaunchHostKey,
   chatLaunchStore,
   hydrateChatLaunches,
   refreshChatLaunch,
@@ -76,8 +77,9 @@ export function createChatLaunchEventCoalescer(
  * the tab). Each subscription hydrates once with `chatLaunch.list` and then
  * follows events. The list is re-read whenever the event stream may have
  * dropped something — a buffer gap, a runtime restart (epoch change), a
- * reconnect after failed polls — and when a hidden window becomes visible
- * again. There is no polling.
+ * reconnect after failed polls — when a hidden window becomes visible again,
+ * and when the account's project list changes: a cloud computer another device
+ * started adds its copy there. There is no polling.
  *
  * The shell itself re-renders only when the SET of bindings to follow or the
  * set of freshly created lanes changes — never on a stage tick.
@@ -96,9 +98,9 @@ export function useChatLaunchSync(): void {
   const extraSignature = useChatLaunchSelector((state) => {
     const keys = new Set<string>();
     for (const entry of Object.values(state.entries)) {
-      if (!entry.binding || entry.bindingKey === activeKey) continue;
+      if (!entry.binding || chatLaunchHostKey(entry) === activeKey) continue;
       if (isChatLaunchTerminal(entry.snapshot.phase)) continue;
-      keys.add(entry.bindingKey);
+      keys.add(chatLaunchHostKey(entry));
     }
     return [...keys].sort().join("\n");
   }, sameString);
@@ -113,8 +115,9 @@ export function useChatLaunchSync(): void {
     const extraKeys = new Set(extraSignature ? extraSignature.split("\n") : []);
     const seen = new Set<string>();
     for (const entry of Object.values(chatLaunchStore.getState().entries)) {
-      if (!entry.binding || !extraKeys.has(entry.bindingKey) || seen.has(entry.bindingKey)) continue;
-      seen.add(entry.bindingKey);
+      const hostKey = chatLaunchHostKey(entry);
+      if (!entry.binding || !extraKeys.has(hostKey) || seen.has(hostKey)) continue;
+      seen.add(hostKey);
       targets.push({ binding: entry.binding, pin: entry.binding });
     }
     if (targets.length === 0) return undefined;
@@ -177,17 +180,19 @@ export function useChatLaunchSync(): void {
       hydrate(binding, pin);
       return unsubscribe;
     });
-    const onVisibility = () => {
+    const readAgain = () => {
       if (document.visibilityState !== "visible") return;
       for (const { binding, pin } of targets) hydrate(binding, pin);
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", readAgain);
+    const offAccountList = window.ade?.project?.onAccountListChanged?.(readAgain);
     return () => {
       // Deliver what already arrived before letting go of the subscription.
       coalescer.flush();
       coalescer.dispose();
       disposed = true;
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", readAgain);
+      offAccountList?.();
       for (const unsubscribe of unsubscribers) {
         try {
           unsubscribe();
@@ -272,7 +277,7 @@ export function useChatLaunchSync(): void {
         if (witnessed.has(witnessKey)) return;
         witnessed.add(witnessKey);
         refreshChatLaunch(launchId);
-      }, feedPin);
+      }, feedPin, { sessionIds: [...launchBySession.keys()] });
     } catch {
       unsubscribe = () => {};
     }

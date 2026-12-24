@@ -13,13 +13,19 @@ git push                                          # your commit must be on origi
 daex shell start --machine "Windows PC" --wait -- npm test   # streams output, exits with its code
 daex terminal list --machine "Windows PC" --text   # this chat's shells there
 daex shell clean --machine "Windows PC"            # delete your code there when done
+daex shell clean remote-work-<id> --machine "Windows PC"   # delete what a chat you started left there
 ```
 
 - A command that needs no code (`nvidia-smi`, a GPU job, a system check):
   `daex shell start --machine "Windows PC" --no-code --wait -- nvidia-smi`
   runs in an empty folder there, removed when the shell ends. No commit,
-  push or checkout needed. `--clone` instead sets this repository up there
-  first (for `shell`, `apple`, `android` and `files`).
+  push or checkout needed. For one line with shell syntax, use
+  `-c "df -h | tail -1"` in place of `--`: that machine's own shell runs it
+  (PowerShell on Windows). For a GitHub or DAEX private project, `--clone`
+  confirms setup on the target. DAEX reuses a checkout or clones under its
+  default Projects folder. Use `--clone-dir <path>` for another parent there.
+  Example: `daex lanes list --machine Studio --project web --clone --clone-dir /work --json`.
+  The `projectFolders` field gives the actual folder on each computer.
 - Put all the steps in one call: `--wait -- sh -c "npm ci && npm test"`, or
   write a script and run it once. Each call opens a new shell there and syncs
   your code there again, so one call per command is slow. Do not do that.
@@ -47,6 +53,16 @@ daex shell clean --machine "Windows PC"            # delete your code there when
   a file as base64 or `echo` inside shell commands: that takes several shells
   per file. A pushed file that git does not track stays through the next sync;
   one that overwrites a tracked file counts as an edit made there.
+- Uncommitted changes over 16 MiB do not sync. Commit and push them, or carry
+  them over by hand, each command there with `--code as-is`: check that the copy
+  is on your commit (`git rev-parse HEAD`; `git checkout <sha>` if not, after
+  saving work done there), tar the changed files here, `daex files push` the
+  bundle, unpack it (`tar -xzf <bundle>`), and delete there what
+  `git diff --name-only --diff-filter=D HEAD` lists here.
+- That computer runs other people's and other chats' work too. Stop only a
+  process you started, by its PID (`kill <pid>`, `Stop-Process -Id <pid>`).
+  Never stop by name (`pkill -f electron`, `taskkill /IM node.exe`): it ends
+  DAEX and every other chat's processes there.
 - Git moves code between the machines. To keep work you did there, commit and
   push from there (`daex shell start --machine … --code as-is -- git push origin HEAD:<branch>`),
   then pull here.

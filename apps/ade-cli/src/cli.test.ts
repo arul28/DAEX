@@ -17,7 +17,6 @@ import {
   monitorBrainSocketOwnership,
   unlinkOwnedRuntimeSocket,
   parseCliArgs,
-  resolveRoots,
   runCli,
   startHeadlessRpcSocketServer,
   startHeadlessRpcTcpServer,
@@ -39,8 +38,6 @@ import { EncryptedFileCredentialStore } from "./services/credentials/credentialS
 import { readBrainHeartbeat } from "./services/runtime/brainHeartbeat";
 import { resolveTrustedWindowsTool } from "./lib/trustedWindowsTools";
 import { localIpcListenOptions } from "./services/runtime/localIpcListenOptions";
-
-type ResolveRootsOptions = Parameters<typeof resolveRoots>[0];
 
 process.env.ADE_ENABLE_AUTOMATIONS = "1";
 process.env.ADE_ENABLE_MACOS_VM = "1";
@@ -145,7 +142,7 @@ function withEnv<T>(updates: Record<string, string | undefined>, run: () => T): 
 }
 
 function baseResolveOpts(): Omit<
-  ResolveRootsOptions,
+  Parameters<typeof formatOutput>[1],
   "projectRoot" | "workspaceRoot"
 > {
   return {
@@ -287,6 +284,16 @@ function killChildQuietly(child: ChildProcess | null, signal: NodeJS.Signals): v
     // Already gone.
   }
 }
+
+it("keeps destructive delete previews entirely off the RPC path", () => {
+  for (const command of ["chat", "lanes"]) {
+    const preview = expectStaticPlan(buildCliPlan([command, "delete", "target", "--dry-run", "--force"]));
+    expect(preview.value).toMatchObject({
+      dryRun: true,
+      input: command === "chat" ? { sessionId: "target" } : { laneId: "target", force: true },
+    });
+  }
+});
 
 describe("ADE CLI", () => {
   useNoAmbientChatSession();
@@ -1449,14 +1456,10 @@ describe("ADE CLI", () => {
         () => runCli(["--socket", "browser", "screenshot", "--tab", "t1", "--text"]),
       );
       expect(textResult.exitCode).toBe(0);
-      const savedMatch = /saved\s+(\S+)/.exec(textResult.output);
+      const savedMatch = /saved[ \t]+(.+screenshot\.png)[ \t]*$/m.exec(textResult.output);
       expect(savedMatch).toBeTruthy();
-      const tempPath = savedMatch![1]!;
-      try {
-        expect(fs.readFileSync(tempPath)).toEqual(image);
-      } finally {
-        fs.rmSync(path.dirname(tempPath), { recursive: true, force: true });
-      }
+      // The test harness cleans the mkdtemp directory. Never delete a path parsed from output.
+      expect(fs.readFileSync(savedMatch![1]!)).toEqual(image);
     } finally {
       stopDesktop?.();
       stopRuntime?.();
@@ -1897,11 +1900,11 @@ describe("ADE CLI", () => {
               action,
               result: {
                 signedIn: true,
-                userId: "brain-env-user",
-                email: "brain-env@example.com",
+                userId: "headless-user",
+                email: "headless@example.com",
                 name: null,
                 expiresAt: "2026-07-14T13:00:00.000Z",
-                source: "env-token",
+                source: "device",
               },
               statusHints: {},
             };
@@ -1964,13 +1967,15 @@ describe("ADE CLI", () => {
           params: {
             action: "startDeviceLogin",
             // A headless sign-in keeps trying an account directory it can't reach yet (a fresh cloud computer).
-            args: { projectRoot: expect.any(String), ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
+            args: { ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
           },
         },
         {
           method: "account.call",
           params: { action: "pollDeviceLogin", args: { sessionId: "device-at-deadline" } },
         },
+        // The last word is the saved session, not the answer of the sign-in.
+        { method: "account.call", params: { action: "status", args: {} } },
       ]);
     } finally {
       stderrWrite.mockRestore();
@@ -2126,6 +2131,9 @@ describe("ADE CLI", () => {
         }
         if (request.method === "account.call") {
           const action = request.params?.action;
+          if (action === "status") {
+            return { domain: "account", action, result: { signedIn: true, source: "device" }, statusHints: {} };
+          }
           if (action === "startDeviceLogin") {
             return {
               domain: "account",
@@ -2204,6 +2212,7 @@ describe("ADE CLI", () => {
         "startDeviceLogin",
         "pollDeviceLogin",
         "pollDeviceLogin",
+        "status",
       ]);
 
       requests.length = 0;
@@ -2241,6 +2250,7 @@ describe("ADE CLI", () => {
     const socketPath = path.join(root, "ade.sock");
     const authorizeUrl = "https://accounts.example/authorize";
     const requests: Array<{ method: string; params?: any }> = [];
+    let signedIn = false;
     const stop = await startHeadlessRpcSocketServer({
       socketPath,
       createHandler: () => (async (request: any) => {
@@ -2264,7 +2274,7 @@ describe("ADE CLI", () => {
               domain: "account",
               action,
               result: {
-                signedIn: false,
+                signedIn,
                 userId: null,
                 email: null,
                 name: null,
@@ -2290,6 +2300,7 @@ describe("ADE CLI", () => {
             throw new Error("ADE account device login is not configured.");
           }
           if (action === "pollLogin") {
+            signedIn = true;
             return {
               domain: "account",
               action,
@@ -2345,7 +2356,7 @@ describe("ADE CLI", () => {
       const accountActions = requests
         .filter((request) => request.method === "account.call")
         .map((request) => request.params?.action);
-      expect(accountActions).toEqual(["status", "startLogin", "startDeviceLogin", "pollLogin"]);
+      expect(accountActions).toEqual(["status", "startLogin", "startDeviceLogin", "pollLogin", "status"]);
       expect(stderrWrite.mock.calls.flat().join("")).toContain(authorizeUrl);
     } finally {
       stderrWrite.mockRestore();
@@ -2371,6 +2382,7 @@ describe("ADE CLI", () => {
     const authorizeUrl = "https://accounts.example/authorize";
     const verificationUri = "https://directory.example/device";
     const requests: Array<{ method: string; params?: any }> = [];
+    let signedIn = false;
     const answer = (action: string, result: unknown) => ({ domain: "account", action, result, statusHints: {} });
     const stop = await startHeadlessRpcSocketServer({
       socketPath,
@@ -2391,7 +2403,7 @@ describe("ADE CLI", () => {
         if (request.method === "account.call") {
           const action = request.params?.action;
           if (action === "status") {
-            return answer(action, { signedIn: false, userId: null, email: null, name: null, expiresAt: null, source: null });
+            return answer(action, { signedIn, userId: null, email: null, name: null, expiresAt: null, source: null });
           }
           if (action === "startLogin") {
             return answer(action, {
@@ -2413,6 +2425,7 @@ describe("ADE CLI", () => {
           // Nobody uses the browser on this machine.
           if (action === "pollLogin") return answer(action, { status: "pending", message: null });
           if (action === "pollDeviceLogin") {
+            signedIn = true;
             return answer(action, {
               status: "signed_in",
               authStatus: { signedIn: true, email: "person@example.com", source: "device" },
@@ -2972,6 +2985,9 @@ describe("write commands that publish or destroy", () => {
     const labelArgs = (argv: string[]) =>
       (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
     expect(labelArgs(["prs", "labels", "add", "--label", "88", "123"])).toMatchObject({ prId: "123", labels: ["88"] });
+    expect(labelArgs(["prs", "labels", "rm", "123", "ready,bug"])).toMatchObject({ prId: "123", labels: ["ready", "bug"] });
+    expect(() => buildCliPlan(["prs", "labels", "remove", "123", "--clear"])).toThrow(/--clear/);
+    expect(() => buildCliPlan(["prs", "labels", "remove", "123"])).toThrow(/at least one label/);
     expect(labelArgs(["prs", "labels", "set", "123", "--clear"])).toMatchObject({ prId: "123", labels: [] });
     expect(() => buildCliPlan(["prs", "labels", "set", "123", "ready", "--arg-json", "labels=[]"])).toThrow(/not --arg/);
   });

@@ -111,7 +111,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ade-acct-machine-status { margin-top: 2px; font-size: 12px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ade-acct-machine-status { margin-top: 2px; font-size: 12px; color: var(--kit-text-3); line-height: 1.4; overflow-wrap: anywhere; }
 .ade-acct-machine-status[data-awake="true"] { color: var(--kit-ok); }
 .ade-acct-kebab[aria-expanded="true"] { background: color-mix(in srgb, var(--color-fg) 8%, transparent); color: var(--color-fg); }
 

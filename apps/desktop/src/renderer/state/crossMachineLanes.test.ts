@@ -4,6 +4,7 @@ import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
@@ -11,7 +12,19 @@ import { buildAllMachineLanes, createLaneMachineRouter } from "./laneMachineRout
 import { rowShowsConnected } from "./cloudRestingRows";
 import { refreshCloudSavedChats } from "./cloudSavedChatsSync";
 import { useCloudMachines } from "../components/remoteTargets/useCloudMachines";
-import { buildCrossMachineLaneRows, resetCrossMachineLaneSyncForTest, selectOtherMachineBranchStates, useRetainedCrossMachineSlices, startCrossMachineLaneSync } from "./crossMachineLanes";
+import {
+  buildCrossMachineLaneRows,
+  cancelCrossMachineOptimisticChatSession,
+  reconcileCrossMachineOptimisticSessions,
+  resetCrossMachineLaneSyncForTest,
+  retainCrossMachineHydratedSession,
+  selectOtherMachineBranchStates,
+  startCrossMachineLaneSync,
+  useRetainedCrossMachineSlices,
+} from "./crossMachineLanes";
+import { createSessionFeeds } from "./crossMachineSessionFeeds";
+import { publishAccountStatus } from "../lib/account";
+import { accountScope } from "./accountScopedStorage";
 import { forgetKeptSlices } from "./crossMachineLaneMemory";
 
 const originalAde = globalThis.window.ade;
@@ -250,6 +263,27 @@ describe("cross-machine refresh scheduling", () => {
     expect(slice?.lanes.map((lane) => lane.id) ?? []).not.toContain("lane-of-last-account");
 
     stop();
+  });
+
+  it("a page in front keeps its repository when the tab behind it starts later, and gives it back", async () => {
+    window.ade = {} as unknown as typeof window.ade;
+    const scope = (name: string) => ({
+      scopeKey: `remote:${name}`,
+      repoDisplayName: name,
+      repoOriginUrl: `git@github.com:acme/${name}.git`,
+      boundTargetId: null,
+      boundProjectId: null,
+    });
+    const scopeNow = () => useAppStore.getState().crossMachineLaneScopeKey;
+
+    const stopFront = startCrossMachineLaneSync(scope("in-front"), { front: true });
+    const stopTab = startCrossMachineLaneSync(scope("tab-behind"));
+    expect(scopeNow()).toBe("remote:in-front");
+
+    stopFront();
+    await Promise.resolve();
+    expect(scopeNow()).toBe("remote:tab-behind");
+    stopTab();
   });
 
   // The bug this whole change exists to fix: a foreign machine's PR rows live in
@@ -588,5 +622,172 @@ describe("a chat after its ADE Cloud computer moved", () => {
     expect(holders.map((row) => (row.binding?.kind === "remote" ? row.binding.targetId : null))).toEqual([owner]);
     expect(holders[0]!.sessions.find((session) => session.id === "chat-1")!.cloudSavedCopy === true).toBe(savedCopy);
     expect(rowShowsConnected(holders[0]!)).toBe(looksConnected);
+  });
+
+  it("retains hydrated foreign sessions in startedAt order, evicts on delete, and clears on account drop", () => {
+    const binding = bindingOf("target-studio");
+    const newer = makeSession({ id: "newer-live", startedAt: "2026-07-20T12:00:00.000Z" });
+    const olderHydrated = makeSession({
+      id: "older-parent",
+      startedAt: "2026-07-20T08:00:00.000Z",
+      settledAt: "2026-07-20T11:00:00.000Z",
+    });
+
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [makeLane()],
+      sessions: [newer],
+    });
+
+    retainCrossMachineHydratedSession(olderHydrated, binding);
+    const mergedAfterPoll = reconcileCrossMachineOptimisticSessions(binding, [newer]);
+    expect(mergedAfterPoll.map((row) => row.id)).toEqual(["newer-live", "older-parent"]);
+
+    cancelCrossMachineOptimisticChatSession(binding, "older-parent");
+    expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
+
+    retainCrossMachineHydratedSession(olderHydrated, binding);
+    accountScope();
+    publishAccountStatus({ signedIn: true, userId: "user-a", email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
+    publishAccountStatus({ signedIn: false, userId: null, email: null, name: null, expiresAt: null, provider: null, imageUrl: null } as never);
+    expect(reconcileCrossMachineOptimisticSessions(binding, [newer]).map((row) => row.id)).toEqual(["newer-live"]);
+  });
+
+  it("isolates crossMachineMeta, LaneCatalog, and Prs sibling slices from foreign session-only ticks", () => {
+    const binding = bindingOf("target-studio");
+    const lane = makeLane();
+    const s1 = makeSession({ id: "s1", lastActivityAt: "2026-07-20T12:00:00.000Z" });
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      targetId: "target-studio",
+      projectId: "proj",
+      binding,
+      online: true,
+      lanes: [lane],
+      sessions: [s1],
+      prs: [],
+    });
+
+    const beforeMeta = useAppStore.getState().crossMachineMetaByMachineId;
+    const beforeCatalog = useAppStore.getState().crossMachineLaneCatalogByMachineId;
+    const beforePrs = useAppStore.getState().crossMachinePrsByMachineId;
+
+    // Session-only streaming tick must NOT change meta, lane-catalog, or PR slice references
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      sessions: [makeSession({ id: "s1", lastActivityAt: "2026-07-20T12:05:00.000Z" })],
+    });
+    expect(useAppStore.getState().crossMachineMetaByMachineId).toBe(beforeMeta);
+    expect(useAppStore.getState().crossMachineLaneCatalogByMachineId).toBe(beforeCatalog);
+    expect(useAppStore.getState().crossMachinePrsByMachineId).toBe(beforePrs);
+
+    // Changing online status updates meta + catalog + prs atomically
+    useAppStore.getState().mergeCrossMachineLanes({
+      machineId: "target-studio",
+      machineName: "Studio",
+      online: false,
+    });
+    expect(useAppStore.getState().crossMachineMetaByMachineId).not.toBe(beforeMeta);
+    expect(useAppStore.getState().crossMachineMetaByMachineId["target-studio"]?.online).toBe(false);
+    expect(useAppStore.getState().crossMachineLaneCatalogByMachineId).not.toBe(beforeCatalog);
+    expect(useAppStore.getState().crossMachinePrsByMachineId).not.toBe(beforePrs);
+  });
+});
+
+describe("a change of another machine's sessions that names none (ADE Web's sync link)", () => {
+  it("reads that machine's list at once, never a session by the placeholder id, and a busy machine's list only now and then", async () => {
+    vi.useFakeTimers();
+    const binding = { key: "remote:cloud-2:project-1" } as OpenProjectBinding;
+    let changed!: (event: TerminalSessionChangedEvent) => void;
+    const getSession = vi.fn(async () => null);
+    window.ade = {
+      sessions: {
+        onChanged: (listener: typeof changed) => {
+          changed = listener;
+          return () => undefined;
+        },
+        get: getSession,
+      },
+    } as unknown as typeof window.ade;
+    const listReads: string[] = [];
+    let generation = 1;
+    let refreshDuringRead = false;
+    let readOut = false;
+    const feeds = createSessionFeeds({
+      attached: () => true,
+      visible: () => true,
+      generation: () => generation,
+      connection: () => undefined,
+      slice: () => ({ machineId: "cloud-2", machineName: "Cloud 2", lanes: [], sessions: [] }) as never,
+      mergeSessions: () => undefined,
+      callInFlight: () => readOut,
+      trackCall: (_machineId, promise) => promise,
+      withTimeout: (promise) => promise,
+      readTimeoutMs: () => 5_000,
+      bindingForSlot: () => binding,
+      readSlot: async (slotId) => {
+        listReads.push(slotId);
+        if (refreshDuringRead) generation += 1;
+        refreshDuringRead = false;
+      },
+      coalesceMs: 400,
+    });
+    feeds.syncSessionFeeds(new Map([[binding.key, { slotId: "cloud-2", binding }]]));
+    const change = () => changed({ sessionId: SESSIONS_INVALIDATED_SESSION_ID, reason: "meta-updated" });
+
+    change();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["cloud-2"]);
+
+    // A running turn writes its row all the time: a minute of that, then quiet.
+    listReads.length = 0;
+    for (let elapsedMs = 0; elapsedMs < 60_000; elapsedMs += 250) {
+      change();
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(listReads.length).toBeGreaterThanOrEqual(12);
+    expect(listReads.length).toBeLessThanOrEqual(16);
+    // The last change of the burst is read too.
+    const beforeLast = listReads.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(listReads.length).toBe(beforeLast + 1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listReads.length).toBe(beforeLast + 1);
+    // A refresh that starts during the read makes its answer void: read again.
+    refreshDuringRead = true;
+    change();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listReads.length).toBe(beforeLast + 3);
+
+    // A list that takes longer than the wait is not followed by the next one at once.
+    change();
+    await vi.advanceTimersByTimeAsync(500);
+    readOut = true;
+    change();
+    await vi.advanceTimersByTimeAsync(5_000);
+    readOut = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 4);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 5);
+    // The same when the change comes only after the wait, with that list still out.
+    readOut = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    change();
+    await vi.advanceTimersByTimeAsync(1_000);
+    readOut = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 5);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 6);
+    expect(getSession).not.toHaveBeenCalled();
+    feeds.disposeSessionFeeds();
   });
 });

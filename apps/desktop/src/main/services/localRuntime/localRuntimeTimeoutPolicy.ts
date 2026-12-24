@@ -4,6 +4,7 @@ import { LEDGER_WORKER_TIMEOUT_MS } from "../usage/usageLedgerWorkerClient";
 import { WINDOWS_DESKTOP_TYPE_MAX_TIMEOUT_MS } from "../../../shared/types/macDesktop";
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 import { FILE_DELETE_TIMEOUT_MS } from "../../../shared/removeTreeTimeouts";
+import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
 import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS } from "../../../shared/cloudPhone";
 import { CLOUD_SELF_APPROVED_ACTIONS } from "../../../shared/adeCloud";
 import {
@@ -131,6 +132,8 @@ export const LOCAL_RUNTIME_ACTION_TIMEOUT_MS = 30_000;
 export const AI_STATUS_TIMEOUT_MS = 150_000;
 export const LOCAL_RUNTIME_FILE_ACTION_TIMEOUT_MS = 8_000;
 export const LOCAL_RUNTIME_SYNC_TIMEOUT_MS = 30_000;
+/** Saves one batch of T3 Code copies, or starts a chat from one: up to 4 MB of text each. */
+export const T3_HISTORY_CALL_TIMEOUT_MS = 60_000;
 
 /**
  * How long the desktop lets a runtime it spawns take to start answering: the
@@ -338,11 +341,21 @@ export {
  * the transport from reporting a false timeout while the card is still open.
  */
 export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
+/**
+ * `cloud.runner_ensure` may wait up to 5 min for a chat approval card, 6 min
+ * for the initial `POST /cloud/launches` (`startLaunch`), 12 min for a Mac
+ * runner launch poll (`MAC_READY_TIMEOUT_MS`), and 6 min for the final
+ * machine-key connect (`WOKEN_MAC_CONNECT_WAIT_MS`) — 29 min worst case.
+ * Keep the local runtime timeout comfortably above that sum so the real runner
+ * result (or server-cancelled timeout) always wins.
+ */
+export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 30 * 60_000;
 
 const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(
     (action): [string, number] => [`cloud.${action}`, CLOUD_APPROVAL_ACTION_TIMEOUT_MS],
   ),
+  ["cloud.runner_ensure", CLOUD_RUNNER_ENSURE_TIMEOUT_MS],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS],
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS],
@@ -407,6 +420,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // up to 30s) and then dispatches its first message.
   ["chat.startSideChat", 120_000],
   ["chat.prepareCrossMachineHandoff", 120_000],
+  // Fetches, then reads every lane of every project, before a move deletes the computer.
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // A new chat and its first message in one call: the two 30s budgets of the
   // create and the send it replaces. Past it the window asks the machine
   // whether the chat has the message (it may still be running there).

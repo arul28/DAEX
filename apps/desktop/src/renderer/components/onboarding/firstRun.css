@@ -3,9 +3,8 @@
  * projects in" share, on the launch gate's glass (the card frame, its header,
  * list and footer, the step widths, the motion). Each step's own styles sit
  * beside it: `firstRunWelcome.css`, `firstRunAgents.css`,
- * `firstRunProjects.css` (with the chat picker) and `firstRunDevices.css`
- * (the phone QR). Every colour comes from the `.ade-gate`
- * tokens in `launchGateGlass.css` (the theme's fg/bg at fixed steps), so dark,
+ * `firstRunProjects.css` (with the chat picker) and `firstRunGithub.css`.
+ * Every colour comes from the `.ade-gate` tokens in `launchGateGlass.css` (the theme's fg/bg at fixed steps), so dark,
  * light and custom themes all read. Motion is one-shot entrance only and yields to both
  * reduce-motion switches.
  */
@@ -72,17 +71,6 @@
   border: 1px solid var(--gate-rule);
   background: color-mix(in srgb, var(--color-bg) 18%, transparent);
   overflow: hidden;
-}
-
-.ade-fr-list-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 34px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--gate-rule);
-  font-size: 11.5px;
-  color: var(--gate-text-3);
 }
 
 .ade-fr-text-btn {
@@ -192,6 +180,5 @@
   .ade-fr-summary { order: -1; flex-basis: 100%; text-align: center; }
   .ade-fr-summary:empty { display: none; }
   .ade-glass-primary.ade-fr-cta { min-width: 0; padding: 0 12px; }
-  .ade-fr-list-head { padding: 6px 8px; height: auto; gap: 6px; }
   .ade-fr-text-btn { flex-shrink: 0; }
 }

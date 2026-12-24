@@ -131,8 +131,12 @@ export type CtoStallJudgeHostDeps = {
    * `loadedChat` likewise reports another scout's thread as no CTO.
    */
   listCtoChats: () => Promise<AgentChatSessionSummary[]>;
-  /** Another live brain runs this chat. */
-  ownedByAnotherBrain: (sessionId: string) => boolean;
+  /**
+   * `chatIdleStateUnknownHere` by id: another live brain runs the chat, or it
+   * moved to another machine. Not read off a summary, which names no other
+   * brain while this one still holds an old runtime of the chat.
+   */
+  idleStateUnknownHere: (sessionId: string) => boolean;
   prForLane: (laneId: string) => PrSummary | null;
   /**
    * The child (a subagent) completed its last finished turn and its report for
@@ -291,9 +295,15 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     const awaitingInput = Boolean(summary.awaitingInput || summary.pendingInputItemId);
     const card = awaitingInput ? loadedCard(sessionId) : null;
     const savedKey = summary.pendingInputItemId?.trim();
-    const pendingKey: string | null | undefined = !awaitingInput ? null
-      : savedKey ? savedKey
-        : card === undefined ? undefined : (card?.key ?? null);
+    let pendingKey: string | null | undefined;
+    if (!awaitingInput) {
+      // A chat this brain cannot judge may wait on a card only its own brain sees.
+      pendingKey = deps.idleStateUnknownHere(sessionId) ? undefined : null;
+    } else if (savedKey) {
+      pendingKey = savedKey;
+    } else {
+      pendingKey = card === undefined ? undefined : card?.key ?? null;
+    }
     const loaded = deps.loadedChat(sessionId);
     const turnActive = summary.status === "active" || Boolean(summary.currentTurnStartedAt) || Boolean(summary.turnAcceptedAt);
     return {
@@ -319,6 +329,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
     // Cheap skip before a summary: a chat that has not moved in a day is history.
     const rowSeenMs = Date.parse(row.lastActivityAt ?? row.startedAt ?? "");
     if (Number.isFinite(rowSeenMs) && nowMs - rowSeenMs > HISTORY_MS && !deps.loadedChat(childSessionId)) return null;
+    // Its idle here is a guess, so it is never a stall: the brain that runs it reports for it.
+    if (deps.idleStateUnknownHere(childSessionId)) return null;
     let summary: AgentChatSessionSummary | null;
     try {
       summary = await deps.summary(childSessionId);
@@ -426,8 +438,8 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
   const judge = createCtoStallJudge({
     logger: deps.logger,
     db,
-    // A CTO another live brain runs is that brain's to nudge, or both would.
-    listCtoSessionIds: async () => (await ctoIds()).filter((sessionId) => !deps.ownedByAnotherBrain(sessionId)),
+    // A CTO that runs elsewhere is that brain's to nudge, or both would.
+    listCtoSessionIds: async () => (await ctoIds()).filter((sessionId) => !deps.idleStateUnknownHere(sessionId)),
     readChildren: async (ctoSessionId) => {
       const nowMs = Date.now();
       const facts: CtoChildFacts[] = [];

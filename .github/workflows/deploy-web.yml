@@ -20,7 +20,10 @@ on:
       - "apps/web/**"
       - "apps/desktop/src/renderer/**"
       - "apps/desktop/src/shared/**"
+      - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
       - "apps/desktop/vite.webclient.config.ts"
+      - "apps/desktop/vite.*.ts"
+      - "apps/desktop/vite.*.mjs"
       - "apps/account-directory/**"
       - "apps/webhook-relay/**"
       - "apps/tunnel-relay/**"
@@ -57,7 +60,7 @@ jobs:
       sentry-release: ${{ steps.release.outputs.release }}
       sentry-version: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Tags and history, for `git describe` below, and paths-filter's
           # diff. Blobless: both read commits and trees only, so file contents
@@ -75,30 +78,35 @@ jobs:
           [ -n "$version" ] || version="$(node -p "require('./apps/desktop/package.json').version")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=ade@$version" >> "$GITHUB_OUTPUT"
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
+            # The site and its worker import shared code from both apps (plans, plan cards, promo codes,
+            # the free-model list, Gravity attribution, legal links, …) and those import further files,
+            # so any change there redeploys it rather than leave a stale copy live.
             website:
               - "apps/web/**"
-              - "apps/account-directory/src/cloud/plans.ts"
-              - "apps/account-directory/src/cloud/contract.ts"
-              - "apps/account-directory/src/cloud/inviteCode.ts"
-              - "apps/account-directory/src/cloud/billingPaths.ts"
-              - "apps/account-directory/src/cloud/pricingHeader.ts"
-              - "apps/account-directory/src/cloud/errorCodes.ts"
-              - "apps/desktop/src/shared/brandNames.ts"
-              - "apps/desktop/src/shared/brand.ts"
+              - "apps/account-directory/src/**"
+              - "apps/desktop/src/shared/**"
               - "package-lock.json"
             webclient:
               - "apps/desktop/src/renderer/**"
               - "apps/desktop/src/shared/**"
               - "apps/desktop/vite.webclient.config.ts"
+              - "apps/desktop/vite.*.ts"
+              - "apps/desktop/vite.*.mjs"
             account-directory:
               - "apps/account-directory/**"
+              - "apps/desktop/src/shared/routineEventFilter.ts"
+              - "apps/desktop/src/shared/automationWebhooks.ts"
               - "package-lock.json"
             webhook-relay:
               - "apps/webhook-relay/**"
+              - "apps/desktop/src/shared/chatEventWait.ts"
+              - "apps/desktop/src/shared/routineEventFilter.ts"
+              - "apps/desktop/src/shared/automationWebhooks.ts"
+              - "apps/desktop/src/main/services/automations/linearAutomationDispatch.ts"
               - "package-lock.json"
             tunnel-relay:
               - "apps/tunnel-relay/**"
@@ -116,13 +124,33 @@ jobs:
     if: github.ref == 'refs/heads/main' && (needs.changes.outputs.website == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # Wrangler is pinned at the root. The public site has its own lockfile.
-      - run: npm ci
-      - run: npm --prefix apps/web ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
+      - name: Restore web node_modules cache
+        id: cache_web
+        uses: actions/cache/restore@v6
+        with:
+          path: apps/web/node_modules
+          key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+      - if: steps.cache_web.outputs.cache-hit != 'true'
+        run: npm --prefix apps/web ci --no-audit --no-fund --maxsockets=50
       - name: Build the public site
         env:
           VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
@@ -151,8 +179,8 @@ jobs:
     if: needs.changes.outputs.webclient == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       # The node_modules ci.yml's install job caches for this lockfile pair.
@@ -162,7 +190,7 @@ jobs:
         uses: ./.github/actions/restore-core-node-modules
       - name: Install desktop dependencies
         if: steps.nm_core.outputs.cache-hit != 'true'
-        run: cd apps/desktop && npm ci
+        run: cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50
       - name: Build web client
         env:
           ADE_BUILD_SOURCEMAPS: "1"
@@ -204,21 +232,43 @@ jobs:
           echo "::error::deployed bundle did not propagate (built=$built live=$live)"; exit 1
 
   account-directory:
-    needs: [changes, password-key-service, push-relay]
+    needs: [changes, website, password-key-service, push-relay, webhook-relay]
+    # Its emails show images on daex.dev, and a missing one is cached there as
+    # a 404, so the website goes first (a failed one does not hold this back).
     # The directory calls the push relay, so the relay it expects goes live first.
     # A relay deploy with nothing to do does not hold it back; one skipped because
     # the key service failed does.
-    if: ${{ !cancelled() && needs.password-key-service.result != 'failure' && needs.push-relay.result != 'failure' && (needs.changes.outputs.account-directory == 'true' || github.event_name == 'workflow_dispatch') }}
+    # The directory must have PR numbers and Linear issue IDs from the relay
+    # before it acknowledges support for one-shot wake filters.
+    if: >-
+      ${{ !cancelled() && needs.password-key-service.result != 'failure' &&
+          needs.push-relay.result != 'failure' &&
+          (needs.webhook-relay.result == 'success' ||
+           (needs.changes.outputs.webhook-relay == 'false' && github.event_name != 'workflow_dispatch')) &&
+          (needs.changes.outputs.account-directory == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # The Workers are one npm workspace; this installs it from the root lockfile.
-      - run: npm ci
+      # The Workers are one npm workspace; restore from ci.yml's cache when warm.
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # The two parts of `npm run deploy:production`; see the top of this file.
       - name: Check deploy config and apply D1 migrations
         run: cd apps/account-directory && npm run deploy:production:prepare
@@ -248,11 +298,24 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # The two parts of `npm run deploy`; see the top of this file.
       - name: Apply D1 migrations
         run: cd apps/webhook-relay && npm run deploy:prepare
@@ -280,11 +343,24 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       - name: Deploy Worker
         run: cd apps/tunnel-relay && ../../scripts/ci/retry-cloudflare.sh npm run deploy -- --tag "$GITHUB_SHA" --message "main $GITHUB_SHA" --var "SENTRY_RELEASE:$SENTRY_RELEASE" --var "POSTHOG_LOGS_TOKEN:${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}" --upload-source-maps
       - name: Upload source maps to Sentry
@@ -335,11 +411,24 @@ jobs:
     if: needs.changes.outputs.password-key-service == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       - run: cd apps/password-key-service && ../../scripts/ci/retry-cloudflare.sh npm run deploy
 
   push-relay:
@@ -351,11 +440,24 @@ jobs:
     env:
       SENTRY_RELEASE: ${{ needs.changes.outputs.sentry-release }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm ci
+      - name: Restore workers node_modules cache
+        id: cache_workers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            node_modules
+            apps/account-directory/node_modules
+            apps/password-key-service/node_modules
+            apps/push-relay/node_modules
+            apps/tunnel-relay/node_modules
+            apps/webhook-relay/node_modules
+          key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.cache_workers.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund --maxsockets=50
       # Not retried: deploy:ci also applies D1 migrations and triggers and
       # runs the auth smoke checks in one script.
       - name: Mint Clerk smoke tokens and deploy Worker
@@ -393,11 +495,11 @@ jobs:
     if: ${{ always() && contains(needs.*.result, 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: scripts/posthog
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Mark the deploy on PostHog

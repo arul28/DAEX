@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
@@ -90,7 +91,8 @@ function AccountHeader({
 }) {
   const { status } = useAccountStatus();
   const githubConnected = Boolean(githubStatus?.connected);
-  const avatarImage = accountAvatarImage(status, githubStatus?.userLogin ?? null);
+  const streamerMode = useStreamerMode();
+  const avatarImage = streamerMode ? null : accountAvatarImage(status, githubStatus?.userLogin ?? null);
   const ringTint = providerTint(status, githubConnected);
   const [imgBroken, setImgBroken] = useState(false);
   const palette = useProfilePalette(imgBroken ? null : avatarImage, ringTint);
@@ -100,8 +102,8 @@ function AccountHeader({
   // could not be READ is not a sign-out, and must not be summarized as one.
   const sessionState = accountSessionState(status);
   const active = sessionState === "active";
-  const title = active ? status.name || status.email || accountSessionTitle(sessionState) : accountSessionTitle(sessionState);
-  const subtitle = active
+  const title = active && !streamerMode ? status.name || status.email || accountSessionTitle(sessionState) : accountSessionTitle(sessionState);
+  const subtitle = active && !streamerMode
     ? status.name && status.email ? status.email : accountSessionConnectionsSubtitle(sessionState)
     : accountSessionConnectionsSubtitle(sessionState);
 
@@ -144,7 +146,7 @@ function AccountHeader({
             onError={() => setImgBroken(true)}
             className="ade-cx-head-avatar"
           />
-        ) : status.signedIn ? (
+        ) : status.signedIn && !streamerMode ? (
           <span className="ade-cx-head-avatar ade-cx-head-monogram">{accountInitials(status)}</span>
         ) : (
           <UserCircle size={36} weight="regular" />

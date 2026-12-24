@@ -296,5 +296,10 @@ export function useComputerSignIns({
       .map((target) => ask(target)));
   }, [ask]);
 
-  return { available, computers, reads, account, names, refreshing: asking.size > 0, refresh, reach, askAgain };
+  const refreshing = asking.size > 0;
+  // One object while nothing in it changed, so the page's memos and its context hold.
+  return useMemo(
+    () => ({ available, computers, reads, account, names, refreshing, refresh, reach, askAgain }),
+    [available, computers, reads, account, names, refreshing, refresh, reach, askAgain],
+  );
 }

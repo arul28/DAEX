@@ -111,7 +111,7 @@ struct WorkChatLaunchPendingScreen: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 16)
-        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: snapshot.queuedMessages)
+        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: snapshot.queuedMessages.map(\.id))
       }
       // Open at the newest content, as a chat does, and keep it in view while the card grows.
       .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -150,7 +150,6 @@ struct WorkChatLaunchPendingScreen: View {
         itemId: nil,
         attachments: snapshot.prompt.attachments.isEmpty ? nil : snapshot.prompt.attachments
       ),
-      maxUserBubbleWidth: 320,
       onOpenFullOutput: {}
     )
   }
@@ -328,7 +327,6 @@ struct WorkChatLaunchFailedSendView: View {
           itemId: nil,
           attachments: message.attachments
         ),
-        maxUserBubbleWidth: 320,
         onOpenFullOutput: {}
       )
       .opacity(0.7)
@@ -395,7 +393,7 @@ func workChatLaunchGateCanHandOver(launch: ChatLaunchSnapshot?, launchesHydrated
 struct WorkChatLaunchGate<Content: View>: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   let sessionId: String
   var navigationChrome: WorkSessionNavigationChrome = .pushedDetail
   @ViewBuilder let content: (_ phoneHandOver: WorkPhoneLaunchHandOver?) -> Content
@@ -406,6 +404,11 @@ struct WorkChatLaunchGate<Content: View>: View {
   @State private var phoneHandOver: WorkPhoneLaunchHandOver?
 
   var body: some View {
+    page.fills(dismiss)
+  }
+
+  @ViewBuilder
+  private var page: some View {
     if deleted {
       ADEEmptyStateView(
         symbol: "trash",

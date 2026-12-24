@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -30,10 +31,27 @@ import {
   EXPO_DYNAMIC_CONFIG_FILES,
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
+import { isCodesignDetritusError } from "../ios/appleTestRun";
+import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
-import { appRecordChecks, isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
+import {
+  appRecordChecks,
+  isPlaceholderBundleId,
+  type AscAppRecordLookup,
+  type AscSigningAnswer,
+  type AscSigningQuestion,
+} from "../appStoreConnect/ascAppRecordLookup";
 import { appIconCheck, CHECK_ORDER, dryRunPreflightResult, infoPlistCheck, labeled, SKIPPED_DIRS, type PreflightEntry } from "./appleReleasePreflight";
+import {
+  applicationTargets,
+  iosBuildSetting,
+  literalTeamId,
+  readXcodeProject,
+  releaseConfiguration,
+  XCODE_APPLICATION_PRODUCT_TYPE,
+  type XcodeTarget,
+} from "./xcodeProjectFile";
 
 /**
  * Local & peer Mac signed App Store / TestFlight release engine
@@ -61,6 +79,7 @@ export type AppleReleaseRunCommand = (
     stallTimeoutMs?: number;
     logPath?: string;
     signal?: AbortSignal;
+    onTeardownPending?: (done: Promise<void>) => void;
   },
 ) => Promise<{ stdout: string; stderr: string }>;
 
@@ -90,7 +109,7 @@ export type AppleLocalReleaseDeps = {
    * registered and is there an app record for it (`lookupAscAppRecord`).
    * Without it those lines say "not checked", never a pass.
    */
-  lookupAppRecord?: (credential: AppStoreConnectVaultCredential, bundleId: string, signal?: AbortSignal) => Promise<AscAppRecordLookup>;
+  lookupAppRecord?: (credential: AppStoreConnectVaultCredential, bundleId: string, options: { signal?: AbortSignal } & AscSigningQuestion) => Promise<AscAppRecordLookup>;
 };
 
 export type AppleLocalReleaseErrorCode =
@@ -103,6 +122,7 @@ export type AppleLocalReleaseErrorCode =
   | "project_not_found"
   | "several_projects"
   | "needs_bundle_id"
+  | "no_signing_team"
   | "needs_cocoapods"
   | "deps_install_failed"
   | "prebuild_failed"
@@ -132,7 +152,7 @@ export class AppleLocalReleaseError extends Error {
 }
 
 export const APPLE_LOCAL_RELEASE_NOT_MAC_MESSAGE =
-  `Apple local release requires macOS with Xcode. Use \`${BRAND.CLI} apple release --machine "<Mac>"\` to release on a paired Mac, or \`${BRAND.CLI} apple release --machine cloud\` to release on ${BRAND.CLOUD_NAME}.`;
+  `Apple local release requires macOS with Xcode. Use \`${BRAND.CLI} apple release --upload --machine "<Mac>"\` to release on a paired Mac, or \`${BRAND.CLI} apple release --upload --machine cloud\` to release on ${BRAND.CLOUD_NAME}.`;
 
 const NOT_CONNECTED_MESSAGE = [
   "App Store Connect is not connected.",
@@ -354,9 +374,47 @@ export function buildExportOptionsPlist(options: {
   return lines.join("\n");
 }
 
+// Xcode streams the actual cause long before its final failure summary.
+// A plain "CodeSign /path" is a normal build step, not evidence it failed.
+const CODE_SIGN_FAILURE = /\bCodeSign[ \t]+(?:failed|error|denied)\b|(?:^|\s)codesign:[ \t]/i;
+
+async function releaseStageFailure(
+  error: unknown,
+  stage: "archive" | "export",
+  logPath: string,
+  logger: AppleLocalReleaseDeps["logger"],
+): Promise<AppleLocalReleaseError> {
+  const failure = error as { stdout?: unknown; stderr?: unknown };
+  const output = [error instanceof Error ? error.message : String(error), failure?.stderr, failure?.stdout]
+    .filter((value) => typeof value === "string" || Buffer.isBuffer(value)).join("\n");
+  const stream = fs.createReadStream(logPath, { encoding: "utf8" });
+  let diagnostic = "";
+  try {
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (isCodesignDetritusError(line) || /\berror:/i.test(line) || CODE_SIGN_FAILURE.test(line)) {
+        diagnostic = redactAscOutput(line.trim()).slice(0, 800);
+        break;
+      }
+    }
+  } catch (readError) {
+    logger.warn("apple.release.log_read_failed", { stage, logPath, error: redactAscOutput(String(readError)) });
+  } finally {
+    stream.destroy();
+  }
+  const message = diagnoseAppleReleaseError(`${output}\n${diagnostic}`, stage);
+  return new AppleLocalReleaseError(
+    [message, diagnostic && !message.includes(diagnostic) ? diagnostic : "", `Full log: ${logPath}`].filter(Boolean).join("\n"),
+    stage === "archive" ? "archive_failed" : "export_failed",
+  );
+}
+
 /** Detect common Apple archive/signing/upload blockers and return plain-English guidance. */
 export function diagnoseAppleReleaseError(rawOutput: string, stage: "archive" | "export"): string {
   const text = redactAscOutput(rawOutput);
+  if (isCodesignDetritusError(text)) {
+    return "CodeSign rejected Finder information or resource forks in the app. Remove extended attributes from the affected resources or move the project out of cloud storage, then rebuild.";
+  }
   if (/agreement|contract|program license|terms of service|license agreement/i.test(text) && /403|forbidden|accept|expired|account holder|apple developer/i.test(text)) {
     return "Apple Developer Program agreement needs attention. Have the Account Holder sign in to App Store Connect and accept the updated agreement, then retry.";
   }
@@ -377,6 +435,9 @@ export function diagnoseAppleReleaseError(rawOutput: string, stage: "archive" | 
   }
   if (/tool 'xcodebuild' requires Xcode|xcode-select: error|active developer directory.*CommandLineTools/i.test(text)) {
     return "Full Xcode is required to archive iOS apps (Command Line Tools alone is not enough). Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`.";
+  }
+  if (CODE_SIGN_FAILURE.test(text)) {
+    return "CodeSign failed. Check the signing identity, provisioning profile and entitlements for the target in the build log.";
   }
   const tail = text
     .split(/\r?\n/)
@@ -530,29 +591,32 @@ function pickScheme(schemes: readonly string[], containerPath: string): string |
 
 /**
  * Parse target-specific `xcodebuild -showBuildSettings` output and prefer the
- * application `.app` target rather than the first dependency/framework target.
+ * iPhone application target: never a framework or an extension (which Xcode
+ * may print first), and never an App Clip or a watch app while the app is there.
  */
 export function parseApplicationBuildSettings(stdout: string, preferredScheme?: string | null): Record<string, string> {
   const blocks: Array<{ target: string | null; settings: Record<string, string> }> = [];
   let current: { target: string | null; settings: Record<string, string> } = { target: null, settings: {} };
   for (const line of stdout.split(/\r?\n/)) {
-    const header = /^Build settings for action .+ and target (.+):$/.exec(line.trim());
+    // Xcode quotes a target name with a space in it.
+    const header = /^Build settings for action .+ and target "?(.+?)"?:$/.exec(line.trim());
     if (header) {
       if (Object.keys(current.settings).length > 0) blocks.push(current);
       current = { target: header[1]!.trim(), settings: {} };
       continue;
     }
-    const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    // Any case: Xcode's Info.plist settings end in the plist key (`INFOPLIST_KEY_ITSAppUsesNonExemptEncryption`).
+    const match = /^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
     if (match && !(match[1]! in current.settings)) {
       current.settings[match[1]!] = match[2]!.trim();
     }
   }
   if (Object.keys(current.settings).length > 0) blocks.push(current);
   if (blocks.length === 0) return {};
-  const isApp = (b: { settings: Record<string, string> }) =>
-    b.settings.WRAPPER_EXTENSION === "app"
-    || b.settings.PRODUCT_TYPE === "com.apple.product-type.application";
-  const appBlocks = blocks.filter(isApp);
+  const iphoneApps = blocks.filter((b) => b.settings.PRODUCT_TYPE === XCODE_APPLICATION_PRODUCT_TYPE
+    && !/^(?:watch|appletv|xr|macosx)/.test(b.settings.PLATFORM_NAME ?? ""));
+  const appBlocks = iphoneApps.length > 0 ? iphoneApps : blocks.filter((b) =>
+    b.settings.WRAPPER_EXTENSION === "app" || b.settings.PRODUCT_TYPE === XCODE_APPLICATION_PRODUCT_TYPE);
   if (appBlocks.length > 0) {
     if (preferredScheme) {
       const exact = appBlocks.find(
@@ -563,6 +627,45 @@ export function parseApplicationBuildSettings(stdout: string, preferredScheme?: 
     return appBlocks[0]!.settings;
   }
   return blocks[0]!.settings;
+}
+
+/**
+ * `xcodebuild` overrides that rename the app's own target and nothing else.
+ *
+ * A plain `PRODUCT_BUNDLE_IDENTIFIER=…` reaches every target of the build, so
+ * a widget, a clip or a share extension took the app's ID and Apple refused
+ * the app. Here each target looks up a setting named after itself: only the
+ * app's exists, and the others keep the ID they have.
+ */
+export function appBundleIdOverride(appTarget: string, bundleId: string): string[] {
+  return [
+    `DAEX_BUNDLE_ID_${appTarget}=${bundleId}`,
+    "PRODUCT_BUNDLE_IDENTIFIER=$(DAEX_BUNDLE_ID_$(TARGET_NAME):default=$(inherited))",
+  ];
+}
+
+/** Characters that end or split a setting's name on `xcodebuild`'s command line: it then ignores the override. */
+const UNSCOPABLE_TARGET_NAME = /[=[\]]/;
+
+/** The projects a container builds: itself, or those a workspace names and any beside it. */
+function projectsOf(container: XcodeContainer): string[] {
+  if (container.flag === "-project") return [container.path];
+  const dir = path.dirname(container.path);
+  let named: string[] = [];
+  try {
+    const contents = fs.readFileSync(path.join(container.path, "contents.xcworkspacedata"), "utf8");
+    named = [...contents.matchAll(/location\s*=\s*"(?:group|container):([^"]+\.xcodeproj)"/g)].map((match) => path.resolve(dir, match[1]!));
+  } catch {
+    // A workspace with no readable contents still has the projects beside it.
+  }
+  const beside = fs.readdirSync(dir).filter((name) => name.endsWith(".xcodeproj")).map((name) => path.join(dir, name));
+  return [...new Set([...named, ...beside])];
+}
+
+/** The app target as the project file has it, for when `xcodebuild` would not print its settings. */
+function appTargetOnDisk(container: XcodeContainer, scheme: string | null): XcodeTarget | null {
+  const apps = projectsOf(container).flatMap((project) => applicationTargets(readXcodeProject(project) ?? { targets: [], allSettings: [] }));
+  return apps.find((target) => target.name === scheme || target.productName === scheme) ?? (apps.length === 1 ? apps[0]! : null);
 }
 
 /**
@@ -805,10 +908,20 @@ function collectSigningConflictWarnings(appDir: string, root: string): string[] 
   return warnings;
 }
 
+/** Why a release with no Developer Team ID stops, and the one flag that fixes it. */
+function noSigningTeamMessage(projectKind: "expo" | "xcode", apple: AscSigningAnswer["developerTeam"] = null): string {
+  const pass = apple
+    ? `pass --team-id ${apple.id} (${apple.source === "certificate" ? "the team on your Apple certificates" : "your bundle ID's App ID prefix, which is the team ID except on some older accounts"})`
+    : `pass --team-id (\`${BRAND.CLI} apple plan ship\` finds it, or see developer.apple.com › Membership)`;
+  return projectKind === "expo"
+    ? `This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or ${pass}.`
+    : `No Apple team set for signing. Pick one in Xcode (Signing & Capabilities), or ${pass}.`;
+}
+
 async function hasExportComplianceDeclared(
   appDir: string,
   infoPlistRelPath: string | null,
-  containerPath: string | null,
+  sourceRoot: string,
 ): Promise<boolean> {
   const appJson = await readJsonOrNull<{ expo?: { ios?: { infoPlist?: Record<string, unknown>; config?: { usesNonExemptEncryption?: unknown } } } }>(
     path.join(appDir, "app.json"),
@@ -820,8 +933,7 @@ async function hasExportComplianceDeclared(
     return true;
   }
   if (infoPlistRelPath) {
-    const baseDir = containerPath ? path.dirname(containerPath) : appDir;
-    const plistPath = path.isAbsolute(infoPlistRelPath) ? infoPlistRelPath : path.resolve(baseDir, infoPlistRelPath);
+    const plistPath = path.resolve(sourceRoot, infoPlistRelPath);
     const content = await fs.promises.readFile(plistPath, "utf8").catch(() => null);
     if (content && /<key>\s*ITSAppUsesNonExemptEncryption\s*<\/key>/u.test(content)) {
       return true;
@@ -1292,11 +1404,37 @@ async function runAppleLocalReleaseSerialized(
   const bundleId = explicitBundleId ?? settings.PRODUCT_BUNDLE_IDENTIFIER ?? discovered.bundleIdentifier ?? null;
   const version = settings.MARKETING_VERSION ?? null;
   const buildNumber = explicitBuildNumber ?? settings.CURRENT_PROJECT_VERSION ?? null;
-  const teamId = explicitTeamId ?? (settings.DEVELOPMENT_TEAM?.trim() || null);
+  const settingsRead = Object.keys(settings).length > 0;
+  const diskApp = !settingsRead && container ? appTargetOnDisk(container, scheme) : null;
+  const diskTeam = diskApp ? literalTeamId(iosBuildSetting(releaseConfiguration(diskApp)?.settings ?? {}, "DEVELOPMENT_TEAM")) : null;
+  const appJson = projectKind === "expo"
+    ? await readJsonOrNull<{ expo?: { version?: unknown; icon?: unknown; ios?: { buildNumber?: unknown; icon?: unknown; appleTeamId?: unknown } } }>(path.join(appDir, "app.json"))
+    : null;
+  const expoTeam = typeof appJson?.expo?.ios?.appleTeamId === "string" ? appJson.expo.ios.appleTeamId.trim() || null : null;
+  const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || diskTeam || expoTeam;
+  const teamId = explicitTeamId ?? declaredTeam;
+  // Without a team Xcode can't sign: say so now, as the dry run does, not
+  // after the archive has built. Only when Xcode itself named none: if it
+  // would not print its settings, the archive decides.
+  if (!dryRun && !teamId && settingsRead) {
+    throw new AppleLocalReleaseError(noSigningTeamMessage(projectKind), "no_signing_team");
+  }
   const infoPlistFile = settings.INFOPLIST_FILE ?? null;
+  // A relative INFOPLIST_FILE is relative to the app target's SRCROOT (its project's folder), not the workspace.
+  const sourceRoot = settings.SRCROOT?.trim() || settings.PROJECT_DIR?.trim() || (container ? path.dirname(container.path) : appDir);
   // A generated Info.plist declares it in build settings (`INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO`).
   const hasExportCompliance = Boolean(settings.INFOPLIST_KEY_ITSAppUsesNonExemptEncryption?.trim())
-    || await hasExportComplianceDeclared(appDir, infoPlistFile, container?.path ?? null);
+    || await hasExportComplianceDeclared(appDir, infoPlistFile, sourceRoot);
+
+  // `--bundle-id` names the app; its extensions keep their own IDs.
+  const appTarget = settings.TARGET_NAME?.trim() || diskApp?.name || null;
+  const renamesApp = Boolean(explicitBundleId && explicitBundleId !== settings.PRODUCT_BUNDLE_IDENTIFIER);
+  if (renamesApp && container && (!appTarget || UNSCOPABLE_TARGET_NAME.test(appTarget))) {
+    failOrThrow("bundleId", new AppleLocalReleaseError(
+      `${appTarget ? `The app target's name (${appTarget}) has a character Xcode's command line can't take` : "Couldn't tell which target is the app"}, so --bundle-id can't be applied. Set the bundle ID on the app target in Xcode, then release without --bundle-id.`,
+      "invalid_args",
+    ));
+  }
 
   const exportDestination: "upload" | "export" = exportOnly ? "export" : "upload";
 
@@ -1314,7 +1452,7 @@ async function runAppleLocalReleaseSerialized(
     ...(args.clean ? ["clean"] : []),
     "archive",
     ...(teamId ? [`DEVELOPMENT_TEAM=${teamId}`] : []),
-    ...(explicitBundleId ? [`PRODUCT_BUNDLE_IDENTIFIER=${explicitBundleId}`] : []),
+    ...(renamesApp && appTarget ? appBundleIdOverride(appTarget, explicitBundleId!) : []),
     ...(explicitBuildNumber ? [`CURRENT_PROJECT_VERSION=${explicitBuildNumber}`] : []),
   ];
 
@@ -1332,9 +1470,6 @@ async function runAppleLocalReleaseSerialized(
       teamName: credential?.teamName ?? null,
     };
     const generatedByPrebuild = projectKind === "expo" && needsPrebuild;
-    const appJson = projectKind === "expo"
-      ? await readJsonOrNull<{ expo?: { version?: unknown; icon?: unknown; ios?: { buildNumber?: unknown; icon?: unknown; appleTeamId?: unknown } } }>(path.join(appDir, "app.json"))
-      : null;
     if (!checks.some((entry) => entry.id === "scheme")) {
       check(scheme
         ? { id: "scheme", status: "pass", detail: `${scheme} (${configuration}).` }
@@ -1342,6 +1477,8 @@ async function runAppleLocalReleaseSerialized(
           ? { id: "scheme", status: "skip", detail: "Made by expo prebuild during the release." }
           : { id: "scheme", status: "fail", detail: `Could not determine an Xcode scheme for ${container?.path ?? appDir}. Pass --scheme <name>.` });
     }
+    // The team Apple has for this key, asked only when the project names none.
+    let appleAnswer: AscSigningAnswer["developerTeam"] = null;
     if (!checks.some((entry) => entry.id === "bundleId")) {
       if (!bundleId) {
         check({ id: "bundleId", status: generatedByPrebuild ? "skip" : "fail", detail: generatedByPrebuild ? "Set by app.config at prebuild." : "No PRODUCT_BUNDLE_IDENTIFIER found. Set it in Xcode or pass --bundle-id." });
@@ -1354,8 +1491,9 @@ async function runAppleLocalReleaseSerialized(
       } else {
         // Asked of Apple, read-only: a bundle ID or app that isn't there is never a pass.
         const lookup = deps.lookupAppRecord
-          ? await deps.lookupAppRecord(credential, bundleId, deps.signal)
+          ? await deps.lookupAppRecord(credential, bundleId, { signal: deps.signal, developerTeam: !teamId })
           : { state: "unchecked" as const, reason: "this computer can't ask App Store Connect", keyRefused: false };
+        appleAnswer = lookup.state === "unchecked" ? null : lookup.developerTeam ?? null;
         const teamLabel = credential.teamName ? `team ${credential.teamName}` : "the connected team";
         const decided = appRecordChecks(lookup, bundleId, teamLabel);
         const ascIndex = checks.findIndex((entry) => entry.id === "appStoreConnect");
@@ -1372,31 +1510,25 @@ async function runAppleLocalReleaseSerialized(
     check(marketingVersion
       ? { id: "version", status: "pass", detail: `${marketingVersion} (${plannedBuild ?? `build number picked at upload`}).` }
       : { id: "version", status: "warn", detail: "No MARKETING_VERSION (or expo.version) found; Xcode will use its default. Set the version you want testers to see." });
-    const appleTeamId = typeof appJson?.expo?.ios?.appleTeamId === "string" ? appJson.expo.ios.appleTeamId : null;
     const dynamicExpoConfig = generatedByPrebuild && EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
-    const declaredTeam = settings.DEVELOPMENT_TEAM?.trim() || appleTeamId || null;
-    if (!teamId && !appleTeamId && dynamicExpoConfig) {
+    if (!teamId && dynamicExpoConfig) {
       // app.config.* may set the team; only prebuild can say.
       check({ id: "developmentTeam", status: "skip", detail: "Set by app.config at prebuild; pass --team-id to pin it." });
-    } else check(teamId || appleTeamId
-      ? {
-        id: "developmentTeam",
-        status: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam ? "warn" : "pass",
-        detail: explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam
-          ? `--team-id ${explicitTeamId} overrides the project's DEVELOPMENT_TEAM ${declaredTeam}; make sure the App Store Connect key belongs to ${explicitTeamId}.`
-          : `DEVELOPMENT_TEAM ${teamId ?? appleTeamId}.`,
-      }
-      : {
-        id: "developmentTeam",
-        status: "fail",
-        detail: projectKind === "expo"
-          ? "This Expo app doesn't name its Apple team. Add ios.appleTeamId to app.json, or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership)."
-          : "No Apple team set for signing. Pick one in Xcode (Signing & Capabilities), or pass --team-id. Your agent can look the team ID up for you (developer.apple.com › Membership).",
-      });
+    } else {
+      const overridden = Boolean(explicitTeamId && declaredTeam && explicitTeamId !== declaredTeam);
+      check(teamId
+        ? {
+          id: "developmentTeam",
+          status: overridden ? "warn" : "pass",
+          detail: overridden
+            ? `--team-id ${explicitTeamId} overrides the project's DEVELOPMENT_TEAM ${declaredTeam}; make sure the App Store Connect key belongs to ${explicitTeamId}.`
+            : `DEVELOPMENT_TEAM ${teamId}.`,
+        }
+        : { id: "developmentTeam", status: "fail", detail: noSigningTeamMessage(projectKind, appleAnswer) });
+    }
     check(await infoPlistCheck({
       appDir,
-      // A relative INFOPLIST_FILE is relative to the app target's SRCROOT (its project's folder), not the workspace.
-      sourceRoot: settings.SRCROOT?.trim() || settings.PROJECT_DIR?.trim() || (container ? path.dirname(container.path) : appDir),
+      sourceRoot,
       infoPlistFile,
       generated: generatedByPrebuild || settings.GENERATE_INFOPLIST_FILE === "YES",
     }));
@@ -1466,19 +1598,35 @@ async function runAppleLocalReleaseSerialized(
       await fs.promises.writeFile(exportPlistPath, plistContent, { encoding: "utf8", mode: 0o600 });
 
       // 1. Archive
+      const archiveLogPath = path.join(logDir, `release-${runId}-archive.log`);
+      let releaseArchiveGate: (() => void) | null = null;
+      const archiveTeardowns: Promise<void>[] = [];
       try {
+        releaseArchiveGate = await sharedXcodeBuildGate.acquire({
+          kind: "build",
+          label: `release archive ${scheme}`,
+          signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_archive", runId, behind: active.label }),
+        });
         await deps.run("xcodebuild", buildArchiveArgs(archivePath, p8Path), {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: path.join(logDir, `release-${runId}-archive.log`),
+          logPath: archiveLogPath,
           signal: runSignal,
+          onTeardownPending: (done) => {
+            archiveTeardowns.push(done);
+          },
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        const stderr = (error as { stderr?: unknown })?.stderr;
-        const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
-        throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "archive"), "archive_failed");
+        throw await releaseStageFailure(error, "archive", archiveLogPath, deps.logger);
+      } finally {
+        if (releaseArchiveGate) {
+          const release = releaseArchiveGate;
+          if (archiveTeardowns.length > 0) void Promise.all(archiveTeardowns).finally(release);
+          else release();
+        }
       }
 
       assertNotAborted(runSignal);
@@ -1501,19 +1649,35 @@ async function runAppleLocalReleaseSerialized(
         "-authenticationKeyIssuerID", credential.issuerId,
         "-allowProvisioningUpdates",
       ];
+      const exportLogPath = path.join(logDir, `release-${runId}-export.log`);
+      let releaseExportGate: (() => void) | null = null;
+      const exportTeardowns: Promise<void>[] = [];
       try {
+        releaseExportGate = await sharedXcodeBuildGate.acquire({
+          kind: "build",
+          label: `release export ${scheme}`,
+          signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_export", runId, behind: active.label }),
+        });
         await deps.run("xcodebuild", exportArgs, {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: path.join(logDir, `release-${runId}-export.log`),
+          logPath: exportLogPath,
           signal: runSignal,
+          onTeardownPending: (done) => {
+            exportTeardowns.push(done);
+          },
         });
       } catch (error) {
         assertNotAborted(runSignal);
-        const stderr = (error as { stderr?: unknown })?.stderr;
-        const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
-        throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "export"), "export_failed");
+        throw await releaseStageFailure(error, "export", exportLogPath, deps.logger);
+      } finally {
+        if (releaseExportGate) {
+          const release = releaseExportGate;
+          if (exportTeardowns.length > 0) void Promise.all(exportTeardowns).finally(release);
+          else release();
+        }
       }
 
       if (exportOnly && exportOutputDir) {
@@ -1543,7 +1707,7 @@ async function runAppleLocalReleaseSerialized(
   if (exportOnly) {
     nextSteps.push(
       `Signed IPA exported to ${exportedIpaPath} without uploading.`,
-      `Upload when ready with \`${BRAND.CLI} asc builds upload --ipa "${exportedIpaPath}"\` or re-run \`${BRAND.CLI} apple release\` without --export-only.`,
+      `Upload when ready with \`${BRAND.CLI} asc builds upload --ipa "${exportedIpaPath}"\` or re-run \`${BRAND.CLI} apple release --upload\`.`,
     );
   } else {
     nextSteps.push(

@@ -1,43 +1,64 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   LaneTemplate,
   LaneEnvInitConfig,
 } from "../../../shared/types";
 
 import type { Logger } from "../logging/logger";
-import type { createProjectConfigService } from "../config/projectConfigService";
+import { LANE_SETUP_PLATFORM_FIELDS } from "../../../shared/laneSetupPlatform";
+import { hasUnreadable, readableLaneTemplate, runnableLaneTemplate } from "../../../shared/readableLaneTemplate";
 import { restoreHiddenLaneTemplateSecrets } from "./laneTemplateSecrets";
 import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
+
+const isText = (value: unknown): boolean => typeof value === "string";
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const listOf = (item: (value: unknown) => boolean) => (value: unknown): boolean => Array.isArray(value) && value.every(item);
+/** An object whose named fields, when set, each pass their check. */
+const objectWith = (fields: Record<string, (value: unknown) => boolean>, required: readonly string[] = []) => (value: unknown): boolean =>
+  isObject(value) && Object.entries(fields).every(([field, ok]) => (value[field] == null ? !required.includes(field) : ok(value[field])));
+const commandLists = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.commandsKey, listOf(isText)]));
+const scriptPaths = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map((field) => [field.scriptKey, isText]));
+const stepFields = { ...commandLists, id: isText, label: isText, group: isText, phase: (value: unknown) => value === "blocking" || value === "background", timeoutMs: Number.isFinite };
+const fromTo = listOf(objectWith({ source: isText, dest: isText }, ["source", "dest"]));
+
+/** The right form of each field: one written another way would be saved, and then run nothing or break the lane's setup. */
+const TEMPLATE_FORMS: Record<string, { ok: (value: unknown) => boolean; form: string }> = {
+  name: { ok: isText, form: '"Web"' },
+  envFiles: { ok: fromTo, form: '[{ "source": ".env.example", "dest": ".env" }]' },
+  docker: { ok: objectWith({ composePath: isText, services: listOf(isText), projectPrefix: isText }), form: '{ "composePath": "docker-compose.yml", "services": ["db"] }' },
+  dependencies: { ok: listOf(objectWith({ command: listOf(isText), cwd: isText }, ["command"])), form: '[{ "command": ["npm", "install"], "cwd": "apps/web" }]' },
+  mountPoints: { ok: fromTo, form: '[{ "source": "agent-profiles/default.json", "dest": "profile.json" }]' },
+  copyPaths: { ok: listOf(objectWith({ source: isText, dest: isText }, ["source"])), form: '[{ "source": ".vscode/settings.json" }]' },
+  portRange: { ok: objectWith({ start: Number.isFinite, end: Number.isFinite }, ["start", "end"]), form: '{ "start": 3000, "end": 3099 }' },
+  envVars: { ok: (value) => isObject(value) && Object.values(value).every(isText), form: '{ "NODE_ENV": "development" }' },
+  setupScript: { ok: objectWith({ ...commandLists, ...scriptPaths, steps: listOf(objectWith(stepFields)) }), form: '{ "commands": ["npm install"] }' },
+};
+
+/** `before`: the saved template. A field that is as it was saved is not refused, so an old template can still be edited. */
+function assertTemplateForm(template: LaneTemplate, before: LaneTemplate | null): void {
+  if (!isObject(template) || !isText(template.id) || !template.id.trim()) throw new Error('A lane template needs an "id", such as "web".');
+  for (const [field, { ok, form }] of Object.entries(TEMPLATE_FORMS)) {
+    const value = (template as Record<string, unknown>)[field];
+    if (value != null && !ok(value) && !isDeepStrictEqual(value, (before as Record<string, unknown> | null)?.[field])) throw new Error(`The lane template wasn't saved: "${field}" has the wrong form. Write it like this: ${form}`);
+  }
+}
 
 /**
  * Lane templates and the default one.
  *
  * A project's own templates and its default template live in the project's
  * new-lane settings (account settings for the repository when the host has
- * them), so they follow the user to every computer. Templates committed in the
- * shared `.ade/ade.yaml` still appear for everyone.
+ * them), so they follow the user to every computer.
  */
 export function createLaneTemplateService({
-  projectConfigService,
   logger,
   newLaneSettings,
 }: {
-  projectConfigService: ReturnType<typeof createProjectConfigService>;
   logger: Logger;
   newLaneSettings: NewLaneSettingsStore;
 }) {
 
-  /** Templates from the shared `.ade/ade.yaml`, which no account copy replaces. */
-  function sharedTemplates(): LaneTemplate[] {
-    const snapshot = projectConfigService.get();
-    const localIds = new Set((snapshot.local.laneTemplates ?? []).map((template) => template.id));
-    return (snapshot.effective.laneTemplates ?? []).filter((template) => !localIds.has(template.id));
-  }
-
-  function listTemplates(): LaneTemplate[] {
-    const own = newLaneSettings.getTemplates();
-    const ownIds = new Set(own.map((template) => template.id));
-    return [...sharedTemplates().filter((template) => !ownIds.has(template.id)), ...own];
-  }
+  const listTemplates = (): LaneTemplate[] => newLaneSettings.getTemplates();
 
   function getTemplate(templateId: string): LaneTemplate | null {
     const templates = listTemplates();
@@ -57,22 +78,22 @@ export function createLaneTemplateService({
     logger.info("lane_template.default_set", { templateId });
   }
 
+  /** An old template can hold any form: a lane reads it as Settings shows it. */
   function resolveTemplateAsEnvInit(template: LaneTemplate): LaneEnvInitConfig {
-    return {
-      envFiles: template.envFiles,
-      docker: template.docker,
-      dependencies: template.dependencies,
-      mountPoints: template.mountPoints,
-      copyPaths: template.copyPaths,
-      // Carried into env init so the configured setup script actually runs;
-      // `laneEnvironmentService` executes it as the final step.
-      setupScript: template.setupScript,
-    };
+    const { envFiles, docker, dependencies, mountPoints, copyPaths, setupScript } = runnableLaneTemplate(template).template;
+    const unreadable = Object.entries(readableLaneTemplate(template)).flatMap(([field, value]) => (hasUnreadable(value) ? [field] : []));
+    if (unreadable.length) logger.warn("lane_template.unreadable", { templateId: template.id, fields: unreadable });
+    // `setupScript` is carried into env init so the configured setup script
+    // actually runs; `laneEnvironmentService` executes it as the final step.
+    return { envFiles, docker, dependencies, mountPoints, copyPaths, setupScript };
   }
 
   function saveTemplate(template: LaneTemplate): void {
+    const before = getTemplate(template.id);
+    const restored = restoreHiddenLaneTemplateSecrets(template, before);
+    assertTemplateForm(restored, before);
     const own = newLaneSettings.getTemplates().filter((entry) => entry.id !== template.id);
-    newLaneSettings.setTemplates([...own, restoreHiddenLaneTemplateSecrets(template, getTemplate(template.id))]);
+    newLaneSettings.setTemplates([...own, restored]);
     logger.info("lane_template.saved", { templateId: template.id });
   }
 

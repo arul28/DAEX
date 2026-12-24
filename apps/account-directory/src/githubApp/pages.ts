@@ -33,6 +33,9 @@ function page(document: string, status: number, csp: string = PAGE_CSP): Respons
   });
 }
 
+/** Which sign-in a page is about: the DAEX GitHub App, or DAEX Upstream's own (`GithubSignInApp`). */
+type PageUse = "app" | "upstream";
+
 const GITHUB_LABEL = "GitHub account";
 const ADE_LABEL = "DAEX account";
 
@@ -50,6 +53,7 @@ export function confirmPage(input: {
   identity: PageIdentity;
   replacedLogin: string | null;
   action: string;
+  use: PageUse;
   signInId: string;
   confirm: string;
   returnTarget: string | null;
@@ -63,7 +67,7 @@ export function confirmPage(input: {
   const approval = input.approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const formAction = ["'self'", input.returnTarget].filter(Boolean).join(" ");
   const document = brandDocument({
-    title: "Connect GitHub to DAEX?",
+    title: input.use === "upstream" ? "Connect GitHub to DAEX Upstream?" : "Connect GitHub to DAEX?",
     // Without a verified email the page cannot name the ADE account, so it
     // sends the person to ADE to check which account is signed in.
     card: `<p class="sub">${identity.adeAccount
@@ -95,14 +99,17 @@ const APPROVAL_PENDING_NOTE = "Your organization's owners need to approve DAEX f
 const REQUEST_SENT_NOTE = "Your organization's owners need to approve DAEX for GitHub. Nothing is connected yet: once they approve, connect GitHub again in DAEX.";
 
 /** Desktop and CLI: the grant is saved. `replacedLogin`: the account was connected to another GitHub user before. */
-export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false): Response {
+export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false, use: PageUse = "app"): Response {
+  const disconnect = use === "upstream" ? "disconnect GitHub on any Upstream issue in DAEX" : "disconnect GitHub in DAEX Settings";
   const replaced = replacedLogin && replacedLogin.toLowerCase() !== identity.githubLogin.toLowerCase()
-    ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, disconnect GitHub in DAEX Settings and connect again.</p>`
+    ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, ${disconnect} and connect again.</p>`
     : "";
   const approval = approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const document = brandDocument({
     title: "GitHub is connected",
-    card: `<p class="sub">DAEX can use GitHub for you on every device where you use this DAEX account.</p>
+    card: `<p class="sub">${use === "upstream"
+      ? "Your agent can now open Upstream pull requests from your GitHub account."
+      : "DAEX can use GitHub for you on every device where you use this DAEX account."}</p>
 ${identityChain({
     github: { label: GITHUB_LABEL, value: `@${identity.githubLogin}` },
     ade: { label: ADE_LABEL, value: identity.adeAccount ?? "Your DAEX account", dim: !identity.adeAccount },
@@ -110,7 +117,7 @@ ${identityChain({
   })}
 ${replaced}
 ${approval}
-<p class="stop"><strong>Not you?</strong> Disconnect GitHub in DAEX Settings.</p>`,
+<p class="stop"><strong>Not you?</strong> ${disconnect[0]!.toUpperCase()}${disconnect.slice(1)}.</p>`,
     foot: "You can close this page and go back to DAEX.",
   });
   return page(document, 200);
@@ -194,6 +201,27 @@ ${copy.connectionKnown === false ? "" : identityChain({
     foot: "You can close this page.",
   });
   return page(document, copy.status);
+}
+
+/**
+ * GitHub limits how often DAEX's server may finish a sign-in, and refused this
+ * one for now. Its code still works, and so does this page's own address: the
+ * button's empty `href` loads it again, so the page holds neither the code nor
+ * the state. Every client kind sees it, since nothing has ended yet.
+ */
+export function githubBusyRetryPage(retryAfterSec: number): Response {
+  const wait = retryAfterSec < 60
+    ? `${retryAfterSec} ${retryAfterSec === 1 ? "second" : "seconds"}`
+    : `${Math.ceil(retryAfterSec / 60)} ${retryAfterSec <= 60 ? "minute" : "minutes"}`;
+  const document = brandDocument({
+    title: "GitHub is temporarily busy",
+    card: `<p class="sub">Your GitHub sign-in is not finished yet. Try again in ${wait}.</p>
+<a class="primary" href="">Try again</a>`,
+    foot: "Keep this page open. This sign-in works for 10 minutes.",
+  });
+  const response = page(document, 503);
+  response.headers.set("retry-after", String(retryAfterSec));
+  return response;
 }
 
 /**

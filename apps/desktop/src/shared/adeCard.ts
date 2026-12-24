@@ -26,6 +26,7 @@
  */
 
 import { buildDeeplink, type DeeplinkTarget } from "./deeplinks";
+import type { DevicePickKind, DevicePickScope } from "./devicePicks";
 import type { AppNavigationTarget } from "./types/core";
 import type { ToolHoldEndedBy, ToolHoldKind, ToolHoldOrigin, ToolHoldPhase } from "./types/toolHolds";
 
@@ -72,6 +73,8 @@ export type AdeCardVariant =
    * `fallbackText`. See {@link AdeCardPhoneLink}.
    */
   | "apple_phone_link"
+  /** Where one kind of device work runs in this chat, with Change (`./devicePicks.ts`). */
+  | "device_pick"
   | (string & {});
 
 /** Semantic row glyph. Surfaces map these to their own icon vocabulary. */
@@ -164,23 +167,48 @@ export type AdeCardPayload = {
   toolHold?: AdeCardToolHold | null;
   /** On `apple_phone_link`: what the phone opens. */
   phoneLink?: AdeCardPhoneLink | null;
+  /** On `device_pick`: the place the work runs, and whose pick it is. */
+  devicePick?: AdeCardDevicePick | null;
+};
+
+/** A `device_pick` line's place. */
+export type AdeCardDevicePick = {
+  kind: DevicePickKind;
+  place: string;
+  label: string;
+  /** A computer's account key and system, for its icon. */
+  machineKey?: string | null;
+  platform?: string | null;
+  /** Null: nobody picked, DAEX ran it on the one obvious place. */
+  scope: DevicePickScope | null;
+  /** Its price in words, for a paid place. */
+  price?: string | null;
+  /** "Use next time": where what starts next runs, while this chat stays where it is. */
+  next?: { label: string; scope: DevicePickScope } | null;
+  /** The work moved on since: a newer line says where it runs now, and this one has no Change. */
+  past?: boolean;
 };
 
 /**
  * What an `apple_phone_link` card opens on the phone. An install link carries
- * its https URL (Safari). An Expo Go preview never does: its link carries its
+ * its https URL (Safari). A simulator card opens the chat's live simulator. An Expo Go preview never does: its link carries its
  * own access token, so the phone fetches it for `laneId` with the
  * controller-only `apple.previewLink`, as the lane's mobile tools do.
  */
 export type AdeCardPhoneLink =
-  | { kind: "install_link"; url: string; expiresAt?: string | null }
+  | { kind: "install_link"; url: string; expiresAt?: string | null; version?: string | null }
   | {
     kind: "expo_go";
     laneId: string;
     expiresAt?: string | null;
     /** The sync device id of the computer running the preview: the phone asks it (`machine:<id>`), not the chat's computer. */
     machineDeviceId?: string | null;
-  };
+  }
+  /**
+   * The app runs on the lane's simulator: the phone opens the chat's live
+   * simulator tool (stream and touch), nothing installs. No expiry.
+   */
+  | { kind: "simulator"; laneId: string };
 
 /** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
 export type AdeCardToolHold = {
@@ -223,6 +251,7 @@ export const KNOWN_ADE_CARD_VARIANTS: readonly AdeCardVariant[] = [
   "cloud_disk_limit",
   "cloud_lane_action",
   "tool_handoff",
+  "device_pick",
 ];
 
 export function isKnownAdeCardVariant(variant: string | null | undefined): boolean {

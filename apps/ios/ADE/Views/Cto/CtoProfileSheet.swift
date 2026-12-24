@@ -167,9 +167,6 @@ struct CtoRoutineRow: View {
     .padding(.vertical, 10)
     .frame(minHeight: 56)
     .opacity(pending ? 1 : 0.6)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
     .contentShape(Rectangle())
     .adeContextMenu {
       if pending, canRunNow {
@@ -179,7 +176,7 @@ struct CtoRoutineRow: View {
         Button(role: .destructive) { confirmingCancel = true } label: { Label("Cancel routine", systemImage: "trash") }
       }
     }
-    .confirmationDialog("Cancel “\(title)”?", isPresented: $confirmingCancel, titleVisibility: .visible) {
+    .alert("Cancel “\(title)”?", isPresented: $confirmingCancel) {
       Button("Cancel routine", role: .destructive) { actions.cancel() }
       Button("Keep it", role: .cancel) {}
     } message: {
@@ -208,6 +205,9 @@ struct CtoRoutineRow: View {
             .transition(.scale.combined(with: .opacity))
         }
       }
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
       .accessibilityHidden(true)
   }
 

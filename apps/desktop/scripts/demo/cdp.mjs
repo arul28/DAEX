@@ -3,8 +3,8 @@
  * headless Chrome, open one page, send commands, and drive real input (the
  * pointer and the keyboard), so the app reacts exactly as it does to a person.
  */
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,31 @@ function resolveChrome() {
 
 export const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function killBrowserTreeSync(child, signal = "SIGTERM") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    if (typeof pid === "number" && pid > 0) {
+      try {
+        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      } catch {
+        // fall through to direct kill
+      }
+    }
+    try { child.kill(signal); } catch {}
+    return;
+  }
+  if (typeof pid === "number" && Number.isInteger(pid) && pid >= 2) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Group may already be gone; fall through to direct kill.
+    }
+  }
+  try { child.kill(signal); } catch {}
+}
+
 export async function launchChrome({ width, height }) {
   const chromePath = resolveChrome();
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), "ade-film-chrome-"));
@@ -47,12 +72,64 @@ export async function launchChrome({ width, height }) {
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  ], {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+
+  let closed = false;
+  const emergencyCleanup = () => {
+    if (closed) return;
+    closed = true;
+    killBrowserTreeSync(child, "SIGKILL");
+    try { rmSync(profile, { recursive: true, force: true }); } catch {}
+  };
+  const onSignal = (signal) => {
+    emergencyCleanup();
+    process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129);
+  };
+  const signals = process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const sig of signals) process.once(sig, onSignal);
+  process.once("exit", emergencyCleanup);
+  const detachHandlers = () => {
+    for (const sig of signals) process.removeListener(sig, onSignal);
+    process.removeListener("exit", emergencyCleanup);
+  };
+
+  const stopChildAndClean = async (client) => {
+    if (closed) return;
+    closed = true;
+    detachHandlers();
+    if (client) {
+      try {
+        await Promise.race([client.send("Browser.close"), wait(1_500)]);
+      } catch {
+        // Fall through to process-group termination below.
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      killBrowserTreeSync(child, "SIGTERM");
+      await Promise.race([
+        new Promise((resolve) => child.once("exit", resolve)),
+        wait(2_000),
+      ]);
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      killBrowserTreeSync(child, "SIGKILL");
+      await Promise.race([
+        new Promise((resolve) => child.once("exit", resolve)),
+        wait(1_000),
+      ]);
+    }
+    await fs.rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  };
+
   try {
     const port = await new Promise((resolve, reject) => {
       let buffer = "";
       const timer = setTimeout(() => {
-        child.kill("SIGTERM");
+        killBrowserTreeSync(child, "SIGKILL");
         reject(new Error("Chrome did not start"));
       }, 15_000);
       child.stderr.on("data", (chunk) => {
@@ -77,18 +154,10 @@ export async function launchChrome({ width, height }) {
     const client = await connect(page.webSocketDebuggerUrl);
     return {
       client,
-      async close() {
-        try {
-          await client.send("Browser.close");
-        } catch {
-          child.kill("SIGTERM");
-        }
-        await fs.rm(profile, { recursive: true, force: true }).catch(() => {});
-      },
+      close: () => stopChildAndClean(client),
     };
   } catch (error) {
-    if (child.exitCode === null) child.kill("SIGTERM");
-    await fs.rm(profile, { recursive: true, force: true }).catch(() => {});
+    await stopChildAndClean(null);
     throw error;
   }
 }

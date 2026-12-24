@@ -54,7 +54,8 @@ changing it.
 | `apps/ade-cli/src/terminalInputEscapes.ts` | The escapes `daex terminal write --data` decodes (`\r`, `\xNN`); `--raw` skips them, `--submit` presses Enter as its own key. |
 | `main/utils/terminalPreview.ts` | The one-line preview: a column-cursor model over cells, not an ANSI stripper. |
 | `sessions/sessionService.ts` | `terminal_sessions` CRUD, resume metadata, reconcile, stranded-row close, settle/snooze/attention/failure marks, `reopen` and stale-detach repair. |
-| `sessions/chatSessionProjection.ts` | Projects chat summaries onto session rows for every list/detail read; hydration failure reads quiet. |
+| `shared/sessionPagination.ts` (re-exported at `sessions/sessionPagination.ts`) | Shared `limit`/`settledLimit` page bounds, settled-recency comparators, and `settledBefore` keyset cursor helpers for `sessionService.ts`, `chatSessionProjection.ts`, and Work list pagination. |
+| `sessions/chatSessionProjection.ts` | Projects chat summaries onto session rows for every list/detail read, rescues truncated same-lane subagent parents within page bounds, and reads quiet on hydration failure. |
 | `sessions/sessionToolUseRecord.ts` | The per-session "tool in use" record behind `TerminalSessionSummary.toolUse` ([Tool-use marks](./ui-surfaces.md#tool-use-marks)). |
 | `sessions/settleLifecycleWriter.ts` | The one writer of the settle tuple ([design §3a, §6d](./settle-teardown-design.md)). |
 | `sessions/settleTerminalSession.ts`, `settleTurnCheck.ts`, `settleWiring.ts` | The settle transaction, its turn check and host wiring. |
@@ -81,7 +82,7 @@ Shared and renderer:
 | `apps/desktop/src/shared/sessionStatusPresentation.ts` | Label, glyph and tone per phase; stall and wake deadlines. |
 | `apps/desktop/src/shared/sessionActivity.ts` | The activity vocabulary. |
 | `apps/desktop/src/shared/sessionToolUse.ts`, `components/terminals/SessionToolUseMarks.tsx` | The tool-use mark type, its liveness rule, and the one component the row and both headers draw. |
-| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`. |
+| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`, and `isLiveChatToolType` for a chat with an agent behind it. |
 | `apps/desktop/src/shared/types/sync.ts` | Terminal stream envelopes (`terminal_subscribe` … `terminal_resize`). |
 | `renderer/lib/sessionSnooze.ts`, `components/terminals/sessionLifecycleActions.ts` | Snooze presets and the one place for snooze/wake/override writes. |
 | `renderer/lib/sessionLifecycleOverlay.ts` | The optimistic overlay for settle, un-settle, snooze, wake, keep-active and the woke clear, shared by the desktop and the web client, plus its patch builders. A second action on a row layers over the first; a failed write drops only its own layer. |
@@ -103,7 +104,7 @@ Renderer and iOS files: [ui-surfaces.md](./ui-surfaces.md#source-file-map).
 - **Never stamp `provider_structured` without an item id**, or the row says Needs you with no card to answer. `chatSessionProjection` stamps it only when it can name the card.
 - **Settling a card is not the whole answer.** `respondToInput` clears the turn-start markers once, after delivery succeeds; paths that empty a provider's pending map emit a `pending_input_resolved` receipt per item.
 - **Process exit is not settlement.** Exit 0 stays `ended`.
-- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
+- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`; its `AccountSessionEdits` shows the names, pins, snoozes and settles the account took while the open cloud computer slept, also without writing the replica); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
 - **Lifecycle clicks paint first, and only Work readers see it.** `useWorkSessions`, `useCrossMachineLaneUnion`, `TerminalsPage` and `useSessionLifecycleSnapshot` decorate rows; `useRetainedCrossMachineSlices` stays raw so the chat and PR panes do not re-render. A patch retires when the host row agrees (never while an older write on the row still runs), on a failed or no-op write, or at 20 s. A write that a later action on the same settle or snooze state replaced fails quietly (`SupersededLifecycleWriteError`).
 - **Settlement is not a pending-input response.** Keep dismissal and settle inside `settleTerminalSession`; raw native CLI prompts are not dismissible.
 - **Persisted chat `running` is not UI running.** Route list/detail reads through `chatSessionProjection.ts`.
@@ -123,7 +124,9 @@ A session is a `terminal_sessions` row. Tool types
 (`TerminalToolType`, `shared/types/sessions.ts`): `shell`; tracked agent CLIs
 (`claude`, `codex`, `cursor-cli`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
 `kimi`, `grok`, `copilot`, `devin`, `antigravity`); chats (`<provider>-chat`,
-except Cursor's chat, which is `cursor`); and `aider`, `continue`, `other`.
+except Cursor's chat, which is `cursor`); `t3-chat`, a read-only copy of a T3
+Code chat with no agent behind it
+([import](../onboarding-and-settings/first-run.md#import-from-t3-code)); and `aider`, `continue`, `other`.
 
 Process status: `running` → `completed` | `failed` | `disposed` | `detached`.
 `detached` keeps the row and transcript but the PTY is unreachable from this
@@ -287,6 +290,17 @@ The URL and password change per server start and are never persisted.
 `config-toml` means "use your own OpenCode configuration": DAEX sets no agent
 or permission policy.
 
+## Showing and closing a terminal
+
+Use `daex terminal show` to open the Work terminal pane. To select one of the
+chat's tabs, use `daex terminal show <id>` or `daex ui show terminal --terminal <id>`.
+The desktop checks ownership on the chat's machine before selecting a tab.
+A hidden pane can return `held` until the person opens the chat.
+
+`daex terminal stop <id>` sends SIGTERM and `daex terminal kill <id>` sends
+SIGKILL. `daex terminal dispose <id>` (also `close`) releases the PTY.
+Use `--machine <name> --project <project>` to target a specific remote checkout.
+
 ## Terminal watch (`daex terminal watch`)
 
 A chat can be woken when a terminal prints something new instead of polling.
@@ -316,8 +330,8 @@ text. It is a DOM layer, never input. See
 that have ended, are not archived, and nobody typed into. One replaced by a
 relaunch goes at once; exit 0 or a DAEX stop waits 10 minutes; a crash waits
 until the chat settles. Deletion, not archive, because hidden rows still fill
-a `session.list` page (the cross-machine read uses `limit: 200`,
-`settledLimit: 40`).
+the first `session.list` page (the cross-machine read uses `limit: 200`,
+`settledLimit: 60`).
 
 - **Relaunch reuses the shell** when the same chat launches again on the lane: it waits up to 5 s for the old process, checks eligibility (`canRelaunchIn`), and runs the new process in that row (`freshRun`) with a fresh transcript. `daex app-control launch --new-shell` opts out.
 - **Typing makes a shell the person's** (`terminal.write { fromUser }` from a user client); it is never deleted or reused. The RPC server strips `fromUser` from non-user callers.

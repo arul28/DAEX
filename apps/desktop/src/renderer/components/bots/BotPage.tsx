@@ -3,11 +3,16 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
 import type { AgentChatSessionSummary, ChatSurfacePresentation } from "../../../shared/types";
+import type { AdeAccountMachine } from "../../../shared/types/account";
 import { botActivityLine, markBotRead, refreshBots, useBot, useBotSendQueued, useBotsLoad } from "../../state/botsStore";
 import { AgentChatPane } from "../chat/AgentChatPane";
 import type { ChatPaneScope } from "../chat/agentChatApi";
+import { providerSettingsEntryId } from "../chat/ProviderSignInCard";
+import { adeCloudSettingsSearch } from "../settings/SettingsMachineScope";
 import { Dialog } from "../ui/dialog";
 import { CtoStateCard } from "../cto/CtoPage";
 import { CtoGreeting } from "../cto/CtoGreeting";
@@ -19,45 +24,71 @@ import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
-import { useBotHomeProjectPin } from "./useBotHomeProjectPin";
-import { useBotHome, type BotHomeView } from "./botHome";
+import { useBotHomeProjectPin, useBotsScopePin } from "./useBotHomeProjectPin";
+import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
+import { BotMoveSheet } from "./BotComputerPanel";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
+import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
-import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
+import { useBotCloudLaunch } from "./useBotCloudLaunch";
+import { ScoutCloudHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
+import { showCallNotStarted } from "../app/callLinkNotice";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
 import { rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { ToolHoldPinContext } from "../terminals/toolHoldUi";
-import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
+import { ScoutStartContext } from "../chat/cto/scoutStart";
+import { useWorkToolShowHandler, useWorkToolShowRequestListener } from "../../lib/workToolShowRequests";
+import { isActiveBindingPin } from "../../lib/chatMachineRouting";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { useAccountMachines } from "../../lib/account";
+import { connectMachine } from "../../lib/machineConnect";
+import { ipcErrorMessage } from "../../lib/format";
+import { navigateToAppTarget } from "../../lib/openExternal";
+import { sessionToolUseKey } from "../../../shared/sessionToolUse";
+import { useAppStore } from "../../state/appStore";
 import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import { ChatHostContext, usePopoutFrame } from "../popout/popoutChats";
 import { PopoutHeader } from "../popout/PopoutHeader";
 import { ScoutHeaderControls, ScoutScreenPill, useScoutBar, useScoutWindow, type ScoutWindow } from "../popout/ScoutWindowControls";
 import "../cto/ctoPage.css";
 
-/** What a scout's Computer tab shows when a card's Take over asks for it. */
-const BOT_SHOW_SURFACES: readonly WorkToolShowSurface[] = ["browser", "apple", "android", "mac-desktop"];
+/** The tab of a scout's panel that a card's Take over or `daex ui show` opens, by the tool it asks for. */
+const BOT_SHOW_TOOLS: Partial<Record<WorkToolShowSurface, string>> = {
+  browser: "browser",
+  "mac-desktop": "screen",
+  apple: sessionToolUseKey({ tool: "ios-simulator" }),
+  android: sessionToolUseKey({ tool: "android-emulator" }),
+};
+const BOT_SHOW_SURFACES = Object.keys(BOT_SHOW_TOOLS) as WorkToolShowSurface[];
 
 /**
  * One scout's page: the CTO's calm chat, kept exactly as quiet, with a header
  * pill (its live avatar, name and one status phrase) and a side panel
- * (Activity, Apps, Memory, Computer). Settings take the chat's place.
+ * (Activity, Apps, Memory, and its Browser and Screen). Settings take the chat's place.
  *
  * Every call goes to the scout's home (`useBotHome`), never to the project
  * tab's machine: the chat pane gets a `bot` scope whose API is bound to that
  * home, and the CTO components get the home's bridge.
  * - A DAEX Cloud home that is not connected rests: its chat is read from the
- *   account's saved copy and a send queues and shows as on its way. Nothing
- *   on the page says asleep or offline, and opening it wakes nothing.
- * - An own computer that cannot be reached: "Machine offline", and nothing
+ *   account's saved copy and a send queues, waits and shows as in any cloud
+ *   chat. Opening the page wakes nothing. The header has the same pill for
+ *   the computer as a cloud chat (`ScoutCloudHeaderButton`).
+ * - An own computer that is on but not connected here: "Not connected", with
+ *   Connect. One that cannot be reached: "Machine offline", and nothing
  *   is called until it is back.
  */
 
 const PANEL_OPEN_KEY = "ade.bots.panelOpen.v1";
-const MAX_WAKE_RETRIES = 3;
+/** At most one quick retry for fast transient startup races; timeouts and expected refusals surface immediately. */
+const MAX_WAKE_RETRIES = 1;
+/** How long a call link waits on this page for the home to connect and the chat to open. The page says it waits. */
+const CALL_WAIT_MS = 60_000;
 
 function readPanelOpen(): boolean {
   try {
@@ -164,6 +195,36 @@ export function BotPage({
     void refreshBots();
   }, [botId]);
 
+  // A call link (`?call=1`). It leaves the address at once, so no reload or
+  // way back here can call again, and waits for a chat that can take it.
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [callAskedAt, setCallAskedAt] = useState<number | null>(null);
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("call") !== "1") return;
+    setCallAskedAt(Date.now());
+    params.delete("call");
+    const nextSearch = params.toString();
+    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, { replace: true });
+  }, [location.hash, location.pathname, location.search, navigate]);
+  const found = bot != null;
+  useEffect(() => {
+    if (callAskedAt == null) return undefined;
+    const timer = setTimeout(() => {
+      setCallAskedAt(null);
+      // With no scout here the page says why already.
+      if (found) showCallNotStarted("slow");
+    }, callAskedAt + CALL_WAIT_MS - Date.now());
+    return () => clearTimeout(timer);
+  }, [callAskedAt, found]);
+  const onCallReady = useCallback(() => {
+    // The timer stands still while the computer sleeps; the clock does not.
+    if (callAskedAt != null && Date.now() - callAskedAt <= CALL_WAIT_MS) requestPendingVoiceCall({ kind: "bot", botId });
+    else showCallNotStarted("slow");
+    setCallAskedAt(null);
+  }, [botId, callAskedAt]);
+
   if (!bot) {
     return (
       <div className="ade-cto-page" data-testid="bot-page-missing">
@@ -184,7 +245,17 @@ export function BotPage({
       </div>
     );
   }
-  return <BotPageBody bot={bot} settings={settings} section={section} born={born} onBornShown={onBornShown} />;
+  return (
+    <BotPageBody
+      bot={bot}
+      settings={settings}
+      section={section}
+      born={born}
+      onBornShown={onBornShown}
+      callWaiting={callAskedAt != null}
+      onCallReady={onCallReady}
+    />
+  );
 }
 
 function BotPageBody({
@@ -193,16 +264,23 @@ function BotPageBody({
   section,
   born,
   onBornShown,
+  callWaiting,
+  onCallReady,
 }: {
   bot: BotSummary;
   settings: boolean;
   section: string | null;
   born: boolean;
   onBornShown?: () => void;
+  /** A call link waits for this page's chat. */
+  callWaiting: boolean;
+  /** The chat is on screen: its composer takes the call from here. */
+  onCallReady: () => void;
 }) {
   const navigate = useNavigate();
   const botId = bot.id;
   const home = useBotHome(bot);
+  const signedOutId = useBotSignedOutComputer(home);
   const statusSessionId = bot.status?.sessionId ?? null;
 
   // Opening the scout reads its replies, and so does every reply while it is open.
@@ -231,6 +309,9 @@ function BotPageBody({
   // A project's CTO scout: its project runtime on the home pushes its chat's events.
   const projectPin = useBotHomeProjectPin(bot, home);
   const projectPinKey = projectPin?.key ?? null;
+  // The runtime on the home that runs its chat: that project's, or the home's scouts space.
+  const scopePin = useBotsScopePin(home, projectPin == null);
+  const chatPin = home.live ? projectPin ?? scopePin : null;
   // The home's answer that opens the chat. It runs behind the chat on screen; a send waits for it.
   const openingRef = useRef<Promise<void> | null>(null);
   const agentChat = useMemo(
@@ -252,6 +333,7 @@ function BotPageBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [agentChat, botId, home.key],
   );
+  const restingBusy = home.resting && (bot.status?.working === true || bot.status?.needsYou === true);
   const chatScope = useMemo<ChatPaneScope>(() => ({
     kind: "bot",
     agentChat,
@@ -265,12 +347,22 @@ function BotPageBody({
         }
       : null,
     resting: home.resting,
+    busy: restingBusy,
     scoutName: bot.name,
+    home: chatPin,
+    openChatTarget: () => ({ kind: "route", route: botPath(botId) }),
+    // The account's sign-ins go to a DAEX Cloud home; any other home has its own page.
+    openProviderSignIn: (provider) => {
+      navigateToAppTarget(home.kind === "cloud"
+        ? { kind: "route", route: `/settings${adeCloudSettingsSearch({ provider })}` }
+        : { kind: "settings", entryId: providerSettingsEntryId(provider), machineId: home.target?.machineId ?? null });
+    },
+    openModelSettings: () => navigate(botPath(botId, "brain")),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [agentChat, bot.name, botId, home.key, home.label, home.machineKey, home.resting]);
+  }), [agentChat, bot.name, botId, chatPin?.key, home.key, home.label, home.machineKey, home.resting, navigate, restingBusy]);
   // A resting cloud home's chat: its pane shows what the account's queue holds for it.
   useEffect(() => {
     if (home.resting && home.machineKey && statusSessionId) rememberAdeCloudChatAddress(statusSessionId, home.machineKey);
@@ -316,7 +408,9 @@ function BotPageBody({
         })
         .catch((err) => {
           if (cancelled) return;
-          if (retries < MAX_WAKE_RETRIES) {
+          // Don't multiply a timeout, unreachable host, or deterministic refusal across silent retries.
+          const failFast = isRemoteMachineAwayError(err) || isExpectedOutcome(err);
+          if (!failFast && retries < MAX_WAKE_RETRIES) {
             retries += 1;
             timer = setTimeout(run, 800);
             return;
@@ -341,6 +435,10 @@ function BotPageBody({
   const lockedSummary = home.resting
     ? registrySummary(bot)
     : liveSummary ?? (home.live && chatWanted && statusSessionId ? registrySummary(bot) : null);
+  const slowOpen = useSlowWaitHint(
+    !lockedSummary && !home.offline && home.kind !== "none" && chatWanted && !error,
+    `${botId}:${home.key}:${attempt}`,
+  );
   // Settings opened straight away makes no chat, but an existing one is still
   // the scout's: its routines and context read it by the id its status names.
   const sessionId = lockedSummary?.sessionId ?? (chatWanted ? null : statusSessionId);
@@ -362,17 +460,28 @@ function BotPageBody({
   const queued = useBotSendQueued(botId);
   const working = live.turnActive || (home.resting && bot.status?.working === true);
   const needsYou = live.awaitingInput || bot.status?.needsYou === true;
+  // While its first computer starts, the chat itself says so, as a cloud chat does.
+  const { start: cloudStart, instanceId: startingInstanceId } = useBotCloudLaunch({
+    bot,
+    home,
+    agentChat,
+    agentProvider: lockedSummary?.provider ?? null,
+    turnActive: live.turnActive,
+    signedOut: Boolean(signedOutId),
+  });
+  useJoinBusyCloudHome(home, { busy: queued || working, waiting: needsYou, statusAt: bot.status?.updatedAt ?? null });
+  // A home this window is not connected to can still be on: the account's list says so.
+  const { machines: accountMachines } = useAccountMachines(home.offline);
+  const homeAwake = awakeHomeMachine(bot, home, accountMachines);
   const statusPhrase = home.offline
-    ? "Machine offline"
+    ? homeAwake ? "Not connected" : "Machine offline"
     : home.kind === "none"
       ? "No home yet"
       : needsYou
         ? "Needs you"
         : working
           ? (live.step ?? botActivityLine(bot.status) ?? "Working")
-          : queued
-            ? "On its way"
-            : null;
+          : null;
 
   // The header avatar: the signature move when the page opens, `thinking`
   // while it works, `done` or `failed` when a turn ends. Born: the entrance.
@@ -394,33 +503,43 @@ function BotPageBody({
   const [pageRef, pageWidth] = useContainerWidth();
   const [panelOpen, setPanelOpenState] = useState(readPanelOpen);
   const [panelTab, setPanelTab] = useState<BotPanelTab>("activity");
+  const [openTool, setOpenTool] = useState<string | null>(null);
+  useEffect(() => setOpenTool(null), [botId]);
   const setPanelOpen = useCallback((open: boolean) => {
     setPanelOpenState(open);
     writePanelOpen(open);
   }, []);
-  // A hand-off card's Take over opens the Computer tab, where the held tool's
-  // pane comes up with its bar. Only for a live home: a resting one never wakes.
+  // A hand-off card's Take over opens the held tool's tab, with its bar. Only
+  // for a live home: a resting one never wakes.
   // The Scout's own window has no panel, so a window of DAEX shows it (`RouteForwarder`).
-  const showComputer = useCallback(() => {
+  const showTool = useCallback((tool: string) => {
     if (frame) {
-      navigate(`${botPath(botId)}?panel=computer`);
+      navigate(`${botPath(botId)}?tool=${encodeURIComponent(tool)}`);
       return;
     }
-    setPanelTab("computer");
+    setOpenTool(tool);
     setPanelOpen(true);
   }, [botId, frame, navigate, setPanelOpen]);
-  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
-    showComputer();
+  const [choosingHome, setChoosingHome] = useState(false);
+  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, (request) => {
+    showTool(BOT_SHOW_TOOLS[request.surface] ?? "browser");
     return "opened";
   });
+  // The window listens to its tab's copy already; this is every other runtime a scout's chat runs in.
+  const windowBinding = useAppStore((state) => state.projectBinding);
+  useWorkToolShowRequestListener(
+    Boolean(chatPin && liveSessionId && !isWebClientMode() && !isActiveBindingPin(chatPin, windowBinding)),
+    chatPin,
+  );
   const location = useLocation();
   useEffect(() => {
-    if (frame || new URLSearchParams(location.search).get("panel") !== "computer") return;
-    showComputer();
+    const asked = new URLSearchParams(location.search).get("tool");
+    if (frame || !asked) return;
+    showTool(asked);
     navigate(location.pathname, { replace: true });
-  }, [frame, location.pathname, location.search, navigate, showComputer]);
+  }, [frame, location.pathname, location.search, navigate, showTool]);
   const docked = pageWidth === 0 || pageWidth >= CTO_PANEL_DOCK_MIN_WIDTH;
-  // A scout with no home still gets the panel: its Computer tab is where it is given one (Move).
+  // A scout with no home still gets the panel: it is given one there (Move).
   const panelAvailable = !settings && !frame;
   const panelShown = panelAvailable && panelOpen;
   const accent = BOT_PAGE_ACCENT;
@@ -445,6 +564,13 @@ function BotPageBody({
   const popoutFace = <BotAvatar look={bot.look} size={24} state={avatarState} playKey={oneShot.key} offline={home.offline} playbackGroup="bot-header" />;
   const scoutBar = useScoutBar(scoutWindow, bot.name, popoutFace);
 
+  // Only the chat's composer can start a call, and the cards below have none.
+  const chatOnStage = home.kind !== "none" && !home.offline && lockedSummary != null;
+  useEffect(() => {
+    if (callWaiting && chatOnStage) onCallReady();
+  }, [callWaiting, chatOnStage, onCallReady]);
+  const callNext = callWaiting ? " Your call starts next." : "";
+
   const stage = (() => {
     if (home.kind === "none") {
       return (
@@ -454,19 +580,13 @@ function BotPageBody({
           avatar="idle"
           status="No home yet"
           statusHint={`Choose the computer this ${BRAND.BOT_NOUN} lives on.`}
-          action={{ label: "Choose a computer", onClick: showComputer }}
+          action={{ label: "Choose a computer", onClick: () => setChoosingHome(true) }}
         />
       );
     }
     if (home.offline) {
       return (
-        <CtoStateCard
-          look={bot.look}
-          name={bot.name}
-          avatar="asleep"
-          status="Machine offline"
-          statusHint={`${bot.name} lives on ${home.label}. It answers once that computer is back.`}
-        />
+        <BotOfflineCard bot={bot} home={home} awake={homeAwake} callWaiting={callWaiting} />
       );
     }
     if (error && !lockedSummary) {
@@ -476,7 +596,7 @@ function BotPageBody({
           name={bot.name}
           avatar="error"
           status="Couldn't open the chat"
-          statusHint={`${BRAND.NAME} tried a few times. Nothing was lost.`}
+          statusHint="Nothing was lost."
           tone="crit"
           detail={error}
           action={{ label: "Try again", onClick: () => setAttempt((n) => n + 1) }}
@@ -484,7 +604,16 @@ function BotPageBody({
       );
     }
     if (!lockedSummary) {
-      return <CtoStateCard look={bot.look} name={bot.name} avatar="thinking" status="Opening…" />;
+      return (
+        <CtoStateCard
+          look={bot.look}
+          name={bot.name}
+          avatar="thinking"
+          status={`${cloudStart?.waiting?.label ?? (slowOpen ? `Waiting for ${home.label}…` : "Opening…")}${callNext}`}
+          statusHint={slowOpen ? `${home.label} is taking longer than usual to respond.` : undefined}
+          action={slowOpen && home.live ? { label: "Try again", onClick: () => setAttempt((n) => n + 1) } : undefined}
+        />
+      );
     }
     return (
       <AgentChatPane
@@ -506,6 +635,21 @@ function BotPageBody({
     );
   })();
 
+  // The scout's DAEX Cloud computer: the pill and card of any cloud chat.
+  const cloudPill = home.kind === "cloud" ? (
+    <ScoutCloudHeaderButton
+      name={bot.name}
+      instanceId={home.target?.cloudInstanceId ?? (bot.home?.kind === "cloud" ? bot.home.instanceId : null) ?? startingInstanceId}
+      machineKey={home.machineKey}
+      live={home.live}
+      turnRunning={working}
+    />
+  ) : null;
+
+  // Texting is set up in the chat: the panel's note and Settings both ask there.
+  const openChat = useCallback(() => navigate(botPath(botId)), [botId, navigate]);
+  const textingAsk = useScoutTextingAsk(bot, home, sessionId, agentChat.send, openChat);
+
   const panel = (sheet: boolean) => (
     <BotSidePanel
       bot={bot}
@@ -517,7 +661,9 @@ function BotPageBody({
       liveStep={live.step}
       turnsFinished={live.finishedCount}
       tab={panelTab}
-      onTabChange={setPanelTab}
+      onTabChange={(next) => { setPanelTab(next); setOpenTool(null); }}
+      openTool={openTool}
+      onOpenTool={setOpenTool}
       onOpenSettings={(next) => navigate(botPath(botId, next ?? true))}
       onClose={() => setPanelOpen(false)}
       sheet={sheet}
@@ -525,6 +671,7 @@ function BotPageBody({
   );
 
   return (
+    <ScoutTextingAskContext.Provider value={textingAsk}>
     <CtoHomeBridgeProvider bridge={bridge}>
       <CtoLookProvider look={DEFAULT_CTO_AVATAR_LOOK} botLook={bot.look} cloudHome={home.kind === "cloud"} homeOffline={home.offline}>
         <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId} data-tone={frame ? scoutWindow.tone : undefined}>
@@ -537,12 +684,14 @@ function BotPageBody({
                 leading={popoutFace}
                 bar={scoutBar}
               >
+                {cloudPill}
                 <ScoutScreenPill scout={scoutWindow} />
               </PopoutHeader>
             ) : <BotHeaderPill
               bot={bot}
               home={home}
               scoutWindow={scoutWindow}
+              cloudPill={cloudPill}
               statusPhrase={statusPhrase}
               avatarState={avatarState}
               playKey={oneShot.key}
@@ -569,10 +718,12 @@ function BotPageBody({
                 />
               </div>
             ) : null}
-            {!settings && !frame ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
+            {!settings && signedOutId ? <CloudSignedOutBanner instanceId={signedOutId} phrase={`${bot.name}'s computer`} style={{ margin: "8px 12px 0", flexShrink: 0 }} /> : null}
             <div className="ade-cto-stage" hidden={settings}>
-              <ToolHoldPinContext.Provider value={home.live ? projectPin : null}>
-                <ChatHostContext.Provider value={scoutWindow.host}>{stage}</ChatHostContext.Provider>
+              <ToolHoldPinContext.Provider value={chatPin}>
+                <ChatHostContext.Provider value={scoutWindow.host}>
+                  <ScoutStartContext.Provider value={cloudStart}>{stage}</ScoutStartContext.Provider>
+                </ChatHostContext.Provider>
               </ToolHoldPinContext.Provider>
             </div>
           </div>
@@ -582,25 +733,66 @@ function BotPageBody({
               open={panelOpen}
               onOpenChange={setPanelOpen}
               placement="right"
-              width={360}
+              width={openTool ? 760 : 360}
               hideHeader
               hideClose
               bodyPadding={false}
+              bodyStyle={{ flex: 1 }}
               title={`${bot.name} profile`}
               testId="bot-side-sheet"
             >
               {panel(true)}
             </Dialog>
           ) : null}
+          {choosingHome ? <BotMoveSheet bot={bot} onClose={() => setChoosingHome(false)} /> : null}
         </div>
       </CtoLookProvider>
     </CtoHomeBridgeProvider>
+    </ScoutTextingAskContext.Provider>
   );
 }
 
 /** `useCtoLiveState`, read through this page's bridge (the provider sits below this hook's caller). */
 function useCtoLiveStateUnder(bridge: ReturnType<typeof createBotCtoBridge> | null, sessionId: string | null) {
   return useCtoLiveState(sessionId, null, Boolean(bridge && sessionId), bridge);
+}
+
+/** One of the person's own computers this window can't reach: off, or on and only not connected here. */
+function BotOfflineCard({ bot, home, awake, callWaiting }: { bot: BotSummary; home: BotHomeView; awake: AdeAccountMachine | null; callWaiting: boolean }) {
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!awake) {
+    return (
+      <CtoStateCard
+        look={bot.look}
+        name={bot.name}
+        avatar="asleep"
+        status={callWaiting ? "Machine offline. Your call waits for it." : "Machine offline"}
+        statusHint={`${bot.name} lives on ${home.label}. It answers once that computer is back.`}
+      />
+    );
+  }
+  const connect = () => {
+    setConnecting(true);
+    setError(null);
+    // Connected, the page opens the chat by itself.
+    void connectMachine(awake.machineKey)
+      .catch((err) => setError(ipcErrorMessage(err)))
+      .finally(() => setConnecting(false));
+  };
+  return (
+    <CtoStateCard
+      look={bot.look}
+      name={bot.name}
+      avatar="asleep"
+      status={connecting
+        ? callWaiting ? "Connecting… Your call starts next." : "Connecting…"
+        : callWaiting ? "Not connected. Connect to start your call." : "Not connected"}
+      statusHint={`${bot.name} lives on ${home.label}. That computer is on, but it isn't connected here.`}
+      detail={error ?? undefined}
+      action={connecting ? undefined : { label: "Connect", onClick: connect }}
+    />
+  );
 }
 
 /**
@@ -612,6 +804,7 @@ function BotHeaderPill({
   bot,
   home,
   scoutWindow,
+  cloudPill,
   statusPhrase,
   avatarState,
   playKey,
@@ -624,6 +817,7 @@ function BotHeaderPill({
   bot: BotSummary;
   home: BotHomeView;
   scoutWindow: ScoutWindow;
+  cloudPill: React.ReactNode;
   statusPhrase: string | null;
   avatarState: BotAvatarState;
   playKey: string;
@@ -655,6 +849,7 @@ function BotHeaderPill({
         ) : null}
       </div>
       <div className="ade-cto-header-actions">
+        {cloudPill}
         <ScoutHeaderControls scout={scoutWindow} />
         <button
           type="button"

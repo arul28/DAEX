@@ -27,7 +27,7 @@ import {
 import {
   createSyncEnvelopeChunkAssembler,
   decodeStrictBase64,
-  encodeSyncEnvelope,
+  encodeSyncEnvelopeFrames,
   normalizeChannelId,
   reassembleSyncEnvelopeFrame,
   resolveOutboundSyncCompression,
@@ -100,7 +100,7 @@ export type OpenSyncEnvelopeConnectionOptions = {
   /**
    * Optional wait budget (ms) for a waking host on a Relay `/connect/` URL.
    * Appends `ready=2&waitMs=<ms>` and waits for the relay's `{t:"ready",v:2}`
-   * frame (falling back cleanly if the server does not negotiate ready-v2).
+   * frame (a relay that does not know ready-v2 gets a second, plain socket).
    */
   relayWaitForHostMs?: number;
   connectTimeoutMs?: number;
@@ -113,7 +113,77 @@ export type OpenSyncEnvelopeConnectionOptions = {
 const CORRELATION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const MAX_RELAY_WAIT_FOR_HOST_MS = 25_000;
-const RELAY_ACCEPTED_NEGOTIATION_MS = 350;
+/**
+ * How long a `ready=2` socket waits for the relay's first frame before a plain
+ * one is dialed. The relay answers in one round trip; this leaves room for a
+ * far relay and a lost packet. The same as the iPhone.
+ */
+const RELAY_ACCEPTED_NEGOTIATION_MS = 2_000;
+/**
+ * When dialing an already-running host (`relayWaitMs === 0`) through the Relay,
+ * a healthy brain opens its pipe and confirms `{t:"ready",v:2}` well within a
+ * second. Waiting a full 10s stalls reconnects behind a half-open zombie
+ * control socket; failing at 4.5s frees the dial to retry/failover faster
+ * without adding any Cloudflare DO heartbeats or alarms.
+ */
+export const RELAY_READY_TIMEOUT_MS = 4_500;
+const RELAY_PREWARM_THROTTLE_MS = 3_000;
+const RELAY_PREWARM_TIMEOUT_MS = 3_000;
+const lastRelayPrewarmAt = new Map<string, number>();
+
+export function deriveRelayPrewarmUrl(endpoint: string | null | undefined): string | null {
+  const trimmed = endpoint?.trim();
+  if (!trimmed) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol === "wss:") url.protocol = "https:";
+  else if (url.protocol === "ws:") url.protocol = "http:";
+  else if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const match = /^\/connect\/([0-9a-f]{32,64})\/?$/i.exec(url.pathname);
+  if (!match) return null;
+  url.pathname = `/prewarm/${match[1]}`;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+/**
+ * Fire-and-forget read-only `HEAD /prewarm/<machineKey>` so a hibernated
+ * Cloudflare Tunnel Durable Object wakes in parallel with cloud wake/auth
+ * checks instead of adding cold-DO latency onto the WebSocket dial.
+ */
+export function prewarmRelayEndpoint(
+  endpoint: string | null | undefined,
+  fetchImpl?: typeof fetch,
+): boolean {
+  if (!fetchImpl && process.env.VITEST === "true") return false;
+  const prewarmUrl = deriveRelayPrewarmUrl(endpoint);
+  if (!prewarmUrl) return false;
+  const now = Date.now();
+  const last = lastRelayPrewarmAt.get(prewarmUrl);
+  if (last != null && now - last < RELAY_PREWARM_THROTTLE_MS) return false;
+  if (lastRelayPrewarmAt.size >= 64) {
+    const oldestKey = lastRelayPrewarmAt.keys().next().value;
+    if (oldestKey !== undefined) lastRelayPrewarmAt.delete(oldestKey);
+  }
+  lastRelayPrewarmAt.set(prewarmUrl, now);
+  const runner = fetchImpl ?? globalThis.fetch;
+  if (typeof runner !== "function") return false;
+  void Promise.resolve(
+    runner(prewarmUrl, {
+      method: "HEAD",
+      cache: "no-store",
+      signal: AbortSignal.timeout(RELAY_PREWARM_TIMEOUT_MS),
+    }),
+  )
+    .then((res) => res?.body?.cancel?.().catch(() => {}))
+    .catch(() => {});
+  return true;
+}
 
 export function withSyncRelayCorrelationId(endpoint: string, correlationId?: string): string {
   const normalized = correlationId?.trim() ?? "";
@@ -245,6 +315,7 @@ function emitCallbacks<T>(callbacks: Set<(value: T) => void>, value: T): void {
 
 type InternalSyncEnvelopeConnection = SyncEnvelopeConnection & {
   setNegotiatedCompression: (codec: "deflate" | null) => void;
+  setNegotiatedBinaryFrames: (enabled: boolean) => void;
 };
 
 function createConnection(
@@ -256,6 +327,7 @@ function createConnection(
   const closeCallbacks = new Set<(info?: SyncConnectionCloseInfo) => void>();
   const chunkAssembler = createSyncEnvelopeChunkAssembler();
   let negotiatedCompression: "deflate" | null = null;
+  let negotiatedBinaryFrames = false;
   let closeEmitted = false;
   let closeInfo: SyncConnectionCloseInfo | null = null;
   // Set before `ws.close` so the close event that follows is attributed to
@@ -308,18 +380,27 @@ function createConnection(
     setNegotiatedCompression(codec) {
       negotiatedCompression = codec;
     },
+    setNegotiatedBinaryFrames(enabled) {
+      negotiatedBinaryFrames = enabled;
+    },
     send(type, payload, requestId) {
       if (ws.readyState !== WebSocket.OPEN) {
         throw new Error("Sync WebSocket is not open.");
       }
       // Skip application-level gzip/deflate when permessage-deflate already
       // compresses the WebSocket stream (LAN/Tailnet) to avoid double-compressing.
-      ws.send(encodeSyncEnvelope({
+      // When the host advertises inbound binary frame support, compressed
+      // outbound envelopes ride raw ADE1 binary frames (avoiding base64 bloat).
+      const frames = encodeSyncEnvelopeFrames({
         type,
         payload,
         requestId,
+        binaryFrames: negotiatedBinaryFrames,
         ...resolveOutboundSyncCompression(ws.extensions, negotiatedCompression),
-      }));
+      });
+      for (const frame of frames) {
+        ws.send(frame);
+      }
     },
     onEnvelope(callback) {
       envelopeCallbacks.add(callback);
@@ -353,6 +434,9 @@ function createConnection(
     },
   };
 }
+
+/** The relay never answered `ready=2`: it predates ready-v2. */
+class RelayReadyNegotiationTimeoutError extends Error {}
 
 /**
  * Opens `ws` and, when `relayReady` is true (Relay `/connect/` URLs),
@@ -405,9 +489,12 @@ async function openAndWaitRelay(
     const startAcceptedWindow = () => {
       if (accepted || acceptedTimer || settled) return;
       acceptedTimer = setTimeout(() => {
-        // Pre-ready-v2 Worker (or mock server): no accepted frame arrived within
-        // the negotiation window, so fall back to sending hello immediately.
-        finish(resolve);
+        // Never a hello on this socket: a relay that is only slow to answer
+        // closes a `ready=2` socket that speaks before "ready" (4510).
+        finish(() => {
+          closeQuietly("Relay ready negotiation timed out.");
+          reject(new RelayReadyNegotiationTimeoutError("The relay did not answer the ready handshake."));
+        });
       }, RELAY_ACCEPTED_NEGOTIATION_MS);
       acceptedTimer.unref?.();
     };
@@ -429,12 +516,15 @@ async function openAndWaitRelay(
           clearTimeout(acceptedTimer);
           acceptedTimer = null;
         }
+        const readyTimeoutMs = relayWaitMs > 0
+          ? relayWaitMs + timeoutMs
+          : Math.min(timeoutMs, RELAY_READY_TIMEOUT_MS);
         readyTimer = setTimeout(() => {
           finish(() => {
             closeQuietly("Relay ready timed out.");
-            reject(new Error(`Timed out waiting for relay readiness after ${relayWaitMs + timeoutMs}ms.`));
+            reject(new Error(`Timed out waiting for relay readiness after ${readyTimeoutMs}ms.`));
           });
-        }, relayWaitMs + timeoutMs);
+        }, readyTimeoutMs);
         readyTimer.unref?.();
         return;
       }
@@ -517,27 +607,30 @@ async function openInternalSyncEnvelopeConnection(
   options: OpenSyncEnvelopeConnectionOptions,
 ): Promise<InternalSyncEnvelopeConnection> {
   const endpoint = normalizeSyncEndpoint(options.endpoint);
-  const { endpoint: waitEndpoint, waitMs: relayWaitMs, relayReady } = withSyncRelayWaitForHost(
-    endpoint,
-    options.relayWaitForHostMs,
-  );
-  const socketEndpoint = withSyncRelayCorrelationId(waitEndpoint, options.correlationId);
   const timeoutMs = normalizeTimeout(options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
-  if (options.signal?.aborted) throw abortError(options.signal);
-  const ws = options.createWebSocket?.(socketEndpoint) ?? new WebSocket(socketEndpoint);
-
-  if (options.signal?.aborted) {
-    try {
-      ws.on("error", () => {});
-      ws.close(1000, "Sync connection cancelled.");
-    } catch {
-      // already closing
+  const open = async (target: string, relayWaitMs: number, relayReady: boolean): Promise<WebSocket> => {
+    const socketEndpoint = withSyncRelayCorrelationId(target, options.correlationId);
+    if (options.signal?.aborted) throw abortError(options.signal);
+    const ws = options.createWebSocket?.(socketEndpoint) ?? new WebSocket(socketEndpoint);
+    if (options.signal?.aborted) {
+      try {
+        ws.on("error", () => {});
+        ws.close(1000, "Sync connection cancelled.");
+      } catch {
+        // already closing
+      }
+      throw abortError(options.signal);
     }
-    throw abortError(options.signal);
-  }
-  if (ws.readyState !== WebSocket.OPEN || relayReady) {
-    await openAndWaitRelay(ws, timeoutMs, relayWaitMs, relayReady, options.signal);
-  }
+    if (ws.readyState !== WebSocket.OPEN || relayReady) {
+      await openAndWaitRelay(ws, timeoutMs, relayWaitMs, relayReady, options.signal);
+    }
+    return ws;
+  };
+  const negotiated = withSyncRelayWaitForHost(endpoint, options.relayWaitForHostMs);
+  const ws = await open(negotiated.endpoint, negotiated.waitMs, negotiated.relayReady).catch((error: unknown) => {
+    if (error instanceof RelayReadyNegotiationTimeoutError) return open(endpoint, 0, false);
+    throw error;
+  });
   const connection = createConnection(endpoint, ws);
   options.onSocketOpen?.();
   return connection;
@@ -797,6 +890,7 @@ export async function openPairedSyncConnection(
     }
     const negotiatedCodec = hello.compression?.codec === "deflate" ? "deflate" : null;
     connection.setNegotiatedCompression(negotiatedCodec);
+    connection.setNegotiatedBinaryFrames(hello.features?.binaryEnvelopes === true);
     return Object.assign(connection, {
       hello,
       credentials: options.credentials,

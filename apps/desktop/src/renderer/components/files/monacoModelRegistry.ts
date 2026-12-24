@@ -1,10 +1,16 @@
 import type * as Monaco from "monaco-editor";
+import type { EditorSaveOrder } from "../../../shared/types/files";
 
 type Entry = {
   model: Monaco.editor.ITextModel;
   languageId: string;
-  /** Alternative version id captured at last load/save; dirty = current !== this. */
-  baseVersionId: number;
+  /** No version is known clean while a write's outcome is uncertain. */
+  baseVersionId: number | null;
+  /** Disk text, including its original line endings, for a disconnected save. */
+  baseText: string;
+  /** Stopping automatic retries must not turn the next Save into a blind write. */
+  pending?: { text: string; order: EditorSaveOrder };
+  refreshing?: boolean;
 };
 
 /**
@@ -96,7 +102,7 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
         return existing.model;
       }
       const model = monaco.editor.createModel(content, languageId);
-      models.set(modelKey, { model, languageId, baseVersionId: model.getAlternativeVersionId() });
+      models.set(modelKey, { model, languageId, baseVersionId: model.getAlternativeVersionId(), baseText: content });
       evictOverflowCleanModels(modelKey);
       return model;
     },
@@ -116,17 +122,41 @@ export function createMonacoModelRegistry(options?: { maxCleanModels?: number })
       setLanguage(monaco, entry, languageId);
       if (entry.model.getAlternativeVersionId() !== entry.baseVersionId) return false;
       if (entry.model.getValue() !== content) {
-        entry.model.setValue(content);
-        entry.baseVersionId = entry.model.getAlternativeVersionId();
+        // Monaco notifies every attached editor synchronously, including splits.
+        entry.refreshing = true;
+        try {
+          entry.model.setValue(content);
+          entry.baseVersionId = entry.model.getAlternativeVersionId();
+        } finally {
+          entry.refreshing = false;
+        }
       }
+      entry.baseText = content;
       return true;
     },
 
-    /** Mark the current buffer as the clean baseline (after load or save). */
-    markSaved(modelKey: string): void {
+    /** The exact model matters: closing and reopening a tab reuses its key. */
+    current(modelKey: string): Readonly<Entry> | null {
+      const entry = models.get(modelKey);
+      return entry && !entry.model.isDisposed() ? entry : null;
+    },
+
+    /** Undoing to the old baseline cannot make an unconfirmed write safe to evict or reload. */
+    markSaving(modelKey: string, expected: string, text: string, order: EditorSaveOrder): void {
+      const entry = models.get(modelKey);
+      if (!entry) return;
+      entry.baseVersionId = null;
+      entry.baseText = expected;
+      entry.pending = { text, order };
+    },
+
+    /** Only the version actually sent is clean. Typing during a write stays dirty. */
+    markSaved(modelKey: string, version: number, text: string): void {
       const entry = models.get(modelKey);
       if (entry && !entry.model.isDisposed()) {
-        entry.baseVersionId = entry.model.getAlternativeVersionId();
+        entry.pending = undefined;
+        entry.baseVersionId = version;
+        entry.baseText = text;
       }
     },
 

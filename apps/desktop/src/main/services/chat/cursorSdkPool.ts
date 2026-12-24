@@ -95,6 +95,8 @@ export type CursorSdkBridge = {
   onMcpElicitation?: ((request: CursorSdkMcpElicitationRequest) => Promise<CursorSdkMcpElicitationAction>) | null;
   /** The run behind an `onMcpElicitation` ended first; the SDK already has its answer. */
   onMcpElicitationAbandoned?: ((requestId: string) => void) | null;
+  /** The worker process is gone, with a request open or not. */
+  onExit?: (() => void) | null;
 };
 
 export type CursorSdkPooled = {
@@ -1073,6 +1075,7 @@ async function createCursorSdkConnection(args: Parameters<typeof acquireCursorSd
     openMcpElicitations.clear();
     settleExit();
     cleanupPoolEntry(pooled);
+    bridge.onExit?.();
   });
 
   const initPayload: CursorSdkWorkerInit = {

@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../shared/laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "../../../shared/laneShareDirectory";
 import { openLaneShareTab } from "../laneShare/guest/laneShareGuestStore";
-import { LANE_SHARE_GUEST_ROUTE } from "../laneShare/guest/laneShareGuestRoute";
+import { LANE_SHARE_GUEST_ROUTE, claimShellLaneShareLink, releaseShellLaneShareLink } from "../laneShare/guest/laneShareGuestRoute";
 import { AccountSignedOutBanner } from "../account/AccountSignedOutBanner";
 import { IssueSheetHost } from "../issues/IssueSheetHost";
 import { IssueCreateHost } from "../issues/IssueCreateHost";
@@ -19,11 +19,18 @@ import { useProjectSidebarShortcuts } from "./projectSidebar/useProjectSidebarSh
 import { isSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { useProjectTabShortcuts } from "./useProjectTabShortcuts";
+import { serializeStoredProjectRoute } from "./useProjectRouteOwnership";
 import { ProjectTransitionErrorAlert } from "./ProjectTransitionErrorAlert";
 import { TabBackground } from "../ui/TabBackground";
 import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { accountScopedKey, onAccountScopeChange, useAccountScope } from "../../state/accountScopedStorage";
-import { useActiveRepositoryReader, useTabCopyPin } from "../../state/repositoryScope";
+import { useActiveRepositoryReader, useActiveRepositoryTab, useTabCopyPin } from "../../state/repositoryScope";
+import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
+import { LocalProjectOffline } from "../projects/LocalProjectOffline";
+import { showToast } from "./toast/toastStore";
 import { useRemoteOpenFailureBanner } from "./useRemoteOpenFailureBanner";
 import { APP_BANNER_PRIORITY, AppBannerHost, useAppBanner } from "../ui/notice";
 import type {
@@ -96,6 +103,7 @@ import { CloudPlanMomentWatcher } from "../settings/cloudDashboard/CloudPlanMome
 // shell stays small on initial mount.
 const CommandPalette = React.lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ActivityPane = React.lazy(() => import("../activity/ActivityPane").then((m) => ({ default: m.ActivityPane })));
+const LaneShareLinkDialog = React.lazy(() => import("../laneShare/guest/LaneShareLinkLanding").then((m) => ({ default: m.LaneShareLinkDialog })));
 const ChatLaunchesSlideOut = React.lazy(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
 const CloudLaneJobsSlideOut = React.lazy(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
 const ProjectMoveHost = React.lazy(() => import("../projectMove/ProjectMoveHost").then((m) => ({ default: m.ProjectMoveHost })));
@@ -122,6 +130,7 @@ import {
   musicTabAvailable,
 } from "../music/musicTab";
 import { setMusicTabOpener } from "../music/musicStore";
+import { UPSTREAM_ROUTE, isUpstreamRoute as isUpstreamPath } from "../../../shared/upstreamRoutes";
 import { isImeComposing } from "../../lib/imeComposition";
 import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
 
@@ -193,6 +202,7 @@ const PRODUCT_ANALYTICS_ROUTE_ROOTS = [
   "/bots",
   "/browser",
   "/music",
+  UPSTREAM_ROUTE,
 ] as const;
 
 /**
@@ -223,6 +233,12 @@ export function deferredLaneRefreshOptions(isLanesRoute: boolean): {
   };
 }
 
+// The store already keeps the last rows and exposes the read failure to the UI.
+// A project change or timer has no caller to await the rethrown error.
+function reportLaneRefreshFailure(error: unknown): void {
+  captureError(error, { fingerprint: ["app-shell", "refresh-lanes"] });
+}
+
 export function productAnalyticsScreenForPathname(pathname: string): string {
   if (pathname === "/project" || pathname.startsWith("/project/")) return "project";
   // Activity used to be the "/attention" route, and the screen name is derived
@@ -244,7 +260,7 @@ function routeServedWithoutProject(pathname: string, search: string): boolean {
   if (isBotsTabRoute(pathname)) return true;
   if (pathname === "/account" || pathname.startsWith("/account/")) return true;
   if (pathname === "/shared" || pathname === "/settings") return true;
-  if (isBrowserTabRoute(pathname) || isMusicTabRoute(pathname)) return true;
+  if (isBrowserTabRoute(pathname) || isMusicTabRoute(pathname) || isUpstreamPath(pathname)) return true;
   return pathname === "/files" && new URLSearchParams(search).has("externalPath");
 }
 
@@ -311,25 +327,6 @@ function readKeptGithubStatus(kept: ReadonlyMap<string, GitHubStatus>, identity:
 
 function projectRouteStorageKey(projectRoot: string): string {
   return `${PROJECT_ROUTE_STORAGE_PREFIX}${projectRoot}`;
-}
-
-function serializeLocationRoute(location: ReturnType<typeof useLocation>): string | null {
-  const pathname = location.pathname || "/work";
-  const route = `${pathname}${location.search ?? ""}${location.hash ?? ""}`;
-  const allowedRoots = [
-    "/lanes",
-    "/files",
-    "/work",
-    "/prs",
-    "/history",
-    "/automations",
-    "/cto",
-    "/settings",
-  ];
-  if (!allowedRoots.some((root) => pathname === root || pathname.startsWith(`${root}/`))) {
-    return null;
-  }
-  return route;
 }
 
 function writeStoredProjectRoute(projectRoot: string, route: string): void {
@@ -597,6 +594,8 @@ ${githubReaderPin.key}`;
   const isBrowserRoute = isBrowserTabRoute(location.pathname) && browserTabAvailable();
   // Music is machine-level too, and desktop only (the player is a local process).
   const isMusicRoute = isMusicTabRoute(location.pathname) && musicTabAvailable();
+  // DAEX Upstream is machine-level too, on the desktop and the web.
+  const isUpstreamRoute = isUpstreamPath(location.pathname);
   // A lane shared with me (`/shared?grant=…`): its own tab in the strip.
   const sharedLaneGrantId = React.useMemo(() => {
     if (location.pathname !== LANE_SHARE_GUEST_ROUTE) return null;
@@ -637,6 +636,70 @@ ${githubReaderPin.key}`;
     navigate(lastNonActivityRouteRef.current, { replace: true });
   }, [activityDeepLink, navigate]);
 
+  // A share link (`daex://lane-share-link/<token>` → `/shared?link=<token>`)
+  // opened from inside the app is a dialog over the workspace the person was
+  // in, like Activity: the URL goes back to that route and the shell holds
+  // the dialog, so closing it leaves them where they were. Opened cold (the
+  // first route of a browser tab) the `/shared` page shows the same dialog.
+  const [shareLinkToken, setShareLinkToken] = useState<string | null>(null);
+  const shareLinkRouteToken = useMemo(() => {
+    if (location.pathname !== LANE_SHARE_GUEST_ROUTE) return null;
+    const params = new URLSearchParams(location.search);
+    if (LANE_SHARE_GRANT_ID_PATTERN.test(params.get("grant")?.trim() ?? "")) return null;
+    return laneShareLinkTokenOf(params.get("link"));
+  }, [location.pathname, location.search]);
+  const lastWorkspaceRouteRef = useRef<string | null>(null);
+  if (!shareLinkRouteToken && !activityDeepLink) {
+    lastWorkspaceRouteRef.current = `${location.pathname}${location.search}${location.hash}`;
+  }
+  // Cold (no workspace route before it), the `/shared` page hosts the link.
+  // Otherwise the shell does, and says so now, before the `/shared` route
+  // below renders, so that route shows (and reads) nothing for this token
+  // while the URL goes back. Never two dialogs, never two reads.
+  const claimedShareLinkRef = useRef<string | null>(null);
+  const shellHostsLinkToken = shareLinkRouteToken && lastWorkspaceRouteRef.current ? shareLinkRouteToken : null;
+  if (shellHostsLinkToken) {
+    claimShellLaneShareLink(shellHostsLinkToken);
+    claimedShareLinkRef.current = shellHostsLinkToken;
+  }
+  React.useLayoutEffect(() => {
+    const back = lastWorkspaceRouteRef.current;
+    if (!shareLinkRouteToken || !back) return;
+    claimedShareLinkRef.current = shareLinkRouteToken;
+    claimShellLaneShareLink(shareLinkRouteToken, true);
+    setShareLinkToken(shareLinkRouteToken);
+    navigate(back, { replace: true });
+  }, [navigate, shareLinkRouteToken]);
+  // Tie the module-level claim to committed dialog state so closing, switching
+  // tokens, or unmounting AppShell while open always releases it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken) return undefined;
+    claimedShareLinkRef.current = shareLinkToken;
+    claimShellLaneShareLink(shareLinkToken, true);
+    return () => {
+      releaseShellLaneShareLink(shareLinkToken);
+      if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
+    };
+  }, [shareLinkToken]);
+  // If a render claimed a token that never committed to dialog state, release it.
+  React.useLayoutEffect(() => {
+    if (!shareLinkToken && !shellHostsLinkToken && claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  });
+  useEffect(() => () => {
+    if (claimedShareLinkRef.current) {
+      releaseShellLaneShareLink(claimedShareLinkRef.current);
+      claimedShareLinkRef.current = null;
+    }
+  }, []);
+  const closeShareLink = React.useCallback(() => {
+    if (shareLinkToken) releaseShellLaneShareLink(shareLinkToken);
+    if (claimedShareLinkRef.current === shareLinkToken) claimedShareLinkRef.current = null;
+    setShareLinkToken(null);
+  }, [shareLinkToken]);
+
   useEffect(() => {
     isLanesRouteRef.current = isLanesRoute;
   }, [isLanesRoute]);
@@ -658,6 +721,14 @@ ${githubReaderPin.key}`;
     if (isMusicRoute) setMusicTabOpen(true);
   }, [isMusicRoute, setMusicTabOpen]);
 
+  // The Upstream tab comes back to the page it was on: a chat, an issue.
+  const upstreamPageRef = useRef(UPSTREAM_ROUTE);
+  if (isUpstreamRoute) upstreamPageRef.current = location.pathname;
+  const setUpstreamTabOpen = useAppStore((s) => s.setUpstreamTabOpen);
+  useEffect(() => {
+    if (isUpstreamRoute) setUpstreamTabOpen(true);
+  }, [isUpstreamRoute, setUpstreamTabOpen]);
+
   // Same rule for a shared lane: being on its page puts its tab in the strip.
   useEffect(() => {
     if (sharedLaneGrantId) openLaneShareTab(sharedLaneGrantId);
@@ -666,7 +737,7 @@ ${githubReaderPin.key}`;
   // Opening Chats, Browser or Music from a pending New Tab fills it, the way
   // opening a project does. Without this the blank "New Tab" pill stayed
   // beside the tab it had just become.
-  const isMachineTabRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || sharedLaneGrantId != null;
+  const isMachineTabRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstreamRoute || sharedLaneGrantId != null;
   useEffect(() => {
     if (isMachineTabRoute && useAppStore.getState().isNewTabOpen) cancelNewTab();
   }, [cancelNewTab, isMachineTabRoute]);
@@ -854,7 +925,7 @@ ${githubReaderPin.key}`;
         if (currentIsNewTabOpen && !openedUnderHome) cancelNewTab();
         if (!openedUnderHome) setShowWelcome(false);
         clearScheduledRefreshes();
-        void refreshLanes({ includeStatus: false });
+        void refreshLanes({ includeStatus: false }).catch(reportLaneRefreshFailure);
         return;
       }
 
@@ -891,7 +962,7 @@ ${githubReaderPin.key}`;
         laneRefreshTimer = window.setTimeout(() => {
           laneRefreshTimer = null;
           if (cancelled) return;
-          void refreshLanes(deferredLaneRefreshOptions(isLanesRouteRef.current));
+          void refreshLanes(deferredLaneRefreshOptions(isLanesRouteRef.current)).catch(reportLaneRefreshFailure);
         }, 1_200);
         providerRefreshTimer = window.setTimeout(() => {
           providerRefreshTimer = null;
@@ -1041,7 +1112,7 @@ ${githubReaderPin.key}`;
       return;
     }
 
-    const route = serializeLocationRoute(location);
+    const route = serializeStoredProjectRoute(location);
     if (route) writeStoredProjectRoute(projectRoot, route);
   }, [location, currentProjectRoot, showWelcome]);
 
@@ -1124,7 +1195,7 @@ ${githubReaderPin.key}`;
       if (now - lastChatEventRefreshAt < AI_STATUS_CHAT_EVENT_REFRESH_MIN_GAP_MS) return;
       lastChatEventRefreshAt = now;
       refreshAiStatus({ force: true });
-    }, chatEventPin) : () => {};
+    }, chatEventPin, { mode: "lifecycle" }) : () => {};
     const onAiStatusCacheInvalidated = (event: Event) => {
       const detail = (event as CustomEvent<AiStatusCacheInvalidatedEventDetail>).detail;
       if (detail && !detail.allProjects && detail.projectRoot !== aiStatusProjectRoot) return;
@@ -1151,11 +1222,48 @@ ${githubReaderPin.key}`;
     };
   }, [currentProjectRoot, isRemoteProject, location.pathname, tabCopyPin?.key]);
 
+  const activeRepositoryTab = useActiveRepositoryTab();
+  const remoteSnapshotForOffline = useRemoteConnectionSnapshot(projectBinding?.kind === "remote" && !isAdeCloudBinding(projectBinding)).snapshot;
+  const { hasGitHubRemote } = useGithubProjectRemote(currentProjectRoot);
+  const hidePrsForProject = hasGitHubRemote === false;
+
+  // Redirect stale or direct /prs navigation on non-GitHub projects back to Work.
+  useEffect(() => {
+    if (showWelcome || !currentProjectRoot || !hidePrsForProject) return;
+    if (location.pathname === "/prs" || location.pathname.startsWith("/prs/")) {
+      navigate("/work", { replace: true });
+      showToast({
+        id: "prs-unavailable-non-github",
+        tone: "info",
+        title: "Pull requests require GitHub",
+        message: "Pull requests are available after publishing to GitHub.",
+        actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
+      });
+    }
+  }, [currentProjectRoot, hidePrsForProject, location.pathname, navigate, showWelcome]);
+
+  const localProjectOfflineInfo = useMemo(() => {
+    if (showWelcome || !projectBinding || projectBinding.kind !== "remote" || isAdeCloudBinding(projectBinding)) {
+      return null;
+    }
+    const isLocalOnlyRow = (activeRepositoryTab?.kind === "account"
+      && activeRepositoryTab.repoKeys.length > 0
+      && activeRepositoryTab.repoKeys.every((key) => key.startsWith("local:")))
+      || (activeRepositoryTab?.kind === "this_computer_only" && !projectBinding.gitOriginUrl?.trim());
+    if (!isLocalOnlyRow) return null;
+    const connection = remoteSnapshotForOffline?.connections.find((entry) => entry.target.id === projectBinding.targetId);
+    if (connection?.state === "connected" || connection?.state === "connecting") return null;
+    return {
+      projectName: project?.displayName || projectBinding.displayName || "This project",
+      machineName: projectBinding.runtimeName || connection?.target.name || "its computer",
+    };
+  }, [activeRepositoryTab, project?.displayName, projectBinding, remoteSnapshotForOffline, showWelcome]);
+
   useEffect(() => {
     let cancelled = false;
     const readerPin = githubReaderPinRef.current;
     const identity = githubStatusIdentity;
-    if (!identity || !readerPin) {
+    if (!identity || !readerPin || hidePrsForProject) {
       githubStatusIdentityRef.current = null;
       setGithubStatus(null);
       return;
@@ -1192,7 +1300,7 @@ ${githubReaderPin.key}`;
       window.clearTimeout(githubTimer);
     };
     // A route change starts the delayed read over, as before (`location.pathname`).
-  }, [currentProjectRoot, githubStatusIdentity, location.pathname, rememberGithubStatus]);
+  }, [currentProjectRoot, githubStatusIdentity, hidePrsForProject, location.pathname, rememberGithubStatus]);
 
   useEffect(() => {
     if (githubConnectionGeneration <= 0) return;
@@ -1373,11 +1481,12 @@ ${githubReaderPin.key}`;
   // Mod+1..5 and Mod+B act on the project surface, so they are off while the
   // welcome page, Chats, Browser, or the account page is in front.
   useProjectSidebarShortcuts({
-    enabled: Boolean(project?.rootPath) && !showWelcome && !isPersonalChatsRoute && !isBrowserRoute && !isMusicRoute && !isAccountRoute,
+    enabled: Boolean(project?.rootPath) && !showWelcome && !isPersonalChatsRoute && !isBrowserRoute && !isMusicRoute && !isUpstreamRoute && !isAccountRoute,
     projectRoot: currentProjectRoot,
     keybindings,
     navigate,
     sidebarLocked: isSettingsRoute(location.pathname),
+    hidePrs: hidePrsForProject,
   });
 
   /** `⌃Tab` with nothing to cycle: open the palette on its project picker. */
@@ -1448,6 +1557,7 @@ ${githubReaderPin.key}`;
       "/bots": "tab-tint-work",
       "/browser": "tab-tint-work",
       "/music": "tab-tint-work",
+      [UPSTREAM_ROUTE]: "tab-tint-work",
     };
     return tintMap[primaryTabPath(location.pathname)] ?? "";
   }, [location.pathname]);
@@ -1468,11 +1578,12 @@ ${githubReaderPin.key}`;
           personalChatsRouteActive={isPersonalChatsRoute}
           browserRouteActive={isBrowserRoute}
           musicRouteActive={isMusicRoute}
+          upstreamRouteActive={isUpstreamRoute}
           sharedLaneGrantId={sharedLaneGrantId}
           accountRouteActive={isAccountRoute}
           settingsRouteActive={location.pathname === "/settings"}
           projectSidebarLocked={isSettingsRoute(location.pathname)}
-          onNavigate={(path, opts) => navigate(path, opts)}
+          onNavigate={(path, opts) => navigate(path === UPSTREAM_ROUTE ? upstreamPageRef.current : path, opts)}
           onOpenActivityPane={() => setActivityPaneOpen(true)}
         />
       </div>
@@ -1540,8 +1651,8 @@ ${githubReaderPin.key}`;
         isWorkAdjacentRoute={isWorkAdjacentRoute}
         navigate={navigate}
       />
-      {/* One ask after ten minutes of use; desktop-only (web has no surveys bridge). */}
-      {postBootShellReady && !isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+      {/* One ask after focused use and a completed turn; mounted on both Desktop and Web. */}
+      {postBootShellReady && import.meta.env.MODE !== "demo" ? (
         <React.Suspense fallback={null}>
           <SurveyHost />
         </React.Suspense>
@@ -1556,7 +1667,21 @@ ${githubReaderPin.key}`;
             className="relative z-[1] min-h-0 flex-1 w-full"
             data-tab-revisit={!isFirstVisit || undefined}
           >
-            {children}
+            {localProjectOfflineInfo ? (
+              <div className="flex h-full w-full items-center justify-center p-6">
+                <div className="w-full max-w-[460px]">
+                  <LocalProjectOffline
+                    projectName={localProjectOfflineInfo.projectName}
+                    machineName={localProjectOfflineInfo.machineName}
+                    onCheckAgain={() => {
+                      if (projectBinding?.kind === "remote") {
+                        void window.ade?.remoteRuntime?.connect?.(projectBinding.targetId).catch(() => undefined);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            ) : children}
           </div>
           <AppShellToastViewport />
         </main>
@@ -1565,6 +1690,11 @@ ${githubReaderPin.key}`;
       {activityPaneOpen ? (
         <React.Suspense fallback={null}>
           <ActivityPane open={activityPaneOpen} onClose={() => setActivityPaneOpen(false)} />
+        </React.Suspense>
+      ) : null}
+      {shareLinkToken ? (
+        <React.Suspense fallback={null}>
+          <LaneShareLinkDialog key={shareLinkToken} token={shareLinkToken} onClose={closeShareLink} />
         </React.Suspense>
       ) : null}
 

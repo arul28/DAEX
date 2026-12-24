@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { findWindowsGitBash } from "../ai/windowsGitBash";
+import { watchCommandEnd, type CommandEnd } from "../shared/commandEnd";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
-import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
+import { isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 
 /**
  * `ade secrets exec -- <command>`: run a command with the project's secrets in
@@ -26,8 +28,11 @@ import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot
 export const MIN_MASKED_LENGTH = 8;
 /** Output kept per stream; the tail beyond it is dropped and said so. */
 export const MAX_EXEC_OUTPUT_BYTES = 1_000_000;
+export const MAX_EXEC_STDIN_BYTES = 1_000_000;
 export const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
 export const MAX_EXEC_TIMEOUT_MS = 60 * 60_000;
+/** How long the output is still read once the command itself has exited and something it started holds it open. */
+const LEFT_OUTPUT_WAIT_MS = 2_000;
 const MASK = "[secret]";
 
 export type SecretExecResult = {
@@ -65,17 +70,28 @@ export function maskSecretValues(text: string, values: readonly string[]): strin
   return out;
 }
 
+/** The end of a long output that was cut is masked like the rest. */
+function maskBrokenOffValue(text: string, values: readonly string[]): string {
+  let cut = 0;
+  for (const form of values.filter((value) => value.length >= MIN_MASKED_LENGTH).flatMap(maskForms)) {
+    let length = Math.min(form.length - 1, text.length);
+    while (length > cut && !text.endsWith(form.slice(0, length))) length -= 1;
+    cut = Math.max(cut, length);
+  }
+  return cut >= MIN_MASKED_LENGTH ? text.slice(0, -cut) + MASK : text;
+}
+
 /**
  * The env a command runs in before the secrets go in: the person's own, as a
  * terminal gets it. A brain started from the Dock or by launchd has a bare
  * PATH, without the shell's version managers (where `npx` lives), and carries
  * the host's own keys, which would turn a Node CLI into Electron.
  */
-function userCommandEnv(): NodeJS.ProcessEnv {
+async function userCommandEnv(): Promise<NodeJS.ProcessEnv> {
   const env = userProcessEnv(process.env);
   // The terminal's order: interactive rc entries (version managers), then
   // login, then the host's, so a host `node` never shadows the person's.
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: process.env,
     includeInteractiveShell: true,
     preferShellOrder: true,
@@ -101,8 +117,28 @@ function cwdWithinAllowedRoots(cwd: string, allowedRoots: readonly string[]): st
   return null;
 }
 
+/**
+ * What a bare `sh` or `bash` runs on Windows: Git for Windows' own. `sh` is not
+ * on PATH there, and the `bash` that is on it is usually the WSL launcher,
+ * which runs in Linux without this environment. Any other command as given.
+ */
+function windowsPosixShell(file: string, env: NodeJS.ProcessEnv): string {
+  const shell = process.platform === "win32" ? /^(sh|bash)(?:\.exe)?$/i.exec(file)?.[1]?.toLowerCase() : undefined;
+  if (!shell) return file;
+  const bash = findWindowsGitBash({ env });
+  if (!bash) {
+    throw new AdeExpectedError(
+      `Could not start ${file}: it comes with Git for Windows, which is not installed here. Install it from https://git-scm.com/download/win, or use PowerShell: daex secrets exec -- powershell -Command '…' (a secret is $env:NAME there).`,
+      "user",
+    );
+  }
+  const sh = path.join(path.dirname(bash), "sh.exe");
+  return shell === "sh" && fs.existsSync(sh) ? sh : bash;
+}
+
 export async function runWithSecrets(input: {
   command: string[];
+  stdin?: string;
   cwd: string;
   /** Folders the command may run in: the project and its lanes. */
   allowedRoots: readonly string[];
@@ -110,8 +146,12 @@ export async function runWithSecrets(input: {
   timeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
 }): Promise<SecretExecResult> {
-  const [file, ...args] = input.command;
-  if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
+  const { stdin } = input;
+  if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > MAX_EXEC_STDIN_BYTES) {
+    throw new AdeExpectedError(`secrets exec stdin must be ${MAX_EXEC_STDIN_BYTES} bytes or fewer.`, "user");
+  }
+  const [requestedFile, ...args] = input.command;
+  if (!requestedFile) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
   // The command runs in the folder the check resolved (links followed), so a
   // link swapped after the check can't move it. Except a mapped drive that
   // resolves to a UNC share: cmd.exe refuses a UNC folder and would run the
@@ -121,15 +161,16 @@ export async function runWithSecrets(input: {
   const cwd = resolved && isWindowsUncLikePath(resolved) && !isWindowsUncLikePath(requested) ? requested : resolved;
   if (!cwd) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
-    throw new AdeExpectedError("`ade secrets exec` runs only inside this project or one of its lanes.", "user");
+    throw new AdeExpectedError(`daex secrets exec runs only inside this project or one of its lanes. Relative --cwd paths start in your current working directory. Set --cwd within one of these roots: ${input.allowedRoots.join(", ")}.`, "user");
   }
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new AdeExpectedError(`The folder to run in no longer exists: ${cwd}`, "user");
+    throw new AdeExpectedError(`The folder to run in does not exist: ${cwd}. Relative --cwd paths start in your current working directory.`, "user");
   }
   const timeoutMs = Math.min(Math.max(input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, 1_000), MAX_EXEC_TIMEOUT_MS);
   const names = Object.keys(input.secrets).sort();
   const values = names.map((name) => input.secrets[name]!).filter(Boolean);
-  const env: NodeJS.ProcessEnv = { ...(input.baseEnv ?? userCommandEnv()), ...input.secrets };
+  const env: NodeJS.ProcessEnv = { ...(input.baseEnv ?? await userCommandEnv()), ...input.secrets };
+  const file = windowsPosixShell(requestedFile, env);
   const invocation = shouldUseWindowsCmdWrapper(file)
     ? resolveWindowsCmdInvocation(file, args, env)
     : { command: file, args, windowsVerbatimArguments: false };
@@ -138,7 +179,7 @@ export async function runWithSecrets(input: {
     const child = spawn(invocation.command, invocation.args, {
       cwd,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       // Its own process group off Windows, so a timeout reaches everything it
       // started (each of which holds the secrets in its environment).
       detached: process.platform !== "win32",
@@ -160,9 +201,9 @@ export async function runWithSecrets(input: {
       chunks[stream].push(kept);
       sizes[stream] += kept.length;
     };
-    child.stdout?.on("data", take("stdout"));
-    child.stderr?.on("data", take("stderr"));
     const timer = setTimeout(() => {
+      // The command itself is done: its own result counts, and what it left running stays.
+      if (watch.stopWaiting()) return;
       timedOut = true;
       signalChildProcessTree(child, "SIGTERM");
       setTimeout(() => {
@@ -179,7 +220,7 @@ export async function runWithSecrets(input: {
         }
       }, 5_000).unref();
     }, timeoutMs);
-    child.on("error", (error: NodeJS.ErrnoException) => {
+    const onError = (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
       // The spawn error names the command, never a value.
       if (error.code === "ENOENT") {
@@ -188,34 +229,30 @@ export async function runWithSecrets(input: {
         return;
       }
       reject(new Error(`Could not start ${file}: ${error.message}`));
-    });
-    let settled = false;
-    let exitCode: number | null = null;
-    let exitSignal: NodeJS.Signals | null = null;
-    // A grandchild that keeps the pipes open would hold back "close" forever;
-    // after the command itself exits, its output gets two seconds more.
-    child.on("exit", (code, signal) => {
-      exitCode = code;
-      exitSignal = signal;
-      setTimeout(() => finish(code, signal), 2_000).unref();
-    });
-    child.on("close", (code, signal) => finish(code ?? exitCode, signal ?? exitSignal));
-    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
+    };
+    const onStdinError = (error: NodeJS.ErrnoException) => {
+      // A command may exit without consuming all of its input.
+      if (error.code !== "EPIPE") reject(error);
+    };
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on("error", onStdinError);
+      child.stdin.end(stdin, "utf8");
+    }
+    const finish = ({ code, signal }: CommandEnd) => {
       clearTimeout(timer);
-      // Whatever still holds the pipes gets no more of our memory.
-      destroyChildProcessStreams(child);
+      // A process it left running keeps the child object alive, so nothing of ours stays on it.
+      child.stdin?.off("error", onStdinError).destroy();
       // Masked on the whole text, so a value split across two chunks is still
       // found. A stream cut at the limit also loses its last few characters:
       // a value cut in half there would not match any form.
       const longest = Math.max(0, ...values.flatMap((value) => maskForms(value).map((form) => form.length)));
       const text = (stream: "stdout" | "stderr") => {
         const raw = Buffer.concat(chunks[stream]).toString("utf8");
-        return sizes[stream] >= MAX_EXEC_OUTPUT_BYTES ? raw.slice(0, Math.max(0, raw.length - longest)) : raw;
+        const masked = maskSecretValues(sizes[stream] >= MAX_EXEC_OUTPUT_BYTES ? raw.slice(0, Math.max(0, raw.length - longest)) : raw, values);
+        return child[stream]?.readableEnded ? masked : maskBrokenOffValue(masked, values);
       };
-      const stdout = maskSecretValues(text("stdout"), values);
-      const stderr = maskSecretValues(text("stderr"), values);
+      const stdout = text("stdout");
+      const stderr = text("stderr");
       resolve({
         exitCode: code,
         signal: signal ?? null,
@@ -227,5 +264,14 @@ export async function runWithSecrets(input: {
         unmasked: names.filter((name) => (input.secrets[name] ?? "").length < MIN_MASKED_LENGTH),
       });
     };
+    // Two seconds in total after the command itself exits, printing or not.
+    const watch = watchCommandEnd(child, {
+      quietMs: LEFT_OUTPUT_WAIT_MS,
+      maxMs: LEFT_OUTPUT_WAIT_MS,
+      onStdout: take("stdout"),
+      onStderr: take("stderr"),
+      onError,
+      onEnd: finish,
+    });
   });
 }

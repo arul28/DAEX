@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { openKvDb } from "../state/kvDb";
+import { openFreshKvDb as openKvDb } from "../../../test/freshKvDb";
 import { isCrsqliteAvailable } from "../state/crsqliteExtension";
 import {
   assertFileRequestWorkspaceVisibleToPeer,
@@ -24,7 +24,7 @@ import type { SyncPinStore } from "./syncPinStore";
 import { encodeSyncEnvelope, parseSyncEnvelope } from "./syncProtocol";
 import type { ParsedSyncEnvelope } from "./syncProtocol";
 import { windowsScaledTimeout } from "../../../../vitest.timeouts";
-import { symlinksSupported } from "../../../test/symlinks";
+import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
 
 const { execFileMock, spawnMock, spawnSyncMock } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
@@ -1062,6 +1062,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
       addressCandidates: [{ host: "192.168.1.24", kind: "lan" as const }],
     };
     const projectCatalogProvider = {
+      copyCommand: vi.fn(),
       listProjects: vi.fn(async () => ({ projects: [project] })),
       prepareProjectConnection: vi.fn(async () => ({
         ok: true,
@@ -1166,6 +1167,12 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
       };
     };
     expect(helloPayload.projects).toEqual([project]);
+    for (const action of ["projects.planCopy", "projects.executeCopy", "projects.ensureCopy", "projects.copyStatus"]) {
+      const { ack, result } = await sendCommand(client.ws, client.queue, { commandId: action, action, args: {} });
+      expect(ack.payload).toMatchObject({ accepted: false });
+      expect(result.payload).toMatchObject({ ok: false, error: { code: "forbidden_command" } });
+    }
+    expect(projectCatalogProvider.copyCommand).not.toHaveBeenCalled();
     expect(helloPayload.features.projectCatalog?.enabled).toBe(true);
     expect(helloPayload.features.projectActions?.enabled).toBe(true);
 
@@ -1652,7 +1659,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
     await waitFor(() => host.getPeerStates().find((peer) => peer.deviceId === "peer-legacy")?.syncLag === 0);
   }, windowsScaledTimeout(60_000));
 
-  it("serves workspace file operations and artifact reads while blocking .git access", async (ctx) => {
+  it("serves workspace file operations and artifact reads while blocking .git access", async () => {
     const brainDb = await openKvDb(makeDbPath("ade-sync-files-"), createLogger() as any);
     const projectRoot = makeProjectRoot("ade-sync-files-project-");
     const workspaceRoot = path.join(projectRoot, "workspace");
@@ -1825,12 +1832,14 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
     expect(mobileWritePayload.error).toBeUndefined();
     expect(fs.readFileSync(path.join(workspaceRoot, "notes.txt"), "utf8")).toBe("mobile update");
 
+    // A diff save must not overwrite the neighboring file just edited above.
+    fs.writeFileSync(path.join(workspaceRoot, " notes.txt"), "second file");
     const atomicWrite = await sendCommand(phoneClient.ws, phoneClient.queue, {
       commandId: "mobile-atomic-write",
       action: "files.writeTextAtomic",
       args: {
         laneId: "lane-1",
-        path: "notes.txt",
+        path: " notes.txt",
         text: "mobile atomic update",
       },
     });
@@ -1840,7 +1849,8 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
     expect(atomicAckPayload.status).toBe("accepted");
     expect(atomicResultPayload.ok).toBe(true);
     expect(atomicResultPayload.error).toBeUndefined();
-    expect(fs.readFileSync(path.join(workspaceRoot, "notes.txt"), "utf8")).toBe("mobile atomic update");
+    expect(fs.readFileSync(path.join(workspaceRoot, " notes.txt"), "utf8")).toBe("mobile atomic update");
+    expect(fs.readFileSync(path.join(workspaceRoot, "notes.txt"), "utf8")).toBe("mobile update");
 
     client.ws.send(encodeSyncEnvelope({
       type: "file_request",
@@ -1874,17 +1884,13 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
     expect(blockedPayload.ok).toBe(false);
     expect(blockedPayload.error?.message).toMatch(/\.git/i);
 
-    // The file-link case needs a link this host may refuse; everything above
-    // needs none and has already run.
-    if (!symlinksSupported) {
-      ctx.skip();
-      return;
-    }
-
-    const artifactLinkPath = path.join(projectRoot, ".ade", "artifacts", "linked-secret.txt");
+    // Exercise the same escape via a directory junction on Windows hosts
+    // that cannot create a file symlink.
+    const link = path.join(projectRoot, ".ade", "artifacts", symlinksSupported ? "linked.txt" : "linked");
     fs.writeFileSync(outsideArtifact, "secret", "utf8");
-    // The name sits under .ade/artifacts; the file it opens does not.
-    fs.symlinkSync(outsideArtifact, artifactLinkPath);
+    if (symlinksSupported) fs.symlinkSync(outsideArtifact, link);
+    else createTestDirectoryLink(outsideDir, link);
+    const artifactLinkPath = symlinksSupported ? link : path.join(link, path.basename(outsideArtifact));
 
     client.ws.send(encodeSyncEnvelope({
       type: "file_request",
@@ -1901,7 +1907,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
     expect(linkedArtifactPayload.ok).toBe(false);
     expect(linkedArtifactPayload.error?.message).toMatch(/\.ade\/artifacts/i);
 
-    fs.rmSync(artifactLinkPath, { force: true });
+    fs.unlinkSync(link);
     fs.rmSync(outsideArtifact, { force: true });
   });
 

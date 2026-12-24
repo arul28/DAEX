@@ -13,6 +13,9 @@ import { CommandPaletteGlyph, paletteCaption } from "./commandPaletteMarks";
  */
 export type PaletteSelection = {
   get: () => number;
+  picked: () => boolean;
+  pick: (next: SetStateAction<number>) => void;
+  reset: () => void;
   /** Highlight a row and tell the rows that changed. */
   set: (next: SetStateAction<number>) => void;
   /**
@@ -28,9 +31,19 @@ export type PaletteSelection = {
 
 export function createPaletteSelection(initial = 0): PaletteSelection {
   let current = initial;
+  let picked = false;
   const listeners = new Set<() => void>();
   return {
     get: () => current,
+    picked: () => picked,
+    pick(next) {
+      picked = true;
+      this.set(next);
+    },
+    reset() {
+      picked = false;
+      this.set(0);
+    },
     set: (next) => {
       const value = typeof next === "function" ? next(current) : next;
       if (value === current) return;
@@ -38,6 +51,7 @@ export function createPaletteSelection(initial = 0): PaletteSelection {
       for (const listener of listeners) listener();
     },
     setQuietly: (next) => {
+      picked = false;
       current = next;
     },
     notify: () => {
@@ -115,7 +129,7 @@ function PaletteCommandRowImpl<C extends PaletteCommand>({
           "mx-2 flex w-[calc(100%-1rem)] items-center gap-3 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors",
           isSelected ? "bg-fg/[0.06]" : "hover:bg-fg/[0.04]",
         )}
-        onMouseEnter={() => selection.set(index)}
+        onPointerMove={() => selection.pick(index)}
         onClick={() => onRun(command)}
       >
         <CommandPaletteGlyph id={command.id} />

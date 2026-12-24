@@ -19,28 +19,33 @@ struct MobileAccessGateView: View {
   @Environment(\.duoLayout) private var duoLayout
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
   private var syncService: SyncService { syncPublishes.service }
   @State private var presentedSheet: MobileAccessGateSheet?
+  @State private var openSignInWithEmail = false
+  @State private var gateSignInBusy: ADEAnalyticsSignInProvider?
+  @State private var gateDirectGithubFallback = false
   @State private var accountConnectionError: String?
   @State private var pinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
   @State private var appeared = false
 
   var body: some View {
-    // Lift the single column above the horizon. Split panes center independently.
+    // Lift the single column slightly when showing a single CTA; keep balanced when the full sign-in stack is on the gate.
     let singleColumn = duoLayout.fold == .none && verticalSizeClass != .compact
-    let spacing: CGFloat = duoLayout.isWide ? 40 : 32
+    let showsInlineProviders = accountConfigured && !accountSignedIn && !accountLoading
+    let spacing: CGFloat = duoLayout.isWide ? 36 : (showsInlineProviders ? 26 : 32)
     NavigationStack {
       HubCenteredPage(maxWidth: 420, spacing: spacing, splitWhenShort: true) {
-        SignInHero(invited: syncService.pendingInviteCode != nil && !accountSignedIn, appeared: appeared)
+        SignInHero(heldCode: accountSignedIn ? nil : syncService.pendingInviteCode, appeared: appeared)
       } actions: {
-        VStack(spacing: spacing) {
+        VStack(spacing: showsInlineProviders ? 24 : spacing) {
           SignInCapabilities()
             .modifier(GateEntrance(appeared: appeared, delay: 0.12))
           accountActions
             .modifier(GateEntrance(appeared: appeared, delay: 0.22))
         }
-        .padding(.bottom, singleColumn ? 64 : 0)
+        .padding(.bottom, singleColumn ? (showsInlineProviders ? 12 : 64) : 0)
       }
       .adeAtmosphericBackground(.hero)
       .toolbar(.hidden, for: .navigationBar)
@@ -54,7 +59,8 @@ struct MobileAccessGateView: View {
         AccountSignInView(
           onConnect: connectToAccountMachine,
           onFinish: onContinue,
-          finishesOnSignIn: true
+          finishesOnSignIn: true,
+          startWithEmail: openSignInWithEmail
         )
       case .pairMachine:
         ConnectionSettingsView(syncService: syncService, pairingOnly: true)
@@ -105,6 +111,15 @@ struct MobileAccessGateView: View {
         presentedSheet = .pairMachine
       }
     }
+    .onChange(of: account.phase) { _, newValue in
+      guard newValue == .signedIn, presentedSheet == nil else { return }
+      PrivacyPolicyNotice.markSeen()
+      onContinue()
+    }
+    .onChange(of: account.lastError) { _, newError in
+      guard newError != nil, presentedSheet == nil else { return }
+      ADEHaptics.error()
+    }
     .onChange(of: syncService.hasPairedHost) { _, isPaired in
       guard isPaired else { return }
       if presentedSheet == .pairMachine {
@@ -118,32 +133,56 @@ struct MobileAccessGateView: View {
   }
 
   private var accountActions: some View {
-    VStack(spacing: 14) {
-      Button {
-        accountConnectionError = nil
-        presentedSheet = .signIn
-      } label: {
-        Group {
-          if accountLoading {
-            HStack(spacing: 8) {
-              ProgressView()
-                .controlSize(.small)
-              Text("Checking account…")
-            }
-          } else {
-            Text(accountSignedIn ? "View your computers" : "Sign in")
-          }
+    VStack(spacing: 12) {
+      if accountLoading {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Checking account…")
         }
         .font(.headline)
-        .foregroundStyle(scheme == .dark ? ADEColor.pageBackground : Color.white)
+        .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, minHeight: 52)
-      }
-      .buttonStyle(ADEKitButtonStyle(
-        prominent: true, wide: true, brand: scheme == .dark ? .white : ADEColor.accentDeep
-      ))
-      .disabled(!accountConfigured || accountLoading)
+      } else if accountSignedIn {
+        Button {
+          accountConnectionError = nil
+          account.lastError = nil
+          openSignInWithEmail = false
+          presentedSheet = .signIn
+        } label: {
+          Text("View your computers")
+            .font(.headline)
+            .foregroundStyle(scheme == .dark ? ADEColor.pageBackground : Color.white)
+            .frame(maxWidth: .infinity, minHeight: 52)
+        }
+        .buttonStyle(ADEKitButtonStyle(
+          prominent: true, wide: true, brand: scheme == .dark ? .white : ADEColor.accentDeep
+        ))
+        .disabled(!accountConfigured)
+      } else if accountConfigured {
+        VStack(spacing: 10) {
+          AccountSocialProviderStack(
+            lastUsed: AccountService.lastSignInProvider,
+            busyProvider: gateSignInBusy,
+            showDirectGithubFallback: gateDirectGithubFallback,
+            onGithub: { mode in await gateSignInGithub(mode: mode) },
+            onApple: { await gateSignIn(.apple) { try await account.signInWithApple() } },
+            onGoogle: { await gateSignIn(.google) { try await account.signInWithOAuth(.google) } }
+          )
 
-      if !accountConfigured && !accountLoading {
+          Button("Use email instead") {
+            accountConnectionError = nil
+            account.lastError = nil
+            openSignInWithEmail = true
+            presentedSheet = .signIn
+          }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(minHeight: 38)
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("account-sign-in-use-email")
+        }
+        .disabled(gateSignInBusy != nil)
+      } else {
         Text("Account sign-in is not configured on this device.")
           .font(.footnote)
           .foregroundStyle(ADEColor.textMuted)
@@ -187,7 +226,7 @@ struct MobileAccessGateView: View {
         .fixedSize(horizontal: false, vertical: true)
       }
 
-      if syncService.connectionState == .connecting,
+      if syncService.presentedConnectionState == .connecting,
          let stage = syncService.accountConnectStageLabel {
         Text(stage)
           .font(.footnote.weight(.medium))
@@ -196,12 +235,13 @@ struct MobileAccessGateView: View {
           .transition(.opacity)
       }
 
-      if let accountConnectionError {
+      if let displayedError = accountConnectionError ?? account.lastError {
         VStack(spacing: 8) {
-          Text(accountConnectionError)
+          Text(displayedError)
             .font(.footnote)
             .foregroundStyle(ADEColor.dangerText)
             .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
           if let fallbackHost = syncService.accountPairingPinFallbackHost {
             Button("Pair with PIN instead") {
               pinPreset = .discover(fallbackHost)
@@ -215,6 +255,34 @@ struct MobileAccessGateView: View {
       }
     }
     .frame(maxWidth: 336)
+  }
+
+  private func gateSignInGithub(mode: String?) async {
+    let attemptedInstall = (mode ?? (AccountService.lastSignInProvider == .github ? "authorize" : "install")) == "install"
+    await gateSignIn(.github) { try await account.signInWithGithubOneStep(mode: mode) }
+    if !account.isSignedIn, attemptedInstall {
+      gateDirectGithubFallback = true
+    } else if account.isSignedIn {
+      gateDirectGithubFallback = false
+    }
+  }
+
+  private func gateSignIn(_ kind: ADEAnalyticsSignInProvider, _ operation: @escaping () async throws -> Void) async {
+    guard gateSignInBusy == nil else { return }
+    gateSignInBusy = kind
+    accountConnectionError = nil
+    account.lastError = nil
+    do {
+      try await operation()
+      ADEHaptics.success()
+    } catch {
+      if !AccountSignInCancellation.isUserCancellation(error) {
+        let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        accountConnectionError = detail.isEmpty ? "Sign-in didn't finish. Try again." : detail
+        ADEHaptics.error()
+      }
+    }
+    gateSignInBusy = nil
   }
 
   private func connectToAccountMachine(_ machine: AccountMachine) {
@@ -240,9 +308,11 @@ struct MobileAccessGateView: View {
 
 /// The compact variant is also used in Settings, where the panel is already visible.
 struct SignInHero: View {
-  var invited: Bool
+  /// The code held for sign-in: a friend's invite, or a promo code.
+  var heldCode: String?
   var compact = false
   var appeared = true
+  @State private var promoOffer: PromoOffer?
 
   var body: some View {
     VStack(spacing: compact ? 16 : 26) {
@@ -258,8 +328,16 @@ struct SignInHero: View {
           .font(compact ? .title3.weight(.semibold) : .title.bold())
           .foregroundStyle(ADEColor.textPrimary)
           .accessibilityAddTraits(.isHeader)
-        if invited {
-          Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+        if let heldCode, let reward = promoOffer?.reward {
+          PromoRewardCard(code: heldCode, words: reward)
+            .padding(.top, 10)
+            .accessibilityIdentifier("access-gate-invite")
+        } else if let heldCode {
+          Label(!PendingInvite.isPromo(heldCode)
+            ? "You were invited. Sign up and your invite is added."
+            : promoOffer == .closed
+              ? "This code has ended. You can still sign in."
+              : "\(heldCode) is added when you sign up.", systemImage: "gift.fill")
             .font(.footnote.weight(.medium))
             .foregroundStyle(ADEColor.accentText)
             .padding(.top, 6)
@@ -269,6 +347,12 @@ struct SignInHero: View {
       .multilineTextAlignment(.center)
       .fixedSize(horizontal: false, vertical: true)
       .modifier(GateEntrance(appeared: appeared, delay: 0.10))
+    }
+    .task(id: heldCode) {
+      promoOffer = nil
+      guard let heldCode, PendingInvite.isPromo(heldCode) else { return }
+      let offer = await PromoOffer.lookUp(heldCode)
+      if !Task.isCancelled { promoOffer = offer }
     }
   }
 }
@@ -336,9 +420,9 @@ private struct SignInCapabilities: View {
   }
 
   @ViewBuilder private var capabilities: some View {
-    Label("Live lanes", systemImage: "arrow.triangle.branch")
-    Label("All your computers", systemImage: "macbook.and.iphone")
-    Label("Cloud", systemImage: "cloud")
+    Label("Any agent", systemImage: "sparkles")
+    Label("Your repos", systemImage: "folder")
+    Label("Free cloud", systemImage: "cloud")
   }
 
   private struct GateCapabilityStyle: LabelStyle {

@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { isForeignUncPath } from "../shared/utils";
 import {
+  APPLE_PLAN_PREF_SLOTS,
   isApplePlanPrefSlot,
   isAppleSpendConsentResource,
   isMobilePlanIntent,
+  type ApplePlanPreferencesResult,
   type ApplePlanPrefSlot,
   type ApplePlanRequestArgs,
   type AppleRequesterSurfaceKind,
@@ -24,7 +26,10 @@ import type { CloudPhoneStatusView } from "../../../shared/cloudPhone";
 import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
-import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
+import { borrowedMacFact } from "../devicePicks/devicePlaces";
+import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
+import { APPLE_LAST_DEVICE_TYPE_KEY } from "../ios/laneDeviceRegistry";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readExpoCliAccount } from "../expo/expoCliAccount";
 import {
@@ -37,12 +42,37 @@ import {
   createApplePlanResolver,
   defaultProbeHost,
   type ApplePlanResolver,
+  type ApplePlanResolverDeps,
+  type RawCloudMacFact,
   type PhysicalIphoneProbe,
   type RawAscFact,
   type RawCloudIphoneFact,
   type RawHostProbeResult,
   type RawPeerMacFact,
 } from "./applePlanResolver";
+
+/**
+ * The card's simulator line reads this Mac's runtimes for the plan's own lane:
+ * a call with no lane would be taken as the one busy lane's and keep that
+ * lane's device awake. A failed read is no line on the card, and a warning.
+ */
+function readSimulatorModels(service: ApplePlanRuntimeHost["iosSimulatorService"]): ApplePlanResolverDeps["readSimulatorModels"] {
+  const deviceList = service?.deviceList?.bind(service);
+  if (!deviceList) return null;
+  return async (laneId) => {
+    const list = await deviceList({ installed: false, runtimes: true, laneId }).catch((error: unknown) => {
+      captureProblem("Apple plan could not read installed simulator runtimes", {
+        level: "warning",
+        handled: true,
+        fingerprint: ["apple", "plan_simulator_models_read_failed"],
+        tags: { area: "apple_plan" },
+        extra: { error: error instanceof Error ? error.message : String(error) },
+      });
+      return null;
+    });
+    return list?.runtimes?.length ? { runtimes: list.runtimes, lastDeviceType: list.lastDeviceType ?? null } : null;
+  };
+}
 
 /**
  * Runtime glue that connects `createApplePlanResolver` and `createApplePlanPrefsStore`
@@ -53,7 +83,7 @@ import {
 export type ApplePlanRuntimeHost = {
   projectId: string;
   projectRoot: string | null;
-  db: ApplePlanPrefsDb | null;
+  db: (ApplePlanPrefsDb & { getJson?<T>(key: string): T | null }) | null;
   iosSimulatorService?: {
     getClaimedDevice?(args?: { laneId?: string | null }): string | null;
     getStatus?(args?: unknown): Promise<{
@@ -62,14 +92,18 @@ export type ApplePlanRuntimeHost = {
       laneDevice?: { udid?: string | null } | null;
       xcode?: { version?: string | null; firstLaunchPending?: boolean } | null;
     }>;
+    /** With `runtimes`: the installed runtimes, their models, and the last-used model. */
+    deviceList?(args: { installed?: boolean; runtimes?: boolean; laneId?: string | null }): Promise<Pick<AppleDeviceListResult, "runtimes" | "lastDeviceType">>;
   } | null;
   agentChatService?: {
-    getDeviceSources?(args: { sessionId?: string }): ChatDeviceSourcesResult | null;
-    setDeviceSource?(args: ChatSetDeviceSourceArgs): unknown;
     requestChatInput?: Parameters<typeof createApplePlanResolver>[0]["requestChatInput"];
     tellAgent?: (chatSessionId: string, text: string) => Promise<void>;
     recordChoiceReceipt?: Parameters<typeof createApplePlanResolver>[0]["recordChoiceReceipt"];
   } | null;
+  /** Where the person said iPhone work runs, and how to ask them (`services/devicePicks`). */
+  where?: ApplePlanResolverDeps["where"];
+  /** This chat's own borrowed cloud Mac, when it has one. */
+  ownCloudMacState?: (chatSessionId: string) => Promise<"running" | "asleep" | null>;
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
   lookupAscAppRecord?: Parameters<typeof createApplePlanResolver>[0]["lookupAscAppRecord"];
   getAccountId?: () => string | null;
@@ -131,7 +165,7 @@ function shownCredits(status: CloudAccountStatus | null, units: number | undefin
     ? Math.round(units * cloudCreditScaleOf(status) * 1000) / 1000 : null;
 }
 
-export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
+export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
   const prefs = createApplePlanPrefsStore({ db: host.db });
 
   const probeHost = async (input: { laneId: string | null; minXcodeVersion: string | null }): Promise<RawHostProbeResult> => {
@@ -376,33 +410,17 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       defaultTeamId: defaultTeam?.id ?? null,
       defaultTeamName: defaultTeam?.name ?? status.teamName ?? null,
       storage: status.storage,
+      allowLocalAscLogin: status.allowLocalAscLogin === true,
       teams,
     };
   };
 
-  const readChatIosOverride = (chatSessionId: string): string | null => {
-    try {
-      const res = host.agentChatService?.getDeviceSources?.({ sessionId: chatSessionId });
-      const ios = res?.sources?.ios as ({ kind?: string; machineKey?: string; machineName?: string } | null | undefined);
-      if (!ios) return null;
-      if (ios.kind === "here") return "local-mac";
-      if (ios.kind === "cloud") return "ios@cloud";
-      if (ios.kind === "machine") return ios.machineKey ? `machine:${ios.machineKey}` : (ios.machineName ? `ios@${ios.machineName}` : null);
-      return null;
-    } catch {
-      return null;
-    }
-  };
-
-  const setChatIosOverride = (
-    chatSessionId: string,
-    target: { kind: "here" } | { kind: "cloud" } | { kind: "machine"; machineKey: string; machineName: string },
-  ): void => {
-    try {
-      host.agentChatService?.setDeviceSource?.({ sessionId: chatSessionId, kind: "ios", source: target });
-    } catch {
-      // Best effort: chat override sync should never undo a saved human preference.
-    }
+  const probeCloudMac = async (input: { chatSessionId: string | null }): Promise<RawCloudMacFact | null> => {
+    const [status, own] = await Promise.all([
+      readAccount(),
+      input.chatSessionId ? host.ownCloudMacState?.(input.chatSessionId).catch(() => null) ?? null : null,
+    ]);
+    return borrowedMacFact(status, own) ?? null;
   };
 
   const resolver: ApplePlanResolver = createApplePlanResolver({
@@ -413,6 +431,8 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     probeHost,
     probeFleet,
     probeCloudIphone,
+    probeCloudMac,
+    where: host.where ?? null,
     hasHumanCloudPhoneHold: host.hasHumanCloudPhoneHold,
     probeAsc,
     getAccountId: host.getAccountId,
@@ -434,8 +454,6 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
         })),
       };
     }),
-    readChatIosOverride,
-    setChatIosOverride,
     requestChatInput: host.agentChatService?.requestChatInput ?? null,
     tellAgent: host.agentChatService?.tellAgent ?? null,
     recordChoiceReceipt: host.agentChatService?.recordChoiceReceipt ?? null,
@@ -443,6 +461,25 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     // A free local run is only the obvious pick while this machine has room.
     readMemoryStress: async () => (await memoryPressureReader().get()).level,
     readExpoAccount: () => readExpoCliAccount(),
+    // The models this Mac's runtimes run, for the card's simulator line.
+    readSimulatorModels: readSimulatorModels(host.iosSimulatorService ?? null),
+    readLastSimulatorModel: host.db?.getJson
+      ? () => {
+        try {
+          const value = host.db?.getJson?.<string>(APPLE_LAST_DEVICE_TYPE_KEY);
+          return typeof value === "string" && value.trim() ? value.trim() : null;
+        } catch (error) {
+          captureProblem("Apple plan could not read last simulator model", {
+            level: "warning",
+            handled: true,
+            fingerprint: ["apple", "plan_last_sim_model_read_failed"],
+            tags: { area: "apple_plan" },
+            extra: { error: error instanceof Error ? error.message : String(error) },
+          });
+          return null;
+        }
+      }
+      : null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {
@@ -453,7 +490,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     return { writer, agentCaller: false as const };
   };
 
-  return {
+  const methods = {
     plan: async (rawArgs?: unknown) => {
       const record = asObject(rawArgs);
       const intent = isMobilePlanIntent(record.intent) ? record.intent : "preview";
@@ -469,6 +506,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       const args: ApplePlanRequestArgs = {
         intent,
         ask: record.ask === true,
+        ...(typeof record.targetPreference === "string" ? { targetPreference: record.targetPreference.trim() } : {}),
         path: typeof record.path === "string" ? record.path : null,
         laneId: typeof record.laneId === "string" ? record.laneId : null,
         chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
@@ -476,6 +514,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
         surface,
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),
         ...(record.change === true ? { change: true } : {}),
+        ...(typeof record.why === "string" && record.why.trim() ? { why: record.why.trim() } : {}),
       };
       const projectRoot = typeof record.projectRoot === "string" ? record.projectRoot : undefined;
       // A folder outside the lane (a person's own app folder): only a caller the
@@ -510,15 +549,20 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       return resolver.plan({ ...args, projectRoot, cwd: typeof record.cwd === "string" ? record.cwd : undefined, outsideFolders });
     },
 
-    getPlanPreferences: (rawArgs?: unknown) => {
+    getPlanPreferences: (rawArgs?: unknown): ApplePlanPreferencesResult => {
       const record = asObject(rawArgs);
       const laneId = typeof record.laneId === "string" ? record.laneId : null;
       const chatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId : null;
-      return prefs.getPreferences({
-        projectId: host.projectId,
-        laneId,
-        chatIosOverride: chatSessionId ? readChatIosOverride(chatSessionId) : null,
-      });
+      const pick = chatSessionId ? host.where?.resolve({ kind: "ios", chatSessionId, laneId }) : null;
+      return {
+        ...prefs.getPreferences({
+          projectId: host.projectId,
+          laneId,
+          chatIosOverride: pick?.scope === "chat" ? pick.place : null,
+        }),
+        // The slots this brain stores, so a newer client can tell an older brain apart.
+        slots: [...APPLE_PLAN_PREF_SLOTS],
+      };
     },
 
     setPlanPreference: (rawArgs?: unknown) => {
@@ -592,4 +636,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       );
     },
   };
+
+  /** `places` stays out of the methods: those are actions any caller can name. */
+  return { methods, places: resolver.places };
 }

@@ -8,7 +8,6 @@ import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersion
 import { validatePinEntries, type PinPlatformInput } from "./rolloutRings";
 import {
   DEFAULT_APP_ID,
-  DEFAULT_RING_NAME,
   RingValidationError,
   normalizeAppId,
   normalizeLayerOffer,
@@ -76,9 +75,10 @@ export type LayerOfferChange = {
  * Sets (or with `offer: null` clears) the layer offer of existing ring pins:
  * one platform, or every platform of the ring when `platform` is omitted.
  * `onlyIfAuto` limits the change to pins marked `auto_layer_offer`; `auto`
- * sets or clears that mark. Refuses the `default` ring. A layer offer rides
- * on a pin, so a ring with no pin for the platform is an error (except for
- * `onlyIfAuto`, which then changes nothing).
+ * sets or clears that mark. Any ring takes offers; on `default` the track's
+ * `layerRolloutPercent` decides who is served one. A layer offer rides on a
+ * pin, so a ring with no pin for the platform is an error (except for `onlyIfAuto`, which then changes
+ * nothing).
  */
 export async function setRingLayerOffer(
   db: D1Database,
@@ -98,7 +98,6 @@ export async function setRingLayerOffer(
   if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
   const ringName = normalizeRingName(args.ringName);
   if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
-  if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Layer offers are ring-only; the default ring never gets one.");
   const hasPlatform = args.platform !== undefined && args.platform !== null && args.platform !== "";
   const platform = hasPlatform ? normalizePlatform(args.platform) : null;
   if (hasPlatform && !platform) throw new RingValidationError(`Invalid platform: ${String(args.platform)}`);
@@ -179,8 +178,7 @@ export type AutoRingSyncResult = {
  * machine that has to take the full update (its shell no longer matches the
  * layer) gets the same release, not the build the ring was pinned to first.
  *
- * - Refuses `default`; a ring with no pin marked `auto_layer_offer` is left
- *   exactly as it is.
+ * - A ring with no pin marked `auto_layer_offer` is left exactly as it is.
  * - Moves only pins that already exist. A darwin or win32 pin moves only when
  *   it is marked auto itself; a `*` or Linux pin (no layers) moves with the
  *   ring's mark.
@@ -211,7 +209,6 @@ export async function syncAutoRingRelease(
   if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
   const ringName = normalizeRingName(args.ringName);
   if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
-  if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Automatic ring sync is ring-only; the default ring never moves on its own.");
   const targetVersion = normalizeVersion(args.targetVersion);
   if (!targetVersion) throw new RingValidationError(`Invalid version: ${args.targetVersion}`);
   if (!args.platforms.length) throw new RingValidationError("At least one platform entry is required");

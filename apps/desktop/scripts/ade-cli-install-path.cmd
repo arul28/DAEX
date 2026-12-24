@@ -2,13 +2,28 @@
 setlocal enabledelayedexpansion
 
 set "SCRIPT_DIR=%~dp0"
+set "ADE_CLI_NAME=ade"
+set "ADE_BUNDLED_CHANNEL="
+set "CHANNEL_FILE=%SCRIPT_DIR%channel"
+if exist "%CHANNEL_FILE%" (
+  for /f "usebackq tokens=1" %%C in ("%CHANNEL_FILE%") do if not defined ADE_BUNDLED_CHANNEL set "ADE_BUNDLED_CHANNEL=%%C"
+)
+if /I "%ADE_BUNDLED_CHANNEL%"=="beta" set "ADE_CLI_NAME=ade-beta"
+if /I "%ADE_BUNDLED_CHANNEL%"=="alpha" set "ADE_CLI_NAME=ade-alpha"
+
 set "ADE_BIN=%ADE_BIN%"
-if "%ADE_BIN%"=="" set "ADE_BIN=%SCRIPT_DIR%bin\ade.cmd"
+if "%ADE_BIN%"=="" (
+  if exist "%SCRIPT_DIR%bin\%ADE_CLI_NAME%.cmd" (
+    set "ADE_BIN=%SCRIPT_DIR%bin\%ADE_CLI_NAME%.cmd"
+  ) else (
+    set "ADE_BIN=%SCRIPT_DIR%bin\ade.cmd"
+  )
+)
 
 set "TARGET_PATH=%~1"
 if "%TARGET_PATH%"=="" (
   if defined LOCALAPPDATA (
-    set "TARGET_PATH=%LOCALAPPDATA%\ADE\bin\ade.cmd"
+    set "TARGET_PATH=%LOCALAPPDATA%\ADE\bin\%ADE_CLI_NAME%.cmd"
   ) else (
     rem CMD parses the entire parenthesized block before running it, so
     rem `%ADE_USER_HOME%` would expand to its pre-block (empty) value on every
@@ -18,7 +33,7 @@ if "%TARGET_PATH%"=="" (
     set "ADE_USER_HOME=%USERPROFILE%"
     if "!ADE_USER_HOME!"=="" set "ADE_USER_HOME=%HOMEDRIVE%%HOMEPATH%"
     if "!ADE_USER_HOME!"=="" set "ADE_USER_HOME=%CD%"
-    set "TARGET_PATH=!ADE_USER_HOME!\AppData\Local\ADE\bin\ade.cmd"
+    set "TARGET_PATH=!ADE_USER_HOME!\AppData\Local\ADE\bin\%ADE_CLI_NAME%.cmd"
   )
 )
 
@@ -51,11 +66,11 @@ for %%I in ("%TARGET_PATH%") do set "TARGET_EXT=%%~xI"
 set "ALIAS_PATH="
 if /I "%TARGET_NAME%"=="ade" set "ALIAS_PATH=%TARGET_DIR%daex%TARGET_EXT%"
 if /I "%TARGET_NAME:~0,4%"=="ade-" set "ALIAS_PATH=%TARGET_DIR%daex%TARGET_NAME:~3%%TARGET_EXT%"
-rem Never replace a `daex` someone else wrote. Ours runs bin\ade.cmd.
+rem Never replace a `daex` someone else wrote. Ours runs bin\ade.cmd (or a channel twin).
 if defined ALIAS_PATH if exist "%ALIAS_PATH%" (
-  findstr /I /C:"ade.cmd" /C:"ADE_APPIMAGE_CLI" "%ALIAS_PATH%" >nul 2>nul
+  findstr /I /C:"ade.cmd" /C:"ade-beta.cmd" /C:"ade-alpha.cmd" /C:"ade-cli\bin" /C:"ADE_APPIMAGE_CLI" "%ALIAS_PATH%" >nul 2>nul
   if errorlevel 1 (
-    echo ade install: left the existing %ALIAS_PATH% alone; the ade command still works. 1>&2
+    echo ade install: left the existing %ALIAS_PATH% alone; the %TARGET_NAME% command still works. 1>&2
     set "ALIAS_PATH="
   )
 )
@@ -66,13 +81,17 @@ if defined ALIAS_PATH (
     echo exit /b %%ERRORLEVEL%%
   ) > "%ALIAS_PATH%"
   if errorlevel 1 (
-    echo ade install: could not write %ALIAS_PATH%; the ade command still works. 1>&2
+    echo ade install: could not write %ALIAS_PATH%; the %TARGET_NAME% command still works. 1>&2
     set "ALIAS_PATH="
   )
 )
 
 call :write_git_bash_shim "%TARGET_PATH%"
 if defined ALIAS_PATH call :write_git_bash_shim "%ALIAS_PATH%"
+
+if not "%ADE_SKIP_CLI_LAUNCHER%"=="1" (
+  call :install_native_launcher "%TARGET_PATH%" "%ALIAS_PATH%"
+)
 
 if not "%ADE_SKIP_USER_PATH_UPDATE%"=="1" (
   call :ensure_user_path "%TARGET_DIR%"
@@ -107,6 +126,24 @@ for %%I in ("%ADE_BIN%") do set "ADE_GIT_BASH_SOURCE=%%~dpIade"
 for %%I in ("%~1") do set "ADE_GIT_BASH_TARGET=%%~dpnI"
 if not exist "%ADE_GIT_BASH_SOURCE%" exit /b 0
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$q=[string][char]39; $s=$env:ADE_GIT_BASH_SOURCE.Replace([string][char]92, '/').Replace($q, $q + [char]92 + $q + $q); [IO.File]::WriteAllText($env:ADE_GIT_BASH_TARGET, '#!/bin/sh' + [char]10 + 'exec ' + $q + $s + $q + ' ' + [char]34 + '$@' + [char]34 + [char]10)" >nul 2>nul
+exit /b 0
+
+:install_native_launcher
+setlocal DisableDelayedExpansion
+rem Native `<name>.exe` + `<name>.launch` beside `.cmd`: PATHEXT puts `.EXE`
+rem before `.CMD`, so PowerShell and cmd skip cmd.exe and keep multi-line args
+rem intact. Paths ride in env vars so trailing backslashes and spaces stay data.
+rem Best effort: a missing helper or copy error leaves the `.cmd` wrappers live.
+set "ADE_LAUNCHER_HELPER=%SCRIPT_DIR%windows-cli-launcher-install.ps1"
+if not exist "%ADE_LAUNCHER_HELPER%" (
+  echo ade install: native CLI launcher helper missing at %ADE_LAUNCHER_HELPER%; keeping .cmd wrappers only. 1>&2
+  exit /b 0
+)
+set "ADE_LAUNCHER_SCRIPT_DIR=%SCRIPT_DIR%"
+set "ADE_LAUNCHER_TARGET_PATH=%~1"
+set "ADE_LAUNCHER_ALIAS_PATH=%~2"
+set "ADE_LAUNCHER_ADE_BIN=%ADE_BIN%"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ADE_LAUNCHER_HELPER%"
 exit /b 0
 
 :ensure_user_path

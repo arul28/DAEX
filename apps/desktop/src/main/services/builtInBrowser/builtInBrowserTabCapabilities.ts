@@ -104,6 +104,7 @@ import {
   buildBuiltInBrowserHar,
   builtInBrowserUploadRoots,
   resolveReadableBrowserFiles,
+  type BuiltInBrowserAllowedUploadFile,
   clampBuiltInBrowserEmulationViewScale,
   clampBuiltInBrowserZoomFactor,
   filterBuiltInBrowserConsoleLog,
@@ -138,6 +139,7 @@ import type {
   BuiltInBrowserElementTargetInput,
 } from "./builtInBrowserService";
 import { evaluateInTab } from "./builtInBrowserCdp";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { DEMO_RAW_FILE_EXTENSION, type DemoArtifactMetadata, type DemoEngine, type DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import { demoProofSentence, recordingStopSentence } from "../../../shared/demoVideo/demoProofText";
 import type {
@@ -166,15 +168,94 @@ const READ_TEXT_ISOLATED_WORLD_ID = 1_071_131;
 const readTextSource = (selector: string | null): string => `(() => {
   const selector = ${JSON.stringify(selector)};
   const clean = (value) => String(value || "").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+  const shadowVisibleText = (root, win) => {
+    const parts = [];
+    const visit = (node, depth) => {
+      if (!node || depth > 24) return;
+      if (node.nodeType === 3) { parts.push(node.textContent || ""); return; }
+      if (node.nodeType === 1) {
+        const tag = (node.tagName || "").toUpperCase();
+        if (tag === "STYLE" || tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
+        try {
+          const st = (win || window).getComputedStyle(node);
+          if (st && (st.display === "none" || st.visibility === "hidden")) return;
+        } catch {}
+        if (tag === "BR") { parts.push("\\n"); return; }
+      }
+      for (let c = node.firstChild; c; c = c.nextSibling) visit(c, depth + 1);
+    };
+    visit(root, 0);
+    return clean(parts.join(" "));
+  };
+  const collectSupplementalText = (root, win, depth) => {
+    if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return [];
+    const chunks = [];
+    for (const el of Array.from(root.querySelectorAll("*"))) {
+      if (el.shadowRoot) {
+        const srText = shadowVisibleText(el.shadowRoot, win);
+        if (srText) chunks.push(srText);
+        chunks.push(...collectSupplementalText(el.shadowRoot, win, depth + 1));
+      }
+      const tag = el.tagName;
+      if (tag === "IFRAME" || tag === "FRAME") {
+        try {
+          const doc = el.contentDocument;
+          const body = doc && (doc.body || doc.documentElement);
+          if (body) {
+            const frameText = clean(body.innerText ?? body.textContent);
+            if (frameText) chunks.push(frameText);
+            chunks.push(...collectSupplementalText(doc, doc.defaultView || win, depth + 1));
+          }
+        } catch {}
+      } else if (!el.childElementCount && !String(el.textContent || "").trim()) {
+        try {
+          for (const pseudo of ["::before", "::after"]) {
+            const raw = (win || window).getComputedStyle(el, pseudo)?.content;
+            if (!raw || raw === "none" || raw === "normal" || raw === '""' || raw === "''") continue;
+            const text = raw.replace(/^["']|["']$/g, "").trim();
+            if (text) chunks.push(text);
+          }
+        } catch {}
+      }
+    }
+    return chunks;
+  };
+  const findSelectorDeep = (root, depth) => {
+    if (!root || depth > 5 || typeof root.querySelector !== "function") return null;
+    try {
+      const direct = root.querySelector(selector);
+      if (direct) return direct;
+    } catch { return null; }
+    for (const el of Array.from(root.querySelectorAll("*"))) {
+      if (el.shadowRoot) {
+        const found = findSelectorDeep(el.shadowRoot, depth + 1);
+        if (found) return found;
+      }
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        try {
+          if (el.contentDocument) {
+            const found = findSelectorDeep(el.contentDocument, depth + 1);
+            if (found) return found;
+          }
+        } catch {}
+      }
+    }
+    return null;
+  };
+  const readNodeText = (node, win) => {
+    const base = clean(node && (node.innerText ?? node.textContent));
+    const extra = collectSupplementalText(node, win, 0);
+    return clean([base, ...extra.filter((c) => !base.includes(c))].join("\\n"));
+  };
   if (selector) {
-    const node = document.querySelector(selector);
+    const node = findSelectorDeep(document, 0);
     if (!node) return { error: "No element matches " + selector + "." };
-    return { source: "selector", text: clean(node.innerText ?? node.textContent) };
+    return { source: "selector", text: readNodeText(node, node.ownerDocument?.defaultView || window) };
   }
   const body = document.body || document.documentElement;
-  const bodyText = clean(body && (body.innerText ?? body.textContent));
+  const bodyText = readNodeText(body, window);
   const main = document.querySelector("main, [role=main], article");
-  const mainText = main ? clean(main.innerText ?? main.textContent) : "";
+  const mainText = main ? readNodeText(main, window) : "";
   if (mainText.length >= 500 || (mainText && mainText.length >= bodyText.length * 0.5)) {
     return { source: "main", text: mainText };
   }
@@ -354,6 +435,7 @@ export type BuiltInBrowserTabCapabilityDeps = {
   onPreviewWatchersChanged?: (tabId: string) => void;
   /** Remote frame reads need a surface, but never extend an agent's presence. */
   onLocalPreviewChanged?: (tabId: string, watching: boolean) => void;
+  waitForObservationPaint: (tab: BrowserTabState) => Promise<void>;
   /** A device preset changed the size this tab is drawn at, so a parked view must be re-placed. */
   onTabEmulationChanged?: (tabId: string) => void;
   /**
@@ -462,6 +544,8 @@ export type BuiltInBrowserTabCapabilityDeps = {
   /** Optional proof-drawer filer so captioned auto-stopped browser recordings file themselves like Screen/App Control. */
   ingestArtifacts?: ((request: ComputerUseArtifactIngestionRequest) =>
     Promise<ComputerUseArtifactIngestionResult> | ComputerUseArtifactIngestionResult) | null;
+  /** Completed download identities visible to this upload caller, allowed for round-trip uploads. */
+  listCompletedDownloadFiles?: (input: BuiltInBrowserUploadFileArgs) => BuiltInBrowserAllowedUploadFile[];
   /** Injected for tests; production builds an off-screen capture window. */
   createRecordingWindow: (() => CaptureWindowLike | null) | null;
   /** Injected for tests; production records through `getDisplayMedia`. */
@@ -589,12 +673,36 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     }
   };
 
+  const emulationChains = new WeakMap<BrowserTabState, Promise<void>>();
+  const emulationChangedAtMs = new WeakMap<BrowserTabState, number>();
+
+  const enqueueEmulation = <T>(tab: BrowserTabState, task: () => Promise<T>): Promise<T> => {
+    const previous = emulationChains.get(tab) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.then(
+      () => {
+        emulationChangedAtMs.set(tab, Date.now());
+      },
+      () => undefined,
+    );
+    emulationChains.set(tab, settled);
+    void settled.finally(() => {
+      if (emulationChains.get(tab) === settled) emulationChains.delete(tab);
+    });
+    return run;
+  };
+
+  const settleEmulation = async (tab: BrowserTabState): Promise<void> => {
+    await (emulationChains.get(tab) ?? Promise.resolve());
+  };
+
+  const lastEmulationChangedAtMs = (tab: BrowserTabState): number => emulationChangedAtMs.get(tab) ?? 0;
+
   /**
-   * Re-applies the tab's override after a navigation.
+   * Re-applies the tab's override after a navigation or fit-scale resize.
    *
-   * The debugger hold normally keeps Chromium's override alive across
-   * navigations, but a cross-process swap can still drop it; re-sending is
-   * idempotent and costs one CDP round trip on a tab that is already emulating.
+   * Serialized onto the per-tab emulation chain so screenshots and proofs can
+   * await `settleEmulation(tab)` instead of racing an in-flight override.
    */
   const reapplyTabEmulation = (tab: BrowserTabState): void => {
     if (!tab.emulation) return;
@@ -602,15 +710,17 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     if (wc.isDestroyed() || !wc.debugger.isAttached()) return;
     // The applied scale is only known once the override lands, and a parked
     // view is boxed at that scale, so the view is re-placed after it.
-    void sendEmulationCommands(tab, tab.emulation).then(
-      () => deps.onTabEmulationChanged?.(tab.id),
-      (error) => {
-        logger()?.debug("built_in_browser.emulation_reapply_failed", {
-          tabId: tab.id,
-          err: errorMessage(error),
-        });
-      },
-    );
+    void enqueueEmulation(tab, async () => {
+      if (!tab.emulation) return;
+      if (tab.webContents.isDestroyed() || !tab.webContents.debugger.isAttached()) return;
+      await sendEmulationCommands(tab, tab.emulation);
+      deps.onTabEmulationChanged?.(tab.id);
+    }).catch((error) => {
+      logger()?.debug("built_in_browser.emulation_reapply_failed", {
+        tabId: tab.id,
+        err: errorMessage(error),
+      });
+    });
   };
 
   /** The scale Chromium draws an emulating tab at: what its override last applied. */
@@ -628,34 +738,40 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     const next = resolveBuiltInBrowserEmulation(input);
     const wc = tab.webContents;
     await runTracedTabCapability(tab, "setEmulation", input, async () => {
-      if (next) {
-        // Chromium reverts every Emulation.* override when the CDP session that
-        // set it detaches, so an override has to own a debugger hold for as long
-        // as it is in force. This is the whole reason presets used to relabel
-        // the toolbar without ever re-laying-out the page.
-        await acquireDebuggerHold(tab, "emulation");
-        try {
-          await sendEmulationCommands(tab, next);
-        } catch (error) {
-          releaseDebuggerHold(tab, "emulation");
-          throw error;
+      await enqueueEmulation(tab, async () => {
+        if (next) {
+          // Chromium reverts every Emulation.* override when the CDP session that
+          // set it detaches, so an override has to own a debugger hold for as long
+          // as it is in force. This is the whole reason presets used to relabel
+          // the toolbar without ever re-laying-out the page.
+          await acquireDebuggerHold(tab, "emulation");
+          try {
+            await sendEmulationCommands(tab, next);
+          } catch (error) {
+            releaseDebuggerHold(tab, "emulation");
+            throw error;
+          }
+        } else if (tab.debuggerHolds.has("emulation")) {
+          try {
+            await sendEmulationCommands(tab, null);
+          } finally {
+            releaseDebuggerHold(tab, "emulation");
+          }
+        } else {
+          await withTemporaryDebugger(wc, () => sendEmulationCommands(tab, null));
         }
-      } else if (tab.debuggerHolds.has("emulation")) {
-        try {
-          await sendEmulationCommands(tab, null);
-        } finally {
-          releaseDebuggerHold(tab, "emulation");
-        }
-      } else {
-        await withTemporaryDebugger(wc, () => sendEmulationCommands(tab, null));
-      }
-      tab.emulation = next;
+        tab.emulation = next;
+      });
     });
     // A person or an agent chose this tab's size: a phone watching it stops
     // laying it out at phone size until its watch ends.
     remoteViewport.yieldTo(tab.id);
     deps.onTabEmulationChanged?.(tab.id);
+    // Notify the renderer before waiting for paint so an attended pane can
+    // compute and send its updated letterbox bounds while we settle.
     emitStatus();
+    await deps.waitForObservationPaint(tab);
+    await settleEmulation(tab);
     return {
       tabId: tab.id,
       emulation: next,
@@ -826,6 +942,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         // A phone's phone-size layout is not the person's ask either: it comes
         // off (and stays off while DevTools is open) instead of refusing.
         await remoteViewport.release(tab);
+        // Someone driving the tab from another device keeps plain clicks, which
+        // need no debugger (`builtInBrowserLiveView.ts`).
+        if (tab.debuggerHolds.has("live-input")) releaseDebuggerHold(tab, "live-input");
         if (tab.debuggerHolds.size > 0) {
           const owner = tab.debuggerHolds.has("network") ? "network" : "emulation";
           const fix = owner === "network"
@@ -1101,7 +1220,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         entries,
         pageUrl: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getURL()),
         pageTitle: tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getTitle()),
-        creatorVersion: app.getVersion?.() ?? "0.0.0",
+        creatorVersion: effectiveAppVersion(app.getVersion?.() ?? "0.0.0"),
         exportedAt,
       });
       const dir = observationDirectory(tab);
@@ -1170,33 +1289,102 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
           y: from.y,
           button: "none",
         });
-        await dispatchPageMouseEvent(tab, {
-          type: "mousePressed",
-          x: from.x,
-          y: from.y,
-          button: "left",
-          clickCount: 1,
+        // Arm a capture-phase listener before mouse drag so we know whether
+        // native HTML5 dragstart/drop fired and which draggable element started
+        // at `(from.x, from.y)` (prevents dragging a shifted neighbor item).
+        await sendDebuggerCommand(wc, "Runtime.evaluate", {
+          expression: `(() => {
+            const fromEl = document.elementFromPoint(${Math.round(from.x)}, ${Math.round(from.y)});
+            const src = fromEl && typeof fromEl.closest === "function" ? fromEl.closest('[draggable="true"]') : null;
+            const state = { src: src && src.draggable ? src : null, nativeFired: false };
+            const mark = () => { state.nativeFired = true; };
+            if (state.src) {
+              document.addEventListener("dragstart", mark, true);
+              document.addEventListener("drop", mark, true);
+            }
+            window.__daexDragProbe = { state, cleanup: () => {
+              document.removeEventListener("dragstart", mark, true);
+              document.removeEventListener("drop", mark, true);
+            } };
+            return Boolean(state.src);
+          })()`,
+          returnByValue: true,
+          silent: true,
+        }).catch((error) => {
+          logger()?.debug("built_in_browser.drag_probe_arm_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-        await pause(DEMO_DRAG_PRESS_MS);
-        for (let step = 1; step <= steps; step += 1) {
-          // Eased while recording, so the item picks up and settles like a hand moved it.
-          const ratio = recording ? easeInOutSine(step / steps) : step / steps;
-          if (step > 1) await pause(DEMO_DRAG_STEP_MS);
+        let mouseDragCompleted = false;
+        try {
           await dispatchPageMouseEvent(tab, {
-            type: "mouseMoved",
-            x: Math.round(from.x + (to.x - from.x) * ratio),
-            y: Math.round(from.y + (to.y - from.y) * ratio),
+            type: "mousePressed",
+            x: from.x,
+            y: from.y,
             button: "left",
-            buttons: 1,
+            clickCount: 1,
+          });
+          await pause(DEMO_DRAG_PRESS_MS);
+          for (let step = 1; step <= steps; step += 1) {
+            // Eased while recording, so the item picks up and settles like a hand moved it.
+            const ratio = recording ? easeInOutSine(step / steps) : step / steps;
+            if (step > 1) await pause(DEMO_DRAG_STEP_MS);
+            await dispatchPageMouseEvent(tab, {
+              type: "mouseMoved",
+              x: Math.round(from.x + (to.x - from.x) * ratio),
+              y: Math.round(from.y + (to.y - from.y) * ratio),
+              button: "left",
+              buttons: 1,
+            });
+          }
+          await dispatchPageMouseEvent(tab, {
+            type: "mouseReleased",
+            x: to.x,
+            y: to.y,
+            button: "left",
+            clickCount: 1,
+          });
+          mouseDragCompleted = true;
+        } finally {
+          // Background/offscreen Electron WebContents do not start an OS drag
+          // loop from synthesized CDP mouse events alone. Always clean up the
+          // probe listeners; when the mouse drag completed, the source element
+          // used HTML5 `draggable="true"`, no native drag fired, AND the exact
+          // original source element is still at `(from.x, from.y)`, dispatch a
+          // real DataTransfer dragstart -> dragenter -> dragover -> drop -> dragend sequence.
+          await sendDebuggerCommand(wc, "Runtime.evaluate", {
+            expression: `(() => {
+              const probe = window.__daexDragProbe;
+              delete window.__daexDragProbe;
+              if (probe && typeof probe.cleanup === "function") probe.cleanup();
+              if (!${JSON.stringify(mouseDragCompleted)}) return false;
+              const src = probe && probe.state && !probe.state.nativeFired ? probe.state.src : null;
+              if (!src || !src.isConnected || !src.draggable) return false;
+              const currentAtFrom = document.elementFromPoint(${Math.round(from.x)}, ${Math.round(from.y)});
+              const currentDraggable = currentAtFrom && typeof currentAtFrom.closest === "function"
+                ? currentAtFrom.closest('[draggable="true"]')
+                : null;
+              if (currentDraggable !== src) return false;
+              const dst = document.elementFromPoint(${Math.round(to.x)}, ${Math.round(to.y)}) || document.body;
+              if (!dst || dst === src) return false;
+              const dt = new DataTransfer();
+              const opts = (x, y) => ({ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt });
+              const allowed = src.dispatchEvent(new DragEvent("dragstart", opts(${Math.round(from.x)}, ${Math.round(from.y)})));
+              if (!allowed) return false;
+              dst.dispatchEvent(new DragEvent("dragenter", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              dst.dispatchEvent(new DragEvent("dragover", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              dst.dispatchEvent(new DragEvent("drop", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              src.dispatchEvent(new DragEvent("dragend", opts(${Math.round(to.x)}, ${Math.round(to.y)})));
+              return true;
+            })()`,
+            returnByValue: true,
+            silent: true,
+          }).catch((error) => {
+            logger()?.debug("built_in_browser.drag_fallback_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
           });
         }
-        await dispatchPageMouseEvent(tab, {
-          type: "mouseReleased",
-          x: to.x,
-          y: to.y,
-          button: "left",
-          clickCount: 1,
-        });
       });
       emitStatus();
       return actionResult(tab, input);
@@ -1271,7 +1459,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         observationRoot: observationRootPath,
         tmpDir: os.tmpdir(),
       });
-      const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots);
+      const allowedDownloads = deps.listCompletedDownloadFiles?.(input) ?? [];
+      const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots, allowedDownloads);
       const triggerSelector = stringOrNull(input.triggerSelector);
       if (triggerSelector) {
         await attachFilesThroughOpenedChooser(tab, triggerSelector, paths);
@@ -2320,6 +2509,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   return {
     setEmulation,
     reapplyTabEmulation,
+    settleEmulation,
+    lastEmulationChangedAtMs,
     emulationInputScale,
     setZoom,
     applyTabZoom,

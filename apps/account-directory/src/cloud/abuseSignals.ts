@@ -62,7 +62,7 @@ export async function recordSustainedCpu(env: CloudEnv, computer: ComputerRow, r
   logCloud("cloud.cpu_sustained_reported", { userId: computer.user_id, instanceId: computer.instance_id, minutes: report.minutes, cpuPercent: report.cpuPercent });
 }
 
-type CpuRow = { instance_id: string; user_id: string; plan: string | null; since: number; cpu_percent: number; minutes: number };
+type CpuRow = { instance_id: string; user_id: string; plan: string | null; comp_plan: string | null; since: number; cpu_percent: number; minutes: number };
 
 const hoursText = (minutes: number): string => `${Math.round((minutes / 60) * 10) / 10} hours`;
 const utcTime = (at: number): string => new Date(at).toISOString().slice(11, 16);
@@ -70,13 +70,13 @@ const utcTime = (at: number): string => new Date(at).toISOString().slice(11, 16)
 /** The report's lines for computers that reported hours near full CPU with no chat turn during `day`. */
 export async function sustainedCpuAlarms(env: CloudEnv, day: string): Promise<string[]> {
   const rows = await env.DB.prepare(`
-    select r.instance_id, r.user_id, a.plan, r.since, r.cpu_percent, r.minutes
+    select r.instance_id, r.user_id, a.plan, a.comp_plan, r.since, r.cpu_percent, r.minutes
     from cloud_cpu_reports r left join cloud_accounts a on a.user_id = r.user_id
     where r.day = ?
     order by r.minutes desc
   `).bind(day).all<CpuRow>();
   return (rows.results ?? []).map((row) =>
-    `Computer ${row.instance_id} of account ${row.user_id} (${row.plan ?? "free"}) ran at ${row.cpu_percent}% CPU or more for ${hoursText(row.minutes)} from ${utcTime(row.since)} UTC with no chat turn or agent working. That looks like mining.`);
+    `Computer ${row.instance_id} of account ${row.user_id} (${row.comp_plan ? `${row.comp_plan} (gifted)` : row.plan ?? "free"}) ran at ${row.cpu_percent}% CPU or more for ${hoursText(row.minutes)} from ${utcTime(row.since)} UTC with no chat turn or agent working. That looks like mining.`);
 }
 
 /* ---- Sign-up bursts ---- */
@@ -86,6 +86,13 @@ export function signupClientIp(payload: unknown): string | null {
   const attributes = (payload as { event_attributes?: { http_request?: { client_ip?: unknown } } } | null)?.event_attributes;
   const ip = attributes?.http_request?.client_ip;
   return typeof ip === "string" && ip.trim() && ip.length <= 64 ? ip.trim().toLowerCase() : null;
+}
+
+/** The sign-up's browser user agent as Clerk saw it (`event_attributes.http_request.user_agent`), or null. */
+export function signupUserAgent(payload: unknown): string | null {
+  const attributes = (payload as { event_attributes?: { http_request?: { user_agent?: unknown } } } | null)?.event_attributes;
+  const ua = attributes?.http_request?.user_agent;
+  return typeof ua === "string" && ua.trim() ? ua.trim().slice(0, 512) : null;
 }
 
 let noKeyLogged = false;

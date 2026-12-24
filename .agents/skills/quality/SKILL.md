@@ -246,8 +246,13 @@ sign-ins, settings a phone also shows. When in doubt, it applies.
    actions), in native controls, with short copy. A screen that works but
    hides what desktop shows is a Medium finding.
 
-`/test` Pass 5 owns the proof: it does not pass until each changed phone or
-web screen has a screenshot in the proof drawer.
+`/test` Pass 5 owns both the Xcode Mac build/test check (GitHub PR CI does not
+compile or test `apps/ios/`, so every `apps/ios/` edit must pass an Xcode build
+on a Mac — locally or via `--machine` — plus pass the `ADETests` suites
+covering any changed non-UI logic, falling back to full `ADETests` when no
+narrower suite can be identified) and the visual proof: it does not pass until
+each changed phone or web screen has a screenshot in the proof drawer (unless
+the user explicitly accepts a `NOT PROVEN` screen by name).
 
 ---
 
@@ -291,9 +296,14 @@ Apply all three reference files:
    null services on bypassed IPC routes, daemon action-domain wiring, cr-sqlite
    CRR constraints, mobile-host compatibility, IPC/preload/shared/renderer
    contract drift, fast-tier loading, Node/test-env gotchas, worktree path
-   discipline, and the surface coverage sweep (entry points, clients,
-   providers, reverse states, connection modes — rule 11), and idle/poll-path
-   bloat (rule 14).
+   discipline, the surface coverage sweep (entry points, clients,
+   providers, reverse states, connection modes — rule 11), idle/poll-path
+   bloat (rule 14), and upgraded/dirty user state, warm multi-project renderer
+   isolation, and deterministic-vs-transient retry classification (rules 16–18).
+   Never put low-value unit-test asks onto the `"For /test"` list —
+   prefer a 10ms static invariant in `scripts/check-repo-invariants.mjs` when
+   the bug class is structural, and reserve `"For /test"` coverage gaps for the
+   six critical contract classes in `.agents/skills/test/SKILL.md`.
 3. **`references/windows-quirks.md`** — the Windows failure classes DAEX has
    actually hit and the named helper that resolves each one. Windows parity is
    a default requirement (see **Windows parity rules** above), so this file

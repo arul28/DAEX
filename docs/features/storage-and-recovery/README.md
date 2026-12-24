@@ -68,6 +68,12 @@ Brain resilience (`apps/ade-cli/src/services/runtime/`):
   — folders that stall.
 - `apps/desktop/src/main/services/runtime/liveTurnProjects.ts` — work in flight
   across a stop.
+- `apps/desktop/src/main/services/processes/laneFolderProcessReaper.ts`,
+  `apps/desktop/src/main/services/processes/brainOrphanSweeper.ts` —
+  cross-platform lane-folder process reaper and periodic brain orphan sweeper
+  (with `dryRun` support for dead-owner `ade-agent-tmp`, deleted/deleting lane
+  worktrees, stale `ade-test-home-*`, orphaned `codex exec`, and shut-down
+  macOS `idb_companion`).
 
 Storage (`apps/desktop/src/main/services/storage/`):
 
@@ -108,10 +114,13 @@ Diagnostics:
   (`collectMachineDiagnosticSources`), `storageEnvironmentProbe.ts`,
   `autoDiagnosticsSender.ts` (brain).
 - `apps/desktop/src/main/services/diagnostics/diagnosticReportService.ts`,
+  `remoteDiagnosticsCollector.ts` (privacy-safe remote/cloud metadata + live
+  `machine.diagnostics` RPC over already-connected links without waking
+  sleeping cloud boxes),
   `autoDiagnosticsStore.ts` (consent and budgets ledger),
   `autoDiagnosticsSend.ts` (the one policy), `autoDiagnosticsService.ts`.
 - `apps/desktop/src/shared/diagnosticsUpload.ts` (the one upload client),
-  `publicIssueLink.ts`, `types/diagnostics.ts`.
+  `remoteDiagnostics.ts`, `publicIssueLink.ts`, `types/diagnostics.ts`.
 - UI: `ReportIssueButton.tsx`, `ReportIssueDialog.tsx`, `reportDraft.ts`,
   `ReportIssueFooter.tsx`, `settings/DiagnosticsSharingSection.tsx`,
   `toast/useAutoDiagnosticsToast.ts`; web `webclient/adapter/diagnostics.ts`.
@@ -313,9 +322,10 @@ heartbeats naming the running command):
 - A stall past `ADE_LOOP_WATCHDOG_MS` (30 s) that is not a sleep writes
   `event-loop-wedge.json`, asks for a Node report and `SIGKILL`s the brain.
 - **Only the brain's own freeze is killed.** `brainLoopFreezeCause` reads page
-  faults, CPU and any open sync file call: for `memory` or `drive` it waits up to
-  5 minutes (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so
-  the outside watchdog does not kill it.
+  faults, CPU and any open sync file call: for `memory` or `drive`, and for any
+  cause in the first 90 s after a wake, it waits up to 5 minutes
+  (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so the
+  outside watchdog does not kill it. The logged cause is always the measured one.
 - On macOS a 2 s `/usr/bin/sample` names the blocking call.
 - Recovered delays log `brain.suspend_gap` (a sleep) or
   `brain.event_loop_near_miss` (with the blocked file call); a near miss starts a
@@ -344,7 +354,16 @@ network drive behaves the same.
 - `projectRootAccessMonitor.ts` lists one folder per such drive every 5 s
   asynchronously; over 3 s marks the drive's folders (and the drive, unless it
   holds home or `ADE_HOME`) as not answering (`unansweringRoots.ts`). Sync calls
-  under a marked folder then fail fast with `storage_read_failed`.
+  under a marked folder then fail fast with `storage_read_failed`. A deadline
+  that fires late (a busy brain) first gives the same listing up to three 1 s
+  windows. The mark's `cause` (`drive`, or `computer` when the computer's own
+  disk was slow too) picks both the chat card's words and
+  `StorageNotAnsweringError`'s hint (heavy load instead of blaming drive
+  permissions).
+- `whenStorageAnswers` ends when the folder leaves the list, at a limit or on an
+  abort. It returns null, at no cost, while nothing is marked.
+- What a chat does meanwhile is in
+  [chat](../chat/README.md#a-project-drive-that-does-not-answer).
 - After a wedge in such a call, the next brain marks the whole drive first.
 - Connected devices are told (`hostHealth.storageWait`; see
   [remote runtime](../remote-runtime/README.md#which-part-failed-the-connection-doctor)).
@@ -413,7 +432,7 @@ Removing it costs one counted read per resource; a damaged file is recreated.
 
 ### Lane lifecycle rules
 
-Project → Disk space → Rules (`laneCleanup` in `local.yaml`,
+Project → Disk space → Rules (`laneCleanup` in this computer's `local.yaml`,
 `resolveLaneCleanupPolicy` in `shared/laneCleanup.ts`, all in days):
 `archiveIdleAfterDays` (off by default), `freeUpSpaceAfterDays` (14) with
 `freeUpSpaceMode` (Ask me / Automatically), `deleteArchivedAfterDays` (off;
@@ -428,6 +447,18 @@ checks; an open PR keeps a lane; the primary lane is never touched. Each lane's
 last result shows as "Last run".
 
 ### Archive & Reclaim removal
+
+The existing RECLAIM dialog flags likely local data that Git ignores, such as
+a SQLite database or private configuration. It lists up to three examples.
+Copy what you need elsewhere first. Restoring the lane cannot restore ignored
+files. This is a bounded scan of names, skipping common dependency, cache and
+build folders. If the scan can't finish, reclaim stops. Check permissions or
+move large ignored folders out of the lane before trying again.
+
+The host rechecks before teardown and before removal. Bulk and scheduled
+reclaim skip flagged lanes. For the CLI, inspect `daex lanes reclaim-preview`
+and pass `--arg ignoredFilesReview=<value>` from the reviewed preview to
+`archive-and-reclaim` when present, alongside `--confirm RECLAIM`.
 
 Lane folders compare with `shared/sameFolder`. On Windows DAEX never runs `git
 worktree remove`: it renames the folder to a `.ade-deleting-` name (only possible
@@ -614,10 +645,18 @@ The report describes this computer, so no call takes a pin.
   collected.
 - **Private upload**: `POST /diagnostics/upload` on the account directory
   (`apps/account-directory/src/diagnostics.ts`), one client
-  (`diagnosticsUpload.ts`) returning a closed failure set. The desktop uploads
-  from main, anonymously; `daex report-issue --send` sends a Clerk token when
-  signed in, needs no brain and saves a copy under
-  `~/.ade/diagnostic-reports/` first. Five uploads per identity per UTC day.
+  (`diagnosticsUpload.ts`) returning a closed failure set. Both desktop main
+  and `daex report-issue --send` attach the signed-in Clerk token so reports
+  file under `u-<userId>/` in R2, retrying once anonymously if the server
+  rejects a stale token with `401`. `daex report-issue --send` needs no brain
+  and saves a copy under `~/.ade/diagnostic-reports/` first. Five uploads per
+  identity per UTC day.
+- **Remote / DAEX Cloud context**: desktop reports include privacy-safe
+  remote/cloud machine metadata (connection state, route, version, cloud
+  status, resources, auto-sleep, template) and, when the primary remote/cloud
+  machine is already connected, pull its compact, already-redacted
+  `machine.diagnostics` report (capped so combined uploads always fit under
+  512 KB). Sleeping cloud computers are never woken.
 - **Web client**: a smaller report as Sentry User Feedback; **Copy report** when
   Sentry is off.
 

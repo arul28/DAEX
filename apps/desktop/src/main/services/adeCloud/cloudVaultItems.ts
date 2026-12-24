@@ -10,12 +10,12 @@ import { MCP_SECRET_VAULT_KIND, isValidMcpFieldName, isValidMcpRegistryName } fr
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { CLOUD_SIGN_INS, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { CLOUD_VAULT_KIND } from "./cloudAccess";
-import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "./cloudSleep";
+import { CLOUD_ALWAYS_ALLOW_VAULT_KEY } from "./cloudAlwaysAllow";
 import { BRAND } from "../../../shared/brand";
 
-/** What desktop main writes itself: agent limits. */
+/** What desktop main writes itself: the always-allow rules. */
 const DESKTOP_ITEMS: ReadonlySet<string> = new Set([
-  CLOUD_AGENT_LIMITS_VAULT_KEY,
+  CLOUD_ALWAYS_ALLOW_VAULT_KEY,
 ]);
 
 /** The sign-ins a new machine starts with: desktop main only reads them; the brain saves them. */

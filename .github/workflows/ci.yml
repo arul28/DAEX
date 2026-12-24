@@ -34,8 +34,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -58,7 +58,7 @@ jobs:
           lookup-only: "true"
       - name: Check web node_modules cache
         id: cache_web
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -69,7 +69,7 @@ jobs:
       # each Worker's own versions under apps/<worker>/node_modules.
       - name: Check workers node_modules cache
         id: cache_workers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -82,7 +82,7 @@ jobs:
           key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Check sdk node_modules cache
         id: cache_sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -90,7 +90,7 @@ jobs:
           key: nm-sdk-v1-${{ runner.os }}-${{ hashFiles('packages/sdk/package-lock.json') }}
       - name: Check chat-ui node_modules cache
         id: cache_chat_ui
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           lookup-only: true
           path: |
@@ -110,10 +110,10 @@ jobs:
           pids=()
           # The same script the core restore action runs on a miss.
           if [ "$MISS_CORE" = "true" ]; then scripts/ci/install-core-node-modules.sh & pids+=($!); fi
-          if [ "$MISS_WEB" = "true" ]; then (cd apps/web && npm ci) & pids+=($!); fi
-          if [ "$MISS_WORKERS" = "true" ]; then npm ci & pids+=($!); fi
-          if [ "$MISS_SDK" = "true" ]; then (cd packages/sdk && npm ci) & pids+=($!); fi
-          if [ "$MISS_CHAT_UI" = "true" ]; then (cd packages/chat-ui && npm ci) & pids+=($!); fi
+          if [ "$MISS_WEB" = "true" ]; then (cd apps/web && npm ci --no-audit --no-fund --maxsockets=50) & pids+=($!); fi
+          if [ "$MISS_WORKERS" = "true" ]; then npm ci --no-audit --no-fund --maxsockets=50 & pids+=($!); fi
+          if [ "$MISS_SDK" = "true" ]; then (cd packages/sdk && npm ci --no-audit --no-fund --maxsockets=50) & pids+=($!); fi
+          if [ "$MISS_CHAT_UI" = "true" ]; then (cd packages/chat-ui && npm ci --no-audit --no-fund --maxsockets=50) & pids+=($!); fi
           fail=0
           for pid in "${pids[@]}"; do
             wait "$pid" || fail=1
@@ -123,18 +123,23 @@ jobs:
             exit 1
           fi
 
-      # On main, and on a pull request whose lockfile changed again.
+      # Save only on main: saving per-PR copies (including Dependabot lockfile
+      # PRs) duplicated 542 MB per open PR and pushed the repo over GitHub's
+      # 10 GB cache cap, evicting main's iOS DerivedData and SwiftPM caches.
       - name: Delete the node_modules entry this save replaces
         id: prune_core
-        if: steps.cache_core.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.cache_core.outputs.key }}
-        run: scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "nm-core-v4-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "nm-core-v3-${RUNNER_OS}-" "nm-core-v3-${RUNNER_OS}-none" || true
+          scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
-        if: steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.cache_core.outputs.paths }}
           key: ${{ steps.cache_core.outputs.key }}
@@ -143,7 +148,7 @@ jobs:
   secret-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # On pull_request the action scans only the PR range. On workflow_dispatch
@@ -165,26 +170,21 @@ jobs:
           curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz" \
             | tar -xz gitleaks
           ./gitleaks detect --redact -v --exit-code=2 --log-opts="origin/main..HEAD"
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@v3
         if: github.event_name != 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ── Stage 2: Parallel checks ──────────────────────────────────────────
-  # The desktop and ade-cli typechecks share one job, because both restore the
-  # same core node_modules. The desktop tsc runs in the background while the
-  # ade-cli steps run. Its own step at the end waits for it and prints its
-  # output, so a failure still names the check. Peak memory measured together:
-  # desktop tsc about 7 GB, ade-cli tsc about 2.5 GB, on a 16 GB runner.
+  # Desktop typecheck runs on its own runner so tsc gets full CPU and 16 GB RAM
+  # without contending with ade-cli tsc and the 32 node script test suites.
   #
-  # Both run tsc --incremental. The build info holds a hash of each file and
-  # the errors tsc found in it. A pull request restores the build info of the
-  # newest main commit with the same TypeScript, lockfiles and tsconfigs, so
-  # tsc checks again only the files that changed and the files they affect,
-  # and still reports the errors it recorded for the others. A push to main
-  # and a dispatch restore nothing and run the full check; a push to main
-  # then saves a fresh build info. A missing or unreadable build info makes
-  # tsc run the full check, so it can never make the check pass.
+  # Both typecheck jobs run tsc --incremental. The build info holds a hash of
+  # each file and the errors tsc found in it. A pull request restores the build
+  # info of the newest main commit with the same TypeScript, lockfiles and
+  # tsconfig, so tsc rechecks only changed files and their dependents. A push
+  # to main and a dispatch restore nothing and run the full check; a push to
+  # main saves a fresh build info.
   typecheck:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -194,8 +194,8 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -204,100 +204,158 @@ jobs:
       - name: Typecheck build info key
         id: tsc_cache
         env:
-          INPUTS_HASH: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/ade-cli/package-lock.json', 'apps/desktop/tsconfig.json', 'apps/ade-cli/tsconfig.json') }}
+          INPUTS_HASH: ${{ hashFiles('apps/desktop/package-lock.json', 'apps/ade-cli/package-lock.json', 'apps/desktop/tsconfig.json') }}
         run: |
           set -euo pipefail
           desktop_ts="$(node -p 'require("./apps/desktop/node_modules/typescript/package.json").version')"
-          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript/package.json").version')"
-          echo "prefix=tsc-v1-${RUNNER_OS}-ts${desktop_ts}-${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          echo "prefix=tsc-desktop-v1-${RUNNER_OS}-ts${desktop_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
           mkdir -p .tsbuildinfo
       # Only main saves build infos (the last step), so restore-keys can only
       # match a main commit's entry with the same inputs, the newest first.
-      - name: Restore the typecheck build info of main
+      - name: Restore the desktop typecheck build info of main
         if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
           restore-keys: ${{ steps.tsc_cache.outputs.prefix }}
-      # A background process outlives its step; the runner stops leftover
-      # processes only when the job ends. The status file appears only when
-      # tsc has exited, so the wait step below cannot read a partial result.
-      - name: "desktop: start the typecheck in the background"
+      - name: "desktop: typecheck"
         env:
           # tsc on the desktop codebase sits near Node's default ~4GB heap;
           # the lint script already needs --max-old-space-size=8192.
           NODE_OPTIONS: --max-old-space-size=8192
-        run: |
-          (
-            if (cd apps/desktop && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/desktop.tsbuildinfo") > "$RUNNER_TEMP/typecheck-desktop.log" 2>&1; then code=0; else code=$?; fi
-            echo "$code" > "$RUNNER_TEMP/typecheck-desktop.status.tmp"
-            mv "$RUNNER_TEMP/typecheck-desktop.status.tmp" "$RUNNER_TEMP/typecheck-desktop.status"
-          ) &
-          echo "TYPECHECK_DESKTOP_PID=$!" >> "$GITHUB_ENV"
-      - name: "ade-cli: typecheck"
-        run: cd apps/ade-cli && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/ade-cli.tsbuildinfo"
-      # scripts/validate-docs.test.mjs covers the docs validator that the
-      # docs job runs. scripts/check-package-licenses.test.mjs covers
-      # the package-license checker that the packages job runs.
-      # scripts/check-source-nul-bytes.test.mjs covers the NUL-byte gate.
-      # scripts/release-pipeline.test.mjs covers the release tag's CI gate, the
-      # cached-build attestation check, the Mach-O arch check and Apple retries.
-      # scripts/release-tools/layers/build-signed-layers.test.mjs covers the
-      # signed JS layers against the shell's own verifier, the zstd patches and
-      # the real database schema fingerprint.
-      # scripts/ci/test-shards.test.mjs covers the split of the test files into
-      # shards: each file runs in exactly one shard.
-      # scripts/build/asciiBundleSource.test.mjs covers the bundle source map on
-      # Windows chunk paths (the map Sentry symbolicates brain and main with).
-      # scripts/ci/ios-gate.test.mjs covers the iOS pass fingerprint: what
-      # changes it decides whether a pull request reuses an earlier test-ios.
-      - name: Test release runtime archive, packaging, cloud Mac update, and docs-validator guards
-        if: ${{ !cancelled() }}
-        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/test-shards.test.mjs scripts/ci/ios-gate.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
-      - name: "desktop: typecheck"
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          status="$RUNNER_TEMP/typecheck-desktop.status"
-          # An empty PID (the start step failed) ends the loop at once.
-          while [[ ! -f "$status" ]] && kill -0 "${TYPECHECK_DESKTOP_PID:-}" 2>/dev/null; do sleep 2; done
-          cat "$RUNNER_TEMP/typecheck-desktop.log" 2>/dev/null || true
-          if [[ ! -f "$status" ]]; then
-            echo "::error::The desktop typecheck stopped before it reported a result."
-            exit 1
-          fi
-          exit "$(cat "$status")"
-      # Each main commit saves its own entry, because a cache key cannot be
-      # replaced; the step before it deletes the entries it replaces, since
-      # a restore reads only the newest.
+        run: cd apps/desktop && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/desktop.tsbuildinfo"
       - name: Delete main's build info entries this save replaces
         id: prune_tsc
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
-        run: scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "$KEY"
+        run: |
+          scripts/ci/prune-cache-entries.sh "tsc-desktop-v1-${RUNNER_OS}-" "$KEY"
+          scripts/ci/prune-cache-entries.sh "tsc-v1-${RUNNER_OS}-" "tsc-v1-${RUNNER_OS}-none" || true
 
-      - name: Save the typecheck build info
+      - name: Save the desktop typecheck build info
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
+        with:
+          path: .tsbuildinfo
+          key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
+
+  # ade-cli typecheck + the 32 release/packaging/repo-gate node --test scripts,
+  # running in parallel with desktop's typecheck job.
+  typecheck-cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/restore-core-node-modules
+        with:
+          install-on-miss: "true"
+      - name: CLI typecheck build info key
+        id: tsc_cache
+        env:
+          INPUTS_HASH: ${{ hashFiles('apps/ade-cli/package-lock.json', 'apps/ade-cli/tsconfig.json') }}
+        run: |
+          set -euo pipefail
+          cli_ts="$(node -p 'require("./apps/ade-cli/node_modules/typescript/package.json").version')"
+          echo "prefix=tsc-cli-v1-${RUNNER_OS}-ts${cli_ts}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          mkdir -p .tsbuildinfo
+      - name: Restore the ade-cli typecheck build info of main
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: .tsbuildinfo
+          key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.tsc_cache.outputs.prefix }}
+      - name: "ade-cli: start the typecheck in the background"
+        run: |
+          (
+            if (cd apps/ade-cli && npm run typecheck -- --incremental --tsBuildInfoFile "$GITHUB_WORKSPACE/.tsbuildinfo/ade-cli.tsbuildinfo") > "$RUNNER_TEMP/typecheck-cli.log" 2>&1; then code=0; else code=$?; fi
+            echo "$code" > "$RUNNER_TEMP/typecheck-cli.status.tmp"
+            mv "$RUNNER_TEMP/typecheck-cli.status.tmp" "$RUNNER_TEMP/typecheck-cli.status"
+          ) &
+          echo "TYPECHECK_CLI_PID=$!" >> "$GITHUB_ENV"
+      - name: Test release runtime archive, packaging, cloud Mac update, and docs-validator guards
+        if: ${{ !cancelled() }}
+        run: node --test infra/ade-cloud-mac/update.test.mjs apps/ade-cli/scripts/build-runtime-npm-packages.test.mjs apps/ade-cli/scripts/bundle-packages-gate.test.mjs apps/ade-cli/scripts/install-runtime-rollback.test.mjs apps/ade-cli/scripts/native-archive-verification.test.mjs apps/ade-cli/scripts/native-deps-entry-filter.test.mjs apps/ade-cli/scripts/notarize-static-runtime.test.mjs apps/ade-cli/scripts/package-native-deps.crsqlite.test.mjs apps/ade-cli/scripts/probe-runtime-crsqlite.test.mjs apps/ade-cli/scripts/verify-runtime-package-contents.test.mjs apps/desktop/scripts/mac-runtime-archive-mode.test.mjs apps/desktop/scripts/packaged-ade-cli-resources.test.mjs apps/desktop/scripts/runtime-fetched-tool-packages.test.mjs apps/desktop/scripts/runtime-resource-targets.test.mjs apps/desktop/scripts/windows-release-contract.test.mjs scripts/build/asciiBundleSource.test.mjs scripts/build/sharedNodeBuiltins.test.mjs scripts/ci/test-shards.test.mjs scripts/channelVersion.test.mjs scripts/channelSignIdentity.test.mjs scripts/check-package-licenses.test.mjs scripts/check-repo-invariants.test.mjs scripts/check-source-nul-bytes.test.mjs scripts/check-test-hygiene.test.mjs scripts/dev-shared.test.mjs scripts/lane-context.test.mjs scripts/release-pipeline.test.mjs scripts/release-tools/layers/build-signed-layers.test.mjs scripts/ship-poll.test.mjs scripts/validate-docs.test.mjs scripts/validate-platform-gates.test.mjs
+      - name: "ade-cli: typecheck"
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          status="$RUNNER_TEMP/typecheck-cli.status"
+          while [[ ! -f "$status" ]] && kill -0 "${TYPECHECK_CLI_PID:-}" 2>/dev/null; do sleep 2; done
+          cat "$RUNNER_TEMP/typecheck-cli.log" 2>/dev/null || true
+          if [[ ! -f "$status" ]]; then
+            echo "::error::The ade-cli typecheck stopped before it reported a result."
+            exit 1
+          fi
+          exit "$(cat "$status")"
+      - name: Delete main's CLI build info entries this save replaces
+        id: prune_tsc
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
+        run: scripts/ci/prune-cache-entries.sh "tsc-cli-v1-${RUNNER_OS}-" "$KEY"
+      - name: Save the ade-cli typecheck build info
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_tsc.outputs.save != 'false'
+        uses: actions/cache/save@v6
         with:
           path: .tsbuildinfo
           key: ${{ steps.tsc_cache.outputs.prefix }}${{ github.sha }}
 
   lint-desktop:
     runs-on: ubuntu-latest
+    # Deletes main's lint cache entries that its save replaces
+    # (scripts/ci/prune-cache-entries.sh).
+    permissions:
+      contents: read
+      actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
       - run: cd apps/desktop && npm run test:lint-tooling
-      - run: cd apps/desktop && npm run lint:ci
+      - name: Lint cache key
+        id: lint_cache
+        env:
+          INPUTS_HASH: ${{ hashFiles('apps/desktop/eslint.config.mjs', 'apps/desktop/eslint-rules/**', 'apps/desktop/scripts/lint-ratchet.mjs', 'apps/desktop/package-lock.json') }}
+        run: |
+          set -euo pipefail
+          echo "prefix=eslint-desktop-v1-${RUNNER_OS}-${INPUTS_HASH}-" >> "$GITHUB_OUTPUT"
+          mkdir -p .eslint-cache
+      - name: Restore desktop lint cache of main
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: .eslint-cache
+          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.lint_cache.outputs.prefix }}
+      - run: cd apps/desktop && npm run lint:ci -- --cache-file "$GITHUB_WORKSPACE/.eslint-cache/desktop.json"
+      - name: Delete main's lint cache entries this save replaces
+        id: prune_lint
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
+        run: scripts/ci/prune-cache-entries.sh "eslint-desktop-v1-${RUNNER_OS}-" "$KEY"
+      - name: Save desktop lint cache
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prune_lint.outputs.save != 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: .eslint-cache
+          key: ${{ steps.lint_cache.outputs.prefix }}${{ github.sha }}
       # The iOS scene shell and the web client's scene headers are copies of
       # the scene document's one source; this fails when either has drifted.
       - run: node apps/desktop/scripts/generate-ios-scene-shell.mjs --check
@@ -318,16 +376,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      - run: cd apps/desktop && npx vitest run --shard=${{ matrix.shard }}/8
+      - run: cd apps/desktop && npx vitest run --shard=${{ matrix.shard }}/6
 
   # ci-pass reads the matrix as one result, `test-ade-cli`; the checks are
   # named `test-ade-cli (1)` and `test-ade-cli (2)`.
@@ -339,8 +397,8 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -354,19 +412,18 @@ jobs:
   # They are one npm workspace and restore its node_modules from the install
   # job; a miss runs the one root `npm ci` here.
   services:
-    needs: install
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Restore workers node_modules cache
         id: cache_workers
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             node_modules
@@ -378,7 +435,7 @@ jobs:
           key: nm-workers-v1-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Install the workers workspace (no cache entry)
         if: steps.cache_workers.outputs.cache-hit != 'true'
-        run: npm ci
+        run: npm ci --no-audit --no-fund --maxsockets=50
       - name: "webhook-relay: typecheck"
         if: ${{ !cancelled() }}
         run: cd apps/webhook-relay && npm run typecheck
@@ -424,12 +481,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          # validate-docs.mjs reads the release tags.
+          # validate-docs.mjs reads the release tags and check-repo-invariants.mjs
+          # diffs kvDb.ts against merge-base; blob:none fetches history + tags in
+          # seconds and pulls only the 1-2 historical blobs actually inspected.
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Validate docs
@@ -480,31 +540,49 @@ jobs:
   # Deliberately NOT folded into the desktop shards: these have their own
   # dependency trees and fail with their own step name.
   packages:
-    needs: install
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: actions/cache/restore@v4
+      # `install` warms these entries, but an entry can still be missing when
+      # `packages` starts (for example, under 10 GB cache eviction); fall back
+      # to `npm ci` per missing group (sdk before chat-ui for its `file:../sdk`
+      # link) without saving.
+      - name: Restore sdk node_modules cache
+        id: cache_sdk
+        uses: actions/cache/restore@v6
         with:
           path: |
             packages/sdk/node_modules
           key: nm-sdk-v1-${{ runner.os }}-${{ hashFiles('packages/sdk/package-lock.json') }}
-      - uses: actions/cache/restore@v4
+      - name: Install sdk node_modules (no cache entry)
+        if: steps.cache_sdk.outputs.cache-hit != 'true'
+        run: cd packages/sdk && npm ci --no-audit --no-fund --maxsockets=50
+      - name: Restore chat-ui node_modules cache
+        id: cache_chat_ui
+        uses: actions/cache/restore@v6
         with:
           path: |
             packages/chat-ui/node_modules
           key: nm-chat-ui-v1-${{ runner.os }}-${{ hashFiles('packages/chat-ui/package-lock.json') }}
-      - uses: actions/cache/restore@v4
+      - name: Install chat-ui node_modules (no cache entry)
+        if: steps.cache_chat_ui.outputs.cache-hit != 'true'
+        run: cd packages/chat-ui && npm ci --no-audit --no-fund --maxsockets=50
+      - name: Restore web node_modules cache
+        id: cache_web
+        uses: actions/cache/restore@v6
         with:
           path: |
             apps/web/node_modules
           key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+      - name: Install web node_modules (no cache entry)
+        if: steps.cache_web.outputs.cache-hit != 'true'
+        run: cd apps/web && npm ci --no-audit --no-fund --maxsockets=50
       - name: "sdk: typecheck"
         run: cd packages/sdk && npm run typecheck
       - name: "sdk: wire types"
@@ -552,8 +630,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: ./.github/actions/restore-core-node-modules
@@ -563,30 +641,44 @@ jobs:
       # web group here. Only the install job saves the entry.
       - name: Restore web node_modules cache
         id: cache_web
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             apps/web/node_modules
           key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
       - name: Install web node_modules (no cache entry)
         if: steps.cache_web.outputs.cache-hit != 'true'
-        run: cd apps/web && npm ci
+        run: cd apps/web && npm ci --no-audit --no-fund --maxsockets=50
+      # `apps/desktop` prebuild runs `npm run ade:build` (which builds and
+      # verifies `apps/ade-cli/dist/cli.cjs`), so we don't rebuild ade-cli a
+      # second time here.
       - run: cd apps/desktop && npm run build
-      # The hosted web client's own build, with its startup size limit.
-      # deploy-web.yml runs it only after the merge, when a failure stops the
-      # deploy. The limit here is lower than the deploy's 1000 KB, so pull
-      # requests that each pass are unlikely to add up to a blocked deploy.
-      - name: Build the web client and check its startup size
-        env:
-          ADE_WEBCLIENT_STARTUP_LIMIT_KB: "900"
-        run: cd apps/desktop && npm run build:webclient
-      - run: cd apps/ade-cli && npm run build
       # The desktop app ships the CLI help digest to agents. This job already
       # has the built CLI, so the check costs one script run rather than a
       # separate build.
       - name: Check the ADE CLI help digest is current
         run: cd apps/desktop && npm run regen-cli-help -- --check
       - run: cd apps/web && npm run build
+
+  # The hosted web client's own build, with its startup size limit, run in
+  # parallel with the desktop build instead of sequentially behind it.
+  # deploy-web.yml runs it only after the merge, when a failure stops the
+  # deploy. The limit here is lower than the deploy's 1000 KB, so pull
+  # requests that each pass are unlikely to add up to a blocked deploy.
+  build-webclient:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/restore-core-node-modules
+        with:
+          install-on-miss: "true"
+      - name: Build the web client and check its startup size
+        env:
+          ADE_WEBCLIENT_STARTUP_LIMIT_KB: "900"
+        run: cd apps/desktop && npm run build:webclient
 
   # Which targets build-runtime-binaries builds. A push to main and a
   # dispatch (stacked PRs, release proof builds) always build all five. The
@@ -606,7 +698,8 @@ jobs:
   # The packaging files: the ade-cli manifest, lockfile, pnpm build allowlist
   # and tsup config (native modules, platform packages, externals); the
   # scripts build:static runs and the smoke test calls (build-static,
-  # package-native-deps and its entry filter, probe-runtime-crsqlite,
+  # darwin-x64-macho-sea, package-native-deps and its entry filter,
+  # probe-runtime-crsqlite,
   # verify-built-cli and the build-runtime-npm-packages list it imports, and
   # desktop's packaged-ade-cli-resources.cjs); the vendored per-target
   # cr-sqlite and native helpers; the bundle-source helper tsup imports; and
@@ -616,7 +709,7 @@ jobs:
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The PR merge commit and its base parent, as in ios-gate.
           fetch-depth: 2
@@ -650,7 +743,7 @@ jobs:
             pick "$all" "No diff to gate $EVENT_NAME on $REF: building all five targets."
             exit 0
           fi
-          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/ci\.yml$)' || true)"
+          packaging="$(printf '%s\n' "$changed" | grep -E '^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-sea|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/ci\.yml$)' || true)"
           if [[ -n "$packaging" ]]; then
             pick "$all" "Packaging files changed: building all five targets."
             printf '%s\n' "$packaging" | sed 's/^/  /'
@@ -670,30 +763,31 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
+          check-latest: ${{ matrix.target == 'darwin-x64' }}
 
-      # npm's download cache, restored on every run but saved only from main.
-      # setup-node's `cache: npm` saved a separate copy for every PR (a PR's
-      # cache is visible to that PR alone), which pushed the repo past its
-      # 10 GB cache limit and got main's own entries evicted.
-      # Ask npm where its cache is: hosted Windows runners move it to
-      # C:\npm\cache, so a hard-coded path silently caches nothing.
+      # npm's download cache for macOS/Windows only, restored on every run and
+      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
+      # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
+      # repo cache limit and helped evict main's iOS build caches.
       - name: Locate npm download cache
         id: npm_cache_dir
+        if: runner.os != 'Linux'
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
         id: npm_cache
-        uses: actions/cache/restore@v4
+        if: runner.os != 'Linux'
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
           restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: runner.os == 'macOS'
         with:
           python-version: "3.11"
@@ -703,11 +797,18 @@ jobs:
         run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
       - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci
+        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+
+      - name: Delete retired Linux npm download caches on main
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
 
       - name: Delete main's npm download entry this save replaces
         id: prune_npm
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -715,13 +816,18 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
 
       - name: Save npm download cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
-        uses: actions/cache/save@v4
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
           key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
 
       - name: Build ADE runtime binary
+        env:
+          # Hosted macOS runners default to a ~2 GiB V8 heap, which tsup can
+          # exhaust while bundling on Node 24+ (seen on both darwin-x64 and
+          # darwin-arm64). Keep the build step sized at 4 GiB across targets.
+          NODE_OPTIONS: --max-old-space-size=4096
         run: cd apps/ade-cli && npm run build:static -- --target ${{ matrix.target }}
 
       - name: Smoke test ADE runtime binary
@@ -742,7 +848,7 @@ jobs:
           grep -q '^\./android/scrcpy-LICENSE$' "$archive_listing"
 
       - name: Upload ADE runtime binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ade-runtime-${{ matrix.target }}
           path: |
@@ -759,7 +865,7 @@ jobs:
   linux-desktop-driver:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -789,7 +895,7 @@ jobs:
       - name: Restore cargo cache
         if: steps.gate.outputs.run == 'true'
         id: cargo_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -797,7 +903,7 @@ jobs:
           key: linux-desktop-driver-cargo-v1-${{ runner.arch }}-${{ hashFiles('apps/desktop/native/ADEDesktopDriverLinux/Cargo.lock') }}
           restore-keys: linux-desktop-driver-cargo-v1-${{ runner.arch }}-
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.gate.outputs.run == 'true'
         with:
           node-version: 22
@@ -818,7 +924,7 @@ jobs:
 
       - name: Save cargo cache
         if: steps.gate.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -838,7 +944,7 @@ jobs:
     outputs:
       matrix: ${{ steps.gate.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -885,12 +991,12 @@ jobs:
         if: matrix.platform == 'none'
         run: echo "No macOS or Windows native helper changes in this diff; skipping their builds."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: matrix.platform != 'none'
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: matrix.platform != 'none'
         with:
           node-version: 24
@@ -933,115 +1039,6 @@ jobs:
       actions: write
     uses: ./.github/workflows/windows-foundation.yml
 
-  # ── iOS build + unit tests ────────────────────────────────────────────
-  # The iOS app is otherwise the only ADE surface with zero CI coverage, and
-  # three consecutive merges (#1117, #1120, #1121) each landed a Swift compile
-  # break that stayed invisible until someone built locally. This job keeps the
-  # ADE scheme compiling and ADETests green on every pull request that can
-  # affect them.
-  #
-  # It always RUNS (ci-pass treats "skipped" as failure, deliberately), but when
-  # ios-gate says no, it exits success at once on Ubuntu, so the run pays only
-  # an Ubuntu spin-up. scripts/ci/ios-gate.sh decides for a pull request and
-  # for a dispatch on a pins/* branch, from the diff; it says no when the diff
-  # touches neither the app, the shared fixtures the Swift tests read, nor the
-  # iOS part of CI. Any other dispatch builds.
-  # A push to main is built by ios-main.yml (see its header).
-  #
-  # A pull request also skips the build when an earlier run of the same pull
-  # request already passed it with the same iOS inputs: the iOS files and
-  # ci.yml in the merge commit (`ios-gate.sh --fingerprint`). test-ios saves a
-  # tiny `ios-pass-v1-<fingerprint>` cache entry after a pass, which only this
-  # pull request can see; a push that changes only docs or desktop code finds
-  # it and reuses the pass instead of compiling the app again for ~20 minutes.
-  ios-gate:
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.decide.outputs.run }}
-      pass-key: ${{ steps.fingerprint.outputs.key }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Depth 2 keeps the PR merge commit's parents available, so the
-          # gate can diff the merge against its base parent.
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Decide whether iOS is affected
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping iOS: a push to main is built by ios-main.yml."
-            exit 0
-          fi
-          scripts/ci/ios-gate.sh >> "$GITHUB_OUTPUT"
-
-      - name: Fingerprint the iOS inputs
-        id: fingerprint
-        if: steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
-        run: echo "key=ios-pass-v1-$(scripts/ci/ios-gate.sh --fingerprint)" >> "$GITHUB_OUTPUT"
-
-      - name: Look for an earlier pass with the same iOS inputs
-        id: earlier-pass
-        if: steps.fingerprint.outputs.key != ''
-        uses: actions/cache/restore@v4
-        with:
-          path: .ios-pass
-          key: ${{ steps.fingerprint.outputs.key }}
-          lookup-only: true
-
-      - name: Decide
-        id: decide
-        env:
-          AFFECTED: ${{ steps.gate.outputs.run }}
-          EARLIER_PASS: ${{ steps.earlier-pass.outputs.cache-hit }}
-        run: |
-          if [[ "$AFFECTED" == "true" && "$EARLIER_PASS" == "true" ]]; then
-            echo "Skipping iOS: an earlier run of this pull request passed test-ios with the same iOS inputs."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=$AFFECTED" >> "$GITHUB_OUTPUT"
-          fi
-
-  test-ios:
-    needs: ios-gate
-    # Skipped iOS work still reports success here (ci-pass treats "skipped" as
-    # failure), but on a cheap Ubuntu runner instead of a macOS one.
-    runs-on: ${{ needs.ios-gate.outputs.run == 'true' && 'xcode-27' || 'ubuntu-latest' }}
-    timeout-minutes: 60
-    steps:
-      - name: iOS not affected
-        if: needs.ios-gate.outputs.run != 'true'
-        run: echo "ios-gate decided this run does not build iOS; its log says why."
-
-      - uses: actions/checkout@v4
-        if: needs.ios-gate.outputs.run == 'true'
-        with:
-          # xcodebuild executes PR-controlled build phases; it never needs
-          # authenticated git, so don't leave the token in .git/config.
-          persist-credentials: false
-
-      # A pull request restores main's caches and saves none.
-      - name: Build and test
-        if: needs.ios-gate.outputs.run == 'true'
-        uses: ./.github/actions/ios-build-test
-
-      # Record the pass for this pull request's later runs (see ios-gate).
-      - name: Record the pass
-        if: needs.ios-gate.outputs.run == 'true' && needs.ios-gate.outputs.pass-key != ''
-        shell: bash
-        run: mkdir -p .ios-pass && echo "$GITHUB_SHA" > .ios-pass/sha
-      - name: Save the pass
-        if: needs.ios-gate.outputs.run == 'true' && needs.ios-gate.outputs.pass-key != ''
-        uses: actions/cache/save@v4
-        with:
-          path: .ios-pass
-          key: ${{ needs.ios-gate.outputs.pass-key }}
-
   # ── Gate: all jobs must pass ──────────────────────────────────────────
   ci-pass:
     if: always()
@@ -1049,6 +1046,7 @@ jobs:
       - install
       - secret-scan
       - typecheck
+      - typecheck-cli
       - lint-desktop
       - test-desktop
       - test-ade-cli
@@ -1056,13 +1054,13 @@ jobs:
       - docs
       - packages
       - build
+      - build-webclient
       - runtime-binaries-gate
       - build-runtime-binaries
       - linux-desktop-driver
       - native-helpers-gate
       - native-helpers
       - windows-foundation
-      - test-ios
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs passed

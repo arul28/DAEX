@@ -5,9 +5,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   checkAgentSkillFreshness,
+  checkAppVersionReads,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
+  checkKvDbSchemaFingerprintCoverage,
+  checkRendererWorkerErrorHandlers,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkPackagedAdeCliHelp,
@@ -282,6 +285,125 @@ describe("check-repo-invariants", () => {
       assert.match(errors[1], /bogus-expo/);
       fs.writeFileSync(path.join(skillDir, "SKILL.md"), 'Run `daex apple proof \\\n  --machine "cloud"`.');
       assert.match(checkSkillAppleExpoCliVerbs(dir).join("\n"), /unsupported Cloud iPhone command/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags DDL-bearing modules imported by kvDb.ts that are missing from KV_DB_SCHEMA_FINGERPRINT_FILES", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "scripts/build/kvDbSchemaFingerprint.ts",
+        'export const KV_DB_SCHEMA_FINGERPRINT_FILES = ["apps/desktop/src/main/services/state/kvDb.ts"] as const;\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/kvDbSchemaFingerprint.ts",
+        'export const KV_DB_SCHEMA_FINGERPRINT_ENTRIES = [{ repoPath: "apps/desktop/src/main/services/state/kvDb.ts", relativePath: "./kvDb.ts" }] as const;\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/kvDb.ts",
+        'import { ensureExtra } from "./extraSchema";\nexport function migrate() { ensureExtra(); }\n',
+      );
+      write(
+        "apps/desktop/src/main/services/state/extraSchema.ts",
+        'export function ensureExtra(db: any) { db.run("create table if not exists extra_tbl (id text primary key)"); }\n',
+      );
+      write("apps/desktop/tsup.config.ts", "export default { esbuildPlugins: [kvDbSchemaFingerprintPlugin(root)] };\n");
+      write("apps/ade-cli/tsup.config.ts", "export default { esbuildPlugins: [] };\n");
+
+      const errors = checkKvDbSchemaFingerprintCoverage(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors.join("\n"), /apps\/ade-cli\/tsup\.config\.ts/);
+      assert.match(errors.join("\n"), /extraSchema\.ts/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces renderer Web Worker error handling through attachWorkerErrorHandlers", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write(
+        "apps/desktop/src/renderer/lib/workerErrors.ts",
+        'export function attachWorkerErrorHandlers(w: Worker) { w.addEventListener("error", (e) => { e.preventDefault(); }); w.addEventListener("messageerror", () => {}); return w; }\n',
+      );
+      write(
+        "apps/desktop/src/renderer/good.ts",
+        'import MyWorker from "./foo.worker?worker";\nimport { attachWorkerErrorHandlers } from "./lib/workerErrors";\nattachWorkerErrorHandlers(new MyWorker());\n',
+      );
+      write(
+        "apps/desktop/src/renderer/missing-helper.ts",
+        'const w = new Worker(new URL("./bar.ts", import.meta.url));\nw.onerror = () => {};\ndocument.addEventListener("keydown", (e) => e.preventDefault());\n',
+      );
+      write(
+        "apps/desktop/src/renderer/window-worker.ts",
+        'const w = new window.Worker(new URL("./baz.ts", import.meta.url));\nvoid w;\n',
+      );
+
+      const errors = checkRendererWorkerErrorHandlers(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
+      assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a bare app.getVersion() and accepts reads that name the version they mean", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, "apps/desktop/src", rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write("main/bootShimEntry.ts", "const shellVersion = app.getVersion();\n");
+      write("main/bare.test.ts", "expect(app.getVersion()).toBe('1');\n");
+      write(
+        "main/wrapped.ts",
+        [
+          "// app.getVersion() in a comment",
+          'const note = "app.getVersion() in a string";',
+          "const hint = `app.getVersion() in a template's text`;",
+          'const code = "${app.getVersion()}";',
+          "const a = effectiveAppVersion(app.getVersion());",
+          "const b = shellAppVersion (\n  app.getVersion(),\n);",
+          'const c = effectiveAppVersion(app.getVersion?.() ?? "0.0.0");',
+          'const d = shellAppVersion(typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0");',
+        ].join("\n"),
+      );
+      assert.deepEqual(checkAppVersionReads(dir), []);
+
+      const bare = [
+        "const a = { appVersion: app.getVersion() };",
+        "const b = app.getVersion?.() ?? null;",
+        "const c = `Couldn't read ${app.getVersion()}, it isn't there`;",
+        "const d = other(effectiveAppVersion(x), app.getVersion());",
+        "const e = `a ${`b` + app.getVersion() + `c`} d`;",
+        "const f = `\n'${app.getVersion()}'\n`;",
+        "const g = `it's` + app.getVersion() + 'b';",
+        "const h = x.replace(/`/g, '');\nconst i = app.getVersion();",
+        "const j = /[\"/]/; other(app.getVersion(), \"x\");",
+      ];
+      bare.forEach((line, index) => write(`preload/bare${index}.ts`, `${line}\n`));
+      // A second root: the check reads each folder once per run.
+      const second = path.join(dir, "second");
+      fs.mkdirSync(second);
+      fs.renameSync(path.join(dir, "apps"), path.join(second, "apps"));
+      const errors = checkAppVersionReads(second);
+      assert.equal(errors.length, bare.length);
+      bare.forEach((_, index) => assert.ok(errors.some((e) => e.includes(`src/preload/bare${index}.ts`))));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

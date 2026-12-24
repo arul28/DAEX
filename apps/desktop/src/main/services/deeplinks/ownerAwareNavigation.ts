@@ -2,7 +2,7 @@ import type {
   AppNavigationRequest,
   AppNavigationTarget,
 } from "../../../shared/types";
-import { isAccountProjectId, type DeeplinkOwnership } from "../../../shared/deeplinks";
+import { isAccountProjectId, machineHintOfNavigationTarget, type DeeplinkOwnership } from "../../../shared/deeplinks";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import {
   resolveAccountProjectLink,
@@ -136,6 +136,37 @@ export async function dispatchOwnerAwareNavigation(
   return true;
 }
 
+/** A computer's answer to `chats.locate`: the project holding the chat, or that it has none. */
+export type ChatLocateAnswer = { state: "found"; projectId: string } | { state: "missing" };
+
+/**
+ * A chat link that names its computer but not its project (links from before
+ * notices carried the project): that computer says which project holds the
+ * chat, and the link then opens as if it had named it. When the computer has
+ * no such chat the request says so (`missingOnMachine`). Null when it can't
+ * be asked, or the link names its place already: the window looks for the
+ * chat as before.
+ */
+export async function resolveMachineHintChatNavigation(
+  request: AppNavigationRequest,
+  deps: {
+    locateChatOnMachine(machineKey: string, sessionId: string): Promise<ChatLocateAnswer | null>;
+    onLocated?(state: ChatLocateAnswer["state"] | "unknown"): void;
+  },
+): Promise<AppNavigationRequest | null> {
+  const target = request.target;
+  if ((target.kind !== "work" && target.kind !== "chat") || target.savedCopy) return null;
+  if (isAccountProjectId(target.accountProjectId ?? null)) return null;
+  const machineKey = machineHintOfNavigationTarget(target);
+  const sessionId = target.sessionId?.trim() ?? "";
+  if (!machineKey || !sessionId) return null;
+  const located = await deps.locateChatOnMachine(machineKey, sessionId);
+  deps.onLocated?.(located?.state ?? "unknown");
+  if (!located) return null;
+  if (located.state === "missing") return { ...request, target: { ...target, missingOnMachine: true } };
+  return { ...request, target: { ...target, ownership: { accountMachineKey: machineKey, projectId: located.projectId } } };
+}
+
 /** A link's account reads show "Opening…" once they take this long; a fast read shows nothing extra. */
 export const DEEPLINK_OPENING_SIGN_AFTER_MS = 1_000;
 
@@ -229,8 +260,13 @@ export function adeCloudNavigationForCopy(
   if (!project) return null;
   return {
     ...request,
-    target: { kind: "account-project", accountProjectId: project.id, name: project.name, reason: "no-copy" },
+    target: { kind: "account-project", accountProjectId: project.id, name: project.name, reason: "no-copy", ...callWish(request.target) },
   };
+}
+
+/** A call link's flag, kept on the page a link falls back to, which says why no call starts. */
+function callWish(target: AppNavigationTarget): { startVoiceCall?: true } {
+  return "startVoiceCall" in target && target.startVoiceCall === true ? { startVoiceCall: true } : {};
 }
 
 /** The account project a link names: its own `accountProjectId`, else its ownership's (L33). */
@@ -285,7 +321,7 @@ export async function resolveAccountProjectNavigation(
   // projects and copies by it, so the old id would show no copies.
   const tell = (reason: "no-copy" | "removed" | "unknown", name: string | null, projectId: string = id): AppNavigationRequest => ({
     ...request,
-    target: { kind: "account-project", accountProjectId: projectId, name, reason },
+    target: { kind: "account-project", accountProjectId: projectId, name, reason, ...callWish(target) },
   });
   switch (resolved.kind) {
     case "removed":

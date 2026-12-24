@@ -32,9 +32,6 @@ struct LinearIssueListScreen: View {
 
   private var mode: Mode { onAttachIssue == nil ? .browse : .attach }
 
-  /// User overrides for group collapse state. Completed and canceled status
-  /// groups collapse by default; every other group opens until toggled.
-  @State private var groupCollapseOverrides: [String: Bool] = [:]
   @Environment(\.linearIssueSelection) private var selection
 
   private enum ListContent { case loading, failure, empty, issues }
@@ -51,7 +48,45 @@ struct LinearIssueListScreen: View {
   /// Rows run edge to edge vertically so the sub-issue guides join up.
   private static let rowInsets = EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
 
+  /// Every row in the order the list shows them, for the place it was left on.
+  private var shownRowIds: [String] {
+    store.groupedIssues.flatMap { group in
+      !group.isUngrouped && isCollapsed(group) ? [] : group.rows.map(\.id)
+    }
+  }
+
   var body: some View {
+    ListPlaceKeeper(place: store.place, rows: { shownRowIds }) { _, onScreen in
+      issueList(onScreen)
+    }
+    .adeRefreshNotice(contentMode == .failure ? nil : store.errorMessage, isRetrying: store.reloading) {
+      Task { await store.reload() }
+    }
+    .safeAreaInset(edge: .top, spacing: 0) {
+      // The Duo's Linear window carries these in its views rail and the
+      // filter menu instead of a chip row over the list.
+      if selection.select == nil {
+        LinearFilterChipsBar(store: store)
+      }
+    }
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
+    .adeAtmosphericBackground(.subtle)
+    .searchable(
+      text: $store.query, placement: .navigationBarDrawer(displayMode: .always),
+      prompt: Text("Search issues").foregroundStyle(ADEColor.textSecondary)
+    )
+    .onChange(of: store.query) { _, _ in store.scheduleReload() }
+    .onChange(of: store.assignedToMe) { _, _ in store.scheduleReload() }
+    .onChange(of: store.statePreset) { _, _ in store.scheduleReload() }
+    .onChange(of: store.projectId) { _, _ in store.scheduleReload() }
+    .onChange(of: store.priority) { _, _ in store.scheduleReload() }
+    .navigationTitle(mode == .browse ? store.workspaceTitle : "Attach issue")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar { linearToolbar }
+  }
+
+  private func issueList(_ onScreen: ListRowsOnScreen) -> some View {
     List {
       switch contentMode {
       case .loading:
@@ -67,7 +102,7 @@ struct LinearIssueListScreen: View {
         if store.groupedIssues.isEmpty && !store.hasNextPage {
           everythingHiddenState
         } else {
-          issueSections
+          issueSections(onScreen)
           hiddenGroupsFooter
           loadMoreFooter
         }
@@ -78,29 +113,7 @@ struct LinearIssueListScreen: View {
     .environment(\.defaultMinListRowHeight, 0)
     .scrollContentBackground(.hidden)
     .scrollDismissesKeyboard(.interactively)
-    .safeAreaInset(edge: .top, spacing: 0) {
-      // The Duo's Linear window carries these in its views rail and the
-      // filter menu instead of a chip row over the list.
-      if selection.select == nil {
-        LinearFilterChipsBar(store: store)
-      }
-    }
-    .frame(maxWidth: 800)
-    .frame(maxWidth: .infinity)
-    .adeAtmosphericBackground(.subtle)
-    .searchable(
-      text: $store.query, placement: .navigationBarDrawer(displayMode: .always),
-      prompt: Text("Search issues").foregroundStyle(ADEColor.textSecondary)
-    )
     .refreshable { await store.reload() }
-    .onChange(of: store.query) { _, _ in store.scheduleReload() }
-    .onChange(of: store.assignedToMe) { _, _ in store.scheduleReload() }
-    .onChange(of: store.statePreset) { _, _ in store.scheduleReload() }
-    .onChange(of: store.projectId) { _, _ in store.scheduleReload() }
-    .onChange(of: store.priority) { _, _ in store.scheduleReload() }
-    .navigationTitle(mode == .browse ? store.workspaceTitle : "Attach issue")
-    .navigationBarTitleDisplayMode(.inline)
-    .toolbar { linearToolbar }
   }
 
   // Extracted from `body` to keep the SwiftUI type-checker under its budget
@@ -132,22 +145,22 @@ struct LinearIssueListScreen: View {
   // MARK: Sections
 
   @ViewBuilder
-  private var issueSections: some View {
+  private func issueSections(_ onScreen: ListRowsOnScreen) -> some View {
     ForEach(store.groupedIssues) { group in
       if group.isUngrouped {
         Section {
-          groupRows(group)
+          groupRows(group, onScreen)
         }
       } else {
         let collapsed = isCollapsed(group)
         Section {
           if !collapsed {
-            groupRows(group)
+            groupRows(group, onScreen)
           }
         } header: {
           Button {
             withAnimation(.snappy(duration: 0.2)) {
-              groupCollapseOverrides[group.id] = !collapsed
+              store.setGroup(group.id, collapsed: !collapsed)
             }
           } label: {
             LinearGroupHeader(
@@ -164,8 +177,10 @@ struct LinearIssueListScreen: View {
     }
   }
 
+  /// Completed and canceled status groups start closed; every other group is
+  /// open until the person closes it.
   private func isCollapsed(_ group: LinearIssueGroup) -> Bool {
-    if let override = groupCollapseOverrides[group.id] { return override }
+    if let override = store.groupCollapseOverrides[group.id] { return override }
     guard store.displayPreferences.grouping == .workflowState else { return false }
     return linearGroupCollapsedByDefault(stateType: group.stateType)
   }
@@ -179,12 +194,20 @@ struct LinearIssueListScreen: View {
   }
 
   @ViewBuilder
-  private func groupRows(_ group: LinearIssueGroup) -> some View {
+  private func groupRows(_ group: LinearIssueGroup, _ onScreen: ListRowsOnScreen) -> some View {
     ForEach(group.rows) { row in
-      rowView(row)
+      ListCell { rowView(row) }
+        .listPlaceRow(row.id, in: onScreen)
         .listRowInsets(Self.rowInsets)
         .listRowSeparator(.hidden)
+        .listRowBackground(isSelected(row) ? LinearBrand.surface : Color.clear)
     }
+  }
+
+  /// The Duo's Linear window marks the issue it shows beside the list.
+  private func isSelected(_ row: LinearIssueListRow) -> Bool {
+    guard case .browse = mode, selection.select != nil, case .issue(let issue) = row.kind else { return false }
+    return selection.selectedIssueId == issue.id
   }
 
   @ViewBuilder
@@ -192,7 +215,6 @@ struct LinearIssueListScreen: View {
     switch row.kind {
     case .context(let ref):
       LinearContextIssueRow(ref: ref, row: row)
-        .listRowBackground(Color.clear)
     case .issue(let issue):
       issueRow(issue, row: row)
     }
@@ -210,7 +232,6 @@ struct LinearIssueListScreen: View {
         LinearIssueRow(issue: issue, hasLane: hasLane, row: row, preferences: preferences, interactive: false)
       }
       .buttonStyle(ADEPressableCardStyle())
-      .listRowBackground(Color.clear)
     case .browse:
       if let select = selection.select {
         // The Duo's Linear window shows the issue beside the list.
@@ -221,7 +242,6 @@ struct LinearIssueListScreen: View {
         }
         .buttonStyle(ADEPressableCardStyle())
         .accessibilityAddTraits(selection.selectedIssueId == issue.id ? .isSelected : [])
-        .listRowBackground(selection.selectedIssueId == issue.id ? LinearBrand.surface : Color.clear)
       } else {
         // The link sits behind the row so the row draws no chevron (as in
         // Linear) while the PR chip stays its own button.
@@ -238,7 +258,6 @@ struct LinearIssueListScreen: View {
             onOpen: openAction(for: issue)
           )
         }
-        .listRowBackground(Color.clear)
         .accessibilityAddTraits(.isButton)
       }
     }
@@ -311,6 +330,10 @@ struct LinearIssueListScreen: View {
         // still on screen (every loaded row hidden).
         .id("load-more-\(store.issues.count)")
         .onAppear { Task { await store.loadMore() } }
+        // Asked for during a reload, the page was refused: ask again after it.
+        .onChange(of: store.reloading) { _, reloading in
+          if !reloading { Task { await store.loadMore() } }
+        }
       }
     }
   }
@@ -427,7 +450,7 @@ struct LinearIssueRow: View {
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 8) {
         HStack(alignment: .top, spacing: 8) {
-          Text(issue.title)
+          issueTitleText(issue.title)
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
@@ -590,7 +613,7 @@ struct LinearContextIssueRow: View {
         Text(ref.identifier)
           .font(.caption.weight(.medium).monospacedDigit())
           .foregroundStyle(ADEColor.textMuted)
-        Text(ref.title)
+        issueTitleText(ref.title)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)

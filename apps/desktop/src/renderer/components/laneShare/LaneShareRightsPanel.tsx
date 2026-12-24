@@ -7,8 +7,8 @@ import {
   LANE_SHARE_GUEST_UI_TOOL_DOMAINS,
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
-  laneShareLowRiskSummary,
   laneShareRiskLevel,
+  laneShareRiskSummary,
   type LaneShareCliTyping,
   type LaneShareCliTypingUnavailableReason,
   type LaneShareRights,
@@ -61,17 +61,19 @@ function toolDomainHint(reads: readonly string[], hasUi: boolean): string | unde
 /** The reasoning levels ADE's providers name. A saved level outside this list still shows. */
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 
-/** The risk of a rights object as one line: a status dot, the level, and what it means in plain words. */
+/** The risk of a rights object as one crisp line: a status dot, the level, and a short summary. */
 export function LaneShareRiskSummary({ rights }: { rights: LaneShareRights }) {
   const risk = laneShareRiskLevel(rights);
   const tone = risk.level === "high" ? "crit" : risk.level === "medium" ? "warn" : "ok";
-  const detail = risk.reasons.length > 0 ? risk.reasons.join(" ") : laneShareLowRiskSummary(rights);
+  const summary = laneShareRiskSummary(rights, risk.level);
+  const fullDetails = risk.reasons.length > 0 ? risk.reasons.join(" ") : undefined;
   return (
-    <div className="ade-ls-risk" data-testid="lane-share-risk" data-level={risk.level} role="status">
+    <div className="ade-ls-risk" data-testid="lane-share-risk" data-level={risk.level} role="status" title={fullDetails}>
       <span className="kit-dot" data-state={tone} aria-hidden />
-      <div className="min-w-0">
+      <div className="ade-ls-risk-text">
         <span className="ade-ls-risk-level" data-tone={tone}>{LANE_SHARE_RISK_LABELS[risk.level]}</span>
-        <span className="ade-ls-risk-detail">{detail}</span>
+        <span className="ade-ls-risk-sep" aria-hidden>—</span>
+        <span className="ade-ls-risk-detail">{summary}</span>
       </div>
     </div>
   );
@@ -262,11 +264,10 @@ export function LaneShareRightsPanel({
       {folded ? disclosure("More options", "lane-share-all-rights") : null}
       <ModernRows>
         {showEnd ? (
-          <ModernRow
-            title="Ends"
-            hint={formatLaneShareEnd(endsAt)}
-            control={(
-              <div className="kit-seg" data-case="sentence" role="group" aria-label="Share end">
+          <div className="ade-ap-rowcard ade-ls-end-row">
+            <div className="ade-ls-end-main">
+              <div className="ade-ap-rowtitle">Ends</div>
+              <div className="kit-seg ade-ls-end-seg" data-case="sentence" role="group" aria-label="Share end">
                 {quickEnds.map((option) => (
                   <button
                     key={option.key}
@@ -283,16 +284,19 @@ export function LaneShareRightsPanel({
                   </button>
                 ))}
               </div>
-            )}
-          />
+            </div>
+            {endsAt != null ? (
+              <div className="ade-ap-rowhint ade-ls-end-exact">{formatLaneShareEnd(endsAt)}</div>
+            ) : null}
+          </div>
         ) : null}
         {showEnd ? afterEnd : null}
         <ToggleRow
           title="Hide my machines"
-          hint="They see no machine name or kind." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
+          hint="Hide computer names from guests." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"
-          hint="They don't see which models run." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
+          hint="Hide model names from guests." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
       </ModernRows>
 
       {folded ? null : disclosure("All rights", "lane-share-all-rights")}
@@ -304,18 +308,18 @@ export function LaneShareRightsPanel({
             <ToggleRow title="Subagent chats" checked={rights.see.subagentChats} disabled={disabled} onChange={(subagentChats) => set("see", { subagentChats })} />
             <ToggleRow title="CLI sessions" checked={rights.see.cliSessions} disabled={disabled} onChange={(cliSessions) => set("see", { cliSessions })} />
             <ToggleRow title="Shells"
-              hint="Always read only. A guest never types into or starts a shell." checked={rights.see.shells} disabled={disabled} onChange={(shells) => set("see", { shells })} />
+              hint="Always read-only. Guests cannot type in or start shells." checked={rights.see.shells} disabled={disabled} onChange={(shells) => set("see", { shells })} />
             <ToggleRow title="History before the share"
-              hint="Off: only what happens from now on." checked={rights.see.historyBeforeShare} disabled={disabled} onChange={(historyBeforeShare) => set("see", { historyBeforeShare })} />
+              hint="When off, guests only see new activity." checked={rights.see.historyBeforeShare} disabled={disabled} onChange={(historyBeforeShare) => set("see", { historyBeforeShare })} />
           </Group>
 
           <Group id="speak" title="What they can say">
             <ToggleRow title="Comment on replies" checked={rights.speak.comment} disabled={disabled} onChange={(comment) => set("speak", { comment })} />
-            <ToggleRow title="Write drafts" hint="Only you send a draft." checked={rights.speak.drafts} disabled={disabled} onChange={(drafts) => set("speak", { drafts })} />
+            <ToggleRow title="Write drafts" hint="Only you can send drafts." checked={rights.speak.drafts} disabled={disabled} onChange={(drafts) => set("speak", { drafts })} />
             <ToggleRow title="Send messages" checked={rights.speak.send} disabled={disabled} onChange={(send) => set("speak", { send })} />
             <ToggleRow title="Steer their own turns" checked={rights.speak.steer} disabled={disabled} onChange={(steer) => set("speak", { steer })} />
             <ToggleRow title="Stop or steer any turn"
-              hint="Yours and other guests' too." checked={rights.speak.interruptAnyTurn} disabled={disabled} onChange={(interruptAnyTurn) => set("speak", { interruptAnyTurn })} />
+              hint="Includes your turns and other guests'." checked={rights.speak.interruptAnyTurn} disabled={disabled} onChange={(interruptAnyTurn) => set("speak", { interruptAnyTurn })} />
           </Group>
 
           <Group id="run" title="What they can start">
@@ -323,14 +327,14 @@ export function LaneShareRightsPanel({
             <ToggleRow title="Start CLI sessions" checked={rights.run.startCliSessions} disabled={disabled} onChange={(startCliSessions) => set("run", { startCliSessions })} />
             <ToggleRow
               title="Type into CLI sessions"
-              hint={cliTypingOff ?? "The same reach as a shell."}
+              hint={cliTypingOff ?? "Same access as a shell."}
               checked={cliTypingOff ? false : rights.run.typeInCliSessions}
               disabled={disabled || cliTypingOff != null}
               onChange={(typeInCliSessions) => set("run", { typeInCliSessions })}
             />
             {canRun ? (
               <>
-                <ModernRow title="Models" hint={rights.run.models.length === 0 ? "None picked: the chat's current model only, and no new chat or CLI session can start." : undefined}>
+                <ModernRow title="Models" hint={rights.run.models.length === 0 ? "None picked: uses the chat's current model only." : undefined}>
                   <ModelAllowList
                     models={rights.run.models}
                     disabled={disabled}
@@ -338,7 +342,7 @@ export function LaneShareRightsPanel({
                     onChange={(models) => set("run", { models })}
                   />
                 </ModernRow>
-                <ModernRow title="Reasoning levels" hint={rights.run.reasoningLevels.length === 0 ? "None picked: the chat's current level only." : undefined}>
+                <ModernRow title="Reasoning levels" hint={rights.run.reasoningLevels.length === 0 ? "None picked: uses the chat's current level." : undefined}>
                   <MultiPick
                     label="Reasoning levels a guest may pick"
                     options={REASONING_LEVELS}
@@ -348,7 +352,7 @@ export function LaneShareRightsPanel({
                     onChange={(reasoningLevels) => set("run", { reasoningLevels })}
                   />
                 </ModernRow>
-                <ModernRow title="Permission modes" hint={rights.run.permissionModes.length === 0 ? "None picked: the chat's current mode only." : undefined}>
+                <ModernRow title="Permission modes" hint={rights.run.permissionModes.length === 0 ? "None picked: uses the chat's current mode." : undefined}>
                   <MultiPick
                     label="Permission modes a guest may use"
                     options={AGENT_CHAT_PERMISSION_MODE_VALUES}
@@ -388,7 +392,7 @@ export function LaneShareRightsPanel({
           <Group id="limits" title="Message limits">
             <ModernRow
               title="Messages a day"
-              hint="Counted on your computer's day."
+              hint="Resets daily in your local time zone."
               control={(
                 <input
                   className="kit-input kit-num ade-ls-limit"

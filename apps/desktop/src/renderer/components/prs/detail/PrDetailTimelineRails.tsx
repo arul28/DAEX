@@ -22,6 +22,7 @@ import type {
   UpdateBranchStrategy,
 } from "../../../../shared/types";
 import { PrTimeline, type PrTimelineRef } from "../shared/PrTimeline";
+import { usePrRuntimePin } from "../state/prMachines";
 import { PrCommandPalettes, type PaletteKind } from "../shared/PrCommandPalettes";
 import type { PrReviewEvent } from "../shared/PrReviewSubmitModal";
 import type { PrMergeDialogResult } from "../shared/PrMergeDialog";
@@ -154,6 +155,7 @@ type Props = {
   onToggleDescriptionTask?: (slice: string, index: number, nextChecked: boolean) => void;
   /** Open the Merge card by itself on a new PR (the PRs tab). Off in a chat's PR view. */
   autoOpenMergeCard?: boolean;
+  readOnly?: boolean;
 };
 
 function shortenSha(sha: string): string {
@@ -716,6 +718,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       onSubmitReview,
       onHandPrompt,
       autoOpenMergeCard = true,
+      readOnly = false,
       onAddToChat,
       onToggleDescriptionTask,
       onPrStateAction,
@@ -725,6 +728,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
 
     const timelineRef = useRef<PrTimelineRef | null>(null);
     const navigate = useNavigate();
+    const prRuntimePin = usePrRuntimePin();
     const location = useLocation();
     const [paletteKind, setPaletteKind] = useState<PaletteKind | null>(null);
 
@@ -883,6 +887,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
               openFilePath: path,
               laneId: pr.laneId,
               mode: "diff",
+              ...(prRuntimePin ? { filesPin: prRuntimePin } : {}),
             },
           });
         }}
@@ -1098,6 +1103,9 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       }));
     }, [onHandPrompt, pr]);
 
+    const prRuntimePinRef = useRef(prRuntimePin);
+    prRuntimePinRef.current = prRuntimePin;
+
     const markdownEnv = useMemo<PrMarkdownEnv>(() => {
       const prStateByNumber = new Map<number, PrWithConflicts["state"]>();
       for (const other of repoPrs) {
@@ -1113,7 +1121,14 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             onOpenPrFile(path);
             return;
           }
-          navigate("/files", { state: { openFilePath: path, laneId: pr.laneId } });
+          const pin = prRuntimePinRef.current;
+          navigate("/files", {
+            state: {
+              openFilePath: path,
+              laneId: pr.laneId,
+              ...(pin ? { filesPin: pin } : {}),
+            },
+          });
         },
         onOpenPr: (number) => {
           void navigate({
@@ -1214,18 +1229,18 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
         >
           {/* Right gutter clears the dock's bubble column (36px at right 26px),
               so the bubbles never sit on the thread's timestamps. */}
-          <div className="relative flex min-h-0 flex-1 flex-col" data-testid="pr-detail-thread-panel" style={{ paddingRight: 64 }}>
+          <div className="relative flex min-h-0 flex-1 flex-col" data-testid="pr-detail-thread-panel" style={{ paddingRight: readOnly ? 0 : 64 }}>
             <PrMarkdownEnvContext.Provider value={markdownEnv}>
             <PrTimeline
               ref={timelineRef}
               events={events}
               digest={digestModel}
-              prId={pr.id}
+              prId={readOnly ? "" : pr.id}
               laneId={pr.laneId}
               repoOwner={pr.repoOwner}
               repoName={pr.repoName}
               viewerLogin={viewerLogin}
-              writeViewerLogin={writeViewerLogin}
+              writeViewerLogin={readOnly ? null : writeViewerLogin}
               onVisibleEventChange={handleVisible}
               onFixInChat={onHandPrompt ? handleFixInChat : undefined}
               onFixChecksInChat={onHandPrompt ? handleFixChecksInChat : undefined}
@@ -1235,7 +1250,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             </PrMarkdownEnvContext.Provider>
           </div>
           <PrPushTickRail ticks={digestModel.ticks} activeId={activeTickId} onSelect={handleSelectTick} />
-          <PrFloatingDock items={dockItems} openId={dockOpen} onOpenChange={setDockOpen} />
+          {!readOnly ? <PrFloatingDock items={dockItems} openId={dockOpen} onOpenChange={setDockOpen} /> : null}
         </div>
         {commandPalettes}
       </>

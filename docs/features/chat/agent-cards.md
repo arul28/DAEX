@@ -23,6 +23,33 @@ DAEX's own cards (secret, connect, mcp-server, machine-removal, login,
 connection-approval, composio-connect, cloud-lane-approval) stay in
 `shared/nativeInputCards.ts`. agentCard covers provider-raised cards.
 
+## How a card looks
+
+A card that asks for something sits at the prompt box, is solid, and takes its
+colors from the theme. On top of its words it has a window onto the DAEX sky
+with the thing it is about.
+
+- **Desktop:** `PromptCard.tsx` is the frame and `promptCardArt.tsx` the
+  drawings. Inside `ChatComposerShell` the prompt box itself becomes the card,
+  so there is never a box in a box; elsewhere (`CliAgentPane`) it draws its own
+  edge. In a narrow pane the window becomes a strip on top. Every card in the
+  prompt box uses it, and so does the Take over card in the transcript
+  (`ade-pc-inline`: no float, no entrance).
+- **iPhone:** `WorkPromptCard.swift` holds both. The window is a strip on top.
+  Used by questions, DAEX Cloud computers, `daex apple plan` and the Take over
+  card. The picture never costs an answer its place: it is left out when the
+  card would have to scroll, while the person types, and at accessibility text
+  sizes.
+- **A drawing says something true:** the price, the app, who asks, whose turn it
+  is. No price in the card's words, no price tag.
+- **Real marks only.** An app, a computer's maker or a service wears its own
+  logo, from the assets already in the app; with none, the object stays plain.
+- **No picture** on commands and plans, which people see all day, or on
+  settings.
+- **Every option stays.** A new look never drops a control. Where the host
+  recommends Deny (the action deletes), the filled button is never the one that
+  allows it.
+
 ## Data: `providerMetadata.agentCard`
 
 `apps/desktop/src/shared/agentCard.ts` holds the type, the reader and the
@@ -83,7 +110,7 @@ type AgentCardBody =
 
 ## Clients: which card draws what
 
-- **Desktop** (`AgentCardComposer.tsx` on the frame in `composerCardParts.tsx`):
+- **Desktop** (`AgentCardComposer.tsx` on the frame in `PromptCard.tsx`):
   every provider's tool, command and file approval (`approve`), every MCP
   sign-in link (`link`), and an ask whose fields did not parse (`answer`,
   with only Not now). The old generic approval block is gone.
@@ -102,8 +129,16 @@ type AgentCardBody =
     a second card that takes focus while a click is on its way is never the
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
-    the frame's header: the provider, the subagent and the MCP server, then
-    the headline. Every ACP agent's question arrives here: an
+    the same card: who asks, with the subagent and the MCP server as chips,
+    then the question. An agent's card wears its own color, from
+    `shared/providerColors.ts` (`agentCardColors`; iPhone
+    `WorkAgentCardColor`): the sky, the picks and the main button. A scout's
+    keeps DAEX's. The question is on the sky, and the answers under it show
+    what they are about; see [Answers](composer-and-ui.md#what-an-answer-shows).
+    Several questions are named tabs (numbers past five) with **Back** and
+    **Next**; Next never needs an answer, and the last page asks for the
+    skipped ones.
+    A headline that only says who asks is not shown. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form
     (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
@@ -111,8 +146,8 @@ type AgentCardBody =
   - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
     **Keep planning**, **Implement in a new chat** when offered, and Copy
     plan; the plan scrolls in place.
-  - DAEX's secret card uses the same `ade-icc` frame as the other native
-    cards and shows its own error (`cardShowsOwnError`).
+  - DAEX's secret card is a `PromptCard` like the other native cards and
+    shows its own error (`cardShowsOwnError`).
 - **Transcript:** one row per card (`AgentCardReceipt` in
   `CardAnswerReceipt.tsx`), in the line look of `CardReceipt`: the asker's
   logo, the headline, and the live state. Approvals, plans and open
@@ -293,7 +328,10 @@ text and share its width. It draws two things:
 
 - **The quiet card** (`turn_health`): Restart / Keep waiting for every
   provider, plus Codex's Send nudge and Retry same server. The quiet watch
-  (`chatQuietTurn.ts`) posts it.
+  (`chatQuietTurn.ts`) posts it. It says how long nothing came ("Quiet for
+  6 min"), or, when the provider's own log shows it, "Stopped responding.
+  Antigravity is retrying" (`providerRetry`; "Could not answer." when the
+  request failed instead of going silent).
 - **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
   failed or lost its worker after Cursor started its run. Not offered after an
   auth or usage-limit failure.

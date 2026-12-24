@@ -8,8 +8,7 @@ enum MacDesktopChromeLayout {
   /// Keep the desktop above the controls when the inner display opens flat
   /// in portrait. Changing the viewport here would restart capture on the Mac.
   /// An active hinge always supplies its own bounds and control clearance.
-  static func machineLayout(in device: DuoLayout) -> DuoLayout {
-    let size = device.windowSize
+  static func machineLayout(in device: DuoLayout, size: CGSize) -> DuoLayout {
     guard device.hasFold, device.fold.frame == nil, size.width > 0,
           size.height > size.width, size.height >= 2 * MacDesktopDeckLayout.fullDeckMinHeight else {
       return device
@@ -21,10 +20,10 @@ enum MacDesktopChromeLayout {
 
   /// Match the first (watching) frame of the full-screen player. A fold
   /// moves the controls to the other panel, leaving the picture unobstructed.
-  static func initialPicture(in device: DuoLayout) -> CGSize {
-    let duo = machineLayout(in: device)
-    let window = duo.windowSize
-    let safe = duo.windowInsets
+  static func initialPicture(in device: DuoLayout, geometry: DesktopWindowGeometry) -> CGSize {
+    let window = geometry.size
+    let safe = geometry.insets
+    let duo = machineLayout(in: device, size: window)
     let rail = usesVerticalRightRail(size: window, safe: safe, duo: duo)
     let header = rail || duo.fold.frame != nil ? 0 : barHeight + (duo.hasFold ? 0 : safe.top)
     let stage = CGSize(width: max(0, window.width - (rail ? safe.trailing : 0)),

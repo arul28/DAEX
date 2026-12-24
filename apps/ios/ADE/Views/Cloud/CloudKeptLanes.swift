@@ -384,7 +384,7 @@ enum KeptCloudLane {
 
   static func deleteMessage(chatCount: Int) -> String {
     let what = chatCount == 0 ? "any saved chats it has" : chatCount == 1 ? "its chat" : "its \(chatCount) chats"
-    return "\(Brand.name) stops listing the lane and deletes \(what) and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays on GitHub."
+    return "Deletes \(what) and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."
   }
 
   /// New computer: a lane launch on the same branch, at the old size.
@@ -715,10 +715,9 @@ struct CloudKeptLaneRow: View {
         WorkCloudLaunchSetupCard(entry: launch)
       }
     }
-    .confirmationDialog(
+    .alert(
       "Delete \(lane.laneName)?",
-      isPresented: $deleteAsk,
-      titleVisibility: .visible
+      isPresented: $deleteAsk
     ) {
       Button(deleteLabel, role: .destructive) {
         Task {
@@ -841,10 +840,9 @@ struct CloudKeptLaneActionsCard: View {
       .disabled(deleting || starting || holds)
       .adeInspectable("CloudLane.Kept.Delete")
     }
-    .confirmationDialog(
+    .alert(
       "Delete \(lane.laneName)?",
-      isPresented: $deleteAsk,
-      titleVisibility: .visible
+      isPresented: $deleteAsk
     ) {
       Button(deleteLabel, role: .destructive) {
         Task {

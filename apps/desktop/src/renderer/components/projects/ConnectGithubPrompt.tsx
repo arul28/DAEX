@@ -5,6 +5,7 @@ import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus
 import { isImeComposing } from "../../lib/imeComposition";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { GitHubAccessCard } from "./GitHubAccessCard";
 import "./projectFlow.css";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
@@ -23,6 +24,7 @@ export function ConnectGithubPrompt({
   onConnected: () => void;
 }) {
   const github = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [showToken, setShowToken] = useState(false);
   const [token, setToken] = useState("");
   const [pending, setPending] = useState(false);
@@ -51,6 +53,54 @@ export function ConnectGithubPrompt({
       setPending(false);
     }
   }, [onConnected, token]);
+
+  if (githubCliOnly) {
+    return (
+      <div className="ade-project-form ade-project-connect">
+        <div>
+          <div
+            style={{
+              fontFamily: SANS_FONT,
+              fontSize: 14,
+              fontWeight: 600,
+              color: COLORS.textPrimary,
+            }}
+          >
+            Sign in with GitHub CLI
+          </div>
+          <div
+            style={{
+              fontFamily: SANS_FONT,
+              fontSize: 12,
+              color: COLORS.textMuted,
+              marginTop: 2,
+            }}
+          >
+            GitHub CLI only mode is enabled. Run <code>gh auth login</code> on this computer, then check again.
+          </div>
+        </div>
+        {statusError ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "clone-github-connect-error",
+              ...noticeKindModel("failure", { surface: "clone_github_connect" }),
+              title: statusError,
+            }}
+          />
+        ) : null}
+        <div className="ade-project-actions">
+          <button
+            type="button"
+            className="kit-btn ade-project-primary"
+            onClick={onConnected}
+          >
+            Check again
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!showToken) {
     return (

@@ -7,7 +7,8 @@
 import React from "react";
 import { renderToString } from "react-dom/server";
 import { StaticRouter } from "react-router-dom";
-import { AppContent } from "./app/App";
+import { AppContent } from "./app/AppShell";
+import { SiteRoutesServer } from "./app/SiteRoutesServer";
 import { HOME_TITLE } from "./app/pages/HomePage";
 import { PRICING_TITLE } from "./app/pages/PricingPage";
 import { PRODUCT_ROUTES } from "./app/pages/product/pages";
@@ -16,9 +17,10 @@ import { PRODUCT_ROUTES } from "./app/pages/product/pages";
 const cardAlts: Record<string, string> = {
   "/cloud": "DAEX Cloud offers free Linux and macOS boxes. Two agents run a Linux checkout test and Xcode with an iPhone simulator.",
   "/ios-apps": "Build and ship iOS apps without a Mac. A DAEX Cloud iPhone preview beside App Store Connect and TestFlight.",
-  "/models": "Free AI coding models in DAEX. DeepSeek V4.1 Flash and GLM 5.3 Flash need no API key. DAEX supports 13 agents and 200+ model providers.",
+  "/models": "Free AI coding models in DAEX: GPT-6.2 Sol, GPT-6.1 Terra, DeepSeek, GLM and Muse Ember need no API key, with a fresh allowance every day. DAEX supports 13 agents and 200+ model providers.",
   "/scouts": "Always-on helpers work while you sleep. Fox, owl and penguin Scouts above a research report in DAEX Cloud.",
   "/testing": "DAEX agents test your app and record video proof. An agent tests a recipe app on a folding iPhone Duo.",
+  "/upstream": "Give your spare AI to open source. An otter asks which open issue you want, above the DAEX Upstream issue list with its Launch button.",
 };
 
 export const PRERENDERED_PAGES: ReadonlyArray<{ path: string; file: string; title: string; description: string; cardAlt?: string }> = [
@@ -55,7 +57,7 @@ export function render(path: string): string {
   return renderToString(
     <React.StrictMode>
       <StaticRouter location={path}>
-        <AppContent />
+        <AppContent routes={<SiteRoutesServer />} />
       </StaticRouter>
     </React.StrictMode>,
   );

@@ -9,10 +9,11 @@ import {
   type ChatEventsResult,
   type ChatLifecycleEvent,
 } from "../../../shared/types/chat";
-import { canonicalSteerRows } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, canonicalSteerRows } from "../../../shared/chatTranscript";
 import { canCoalesceBufferedAssistantText, type BufferedAssistantText } from "./chatTextBatching";
 import { redactOutgoingChatText } from "../../utils/redaction";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
 
 /**
  * Flatten a transcript envelope stream into role-tagged entries.
@@ -90,12 +91,9 @@ type TextEvent = Extract<AgentChatEvent, { type: "text" }>;
 /**
  * Which assistant text stream a fragment belongs to.
  *
- * `key` groups fragments into one transcript entry and deliberately matches the
- * identity every renderer keys assistant text on — `messageId` when present,
- * else the turn. Desktop merges same-`messageId` rows with a bare
- * `${previous}${next}` (`shouldMergeTextRows` in `chatTranscriptRows.ts`, which
- * ignores `itemId` entirely) and iOS collapses a text event onto its
- * `messageId`. Canonical text must group and join the same way: the moment it
+ * `key` groups fragments by message, falling back to item and then turn.
+ * Older Codex logs can contain two keys for one phased provider item.
+ * Canonical text must group and join the same way as the renderer: the moment it
  * splits or separates where a renderer does not, a client holding both
  * renditions sees two texts that are not deltas of each other and concatenates
  * them — the duplicate-render bug this module exists to prevent.
@@ -166,6 +164,7 @@ export function transcriptEntriesFromEnvelopes(
   const sourceOffsetByDraft = new WeakMap<TranscriptDraftEntry, number>();
   const mergedOffsetsByDraft = new WeakMap<TranscriptDraftEntry, number[]>();
   const assistantDraftsByKey = new Map<string, TranscriptDraftEntry>();
+  let lastPhasedDraft: TranscriptDraftEntry | undefined;
   let assistantDraft: (AgentChatTranscriptEntry & BufferedAssistantText) | null = null;
   /**
    * Coarse run key for fragments with no message identity, where rendered
@@ -222,7 +221,7 @@ export function transcriptEntriesFromEnvelopes(
 
   for (let index = 0; index < envelopes.length; index += 1) {
     const entry = envelopes[index]!;
-    if (entry.sessionId !== sessionId) continue;
+    if (entry.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(entry)) continue;
     if (entry.event.type === "user_message") {
       const steerRow = steerRows.get(index);
       // Another row of this steer carries it. Skipped BEFORE the stream state
@@ -233,6 +232,7 @@ export function transcriptEntriesFromEnvelopes(
       flushAssistantDraft();
       openStreamKey = null;
       assistantDraftsByKey.clear();
+      lastPhasedDraft = undefined;
       // Emitted at this row's place and time, with the content of the row the
       // steer settled on (its turn and message id).
       const { event, timestamp } = steerRow ?? { event: entry.event, timestamp: entry.timestamp };
@@ -262,7 +262,13 @@ export function transcriptEntriesFromEnvelopes(
       const isBlankFragment = !entry.event.text.trim().length;
       const stream = assistantStream(entry.event);
       if (stream) {
-        const existing = assistantDraftsByKey.get(stream.key);
+        let existing = assistantDraftsByKey.get(stream.key);
+        // A command could rotate the local ID mid-item. Alias the new key
+        // before checking whitespace so a standalone newline survives too.
+        if (!existing && lastPhasedDraft && samePhasedTextItem(lastPhasedDraft, entry.event)) {
+          existing = lastPhasedDraft;
+          assistantDraftsByKey.set(stream.key, existing);
+        }
         // An unchanged id pair proves both fragments are one message's deltas,
         // so they concatenate verbatim no matter what came between. Without any
         // identity, fall back to "nothing rendered since the last fragment".
@@ -276,6 +282,7 @@ export function transcriptEntriesFromEnvelopes(
             ? `${existing.text}${entry.event.text}`
             : joinAsNewParagraph(existing.text, entry.event.text);
           rememberMergedSource(existing, entry);
+          lastPhasedDraft = entry.event.phase ? existing : undefined;
           openStreamKey = stream.key;
           continue;
         }
@@ -290,10 +297,12 @@ export function transcriptEntriesFromEnvelopes(
         };
         rememberDraftSource(draft, entry);
         assistantDraftsByKey.set(stream.key, draft);
+        lastPhasedDraft = entry.event.phase ? draft : undefined;
         entries.push(draft);
         openStreamKey = stream.key;
         continue;
       }
+      lastPhasedDraft = undefined;
       if (assistantDraft && canCoalesceBufferedAssistantText(assistantDraft, entry.event)) {
         assistantDraft.text = `${assistantDraft.text}${entry.event.text}`;
         rememberMergedSource(assistantDraft, entry);
@@ -315,6 +324,7 @@ export function transcriptEntriesFromEnvelopes(
       openStreamKey = null;
       continue;
     }
+    if (entry.event.type === "done" || entry.event.type === "conversation_reset") lastPhasedDraft = undefined;
     // Chrome the renderers never draw must not split an assistant message.
     if (!isTranscriptContentEvent(entry.event.type)) continue;
     flushAssistantDraft();
@@ -360,7 +370,7 @@ export function transcriptTurnFailuresFromEnvelopes(
   /** The failure already recorded since the last prompt: its turn's `status` and `done` are one failure even when only one names the turn. */
   let failureSincePrompt: AgentChatTranscriptTurnFailure | null = null;
   for (const envelope of envelopes) {
-    if (envelope.sessionId !== sessionId) continue;
+    if (envelope.sessionId !== sessionId || !isParentVisibleTranscriptEnvelope(envelope)) continue;
     const event = envelope.event;
     if (event.type === "user_message") {
       unattributedError = null;
@@ -430,6 +440,7 @@ export function chatLifecycleEvents(envelopes: readonly AgentChatEventEnvelope[]
     add(entry, TURN_END_KIND[status], turnId ? { turnId } : {});
   };
   for (const entry of envelopes) {
+    if (!isParentVisibleTranscriptEnvelope(entry)) continue;
     const event = entry.event;
     if (event.type === "status") {
       if (event.turnStatus === "started") add(entry, "turn_started", event.turnId ? { turnId: event.turnId } : {});

@@ -704,34 +704,9 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 .ade-welcome-hidden-toggle:hover,
 .ade-welcome-hidden-toggle[aria-pressed="true"] { background: var(--kit-hover); color: var(--color-fg); }
 .ade-welcome-hidden-toggle:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
-/* "Only on <computer>": a computer name, so no forced capitals. */
+/* "Hidden from this list" and "Listed": sentences, so no forced capitals. */
 .ade-welcome-local-head { text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* "12 folders only on <computer>": one quiet line that opens its folders, and "Hide all". */
-.ade-welcome-fold-line { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 4px; }
-.ade-welcome-fold-hide { flex: none; margin-right: 4px; }
-.ade-welcome-fold {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--kit-text-3);
-  font: inherit;
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-}
-.ade-welcome-fold > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-welcome-fold:hover:not(:disabled) { background: var(--kit-hover); color: var(--color-fg); }
-.ade-welcome-fold:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
-.ade-welcome-fold:disabled { cursor: default; }
-.ade-welcome-fold-caret { flex: none; transition: transform 120ms ease; }
-.ade-welcome-fold[aria-expanded="true"] .ade-welcome-fold-caret { transform: rotate(90deg); }
 /* The card head's search: at the far end of the head. */
 .ade-welcome-search-open { margin-left: auto; }
 /* The Projects dialog's search box, above the list (it does not scroll away). */
@@ -826,59 +801,6 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
 }
 .ade-welcome-icon-button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
 .ade-welcome-icon-button:disabled { opacity: 0.5; cursor: default; }
-
-/* ── machines chip ────────────────────────────────────────────────── */
-
-.ade-welcome-machines { position: relative; flex: none; }
-.ade-welcome-machines-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--kit-card-edge);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
-  color: var(--kit-text-2);
-  font: inherit;
-  font-size: 11px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.ade-welcome-machines-chip:hover,
-.ade-welcome-machines-chip[aria-expanded="true"] { color: var(--color-fg); border-color: color-mix(in srgb, var(--color-fg) 20%, transparent); }
-.ade-welcome-machines-chip .kit-dot { width: 5px; height: 5px; }
-/* Placed by AnchoredMenu (position, offset and stacking). */
-.ade-welcome-machines-menu {
-  min-width: 220px;
-  padding: 4px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--kit-card-edge);
-  background: color-mix(in srgb, var(--color-bg) 92%, transparent);
-  backdrop-filter: blur(18px);
-  box-shadow: 0 16px 40px -18px rgb(0 0 0 / 60%);
-}
-.ade-welcome-machines-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 30px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: calc(var(--radius-md) - 2px);
-  background: transparent;
-  color: var(--color-fg);
-  font: inherit;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.ade-welcome-machines-item:not(:disabled):not([aria-disabled="true"]):hover { background: var(--kit-hover); }
-.ade-welcome-machines-item:disabled,
-.ade-welcome-machines-item[aria-disabled="true"] { cursor: default; }
-.ade-welcome-machines-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-welcome-machines-state { font-size: 11px; color: var(--kit-text-3); }
 
 /* ── side cards ───────────────────────────────────────────────────── */
 
@@ -1239,6 +1161,7 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   flex: none;
   box-shadow: inset 0 1px rgb(255 255 255 / 10%), 0 4px 12px -6px rgb(9 6 27 / 30%);
 }
+.ade-home-corner-tools .ade-home-corner-link { width: auto; padding: 0 14px 0 12px; }
 .ade-home-corner-tools .ade-home-customize:hover {
   background: color-mix(in srgb, var(--color-fg) 9%, var(--color-surface));
 }
@@ -1256,4 +1179,104 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
 
 @keyframes home-arrive {
   from { opacity: 0; transform: translateY(6px); }
+}
+
+/* Home's web sky is a page layer, independent of the stored scene. */
+.ade-home-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+.ade-home-twilight-picture {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 100%;
+  opacity: 0;
+}
+.ade-home-twilight-picture[data-ready="true"] { opacity: .76; }
+[data-theme="light"] .ade-home-twilight-picture[data-ready="true"] { opacity: .22; }
+.ade-home-backdrop .ade-scene-image[src$="/twilight-sky.webp"] { object-position: 50% 100% !important; }
+
+/* An extra 12% below the column brings its centre to 44% of Home's height.
+   Safe centring lets short views scroll from the beginning of the prompt. */
+.ade-home-chat-stage[data-first-prompt] {
+  padding: 40px 0 calc(40px + 12cqh);
+  --home-glass: 78%;
+  --home-glint: color-mix(in srgb, var(--color-fg) 22%, transparent);
+  --home-shadow: oklch(from var(--color-bg) 0 0 0 / .55);
+}
+[data-theme="light"] .ade-home-chat-stage[data-first-prompt] {
+  --home-glass: 88%;
+  --home-glint: oklch(from var(--color-bg) 1 0 0);
+  --home-shadow: color-mix(in srgb, var(--color-fg) 24%, transparent);
+}
+[data-first-prompt] .ade-home-chat-column { gap: 22px; }
+[data-first-prompt] .ade-home-composer { max-width: 680px; }
+/* As wide as the prompt box itself, inside the composer's 12px gutters. */
+[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; }
+.ade-home-question {
+  margin: 0;
+  color: var(--color-fg);
+  font: 600 clamp(26px, 5cqw, 34px)/1.18 var(--font-sans);
+  text-align: center;
+  text-wrap: balance;
+  letter-spacing: -.035em;
+  text-shadow: 0 2px 16px var(--color-bg);
+}
+html:not([data-motion="reduced"]) [data-first-prompt] .ade-home-composer { animation: none; }
+[data-first-prompt] .ade-home-first-draft,
+[data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong {
+  --chat-radius-shell: 24px;
+  border-radius: 24px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 14%, transparent);
+  background: color-mix(in srgb, var(--color-popup-bg) var(--home-glass), var(--color-bg));
+  box-shadow:
+    inset 0 1px var(--craft-specular, var(--home-glint)),
+    0 24px 64px -32px var(--home-shadow);
+}
+[data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong:focus-within {
+  border-color: color-mix(in srgb, var(--color-accent) 44%, color-mix(in srgb, var(--color-fg) 16%, transparent));
+}
+html[data-scene="image"] [data-first-prompt] :is(.ade-home-first-draft, [data-chat-composer-mode]),
+.ade-welcome:has(.ade-home-twilight-picture[data-ready="true"]) [data-first-prompt] [data-chat-composer-mode] {
+  backdrop-filter: blur(28px) saturate(1.35);
+}
+.ade-home-first-draft {
+  width: 100%;
+  height: 153px;
+  padding: 12px 16px;
+  resize: none;
+}
+.ade-home-first-draft:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+[data-first-prompt] :is(.ade-home-first-draft, [data-chat-composer-text], .pointer-events-none:has(+ [data-chat-composer-text])) {
+  font-size: max(16px, var(--chat-font-size));
+  caret-color: var(--color-accent);
+}
+[data-first-prompt] :is(.ade-home-first-draft, [data-chat-composer-text])::placeholder,
+[data-first-prompt] .pointer-events-none:has(+ [data-chat-composer-text]) {
+  color: var(--kit-text-2);
+  opacity: 1;
+}
+[data-first-prompt] [data-chat-composer-mode]::after {
+  content: "";
+  position: absolute;
+  inset: auto 20px 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--color-accent), var(--sky-rose), var(--sky-gold), transparent);
+  pointer-events: none;
+  opacity: 0;
+}
+[data-first-prompt] [data-chat-composer-mode]:focus-within::after { opacity: .75; }
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-home-twilight-picture { transition: opacity 600ms ease-out; }
+  html:not([data-motion="reduced"]) [data-first-prompt] [data-chat-composer-mode]::after { transition: opacity 160ms ease-out; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .ade-welcome [data-first-prompt] .ade-home-first-draft,
+  .ade-welcome [data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong {
+    background: var(--color-popup-bg);
+    backdrop-filter: none;
+  }
 }

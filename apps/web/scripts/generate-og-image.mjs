@@ -18,17 +18,26 @@ const outPath = outArg
   : resolve(__dirname, "../public/og-image.png");
 
 const browser = await chromium.launch();
-const context = await browser.newContext({
-  viewport: { width: 1200, height: 630 },
-  deviceScaleFactor: 2,
-});
-const page = await context.newPage();
-await page.goto(`file://${htmlPath}`, { waitUntil: "networkidle" });
-await page.evaluate(() => document.fonts.ready);
-await page.screenshot({
-  path: outPath,
-  type: "png",
-  clip: { x: 0, y: 0, width: 1200, height: 630 },
-});
-await browser.close();
-console.log(`wrote ${outPath}`);
+const closeBrowser = () => browser.close().catch(() => {});
+for (const sig of (process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"])) {
+  process.once(sig, () => {
+    void closeBrowser().finally(() => process.exit(sig === "SIGINT" ? 130 : sig === "SIGTERM" ? 143 : 129));
+  });
+}
+try {
+  const context = await browser.newContext({
+    viewport: { width: 1200, height: 630 },
+    deviceScaleFactor: 2,
+  });
+  const page = await context.newPage();
+  await page.goto(`file://${htmlPath}`, { waitUntil: "networkidle" });
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({
+    path: outPath,
+    type: "png",
+    clip: { x: 0, y: 0, width: 1200, height: 630 },
+  });
+  console.log(`wrote ${outPath}`);
+} finally {
+  await closeBrowser();
+}

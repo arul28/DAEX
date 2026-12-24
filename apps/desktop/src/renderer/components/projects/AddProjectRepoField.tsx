@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
+import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, LockSimple, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { connectGithubForCloud } from "../../lib/githubConnect";
+import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
 /** A repository GitHub doesn't share with the App yet is added on GitHub. */
@@ -71,7 +73,7 @@ export function RepoField({
           aria-expanded={listOpen}
           onClick={() => setListOpen((open) => !open)}
         >
-          <span className="ade-project-well"><GithubLogo size={17} weight="fill" aria-hidden /></span>
+          <span className="ade-project-well"><BrandMark brand="github" size={17} /></span>
           <span className="hidden sm:inline">Browse GitHub</span>
           {listOpen ? <CaretUp size={12} weight="bold" /> : <CaretDown size={12} weight="bold" />}
         </button>
@@ -108,7 +110,8 @@ export function RepoField({
 /** The account's GitHub repositories, with its GitHub sign-in when not connected. */
 function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   const github = useGithubAccountApp();
-  const repos = useAccountGithubRepositories(github.connected);
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
+  const repos = useAccountGithubRepositories(github.connected && !githubCliOnly);
   const [search, setSearch] = useState("");
   const shown = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -122,6 +125,20 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   const chooseRepos = () => chooseGithubRepositoriesOnGithub("repo_picker");
   // One page of the most recently pushed repositories.
   const truncated = repos.truncated && repos.repositories.length > 0;
+
+  if (githubCliOnly) {
+    return (
+      <div className="ade-project-repos">
+        <div className="ade-project-list-note" role="status">
+          <BrandMark brand="github" size={17} />
+          <span style={{ flex: 1 }}>GitHub CLI only is enabled. Enter owner/repo above, or update it in GitHub settings.</span>
+          <button type="button" className="kit-btn" onClick={openGithubSettings}>
+            GitHub settings
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!github.connected) {
     return signInFailed ? (
@@ -139,7 +156,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     ) : (
       <div className="ade-project-repos">
         <div className="ade-project-list-note" role="status">
-          <GithubLogo size={17} weight="fill" aria-hidden />
+          <BrandMark brand="github" size={17} />
           <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
           <button type="button" className="kit-btn" disabled={connecting} onClick={connect}>
             {connecting ? "Finish on GitHub…" : "Connect GitHub"}
@@ -234,7 +251,7 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, emptyAct
           />
         ) : children.length === 0 ? (
           <div className="ade-project-list-note" role="status">
-            <GithubLogo size={17} weight="fill" aria-hidden />
+            <BrandMark brand="github" size={17} />
             <span style={{ flex: 1 }}>{empty}</span>
             {emptyAction ? <button type="button" className="kit-btn" onClick={emptyAction.onClick}>{emptyAction.label}</button> : null}
           </div>
@@ -264,6 +281,7 @@ function RepoRow({ fullName, isPrivate, pushedAt, onPick }: {
 }
 
 function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
   const [repos, setRepos] = useState<MyGitHubRepoSummary[]>([]);
@@ -318,8 +336,8 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
       error={error ? { text: error, retry: () => setReload((value) => value + 1) } : null}
       empty={debounced ? "No repositories match." : "No repositories found."}
       // The App sees only the repositories it was given: the way to add one sits where it's missed, as on the web.
-      emptyAction={{ label: debounced ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
-      moreAction={debounced ? null : { label: MISSING_REPO_LABEL, onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
+      emptyAction={githubCliOnly ? null : { label: debounced ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
+      moreAction={githubCliOnly || debounced ? null : { label: MISSING_REPO_LABEL, onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
     >
       {repos.map((repo) => (
         <RepoRow

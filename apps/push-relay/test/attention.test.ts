@@ -3594,6 +3594,43 @@ describe("account Attention contract", () => {
     }
   });
 
+  it("gives live items at once, and skips no tombstone, however many came before", async () => {
+    const database = new SqliteD1Database();
+    const item = attentionTestInternals.parseAttentionItem(validAgentItem(), MACHINE_KEY);
+    if (!item) throw new Error("setup precondition: the Attention item must parse");
+    const deleted = 600;
+    try {
+      database.native.prepare("insert into attention_revisions (user_id, revision, updated_at) values (?, ?, ?)")
+        .run("account-a", deleted, "2026-07-28T07:00:00.000Z");
+      const bury = database.native.prepare(`
+        insert into attention_tombstones(user_id, item_id, source_revision, account_revision, deleted_at)
+        values (?, ?, 1, ?, '2026-07-28T07:00:00.000Z')
+      `);
+      for (let revision = 1; revision <= deleted; revision += 1) bury.run("account-a", `gone-${revision}`, revision);
+      const head = await attentionTestInternals.commitAttentionMachineChanges(makeAttentionEnv(database), {
+        userId: "account-a",
+        machineKey: MACHINE_KEY,
+        items: [item],
+        tombstones: [],
+        sealCapacityTombstones: false,
+        now: "2026-07-28T08:00:00.000Z",
+      });
+
+      const read = async (since: number) => await (
+        await accountRoute(database, "account-a", "GET", `/attention/account/snapshot?since=${since}&streamId=account-a`)
+      ).json() as { revision: number; items: Array<{ id: string }>; tombstones: Array<{ id: string }> };
+      const first = await read(0);
+      const second = await read(first.revision);
+      expect(first.items.map((entry) => entry.id)).toEqual([item.id]);
+      expect(second.revision).toBe(head);
+      // An iPhone with saved items also reads from 0, so it needs the oldest one too.
+      expect([...first.tombstones, ...second.tombstones].map((entry) => entry.id))
+        .toEqual(Array.from({ length: deleted }, (_unused, index) => `gone-${index + 1}`));
+    } finally {
+      database.close();
+    }
+  });
+
   it("revives capacity-displaced items but seals confirmed removals", async () => {
     const database = new SqliteD1Database();
     const env = makeAttentionEnv(database);
@@ -5135,6 +5172,66 @@ describe("account Attention contract", () => {
         visibleItemIds: ["agent-1", "agent-2"],
       });
       expect(presence?.payload_json.length).toBeLessThan(1_000);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("lets only the phone's own token take it off a machine that is off, and keeps every other route", async () => {
+    const database = new SqliteD1Database();
+    const kept = "b".repeat(32);
+    try {
+      for (const machineKey of [MACHINE_KEY, kept]) {
+        claimMachineForAccount(database, null, machineKey);
+        seedLegacyMachineDelivery(database, { deviceId: "phone-1", machineKey });
+      }
+      database.native.prepare(`
+        insert into device_registrations(
+          machine_key, device_id, apns_token, bundle_id, aps_environment, registered_at, updated_at
+        ) values (?, 'phone-2', ?, 'com.ade.ios', 'sandbox', ?, ?)
+      `).run(MACHINE_KEY, "12".repeat(32), "2026-07-28T08:00:00.000Z", "2026-07-28T08:00:00.000Z");
+      const env = makeLegacyRelayEnv(database, { APNS_KEY: await generateTestP8() });
+      const leave = (apnsToken: string) => handleRequest(
+        new Request(`https://push.example/machines/${MACHINE_KEY}/leave`, {
+          method: "POST",
+          body: JSON.stringify({ apnsToken }),
+        }),
+        env,
+      );
+      const routes = () => rows(database, `
+        select machine_key, device_id from device_registrations order by machine_key, device_id
+      `);
+      const everyRoute = [
+        { machine_key: MACHINE_KEY, device_id: "phone-1" },
+        { machine_key: MACHINE_KEY, device_id: "phone-2" },
+        { machine_key: kept, device_id: "phone-1" },
+      ];
+
+      // A caller without the phone's token changes nothing and learns nothing.
+      const guess = await leave("99".repeat(32));
+      expect(guess.status).toBe(200);
+      expect(await guess.json()).toEqual({ ok: true });
+      expect((await leave("not a token")).status).toBe(400);
+      expect(routes()).toEqual(everyRoute);
+
+      expect(await (await leave("ab".repeat(32))).json()).toEqual({ ok: true });
+      expect(routes()).toEqual(everyRoute.slice(1));
+      expect(rows(database, "select machine_key from live_activity_tokens")).toEqual([{ machine_key: kept }]);
+
+      // The machine never heard. It still names the phone, and gets one answer
+      // for each phone it named, so the phone after it does not look failed.
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+      const published = await legacyRelayRequest(env, "POST", `/machines/${MACHINE_KEY}/publish`, {
+        notifications: ["phone-1", "phone-2"].map((deviceId) => ({ title: "Done", deviceIds: [deviceId] })),
+      });
+      expect(await published.json()).toMatchObject({
+        delivered: 1,
+        failed: 0,
+        outcomes: [
+          { deviceId: "phone-1", delivered: false, suppressed: true, skipped: "not_registered" },
+          { deviceId: "phone-2", delivered: true },
+        ],
+      });
     } finally {
       database.close();
     }

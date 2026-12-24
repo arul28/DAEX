@@ -1013,6 +1013,9 @@ export function flushWorkViewStatePersistForTests(): void {
  * Reads one project's persisted view state straight from the blob. Surface
  * stores hydrate through this rather than trusting the root store's copy, which
  * only learns about a surface's edits when that surface is LRU-evicted.
+ *
+ * The lane scopes are those of every project: a lane on another machine or on
+ * DAEX Cloud shows in this project, and its scope has that machine's key.
  */
 function readPersistedWorkViewForProject(projectKey: string): {
   view: WorkProjectViewState | null;
@@ -1021,11 +1024,7 @@ function readPersistedWorkViewForProject(projectKey: string): {
   const key = normalizeProjectKey(projectKey);
   if (!key) return { view: null, laneScopes: {} };
   const persisted = readPersistedWorkViewState();
-  const laneScopes: Record<string, WorkProjectViewState> = {};
-  for (const [scopeKey, value] of Object.entries(persisted.laneWorkViewByScope)) {
-    if (laneScopeBelongsToProject(scopeKey, key)) laneScopes[scopeKey] = value;
-  }
-  return { view: persisted.workViewByProject[key] ?? null, laneScopes };
+  return { view: persisted.workViewByProject[key] ?? null, laneScopes: persisted.laneWorkViewByScope };
 }
 
 function normalizeProjectKey(projectRoot: string | null | undefined): string {
@@ -1162,7 +1161,7 @@ function removeWorkViewStateForProject(
  * lanes, wins, and a list on screen is never replaced.
  */
 function applyPendingLaneCacheRestore(projectKey: string, cache: WarmLaneCache): void {
-  const stores = new Set<AppStoreApi>([rootAppStore, ..._projectSurfaceStores.values()]);
+  const stores = new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()]);
   for (const store of stores) {
     store.setState((prev) => {
       if (normalizeProjectKey(selectActiveProjectStateKey(prev)) !== projectKey) return prev;
@@ -1202,7 +1201,7 @@ onPendingLaneCacheRestore(applyPendingLaneCacheRestore);
  * clear and read again in `useWorkSessions`). This computer's own folders stay.
  */
 function dropAccountOwnedLaneCaches(): void {
-  const stores = new Set<AppStoreApi>([rootAppStore, ..._projectSurfaceStores.values()]);
+  const stores = new Set<AppStoreApi>([rootAppStore, ...openSurfaceStores()]);
   const rereads: AppStoreApi[] = [];
   for (const store of stores) {
     store.setState((prev) => {
@@ -1849,6 +1848,48 @@ export type CrossMachineMachineLanes = {
   failedReads?: number;
 };
 
+/**
+ * Stable non-session metadata slice of `CrossMachineMachineLanes`.
+ * Readers that only inspect machine online/binding/error state subscribe to
+ * `crossMachineMetaByMachineId` so foreign session ticks trigger zero re-renders.
+ */
+export type CrossMachineMachineMeta = Pick<
+  CrossMachineMachineLanes,
+  | "machineId"
+  | "machineName"
+  | "targetId"
+  | "accountMachineKey"
+  | "projectId"
+  | "binding"
+  | "online"
+  | "computerGone"
+  | "error"
+  | "failedReads"
+> & {
+  /** True when an offline slice carries at least one `cloudSavedCopy` session. */
+  hasCloudSavedCopySession?: boolean;
+  /** True when the slice currently carries at least one session row. */
+  hasSessions?: boolean;
+};
+
+/**
+ * Stable lane-catalog slice of `CrossMachineMachineLanes` (meta + lanes +
+ * `lanesSyncedAtMs`, omitting volatile `sessions`, `prs`, and `lastSyncedAtMs`).
+ */
+export type CrossMachineLaneCatalogEntry = CrossMachineMachineMeta & {
+  lanes: LaneSummary[];
+  lanesSyncedAtMs: number | null;
+};
+
+/**
+ * Stable PR-mapping slice of `CrossMachineMachineLanes` (meta + lanes + prs,
+ * omitting volatile `sessions` and `lastSyncedAtMs`).
+ */
+export type CrossMachinePrsEntry = Pick<
+  CrossMachineMachineLanes,
+  "machineId" | "machineName" | "targetId" | "projectId" | "binding" | "online" | "computerGone" | "lanes" | "prs"
+>;
+
 export type BrowserDockState = {
   open: boolean;
   chat: { targetKey: string; sessionId: string } | null;
@@ -1919,6 +1960,8 @@ export type AppState = {
   browserTabOpen: boolean;
   /** The machine-level Music top tab is in the tab strip. Survives project transitions, like Browser. */
   musicTabOpen: boolean;
+  /** DAEX Upstream's machine-level tab (`/upstream`). */
+  upstreamTabOpen: boolean;
   /**
    * The Browser tab's docked chat. `chat` is the personal chat the dock shows,
    * kept until the user starts a new one; `targetKey` is the machine it lives
@@ -2040,6 +2083,14 @@ export type AppState = {
    * own subscription or fetch.
    */
   crossMachineLanesByMachineId: Record<string, CrossMachineMachineLanes>;
+  /**
+   * Referentially stable sibling slices derived automatically whenever
+   * `crossMachineLanesByMachineId` changes. Each updates ONLY when its own
+   * fields change, so foreign session ticks do not wake non-session readers.
+   */
+  crossMachineMetaByMachineId: Record<string, CrossMachineMachineMeta>;
+  crossMachineLaneCatalogByMachineId: Record<string, CrossMachineLaneCatalogEntry>;
+  crossMachinePrsByMachineId: Record<string, CrossMachinePrsEntry>;
   /**
    * Chats whose send is waking their sleeping cloud computer: session id →
    * when the wake started (ISO). Display only. The chat pane shows its working
@@ -2240,6 +2291,7 @@ export type AppState = {
   closePersonalChatsTab: () => void;
   setBrowserTabOpen: (open: boolean) => void;
   setMusicTabOpen: (open: boolean) => void;
+  setUpstreamTabOpen: (open: boolean) => void;
   setBrowserDock: (patch: Partial<BrowserDockState>) => void;
   refreshProject: () => Promise<void>;
   refreshLanes: (options?: {
@@ -2283,6 +2335,14 @@ export type AppState = {
        * for the open.
        */
       showCachedView?: boolean;
+      /** Opens the folder as a tab behind Home when Home is in front: a window on Home stays, with its errors. */
+      behindHome?: boolean;
+      /**
+       * A move the app makes by itself, with no press behind it. If it fails
+       * while another tab is still in front, that tab stays as it was: no
+       * banner, no recovery screen and no "Trust this folder?".
+       */
+      automatic?: boolean;
     },
   ) => Promise<void>;
   dismissWorktreeOpenPrompt: () => void;
@@ -2302,6 +2362,11 @@ export type AppState = {
     options?: {
       carryWorkView?: boolean;
       adeCloudProject?: AdeCloudBindingProject;
+      /**
+       * A move the app makes by itself, with no press behind it. If it fails,
+       * the tab in front stays as it was and no banner shows.
+       */
+      automatic?: boolean;
     },
   ) => Promise<OpenProjectBinding>;
   /**
@@ -2443,7 +2508,7 @@ const RECOVERY_MESSAGE_BY_CODE: Partial<Record<AdeRecoveryErrorCode, string>> = 
   socket_owned_by_other: `Another copy of ${BRAND.NAME} is open. Quit it, then try again.`,
   project_data_missing: `${BRAND.NAME}'s data for this project is missing. Open the project to restore it or start fresh.`,
   db_path_changed: `${BRAND.NAME}'s data for this project was swapped out. Open the project to choose what to use.`,
-  project_not_git_repository: "This project's folder is no longer a Git repository. Put its .git folder back, or clone the repository again.",
+  project_not_git_repository: "This project's folder has no Git repository. If its .git folder was moved, put it back, or clone the repository again.",
 };
 
 const GENERIC_RECOVERY_MESSAGE = `${BRAND.NAME} ran into a problem with this project.`;
@@ -2760,6 +2825,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   personalChatsTabOpen: false,
   browserTabOpen: false,
   musicTabOpen: false,
+  upstreamTabOpen: false,
   browserDock: { open: false, chat: null },
   laneSnapshots: [],
   lanes: [],
@@ -2823,6 +2889,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   crossMachineLaneScopeKey: null,
   crossMachineLaneIntendedMachineIds: null,
   crossMachineLanesByMachineId: {},
+  crossMachineMetaByMachineId: {},
+  crossMachineLaneCatalogByMachineId: {},
+  crossMachinePrsByMachineId: {},
   cloudWakingSinceBySessionId: {},
 
   setProject: (incomingProject, opts) =>
@@ -3665,6 +3734,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     if (browserTabOpen && !get().browserTabOpen) captureHomeTabOpened("browser");
     set({ browserTabOpen });
   },
+  setUpstreamTabOpen: (upstreamTabOpen) => set({ upstreamTabOpen }),
   setMusicTabOpen: (musicTabOpen) => {
     if (musicTabOpen && !get().musicTabOpen) captureHomeTabOpened("music");
     set({ musicTabOpen });
@@ -4182,8 +4252,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
   switchProjectToPath: async (
     rootPath: string,
-    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean },
+    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean; behindHome?: boolean; automatic?: boolean },
   ) => {
+    const behindHome = opts?.behindHome === true && (get().showWelcome || get().isNewTabOpen);
     // Worktree gate: when opening a path that is NOT already a warm tab, inspect
     // it first. If it's an external linked worktree whose owning repo resolves,
     // surface the WorktreeOpenDialog instead of silently creating a standalone
@@ -4277,9 +4348,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       ...(isWarmTabSwitch
         ? {
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
             laneSnapshots: cachedWarmLanes?.laneSnapshots ?? [],
             lanes: cachedWarmLanes?.lanes ?? [],
             // Status measured under the freshness window is current: no read
@@ -4347,16 +4416,14 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             projectTransition: null,
             projectTransitionError: null,
             projectHydrated: true,
-            showWelcome: false,
-            isNewTabOpen: false,
-            standaloneSettingsOpen: false,
+            ...(behindHome ? {} : { showWelcome: false, isNewTabOpen: false, standaloneSettingsOpen: false }),
           }
         : {
             projectHydrated: true,
-            showWelcome: false,
+            showWelcome: behindHome,
             projectTransition: null,
             projectTransitionError: null,
-            isNewTabOpen: false,
+            isNewTabOpen: behindHome,
             standaloneSettingsOpen: false,
             laneSnapshots: cachedLanes?.laneSnapshots ?? [],
             lanes: cachedLanes?.lanes ?? [],
@@ -4470,6 +4537,12 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       // clears it); the caller still gets the rejection.
       if (frontSwitch !== frontSwitchGeneration) {
         if (get().cachedProjectViewRoot === rootPath) set({ cachedProjectViewRoot: null });
+        throw error;
+      }
+      // A warm tab or a saved view is the folder itself in front, so its
+      // failure shows even for a move nobody pressed.
+      if (opts?.automatic && !isWarmTabSwitch && !showsCachedView) {
+        set({ projectTransition: null, lanesLoading: false, projectTransitionError: null });
         throw error;
       }
       const failure = transitionFailureState("switching", error, rootPath);
@@ -4635,7 +4708,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
           set({
             projectTransition: null,
             lanesLoading: false,
-            projectTransitionError: formatProjectTransitionError("switching", error),
+            projectTransitionError: options?.automatic ? null : formatProjectTransitionError("switching", error),
           });
         }
       } else if (typeof error === "object" && error !== null) {
@@ -4751,7 +4824,186 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
 export type AppStoreApi = StoreApi<AppState>;
 
-const rootAppStore = createStore<AppState>()(createAppState);
+function offlineHasCloudSavedCopySession(entry: CrossMachineMachineLanes): boolean {
+  if (entry.online || entry.computerGone === true) return false;
+  return entry.sessions.some((session) => session.cloudSavedCopy === true);
+}
+
+function sameCrossMachineMeta(
+  prev: CrossMachineMachineMeta | undefined,
+  next: CrossMachineMachineLanes,
+  nextHasCloudSavedCopy: boolean,
+  nextHasSessions: boolean,
+): boolean {
+  return Boolean(
+    prev
+    && prev.machineId === next.machineId
+    && prev.machineName === next.machineName
+    && prev.targetId === next.targetId
+    && prev.accountMachineKey === next.accountMachineKey
+    && prev.projectId === next.projectId
+    && prev.binding === next.binding
+    && prev.online === next.online
+    && (prev.computerGone === true) === (next.computerGone === true)
+    && prev.error === next.error
+    && (prev.failedReads ?? 0) === (next.failedReads ?? 0)
+    && (prev.hasCloudSavedCopySession === true) === nextHasCloudSavedCopy
+    && (prev.hasSessions === true) === nextHasSessions,
+  );
+}
+
+function buildCrossMachineMetaEntry(
+  entry: CrossMachineMachineLanes,
+  hasCloudSavedCopy: boolean,
+  hasSessions: boolean,
+): CrossMachineMachineMeta {
+  return {
+    machineId: entry.machineId,
+    machineName: entry.machineName,
+    targetId: entry.targetId,
+    ...(entry.accountMachineKey !== undefined ? { accountMachineKey: entry.accountMachineKey } : {}),
+    projectId: entry.projectId,
+    ...(entry.binding !== undefined ? { binding: entry.binding } : {}),
+    online: entry.online,
+    ...(entry.computerGone ? { computerGone: true } : {}),
+    error: entry.error,
+    ...(entry.failedReads !== undefined ? { failedReads: entry.failedReads } : {}),
+    ...(hasCloudSavedCopy ? { hasCloudSavedCopySession: true } : {}),
+    ...(hasSessions ? { hasSessions: true } : {}),
+  };
+}
+
+function deriveCrossMachineSiblingSlices(
+  prev: Pick<
+    AppState,
+    | "crossMachineMetaByMachineId"
+    | "crossMachineLaneCatalogByMachineId"
+    | "crossMachinePrsByMachineId"
+  >,
+  nextMap: Record<string, CrossMachineMachineLanes>,
+): Partial<
+  Pick<
+    AppState,
+    | "crossMachineMetaByMachineId"
+    | "crossMachineLaneCatalogByMachineId"
+    | "crossMachinePrsByMachineId"
+  >
+> {
+  const prevMeta = prev.crossMachineMetaByMachineId ?? {};
+  const prevCatalog = prev.crossMachineLaneCatalogByMachineId ?? {};
+  const prevPrs = prev.crossMachinePrsByMachineId ?? {};
+  const nextKeys = Object.keys(nextMap);
+
+  let metaChanged = nextKeys.length !== Object.keys(prevMeta).length;
+  let catalogChanged = nextKeys.length !== Object.keys(prevCatalog).length;
+  let prsChanged = nextKeys.length !== Object.keys(prevPrs).length;
+
+  const nextMeta: Record<string, CrossMachineMachineMeta> = {};
+  const nextCatalog: Record<string, CrossMachineLaneCatalogEntry> = {};
+  const nextPrs: Record<string, CrossMachinePrsEntry> = {};
+
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const id = nextKeys[i]!;
+    const entry = nextMap[id]!;
+    const hasCloudSavedCopy = offlineHasCloudSavedCopySession(entry);
+    const hasSessions = entry.sessions.length > 0;
+    const pm = prevMeta[id];
+    if (sameCrossMachineMeta(pm, entry, hasCloudSavedCopy, hasSessions)) {
+      nextMeta[id] = pm!;
+    } else {
+      metaChanged = true;
+      nextMeta[id] = buildCrossMachineMetaEntry(entry, hasCloudSavedCopy, hasSessions);
+    }
+
+    const pc = prevCatalog[id];
+    if (
+      pc
+      && sameCrossMachineMeta(pc, entry, hasCloudSavedCopy, hasSessions)
+      && pc.lanes === entry.lanes
+      && pc.lanesSyncedAtMs === entry.lanesSyncedAtMs
+    ) {
+      nextCatalog[id] = pc;
+    } else {
+      catalogChanged = true;
+      nextCatalog[id] = {
+        ...nextMeta[id]!,
+        lanes: entry.lanes,
+        lanesSyncedAtMs: entry.lanesSyncedAtMs,
+      };
+    }
+
+    const pp = prevPrs[id];
+    if (
+      pp
+      && pp.machineId === entry.machineId
+      && pp.machineName === entry.machineName
+      && pp.targetId === entry.targetId
+      && pp.projectId === entry.projectId
+      && pp.binding === entry.binding
+      && pp.online === entry.online
+      && (pp.computerGone === true) === (entry.computerGone === true)
+      && pp.lanes === entry.lanes
+      && pp.prs === entry.prs
+    ) {
+      nextPrs[id] = pp;
+    } else {
+      prsChanged = true;
+      nextPrs[id] = {
+        machineId: entry.machineId,
+        machineName: entry.machineName,
+        targetId: entry.targetId,
+        projectId: entry.projectId,
+        ...(entry.binding !== undefined ? { binding: entry.binding } : {}),
+        online: entry.online,
+        ...(entry.computerGone ? { computerGone: true } : {}),
+        lanes: entry.lanes,
+        prs: entry.prs,
+      };
+    }
+  }
+
+  if (!metaChanged && !catalogChanged && !prsChanged) return {};
+  return {
+    ...(metaChanged ? { crossMachineMetaByMachineId: nextMeta } : {}),
+    ...(catalogChanged ? { crossMachineLaneCatalogByMachineId: nextCatalog } : {}),
+    ...(prsChanged ? { crossMachinePrsByMachineId: nextPrs } : {}),
+  };
+}
+
+function createSyncedAppStore(): AppStoreApi {
+  return createStore<AppState>()((set, get, api) => {
+    const syncSet: typeof set = (partial, replace) => {
+      if (replace) {
+        return set(partial as AppState | ((state: AppState) => AppState), true);
+      }
+      return set((prev) => {
+        const nextPartial = typeof partial === "function" ? partial(prev) : partial;
+        if (!nextPartial || nextPartial === prev) return nextPartial;
+        if (!Object.prototype.hasOwnProperty.call(nextPartial, "crossMachineLanesByMachineId")) {
+          return nextPartial;
+        }
+        const nextMap = (nextPartial as Partial<AppState>).crossMachineLanesByMachineId;
+        if (!nextMap || nextMap === prev.crossMachineLanesByMachineId) return nextPartial;
+        const derived = deriveCrossMachineSiblingSlices(prev, nextMap);
+        if (
+          !derived.crossMachineMetaByMachineId
+          && !derived.crossMachineLaneCatalogByMachineId
+          && !derived.crossMachinePrsByMachineId
+        ) {
+          return nextPartial;
+        }
+        return {
+          ...nextPartial,
+          ...derived,
+        };
+      });
+    };
+    api.setState = syncSet as typeof api.setState;
+    return createAppState(syncSet, get, api);
+  });
+}
+
+const rootAppStore = createSyncedAppStore();
 // One context object for `useAppStore` and `useAppearanceStore`. A context is
 // both written and read, so its two types cannot meet without a cast; every
 // value put in it is a full app store.
@@ -4807,8 +5059,9 @@ function createLocalProjectBinding(project: ProjectInfo): OpenProjectBinding {
 export function createProjectAppStore(
   project: ProjectInfo,
   projectBinding: OpenProjectBinding = createLocalProjectBinding(project),
+  options: { /** False: the caller registers it, once its page is on screen. */ register?: boolean } = {},
 ): AppStoreApi {
-  const store = createStore<AppState>()(createAppState);
+  const store = createSyncedAppStore();
   const rootState = rootAppStore.getState();
   const projectKey = projectStateKeyForBinding(projectBinding, project.rootPath);
   const cachedLanes =
@@ -4844,32 +5097,9 @@ export function createProjectAppStore(
     personalChatsTabOpen: false,
     browserTabOpen: false,
     musicTabOpen: false,
-    theme: rootState.theme,
-    themeId: rootState.themeId,
-    customThemes: rootState.customThemes,
-    themeFollowsSystem: rootState.themeFollowsSystem,
-    interfacePreferences: rootState.interfacePreferences,
-    systemColorScheme: rootState.systemColorScheme,
-    terminalPreferences: rootState.terminalPreferences,
-    codeBlockCopyButtonPosition: rootState.codeBlockCopyButtonPosition,
-    agentTurnCompletionSound: rootState.agentTurnCompletionSound,
-    agentTurnCompletionSoundVolume: rootState.agentTurnCompletionSoundVolume,
-    agentTurnCompletionSoundQuietWhenFocused: rootState.agentTurnCompletionSoundQuietWhenFocused,
-    chatFontSizePx: rootState.chatFontSizePx,
-    chatUserMinimapEnabled: rootState.chatUserMinimapEnabled,
-    chatTranscriptDensity: rootState.chatTranscriptDensity,
-    chatChromeTint: rootState.chatChromeTint,
-    chatUserBubbleFill: rootState.chatUserBubbleFill,
-    chatShellGeometry: rootState.chatShellGeometry,
+    upstreamTabOpen: false,
+    ...projectSurfacePreferences(rootState),
     harnessPresets: rootState.harnessPresets,
-    appleDevice: rootState.appleDevice,
-    androidDevice: rootState.androidDevice,
-    smartTooltipsEnabled: rootState.smartTooltipsEnabled,
-    promptClipboardCopyEnabled: rootState.promptClipboardCopyEnabled,
-    launchPromptClipboardNoticeEnabled: rootState.launchPromptClipboardNoticeEnabled,
-    draftsButtonEnabled: rootState.draftsButtonEnabled,
-    voiceInputEnabled: rootState.voiceInputEnabled,
-    codexVoice: rootState.codexVoice,
     setTheme: rootState.setTheme,
     setCustomThemes: rootState.setCustomThemes,
     setThemeFollowsSystem: rootState.setThemeFollowsSystem,
@@ -4915,7 +5145,7 @@ export function createProjectAppStore(
     selectedLaneId: restoredSelection.laneId,
     focusedSessionId: restoredSelection.sessionId,
   });
-  registerProjectSurfaceStore(projectKey, store);
+  if (options.register !== false) registerProjectSurfaceStore(projectKey, store);
   return store;
 }
 
@@ -4930,24 +5160,50 @@ export function createProjectAppStore(
  * that actually owns the project.
  */
 const _projectSurfaceStores = new Map<string, AppStoreApi>();
+/**
+ * The store that each store took the place of: an Upstream chat has the key of
+ * a DAEX Cloud tab of the same repository while it is open. The tab gets its
+ * place back when the chat closes.
+ */
+const _coveredSurfaceStores = new Map<AppStoreApi, AppStoreApi>();
 
 // A save in Settings › Keyboard, or in another window, reaches the shell and
 // every open project at once: shortcuts are the same everywhere.
 subscribeKeybindings((keybindings) => {
   rootAppStore.setState({ keybindings });
-  for (const store of _projectSurfaceStores.values()) store.setState({ keybindings });
+  for (const store of openSurfaceStores()) store.setState({ keybindings });
 });
+
+function openSurfaceStores(): AppStoreApi[] {
+  return [..._projectSurfaceStores.values(), ..._coveredSurfaceStores.values()];
+}
 
 export function registerProjectSurfaceStore(projectKey: string, store: AppStoreApi): void {
   const key = normalizeProjectKey(projectKey);
   if (!key) return;
+  // It comes in front again: its old place goes first, so no store covers itself.
+  unregisterProjectSurfaceStore(key, store);
+  const covered = _projectSurfaceStores.get(key);
+  if (covered) _coveredSurfaceStores.set(store, covered);
   _projectSurfaceStores.set(key, store);
 }
 
 export function unregisterProjectSurfaceStore(projectKey: string, store: AppStoreApi): void {
   const key = normalizeProjectKey(projectKey);
   if (!key) return;
-  if (_projectSurfaceStores.get(key) === store) _projectSurfaceStores.delete(key);
+  const covered = _coveredSurfaceStores.get(store);
+  _coveredSurfaceStores.delete(store);
+  if (_projectSurfaceStores.get(key) === store) {
+    if (covered) _projectSurfaceStores.set(key, covered);
+    else _projectSurfaceStores.delete(key);
+    return;
+  }
+  // It closed while another one had its place.
+  for (const [front, behind] of _coveredSurfaceStores) {
+    if (behind !== store) continue;
+    if (covered) _coveredSurfaceStores.set(front, covered);
+    else _coveredSurfaceStores.delete(front);
+  }
 }
 
 /**
@@ -5148,6 +5404,37 @@ export function retainProjectAppStoreState(
       sessionsCacheByProject,
     };
   });
+}
+
+/** What every open surface takes from the window: the look, the sounds and the switches of the person. */
+export function projectSurfacePreferences(s: AppState): Partial<AppState> {
+  return {
+    theme: s.theme,
+    themeId: s.themeId,
+    customThemes: s.customThemes,
+    themeFollowsSystem: s.themeFollowsSystem,
+    interfacePreferences: s.interfacePreferences,
+    systemColorScheme: s.systemColorScheme,
+    terminalPreferences: s.terminalPreferences,
+    codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
+    agentTurnCompletionSound: s.agentTurnCompletionSound,
+    agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
+    agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
+    chatFontSizePx: s.chatFontSizePx,
+    chatUserMinimapEnabled: s.chatUserMinimapEnabled,
+    chatTranscriptDensity: s.chatTranscriptDensity,
+    chatChromeTint: s.chatChromeTint,
+    chatUserBubbleFill: s.chatUserBubbleFill,
+    chatShellGeometry: s.chatShellGeometry,
+    smartTooltipsEnabled: s.smartTooltipsEnabled,
+    promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
+    launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
+    draftsButtonEnabled: s.draftsButtonEnabled,
+    voiceInputEnabled: s.voiceInputEnabled,
+    codexVoice: s.codexVoice,
+    appleDevice: s.appleDevice,
+    androidDevice: s.androidDevice,
+  };
 }
 
 export function hydrateProjectAppStore(store: AppStoreApi, state: Partial<AppState>): void {

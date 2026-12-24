@@ -5,7 +5,7 @@
 
 import {
   AGENT_LEDGER_CATEGORIES,
-  AGENT_LEDGER_MAX_ENTRIES_PER_SESSION,
+  AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
   AGENT_LEDGER_SEVERITIES,
   AGENT_LEDGER_SOURCES,
   AGENT_LEDGER_STATUSES,
@@ -26,7 +26,8 @@ export const LEDGER_HELP = [
   "                     [--wish \"<text>\"] [--sentiment \"<text>\"] [--error \"<text>\"] [--session <id>]",
   "  daex ledger log|add|update ...  (aliases of record — upserts by --key in this chat)",
   "  daex ledger list [--session <id>]",
-  `  Limit: ${AGENT_LEDGER_MAX_ENTRIES_PER_SESSION} entries per chat. Use ledger list, then update an existing --key.`,
+  "  Only operators can select another chat. Agents use their own chat.",
+  `  Limit: ${AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY} new entries per chat a day. Use ledger list, then update an existing --key.`,
   "  daex ledger status [--refresh]",
   "  daex ledger flush",
   "  daex ledger clear               (operator only: delete your local + cloud ledger entries)",
@@ -227,7 +228,7 @@ export function formatLedgerCliOutput(
   if (formatter === "ledger-record") {
     if (!isRec(result)) return "Recorded.";
     if (result.code === "session_cap") {
-      return `Chat limit reached (${AGENT_LEDGER_MAX_ENTRIES_PER_SESSION}). Run daex ledger list and update an existing --key.`;
+      return `Chat limit reached (${AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY} new entries a day). Run daex ledger list and update an existing --key.`;
     }
     const key = typeof result.key === "string" ? result.key : "entry";
     const status = typeof result.status === "string" ? result.status : "open";

@@ -4,6 +4,7 @@ import {
   VideoRecordProtocolError,
   createVideoRecordParser,
   type VideoConfigRecord,
+  type VideoFrameMeta,
   type ParsedVideoRecord,
 } from "./videoRecordParser";
 
@@ -86,7 +87,7 @@ const KEYFRAME_WAIT_REDIAL_MAX_MS = 8_000;
 const SOCKET_ACK_BATCH_FRAMES = 4;
 const SOCKET_ACK_MAX_DELAY_MS = 40;
 
-type DecodedFrame = { displayWidth: number; displayHeight: number; close: () => void };
+type DecodedFrame = { displayWidth: number; displayHeight: number; timestamp: number; close: () => void };
 
 type VideoDecoderLike = {
   configure: (config: { codec: string; optimizeForLatency?: boolean }) => void;
@@ -144,7 +145,8 @@ export type H264StreamPlayerOptions = {
   /**
    * Prefixed to the error reported once the decoder has failed
    * `DECODE_FAILURE_LIMIT` times inside the window, so a caller can map it to
-   * its own sentence (the Apple viewer's "Video stopped." with a Reconnect).
+   * its own sentence (the Apple viewer says the video could not be decoded,
+   * with a Reconnect).
    */
   streamGoneCode?: string;
   onStatus?: (status: H264StreamStatus, error: string | null) => void;
@@ -157,12 +159,37 @@ export type H264StreamPlayerOptions = {
    * reported once and then deduplicated for the life of the stream.
    */
   onFrame?: () => void;
+  /**
+   * What the frame just drawn says about itself, when that is not what the one
+   * before it said (null: this host stamps nothing). Called in the same task as
+   * the draw, so a caller that lays out synchronously never shows a frame
+   * turned the way the last panel was.
+   */
+  onFrameMeta?: (meta: VideoFrameMeta | null) => void;
+  /** A JSON note the relay sent beside the video (the device's posture). `socket` sources only. */
+  onNote?: (note: Record<string, unknown>) => void;
 };
 
 export type H264StreamPlayer = {
+  /**
+   * Say something to the host on the video's own socket (live input). False
+   * when there is no open socket: another kind of source, or one between dials.
+   */
+  send(message: Record<string, unknown>): boolean;
   /** Tear down: abort the read, unsubscribe, close the decoder. Idempotent. */
   stop(): void;
 };
+
+/** The open socket's way up, and what to do with the text that comes down it. */
+type SocketChannel = {
+  send: ((text: string) => boolean) | null;
+  onText: (text: string) => void;
+};
+
+function sameFrameMeta(a: VideoFrameMeta | null | undefined, b: VideoFrameMeta | null): boolean {
+  if (!a || !b) return a === b;
+  return a.quarterTurns === b.quarterTurns && a.screenId === b.screenId;
+}
 
 function errorMessage(caught: unknown): string {
   if (caught instanceof VideoRecordProtocolError) return caught.message;
@@ -222,8 +249,18 @@ async function* readSocket(
   url: string,
   name: string,
   signal: AbortSignal,
+  channel: SocketChannel,
 ): AsyncGenerator<Uint8Array> {
   const socket = new WebSocket(url);
+  const send = (text: string): boolean => {
+    if (socket.readyState !== WebSocket.OPEN) return false;
+    try {
+      socket.send(text);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   socket.binaryType = "arraybuffer";
   const queue: Uint8Array[] = [];
   let notify: (() => void) | null = null;
@@ -243,11 +280,8 @@ async function* readSocket(
     if (received <= lastAcked || socket.readyState !== WebSocket.OPEN) return;
     lastAcked = received;
     lastAckAt = performance.now();
-    try {
-      socket.send(JSON.stringify({ t: "ack", n: lastAcked }));
-    } catch {
-      // A lost ack only makes the relay think this viewer is a little behind.
-    }
+    // A lost ack only makes the relay think this viewer is a little behind.
+    send(JSON.stringify({ t: "ack", n: lastAcked }));
   };
   const wake = (): void => {
     const resume = notify;
@@ -255,7 +289,10 @@ async function* readSocket(
     resume?.();
   };
   socket.onmessage = (event: MessageEvent) => {
-    if (typeof event.data === "string") return;
+    if (typeof event.data === "string") {
+      channel.onText(event.data);
+      return;
+    }
     const bytes = new Uint8Array(event.data as ArrayBuffer);
     queue.push(bytes);
     received += 1;
@@ -277,11 +314,9 @@ async function* readSocket(
     wake();
   };
   socket.onopen = () => {
-    try {
-      socket.send(JSON.stringify({ t: "visible" }));
-    } catch {
-      // The close handler below reports the failure.
-    }
+    // One that fails to send is closing: the close handler below reports it.
+    send(JSON.stringify({ t: "visible" }));
+    channel.send = send;
   };
   // A failed or dropped socket is followed by its close event (1006), which
   // decides how the read ends. Only a refused ticket is an error: any other
@@ -320,11 +355,9 @@ async function* readSocket(
   } finally {
     clearAckTimer();
     signal.removeEventListener("abort", onAbort);
-    try {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ t: "hidden" }));
-    } catch {
-      // Closing anyway.
-    }
+    // A redial may already have opened the next socket.
+    if (channel.send === send) channel.send = null;
+    send(JSON.stringify({ t: "hidden" }));
     try {
       socket.close();
     } catch {
@@ -334,7 +367,7 @@ async function* readSocket(
 }
 
 export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264StreamPlayer {
-  const { source, canvas, onStatus, onDimensions, onFrame } = options;
+  const { source, canvas, onStatus, onDimensions, onFrame, onFrameMeta } = options;
   const name = options.streamName ?? "video stream";
   let stopped = false;
 
@@ -357,7 +390,7 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
   const EncodedVideoChunkCtor = scope.EncodedVideoChunk;
   if (!VideoDecoderCtor || !EncodedVideoChunkCtor) {
     report("error", `This build cannot decode the ${name}.`);
-    return { stop() {} };
+    return { stop() {}, send: () => false };
   }
 
   const context = canvas?.getContext("2d", { alpha: false }) ?? null;
@@ -369,6 +402,25 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
   let timestampUs = 0;
   let lastWidth = 0;
   let lastHeight = 0;
+  /**
+   * Where the stamped meta changes, by decoder timestamp. The decoder answers
+   * later than it is fed, so what a frame says waits here until it is drawn.
+   */
+  const metaChanges: { fromUs: number; meta: VideoFrameMeta | null }[] = [];
+  let fedMeta: VideoFrameMeta | null | undefined;
+  const channel: SocketChannel = {
+    send: null,
+    onText: (text) => {
+      const onNote = options.onNote;
+      if (stopped || !onNote) return;
+      try {
+        const note = JSON.parse(text) as unknown;
+        if (note && typeof note === "object" && !Array.isArray(note)) onNote(note as Record<string, unknown>);
+      } catch {
+        // Not a note this build can read.
+      }
+    },
+  };
   /**
    * When the decoder last failed, recently.
    *
@@ -437,6 +489,9 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
         onDimensions?.({ width: frame.displayWidth, height: frame.displayHeight });
       }
       context.drawImage(frame as unknown as CanvasImageSource, 0, 0);
+      let drawnMeta: VideoFrameMeta | null | undefined;
+      while (metaChanges.length > 0 && metaChanges[0]!.fromUs <= frame.timestamp) drawnMeta = metaChanges.shift()!.meta;
+      if (drawnMeta !== undefined) onFrameMeta?.(drawnMeta);
       keyframeRedialMs = KEYFRAME_WAIT_REDIAL_MS;
       // Playing is a drawn frame, not an accepted chunk: an encoded chunk
       // says the decoder took the bytes, and a decoder that then errors out
@@ -466,6 +521,17 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
   let connection: AbortController | null = null;
   let unsubscribe: (() => void) | null = null;
 
+  const teardownResources = (): void => {
+    stopped = true;
+    connection?.abort();
+    connection = null;
+    const unsub = unsubscribe;
+    unsubscribe = null;
+    unsub?.();
+    clearKeyframeRedial();
+    closeDecoder();
+  };
+
   const buildDecoder = (config: VideoConfigRecord): void => {
     closeDecoder();
     let failed = false;
@@ -492,9 +558,11 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     failures = failures.filter((at) => now - at < DECODE_FAILURE_WINDOW_MS);
     failures.push(now);
     if (failures.length >= DECODE_FAILURE_LIMIT) {
-      // Not one bad frame: something is actually wrong. Say the sentence the
-      // caller maps to "Video stopped." with a Reconnect, never the generic
-      // "something went wrong".
+      // Not one bad frame: something is actually wrong. Tear down the active
+      // transport, pending keyframe redial, and errored decoder immediately so
+      // no further packets/acks keep the host encoder running or resurrect a
+      // decoder, then report the terminal error so the caller shows Reconnect.
+      teardownResources();
       const code = options.streamGoneCode;
       report("error", code ? `${code}: ${decodeError.message}` : decodeError.message);
       return;
@@ -545,6 +613,11 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
       return;
     }
     timestampUs += 33_333;
+    const meta = record.meta ?? null;
+    if (onFrameMeta && !sameFrameMeta(fedMeta, meta)) {
+      fedMeta = meta;
+      metaChanges.push({ fromUs: timestampUs, meta });
+    }
     decoder.decode(new EncodedVideoChunkCtor({
       type: record.keyframe ? "key" : "delta",
       timestamp: timestampUs,
@@ -563,7 +636,7 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     const run = async (): Promise<void> => {
       try {
         const chunks = source.kind === "socket"
-          ? readSocket(source.url, name, abort.signal)
+          ? readSocket(source.url, name, abort.signal, channel)
           : readHttpBody(source.url, source.bearerToken ?? null, name, abort.signal, source.quietMs);
         const parser = createVideoRecordParser();
         for await (const value of chunks) {
@@ -605,15 +678,10 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
   }
 
   return {
+    send: (message) => !stopped && channel.send?.(JSON.stringify(message)) === true,
     stop(): void {
       if (stopped) return;
-      stopped = true;
-      connection?.abort();
-      connection = null;
-      unsubscribe?.();
-      unsubscribe = null;
-      clearKeyframeRedial();
-      closeDecoder();
+      teardownResources();
     },
   };
 }

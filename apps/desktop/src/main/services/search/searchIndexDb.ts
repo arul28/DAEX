@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -20,10 +21,12 @@ const { DatabaseSync } = require("node:sqlite") as {
  * when doc ids change shape — mismatches drop and recreate the database
  * instead of migrating, and the delayed background backfill refills it.
  *
+ * 6: exclude private subagent rows and recompute parent chat ordinals.
+ * Older indexes expose child text even on read-only cross-project searches.
  * 5: a steer's lifecycle rows fold onto one `chat:<session>:steer:<steerId>`
  * doc; indexes built before that still hold them as per-row docs.
  */
-export const SEARCH_INDEX_SCHEMA_VERSION = 5;
+export const SEARCH_INDEX_SCHEMA_VERSION = 6;
 
 export const SEARCH_INDEX_DB_FILENAME = "search-index.db";
 
@@ -65,6 +68,11 @@ CREATE TABLE IF NOT EXISTS sources (
 );
 `;
 
+const SEARCH_INDEX_DDL_HASH = createHash("sha256")
+  .update(DDL.replace(/\r\n/g, "\n"))
+  .digest("hex")
+  .slice(0, 16);
+
 const STATEMENT_CACHE_MAX = 128;
 
 export type SearchIndexDb = {
@@ -105,13 +113,11 @@ function wrapSearchIndexDb(db: DatabaseSyncType, dbPath: string): SearchIndexDb 
   };
 }
 
-function tryRemoveDbFiles(dbPath: string): void {
+function removeDbFiles(dbPath: string): void {
+  // A locked index may still be writable on Windows. Never stamp the new
+  // schema over private rows left behind by a failed removal.
   for (const suffix of ["", "-wal", "-shm"]) {
-    try {
-      fs.rmSync(`${dbPath}${suffix}`, { force: true });
-    } catch {
-      // best effort — a locked file will be handled by the next open attempt
-    }
+    fs.rmSync(`${dbPath}${suffix}`, { force: true });
   }
 }
 
@@ -135,6 +141,26 @@ function readSchemaVersion(db: DatabaseSyncType): number | null {
   } catch {
     return null;
   }
+}
+
+function readSchemaDdlHash(db: DatabaseSyncType): string | null {
+  try {
+    const row = db.prepare("SELECT value FROM meta WHERE key = 'ddlHash'").get() as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (!/no such table:\s*meta/i.test(msg)) {
+      console.warn("[search-index] failed reading schema ddlHash; forcing rebuild:", msg);
+    }
+    return null;
+  }
+}
+
+function matchesCurrentSearchSchema(db: DatabaseSyncType): boolean {
+  return readSchemaVersion(db) === SEARCH_INDEX_SCHEMA_VERSION
+    && readSchemaDdlHash(db) === SEARCH_INDEX_DDL_HASH;
 }
 
 /**
@@ -204,9 +230,9 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     // (`compactSearchIndex`) instead of leaving the file at its peak size.
     db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     db.exec(DDL);
-    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schemaVersion', ?)").run(
-      String(SEARCH_INDEX_SCHEMA_VERSION)
-    );
+    const setMeta = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+    setMeta.run("schemaVersion", String(SEARCH_INDEX_SCHEMA_VERSION));
+    setMeta.run("ddlHash", SEARCH_INDEX_DDL_HASH);
     return db;
   };
 
@@ -215,10 +241,9 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     // Before anything that needs the module, so the caller gets the named
     // error instead of a file deletion it cannot benefit from.
     db = openWithFts5();
-    const version = readSchemaVersion(db);
-    if (version !== SEARCH_INDEX_SCHEMA_VERSION) {
+    if (!matchesCurrentSearchSchema(db)) {
       db.close();
-      tryRemoveDbFiles(dbPath);
+      removeDbFiles(dbPath);
       db = create();
     } else {
       // Ensure tables exist even if the meta row survived a partial write.
@@ -226,11 +251,7 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     }
   } catch (error) {
     if (error instanceof SearchIndexFts5UnavailableError) throw error;
-    try {
-      tryRemoveDbFiles(dbPath);
-    } catch {
-      // ignore
-    }
+    removeDbFiles(dbPath);
     db = create();
   }
 
@@ -268,7 +289,7 @@ export function openSearchIndexDbReadOnly(cacheDir: string): SearchIndexReadOpen
     // A WAL reader does not wait on the owner's writes; this only bounds the
     // rare checkpoint or recovery lock, on a thread that must not stall.
     opened.exec("PRAGMA busy_timeout = 250");
-    if (readSchemaVersion(opened) === SEARCH_INDEX_SCHEMA_VERSION) {
+    if (matchesCurrentSearchSchema(opened)) {
       return { status: "open", index: wrapped };
     }
   } catch {
@@ -283,7 +304,7 @@ export function clearSearchIndex(db: DatabaseSyncType): void {
   db.exec("DELETE FROM docs_fts");
   db.exec("DELETE FROM docs");
   db.exec("DELETE FROM sources");
-  db.exec("DELETE FROM meta WHERE key <> 'schemaVersion'");
+  db.exec("DELETE FROM meta WHERE key NOT IN ('schemaVersion', 'ddlHash')");
 }
 
 /** Free pages above this share of the file, and at least this many bytes, are worth a rebuild. */

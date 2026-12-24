@@ -80,6 +80,7 @@ jobs:
           - { item: droid-sdk, kind: sdk, package: "@factory/droid-sdk" }
           - { item: copilot-sdk, kind: sdk, package: "@microsoft/copilot-sdk" }
           - { item: muse-sdk, kind: sdk, package: "@muse-code/sdk" }
+          - { item: google-genai, kind: sdk, package: "@google/genai" }
     env:
       ITEM: ${{ matrix.item }}
       KIND: ${{ matrix.kind }}
@@ -91,12 +92,13 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       ONLY_ITEM: ${{ inputs.tool || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
+          filter: blob:none
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 

@@ -1,3 +1,4 @@
+import { createProjectCopyService } from "../../../../desktop/src/main/services/projects/projectCopyService";
 import fs from "node:fs";
 import { DesktopPairedMachineStore } from "../../../../desktop/src/main/services/remoteRuntime/syncPairedMachineStore";
 import { openPairedSyncConnection } from "../../../../desktop/src/main/services/remoteRuntime/syncRuntimeTransport";
@@ -36,6 +37,7 @@ import { createLaneShareGrantService } from "./laneShareGrantService";
 import { createLaneShareAgentRate, createLaneShareHostService } from "./laneShareHostService";
 import { LANE_SHARE_MAX_GUEST_DRAFTS } from "./laneShareGuestPolicy";
 import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
+import { openKvDb } from "../../../../desktop/src/main/services/state/kvDb";
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
 import { PAIR_FAILURE_THRESHOLD } from "./syncPairFailureTracker";
 import { setMachineUpdateRemoteCommands } from "./machineUpdateRemoteCommands";
@@ -1182,6 +1184,10 @@ describe("sync host account authentication", () => {
       const createWebSocket = () => {
         const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
           headers: { [SYNC_RELAY_BRIDGE_PROOF_HEADER]: listener.getRelayBridgeProof() },
+        });
+        // The relay's own frames; this socket goes straight to the host.
+        socket.once("open", () => {
+          for (const t of ["accepted", "ready"]) socket.emit("message", Buffer.from(JSON.stringify({ t, v: 2 })), false);
         });
         sockets.push(socket);
         return socket;
@@ -2469,6 +2475,12 @@ describe("sync host account authentication", () => {
     const host = createSyncHostService({
       ...baseArgs,
       ...accountDependencies(),
+      projectCatalogProvider: {
+        ...baseArgs.projectCatalogProvider,
+        copyCommand: createProjectCopyService({ registry: {
+          path: path.join(secretsDir, "projects.json"), list: () => [], add: vi.fn(),
+        }, user: () => ownerUserId, clone: vi.fn() }).command,
+      },
       pinStore,
       pairingSecretsPath,
       sharedListener: listener,
@@ -2546,6 +2558,20 @@ describe("sync host account authentication", () => {
         "relay stored-key account hello_ok",
       );
       expect(pairingStore.getPairingRecord(peer.deviceId)?.dpopPublicKey).toBe(legitimateKey.publicKeyX963);
+      // An account phone may plan a copy unrelated to the open project.
+      const planOn = async (client: typeof relayAccountClient) => {
+        const action = "projects.planCopy";
+        client.ws.send(encodeSyncEnvelope({
+          type: "command", requestId: action,
+          payload: { commandId: action, action, args: {
+            source: { explicitCloneUrl: "https://github.com/example/copied.git" }, parentOverride: projectRoot,
+          } },
+        }));
+        await expect(waitForEnvelope(client.envelopes, "command_result", action)).resolves.toMatchObject({
+          payload: { ok: true, result: { placement: "clone", displayPath: path.join(fs.realpathSync(projectRoot), "copied") } },
+        });
+      };
+      await planOn(relayAccountClient);
       const replacement = (accountHello.payload as {
         accountPairing?: { deviceId: string; secret: string };
       }).accountPairing;
@@ -2584,6 +2610,8 @@ describe("sync host account authentication", () => {
         () => directPairedClient.envelopes.find((envelope) => envelope.type === "hello_ok"),
         "direct account-minted paired hello_ok after relay re-auth",
       );
+
+      await planOn(directPairedClient);
 
       const relayWithoutAccount = await openAccountClient(port, listener.getRelayBridgeProof());
       clients.push(relayWithoutAccount);
@@ -5924,6 +5952,94 @@ describe("createSyncHostService LAN discovery", () => {
     }
   });
 
+  it("retries LAN announcement with a default-export Bonjour constructor after an invalid export without module reset", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const defaultPublish = vi.fn(() => ({ on: vi.fn(), stop: vi.fn() }));
+    const defaultDestroy = vi.fn();
+    const defaultCtor = vi.fn(function () {
+      return {
+        publish: defaultPublish,
+        destroy: defaultDestroy,
+      };
+    });
+    const bonjourModuleState: { Bonjour?: unknown; default?: unknown } = {
+      Bonjour: undefined,
+      default: undefined,
+    };
+    const previousBindHost = process.env.ADE_SYNC_BIND_HOST;
+    let host: ReturnType<typeof createSyncHostService> | null = null;
+
+    try {
+      // Enable wildcard bind on the freshly loaded module so LAN Bonjour
+      // announcement actually runs (top-level tests force 127.0.0.1 loopback).
+      process.env.ADE_SYNC_BIND_HOST = "0.0.0.0";
+      vi.resetModules();
+      vi.doMock("bonjour-service", () => ({
+        get Bonjour() {
+          return bonjourModuleState.Bonjour;
+        },
+        get default() {
+          return bonjourModuleState.default;
+        },
+      }));
+
+      const { createSyncHostService: createFreshSyncHostService } = await import("./syncHostService");
+      const hostArgs = createHostArgs(projectRoot, [createDiscoveryProject({ id: "project-1" })]);
+      host = createFreshSyncHostService({
+        ...hostArgs,
+        port: 0,
+        loopbackProbe: async (port: number, expectedNonce: string): Promise<SyncLoopbackProbeResult> => ({
+          ok: true,
+          port,
+          statusCode: 426,
+          statusMessage: "Upgrade Required",
+          markerValue: expectedNonce,
+          checkedAt: new Date().toISOString(),
+          reason: null,
+        }),
+      } as unknown as Parameters<typeof createSyncHostService>[0]);
+
+      const port = await host.waitUntilListening();
+      await vi.waitFor(() => {
+        expect(hostArgs.logger.warn).toHaveBeenCalledWith(
+          "sync_host.discovery_error",
+          expect.objectContaining({
+            error: expect.stringMatching(/did not export a Bonjour constructor/i),
+          }),
+        );
+      });
+      expect(defaultCtor).not.toHaveBeenCalled();
+      expect(defaultPublish).not.toHaveBeenCalled();
+
+      // Switch to default-only export and retry through the same syncHostService module (no reset).
+      bonjourModuleState.default = defaultCtor;
+      host.refreshLanDiscovery({ forceLan: true });
+
+      await vi.waitFor(() => {
+        expect(defaultPublish).toHaveBeenCalledWith(expect.objectContaining({
+          type: "ade-sync",
+          protocol: "tcp",
+          port,
+        }));
+      });
+      expect(defaultCtor).toHaveBeenCalledTimes(1);
+    } finally {
+      if (host) {
+        await host.dispose();
+      }
+      cleanup();
+      if (previousBindHost === undefined) {
+        delete process.env.ADE_SYNC_BIND_HOST;
+      } else {
+        process.env.ADE_SYNC_BIND_HOST = previousBindHost;
+      }
+      vi.doMock("bonjour-service", () => ({
+        Bonjour: bonjourConstructorMock,
+      }));
+      vi.resetModules();
+    }
+  });
+
   it("closes inbound sockets that never authenticate", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const host = createSyncHostService({
@@ -6393,6 +6509,11 @@ describe("CTO-gated Linear sync commands", () => {
           releaseConnection: vi.fn(),
           dispose: vi.fn(),
         },
+        // Live video of an app or a browser tab: every brain builds it.
+        surfaceStreams: {
+          ticket: vi.fn(async () => null),
+          grant: vi.fn(async () => null),
+        },
         // A runtime with automations wires its webhook source, which is what
         // registers the optional `automations.webhook*` actions.
         getWebhookAutomations: () => null,
@@ -6443,6 +6564,10 @@ describe("CTO-gated Linear sync commands", () => {
         "appControl.reload",
         "appControl.resizeWindow",
         "appControl.logs",
+        // The right to drive an app or a tab over its video socket: watching
+        // never grants it.
+        "appControl.controlGrant",
+        "workTools.browserControlGrant",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
@@ -6494,9 +6619,20 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.approveRequest",
         "laneShare.denyRequest",
         "laneShare.setLaneSettings",
+        "laneShare.moveReceivePrepare",
+        "laneShare.moveReceiveBegin",
+        "laneShare.moveReceiveChunk",
+        "laneShare.moveReceiveLand",
+        "laneShare.moveReceiveStatus",
+        "laneShare.moveReceiveCancel",
+        "laneShare.movePackStart",
+        "laneShare.movePackStatus",
+        "laneShare.movePackChunk",
+        "laneShare.movePackRelease",
         // Making, waking, resizing or deleting a cloud machine spends or
         // deletes: the phone's controller only, never a read-only viewer.
         "cloud.write",
+        "cloud.respondExternalApproval",
         // Moving a kept ADE Cloud lane here brings its branch and chats and forgets it on ADE Cloud.
         "cloud.restoreKeptLane",
         // An MCP App request runs a tool or reads a resource on the host, so a
@@ -6539,6 +6675,7 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.removeTeam",
         "appStoreConnect.setProjectTeam",
         "cloud.restoreKeptLane",
+        "cloud.respondExternalApproval",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",
         "laneShare.updateRights",
@@ -6549,6 +6686,16 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.approveRequest",
         "laneShare.denyRequest",
         "laneShare.setLaneSettings",
+        "laneShare.moveReceivePrepare",
+        "laneShare.moveReceiveBegin",
+        "laneShare.moveReceiveChunk",
+        "laneShare.moveReceiveLand",
+        "laneShare.moveReceiveStatus",
+        "laneShare.moveReceiveCancel",
+        "laneShare.movePackStart",
+        "laneShare.movePackStatus",
+        "laneShare.movePackChunk",
+        "laneShare.movePackRelease",
         "work.runShellBlock",
         "machine.updateImpact",
         "machine.updateAndRestart",
@@ -6578,6 +6725,10 @@ describe("CTO-gated Linear sync commands", () => {
         "appControl.reload",
         "appControl.resizeWindow",
         "appControl.logs",
+        // The right to drive an app or a tab over its video socket: watching
+        // never grants it.
+        "appControl.controlGrant",
+        "workTools.browserControlGrant",
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
         "workTools.takeOver",
@@ -6645,6 +6796,7 @@ describe("CTO-gated Linear sync commands", () => {
           // the provider is the account's, so any brain answers the phone's page.
           "cloud.read",
           "cloud.write",
+          "cloud.respondExternalApproval",
           // An agent's sign-in lands in the machine's home, never a project.
           "ai.cliLoginStart",
           "ai.cliLoginStatus",
@@ -6949,6 +7101,110 @@ describe("outbound changeset ack retries", () => {
     clock.advance(8_000);
     return first;
   }
+
+  /**
+   * A receiver drops the connection at an envelope over 25 MB, and one step
+   * (all changes of one transaction) can be larger. The fake phone keeps
+   * iPhone 1.1.23's rules: a batch's `toDbVersion` becomes its cursor, and only
+   * a batch that starts after the cursor is refused behind a failed one.
+   */
+  it("sends a step too large for one envelope in parts, across a failed part and a lost connection", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const logger = createDiscoveryLogger();
+    const db = await openKvDb(path.join(projectRoot, "host.db"), logger as never);
+    const phoneDb = await openKvDb(path.join(projectRoot, "phone.db"), logger as never);
+    const chats = (from: typeof db) => from.all("select id, title, goal, summary from terminal_sessions order by id");
+    const addChat = (id: string) => db.run(
+      `insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, summary)
+       values (?, 'lane-1', ?, '2026-01-01', '', 'idle', ?)`,
+      [id, `Chat ${id}`, "s".repeat(1_500)],
+    );
+    db.run("begin");
+    for (let index = 0; index < 300; index += 1) addChat(`chat-${index}`);
+    db.run("commit");
+    const stepVersion = db.sync.getDbVersion();
+    const base = createHostArgs(projectRoot, []);
+    const host = createSyncHostService({
+      ...base,
+      pollIntervalMs: 25,
+      projectId: "project-1",
+      db,
+      deviceRegistryService: { ...base.deviceRegistryService, upsertPeerMetadata: vi.fn() },
+    } as unknown as Parameters<typeof createSyncHostService>[0]);
+    const clock = createHostClock();
+    let cursor = 0;
+    let received = 0;
+    let largestBatchBytes = 0;
+    const connect = async () => {
+      const peer = await connectPeer(await host.waitUntilListening(), host.getBootstrapToken(), "ios-large-step", {
+        dbVersion: cursor,
+        capabilities: ["changesetAck", SYNC_CHANGESET_ACK_WINDOW_CAPABILITY],
+      });
+      let handled = 0;
+      const nextBatch = async () => {
+        const batches = () => peer.envelopes.filter((envelope) => envelope.type === "changeset_batch");
+        const batch = (await waitForValue(() => batches()[handled], `batch ${received + 1}`)).payload as SyncChangesetBatchPayload;
+        handled += 1;
+        received += 1;
+        largestBatchBytes = Math.max(largestBatchBytes, JSON.stringify(batch).length);
+        return batch;
+      };
+      const apply = (batch: SyncChangesetBatchPayload) => {
+        phoneDb.sync.applyChanges(batch.changes);
+        cursor = batch.toDbVersion;
+        // The cursor passes the step only once every chat of it is there.
+        if (cursor >= stepVersion) expect(phoneDb.get<{ n: number }>("select count(*) n from terminal_sessions")!.n).toBeGreaterThanOrEqual(299);
+      };
+      return { peer, nextBatch, apply };
+    };
+    try {
+      let phone = await connect();
+      const first = await phone.nextBatch();
+      expect(first.toDbVersion).toBe(first.fromDbVersion);
+      phone.apply(first);
+      ackChangeset(phone.peer, first);
+      clock.advance(8_000); // Past the phone's first screen: catch-up may go on.
+      // A chat of the step changes, one goes, one comes while the parts are on their way.
+      db.run("update terminal_sessions set goal = 'changed' where id = 'chat-9'");
+      db.run("delete from terminal_sessions where id = 'chat-299'");
+      addChat("chat-new");
+      const lost = await phone.nextBatch();
+      phone.apply(lost);
+      phone.peer.ws.terminate();
+
+      phone = await connect();
+      const again = await phone.nextBatch();
+      expect(again.changes[0]).toEqual(first.changes[0]);
+      phone.peer.ws.send(encodeSyncEnvelope({
+        type: "changeset_ack",
+        requestId: again.batchId,
+        payload: {
+          batchId: again.batchId,
+          fromDbVersion: again.fromDbVersion,
+          toDbVersion: again.toDbVersion,
+          appliedDbVersion: 0,
+          appliedCount: 0,
+          ok: false,
+          error: { code: "changeset_apply_failed", message: "disk busy" },
+        } satisfies SyncChangesetAckPayload,
+      }));
+      clock.advance(8_000);
+      while (cursor < db.sync.getDbVersion()) {
+        const batch = await phone.nextBatch();
+        phone.apply(batch);
+        ackChangeset(phone.peer, batch);
+      }
+      expect(chats(phoneDb)).toEqual(chats(db));
+      expect(largestBatchBytes).toBeLessThan(2 * 1024 * 1024);
+      phone.peer.ws.terminate();
+    } finally {
+      clock.restore();
+      await host.dispose();
+      db.close();
+      phoneDb.close();
+      cleanup();
+    }
+  }, 30_000);
 
   it("keeps an ack window intact when a phone acks a later batch short of its end", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
@@ -9278,6 +9534,42 @@ describe("sync host reliability guards", () => {
     }
   });
 
+  // Behind a commit with slow hooks, a call's heartbeat came too late and the
+  // brain ended a healthy call. Only the queue is under test: this peer is not
+  // the person's paired phone, so the voice commands themselves are refused.
+  it("answers a voice call's commands while a slow write from the same peer runs", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    let release: () => void = () => {};
+    const host = createReliabilityHost(projectRoot, {
+      agentChatService: {
+        sendMessage: vi.fn(() => new Promise<void>((resolve) => { release = resolve; })),
+        subscribeToEvents: vi.fn(() => vi.fn()),
+      } as unknown as Parameters<typeof createSyncHostService>[0]["agentChatService"],
+    });
+    let peer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    try {
+      peer = await connectPeer(await host.waitUntilListening(), host.getBootstrapToken(), "voice-queue");
+      const command = (requestId: string, action: string, args: Record<string, unknown>) => peer!.ws.send(encodeSyncEnvelope({
+        type: "command", requestId, projectId: "project-1", payload: { commandId: requestId, action, projectId: "project-1", args },
+      }));
+      sendChat(peer, "slow", "commit");
+      await envelopeOn(peer, "command_ack", "slow");
+      command("other", "bots.call", { botId: "b", method: "getState" });
+      command("sync", "chat.syncGeminiVoiceState", { sessionId: "session-1", token: "t" });
+      command("stop", "chat.stopCodexRealtime", { sessionId: "session-1", token: "t" });
+      command("scout", "bots.call", { botId: "b", method: "chat.executeGeminiVoiceTool" });
+      await Promise.all(["sync", "stop", "scout"].map((id) => envelopeOn(peer!, "command_result", id)));
+      expect(peer.envelopes.some((envelope) => envelope.requestId === "other")).toBe(false);
+      release();
+      await envelopeOn(peer, "command_result", "other");
+    } finally {
+      release();
+      peer?.ws.close();
+      await host.dispose();
+      cleanup();
+    }
+  });
+
   it("aborts an opt-in remote command executor when its peer closes", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     let markAborted!: () => void;
@@ -9780,6 +10072,13 @@ describe("chat_subscribe snapshots", () => {
             sessionFound: true,
           };
         }),
+        getChatEventHistoryPage: vi.fn(async () => ({
+          sessionId: session.id,
+          events: [],
+          startOffset: 0,
+          hasMore: false,
+          sessionFound: true,
+        })),
         getSessionSummary: vi.fn().mockResolvedValue({ status: "active" }),
       },
     } as unknown as Parameters<typeof createSyncHostService>[0]);
@@ -9797,11 +10096,26 @@ describe("chat_subscribe snapshots", () => {
       fs.appendFileSync(transcriptPath, `${JSON.stringify(concurrentEvent)}\n`, "utf8");
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(peer.envelopes.some((entry) => entry.type === "chat_event")).toBe(false);
+      // An older page of the chat needs the open before it, so it waits. A read of something else does not.
+      peer.ws.send(encodeSyncEnvelope({
+        type: "chat_history",
+        requestId: "page-behind-open",
+        payload: { sessionId: session.id, beforeOffset: 1 },
+      }));
+      peer.ws.send(encodeSyncEnvelope({
+        type: "terminal_history",
+        requestId: "other-read",
+        payload: { sessionId: "another-terminal", beforeOffset: 0 },
+      }));
+      await waitForEnvelope(peer.envelopes, "terminal_history", "other-read");
+      expect(peer.envelopes.some((entry) => entry.requestId === "page-behind-open")).toBe(false);
       expect(peer.envelopes.some((entry) =>
         entry.type === "chat_subscribe" && entry.requestId === "slow-snapshot-subscribe"
       )).toBe(false);
 
       releaseSnapshot();
+      await expect(waitForEnvelope(peer.envelopes, "chat_history", "page-behind-open"))
+        .resolves.toMatchObject({ payload: { sessionFound: true } });
       await waitForEnvelope(peer.envelopes, "chat_subscribe", "slow-snapshot-subscribe");
       const delivered = await waitForValue(
         () => peer?.envelopes.find((entry) => entry.type === "chat_event"),
@@ -11240,6 +11554,11 @@ describe("chatLogV2 durable chat log", () => {
     maxSequence?: number;
     history?: Partial<AgentChatEventHistorySnapshot>;
     legacyTranscript?: string;
+    getKnownLiveTranscriptFlushState?: (filePath: string) => {
+      range: { startOffset: number; endOffset: number } | null;
+      queuedSeq: number;
+      flushedSeq: number;
+    } | null;
   } = {}) {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const durablePath = path.join(projectRoot, ".ade", "transcripts", "chat", `${SESSION_ID}.jsonl`);
@@ -11273,6 +11592,9 @@ describe("chatLogV2 durable chat log", () => {
         sessionFound: true,
       })),
       getSessionSummary: vi.fn(() => Promise.resolve({ status: "idle" })),
+      ...(options.getKnownLiveTranscriptFlushState
+        ? { getKnownLiveTranscriptFlushState: options.getKnownLiveTranscriptFlushState }
+        : {}),
     };
     const base = createHostArgs(projectRoot, []);
     const host = createSyncHostService({
@@ -11391,6 +11713,77 @@ describe("chatLogV2 durable chat log", () => {
     }
   });
 
+  it("re-sends unresolved pre-cursor cards as pinnedEvents on chatLogV2 sequence resume", async () => {
+    const harness = await startLogHost({ maxSequence: 6 });
+    const preCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:01.000Z",
+      sequence: 1,
+      event: {
+        type: "approval_request",
+        itemId: "pinned-old-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Pick an option",
+      },
+    };
+    const afterCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:05.000Z",
+      sequence: 5,
+      event: {
+        type: "approval_request",
+        itemId: "after-cursor-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Newer question",
+      },
+    };
+    (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+      async () => ({ envelopes: [preCursorApproval, afterCursorApproval], complete: true }),
+    );
+    fs.writeFileSync(
+      harness.durablePath,
+      [preCursorApproval, envelopeRow(2), envelopeRow(3), envelopeRow(4), afterCursorApproval, envelopeRow(6)]
+        .map((entry) => line(entry))
+        .join(""),
+    );
+    try {
+      const client = await harness.connect("phone-resume-pinned", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      client.send("chat_subscribe", "resume-pinned-1", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const ack = await waitForEnvelope(client.envelopes, "chat_subscribe", "resume-pinned-1");
+      const payload = ack.payload as {
+        resumed?: boolean;
+        resumeKind?: string;
+        pinnedEvents?: AgentChatEventEnvelope[];
+      };
+      expect(payload.resumed).toBe(true);
+      expect(payload.resumeKind).toBe("sequence");
+      expect(payload.pinnedEvents?.map((event) => event.sequence)).toEqual([1]);
+      await waitForValue(() => (harness.chatEventSequences(client.envelopes).length >= 3 ? true : null), "resumed rows");
+      expect(harness.chatEventSequences(client.envelopes)).toEqual([4, 5, 6]);
+
+      // Older iOS builds without `chatLogV2PinnedEventsV1` must not receive
+      // pre-cursor `pinnedEvents` on sequence resume (avoids ChatLogStore holes).
+      const legacyClient = await harness.connect("phone-resume-legacy", ["mobileChatSlimV1"]);
+      legacyClient.send("chat_subscribe", "resume-pinned-legacy", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const legacyAck = await waitForEnvelope(legacyClient.envelopes, "chat_subscribe", "resume-pinned-legacy");
+      expect((legacyAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
+
+      // An incomplete transcript inspection must omit `pinnedEvents` rather
+      // than sending an authoritative list that wipes already-visible pins.
+      (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+        async () => ({ envelopes: [], complete: false }),
+      );
+      const incompleteClient = await harness.connect("phone-resume-incomplete", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      incompleteClient.send("chat_subscribe", "resume-pinned-incomplete", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const incompleteAck = await waitForEnvelope(incompleteClient.envelopes, "chat_subscribe", "resume-pinned-incomplete");
+      expect((incompleteAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
+    } finally {
+      await harness.dispose();
+    }
+  });
+
   it("answers with an authoritative gap snapshot when the generation changed", async () => {
     const snapshotEvents = [envelopeRow(10), envelopeRow(11)];
     const harness = await startLogHost({ generation: 2, maxSequence: 11, history: { events: snapshotEvents } });
@@ -11439,6 +11832,58 @@ describe("chatLogV2 durable chat log", () => {
       await waitForEnvelope(client.envelopes, "chat_subscribe", "big-1");
       fs.appendFileSync(harness.durablePath, line(envelopeRow(10, "after the cap")));
       await waitForValue(() => (harness.chatEventSequences(client.envelopes).includes(10) ? true : null), "row past the cap");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("never skips pending-before-subscribe flushes or multi-chunk catch-up backlogs in the live fast path", async () => {
+    let flushState: {
+      range: { startOffset: number; endOffset: number } | null;
+      queuedSeq: number;
+      flushedSeq: number;
+    } = { range: null, queuedSeq: 1, flushedSeq: 0 };
+    let stateReadsWhilePending = 0;
+    const harness = await startLogHost({
+      generation: 1,
+      maxSequence: 0,
+      getKnownLiveTranscriptFlushState: () => {
+        if (flushState.flushedSeq < flushState.queuedSeq) stateReadsWhilePending += 1;
+        return flushState;
+      },
+    });
+    try {
+      const client = await harness.connect("phone-fastpath-guard");
+      // Subscribe while event 1 is queued in memory (`queuedSeq: 1, flushedSeq: 0`)
+      // and not yet on disk. The immediate post-subscribe poll sees an empty
+      // file, so dirty MUST stay armed until `flushedSeq >= 1` is read to EOF.
+      client.send("chat_subscribe", "sub-pending", { sessionId: SESSION_ID });
+      await waitForEnvelope(client.envelopes, "chat_subscribe", "sub-pending");
+      await waitForValue(() => (stateReadsWhilePending >= 2 ? true : null), "poll while flush still pending");
+
+      // Now flush event 1 + a >128 KB multi-chunk backlog (events 2..4) marked
+      // as live-broadcast. The first disk read hits the 128 KB delta cap
+      // (`reachedEof: false`), so dirty must remain armed until event 4 lands.
+      const chunk70k = "x".repeat(70_000);
+      const batch = [
+        line(envelopeRow(1, "queued-before-subscribe")),
+        line(envelopeRow(2, chunk70k)),
+        line(envelopeRow(3, chunk70k)),
+        line(envelopeRow(4, "after-128k-delta-cap")),
+      ].join("");
+      fs.writeFileSync(harness.durablePath, batch, "utf8");
+      const sizeAfterFlush = fs.statSync(harness.durablePath).size;
+      flushState = {
+        range: { startOffset: 0, endOffset: sizeAfterFlush },
+        queuedSeq: 1,
+        flushedSeq: 1,
+      };
+
+      await waitForValue(() => {
+        const seqs = harness.chatEventSequences(client.envelopes);
+        return [1, 2, 3, 4].every((n) => seqs.includes(n)) ? seqs : null;
+      }, "all pending and multi-chunk backlog rows delivered");
+      expect(harness.chatEventSequences(client.envelopes)).toEqual(expect.arrayContaining([1, 2, 3, 4]));
     } finally {
       await harness.dispose();
     }

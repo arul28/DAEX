@@ -1,0 +1,430 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { forgetDeletedAccountComputers } from "../src/cloud/accountDeletion";
+import {
+  cleanupVoiceUsageDays,
+  estimateGeminiLiveCostMicros,
+  handleDaexVoiceRequest,
+  VOICE_FLEET_ROW,
+  voiceReportLine,
+  type DaexVoiceEnv,
+} from "../src/daexVoice";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { sqliteD1 } from "./sqliteD1";
+
+const NOW = Date.UTC(2026, 11, 16, 20, 0, 0);
+const DAY = "2026-12-16";
+
+type TestEnv = DaexVoiceEnv & {
+  setPaidPlan: (userId: string, plan?: "plus" | "pro" | "max") => Promise<void>;
+  usageRow: (userId: string, day?: string) => Record<string, unknown> | undefined;
+};
+
+function makeEnv(overrides: Partial<DaexVoiceEnv> = {}): TestEnv {
+  const db = sqliteD1();
+  return {
+    CLERK_JWKS_URL: jwksEndpoint(),
+    CLERK_ISSUER: ISSUER,
+    CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+    DB: db.DB,
+    GEMINI_API_KEY: "test-gemini-secret-key",
+    setPaidPlan: async (userId: string, plan: "plus" | "pro" | "max" = "plus") => {
+      await db.DB.prepare(`
+        insert into cloud_accounts (user_id, plan, paid_plan, stripe_status, included_milli, period_start, period_end, created_at, updated_at)
+        values (?, 'paid', ?, 'active', 0, 0, 0, ?, ?)
+        on conflict(user_id) do update set plan = 'paid', paid_plan = excluded.paid_plan, stripe_status = 'active'
+      `).bind(userId, plan, NOW, NOW).run();
+    },
+    usageRow: (userId: string, day = DAY) =>
+      db.rows("select * from voice_usage_days where day = ? and user_id = ?", day, userId)[0],
+    ...overrides,
+  } as TestEnv;
+}
+
+async function callVoice(
+  env: DaexVoiceEnv,
+  path: string,
+  args: { method?: string; body?: unknown; sub?: string; signedIn?: boolean; nowMs?: number } = {},
+): Promise<Response> {
+  const method = args.method ?? (path === "/voice/status" ? "GET" : "POST");
+  const headers: Record<string, string> = {};
+  if (method === "POST") headers["content-type"] = "application/json";
+  if (args.signedIn !== false) headers.authorization = `Bearer ${await mintToken({ sub: args.sub ?? "user_1" })}`;
+  return handleDaexVoiceRequest(
+    new Request(`https://directory.test${path}`, {
+      method,
+      headers,
+      body: method === "POST" ? JSON.stringify(args.body ?? {}) : undefined,
+    }),
+    env,
+    args.nowMs ?? NOW,
+  );
+}
+
+function mockGemini(options: {
+  interactionStatus?: number;
+  tokenStatus?: number;
+  interactionId?: string;
+  authToken?: string;
+} = {}) {
+  const realFetch = globalThis.fetch;
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.startsWith("https://generativelanguage.googleapis.com/")) return realFetch(input, init);
+    calls.push({ url, init });
+    if (url.endsWith("/v1beta/interactions")) {
+      const status = options.interactionStatus ?? 200;
+      return new Response(
+        JSON.stringify(status === 200 ? { id: options.interactionId ?? "int_abc123" } : { error: { message: "bad" } }),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/auth_tokens")) {
+      const status = options.tokenStatus ?? 200;
+      return new Response(
+        JSON.stringify(
+          status === 200
+            ? {
+                auth_token: options.authToken ?? `auth_tokens/${"a".repeat(64)}`,
+                expires_at: "2026-12-16T20:11:30.000Z",
+              }
+            : { error: { message: "token failed" } },
+        ),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  });
+  return calls;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("DAEX Voice account-directory routes", () => {
+  it("allows exact web origins before authentication and rejects opaque and foreign origins", async () => {
+    const origin = "https://app.daex.dev";
+    const env = makeEnv({ WEB_CLIENT_ORIGIN: origin });
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const request = (value: string, method = "OPTIONS") => handleDaexVoiceRequest(
+      new Request("https://directory.test/voice/session", { method, headers: { origin: value } }), env, NOW,
+    );
+    const preflight = await request(origin);
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+    for (const value of ["null", origin + ".example.org"]) {
+      expect((await request(value)).status).toBe(403);
+      expect((await request(value, "POST")).status).toBe(403);
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    const denied = await request(origin, "POST");
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(denied.headers.get("vary")).toContain("Origin");
+  });
+
+  it("only signals owned, live interactions with the ephemeral credential and bounds reconnects", async () => {
+    const env = makeEnv();
+    await env.setPaidPlan("user_1");
+    const calls = mockGemini();
+    const { interactionId, authToken } = await (await callVoice(env, "/voice/session")).json() as Record<string, string>;
+    const body = { interactionId, authToken, offerSdp: "v=0" };
+    const route = "/voice/webrtc";
+    const custom = { ...env, GEMINI_API_BASE_URL: "https://other.example.com" };
+    expect((await callVoice(custom, route, { body })).status).toBe(503);
+    expect((await callVoice(env, route, { sub: "user_2", body })).status).toBe(404);
+    expect((await callVoice(env, route, { nowMs: NOW + 12 * 60_000, body })).status).toBe(404);
+    expect((await callVoice(env, route, { body: { ...body, url: "https://example.com" } })).status).toBe(400);
+    expect((await callVoice(env, route, { body: { ...body, offerSdp: "a".repeat(64001) } })).status).toBe(400);
+    expect(calls).toHaveLength(2);
+    for (let i = 0; i < 6; i++) expect((await callVoice(env, route, { body })).status).toBe(200);
+    expect(calls[2]?.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions/int_abc123:webrtc");
+    expect(new Headers(calls[2]?.init?.headers).get("x-goog-api-key")).toBe(authToken);
+    expect((await callVoice(env, route, { body })).status).toBe(429);
+    await callVoice(env, "/voice/revoke", { body: { interactionId, authToken } });
+    expect(calls.at(-1)?.init?.method).toBe("DELETE");
+    expect((await callVoice(env, "/voice/usage", { body: { interactionId, durationSeconds: 0 } })).status).toBe(200);
+    expect((await callVoice(env, route, { body })).status).toBe(404);
+  });
+
+  it("refuses unauthenticated callers and free-plan accounts without calling Gemini", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const calls = mockGemini();
+    const env = makeEnv();
+
+    expect((await callVoice(env, "/voice/session", { signedIn: false })).status).toBe(401);
+    const freeStatus = await callVoice(env, "/voice/status");
+    expect(freeStatus.status).toBe(200);
+    expect(await freeStatus.json()).toMatchObject({ eligible: false, planId: "free", configured: true, capped: false });
+
+    const freeSession = await callVoice(env, "/voice/session", { body: { voice: "Fola" } });
+    expect(freeSession.status).toBe(403);
+    expect(await freeSession.json()).toMatchObject({ error: "voice_requires_paid_plan", planId: "free" });
+
+    // Free account cannot submit forged usage or revoke arbitrary tokens upstream.
+    const freeUsage = await callVoice(env, "/voice/usage", {
+      body: { interactionId: "int_forged", durationSeconds: 3600, outputAudioTokens: 50_000_000 },
+    });
+    expect(freeUsage.status).toBe(404);
+    const unownedRevoke = await callVoice(env, "/voice/revoke", {
+      body: { authToken: `auth_tokens/${"b".repeat(64)}`, interactionId: "int_forged" },
+    });
+    expect(unownedRevoke.status).toBe(200);
+    expect(env.usageRow(VOICE_FLEET_ROW)).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("creates a store:false gemini-live-1 interaction and mints an ephemeral token for paid plans", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const calls = mockGemini();
+    const env = makeEnv();
+    await env.setPaidPlan("user_1", "pro");
+
+    const response = await callVoice(env, "/voice/session", {
+      body: {
+        model: "attacker-override-ignored",
+        systemInstruction: "Be concise.",
+        voice: "Aoede",
+        language: "French",
+        tools: [
+          { type: "google_search" },
+          { type: "function", name: "git_read", description: "Read git", parameters: { type: "object" } },
+          { type: "function", name: "INVALID NAME!", description: "dropped" },
+        ],
+      },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body).toEqual({
+      interactionId: "int_abc123",
+      authToken: `auth_tokens/${"a".repeat(64)}`,
+      expiresAt: "2026-12-16T20:11:30.000Z",
+      planId: "pro",
+      model: "gemini-live-1",
+    });
+
+    expect(calls).toHaveLength(2);
+    const createPayload = JSON.parse(String(calls[0]!.init!.body)) as Record<string, unknown>;
+    expect(createPayload.model).toBe("gemini-live-1");
+    expect(createPayload.store).toBe(false);
+    expect(Array.isArray(createPayload.tools) && createPayload.tools).toHaveLength(2);
+    // The setting is free text; Google's speech setting takes a code.
+    expect((createPayload.generation_config as { speech_config: unknown }).speech_config).toEqual([{ voice: "Aoede", language: "fr" }]);
+    // The token outlives a full call by little: it is what ends a call no client ends.
+    expect(JSON.parse(String(calls[1]!.init!.body))).toEqual({ expire_time: "2026-12-16T20:11:30.000Z" });
+    expect((calls[0]!.init!.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-gemini-secret-key");
+    expect(calls[0]!.init!.redirect).toBe("manual");
+    expect(calls[1]!.init!.redirect).toBe("manual");
+    expect(Number(env.usageRow("user_1")?.calls)).toBe(1);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.calls)).toBe(1);
+
+    // Reject non-HTTPS GEMINI_API_BASE_URL before attaching x-goog-api-key.
+    const insecureEnv = makeEnv({ GEMINI_API_BASE_URL: "http://evil.example.test" });
+    await insecureEnv.setPaidPlan("user_1", "pro");
+    const fetchBefore = calls.length;
+    const insecureRes = await callVoice(insecureEnv, "/voice/session", { body: {} });
+    expect(insecureRes.status).toBe(503);
+    expect(calls).toHaveLength(fetchBefore);
+
+    // Refuse bearers issued before a local machine removal (`refuseSignedOutMachine` secrets check).
+    await env.DB.prepare(
+      "insert into revoked_machines (user_id, machine_key, revoked_at, sign_out) values (?, ?, ?, 1)",
+    ).bind("user_1", "removed-mac", Date.now() + 60_000).run();
+    const staleRes = await callVoice(env, "/voice/session", { body: {} });
+    expect(staleRes.status).toBe(401);
+    expect(await staleRes.json()).toMatchObject({ code: "account_token_stale" });
+  });
+
+  it("enforces silent daily call and spend caps and refunds slots on upstream failure", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const env = makeEnv({
+      DAEX_VOICE_DAILY_USER_CALL_CAP: "2",
+      DAEX_VOICE_DAILY_USER_CAP_USD: "1",
+    });
+    await env.setPaidPlan("user_1", "plus");
+
+    // Failed upstream interaction refunds both user & fleet call slots.
+    mockGemini({ interactionStatus: 502 });
+    const failed = await callVoice(env, "/voice/session", { body: {} });
+    expect(failed.status).toBe(502);
+    expect(Number(env.usageRow("user_1")?.calls ?? 0)).toBe(0);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.calls ?? 0)).toBe(0);
+
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    mockGemini();
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+
+    // 3rd call hits silent daily call cap.
+    const capped = await callVoice(env, "/voice/session", { body: {} });
+    expect(capped.status).toBe(429);
+    expect(await capped.json()).toEqual({ error: "voice_safety_cap" });
+    expect(capped.headers.get("retry-after")).toBeTruthy();
+
+    // Status reflects capped without leaking cap numbers.
+    const status = await (await callVoice(env, "/voice/status")).json() as Record<string, unknown>;
+    expect(status.capped).toBe(true);
+    expect(JSON.stringify(status)).not.toContain("2");
+  });
+
+  it("computes Gemini Live 1 spend, settles usage rows, formats cost report line, and prunes old days", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const env = makeEnv();
+    await env.setPaidPlan("user_1", "max");
+    mockGemini();
+
+    // Cached tokens are part of the input counts and come out of text first: 0.2M text + 1M audio in, 0.5M of it
+    // cached, leaves 0.7M audio ($2.10) + 0.5M cached ($0.075) + 0.5M audio out ($6.00) = $8.175
+    expect(estimateGeminiLiveCostMicros({
+      durationSeconds: 300,
+      inputAudioTokens: 1_000_000,
+      inputVideoTokens: 0,
+      inputTextTokens: 200_000,
+      cachedInputTokens: 500_000,
+      outputAudioTokens: 500_000,
+      outputTextTokens: 0,
+      groundedSearches: 0,
+    })).toBe(8_175_000);
+
+    // Zero-token abrupt disconnect falls back to conservative audio-in duration floor.
+    expect(estimateGeminiLiveCostMicros({
+      durationSeconds: 60,
+      inputAudioTokens: 0,
+      inputVideoTokens: 0,
+      inputTextTokens: 0,
+      cachedInputTokens: 0,
+      outputAudioTokens: 0,
+      outputTextTokens: 0,
+      groundedSearches: 0,
+    })).toBe(5_040);
+
+    expect((await callVoice(env, "/voice/session", { body: {} })).status).toBe(200);
+
+    // Pending admission hold lives in `reserved_cost_micros`, never inflating settled `estimated_cost_micros`.
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(0);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(250_000);
+    // Unknown or foreign interactionId is refused without crediting fleet spend.
+    expect((await callVoice(env, "/voice/usage", {
+      body: { interactionId: "int_unknown", durationSeconds: 180, outputAudioTokens: 50_000_000 },
+    })).status).toBe(404);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros ?? 0)).toBe(0);
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(250_000);
+
+    const settled = await callVoice(env, "/voice/usage", {
+      nowMs: NOW + 180_000,
+      body: {
+        interactionId: "int_abc123",
+        durationSeconds: 180,
+        inputAudioTokens: 300_000,
+        cachedInputTokens: 200_000,
+        outputAudioTokens: 50_000,
+        groundedSearches: 20,
+      },
+    });
+    expect(settled.status).toBe(200);
+    // (0.3 - 0.2) * 3_000_000 ($0.30) + 0.2 * 150_000 ($0.03) + 0.05 * 12_000_000 ($0.60)
+    // + 20 searches * 14_000 ($0.28) = $1.21
+    expect(await settled.json()).toEqual({ ok: true, estimatedCostMicros: 1_210_000 });
+
+    // Replaying the same interactionId is idempotent and never double-credits spend.
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.reserved_cost_micros ?? 0)).toBe(0);
+    const replay = await callVoice(env, "/voice/usage", {
+      nowMs: NOW + 185_000,
+      body: { interactionId: "int_abc123", durationSeconds: 180, outputAudioTokens: 50_000_000 },
+    });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ ok: true, duplicate: true });
+    expect(Number(env.usageRow(VOICE_FLEET_ROW)?.estimated_cost_micros)).toBe(1_210_000);
+
+    const line = await voiceReportLine(env, "2026-12-01", DAY);
+    expect(line).toBe("DAEX Voice this month through 2026-12-16: 1 call, 3 minutes, $1.21 estimated Gemini spend including 20 Google searches.");
+
+    // Concurrent calls reserve $0.25 each at admission, so a $1 spend cap blocks the 5th concurrent session.
+    const capEnv = makeEnv({ DAEX_VOICE_DAILY_USER_CAP_USD: "1", DAEX_VOICE_DAILY_USER_CALL_CAP: "10" });
+    await capEnv.setPaidPlan("user_cap", "pro");
+    for (let i = 0; i < 4; i += 1) {
+      mockGemini({ interactionId: `int_cap_${i}` });
+      expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(200);
+      vi.restoreAllMocks();
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    }
+    mockGemini({ interactionId: "int_cap_5" });
+    expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
+    // Submitting a zero-usage report early must NOT release the $0.25 admission hold while the token window is active.
+    const zeroEarly = await callVoice(capEnv, "/voice/usage", {
+      sub: "user_cap",
+      nowMs: NOW + 5_000,
+      body: { interactionId: "int_cap_1", durationSeconds: 0 },
+    });
+    expect(zeroEarly.status).toBe(200);
+    expect(Number(capEnv.usageRow("user_cap")?.reserved_cost_micros ?? 0)).toBe(1_000_000);
+    expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(429);
+    // Cron closes expired holds (5 minutes past the token): the settled call's is released, the three calls
+    // that never reported count as spend, once, and keep `settled_at` null so a late report still settles.
+    await cleanupVoiceUsageDays(capEnv, NOW + 16 * 60_000);
+    expect(capEnv.usageRow("user_cap")).toMatchObject({ reserved_cost_micros: 1_000_000, estimated_cost_micros: 0 });
+    await cleanupVoiceUsageDays(capEnv, NOW + 17 * 60_000);
+    await cleanupVoiceUsageDays(capEnv, NOW + 18 * 60_000);
+    for (const row of ["user_cap", VOICE_FLEET_ROW]) {
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 750_000 });
+    }
+    // A plan that lapsed during the call stops new calls, never the settlement of that one.
+    await capEnv.DB.prepare("update cloud_accounts set stripe_status = 'past_due' where user_id = 'user_cap'").run();
+    expect((await callVoice(capEnv, "/voice/session", { sub: "user_cap", body: {} })).status).toBe(403);
+    const lateSettle = await callVoice(capEnv, "/voice/usage", {
+      sub: "user_cap",
+      nowMs: NOW + 20 * 60_000,
+      body: { interactionId: "int_cap_0", durationSeconds: 600, inputAudioTokens: 100_000 },
+    });
+    expect(lateSettle.status).toBe(200);
+    expect(await lateSettle.json()).toEqual({ ok: true, estimatedCostMicros: 300_000 });
+    // The report replaces the $0.25 counted for that call; the two others stay.
+    for (const row of ["user_cap", VOICE_FLEET_ROW]) {
+      expect(capEnv.usageRow(row)).toMatchObject({ reserved_cost_micros: 0, estimated_cost_micros: 800_000 });
+    }
+    vi.restoreAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    // If recording session ownership fails, revoke the newly minted token, refund slots/reservation, and return 503.
+    const failEnv = makeEnv();
+    await failEnv.setPaidPlan("user_fail", "pro");
+    const calls = mockGemini({ interactionId: "int_fail_own" });
+    const origPrepare = failEnv.DB.prepare.bind(failEnv.DB);
+    vi.spyOn(failEnv.DB, "prepare").mockImplementation((sql: string) => {
+      if (sql.includes("insert or replace into voice_sessions")) {
+        return { bind: () => ({ run: async () => { throw new Error("d1 write failed"); } }) } as unknown as D1PreparedStatement;
+      }
+      return origPrepare(sql);
+    });
+    const ownFail = await callVoice(failEnv, "/voice/session", { sub: "user_fail", body: {} });
+    expect(ownFail.status).toBe(503);
+    expect(calls.some((c) => c.init?.method === "DELETE" && c.url.includes("/auth_tokens/"))).toBe(true);
+    expect(Number(failEnv.usageRow("user_fail")?.calls ?? 0)).toBe(0);
+    expect(Number(failEnv.usageRow("user_fail")?.reserved_cost_micros ?? 0)).toBe(0);
+
+    // Old rows (>45 days) are pruned by cleanupVoiceUsageDays; today's stays.
+    await env.DB.prepare("insert into voice_usage_days (day, user_id, calls) values ('2026-10-01', 'user_1', 3)").run();
+    await cleanupVoiceUsageDays(env, NOW);
+    expect(env.usageRow("user_1", "2026-10-01")).toBeUndefined();
+    expect(env.usageRow("user_1", DAY)).toBeDefined();
+  });
+
+  it("moves a deleted account's open hold to fleet spend and leaves other accounts' holds", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const env = makeEnv();
+    for (const user of ["user_gone", "user_stays"]) {
+      await env.setPaidPlan(user);
+      mockGemini({ interactionId: `int_${user}` });
+      expect((await callVoice(env, "/voice/session", { sub: user, body: {} })).status).toBe(200);
+      vi.restoreAllMocks();
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    }
+    // The deletion runs more than once.
+    await forgetDeletedAccountComputers(env, "user_gone");
+    await forgetDeletedAccountComputers(env, "user_gone");
+    expect(env.usageRow("user_gone")).toBeUndefined();
+    expect(env.usageRow(VOICE_FLEET_ROW)).toMatchObject({ calls: 2, reserved_cost_micros: 250_000, estimated_cost_micros: 250_000 });
+  });
+});

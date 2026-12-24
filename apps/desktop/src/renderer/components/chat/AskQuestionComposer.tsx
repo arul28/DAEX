@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CaretDown, CaretUp, Check, ListChecks, Paperclip, PencilSimple, X } from "@phosphor-icons/react";
-import type { PendingInputQuestion, PendingInputRequest } from "../../../shared/types";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Eye, Paperclip, Robot } from "@phosphor-icons/react";
+import { waitingOnYouDescription, type PendingInputOption, type PendingInputQuestion, type PendingInputRequest } from "../../../shared/types";
 import {
   answerState,
   answeredQuestionCount,
@@ -15,11 +15,11 @@ import {
   sendLabel,
 } from "../../../shared/pendingInputAnswers";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { answerLayout, optionFace, ownHeader, questionTabName } from "../../../shared/questionOptions";
 import { AGENT_CARD_LABELS, agentCardForRequest } from "../../../shared/agentCard";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { useChatPaneScope } from "./agentChatApi";
 import {
@@ -27,7 +27,11 @@ import {
   type AskQuestionDraftState,
   type PendingInputSubmittedDraft,
 } from "./closingPendingInputs";
-import { QuestionOptionPreview } from "./questionOptionPreview";
+import { useOptionGlyph } from "./questionOptionGlyph";
+import { OptionPictureView } from "./questionOptionPicture";
+import { QuestionPictureDialog } from "./QuestionPictureDialog";
+import { agentCardColors, PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
+import "./askQuestionCard.css";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../../../shared/adeCloud";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -54,9 +58,9 @@ import { isImeComposing } from "../../lib/imeComposition";
  *    `mouseEnter`, which swapped the preview, which changed the card's height,
  *    which made the virtualizer re-measure and reconcile scroll — so the row
  *    walked out from under the cursor and the click landed on its neighbour.
- *    Nothing here is driven by `:hover`. Previews open on an explicit
- *    disclosure click that neither selects the option nor advances the
- *    question.
+ *    Nothing here is driven by `:hover`. A choice's picture is on the choice
+ *    from the start, or in one place beside a folded list whose size it never
+ *    changes; looking closer is a dialog. None of them moves a row.
  *
  * 3. **Only the option list scrolls.** Header, note row, and footer are pinned
  *    outside the scroll region, so Decline / Next / Send are reachable at any
@@ -70,23 +74,34 @@ import { isImeComposing } from "../../lib/imeComposition";
 /**
  * Fraction of the chat surface the option viewport may claim.
  *
- * The minimum is deliberately large enough for an ordinary three-option
- * question plus one disclosed preview. Nested scrolling should be the long-
- * list fallback, not the default experience for the common case.
+ * The minimum is deliberately large enough for an ordinary question whose
+ * choices have pictures. Nested scrolling should be the long-list fallback,
+ * not the default experience for the common case.
  */
 const OPTIONS_HEIGHT_FRACTION = 0.55;
 const OPTIONS_MIN_HEIGHT = 260;
 const OPTIONS_MAX_HEIGHT = 520;
+/** A folded list is one line a choice: about seven show, and the rest scroll. */
+const LIST_MAX_HEIGHT = 380;
+/** Below this, three pictures no longer fit side by side (`askQuestionCard.css` draws the line in the same place). */
+const NARROW_CARD = 660;
+
+/** "Questions from Claude", "Claude needs your input", "Waiting on your answers.": the card already says it. */
+function saysOnlyThatItAsks(text: string): boolean {
+  const said = text.trim();
+  return /^(questions? from \S+( \S+)?|\S+( \S+)? needs your input)$/i.test(said) || said === waitingOnYouDescription() || said === waitingOnYouDescription(2);
+}
 
 /**
- * Measure the chat surface — the flex column that holds the transcript and the
+ * Measure the chat surface — the shell that holds the transcript and the
  * composer — and derive the option list's budget from it.
  *
- * `[data-chat-appearance-root]` is that column. Its height does not change when
- * the card grows (the transcript simply gets less of it), which is exactly the
+ * `[data-chat-shell-layout]` is that shell. Its height does not change when the
+ * card grows (the transcript simply gets less of it), which is exactly the
  * property that makes it safe to feed back in. Falling back to the window is
- * fine and equally invariant; falling back to the transcript viewport would
- * not be.
+ * fine and equally invariant; the transcript viewport is not, and nor is the
+ * nearest `[data-chat-appearance-root]`: that is the composer's own dock, as
+ * tall as this card.
  */
 function useOptionsMaxHeight(anchor: HTMLElement | null): number {
   const [surfaceHeight, setSurfaceHeight] = useState<number>(() => (
@@ -95,7 +110,7 @@ function useOptionsMaxHeight(anchor: HTMLElement | null): number {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const surface = anchor?.closest<HTMLElement>("[data-chat-appearance-root]") ?? null;
+    const surface = anchor?.closest<HTMLElement>("[data-chat-shell-layout]") ?? null;
     const read = () => {
       const next = surface?.clientHeight || window.innerHeight;
       setSurfaceHeight((prev) => (Math.abs(prev - next) < 2 ? prev : next));
@@ -119,35 +134,110 @@ function useOptionsMaxHeight(anchor: HTMLElement | null): number {
   ));
 }
 
-const ACCENT_TEXT = "text-[color:color-mix(in_srgb,var(--chat-accent)_78%,white_22%)]";
-const HAIRLINE = "border-[color:color-mix(in_srgb,white_6.5%,transparent)]";
+function useIsNarrow(card: HTMLElement | null): boolean {
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    if (!card) return;
+    const read = () => setNarrow(card.clientWidth > 0 && card.clientWidth < NARROW_CARD);
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(read);
+    observer.observe(card);
+    return () => observer.disconnect();
+  }, [card]);
+  return narrow;
+}
 
-function OptionRow({
+/**
+ * What is picked on the cards still open, so leaving a card's page and coming
+ * back keeps it (the Scouts page closes behind you). Words in the shared editor
+ * are the prompt box's own draft. In memory only, never a secret, only the last
+ * few, and gone once the card is answered.
+ */
+const OPEN_ANSWERS_KEPT = 20;
+const openAnswers = new Map<string, AskQuestionDraftState>();
+
+/**
+ * One card of one chat. The provider's ids repeat between chats: every Codex
+ * process counts its own requests from the start. A chat's id is random, so it
+ * names one chat on one computer.
+ */
+function openAnswersKey(chatId: string, request: PendingInputRequest): string {
+  return JSON.stringify([chatId, request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
+}
+
+function keepOpenAnswers(key: string, questions: PendingInputRequest["questions"], state: AskQuestionDraftState): void {
+  const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
+  const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
+  openAnswers.delete(key);
+  openAnswers.set(key, { picksById: open(state.picksById), notesById: open(state.notesById), page: state.page });
+  if (openAnswers.size > OPEN_ANSWERS_KEPT) openAnswers.delete(openAnswers.keys().next().value!);
+}
+
+/**
+ * For a host whose card can go away while its answer is on the way (a CLI's):
+ * keeps what was sent until it arrives, so a card opened again after a failure
+ * still has it.
+ */
+export function keepAnswersUntilSent(chatId: string, request: PendingInputRequest, state: AskQuestionDraftState, sent: Promise<boolean>): void {
+  const key = openAnswersKey(chatId, request);
+  keepOpenAnswers(key, request.questions, state);
+  void sent.then((arrived) => { if (arrived) openAnswers.delete(key); });
+}
+
+/** One answer: its picture when it has one, the real thing it names, its words, and the key that picks it. */
+function AnswerOption({
   index,
   option,
   checked,
   multi,
-  expanded,
   disabled,
+  asker,
   questionId,
+  folded,
+  viewed,
   onToggle,
-  onTogglePreview,
+  onView,
 }: {
   index: number;
-  option: NonNullable<PendingInputQuestion["options"]>[number];
+  option: PendingInputOption;
   checked: boolean;
   multi: boolean;
-  expanded: boolean;
   disabled: boolean;
+  /** Whose pick a recommended answer is. */
+  asker: string | null;
   questionId: string;
+  /** One line in a list: "View" shows its picture. */
+  folded: boolean;
+  /** Its picture is the one beside the list. */
+  viewed: boolean;
   onToggle: () => void;
-  onTogglePreview: () => void;
+  onView: () => void;
 }) {
+  const face = useMemo(() => optionFace(option), [option]);
+  const glyph = useOptionGlyph(face);
+  const pictured = Boolean(option.preview?.trim());
+  const view = pictured ? (
+    <button
+      type="button"
+      className="ade-pq-see"
+      aria-label={`View ${face.label}`}
+      data-testid={`ask-question-picture-${questionId}-${option.value}`}
+      onClick={onView}
+    >
+      <Eye size={13} weight={viewed ? "fill" : "bold"} aria-hidden />
+      View
+    </button>
+  ) : null;
   return (
     <div
       data-ask-question-option-row=""
-      className={cn("border-t first:border-t-0", HAIRLINE)}
+      className="ade-pq-option"
+      data-checked={checked || undefined}
+      data-pictured={pictured || undefined}
+      data-viewed={viewed || undefined}
     >
+      {pictured && !folded ? <span className="ade-pq-picture"><OptionPictureView option={option} />{view}</span> : null}
       <button
         type="button"
         role={multi ? "checkbox" : "radio"}
@@ -155,105 +245,80 @@ function OptionRow({
         disabled={disabled}
         data-testid={`ask-question-option-${questionId}-${option.value}`}
         onClick={onToggle}
-        className={cn(
-          "grid w-full grid-cols-[26px_minmax(0,1fr)_auto] items-baseline gap-2.5 px-3.5 py-2.5 text-left transition-colors",
-          "hover:bg-fg/[0.028] focus-visible:outline focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-[color:color-mix(in_srgb,var(--chat-accent)_55%,transparent)]",
-          "disabled:pointer-events-none disabled:opacity-45",
-          checked ? "bg-fg/[0.038]" : null,
-        )}
+        className="ade-pq-option-main"
       >
-        <span
-          className={cn(
-            "text-right font-mono text-[length:calc(var(--chat-font-size)*11/14)] font-semibold",
-            checked ? "text-fg/62" : "text-fg/58",
-          )}
-        >
-          {index + 1}
-        </span>
-        <span className="min-w-0">
-          <span
-            className={cn(
-              "block font-mono text-[length:calc(var(--chat-font-size)*12/14)] font-bold uppercase leading-[1.35] tracking-[0.055em]",
-              checked ? "text-fg/92" : "text-fg/62",
-            )}
-          >
-            {option.label}
+        {glyph}
+        <span className="ade-pq-words">
+          <span className="ade-pq-label">
+            <b>{face.label}</b>
+            {face.colorCode ? <span className="ade-pq-code">{face.colorCode}</span> : null}
+            {option.recommended ? <span className="ade-pq-best">{asker ? `${asker}’s pick` : "Recommended"}</span> : null}
           </span>
-          {option.description ? (
-            <span className="mt-0.5 line-clamp-2 block text-[length:calc(var(--chat-font-size)*12/14)] leading-[1.5] text-fg/62">
-              {option.description}
-            </span>
-          ) : null}
-        </span>
-        <span className="flex items-center gap-2">
-          {option.recommended && !checked ? (
-            <span className="whitespace-nowrap text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/62">
-              Recommended
-            </span>
-          ) : null}
-          {checked ? (
-            <Check size={12} weight="bold" className="text-[color:var(--chat-accent)]" />
-          ) : null}
+          {option.description ? <span className="ade-pq-about">{option.description}</span> : null}
+          <span className="ade-pq-key" aria-hidden>{checked ? <Check size={13} weight="bold" /> : index < 9 ? index + 1 : null}</span>
         </span>
       </button>
-      {option.preview ? (
-        <div className="-mt-1.5 pb-1.5 pl-[50px] pr-3.5">
-          <button
-            type="button"
-            aria-expanded={expanded}
-            disabled={disabled}
-            data-testid={`ask-question-preview-toggle-${questionId}-${option.value}`}
-            /* Neither selects nor advances. Preview visibility is a deliberate
-               click on its own control, never a hover side-effect — that is
-               half the fix for the row running away from the cursor. */
-            onClick={(event) => {
-              event.stopPropagation();
-              onTogglePreview();
-            }}
-            className="rounded px-1.5 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.12em] text-fg/58 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-45"
-          >
-            {expanded ? "▾ hide preview" : "▸ preview"}
-          </button>
-        </div>
-      ) : null}
-      {expanded && option.preview ? (
-        <div
-          data-testid={`ask-question-preview-${questionId}-${option.value}`}
-          /* Explicit disclosure may grow the option region up to its cap.
-             Hover and focus never open this panel, so that deliberate growth
-             cannot recreate the old runaway-row interaction. */
-          className={cn("mb-3 ml-[50px] mr-3.5 max-h-[168px] overflow-auto rounded-lg border bg-black/[0.28] px-3 py-2.5", HAIRLINE)}
-        >
-          <QuestionOptionPreview preview={option.preview} previewFormat={option.previewFormat} />
-        </div>
-      ) : null}
+      {folded ? view : null}
     </div>
   );
 }
 
+/** Beside a folded list: the one choice being looked at, in a place that keeps its size. */
+function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
+  option: PendingInputOption;
+  paneRef: Ref<HTMLElement>;
+  /** Every key pressed in the preview, or in a menu one of its links opened. */
+  onKeyDown: (event: KeyboardEvent) => void;
+  onLookCloser: () => void;
+}) {
+  const label = optionFace(option).label;
+  return (
+    <section ref={paneRef} className="ade-pq-view" aria-label={`Preview of ${label}`} data-testid="ask-question-view">
+      <header>
+        <div>
+          <b>{label}</b>
+          {option.description ? <p>{option.description}</p> : null}
+        </div>
+        <button type="button" className="ade-pc-icon" title="Look closer" aria-label={`Look closer at ${label}`} data-testid="ask-question-view-larger" onClick={onLookCloser}>
+          <ArrowsOutSimple size={13} weight="bold" aria-hidden />
+        </button>
+      </header>
+      <div key={option.value} className="ade-pq-view-body" onKeyDown={onKeyDown}>
+        <OptionPictureView option={option} large />
+      </div>
+    </section>
+  );
+}
+
 export function AskQuestionComposer({
+  chatId,
   request,
   responding = false,
   error = null,
+  answerFailed = false,
   restoredDraft = null,
-  onSubmit,
-  onDecline,
+  onSubmit: sendAnswers,
+  onDecline: declineCard,
   renderAnswerEditor,
   answerValue,
   onAnswerValueChange,
   onAttachFiles,
-  onDismiss,
+  onDismiss: dismissCard,
   attachDisabled = false,
   attachBlockedReason,
   onFocusLost,
   chatProvider,
 }: {
+  /** The chat (or CLI session) that asks. Without one, what is picked is not kept for later. */
+  chatId: string | null;
   request: PendingInputRequest;
   /** The chat's provider: the asker's logo when the card's source is DAEX's own tools. */
   chatProvider?: string | null;
   responding?: boolean;
   /** Inline retry error when a previous submission (or optimistic close) failed. */
   error?: string | null;
+  /** The last answer did not arrive, and its error shows elsewhere than on this card. */
+  answerFailed?: boolean;
   /** Previously submitted draft to pre-fill when an optimistic close fails and reopens the card. */
   restoredDraft?: PendingInputSubmittedDraft | null;
   /** Answering disables or removes the focused control; this returns focus to the composer. */
@@ -308,19 +373,50 @@ export function AskQuestionComposer({
   const questions = request.questions;
   const scoutLook = useCtoLook();
   const scoutName = useChatPaneScope()?.scoutName;
+  const askerFamily = cardAskerFamily(request.source, chatProvider);
+  const asker = usePromptCardAsker(askerFamily);
+  const openKey = chatId ? openAnswersKey(chatId, request) : null;
+  const [leftOpen] = useState(() => (openKey ? openAnswers.get(openKey) : undefined));
+  const closedKeyRef = useRef<string | null>(null);
+  const forgetPicks = useCallback(() => {
+    closedKeyRef.current = openKey;
+    if (openKey) openAnswers.delete(openKey);
+  }, [openKey]);
+  const onSubmit = useCallback<typeof sendAnswers>((answers, draftState) => {
+    forgetPicks();
+    sendAnswers(answers, draftState);
+  }, [forgetPicks, sendAnswers]);
+  const onDecline = useCallback(() => {
+    forgetPicks();
+    declineCard();
+  }, [declineCard, forgetPicks]);
+  const onDismiss = dismissCard ? () => {
+    forgetPicks();
+    dismissCard();
+  } : null;
   const initialHydrated = useMemo(
-    () => hydrateAskQuestionDraft(request, restoredDraft),
-    [request, restoredDraft],
+    () => hydrateAskQuestionDraft(request, restoredDraft ?? (leftOpen && { askQuestionState: leftOpen })),
+    [leftOpen, request, restoredDraft],
   );
   const [page, setPage] = useState(() => initialHydrated.initialPage);
   const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
-  const [openPreview, setOpenPreview] = useState<string | null>(null);
-  const [comparing, setComparing] = useState(false);
+  useEffect(() => {
+    // An answer that failed leaves the card open, with its picks.
+    if (error || answerFailed) closedKeyRef.current = null;
+    if (!openKey || closedKeyRef.current === openKey) return;
+    if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
+    keepOpenAnswers(openKey, questions, { picksById, notesById, page });
+  }, [answerFailed, error, notesById, openKey, page, picksById, questions]);
+  const [closerValue, setCloserValue] = useState<string | null>(null);
+  const [viewedValue, setViewedValue] = useState<string | null>(null);
+  const viewRef = useRef<HTMLElement | null>(null);
+  const previewKeyRef = useRef<Event | null>(null);
   const [folded, setFolded] = useState(false);
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
 
   const optionsMaxHeight = useOptionsMaxHeight(rootNode);
+  const narrow = useIsNarrow(rootNode);
 
   const safePage = Math.min(Math.max(page, 0), Math.max(questions.length - 1, 0));
   const question = questions[safePage];
@@ -389,14 +485,15 @@ export function AskQuestionComposer({
     : null;
 
   const answered = answeredQuestionCount(questions, picksById, effectiveNotes);
-  const canProceed = answerState(picks, note) !== "EMPTY";
-  const canSend = questions.length > 1 ? answered === questions.length : canProceed;
+  const hasAnswer = answerState(picks, note) !== "EMPTY";
+  const canSend = questions.length > 1 ? answered === questions.length : hasAnswer;
   const loneTypedReply = isLoneTypedReply({ picks, note, totalAnswered: answered, totalQuestions: questions.length });
 
   /* Select MARKS. It never advances — the note field is right below it, and
      yanking the card away mid-thought is the behaviour being deleted. */
   const toggle = useCallback((value: string) => {
     if (!question) return;
+    setViewedValue(value);
     setPicks((prev) => {
       const current = ownQuestionValue(prev, question.id) ?? [];
       if (question.multiSelect) {
@@ -433,8 +530,9 @@ export function AskQuestionComposer({
      would carry one answer across every page of a multi-question request. */
   const goToPage = useCallback((index: number) => {
     const target = Math.min(Math.max(index, 0), Math.max(questions.length - 1, 0));
-    setOpenPreview(null);
     if (target === safePage) return;
+    setCloserValue(null);
+    setViewedValue(null);
     if (question && richAnswerActive) {
       setNotes((prev) => ({ ...prev, [question.id]: answerValue ?? "" }));
     }
@@ -450,13 +548,25 @@ export function AskQuestionComposer({
     setPage(target);
   }, [answerValue, isRichQuestion, notesById, onAnswerValueChange, question, questions, richAnswerActive, safePage]);
 
+  const tabsRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    tabsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [safePage, folded]);
+
+  /* Moving on needs no answer: every question can be come back to. Sending does. */
+  const skippedPage = isLast && !canSend
+    ? questions.findIndex((entry, index) => index !== safePage && !isQuestionAnswered(
+      ownQuestionValue(picksById, entry.id) ?? [],
+      ownQuestionValue(effectiveNotes, entry.id) ?? "",
+    ))
+    : -1;
+  const canAdvance = !isLast || canSend || skippedPage >= 0;
   const advance = useCallback(() => {
-    if (!isLast) {
-      goToPage(safePage + 1);
-      return;
-    }
-    if (canSend) submit();
-  }, [canSend, goToPage, isLast, safePage, submit]);
+    if (!isLast) goToPage(safePage + 1);
+    else if (canSend) submit();
+    // At the end with a question skipped: back to it, instead of a dead button.
+    else if (skippedPage >= 0) goToPage(skippedPage);
+  }, [canSend, goToPage, isLast, safePage, skippedPage, submit]);
 
   /* Whether the list has more below the fold, and how many rows fall fully
      under it. Measured, not guessed, so a short list gets no false affordance —
@@ -491,10 +601,6 @@ export function AskQuestionComposer({
     };
   }, [optionsNode, options, question?.id]);
 
-  const previewable = options.filter((option) => option.preview);
-  const canCompare = previewable.length >= 2;
-  const comparePair = comparing ? previewable.slice(0, 2) : [];
-
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (responding) return;
     const target = event.target as HTMLElement | null;
@@ -513,6 +619,15 @@ export function AskQuestionComposer({
       || tagName === "textarea"
       || target?.isContentEditable === true
       || Boolean(target?.closest?.("[contenteditable='true']"));
+    // The preview's links, tables and link menus keep their own keys: Enter there
+    // opens a file, it never sends, and Escape only leaves. The numbers still pick.
+    if (previewKeyRef.current === event.nativeEvent && !/^[1-9]$/.test(event.key)) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.currentTarget.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       // The first Escape in an answer field only leaves the field, focusing
@@ -545,20 +660,19 @@ export function AskQuestionComposer({
     // sends two `chat.respondToInput` for one itemId (Codex answers the second
     // with "That request is no longer active"; OpenCode throws).
     if (event.key === "Enter" && !event.shiftKey && !inField) {
+      // A focused button keeps its own Enter: "Not now" must never send. On an
+      // answer, or on the tab already open, Enter moves on.
+      const button = target?.closest("button");
+      if (button && !button.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
       event.preventDefault();
-      if (isLast ? canSend : canProceed) advance();
+      if (canAdvance) advance();
     }
   };
 
   if (!question) return null;
 
-  // The agent card frame's header (agentCard's `answer` body): who asks (the
-  // provider's logo and name, then the subagent and the MCP server), then
-  // what they ask. A scout's own card wears its face and name, not the app's.
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerMark = scoutName
-    ? <CtoAvatar look={scoutLook} state="idle" size={22} />
-    : <ProviderLogo family={askerFamily} size={10} />;
+  // Who asks: a scout by its face and name, else the provider's logo and name,
+  // then the subagent and the MCP server the ask came through.
   const answerCard = agentCardForRequest(request, chatProvider);
   // An older host's MCP form names its server only in its metadata.
   const metadataServer = request.providerMetadata?.mcpElicitation === true && typeof request.providerMetadata.serverName === "string"
@@ -570,9 +684,34 @@ export function AskQuestionComposer({
   ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name))
     // An ACP agent's form names the agent as its server: one name, said once.
     .filter((entry) => entry.name.toLowerCase() !== providerDisplayName(askerFamily).toLowerCase());
+  const verb = request.blocking === false ? "has a question" : "asks";
+  const agentName = scoutName ?? (askerFamily ? asker.name : null);
   const askerLabel = scoutName
-    ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
+    ? `${scoutName} ${verb}`
     : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });
+  // The card's own headline ("Linear needs some details"), when it says more than who asks.
+  const headline = !scoutName && answerCard?.headline && answerCard.headline !== question.question && !saysOnlyThatItAsks(answerCard.headline)
+    ? answerCard.headline
+    : null;
+  // The request's own words, when they add something the questions do not already say.
+  const description = request.description?.trim();
+  const about = description && !saysOnlyThatItAsks(description) && !questions.some((entry) => entry.question.trim() === description)
+    ? description
+    : null;
+  const alwaysAllowedLink = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
+    <button
+      type="button"
+      data-testid="ask-question-cloud-always-allowed-link"
+      onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
+      className="ade-pc-btn ade-pc-push"
+      data-kind="quiet"
+    >
+      Always allowed
+    </button>
+  ) : null;
+
+  // An agent's card wears its color and its own sky; a scout's keeps DAEX's.
+  const agentColors = scoutName || !askerFamily ? undefined : agentCardColors(askerFamily);
 
   /* FOLDED. The gate is still open and still blocking — it has just collapsed
      to one line so the transcript gets the screen back. Deliberately NOT a
@@ -580,492 +719,394 @@ export function AskQuestionComposer({
   if (folded) {
     const { label, text } = foldedSummary(question, safePage);
     return (
-      <div data-testid="ask-question-composer-folded" className="px-1 py-0.5">
-        <button
-          type="button"
-          onClick={() => setFolded(false)}
-          className="grid w-full grid-cols-[17px_minmax(0,1fr)_auto_auto] items-center gap-2.5 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-fg/[0.03]"
-        >
-          <span className={cn("inline-flex h-[17px] w-[17px] items-center justify-center rounded-full", !scoutName && "bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)]")}>
-            {askerMark}
-          </span>
-          <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/62">
-            <b className="font-medium text-fg/90">{label}</b> — {text}
-          </span>
-          <span
-            className={cn(
-              "whitespace-nowrap rounded-full border px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] font-medium",
-              "border-[color:color-mix(in_srgb,var(--chat-accent)_32%,transparent)]",
-              ACCENT_TEXT,
-            )}
-          >
-            {questions.length > 1 ? `${answered}/${questions.length}` : "Answer"}
-          </span>
-          <CaretUp size={11} weight="bold" className="text-fg/26" />
+      <div className="ade-pc ade-pq-fold" data-agent={agentColors ? "" : undefined} style={agentColors} data-testid="ask-question-composer-folded">
+        <button type="button" onClick={() => setFolded(false)} className="ade-pq-folded">
+          <span className="ade-pc-face" aria-hidden>{asker.face}</span>
+          <span className="ade-pq-folded-text"><b>{label}</b> {text}</span>
+          <PromptCardChip>{questions.length > 1 ? `${answered} of ${questions.length}` : "Answer"}</PromptCardChip>
+          <CaretUp size={12} weight="bold" aria-hidden />
         </button>
+        <PromptCardStop />
       </div>
     );
   }
 
-  return (
+  const placeholder = notePlaceholder({ hasOptions: options.length > 0, picks, example: question.placeholder });
+  const header = ownHeader(question);
+  const layout = answerLayout(options, narrow);
+  const pictured = options.filter((option) => option.preview?.trim());
+  const viewed = layout !== "list" ? null
+    : pictured.find((option) => option.value === viewedValue)
+      ?? pictured.find((option) => picks.includes(option.value))
+      ?? pictured.find((option) => option.recommended)
+      ?? pictured[0]!;
+  // Short replies share a line with the text field: a yes or no is one row, not a form.
+  const answersInFoot = layout === "bubbles";
+
+  const list = options.length > 0 ? (
     <div
-      ref={setRootNode}
-      role="group"
-      aria-label={askerLabel}
-      data-testid="ask-question-composer"
-      onKeyDown={onKeyDown}
-      /* The footer advertises "1-9 pick · ↵ send · esc decline", but the
-         handler is on THIS element: unless focus was already inside the card,
-         every one of those keystrokes went to whatever had focus instead —
-         usually the chat composer. A click anywhere on the card that is not
-         itself a control arms the shortcuts, which is the gesture a user
-         reaching for "1" has already made. Focus is never taken on its own:
-         stealing it from a composer mid-sentence would be the worse bug. */
-      tabIndex={-1}
-      onMouseDown={(event) => {
-        const target = event.target as HTMLElement | null;
-        if (!target) return;
-        if (target.closest("button, a, input, textarea, select, [contenteditable='true']")) return;
-        event.currentTarget.focus({ preventScroll: true });
-      }}
-      /* The one structural use of accent: a hairline top edge saying "you are
-         in answer mode". Not a glow, not a fill. */
-      className="border-t-[1.5px] border-[color:color-mix(in_srgb,var(--chat-accent)_30%,transparent)] outline-none"
+      data-testid={`ask-question-options-viewport-${question.id}`}
+      className="ade-pq-viewport"
+      style={{ maxHeight: layout === "list" ? Math.min(optionsMaxHeight, LIST_MAX_HEIGHT) : optionsMaxHeight }}
     >
-      <div className="flex items-center gap-2.5 px-3.5 pt-3">
-        <span className={cn("inline-flex flex-none items-center justify-center rounded-full", scoutName ? "h-[22px] w-[22px]" : "h-[17px] w-[17px] bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)]")}>
-          {askerMark}
-        </span>
-        {scoutName ? (
-          <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/75">
-            {askerLabel}
-          </span>
-        ) : (
-          <span className="flex min-w-0 flex-col gap-0.5" data-testid="ask-question-asker">
-            <span className="flex min-w-0 items-center gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/62">
-              <span className="flex-none">{providerDisplayName(askerFamily)}</span>
-              {via.map(({ role, name }) => (
-                <span key={role} className="min-w-0 truncate rounded-[5px] bg-black/25 px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*10.5/14)]">
-                  {name}
-                </span>
-              ))}
-            </span>
-            <span className="min-w-0 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium text-fg/80">
-              {askerLabel}
-            </span>
-          </span>
-        )}
-        <span className="flex-1" />
-        {questions.length > 1 ? (
-          <span role="tablist" aria-label="Questions" className="flex items-center gap-1.5">
-            {questions.map((entry, index) => {
-              const entryAnswered = isQuestionAnswered(
-                ownQuestionValue(picksById, entry.id) ?? [],
-                ownQuestionValue(effectiveNotes, entry.id) ?? "",
-              );
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={index === safePage}
-                  aria-label={`Question ${index + 1}: ${entry.header ?? entry.question}`}
-                  title={entry.header ?? entry.question}
-                  data-testid={`ask-question-dot-${entry.id}`}
-                  onClick={() => goToPage(index)}
-                  className={cn(
-                    "h-[5px] w-[5px] rounded-full transition-transform hover:scale-[1.35]",
-                    index === safePage
-                      ? "bg-[color:var(--chat-accent)]"
-                      : entryAnswered
-                        ? "bg-emerald-300"
-                        : "bg-fg/26",
-                  )}
-                />
-              );
-            })}
-          </span>
+      {/* Only this region scrolls. The answer field and the buttons stay pinned below it. */}
+      <div
+        ref={attachOptions}
+        role={question.multiSelect ? "group" : "radiogroup"}
+        aria-label={question.question}
+        data-testid={`ask-question-options-${question.id}`}
+        data-layout={layout}
+        data-count={options.length > 6 ? "many" : options.length}
+        className="ade-pq-options"
+      >
+        {options.map((option, index) => (
+          <AnswerOption
+            key={option.value}
+            index={index}
+            option={option}
+            questionId={question.id}
+            asker={agentName}
+            multi={question.multiSelect === true}
+            checked={picks.includes(option.value)}
+            disabled={responding}
+            folded={layout === "list"}
+            viewed={!narrow && option === viewed}
+            onToggle={() => toggle(option.value)}
+            onView={() => {
+              setViewedValue(option.value);
+              // Beside the list where the card is wide enough to draw it there, else up close.
+              if (!viewRef.current?.offsetParent) setCloserValue(option.value);
+            }}
+          />
+        ))}
+      </div>
+      {hiddenBelow > 0 ? (
+        <button
+          type="button"
+          data-testid="ask-question-more-options"
+          onClick={() => optionsRef.current?.scrollBy({
+            top: optionsRef.current.clientHeight - 40,
+            behavior: "smooth",
+          })}
+          className="ade-pq-more"
+        >
+          <CaretDown size={11} weight="bold" aria-hidden />
+          {hiddenBelow} more {hiddenBelow === 1 ? "option" : "options"}
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+  const answers = viewed ? (
+    <div className="ade-pq-split">
+      {list}
+      <ViewedOption option={viewed} paneRef={viewRef} onKeyDown={(event) => { previewKeyRef.current = event.nativeEvent; }} onLookCloser={() => setCloserValue(viewed.value)} />
+    </div>
+  ) : list;
+
+  return (
+    <>
+      <PromptCard
+        testId="ask-question-composer"
+        label={askerLabel}
+        asker={asker}
+        verb={verb}
+        question={question.question}
+        className="ade-pq"
+        rootProps={agentColors ? { "data-agent": "", style: agentColors } : undefined}
+        banner={scoutName
+          ? <CtoAvatar look={scoutLook} state={hasAnswer ? "happy" : "idle"} size={54} />
+          : <span className="ade-pc-agent">{askerFamily ? <ProviderLogo family={askerFamily} size={38} /> : <Robot size={24} weight="duotone" />}</span>}
+        sky="70% 62%"
+        rootRef={setRootNode}
+        onKeyDown={onKeyDown}
+        /* The number keys only reach this card while focus is inside it: unless
+           it was already, every keystroke went to whatever had focus instead —
+           usually the chat composer. A click anywhere on the card that is not
+           itself a control arms the shortcuts, which is the gesture a user
+           reaching for "1" has already made. Focus is never taken on its own:
+           stealing it from a composer mid-sentence would be the worse bug. */
+        onMouseDown={(event) => {
+          const target = event.target as HTMLElement | null;
+          if (!target) return;
+          if (target.closest("button, a, input, textarea, select, [contenteditable='true']")) return;
+          event.currentTarget.focus({ preventScroll: true });
+        }}
+        lead={
+          <>
+            {via.map(({ role, name }) => <PromptCardChip key={role} title={name}>{name}</PromptCardChip>)}
+            {questions.length > 1 ? (
+              <span ref={tabsRef} role="tablist" aria-label="Questions" className="ade-pq-tabs" data-many={questions.length > 5 || undefined}>
+                {questions.map((entry, index) => {
+                  const entryPicks = ownQuestionValue(picksById, entry.id) ?? [];
+                  const entryNote = ownQuestionValue(effectiveNotes, entry.id) ?? "";
+                  const done = isQuestionAnswered(entryPicks, entryNote);
+                  const name = questionTabName(entry, index, optionsForQuestion(request, entry, index), entryPicks, entry.isSecret ? "" : entryNote);
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={index === safePage}
+                      aria-label={`Question ${index + 1} of ${questions.length}: ${ownHeader(entry) ?? entry.question}${done ? ", answered" : ""}`}
+                      title={entry.question}
+                      data-testid={`ask-question-dot-${entry.id}`}
+                      data-answered={done || undefined}
+                      onClick={() => goToPage(index)}
+                    >
+                      {done ? <Check size={11} weight="bold" aria-hidden /> : <span className="ade-pq-tab-number">{index + 1}</span>}
+                      <span className="ade-pq-tab-name">{name}</span>
+                    </button>
+                  );
+                })}
+              </span>
+            ) : header && !(answerButtons && scoutName) ? <PromptCardChip title={header}>{header}</PromptCardChip> : null}
+            {question.multiSelect ? <PromptCardChip>Pick any</PromptCardChip> : null}
+          </>
+        }
+        buttons={
+          <button
+            type="button"
+            title="Minimize. The question stays open while you scroll the chat."
+            aria-label="Minimize question"
+            data-testid="ask-question-minimize"
+            onClick={() => setFolded(true)}
+            className="ade-pc-icon"
+          >
+            <CaretDown size={14} weight="bold" aria-hidden />
+          </button>
+        }
+        onClose={onDismiss ?? onDecline}
+        closeLabel={onDismiss ? "Dismiss without answering" : `${AGENT_CARD_LABELS.notNow} (Esc)`}
+        closeDisabled={responding}
+        closeTestId={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
+      >
+        {headline ? <PromptCardFact>{headline}</PromptCardFact> : null}
+        {about ? <PromptCardFact>{about}</PromptCardFact> : null}
+        {/* Pre-line: an impact may list its items one per line (the lanes whose work isn't on GitHub). */}
+        {question.impact ? <div className="ade-pq-impact"><PromptCardFact testId="ask-question-impact">{question.impact}</PromptCardFact></div> : null}
+        {question.defaultAssumption ? (
+          <PromptCardFact testId="ask-question-default-assumption"><b>Default</b> {question.defaultAssumption}</PromptCardFact>
         ) : null}
-        <button
-          type="button"
-          title="Minimize — keeps the question open so you can scroll the chat"
-          aria-label="Minimize question"
-          data-testid="ask-question-minimize"
-          onClick={() => setFolded(true)}
-          className="rounded px-1 py-0.5 text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80"
-        >
-          <CaretDown size={13} weight="bold" />
-        </button>
-        <button
-          type="button"
-          title={onDismiss ? "Dismiss without answering" : `${AGENT_CARD_LABELS.notNow} (Esc)`}
-          aria-label={onDismiss ? "Dismiss question" : AGENT_CARD_LABELS.notNow}
-          disabled={responding}
-          data-testid={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
-          onClick={onDismiss ?? onDecline}
-          className="rounded px-1 py-0.5 text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-40"
-        >
-          <X size={13} weight="bold" />
-        </button>
-      </div>
 
-      {question.header && !(answerButtons && scoutName) ? (
-        <div className="px-3.5 pt-3 font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.17em] text-fg/62">
-          {question.header}
-        </div>
-      ) : null}
-      <div className="px-3.5 pb-3 pt-1.5 text-[length:calc(var(--chat-font-size)*15/14)] font-semibold leading-[1.42] tracking-[-0.008em] text-fg/92">
-        {question.question}
-      </div>
-      {/* The request-level description renders only when it adds something the
-          question text does not already say. */}
-      {request.description && !questions.some((entry) => entry.question.trim() === request.description?.trim()) ? (
-        <div className="-mt-1.5 px-3.5 pb-3 text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.55] text-fg/62">
-          {request.description}
-        </div>
-      ) : null}
-      {question.impact ? (
-        /* Pre-line: an impact may list its items one per line (the lanes whose work isn't on GitHub). */
-        <div data-testid="ask-question-impact" className="-mt-1.5 whitespace-pre-line px-3.5 pb-2.5 text-[length:calc(var(--chat-font-size)*11.5/14)] leading-relaxed text-fg/55">
-          {question.impact}
-        </div>
-      ) : null}
-      {question.defaultAssumption ? (
-        <div data-testid="ask-question-default-assumption" className="-mt-1 px-3.5 pb-2.5 text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/62">
-          Default: {question.defaultAssumption}
-        </div>
-      ) : null}
-      {question.multiSelect ? (
-        <div className={cn("mx-3.5 mb-2.5 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] font-medium text-fg/62", HAIRLINE)}>
-          <ListChecks size={10} weight="bold" /> Pick all that apply
-        </div>
-      ) : null}
-
-      {answerButtons ? (
-        <>
-          {error ? (
-            <div className="px-3.5 pb-2.5" data-testid="ask-question-error">
-              <Banner
-                layout="inline"
-                model={{
-                  id: "ask-question-submit-error",
-                  tone: "error",
-                  title: "Couldn’t send your answer",
-                  error,
-                  actions: restoredDraft?.answers
-                    ? [{
-                        label: "Retry",
-                        onClick: () => onSubmit(restoredDraft.answers!, restoredDraft.askQuestionState ?? undefined),
-                        disabled: responding,
-                      }]
-                    : [],
-                }}
-              />
+        {answerButtons ? (
+          <>
+            {error ? (
+              <div data-testid="ask-question-error">
+                <Banner
+                  layout="inline"
+                  model={{
+                    id: "ask-question-submit-error",
+                    tone: "error",
+                    title: "Couldn’t send your answer",
+                    error,
+                    actions: restoredDraft?.answers
+                      ? [{
+                          label: "Retry",
+                          onClick: () => onSubmit(restoredDraft.answers!, restoredDraft.askQuestionState ?? undefined),
+                          disabled: responding,
+                        }]
+                      : [],
+                  }}
+                />
+              </div>
+            ) : null}
+            <div className="ade-pc-actions">
+              {[...answerButtons].sort((a, b) => Number(a.value === "deny") - Number(b.value === "deny")).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  disabled={responding}
+                  data-testid={`ask-question-answer-${option.value}`}
+                  className="ade-pc-btn"
+                  data-kind={option.value === "deny" ? undefined : "primary"}
+                  onClick={() => onSubmit(buildAnswers(questions, { [question.id]: [option.value] }, {}), {
+                    picksById: { [question.id]: [option.value] },
+                    notesById: {},
+                    page: safePage,
+                  })}
+                >
+                  {option.label}
+                </button>
+              ))}
+              {alwaysAllowedLink}
             </div>
-          ) : null}
-          <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
-          {request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
-            <button
-              type="button"
-              data-testid="ask-question-cloud-limits-link"
-              onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
-              className="text-[length:calc(var(--chat-font-size)*11.5/14)] font-medium text-fg/62 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
-            >
-              What agents may do
-            </button>
-          ) : <span />}
-          <div className="flex justify-end gap-2">
-          {[...answerButtons].sort((a, b) => Number(b.value === "deny") - Number(a.value === "deny")).map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              disabled={responding}
-              data-testid={`ask-question-answer-${option.value}`}
-              onClick={() => onSubmit(buildAnswers(questions, { [question.id]: [option.value] }, {}), {
-                picksById: { [question.id]: [option.value] },
-                notesById: {},
-                page: safePage,
-              })}
-              className={cn(
-                "rounded-lg px-3.5 py-1.5 text-[length:calc(var(--chat-font-size)*12.5/14)] font-medium transition-colors disabled:pointer-events-none disabled:opacity-40",
-                option.value === "deny"
-                  ? "text-fg/70 hover:bg-fg/[0.06] hover:text-fg/90"
-                  : "bg-[color:color-mix(in_srgb,var(--chat-accent)_92%,black_8%)] text-black hover:bg-[color:var(--chat-accent)]",
-              )}
-            >
-              {option.label}
-            </button>
-          ))}
-          </div>
-          </div>
-        </>
-      ) : (
-        <>
-          <div className={cn("border-t", HAIRLINE)}>
-            <div
-              data-testid={`ask-question-options-viewport-${question.id}`}
-              className="flex flex-col overflow-hidden"
-              /* Natural height avoids a blank reserved preview well. Explicitly
-                 opened previews may grow this region once, up to the invariant
-                 surface-derived cap; genuinely long content scrolls inside it. */
-              style={{ maxHeight: optionsMaxHeight }}
-            >
-              {/* Only this region scrolls. Note row and footer stay pinned below it. */}
-              <div
-                ref={attachOptions}
-                role={question.multiSelect ? "group" : "radiogroup"}
-                aria-label={question.question}
-                data-testid={`ask-question-options-${question.id}`}
-                className="min-h-0 flex-auto overflow-y-auto overscroll-contain"
-              >
-                {options.map((option, index) => (
-                  <OptionRow
-                    key={option.value}
-                    index={index}
-                    option={option}
-                    questionId={question.id}
-                    multi={question.multiSelect === true}
-                    checked={picks.includes(option.value)}
-                    expanded={openPreview === option.value && !comparing}
-                    disabled={responding}
-                    onToggle={() => toggle(option.value)}
-                    onTogglePreview={() => setOpenPreview((prev) => (prev === option.value ? null : option.value))}
-                  />
-                ))}
-                {comparing && comparePair.length === 2 ? (
-                  <div
-                    data-testid="ask-question-compare"
-                    className={cn("m-3 ml-[50px] grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-[color:color-mix(in_srgb,white_6.5%,transparent)]", HAIRLINE)}
-                  >
-                    {comparePair.map((option) => (
-                      <div key={option.value} className="min-w-0 bg-black/[0.28]">
-                        <div className={cn("truncate border-b px-2.5 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.13em] text-fg/58", HAIRLINE)}>
-                          {option.label}
-                        </div>
-                        <div className="max-h-[140px] overflow-auto px-2.5 py-2">
-                          <QuestionOptionPreview preview={option.preview ?? ""} previewFormat={option.previewFormat} />
-                        </div>
+          </>
+        ) : (
+          <>
+            {answersInFoot ? null : answers}
+
+            {error ? (
+              <div data-testid="ask-question-error">
+                <Banner
+                  layout="inline"
+                  model={{
+                    id: "ask-question-submit-error",
+                    tone: "error",
+                    title: "Couldn’t send your answer",
+                    error,
+                    actions: loneTypedReply
+                      ? [{ label: "Retry", onClick: submitLoneReply, disabled: responding }]
+                      : canSend
+                        ? [{ label: "Retry", onClick: submit, disabled: responding }]
+                        : [],
+                  }}
+                />
+              </div>
+            ) : null}
+
+            <div className="ade-pq-foot" data-open={options.length === 0 && !question.isSecret ? "" : undefined}>
+              {answersInFoot ? answers : null}
+              <div className="ade-pq-reply" data-paged={questions.length > 1 || undefined}>
+                {question.allowsFreeform !== false ? (
+                  <div className="ade-pq-field">
+                    {richAnswerActive ? (
+                      /* The composer's editor, not a copy of it. Everything the main
+                         prompt box can do — @-mentions, PR chips, smart links, pasted
+                         images, dropped files — works here because it is literally the
+                         same editor, re-homed for as long as the question blocks. */
+                      <div data-testid={`ask-question-rich-answer-${question.id}`} className="ade-pq-editor">
+                        {renderAnswerEditor!({
+                          placeholder,
+                          onSubmitAnswer: () => {
+                            if (responding) return;
+                            if (canAdvance) advance();
+                          },
+                        })}
                       </div>
-                    ))}
+                    ) : question.isSecret ? (
+                      <input
+                        type="password"
+                        value={note}
+                        disabled={responding}
+                        data-testid={`ask-question-note-${question.id}`}
+                        /* The field has two jobs and the placeholder says which one is
+                           live: an ANSWER when nothing is picked, a QUALIFIER once
+                           something is. No disabled state, no mode switch. */
+                        placeholder={placeholder}
+                        onChange={(event) => setNotes((prev) => ({ ...prev, [question.id]: event.target.value }))}
+                        onKeyDown={(event) => {
+                          if (isImeComposing(event)) return;
+                          if (event.key !== "Enter") return;
+                          event.preventDefault();
+                          if (canAdvance) advance();
+                        }}
+                      />
+                    ) : (
+                      /* A textarea, not an input: an answer is regularly a paragraph, a
+                         pasted stack trace, or a short list, and a single-line field
+                         silently swallowed every newline. Enter still sends, so the
+                         common one-line answer is unchanged; Shift+Enter adds a line. */
+                      <textarea
+                        // Keyed per question: without it the inline height set while
+                        // answering question N carries into question N+1, and a note
+                        // restored by navigating back renders at one row until edited.
+                        key={`note-${question.id}`}
+                        ref={(node) => {
+                          if (!node) return;
+                          node.style.height = "auto";
+                          node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+                        }}
+                        rows={1}
+                        value={note}
+                        disabled={responding}
+                        data-testid={`ask-question-note-${question.id}`}
+                        placeholder={placeholder}
+                        onChange={(event) => {
+                          setNotes((prev) => ({ ...prev, [question.id]: event.target.value }));
+                          const node = event.currentTarget;
+                          node.style.height = "auto";
+                          node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
+                        }}
+                        onKeyDown={(event) => {
+                          if (isImeComposing(event)) return;
+                          if (event.key !== "Enter" || event.shiftKey) return;
+                          event.preventDefault();
+                          if (canAdvance) advance();
+                        }}
+                      />
+                    )}
+                    {/* A pending question locks TEXT, not files. Attaching while you
+                        answer is the one moment you most want it — the agent just
+                        asked which of two screenshots to use — and the files ride the
+                        next turn, because no provider adapter carries one inside an
+                        answer. The secret field keeps its own bare row: a password
+                        prompt has nothing to attach. */}
+                    {onAttachFiles && !question.isSecret ? (
+                      <button
+                        type="button"
+                        data-testid="ask-question-attach"
+                        disabled={responding || attachDisabled}
+                        title={attachBlockedReason ?? "Attach a file. It goes with your next message."}
+                        aria-label="Attach a file"
+                        onClick={onAttachFiles}
+                        className="ade-pc-icon"
+                      >
+                        <Paperclip size={14} weight="bold" aria-hidden />
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
-              </div>
-
-              {hiddenBelow > 0 ? (
-                <button
-                  type="button"
-                  data-testid="ask-question-more-options"
-                  onClick={() => optionsRef.current?.scrollBy({
-                    top: optionsRef.current.clientHeight - 40,
-                    behavior: "smooth",
-                  })}
-                  className={cn("block w-full flex-none border-t py-1.5 pl-[50px] pr-3.5 text-left font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.14em] text-fg/58 transition-colors hover:bg-fg/[0.03] hover:text-fg/80", HAIRLINE)}
-                >
-                  ⌄ {hiddenBelow} more {hiddenBelow === 1 ? "option" : "options"}
-                </button>
-              ) : null}
-            </div>
-
-            {question.allowsFreeform !== false ? (
-              <div className={cn("grid grid-cols-[26px_minmax(0,1fr)_auto] items-start gap-2.5 border-t px-3.5 py-1", HAIRLINE)}>
-                <PencilSimple size={12} weight="regular" className="mt-[11px] justify-self-end text-fg/26" />
-                {richAnswerActive ? (
-                /* The composer's editor, not a copy of it. Everything the main
-                   prompt box can do — @-mentions, PR chips, smart links, pasted
-                   images, dropped files — works here because it is literally the
-                   same editor, re-homed for as long as the question blocks. */
-                <div data-testid={`ask-question-rich-answer-${question.id}`} className="min-w-0 py-1">
-                  {renderAnswerEditor!({
-                    placeholder: notePlaceholder({
-                      hasOptions: options.length > 0,
-                      picks,
-                      multi: question.multiSelect === true,
-                    }),
-                    onSubmitAnswer: () => {
-                      if (responding) return;
-                      if (isLast ? canSend : canProceed) advance();
-                    },
-                  })}
-                </div>
-                ) : question.isSecret ? (
-                <input
-                  type="password"
-                  value={note}
-                  disabled={responding}
-                  data-testid={`ask-question-note-${question.id}`}
-                  /* The field has two jobs and the placeholder says which one is
-                     live: an ANSWER when nothing is picked, a QUALIFIER once
-                     something is. No disabled state, no mode switch. */
-                  placeholder={notePlaceholder({
-                    hasOptions: options.length > 0,
-                    picks,
-                    multi: question.multiSelect === true,
-                  })}
-                  onChange={(event) => setNotes((prev) => ({ ...prev, [question.id]: event.target.value }))}
-                  onKeyDown={(event) => {
-                    if (isImeComposing(event)) return;
-                    if (event.key !== "Enter") return;
-                    event.preventDefault();
-                    if (isLast ? canSend : canProceed) advance();
-                  }}
-                  className="w-full bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/85 outline-none placeholder:text-fg/58"
-                />
-                ) : (
-                /* A textarea, not an input: an answer is regularly a paragraph, a
-                   pasted stack trace, or a short list, and a single-line field
-                   silently swallowed every newline. Enter still sends, so the
-                   common one-line answer is unchanged; Shift+Enter adds a line. */
-                <textarea
-                  // Keyed per question: without it the inline height set while
-                  // answering question N carries into question N+1, and a note
-                  // restored by navigating back renders at one row until edited.
-                  key={`note-${question.id}`}
-                  ref={(node) => {
-                    if (!node) return;
-                    node.style.height = "auto";
-                    node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
-                  }}
-                  rows={1}
-                  value={note}
-                  disabled={responding}
-                  data-testid={`ask-question-note-${question.id}`}
-                  placeholder={notePlaceholder({
-                    hasOptions: options.length > 0,
-                    picks,
-                    multi: question.multiSelect === true,
-                  })}
-                  onChange={(event) => {
-                    setNotes((prev) => ({ ...prev, [question.id]: event.target.value }));
-                    const node = event.currentTarget;
-                    node.style.height = "auto";
-                    node.style.height = `${Math.min(node.scrollHeight, 160)}px`;
-                  }}
-                  onKeyDown={(event) => {
-                    if (isImeComposing(event)) return;
-                    if (event.key !== "Enter" || event.shiftKey) return;
-                    event.preventDefault();
-                    if (isLast ? canSend : canProceed) advance();
-                  }}
-                  className="w-full resize-none bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/85 outline-none placeholder:text-fg/58"
-                />
-                )}
-                {/* A pending question locks TEXT, not files. Attaching while you
-                    answer is the one moment you most want it — the agent just
-                    asked which of two screenshots to use — and the files ride the
-                    next turn, because no provider adapter carries one inside an
-                    answer. The secret field keeps its own bare row: a password
-                    prompt has nothing to attach. */}
-                {onAttachFiles && !question.isSecret ? (
+                <div className="ade-pq-buttons">
+                  {alwaysAllowedLink}
+                  <button type="button" disabled={responding} data-testid="ask-question-decline" onClick={onDecline} className="ade-pc-btn" data-kind="quiet">
+                    {AGENT_CARD_LABELS.notNow}
+                    <kbd aria-hidden>esc</kbd>
+                  </button>
+                  {questions.length > 1 ? (
+                    <button type="button" disabled={responding || safePage === 0} data-testid="ask-question-back" aria-label="Back" onClick={() => goToPage(safePage - 1)} className="ade-pc-btn ade-pq-back">
+                      <CaretLeft size={13} weight="bold" aria-hidden />
+                      <span>Back</span>
+                    </button>
+                  ) : null}
+                  {loneTypedReply ? (
+                    <button
+                      type="button"
+                      disabled={responding}
+                      data-testid="ask-question-send-reply"
+                      title="Send just this reply; the other questions stay unanswered"
+                      onClick={submitLoneReply}
+                      className="ade-pc-btn"
+                    >
+                      Send note
+                    </button>
+                  ) : null}
                   <button
                     type="button"
-                    data-testid="ask-question-attach"
-                    disabled={responding || attachDisabled}
-                    title={attachBlockedReason ?? "Attach a file — it rides your next message"}
-                    aria-label="Attach a file"
-                    onClick={onAttachFiles}
-                    className="mt-[7px] inline-flex h-6 w-6 items-center justify-center rounded-lg text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-40"
+                    disabled={responding || !canAdvance}
+                    data-testid="ask-question-send"
+                    onClick={advance}
+                    className="ade-pc-btn"
+                    data-kind="primary"
                   >
-                    <Paperclip size={13} weight="bold" />
+                    {responding ? AGENT_CARD_LABELS.sending : skippedPage >= 0 ? `${questions.length - answered} left to answer` : sendLabel({
+                      picks,
+                      note,
+                      isLast,
+                      totalAnswered: answered,
+                      totalQuestions: questions.length,
+                    })}
+                    {isLast && skippedPage < 0 ? <kbd aria-hidden>↵</kbd> : <CaretRight size={13} weight="bold" aria-hidden />}
                   </button>
-                ) : <span />}
+                </div>
               </div>
-            ) : null}
-          </div>
-
-          {error ? (
-            <div className={cn("border-t px-3 py-2.5", HAIRLINE)} data-testid="ask-question-error">
-              <Banner
-                layout="inline"
-                model={{
-                  id: "ask-question-submit-error",
-                  tone: "error",
-                  title: "Couldn’t send your answer",
-                  error,
-                  actions: loneTypedReply
-                    ? [{ label: "Retry", onClick: submitLoneReply, disabled: responding }]
-                    : canSend
-                      ? [{ label: "Retry", onClick: submit, disabled: responding }]
-                      : [],
-                }}
-              />
             </div>
-          ) : null}
-
-          <div className={cn("flex items-center gap-2.5 border-t px-3 py-2.5", HAIRLINE)}>
-            <button
-              type="button"
-              disabled={responding}
-              data-testid="ask-question-decline"
-              onClick={onDecline}
-              className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/62 transition-colors hover:bg-fg/[0.05] hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40"
-            >
-              {AGENT_CARD_LABELS.notNow}
-            </button>
-            {canCompare ? (
-              <button
-                type="button"
-                disabled={responding}
-                data-testid="ask-question-compare-toggle"
-                onClick={() => setComparing((prev) => !prev)}
-                className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/62 transition-colors hover:bg-fg/[0.05] hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40"
-              >
-                {comparing ? "⇄ Single" : "⇄ Compare"}
-              </button>
-            ) : null}
-            {request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
-              <button
-                type="button"
-                data-testid="ask-question-cloud-limits-link"
-                onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
-                className="text-[length:calc(var(--chat-font-size)*11/14)] font-medium text-fg/62 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
-              >
-                What agents may do
-              </button>
-            ) : null}
-            <span className="flex-1" />
-            <span className="hidden font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.04em] text-fg/58 sm:inline">
-              <kbd className="text-fg/62">1-9</kbd> pick · <kbd className="text-fg/62">↵</kbd> {isLast ? "send" : "next"} · <kbd className="text-fg/62">esc</kbd> not now
-            </span>
-            {questions.length > 1 ? (
-              <span className="font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.1em] text-fg/58">
-                {safePage + 1} / {questions.length}
-              </span>
-            ) : null}
-            {loneTypedReply ? (
-              <button
-                type="button"
-                disabled={responding}
-                data-testid="ask-question-send-reply"
-                title="Send just this reply; the other questions stay unanswered"
-                onClick={submitLoneReply}
-                className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/62 transition-colors hover:bg-fg/[0.05] hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40"
-              >
-                Send note
-              </button>
-            ) : null}
-            <button
-              type="button"
-              disabled={responding || (isLast ? !canSend : !canProceed)}
-              data-testid="ask-question-send"
-              onClick={advance}
-              className={cn(
-                "rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-medium transition-colors",
-                "bg-[color:color-mix(in_srgb,var(--chat-accent)_92%,black_8%)] text-black",
-                "hover:bg-[color:var(--chat-accent)]",
-                "disabled:pointer-events-none disabled:bg-fg/[0.055] disabled:text-fg/26",
-              )}
-            >
-              {responding ? AGENT_CARD_LABELS.sending : sendLabel({
-                picks,
-                note,
-                isLast,
-                totalAnswered: answered,
-                totalQuestions: questions.length,
-              })}
-            </button>
-          </div>
-        </>
-      )}
-    </div>
+          </>
+        )}
+      </PromptCard>
+      {/* Beside the card, not in it: a key pressed in the dialog is not the card's. */}
+      <QuestionPictureDialog
+        question={question}
+        options={options}
+        value={closerValue}
+        picks={picks}
+        style={agentColors}
+        disabled={responding}
+        onShow={setCloserValue}
+        onPick={(value) => {
+          if (!picks.includes(value)) toggle(value);
+          setCloserValue(null);
+        }}
+      />
+    </>
   );
 }

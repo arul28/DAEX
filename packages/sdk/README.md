@@ -221,8 +221,8 @@ provider exposes:
 The server shape is checked against the selected provider before launch.
 Codex, Pi, Muse and Antigravity do not support `sse`, so a request to one of
 them containing an SSE entry is rejected rather than opening a thread without it.
-Server names `computer_use` and `daex-cto` are reserved (so is `ade-cto`, its
-name before the DAEX rename), and a request may contain at most 32 servers.
+Server names `computer_use`, `daex-cto`, and `daex-apps` are reserved (so is `ade-cto`, its
+name before the DAEX rename, and underscore/case variants), and a request may contain at most 32 servers.
 
 Read `thread.mcpCapability` after open. `strictRequested` first, then `level`.
 `"enforced"` is the only value that means "nothing but the servers I supplied".

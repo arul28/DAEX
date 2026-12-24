@@ -12,6 +12,7 @@ import {
   GitCommit,
   GitMerge,
 } from "@phosphor-icons/react";
+import { Button } from "../../ui/Button";
 import { Banner, type BannerModel, noticeKindModel, type NoticeKind } from "../../ui/notice";
 import type {
   PrWithConflicts, PrCheck, PrReview, PrComment, PrStatus, PrDetail,
@@ -165,16 +166,6 @@ function hasDetailPaneWarmCacheData(cache: PrDetailPaneWarmCache): boolean {
     || cache.actionRuns.length > 0
     || cache.activity.length > 0
     || cache.reviewThreads.length > 0;
-}
-
-function hasSnapshotHydrationData(snapshot: PrSnapshotHydration | null): boolean {
-  return Boolean(snapshot?.detail)
-    || (snapshot?.files.length ?? 0) > 0
-    || (snapshot?.commits.length ?? 0) > 0
-    || Boolean(snapshot?.status)
-    || (snapshot?.checks.length ?? 0) > 0
-    || (snapshot?.reviews.length ?? 0) > 0
-    || (snapshot?.comments.length ?? 0) > 0;
 }
 
 function writeDetailPaneWarmCache(copyKey: string, prId: string, patch: PrDetailPaneWarmCachePatch): void {
@@ -441,6 +432,8 @@ type PrDetailPaneProps = {
   unmapped?: boolean;
   /** The route has coordinates but GitHub has not resolved the row yet. */
   provisional?: boolean;
+  /** A GitHub-only PR whose repository is outside or not yet verified for this project. */
+  readOnly?: boolean;
   /**
    * Create-lane / map-to-lane controls surfaced as an in-pane banner when the
    * PR is unmapped. Provided by GitHubTab so this pane stays presentational.
@@ -502,7 +495,7 @@ export function PrDetailPane(props: PrDetailPaneProps) {
 
 function PrDetailPaneOnMachine({
   runtimePin,
-  pr,
+  pr: row,
   useContextDetail = false,
   status: propLiveStatus = null,
   checks: propLiveChecks = EMPTY_PR_CHECKS,
@@ -520,6 +513,7 @@ function PrDetailPaneOnMachine({
   githubCoords = null,
   unmapped = false,
   provisional = false,
+  readOnly = false,
   unmappedAffordance = null,
   runtime = null,
   laneMachineChip = null,
@@ -571,20 +565,20 @@ function PrDetailPaneOnMachine({
   const liveReviews = useContextDetail ? ctxDetailReviews : propLiveReviews;
   const liveComments = useContextDetail ? ctxDetailComments : propLiveComments;
   const snapshotHydration = useContextDetail
-    ? (ctxDetailSnapshot?.prId === pr.id
+    ? (ctxDetailSnapshot?.prId === row.id
         ? ctxDetailSnapshot
-        : ctxDetailSnapshotsByPrId[pr.id] ?? null)
+        : ctxDetailSnapshotsByPrId[row.id] ?? null)
     : propSnapshotHydration;
   const liveDetailReady = useContextDetail
-    ? ctxDetailPrId === pr.id
+    ? ctxDetailPrId === row.id
     : propLiveDetailReady;
   const detailBusy = useContextDetail ? ctxDetailBusy : propDetailBusy;
   const routeLocation = useLocation();
   const onPrsRoute = routeLocation.pathname === "/prs";
-  const initialSnapshotHydration = snapshotHydration?.prId === pr.id ? snapshotHydration : null;
-  const initialPaneWarmCache = readDetailPaneWarmCache(runtimePin.key, pr.id);
+  const initialSnapshotHydration = snapshotHydration?.prId === row.id ? snapshotHydration : null;
+  const initialPaneWarmCache = readDetailPaneWarmCache(runtimePin.key, row.id);
   const [activeTab, setActiveTabState] = React.useState<DetailTab>(
-    () => normalizeDetailTab(initialDetailTab ?? readStoredDetailTab(pr.id, onPrsRoute)),
+    () => normalizeDetailTab(initialDetailTab ?? readStoredDetailTab(row.id, onPrsRoute)),
   );
   // Bumped by the `g k` chord so the CI tab knows to open its checks palette.
   const [checksPaletteRequest, setChecksPaletteRequest] = React.useState(0);
@@ -592,7 +586,7 @@ function PrDetailPaneOnMachine({
   const [detail, setDetail] = React.useState<PrDetail | null>(() => initialSnapshotHydration?.detail ?? initialPaneWarmCache?.detail ?? null);
   const [files, setFiles] = React.useState<PrFile[]>(() => initialSnapshotHydration?.files ?? initialPaneWarmCache?.files ?? []);
   const changeSummary = React.useMemo(() => (files.length > 0 ? summarizePrChangeKinds(files) : null), [files]);
-  const changeSplitKey = prChangeSplitKey(pr);
+  const changeSplitKey = prChangeSplitKey(row);
   const [commits, setCommits] = React.useState<PrCommit[]>(() => initialSnapshotHydration?.commits ?? initialPaneWarmCache?.commits ?? []);
   const [snapshotStatus, setSnapshotStatus] = React.useState<PrStatus | null>(() => initialSnapshotHydration?.status ?? initialPaneWarmCache?.status ?? null);
   // Latest direct mergeability re-poll for the selected PR. Used to resolve the
@@ -610,9 +604,9 @@ function PrDetailPaneOnMachine({
   const [actionRuns, setActionRuns] = React.useState<PrActionRun[]>(() => initialPaneWarmCache?.actionRuns ?? []);
   const [activity, setActivity] = React.useState<PrActivityEvent[]>(() => initialPaneWarmCache?.activity ?? []);
   const [reviewThreads, setReviewThreads] = React.useState<PrReviewThread[]>(() => initialPaneWarmCache?.reviewThreads ?? []);
-  const [detailLoading, setDetailLoading] = React.useState(
-    () => !(hasSnapshotHydrationData(initialSnapshotHydration) || Boolean(initialPaneWarmCache && hasDetailPaneWarmCacheData(initialPaneWarmCache))),
-  );
+  // A partial cache entry can paint a known row while a coordinate-only
+  // target still needs its identity and status. End loading when the read ends.
+  const [detailLoading, setDetailLoading] = React.useState(true);
   const timelineRailsRef = React.useRef<PrDetailTimelineRailsRef | null>(null);
   const hasSnapshotDetail =
     snapshotStatus !== null
@@ -627,14 +621,27 @@ function PrDetailPaneOnMachine({
     || actionRuns.length > 0
     || activity.length > 0
     || reviewThreads.length > 0;
-  const hasVisibleDetailDataRef = React.useRef(hasVisibleDetailData);
-  React.useEffect(() => {
-    hasVisibleDetailDataRef.current = hasVisibleDetailData;
-  }, [hasVisibleDetailData]);
   const baseStatus = liveDetailReady ? liveStatus : (hasSnapshotDetail ? snapshotStatus : liveStatus);
   // While the base (live/snapshot) status still reports GitHub computing
   // mergeability, prefer the latest direct re-poll result for this PR.
   const status = polledStatus && baseStatus?.mergeabilityComputing ? polledStatus : baseStatus;
+  // A coordinate route may never appear in the paginated list. Its stand-in
+  // has no real title or state. Only show actions for a matching GitHub read.
+  const resolvedPr = React.useMemo(() => {
+    if (!provisional) return row;
+    const id = row.id.toLowerCase();
+    if (detail?.prId.toLowerCase() !== id || status?.prId.toLowerCase() !== id) return null;
+    return {
+      ...row,
+      title: detail.title || row.title,
+      baseBranch: detail.baseBranch ?? row.baseBranch,
+      headBranch: detail.headBranch ?? row.headBranch,
+      state: status.state,
+      checksStatus: status.checksStatus,
+      reviewStatus: status.reviewStatus,
+    };
+  }, [detail, provisional, row, status]);
+  const pr = resolvedPr ?? row;
   const baseChecks = liveDetailReady ? liveChecks : (hasSnapshotDetail ? snapshotChecks : liveChecks);
   const checks = polledChecks ?? baseChecks;
   React.useEffect(() => {
@@ -642,6 +649,15 @@ function PrDetailPaneOnMachine({
   }, [liveChecks, pr.id]);
   const reviews = liveDetailReady ? liveReviews : (hasSnapshotDetail ? snapshotReviews : liveReviews);
   const comments = liveDetailReady ? liveComments : (hasSnapshotDetail ? snapshotComments : liveComments);
+
+  // Match the account used to submit reviews. An explicit null is different
+  // from an older host without a separate write identity. A foreign pane
+  // cannot attribute its machine’s reviews to this window’s GitHub account.
+  const reviewerLogin = (writeViewerLogin === undefined ? viewerLogin : writeViewerLogin)?.trim().toLowerCase();
+  const showOwnApproval = !provisional && !hasForeignRuntimePin && pr.state === "open"
+    && status?.prId === pr.id && status.state === "open" && status.reviewStatus === "requested"
+    && !(pr.headSha && status.headSha && status.headSha !== pr.headSha)
+    && Boolean(reviewerLogin && status.pendingReviewApprovers?.some((login) => login.toLowerCase() === reviewerLogin));
 
   // One unified check set for the tab header, the CI rollup, and the adaptive
   // refresh cadence below.
@@ -950,7 +966,7 @@ function PrDetailPaneOnMachine({
     const copyKey = runtimePin.key;
     const account = accountReadStamp();
     let refusal: GitHubReadNotice | null = null;
-    setDetailLoading(options.showLoading ?? !hasVisibleDetailDataRef.current);
+    setDetailLoading(options.showLoading ?? true);
     try {
       let snapshotHydratePromise: Promise<unknown> = Promise.resolve();
       if (options.hydrateSnapshot && !options.forceLive) {
@@ -960,10 +976,6 @@ function PrDetailPaneOnMachine({
           applySnapshotHydration(cachedSnapshot);
           // The list rows read this PR's split from here instead of GitHub.
           notePrChangeFiles(changeSplitKey, cachedSnapshot.files);
-          if (hasSnapshotHydrationData(cachedSnapshot)) {
-            hasVisibleDetailDataRef.current = true;
-            setDetailLoading(false);
-          }
         };
         if (contextSnapshot) {
           applyIfStillCurrent(contextSnapshot);
@@ -1136,9 +1148,7 @@ function PrDetailPaneOnMachine({
     setPolledStatus(null); // transient re-poll value is per-PR
     const contextSnapshot = snapshotHydrationRef.current?.prId === pr.id ? snapshotHydrationRef.current : null;
     const paneWarmCache = readDetailPaneWarmCache(runtimePin.key, pr.id);
-    const hasPrefill = hasSnapshotHydrationData(contextSnapshot) || Boolean(paneWarmCache && hasDetailPaneWarmCacheData(paneWarmCache));
-    hasVisibleDetailDataRef.current = hasPrefill;
-    setDetailLoading(!hasPrefill);
+    setDetailLoading(true);
     if (paneWarmCache) {
       applyDetailPaneWarmCache(paneWarmCache);
     }
@@ -1162,7 +1172,7 @@ function PrDetailPaneOnMachine({
     return () => {
       detailLoadSeqRef.current += 1;
     };
-  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id]);
+  }, [applyDetailPaneWarmCache, applySnapshotHydration, pr.id, runtimePin.key]);
 
   // Read it live: on PR or machine change, and on a show the page's read gate
   // says is due (`pageReadGate.tsx`); a parked page reads nothing until then.
@@ -1173,7 +1183,7 @@ function PrDetailPaneOnMachine({
   // A sign-out or a change of account: nothing read through another machine
   // under the previous account stays on screen, and the read below runs again.
   useOnAccountOwnedDrop(runtimePin.key, () => {
-    hasVisibleDetailDataRef.current = false;
+    setDetailLoading(true);
     liveDetailLoadedForPrRef.current = null;
     liveFilesLoadedForPrRef.current = null;
     liveCommitsLoadedForPrRef.current = null;
@@ -1227,13 +1237,13 @@ function PrDetailPaneOnMachine({
   // the read stands down and runs on the next show (`pageReadGate.tsx`).
   useGatedReadEffect(() => {
     const key = [
-      pr.id,
-      pr.checksStatus ?? "",
-      pr.reviewStatus ?? "",
-      pr.updatedAt ?? "",
+      row.id,
+      row.checksStatus ?? "",
+      row.reviewStatus ?? "",
+      row.updatedAt ?? "",
     ].join("|");
     const prev = detailStatusRefreshKeyRef.current;
-    if (!prev || !prev.startsWith(`${pr.id}|`)) {
+    if (!prev || !prev.startsWith(`${row.id}|`)) {
       detailStatusRefreshKeyRef.current = key;
       return;
     }
@@ -1241,7 +1251,7 @@ function PrDetailPaneOnMachine({
     detailStatusRefreshKeyRef.current = key;
     void loadDetail({ forceLive: true });
     void refreshReviewThreads();
-  }, [pr.checksStatus, pr.id, pr.reviewStatus, pr.updatedAt]);
+  }, [row.checksStatus, row.id, row.reviewStatus, row.updatedAt]);
 
   const derivedActivity = React.useMemo(
     () => buildActivityFromLoadedDetail(checks, reviews, comments),
@@ -1606,9 +1616,10 @@ function PrDetailPaneOnMachine({
     void runAction(async () => {
       await window.ade.prs.updateTitle({ prId: pr.id, title: titleDraft }, ...onPin);
       setEditingTitle(false);
-      await onRefresh();
+      // The title of a PR outside the list comes from its detail read.
+      await Promise.all([onRefresh(), provisional && loadDetail({ forceLive: true })]);
     });
-  }, [onPin, onRefresh, pr.id, runAction, titleDraft]);
+  }, [loadDetail, onPin, onRefresh, pr.id, provisional, runAction, titleDraft]);
 
   const handleStartTitleEdit = React.useCallback(() => {
     setTitleDraft(pr.title);
@@ -1634,7 +1645,7 @@ function PrDetailPaneOnMachine({
   const descriptionHasTasks = React.useMemo(() => findPrTaskBoxes(detail?.body ?? "").length > 0, [detail?.body]);
   const detailAuthorLogin = detail?.author?.login ?? null;
   React.useEffect(() => {
-    if (!descriptionHasTasks || !writeViewerLogin) {
+    if (readOnly || !descriptionHasTasks || !writeViewerLogin) {
       setCanEditDescription(false);
       return undefined;
     }
@@ -1654,7 +1665,7 @@ function PrDetailPaneOnMachine({
     return () => { cancelled = true; };
     // `onPin` follows the pin's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [descriptionHasTasks, detailAuthorLogin, onPin, pr.repoName, pr.repoOwner, writeViewerLogin]);
+  }, [descriptionHasTasks, detailAuthorLogin, onPin, pr.repoName, pr.repoOwner, readOnly, writeViewerLogin]);
 
   const reloadDetailAfterTaskSave = React.useCallback(
     () => loadDetail({ forceLive: true, showLoading: false }),
@@ -1901,6 +1912,24 @@ function PrDetailPaneOnMachine({
     githubPollGeneration,
   }), [githubPollGeneration, isGithubPollStoodDown, noteGithubReadFailure, noteGithubReadSuccess]);
 
+  if (!resolvedPr) {
+    return (
+      <div className="relative flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-sm text-muted-fg">
+        {detailLoading || refreshing ? <PrDetailLoadingPill /> : null}
+        <span className="break-all">{pr.repoOwner}/{pr.repoName} #{pr.githubPrNumber}</span>
+        {!detailLoading && !refreshing ? (
+          <>
+            <span role="status">{actionError?.message ?? "Couldn’t load this pull request. Check the link and your GitHub access."}</span>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button size="sm" casing="sentence" onClick={handleHeaderRefresh}>Retry</Button>
+              <Button size="sm" casing="sentence" onClick={() => void window.ade.app.openExternal(pr.githubUrl)}>Open on GitHub</Button>
+            </div>
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     // Menus, the resolver, lane management and reactions below read the pin
     // from here, so the whole pane targets one machine.
@@ -1909,12 +1938,14 @@ function PrDetailPaneOnMachine({
       {/* ===== HEADER ===== */}
       <PrDetailHeader
         pr={pr}
-        provisional={provisional}
+        showRepository={provisional || readOnly}
+        readOnly={readOnly}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         filesCount={files.length}
         changeSummary={changeSummary}
         checksNote={checksNote}
+        showOwnApproval={showOwnApproval}
         author={detail?.author ?? null}
         lane={laneForPr}
         laneMachineChip={laneMachineChip}
@@ -1975,10 +2006,11 @@ function PrDetailPaneOnMachine({
           <PrWritingScopeContext.Provider value={writingScope}>
           <TimelineRailsOverview
             ref={timelineRailsRef}
-            autoOpenMergeCard={autoOpenMergeCard}
+            readOnly={readOnly}
+            autoOpenMergeCard={autoOpenMergeCard && !readOnly}
             pr={pr}
             detail={displayedDetail}
-            onToggleDescriptionTask={canEditDescription ? toggleTask : undefined}
+            onToggleDescriptionTask={!readOnly && canEditDescription ? toggleTask : undefined}
             status={status}
             checks={checks}
             reviews={reviews}
@@ -1997,7 +2029,7 @@ function PrDetailPaneOnMachine({
             deepLink={deepLinkState}
             actionRuns={actionRuns}
             onOpenChecksTab={handleOpenChecksTab}
-            onRerunChecks={handleRerunChecks}
+            onRerunChecks={readOnly ? undefined : handleRerunChecks}
             mergeMethod={mergeMethod}
             onMerge={handleMerge}
             mergeBlockedReason={mergeBlockedReason}
@@ -2044,7 +2076,7 @@ function PrDetailPaneOnMachine({
             actionRuns={actionRuns}
             actionBusy={actionBusy}
             checksStatus={checksStatusForHeader}
-            onRerunChecks={handleRerunChecks}
+            onRerunChecks={readOnly ? undefined : handleRerunChecks}
             paletteRequest={checksPaletteRequest}
             onFixInChat={pr.laneId ? handleFixInChat : undefined}
             pollGovernor={checksPollGovernor}

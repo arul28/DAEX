@@ -35,6 +35,7 @@ import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
 import { subscribeAccountStatus } from "./account";
+import { isChunkLoadFailure, isStaleChunkReloading } from "./staleChunkReload";
 import { isWebClientMode } from "./webClientMode";
 import { noteSessionReplayActive } from "./rendererMemorySnapshot";
 import {
@@ -240,9 +241,17 @@ function knownNamePattern(): RegExp | null {
   return namePattern;
 }
 
+/**
+ * The longest text a recording shows. ADE's own copy is far shorter. A cut
+ * through longer text could split a secret, a quoted string or a lane name, and
+ * the part left over matches no rule, so longer text is masked whole instead.
+ */
+const MAX_SHOWN_TEXT_LENGTH = 4_000;
+
 /** ADE's own copy as a recording shows it: anything that could be the person's content starred out. */
 export function scrubSessionReplayText(text: string): string {
-  let output = scrubFreeText(text);
+  if (text.length > MAX_SHOWN_TEXT_LENGTH) return maskAll(text.slice(0, MAX_SHOWN_TEXT_LENGTH));
+  let output = scrubFreeText(text, { maxLength: MAX_SHOWN_TEXT_LENGTH });
   for (const pattern of CONTENT_SHAPES) output = output.replace(pattern, stars);
   let names: RegExp | null = null;
   try {
@@ -316,6 +325,7 @@ let syncing: Promise<void> | null = null;
 let syncAgain = false;
 let recheckTimer: number | null = null;
 let started = false;
+let startFailed = false;
 let lastPublishedReplaySessionId: string | null = null;
 
 /**
@@ -534,12 +544,19 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
   }
   const endpointKey = `${config.projectToken}\n${config.apiHost}`;
   if (!client) {
+    if (startFailed) return;
     try {
       await createClient(config, endpointKey);
     } catch (error) {
       // posthog-js failed to load or start: no replay this launch.
       client = null;
-      captureError(error, { fingerprint: ["session-replay", "start"] });
+      startFailed = true;
+      const chunkFailure = isChunkLoadFailure(error);
+      if (chunkFailure && isStaleChunkReloading()) return;
+      captureError(error, {
+        ...(chunkFailure ? { level: "warning" as const } : {}),
+        fingerprint: ["session-replay", "start"],
+      });
     }
     return;
   }

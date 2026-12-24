@@ -1,0 +1,825 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
+import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
+import { afterEach, expect, it, vi } from "vitest";
+import worker from "../src/index";
+import { ProjectChanges } from "../src/accountProjects/changes";
+import { handleAccountProjectRequest } from "../src/accountProjects/routes";
+import { meter } from "../src/artifacts/usage";
+import { gitProxy } from "../src/artifacts/gitProxy";
+import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
+import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
+import { loadAccount, type CloudEnv } from "../src/cloud/store";
+import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
+import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { handleSurveyRequest } from "../src/surveys/routes";
+import type { SurveyOffer } from "../src/surveys/contract";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { sqliteD1 } from "./sqliteD1";
+
+const user = "user_sync";
+const site = "https://app.test";
+const machineKey = "mac-key";
+const day = 86_400_000;
+const oid = "1".repeat(40), hidden = "2".repeat(40), main = "refs/heads/main";
+const pkt = (s: string) => (new TextEncoder().encode(s).length + 4).toString(16).padStart(4, "0") + s;
+const due = () => {
+  const deadline = new Date(Date.now() + 31 * day);
+  deadline.setUTCMinutes(19);
+  return deadline.getTime();
+};
+
+async function setup() {
+  const db = sqliteD1();
+  const refs = [{ name: main, hash: oid }];
+  const env = {
+    DB: db.DB, CLERK_JWKS_URL: jwksEndpoint(), CLERK_ISSUER: ISSUER, CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+    CLOUD_CHAT_MASTER_KEY: "test-key", ARTIFACTS_NAMESPACE: "test", ARTIFACTS_ACCOUNT_ID: "abc",
+    WEB_CLIENT_ORIGIN: site, ARTIFACTS_GIT_HOST: "git-dev.ade-app.dev",
+    ARTIFACTS: {
+      create: async () => ({}), delete: async (): Promise<boolean> => true,
+      get: async () => ({ createToken: async () => ({ plaintext: "art_v2_test" }), info: async () => ({}),
+        log: async () => [], listRefs: async () => ({ head: null, refs }), readTree: async () => null, readFile: async () => null }),
+    },
+  } satisfies CloudEnv & { WEB_CLIENT_ORIGIN: string };
+  const authorization = "Bearer " + await mintToken({ sub: user });
+  const call = (path: string, body?: object, web = false) => {
+    const key = (body as { machineKey?: string } | undefined)?.machineKey;
+    const request = new Request("https://directory.test/account/" + path, {
+      method: body ? "POST" : "GET", body: JSON.stringify(body),
+      // As the app does, a call names its computer in the header too.
+      headers: { authorization, ...(web ? { origin: site } : {}), ...(key ? { "x-ade-machine-key": key } : {}) },
+    });
+    return path.startsWith("projects") ? handleAccountProjectRequest(request, env) : handleSurveyRequest(request, env);
+  };
+  return { ...db, env, call, refs };
+}
+
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("isolates project credentials, freezes writes and keeps the original project and address through publication", async () => {
+  const { call, env, exec, rows } = await setup();
+  exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Mac");
+  expect((await call("projects/hosted", { name: "New" })).status).toBe(403);
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const input = { name: "New", requestId: crypto.randomUUID() };
+  const create = vi.spyOn(env.ARTIFACTS, "create");
+  const attempts = await Promise.all([call("projects/hosted", input), call("projects/hosted", input)]);
+  expect(attempts.map((attempt) => attempt.status).sort()).toEqual([200, 201]);
+  const { project, remoteUrl } = await attempts[0].json() as HostedCreateResponse;
+  expect(await attempts[1].json()).toMatchObject({ project: { id: project.id }, remoteUrl });
+  expect(await (await call("projects/hosted", input)).json()).toMatchObject({ project: { id: project.id }, remoteUrl });
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(rows("select repos_created from daex_hosted_usage_days")).toEqual([{ repos_created: 1 }]);
+  const identity = { name: project.name, host: "daex", repoKey: project.repoKey };
+  expect(await (await call("projects", identity)).json()).toMatchObject({ created: false, project: { id: project.id } });
+  expect((await call("projects", { ...identity, repoKey: "repo:git-dev.ade-app.dev/p/" + "z".repeat(24) })).status).toBe(400);
+  expect(await (await call("projects")).json()).toMatchObject({ projects: [] });
+  expect(await (await call("projects?hosted=1")).json()).toMatchObject({ projects: [{ id: project.id }] });
+  const path = "projects/" + project.id + "/";
+  const iconDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+  const metadata = (value: object) => call(path + "metadata", value, true);
+  const detected = { iconSource: "detected", iconDataUrl };
+  const localProject = await (await call("projects", { name: "Local", host: "local", machineKey,
+    repoKey: "local:" + machineKey + ":checkout" })).json() as { project: { id: string } };
+  const localIcon = (iconSource: string) => call("projects/" + localProject.project.id + "/metadata", { iconSource, iconDataUrl });
+  expect((await localIcon("detected")).status).toBe(403);
+  expect(rows("select icon_data_url from account_projects where storage_kind = 'local'")).toEqual([{ icon_data_url: null }]);
+  expect((await localIcon("custom")).status).toBe(200);
+  for (const url of ["data:image/svg+xml;base64," + btoa("<script/>"), iconDataUrl + "A".repeat(24 * 1024)]) {
+    expect((await metadata({ ...detected, iconDataUrl: url })).status).toBe(400);
+  }
+  // The two runtime pieces that Node does not have: a socket pair, and an answer with status 101.
+  const sockets = new Set<unknown>();
+  let ready!: () => void;
+  const listening = () => new Promise<void>((resolve) => { ready = resolve; });
+  vi.stubGlobal("WebSocketPair", function () {
+    const client = Object.assign(new EventTarget(), { accept: () => ready(), close: () => sockets.delete(server) });
+    const server = { send: (data: string) => client.dispatchEvent(new MessageEvent("message", { data })) };
+    return [client, server];
+  });
+  vi.stubGlobal("Response", class extends Response {
+    constructor(body?: BodyInit | null, init?: ResponseInit) {
+      super(body, init?.status === 101 ? {} : init);
+      Object.assign(this, { webSocket: init?.webSocket });
+    }
+  });
+  const channel = new ProjectChanges({
+    acceptWebSocket: (socket: unknown) => sockets.add(socket), getWebSockets: () => [...sockets],
+  } as unknown as DurableObjectState);
+  Object.assign(env, { PROJECT_CHANGES: {
+    idFromName: (owner: string) => owner,
+    get: (owner: string) => ({
+      fetch(url: string, init?: RequestInit) {
+        expect(owner).toBe(user);
+        return channel.fetch(new Request(url, init));
+      },
+    }),
+  } });
+  const before = await (await call("projects?hosted=1")).json() as { cursor: number };
+  let open = listening();
+  const wake = call("projects/changes?since=" + before.cursor);
+  await open;
+  expect(await (await metadata(detected)).json()).toMatchObject({ project: detected });
+  expect(await (await wake).json()).toEqual({ cursor: before.cursor + 1 });
+  expect(sockets.size).toBe(0);
+  // A computer that leaves the account takes its folders along: the other clients hear of it at once.
+  exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,'old-key','Old',0,0)", user);
+  exec("insert into account_project_copies values(?,'old-key','checkout',?,'/old',1,0)", user, project.id);
+  const authorization = "Bearer " + await mintToken({ sub: user });
+  const web = (path: string, method = "GET") => worker.fetch(new Request("https://directory.test/account/" + path, {
+    method, headers: { authorization, origin: site },
+  }), env as unknown as Parameters<typeof worker.fetch>[1]);
+  open = listening();
+  const removal = web("projects/changes?since=" + (before.cursor + 1));
+  await open;
+  await web("machines/old-key", "DELETE");
+  expect(await (await removal).json()).toEqual({ cursor: before.cursor + 2 });
+  // A removal ends every sign-in from an earlier second: the one of `call` too, on a slow computer.
+  exec("delete from revoked_machines");
+  // Past the limit on open waits (Cloudflare's own is 32,768), the web app can read a 503: a 200 makes it ask again at once.
+  for (let i = 0; i < 32_768; i++) sockets.add({});
+  const refused = await web("projects/changes?since=" + (before.cursor + 2));
+  expect([refused.status, refused.headers.get("access-control-allow-origin")]).toEqual([503, site]);
+  sockets.clear();
+  const cleared = await (await metadata({ iconSource: "none" })).json() as { cursor: number };
+  expect(await (await metadata(detected)).json()).toMatchObject({
+    cursor: cleared.cursor, project: { iconSource: "none", iconDataUrl: null },
+  });
+  const custom = { iconSource: "custom", iconDataUrl };
+  await metadata(custom);
+  expect(await (await metadata(detected)).json()).toMatchObject({ project: custom });
+  const label = { displayName: "My project" };
+  expect(await (await metadata(label)).json()).toMatchObject({ project: label });
+  const row = { project_id: project.id, slug: project.stableId!, user_id: user };
+  for (const received of [1000, 1000, 300]) await meter(env, row, Date.now(), true, received);
+  expect(rows("select size_bytes from daex_hosted_repos")).toEqual([{ size_bytes: 2300 }]);
+  expect(rows("select sum(push_bytes) as transferred from daex_hosted_usage_days")).toEqual([{ transferred: 2300 }]);
+  const tokenBody = { machineKey, scope: "write" };
+  expect((await call(path + "git-token", tokenBody, true)).status).toBe(403);
+  const { token } = await (await call(path + "git-token", tokenBody)).json() as GitTokenResponse;
+  expect(JSON.stringify(rows("select * from daex_git_tokens"))).not.toContain(token);
+  const headers = { authorization: "Basic " + btoa("x:" + token) };
+  const info = (url = remoteUrl) => gitProxy(new Request(url + "/info/refs?service=git-receive-pack", { headers }), env);
+  expect((await info(remoteUrl.replace(project.stableId!, "a".repeat(24)))).status).toBe(403);
+  const upstream = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("ok"));
+  const get = env.ARTIFACTS.get;
+  const local = "http://127.0.0.1:9777/git/test/" + project.stableId + ".git";
+  env.ARTIFACTS.get = async () => ({ ...await get(), info: async () => ({ remote: local }) });
+  expect((await info()).status).toBe(200);
+  expect(String(upstream.mock.calls.at(-1)?.[0])).toBe(local + "/info/refs?service=git-receive-pack");
+  Object.assign(env, { CLOUD_ENVIRONMENT: "production" });
+  expect((await info()).status).toBe(200);
+  expect(String(upstream.mock.calls.at(-1)?.[0])).toBe(local.replace("http://127.0.0.1:9777", "https://abc.artifacts.cloudflare.net") + "/info/refs?service=git-receive-pack");
+  upstream.mockRestore();
+  Object.assign(env, { CLOUD_ENVIRONMENT: undefined });
+  const deletion = "1".repeat(40) + " " + "0".repeat(40) + " refs/heads/main\0report-status\n";
+  const body = (deletion.length + 4).toString(16).padStart(4, "0") + deletion + "0000";
+  expect((await gitProxy(new Request(remoteUrl + "/git-receive-pack", { method: "POST", headers, body }), env)).status).toBe(403);
+  expect((await call(path + "publish/start", { targetOwner: "Test", targetName: "Old" })).status).toBe(200);
+  await runHostedRepoCleanupCron(env, Date.now() + 16 * 60_000);
+  const { moveId } = await (await call(path + "publish/start", { targetOwner: "Test", targetName: "New" })).json() as { moveId: string };
+  expect((await call(path + "publish/start", { targetOwner: "Test", targetName: "New" })).status).toBe(409);
+  expect(await (await call(path + "publish/freeze", { moveId })).json()).toMatchObject({
+    sourceManifest: { [main]: oid }, privateSaveRefs: [],
+  });
+  expect((await info()).status).toBe(401);
+  expect((await call(path + "git-token", tokenBody)).status).toBe(403);
+  const finish = (verifiedRefs?: object, fastForwardedFrom?: object) =>
+    call(path + "publish/switch", { moveId, targetRepoId: 77, verifiedRefs, fastForwardedFrom });
+  for (const invalid of [undefined, {}, { [main]: hidden }]) expect((await finish(invalid)).status).toBe(409);
+  const tags = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["refs/tags/release-" + i, oid]));
+  const result = await finish({ [main]: hidden, ...tags }, { [main]: oid });
+  expect(await result.json()).toMatchObject({ project: { id: project.id, ...custom, ...label, stableId: "77", aliases: expect.arrayContaining([project.repoKey]) } });
+  expect(await (await call("projects")).json()).toMatchObject({ projects: [{ id: project.id, ...custom, ...label }] });
+  expect((await call(path + "publish/abort", { moveId })).status).toBe(409);
+  await writeCloudSetting(env, "free_github_gate", "on", null, Date.now());
+  await runHostedRepoCleanupCron(env, due());
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "published_locked" }]);
+  expect(rows("select github_verified_at from daex_hosted_publish_manifests")).toEqual([{ github_verified_at: null }]);
+  expect((await call(path + "git-token", { machineKey, scope: "read" })).status).toBe(200);
+  expect((await call(path + "git-token", tokenBody)).status).toBe(403);
+  exec("insert into account_erasures(user_id,deleted_at) values(?,?)", user, Date.now());
+  expect((await metadata({ iconSource: "none" })).ok).toBe(false);
+  expect((await call("projects?hosted=1")).ok).toBe(false);
+});
+
+it("gives a new computer its first Git token when it asks just before its registration lands", async () => {
+  const { call, env, exec } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const { project } = await (await call("projects/hosted", { name: "New" })).json() as HostedCreateResponse;
+  const mint = () => call("projects/" + project.id + "/git-token", { machineKey, scope: "read" });
+  let waits = 0;
+  let waitedMs = 0;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) => {
+    waits += 1;
+    waitedMs += ms;
+    if (waits === 8) exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Cloud");
+    queueMicrotask(run);
+    return 0;
+  }) as never);
+  // Never registered: refused after a bounded wait.
+  const refused = await mint();
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ error: { code: "unknown_machine" } });
+  expect(waits).toBe(5);
+  // Released versions of the app stop listening after 20 s.
+  expect(waitedMs).toBeLessThan(10_000);
+  expect((await mint()).status).toBe(200);
+});
+
+it("retains failed and interrupted creation intents for physical cleanup without exposing a project", async () => {
+  const { call, env, rows, exec } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const input = { name: "New", requestId: crypto.randomUUID() };
+  let intent: unknown;
+  vi.spyOn(env.ARTIFACTS, "create").mockImplementationOnce(async () => {
+    intent = rows("select slug, state from daex_hosted_repos where create_request_id = ?", input.requestId);
+    throw new Error("lost acknowledgement");
+  });
+  const remove = vi.spyOn(env.ARTIFACTS, "delete").mockRejectedValue(new Error("provider offline"));
+  expect((await call("projects/hosted", input)).status).toBe(503);
+  expect(intent).toEqual([{ slug: expect.any(String), state: "creating" }]);
+  const [{ slug, state }] = rows("select slug,state from daex_hosted_repos");
+  expect(state).toBe("pending_delete");
+  vi.spyOn(env.ARTIFACTS, "get").mockRejectedValueOnce(new Error("cannot seed"));
+  expect((await call("projects/hosted", { ...input, initialSeed: true })).status).toBe(503);
+  const [{ slug: unseeded }] = rows("select slug from daex_hosted_repos where state = 'pending_delete' and slug <> ?", slug);
+  expect(remove.mock.calls).toContainEqual([unseeded]);
+  expect(rows("select * from account_projects")).toHaveLength(0);
+  const tick = due();
+  exec(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at)
+    values('interrupted',?,'old','test','creating',0,0),('recent',?,'new','test','creating',?,?)`, user, user, tick, tick);
+  remove.mockClear().mockResolvedValue(true);
+  await runHostedRepoCleanupCron(env, tick);
+  expect(remove.mock.calls.flat().sort()).toEqual([slug, unseeded, "old"].sort());
+  expect(rows("select slug from daex_hosted_repos where state <> 'deleted'")).toEqual([{ slug: "new" }]);
+  expect((await call("projects/hosted", input)).status).toBe(201);
+});
+
+it("gives a new project the one first commit that every computer makes, and Git takes it", async () => {
+  const { call, env } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const repo = mkdtempSync(join(tmpdir(), "daex-first-commit-"));
+  try {
+    const git = (args: string[], input?: Uint8Array) => execFileSync("git", args, { cwd: repo, input });
+    git(["init", "-q", "--bare"]);
+    const storage = "http://127.0.0.1:9/git/test/";
+    const listRefs = async () => ({ head: null, refs: git(["for-each-ref", "--format=%(refname) %(objectname)"]).toString().trim().split("\n").filter(Boolean)
+      .map((line) => ({ name: line.split(" ")[0]!, hash: line.split(" ")[1]! })) });
+    env.ARTIFACTS.get = (async (slug: string) => ({ remote: storage + slug + ".git", listRefs, createToken: async () => ({ plaintext: "storage" }) })) as unknown as typeof env.ARTIFACTS.get;
+    const network = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).startsWith(storage)) return network(input, init);
+      return new Response(new Uint8Array(git(["receive-pack", "--stateless-rpc", "."], new Uint8Array(await (init!.body as Blob).arrayBuffer()))));
+    });
+    expect((await call("projects/hosted", { name: "New", initialSeed: true })).status).toBe(201);
+    expect((await listRefs()).refs).toEqual([{ name: main, hash: FIRST_COMMIT.oid }]);
+    expect(git(["cat-file", "commit", "main"]).toString()).toBe(FIRST_COMMIT.text);
+    git(["fsck", "--strict"]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+it("closes the gate across midnight, meters only unverified spend and groups an IPv6 /64", async () => {
+  const { env, exec } = await setup();
+  const now = Date.UTC(2026, 11, 8, 23, 59);
+  const account = await loadAccount(env, user, now);
+  await writeCloudSetting(env, "free_github_gate", "open", null, now);
+  for (let i = 1; i <= 4; i++) {
+    const request = new Request(site, { headers: { "cf-connecting-ip": "2001:db8::" + i, "x-forwarded-for": "10.0.0." + i } });
+    const result = await unverifiedLimit(env, request, await loadAccount(env, "user_" + i, now), "cloud_create", now);
+    expect(result.soft).toBe(i === 4);
+  }
+  for (let i = 1; i <= 11; i++) {
+    const result = await unverifiedLimit(env, new Request(site), account, "cloud_create", now);
+    expect(result.refusal?.status).toBe(i > 10 ? 429 : undefined);
+  }
+  await env.DB.batch([
+    ...spendStatements(env, account.user_id, "compute", 24_000_000, now),
+    ...spendStatements(env, user, "free_models", 26_000_000, now + 120_000),
+  ]);
+  await evaluateUnverifiedSpendBackstop(env, now + 120_000);
+  expect((await readCloudSettings(env)).free_github_gate).toBe("on");
+  expect(await tightenedBar(env, user, now + 120_000)).toBe(true);
+  exec("insert into cloud_free_github_claims values (123,?,?)", user, now);
+  await env.DB.batch(spendStatements(env, user, "artifacts", 500, now + 120_000));
+  expect((await unverifiedSummary(env, now + 120_000)).totalMicros).toBe(50_000_000);
+  expect(await tightenedBar(env, user, now + 120_000)).toBe(false);
+});
+
+it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {
+  const { env, call, exec, rows } = await setup();
+  Object.assign(env, { POSTHOG_PROJECT_TOKEN: "test", POSTHOG_HOST: "https://analytics.test" });
+  const offer = (web: boolean) => call("surveys/offer", { launchId: crypto.randomUUID(), consent: true }, web);
+  expect(await (await offer(false)).json()).toBeNull();
+  exec("update account_survey_history set first_seen_at = ?", Date.now() - 4 * day);
+  const captures: string[] = [];
+  let failShown = true;
+  const real = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (!String(url).startsWith("https://analytics.test")) return real(url, init);
+    if (String(url).includes("/flags/")) return Response.json({ flags: { "surveys-real-users": { enabled: true } } });
+    if (String(url).includes("/api/surveys/")) return Response.json({ surveys: [{
+      id: "invalid", name: "[ade:early] Duplicate IDs", start_date: "2025-02-01", type: "api",
+      questions: [{ id: "q", type: "rating", scale: 5, question: "How?" }, { id: "q", type: "open", question: "Why?" }],
+    }, {
+      id: "s1", name: "[ade:early] Feedback", start_date: "2025-01-01", type: "api",
+      questions: [{ id: "q", type: "rating", scale: 5, question: "How?" }, { id: "text", type: "open", question: "Why?" }],
+    }] });
+    if (failShown) {
+      failShown = false;
+      return new Response(null, { status: 503 });
+    }
+    if (captures.length === 1 && String(init?.body).includes('"$survey_response_q":"1"')) return new Response("down", { status: 503 });
+    captures.push(String(init?.body));
+    return Response.json({ status: 1 });
+  });
+  const offers = await Promise.all([offer(true), offer(false)].map(async (op) => (await op).json() as Promise<SurveyOffer | null>));
+  expect(offers.filter(Boolean)).toHaveLength(1);
+  expect((offers[0] ?? offers[1])?.survey.id).toBe("s1");
+  const web = !!offers[0];
+  const input = { offerId: (offers[0] ?? offers[1])!.offerId, consent: true, surveyId: "s1" };
+  const send = { ...input, kind: "sent", eventId: crypto.randomUUID(), answers: { q: "4", text: "Feedback from alice@example.com with ghp_abcdefghijklmnopqrstuvwxyz0123456789" } };
+  expect((await call("surveys/event", send, web)).status).toBe(409);
+  const shown = { ...input, kind: "shown", eventId: crypto.randomUUID() };
+  expect((await call("surveys/event", shown, web)).status).toBe(503);
+  expect(rows("select state from account_survey_offers")).toEqual([{ state: "reserved" }]);
+  expect(rows("select * from account_survey_seen")).toHaveLength(0);
+  expect(rows("select last_shown_at from account_survey_history")).toEqual([{ last_shown_at: 0 }]);
+  expect(await (await offer(!web)).json()).toBeNull();
+  expect((await call("surveys/event", shown, web)).status).toBe(200);
+  expect(rows("select survey_id from account_survey_seen")).toEqual([{ survey_id: "s1" }]);
+  expect((await call("surveys/event", { ...send, answers: { q: "4", text: "x".repeat(2001) } }, web)).status).toBe(400);
+  expect((await call("surveys/event", { ...send, answers: { ...send.answers, q: "1" } }, web)).status).toBe(503);
+  const receipt = await (await call("surveys/event", send, web)).json();
+  expect(receipt).toMatchObject({ accepted: true });
+  expect(await (await call("surveys/event", send, web)).json()).toEqual(receipt);
+  expect((await call("surveys/event", { ...send, answers: { q: "1" } }, web)).status).toBe(409);
+  expect(await (await offer(!web)).json()).toBeNull();
+  expect(captures).toHaveLength(2);
+  const sentPayload = JSON.parse(captures[1]) as { properties: Record<string, unknown> };
+  expect(sentPayload.properties).toMatchObject({
+    $survey_name: "[ade:early] Feedback",
+    $survey_response: "4",
+    $survey_response_q: "4",
+  });
+  expect(String(sentPayload.properties.$survey_response_text)).toContain("Feedback from [email]");
+  expect(captures.join("")).not.toMatch(/alice@example\.com|ghp_abcdefghijklmnopqrstuvwxyz0123456789/);
+  expect(JSON.stringify(rows("select * from account_survey_events"))).not.toContain("Feedback");
+});
+
+async function hosted() {
+  const db = await setup();
+  await writeCloudSetting(db.env, "free_github_gate", "open", null, Date.now());
+  db.exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Mac");
+  const { project, remoteUrl } = await (await db.call("projects/hosted", { name: "Local label" })).json() as HostedCreateResponse;
+  const path = "projects/" + project.id + "/";
+  const token = async (scope: "read" | "write") => {
+    const res = await db.call(path + "git-token", { machineKey, scope });
+    expect(res.status).toBe(200);
+    return { authorization: "Bearer " + (await res.json() as GitTokenResponse).token };
+  };
+  return { ...db, project, remoteUrl, path, token };
+}
+
+it("revives even an overdue pending deletion in one transaction and refuses a purged project", async () => {
+  const { env, path, project, call, exec, rows, token } = await hosted();
+  const readd = () => call("projects", { name: project.name, host: "daex", repoKey: project.repoKey });
+  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  exec("update daex_hosted_repos set delete_after_at = 1");
+  await token("read");
+  expect(await (await readd()).json()).toMatchObject({ revived: true, project: { id: project.id, removedAt: null } });
+  expect(rows("select state, delete_after_at from daex_hosted_repos")).toEqual([{ state: "active", delete_after_at: null }]);
+  await runHostedRepoCleanupCron(env, due());
+  await token("write");
+  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  vi.spyOn(env.ARTIFACTS, "delete").mockResolvedValueOnce(false);
+  await runHostedRepoCleanupCron(env, due());
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "pending_delete" }]);
+  await token("read");
+  expect((await call(path + "restore-hosted", {})).ok).toBe(true);
+  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  await runHostedRepoCleanupCron(env, due());
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "deleted" }]);
+  expect((await readd()).ok).toBe(false);
+  expect(rows("select removed_at from account_projects")[0].removed_at).not.toBeNull();
+});
+
+it("pins an unrelated default tip before receive-pack and refuses oversized or client-written recovery refs", async () => {
+  const { env, remoteUrl, token, refs } = await hosted();
+  const headers = await token("write");
+  const update = (ref: string) => gitProxy(new Request(remoteUrl + "/git-receive-pack", {
+    method: "POST", headers, body: pkt(oid + " " + hidden + " " + ref + "\0report-status\n") + "0000",
+  }), env);
+  const sent: string[] = [];
+  const prefix = "refs/daex/recovery/main/";
+  for (let i = 0; i < 10; i++) refs.push({ name: prefix + "100000000000" + i, hash: oid });
+  let reject = true;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const command = (await new Response(init?.body).text()).slice(4).split("\0")[0];
+    sent.push(command);
+    const [old, next, ref] = command.split(" ");
+    if (ref === main && reject) return new Response(pkt("unpack ok\n") + pkt("ng " + ref + " denied\n") + "0000");
+    if (ref === main) refs[0].hash = hidden;
+    else if (old === "0".repeat(40)) refs.push({ name: ref, hash: next });
+    else if (next === "0".repeat(40)) {
+      const index = refs.findIndex((entry) => entry.name === ref && entry.hash === old);
+      if (index >= 0) refs.splice(index, 1);
+    }
+    return new Response(pkt("unpack ok\n") + pkt("ok " + ref + "\n") + "0000");
+  });
+  expect((await update("refs/heads/" + "\u00e9".repeat(121))).status).toBe(400);
+  expect((await update("refs/daex/recovery/main/overwrite")).status).toBe(403);
+  for (const ref of ["refs/daex/recovery", "refs/notes/comments", "refs/daex/other"]) expect((await update(ref)).status).toBe(403);
+  const original = refs.slice();
+  expect(await (await update(main)).text()).toContain("ng " + main);
+  expect(refs).toEqual(original);
+  reject = false;
+  sent.length = 0;
+  const result = await update(main);
+  expect(result.status).toBe(200);
+  await result.text();
+  expect(sent).toEqual([expect.stringContaining("0".repeat(40) + " " + oid + " " + prefix), oid + " " + hidden + " " + main,
+    oid + " " + "0".repeat(40) + " " + prefix + "1000000000000"]);
+  expect(refs.filter(({ name }) => name.startsWith(prefix))).toHaveLength(10);
+});
+
+async function github() {
+  const db = await hosted();
+  const { env, call, path } = db;
+  const runtime = await githubAppRuntime(Object.assign(env, {
+    GITHUB_APP_CLIENT_ID: "test", GITHUB_APP_CLIENT_SECRET: "test", GITHUB_APP_TOKEN_KEY: btoa("x".repeat(32)),
+  }));
+  await saveGrant(runtime!, user, { login: "owner", id: 1 }, {
+    accessToken: "test", accessExpiresAt: Date.now() + 90 * day, refreshToken: null, refreshExpiresAt: null,
+  }, "web_flow", Date.now());
+  const source = { [main]: oid, "refs/heads/topic": oid, "refs/tags/release": oid } as Record<string, string>;
+  const remote: Record<string, string> = {};
+  const repo = { id: 33, name: "target", owner: { login: "owner" }, private: true };
+  const fault = { beforePack: async () => {}, nameTaken: false, changed: false, omitTag: false, lostResponse: false, oversized: false, deleted: false, compare: "ahead", creates: 0 };
+  const transfers: string[] = [];
+  const original = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === "127.0.0.1") return original(input, init);
+    if (url.pathname === "/user/installations") return Response.json({ installations: [
+      { account: { login: "owner" }, permissions: { repository_creation: "write" } },
+    ] });
+    if (url.pathname === "/user/repos") {
+      fault.creates++;
+      return Response.json(repo, { status: fault.nameTaken ? 422 : 201 });
+    }
+    if (url.pathname === "/repos/owner/target") {
+      if (fault.changed) delete remote[main];
+      return Response.json(repo, { status: fault.deleted ? 404 : 200 });
+    }
+    if (url.pathname === "/repos/owner/target/compare/" + oid + "..." + hidden) return Response.json({ status: fault.compare });
+    if (url.pathname.endsWith("/info/refs")) {
+      const service = url.searchParams.get("service");
+      const refs = url.hostname.endsWith(".artifacts.cloudflare.net") ? source : remote;
+      const ad = Object.entries(refs).map(([ref, hash], i) =>
+        pkt(hash + " " + ref + (i ? "" : "\0report-status") + "\n")).join("");
+      return new Response(pkt("# service=" + service + "\n") + "0000"
+        + (ad || pkt("0".repeat(40) + " capabilities^{}\0report-status atomic\n")) + "0000");
+    }
+    if (url.pathname.endsWith("/git-upload-pack")) {
+      await fault.beforePack();
+      transfers.push(await new Response(init?.body).text());
+      return new Response("0008NAK\nPACK" + "x".repeat(32), fault.oversized ? { headers: { "content-length": "50000000" } } : {});
+    }
+    if (!url.pathname.endsWith("/git-receive-pack")) throw new Error("Unexpected Git request");
+    const push = await new Response(init?.body).text();
+    transfers.push(push);
+    const sent = [...push.matchAll(/0{40} ([0-9a-f]{40}) (refs\/[^\0\n]+)/g)];
+    for (const [, hash, ref] of sent) remote[ref] = hash;
+    if (fault.lostResponse) throw new Error("connection dropped after receive");
+    return new Response(pkt("unpack ok\n") + sent.map(([, , ref]) => ref).filter((ref) => !fault.omitTag || !ref.startsWith("refs/tags/")).map((ref) => pkt("ok " + ref + "\n")).join("") + "0000");
+  });
+  const publish = (options = {}) => call(path + "publish-direct", { name: "target", isPrivate: true, ...options }, true);
+  return { ...db, fault, repo, source, remote, transfers, publish, remove: vi.spyOn(env.ARTIFACTS, "delete") };
+}
+
+it("retains unique private saves through a lost push acknowledgement, retry and cleanup until owner acknowledgement", async () => {
+  const { env, project, path, remoteUrl, call, rows, source, remote, fault, transfers, token, publish, remove } = await github();
+  const recovery = "refs/daex/recovery/main/123";
+  source[recovery] = hidden;
+  const save = "refs/daex/save/lane/mac";
+  source[save] = hidden;
+  fault.lostResponse = true;
+  expect((await publish()).status).toBe(502);
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "active" }]);
+  const [move] = rows("select move_id, target_github_repo_id, transfer_phase from daex_hosted_repo_publish_moves join daex_hosted_publish_manifests using(move_id)");
+  expect(move).toMatchObject({ target_github_repo_id: 33, transfer_phase: "pushing" });
+  expect(remote[save]).toBeUndefined();
+  expect(transfers.join("")).not.toMatch(/refs\/daex|2{40}/);
+  expect(transfers[1]).toContain("report-status atomic");
+  expect(transfers[0].match(/want /g)).toHaveLength(1);
+  fault.oversized = true; // A completed push must not require another source pack.
+  const result = await (await publish({ resumeMoveId: move.move_id })).json() as { moveId: string };
+  expect(result).toMatchObject({ state: "pushed", retainedPrivateSaves: [recovery, save], project: { id: project.id, name: "target" } });
+  expect(fault.creates).toBe(1);
+  expect(transfers.filter((body) => body.includes("PACK"))).toHaveLength(1);
+  expect(rows("select delete_after_at - published_at as grace from daex_hosted_repos")).toEqual([{ grace: 30 * day }]);
+  const now = due();
+  await runHostedRepoCleanupCron(env, now);
+  expect(remove).not.toHaveBeenCalled();
+  const read = await gitProxy(new Request(remoteUrl + "/info/refs?service=git-upload-pack", { headers: await token("read") }), env);
+  expect(await read.text()).toContain(hidden + " " + save);
+  expect((await call(path + "publish/acknowledge-private-saves", { moveId: result.moveId, acknowledge: true })).ok).toBe(true);
+  source["refs/heads/late"] = hidden;
+  await runHostedRepoCleanupCron(env, now + day);
+  delete source["refs/heads/late"];
+  source[recovery] = "3".repeat(40);
+  await runHostedRepoCleanupCron(env, now + 2 * day);
+  source[recovery] = hidden;
+  fault.changed = true;
+  await runHostedRepoCleanupCron(env, now + 3 * day);
+  expect(remove).not.toHaveBeenCalled();
+  fault.changed = false;
+  remote[main] = oid;
+  await runHostedRepoCleanupCron(env, now + 4 * day);
+  expect(remove).toHaveBeenCalledOnce();
+});
+
+it("defers cleanup on branch loss, name reuse, GitHub deletion or disconnect and keeps read access after gate closure", async () => {
+  const { env, publish, remote, repo, fault, exec, token, remove, rows } = await github();
+  expect((await publish({ existingEmptyRepo: true })).status).toBe(200);
+  expect(fault.creates).toBe(0);
+  const now = due();
+  delete remote["refs/heads/topic"];
+  await runHostedRepoCleanupCron(env, now);
+  expect(rows("select next_cleanup_attempt_at from daex_hosted_cleanup")).toEqual([{ next_cleanup_attempt_at: now + 3_600_000 }]);
+  remote["refs/heads/topic"] = oid;
+  repo.id++;
+  await runHostedRepoCleanupCron(env, now + day);
+  repo.id--;
+  fault.deleted = true;
+  await runHostedRepoCleanupCron(env, now + 2 * day);
+  fault.deleted = false;
+  exec("delete from github_app_grants");
+  await writeCloudSetting(env, "free_github_gate", "on", null, Date.now());
+  await runHostedRepoCleanupCron(env, now + 3 * day);
+  expect(remove).not.toHaveBeenCalled();
+  expect(rows("select failures from daex_hosted_cleanup")).toEqual([{ failures: 4 }]);
+  await token("read");
+});
+
+it("requires GitHub ancestry for a changed branch even with machine attestation", async () => {
+  const { path, call, remote, fault } = await github();
+  const { moveId } = await (await call(path + "publish/start", { targetOwner: "owner", targetName: "target" })).json() as { moveId: string };
+  expect((await call(path + "publish/freeze", { moveId })).ok).toBe(true);
+  remote[main] = hidden;
+  const finish = () => call(path + "publish/switch", { moveId, targetRepoId: 33, verifiedRefs: remote, fastForwardedFrom: { [main]: oid } });
+  fault.compare = "diverged";
+  expect((await finish()).status).toBe(409);
+  fault.compare = "ahead";
+  expect((await finish()).status).toBe(200);
+});
+
+it("rejects incomplete acknowledgements and refuses to adopt foreign refs or a replaced retry target", async () => {
+  const { fault, remote, publish, repo, token } = await github();
+  fault.omitTag = true;
+  expect((await publish()).status).toBe(409);
+  await token("write");
+  remote["refs/heads/foreign"] = hidden;
+  expect((await publish()).status).toBe(409);
+  delete remote["refs/heads/foreign"];
+  repo.id++;
+  expect((await publish()).status).toBe(409);
+  repo.id--;
+  expect((await publish()).status).toBe(200);
+  expect(fault.creates).toBe(1);
+});
+
+it("rejects an oversized pack before creating a GitHub repository and thaws writes", async () => {
+  const { publish, fault, token } = await github();
+  fault.oversized = true;
+  const res = await publish();
+  expect(res.status).toBe(413);
+  expect(await res.json()).toMatchObject({ error: { code: "publish_too_large", fallback: "desktop_machine" } });
+  expect(fault.creates).toBe(0);
+  await token("write");
+});
+
+it("rejects public direct publication, name collisions and nonempty manual targets before any push", async () => {
+  const { publish, fault, rows, remote, transfers } = await github();
+  const refused = async (options: object, status: number, code: string) => {
+    const res = await publish(options);
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject({ error: { code } });
+  };
+  await refused({ isPrivate: false }, 422, "public_publish_requires_desktop");
+  expect(rows("select * from daex_hosted_repo_publish_moves")).toHaveLength(0);
+  fault.nameTaken = true;
+  await refused({}, 409, "repo_name_taken");
+  remote[main] = oid;
+  await refused({ existingEmptyRepo: true }, 409, "destination_not_empty");
+  expect(fault.creates).toBe(1);
+  expect(transfers.some((body) => body.includes("PACK"))).toBe(false);
+});
+
+it("resumes only the missing refs of a non-atomic push against the same frozen manifest", async () => {
+  const { publish, fault, rows, remote, source, transfers } = await github();
+  fault.lostResponse = true;
+  expect((await publish()).status).toBe(502);
+  const [{ move_id: resumeMoveId }] = rows("select move_id from daex_hosted_repo_publish_moves");
+  const tag = "refs/tags/release";
+  delete remote[tag];
+  fault.lostResponse = false;
+  source[tag] = hidden;
+  expect((await publish({ resumeMoveId })).status).toBe(409);
+  source[tag] = oid;
+  expect((await publish({ resumeMoveId })).status).toBe(200);
+  expect(transfers.at(-1)).toContain("0".repeat(40) + " " + oid + " " + tag + "\0report-status\n");
+  expect(transfers.at(-1)).not.toContain("refs/heads/");
+  expect(remote).toEqual(source);
+  expect(fault.creates).toBe(1);
+});
+
+it("holds the lease through EOF and meters partial writes and ambiguous receive-pack outcomes", async () => {
+  const { env, remoteUrl, token, rows, path, call } = await hosted();
+  const headers = await token("write");
+  const ref = "refs/heads/topic";
+  const body = pkt(oid + " " + hidden + " " + ref + "\0report-status\n")
+    + pkt(oid + " " + hidden + " refs/tags/test\n") + "0000";
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const push = () => gitProxy(new Request(remoteUrl + "/git-receive-pack", { method: "POST", headers, body }), env);
+  const leases = () => rows("select lease_id from daex_hosted_pushes").length;
+  const { moveId } = await (await call(path + "publish/start", { targetOwner: "owner", targetName: "target" })).json() as { moveId: string };
+  const real = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (!String(url).includes("artifacts.cloudflare.net")) return real(url, init);
+    await new Response(init?.body).text();
+    return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
+  });
+  const activeLeases = () => rows("select lease_id from daex_hosted_pushes where expires_at > ?", Date.now()).length;
+  const reservedSum = () => Number(rows("select coalesce(sum(reserved_bytes),0) as b from daex_hosted_pushes")[0]?.b ?? 0);
+  let charged = 0;
+  for (const end of ["cancel", "error", "ng", "partial", "ok"]) {
+    const res = await push();
+    expect(res.status).toBe(200);
+    expect(activeLeases()).toBe(1);
+    if (end === "cancel") await res.body!.cancel();
+    else if (end === "error") {
+      stream.error(new Error("dropped"));
+      await expect(res.text()).rejects.toThrow("dropped");
+    } else {
+      expect((await call(path + "publish/freeze", { moveId })).status).toBe(409);
+      const report = pkt("unpack ok\n") + pkt(end === "ng" ? "ng " + ref + " denied\n" : "ok " + ref + "\n")
+        + pkt(end === "ok" ? "ok refs/tags/test\n" : "ng refs/tags/test denied\n") + "0000";
+      const status = pkt("\x02progress\n") + pkt("\x01" + report.slice(0, 2)) + pkt("\x01" + report.slice(2)) + "0000";
+      stream.enqueue(new TextEncoder().encode(status.slice(0, 9)));
+      stream.enqueue(new TextEncoder().encode(status.slice(9)));
+      stream.close();
+      expect(await res.text()).toBe(status);
+    }
+    expect(reservedSum()).toBe(0);
+    if (end === "cancel" || end === "error") {
+      // Uncertain outcomes keep a short settle window that blocks publish/freeze without double-charging quota.
+      expect(activeLeases()).toBe(1);
+      expect((await call(path + "publish/freeze", { moveId })).status).toBe(409);
+      env.DB.prepare("delete from daex_hosted_pushes").run();
+    } else {
+      expect(leases()).toBe(0);
+    }
+    if (end !== "ng") charged += body.length;
+    expect(rows("select size_bytes from daex_hosted_repos")).toEqual([{ size_bytes: charged }]);
+    expect(rows("select sum(push_bytes) as bytes from daex_hosted_usage_days")).toEqual([{ bytes: charged }]);
+  }
+  vi.mocked(globalThis.fetch).mockImplementationOnce(async (_, init) => {
+    await new Response(init?.body).text();
+    throw new Error("lost after dispatch");
+  });
+  expect((await push()).status).toBe(502);
+  expect(rows("select size_bytes from daex_hosted_repos")).toEqual([{ size_bytes: charged + body.length }]);
+  expect(reservedSum()).toBe(0);
+  expect((await call(path + "publish/freeze", { moveId })).status).toBe(409);
+  env.DB.prepare("update daex_hosted_pushes set expires_at = 0").run();
+  expect((await call(path + "publish/freeze", { moveId })).status).toBe(200);
+});
+
+it("enforces repository and account quotas before forwarding and hard locks even existing recovery tokens", async () => {
+  const { env, remoteUrl, token, exec, path, call, rows } = await hosted();
+  const headers = await token("write");
+  const recovery = await token("read");
+  const read = () => gitProxy(new Request(remoteUrl + "/info/refs?service=git-upload-pack", { headers: recovery }), env);
+  const body = pkt(oid + " " + hidden + " refs/heads/topic\0report-status\n") + "0000";
+  const push = () => gitProxy(new Request(remoteUrl + "/git-receive-pack", { method: "POST", headers, body }), env);
+  const real = globalThis.fetch;
+  const forwarded = vi.fn(() => new Response("refs"));
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) =>
+    String(url).includes("artifacts.cloudflare.net") ? forwarded() : real(url, init));
+  exec("update daex_hosted_repos set size_bytes = 999999999");
+  expect((await push()).status).toBe(413);
+  exec("update daex_hosted_repos set size_bytes = 1");
+  exec("insert into daex_hosted_repos(project_id,user_id,slug,namespace,size_bytes,created_at,updated_at) values('second',?,'other','test',999999999,0,0)", user);
+  expect((await push()).status).toBe(413);
+  expect(forwarded).not.toHaveBeenCalled();
+  expect(rows("select * from daex_hosted_pushes")).toHaveLength(0);
+  exec("update daex_hosted_repos set size_bytes = ? where project_id = 'second'", 999999999 - body.length);
+  const sized = () => gitProxy(new Request(remoteUrl + "/git-receive-pack", {
+    method: "POST", headers: { ...headers, "content-length": String(body.length) }, body,
+  }), env);
+  exec(`insert into daex_hosted_pushes(lease_id,project_id,user_id,expires_at,reserved_bytes)
+    values('other-push','second',?,?,1)`, user, Date.now() + 60_000);
+  expect((await sized()).status).toBe(413);
+  exec("update daex_hosted_pushes set expires_at = 0");
+  await runHostedRepoCleanupCron(env, Date.now());
+  const simultaneous = await Promise.all([sized(), sized()]);
+  expect(simultaneous.map((response) => response.status).sort()).toEqual([200, 413]);
+  expect(await simultaneous.find((response) => response.status === 413)!.text()).toContain("storage_quota_exceeded");
+  expect(forwarded).toHaveBeenCalledTimes(1);
+  expect(rows("select reserved_bytes from daex_hosted_pushes")).toEqual([{ reserved_bytes: body.length }]);
+  exec("update daex_hosted_pushes set expires_at = 0");
+  const retry = await sized();
+  expect(retry.status).toBe(200);
+  await retry.body!.cancel();
+  await simultaneous.find((response) => response.ok)!.body!.cancel();
+  expect(await (await read()).text()).toBe("refs");
+  exec("update daex_hosted_repos set hard_locked_at = 1");
+  const mint = () => call(path + "git-token", { machineKey, scope: "read" });
+  expect((await mint()).status).toBe(403);
+  expect((await read()).status).toBe(403);
+  exec("update daex_hosted_repos set hard_locked_at = null");
+  exec("insert into cloud_blocks(user_id,reason,created_at) values(?, 'test', ?)", user, Date.now());
+  expect((await mint()).status).toBe(200);
+  exec("update cloud_blocks set created_at = ?", Date.now() - 31 * day);
+  expect((await mint()).status).toBe(403);
+  expect((await read()).status).toBe(403);
+});
+
+it("purges independent account data and retries only failed Artifacts deletions", async () => {
+  const { env, exec, rows, token, call, path } = await hosted();
+  await token("read");
+  const move = await (await call(path + "publish/start", { targetOwner: "owner", targetName: "target" })).json() as { moveId: string };
+  expect((await call(path + "publish/freeze", { moveId: move.moveId })).ok).toBe(true);
+  exec("insert into daex_hosted_repos(project_id,user_id,slug,namespace,created_at,updated_at) values('second',?,'other','test',0,0)", user);
+  exec("insert into daex_hosted_cleanup(project_id) values('second')");
+  exec(`insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at)
+    values('unfinished',?,'creating','test','creating',?,0), ('failed',?,'failed','test','pending_delete',0,0)`, user, Date.now(), user);
+  exec("insert into account_survey_days values(?,1)", user);
+  Object.assign(env, {
+    PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+  });
+  await recordAccountErasure(env.DB, user, Date.now() - 8 * day);
+  const remove = vi.spyOn(env.ARTIFACTS, "delete").mockImplementation(async (...args: unknown[]) => args[0] !== "other");
+  await runAccountErasureRepeats(env, Date.now());
+  expect(rows("select failures from account_erasures")).toEqual([{ failures: 1 }]);
+  expect(rows("select slug from daex_hosted_repos order by slug")).toEqual([{ slug: "creating" }, { slug: "other" }]);
+  expect(remove.mock.calls).not.toContainEqual(["creating"]);
+  exec("update daex_hosted_repos set created_at = 0 where state = 'creating'");
+  for (const table of ["daex_git_tokens", "daex_hosted_usage_days", "daex_hosted_repo_publish_moves", "daex_hosted_publish_manifests", "daex_hosted_cleanup", "account_survey_days", "account_projects"]) {
+    expect(rows("select * from " + table)).toHaveLength(0);
+  }
+  remove.mockClear().mockResolvedValue(true);
+  expect(await eraseAccountData(env, user)).toBeNull();
+  expect(remove.mock.calls.flat().sort()).toEqual(["creating", "other"]);
+  expect(rows("select * from daex_hosted_repos")).toHaveLength(0);
+});
+
+it("refuses a second buffered publish while the isolate holds a pack", async () => {
+  const { fault, publish } = await github();
+  let ready!: () => void, release!: () => void;
+  const pending = new Promise<void>((resolve) => { ready = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  fault.beforePack = () => { ready(); return gate; };
+  const first = publish();
+  await pending;
+  try {
+    const busy = await publish();
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("Retry-After")).toBe("5");
+    expect(await busy.json()).toMatchObject({ error: { code: "publish_busy" } });
+  } finally { release(); }
+  expect((await first).status).toBe(200);
+});
+
+it("keeps an accepted REST deletion locked until storage confirms absence", async () => {
+  const { env, path, call, rows } = await hosted();
+  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  const rest = { ...env, ARTIFACTS: undefined, CLOUDFLARE_ARTIFACTS_TOKEN: "test" };
+  const requests: string[] = [];
+  let present = true;
+  const real = globalThis.fetch;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (!String(input).startsWith("https://api.cloudflare.com/")) return real(input, init);
+    requests.push(init!.method!);
+    if (init?.method === "DELETE") return new Response("deleting", { status: 202 });
+    return present ? Response.json({ success: true, result: {} }) : new Response(null, { status: 404 });
+  });
+  const now = due();
+  await runHostedRepoCleanupCron(rest, now);
+  expect(requests).toEqual(["DELETE", "GET"]);
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "pending_delete" }]);
+  expect((await call(path + "restore-hosted", {})).status).toBe(409);
+  present = false;
+  await runHostedRepoCleanupCron(rest, now + day);
+  expect(requests).toEqual(["DELETE", "GET", "GET"]);
+  expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "deleted" }]);
+});

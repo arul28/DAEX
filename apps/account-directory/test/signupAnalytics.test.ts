@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
+import { sqliteD1 } from "./sqliteD1";
 
 const SECRET_BYTES = Buffer.from("test-signing-secret-bytes-0123456789");
 const ENV: SignupAnalyticsEnv = {
@@ -49,6 +50,25 @@ describe("Clerk sign-up webhook", () => {
     vi.unstubAllGlobals();
   });
 
+  it("saves the promo code an ad's link carried, once however often Clerk delivers the sign-up, and never text that isn't a code", async () => {
+    const data = sqliteD1();
+    const background: Promise<unknown>[] = [];
+    const signUp = (id: string, code: unknown, createdAt = userCreated.data.created_at) => handleSignupAnalyticsRequest(
+      delivery({ ...userCreated, data: { ...userCreated.data, id, created_at: createdAt, unsafe_metadata: { daex_signup_code: code } } }),
+      { ...ENV, CLERK_SECRET_KEY: "sk_test_clerk", DB: data.DB } as SignupAnalyticsEnv,
+      (work) => background.push(work),
+    );
+
+    for (const code of ["SHIPIOS", "SHIPIOS"]) expect((await signUp("user_ad", code)).status).toBe(200);
+    expect((await signUp("user_odd", "person@example.com")).status).toBe(200);
+    // Delivered again long after, while Clerk can't give the date: the signed event's own date refuses it.
+    expect((await signUp("user_late", "SHIPIOS", NOW_SECONDS * 1000 - 40 * 24 * 60 * 60_000)).status).toBe(200);
+    await Promise.all(background);
+
+    expect(data.rows("select user_id, code, state from cloud_promo_redemptions")).toEqual([{ user_id: "user_ad", code: "SHIPIOS", state: "pending" }]);
+    expect(JSON.stringify(captures)).not.toContain("person@example.com");
+  });
+
   it("records one ade_signed_up per account, on the id ADE clients identify with, without the email", async () => {
     expect((await handleSignupAnalyticsRequest(delivery(userCreated), ENV)).status).toBe(200);
     // Svix retries a delivery under the same id: same uuid, so PostHog keeps one.
@@ -63,6 +83,35 @@ describe("Clerk sign-up webhook", () => {
       properties: { signup_method: "github", $set_once: { clerk_user_id: "user_2abc" } },
     });
     expect(JSON.stringify(captures[0])).not.toContain("person@example.com");
+  });
+
+  it("reads 1-step GitHub signup_method from server-set private_metadata when external_accounts is empty, and ignores unsafe_metadata", async () => {
+    const oneStepGithub = {
+      type: "user.created",
+      data: {
+        id: "user_1step_gh",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        private_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(oneStepGithub), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "github" } });
+
+    captures.length = 0;
+    const spoofed = {
+      type: "user.created",
+      data: {
+        id: "user_spoof",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        unsafe_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(spoofed), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "email" } });
   });
 
   // The client writes unsafe_metadata, so only closed-list values pass.

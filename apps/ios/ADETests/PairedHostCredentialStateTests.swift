@@ -99,6 +99,51 @@ final class PairedHostCredentialStateTests: XCTestCase {
     }
   }
 
+  /// A phone set up from another one has its device id but not its security
+  /// key, so a computer paired with the other phone refuses it for good. That
+  /// refusal, and no other, gives the phone an id of its own, kept after a
+  /// restart. Pairings made under the old id keep naming it.
+  @MainActor
+  func testARefusedDeviceKeyGivesThePhoneItsOwnDeviceId() throws {
+    let idKey = "ade.sync.deviceId"
+    let idBeforeTest = UserDefaults.standard.string(forKey: idKey)
+    let baseURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    defer {
+      UserDefaults.standard.set(idBeforeTest, forKey: idKey)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    let backend = RefusingKeychainBackend()
+    backend.items = ["device-id": "copied-id"]
+    let keychain = KeychainService(backend: backend)
+    UserDefaults.standard.set("copied-id", forKey: idKey)
+    let service = SyncService(database: database, keychain: keychain)
+    defer { service.disconnect(clearCredentials: false, suspendAutoReconnect: false) }
+    func refusal(_ message: String) -> Error {
+      NSError(domain: "ADE", code: 5, userInfo: [NSLocalizedDescriptionKey: message, "ADEErrorCode": "auth_failed"])
+    }
+
+    XCTAssertFalse(service.replaceRefusedDeviceId("copied-id", after: refusal("Sync authentication failed.")))
+    XCTAssertEqual(service.deviceId, "copied-id")
+
+    let keyRefusal = refusal("This device could not prove it holds the \(syncDeviceKeyRefusalMarker). Pair it again.")
+    XCTAssertTrue(syncAccountAdoptionFailureIsFatal(keyRefusal), "no other route to the same computer can succeed")
+    XCTAssertTrue(service.replaceRefusedDeviceId("copied-id", after: keyRefusal))
+    let ownId = service.deviceId
+    XCTAssertNotEqual(ownId, "copied-id")
+    XCTAssertEqual(UserDefaults.standard.string(forKey: idKey), ownId)
+    XCTAssertEqual(keychain.readDeviceId(), .value(ownId))
+    XCTAssertTrue(service.replaceRefusedDeviceId("copied-id", after: keyRefusal), "a pairing that began with the old id tries the new one")
+    XCTAssertFalse(service.replaceRefusedDeviceId(ownId, after: keyRefusal), "a computer that refuses every key cannot loop the phone")
+    XCTAssertEqual(service.deviceId, ownId)
+
+    let oldPairing = syncPeerMetadata(["deviceId": ownId], matching: ["kind": "paired", "deviceId": "copied-id"])
+    XCTAssertEqual(oldPairing["deviceId"] as? String, "copied-id")
+  }
+
   /// Each secret the phone keeps, behind a keychain that refuses reads (a
   /// launch before the first unlock): nothing is created or written over it,
   /// and once the keychain answers the phone uses the stored secrets again.
@@ -225,6 +270,8 @@ final class PairedHostCredentialStateTests: XCTestCase {
 /// write is recorded and refused; `refusedAccounts` refuses some reads only;
 /// `refuseDeletes` refuses deletes only.
 private final class RefusingKeychainBackend: KeychainBackend, @unchecked Sendable {
+  /// `SyncService` reads the keychain off the main thread at launch.
+  private let lock = NSRecursiveLock()
   var items: [String: String] = [:]
   var refuseReads = false
   var refusedAccounts: Set<String> = []
@@ -233,6 +280,8 @@ private final class RefusingKeychainBackend: KeychainBackend, @unchecked Sendabl
   private(set) var writes: [String] = []
 
   func copyMatching(_ query: [String: Any]) -> (status: OSStatus, item: CFTypeRef?) {
+    lock.lock()
+    defer { lock.unlock() }
     let account = query[kSecAttrAccount as String] as? String
     if refuseReads || account.map(refusedAccounts.contains) == true { return (errSecInteractionNotAllowed, nil) }
     if query[kSecMatchLimit as String] as? String == kSecMatchLimitAll as String {
@@ -250,6 +299,8 @@ private final class RefusingKeychainBackend: KeychainBackend, @unchecked Sendabl
   }
 
   func update(_ query: [String: Any], fields: [String: Any]) -> OSStatus {
+    lock.lock()
+    defer { lock.unlock() }
     guard let account = query[kSecAttrAccount as String] as? String else { return errSecParam }
     if !refuseReads, items[account] == nil { return errSecItemNotFound }
     return write("update", query, value: fields[kSecValueData as String] as? Data)
@@ -257,6 +308,8 @@ private final class RefusingKeychainBackend: KeychainBackend, @unchecked Sendabl
 
   func delete(_ query: [String: Any]) -> OSStatus {
     defer { onDelete?() }
+    lock.lock()
+    defer { lock.unlock() }
     if refuseDeletes {
       writes.append("delete \(query[kSecAttrAccount as String] as? String ?? "?")")
       return errSecInteractionNotAllowed
@@ -265,6 +318,8 @@ private final class RefusingKeychainBackend: KeychainBackend, @unchecked Sendabl
   }
 
   private func write(_ kind: String, _ query: [String: Any], value: Data?) -> OSStatus {
+    lock.lock()
+    defer { lock.unlock() }
     let account = query[kSecAttrAccount as String] as? String ?? "?"
     writes.append("\(kind) \(account)")
     if refuseReads { return errSecInteractionNotAllowed }

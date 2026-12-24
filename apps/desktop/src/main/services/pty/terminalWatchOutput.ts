@@ -1,4 +1,6 @@
 import { stripAnsiWithOptions } from "../../../shared/ansiStrip";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { sliceUtf8 } from "../../../shared/utf8Text";
 import type { TerminalWatchMatcher } from "../../../shared/terminalWatch";
 
 /**
@@ -50,7 +52,7 @@ export function cleanTerminalOutput(raw: string): string[] {
     if (!visible || !HAS_WORD_CHAR.test(visible)) continue;
     const replacementCount = visible.length - visible.replace(/�/g, "").length;
     if (replacementCount > 0 && replacementCount / visible.length > 0.3) continue;
-    const line = visible.length > LINE_MAX_CHARS ? `${visible.slice(0, LINE_MAX_CHARS)}…` : visible;
+    const line = visible.length > LINE_MAX_CHARS ? `${cutTextAtCodePoint(visible, LINE_MAX_CHARS)}…` : visible;
     if (line === previous) {
       repeats += 1;
       continue;
@@ -120,7 +122,8 @@ export function buildTerminalWatchExcerpt(
     if (bytes + cost > maxBytes) {
       if (kept.length === 0) {
         // One line bigger than the whole budget: keep its tail.
-        kept.unshift(sliceUtf8Tail(line, maxBytes - 1));
+        const room = maxBytes - 1 - Buffer.byteLength("…");
+        kept.unshift(room > 0 ? `…${sliceUtf8(line, room, "end")}` : "");
       }
       break;
     }
@@ -129,18 +132,4 @@ export function buildTerminalWatchExcerpt(
   }
   const omittedLines = selected.filter((line) => line !== "…").length - kept.filter((line) => line !== "…").length;
   return { text: kept.join("\n"), omittedLines: Math.max(0, omittedLines), matchedLines };
-}
-
-/** The `…` marker is 3 bytes in UTF-8. */
-const ELLIPSIS_BYTES = 3;
-
-/** The tail of `text` in at most `maxBytes` UTF-8 bytes, the `…` marker included. */
-function sliceUtf8Tail(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
-  const buffer = Buffer.from(text, "utf8");
-  if (buffer.length <= maxBytes) return text;
-  const room = maxBytes - ELLIPSIS_BYTES;
-  if (room <= 0) return "";
-  // Drop a split leading multibyte sequence rather than show a replacement char.
-  return `…${buffer.subarray(buffer.length - room).toString("utf8").replace(/^\uFFFD+/, "")}`;
 }

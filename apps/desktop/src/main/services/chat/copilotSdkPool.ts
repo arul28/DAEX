@@ -468,3 +468,12 @@ export function releaseCopilotSdkConnection(poolKey: string, generation: number)
   if (entry.refs === 0) { pools.delete(poolKey); entry.pooled.dispose(); }
 }
 
+/** Dispose every pooled Copilot SDK worker (called on app/brain shutdown). */
+export function disposeAllCopilotSdkConnections(): void {
+  const entries = [...pools.values()];
+  pools.clear();
+  for (const entry of entries) {
+    entry.pooled.dispose();
+  }
+}
+

@@ -1,9 +1,11 @@
+import { workerKeyedHash } from "./freePlan";
+import { clientPrefixHash } from "./unverifiedBackstop";
 import { sha256Hex } from "../sinkUtils";
 import { trustedHttpsOrigin } from "../trustedOrigin";
-import { captureCloudSafety, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
-import { sendCloudEmail, type CloudEmailEnv } from "./email";
+import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
+import { lookupClerkUser, sendCloudEmail, type CloudEmailEnv } from "./email";
 import { fail } from "./http";
-import { planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
+import { compPlanOf, planIdOf, reportCloudAbuse, reportCloudFailure, type AccountRow, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * The reads and refusals of ADE Cloud's safety rules (README, "ADE Cloud
@@ -46,12 +48,47 @@ const NOT_BLOCKED_TTL_MS = 30_000;
 const NOT_BLOCKED_MAX = 10_000;
 const notBlockedUntil = new Map<string, number>();
 
-/**
- * {@link isCloudBlocked} for the `/cloud` router: a "not blocked" answer is
- * kept 30 seconds in this isolate. A block still lands at once where it
- * matters: its computers are stopped and cut off by the block itself.
- */
-export async function isCloudBlockedForRequest(env: CloudDb, userId: string): Promise<boolean> {
+export class BlockLookupUnavailable extends Error {
+  constructor() {
+    super("Account verification is temporarily unavailable.");
+  }
+}
+
+const emailHashes = new Map<string, { hash: string; until: number }>();
+
+export async function blockEmailHash(env: CloudEnv, userId: string) {
+  if (!env.CLERK_SECRET_KEY?.trim()) return null;
+  const cached = emailHashes.get(userId);
+  if (cached && cached.until > Date.now()) return cached.hash;
+  let lookup;
+  try {
+    lookup = await lookupClerkUser(env, userId);
+  } catch {
+    throw new BlockLookupUnavailable();
+  }
+  if (lookup.kind === "unavailable") throw new BlockLookupUnavailable();
+  const email = lookup.kind === "found" ? lookup.user.email?.trim().toLowerCase() : null;
+  if (!email) return null;
+  const hash = await workerKeyedHash(env, "ade-cloud-block-email-v1", email);
+  if (emailHashes.size >= NOT_BLOCKED_MAX) emailHashes.clear();
+  emailHashes.set(userId, { hash, until: Date.now() + NOT_BLOCKED_TTL_MS });
+  return hash;
+}
+
+// Never reuse an allow decision for an IP on a different network. Avoid a Clerk
+// round trip entirely until the owner has recorded an email block.
+export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
+  const hash = await clientPrefixHash(env, request);
+  // A shared network is a temporary signal. The identity block itself persists.
+  if (hash && await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
+    .bind(hash, Date.now() - 7 * DAY_MS).first()) return true;
+  if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
+  const email = await blockEmailHash(env, userId);
+  return !!email && !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(email).first();
+}
+
+export async function isCloudBlockedForRequest(env: CloudEnv, userId: string, request?: Request): Promise<boolean> {
+  if (request && await identityBlocked(env, userId, request)) return true;
   const now = Date.now();
   if ((notBlockedUntil.get(userId) ?? 0) > now) return false;
   const blocked = await isCloudBlocked(env, userId);
@@ -67,6 +104,7 @@ export async function isCloudBlockedForRequest(env: CloudDb, userId: string): Pr
 /** Drops the kept "not blocked" answer, after a block in this isolate. */
 export function forgetNotBlocked(userId: string): void {
   notBlockedUntil.delete(userId);
+  emailHashes.delete(userId);
 }
 
 /** SQL that is true when the account in `userIdSql` is not on the block list, for an account select. */
@@ -227,17 +265,18 @@ const ageText = (ms: number): string => {
 /** The facts every owner alert carries about an account: id, plan, ADE account age, GitHub login and its age. Never an email address. */
 async function accountAlertLines(env: CloudDb, userId: string, now: number): Promise<string[]> {
   const row = await env.DB.prepare(`
-    select a.plan, a.paid_plan, a.stripe_status, coalesce(a.account_created_at, a.created_at) as created_at,
+    select a.plan, a.paid_plan, a.stripe_status, a.comp_plan, coalesce(a.account_created_at, a.created_at) as created_at,
       g.github_login, g.github_user_id, ga.github_created_at
     from (select 1) one
     left join cloud_accounts a on a.user_id = ?
     left join github_app_grants g on g.user_id = ?
     left join github_account_ages ga on ga.github_user_id = g.github_user_id
   `).bind(userId, userId).first<{
-    plan: AccountRow["plan"] | null; paid_plan: AccountRow["paid_plan"] | null; stripe_status: string | null; created_at: number | null;
+    plan: AccountRow["plan"] | null; paid_plan: AccountRow["paid_plan"] | null; stripe_status: string | null; comp_plan: string | null; created_at: number | null;
     github_login: string | null; github_user_id: number | null; github_created_at: number | null;
   }>();
-  const plan = row?.plan ? planIdOf({ plan: row.plan, paid_plan: row.paid_plan ?? "plus", stripe_status: row.stripe_status }) : "free (no DAEX Cloud account row yet)";
+  const basePlan = row?.plan ? planIdOf({ plan: row.plan, paid_plan: row.paid_plan ?? "plus", stripe_status: row.stripe_status, comp_plan: row.comp_plan }) : null;
+  const plan = basePlan ? `${basePlan}${row && compPlanOf(row) ? " (gifted)" : ""}` : "free (no DAEX Cloud account row yet)";
   const github = row?.github_login
     ? `${row.github_login} (GitHub id ${row.github_user_id}${row.github_created_at != null ? `, GitHub account ${ageText(now - row.github_created_at)} old` : ", age unknown"})`
     : "not connected";
@@ -279,6 +318,10 @@ export type OwnerAlert = {
   more?: string[];
   /** The analytics step, when the event has one. */
   step?: CloudSafetyStep;
+  /** Optional privacy-safe numeric/categorical dimensions for `ade_cloud_safety`. */
+  safetyExtra?: CloudSafetyExtra;
+  /** Optional closed Sentry tags (e.g. `surface`, `component`) for abuse or warning alerts. */
+  sentryTags?: Record<string, string>;
   /** Saves a `cloud_abuse_events` row and sends a Sentry error too (abuse, not a cap step). */
   abuse?: boolean;
 };
@@ -314,8 +357,17 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now:
     if (alert.abuse) {
       const keyHash = (await sha256Hex(alert.key)).slice(0, 16);
       if (!(await abuseAlreadySaved(env, alert, keyHash))) {
-        await reportCloudAbuse(env, alert.kind, alert.userId, { reason: alert.reason, ...alert.counts, alert: keyHash }, now);
+        await reportCloudAbuse(
+          env,
+          alert.kind,
+          alert.userId,
+          { reason: alert.reason, ...alert.counts, alert: keyHash },
+          now,
+          alert.sentryTags,
+        );
       }
+    } else if (alert.sentryTags) {
+      reportCloudFailure(`cloud.alert.${alert.kind}`, { kind: alert.kind, ...alert.sentryTags }, "cloud-abuse", alert.counts);
     }
     const facts = alert.userId ? await accountAlertLines(env, alert.userId, now) : [];
     const counts = Object.entries(alert.counts ?? {}).map(([name, value]) => `${name}: ${value}`);
@@ -335,7 +387,7 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, alert: OwnerAlert, now:
     await env.DB.prepare("update cloud_owner_alerts set sent_at = ? where alert_key = ?").bind(now, alert.key).run();
     claimed = false;
     // Once the key is kept, so a retried send never counts the step twice.
-    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now);
+    if (alert.step) captureCloudSafety(env, waitUntil, alert.userId, alert.step, alert.key, now, alert.safetyExtra);
   } catch (error) {
     reportCloudFailure("cloud.owner_alert_failed", { alert: alert.kind, message: error instanceof Error ? error.message : "unknown" });
     if (claimed) {

@@ -216,6 +216,30 @@ function markPairingFeatureFound(peer: SyncPeerMetadata): void {
   else if (peer.deviceType === "desktop") markFeatureFound("connect-machine");
 }
 
+const pairingRevokedListeners = new Set<(deviceIds: string[]) => void>();
+
+/**
+ * Told the ids of every device whose pairing any store in this process drops.
+ * Process-wide because several stores work on the one machine-level file, and
+ * what a pairing granted elsewhere (alerts to the phone) has to end with it,
+ * whichever of them ended it.
+ */
+export function onSyncPairingsRevoked(listener: (deviceIds: string[]) => void): () => void {
+  pairingRevokedListeners.add(listener);
+  return () => pairingRevokedListeners.delete(listener);
+}
+
+function announcePairingsRevoked(deviceIds: string[]): void {
+  if (deviceIds.length === 0) return;
+  for (const listener of pairingRevokedListeners) {
+    try {
+      listener(deviceIds);
+    } catch {
+      // The pairing is gone already; a listener cannot undo or block that.
+    }
+  }
+}
+
 export function createSyncPairingStore(args: SyncPairingStoreArgs) {
   fs.mkdirSync(path.dirname(args.filePath), { recursive: true });
   const runtimeHostGrantPath = `${args.filePath}.runtime-host-grants`;
@@ -832,6 +856,7 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
       if (!(normalized in records)) return;
       delete records[normalized];
       writeRecords(records);
+      announcePairingsRevoked([normalized]);
     },
 
     revokeAccountOwnedExcept(currentOwnerUserId: string | null): string[] {
@@ -873,6 +898,7 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
       // A demotion is a real mutation even when nothing was deleted, so the
       // write cannot be gated on `removed` alone.
       if (removed.length > 0 || demoted) writeRecords(records);
+      announcePairingsRevoked(removed);
       return removed;
     },
   };

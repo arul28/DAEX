@@ -1,12 +1,14 @@
 import { connectGithubForCloud, restartGithubConnectAsSignIn } from "../../lib/githubConnect";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { CheckCircle, CircleNotch, GithubLogo } from "@phosphor-icons/react";
+import { useCallback, useEffect, useState } from "react";
+import { CheckCircle, CircleNotch } from "@phosphor-icons/react";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import type { GitHubStatus } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { extractError } from "../../lib/format";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { isImeComposing } from "../../lib/imeComposition";
 import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { githubReachable } from "../../lib/useLocalGithubReachable";
 import { captureGithubConnectFallback } from "../../onboarding/onboardingAnalytics";
 import "./firstRunGithub.css";
@@ -16,7 +18,7 @@ type Mode = "idle" | "gh" | "pat";
 /**
  * Where GitHub stands for "Choose your projects":
  * - `loading`: this computer's GitHub status or the account's App sign-in is still being read.
- * - `not_connected`: no App, no `gh` login, no token. Connect GitHub leads the card.
+ * - `not_connected`: no App, no `gh` login, no token. Setup goes on without it.
  * - `cli_only`: a `gh` login or token works here, the App is not connected.
  * - `connected`: the account's App sign-in works.
  */
@@ -95,48 +97,31 @@ export function useFirstRunGithub({ signedUpWithGithub = false }: { signedUpWith
   };
 }
 
-export type FirstRunGithubStripHandle = {
-  /** Draws the eye to the row and focuses its Connect button ("Open from GitHub" before GitHub is connected). */
-  cue: () => void;
-};
-
 /**
- * "Choose your projects", top of the card: GitHub in one row.
+ * GitHub on "Choose your projects": one quiet line under "Add a folder" and
+ * "Open from GitHub". Setup never needs it.
  * - Not connected: Connect GitHub (GitHub's one screen to install and
- *   authorize), with the `gh` CLI and a pasted token on the line under it.
- * - A `gh` login or token here: Connect GitHub App, for free cloud computers
- *   and sync. The local ways are hidden, since GitHub already works here.
- * - Connected: a quiet line that says so.
- * While GitHub's page is open the button becomes "Finish on GitHub…" with
- * Cancel beside it: the gate has no toasts to carry them.
+ *   authorize), with the `gh` CLI and a pasted token beside it.
+ * - A `gh` login or token here: GitHub already works on this computer, so the
+ *   line only offers the App.
+ * - Connected: says so.
+ * While GitHub's page is open the line says where to finish, with Cancel
+ * beside it: the gate has no toasts to carry them.
  */
-export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
-  github: FirstRunGithub;
-  /** The card's one primary: true only while nothing else on it is the main action. */
-  primary: boolean;
-}>(function FirstRunGithubStrip({ github, primary }, ref) {
+export function FirstRunGithubStrip({ github }: { github: FirstRunGithub }) {
   const account = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [mode, setMode] = useState<Mode>("idle");
   const [token, setToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [cued, setCued] = useState(0);
-  const connectRef = useRef<HTMLButtonElement | null>(null);
 
-  useImperativeHandle(ref, () => ({
-    cue: () => {
-      setCued((value) => value + 1);
-      connectRef.current?.focus({ preventScroll: false });
-      connectRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    },
-  }), []);
-
-  // The cue settles after one pulse.
-  useEffect(() => {
-    if (!cued) return;
-    const timer = window.setTimeout(() => setCued(0), 1_600);
-    return () => window.clearTimeout(timer);
-  }, [cued]);
+  const choose = useCallback((next: Mode) => {
+    setNote(null);
+    setMode(next);
+    if (next === "gh") captureGithubConnectFallback("gh_cli", "first_run");
+    if (next === "pat") captureGithubConnectFallback("pat", "first_run");
+  }, []);
 
   const saveToken = useCallback(async () => {
     const trimmed = token.trim();
@@ -172,160 +157,126 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   }, [github]);
 
   if (github.state === "loading") {
-    return <section className="ade-fr-github ade-fr-github--loading" aria-hidden="true" data-testid="first-run-github" />;
+    return <div className="ade-fr-github" aria-hidden="true" data-testid="first-run-github" />;
   }
 
   if (github.state === "connected") {
     return (
-      <section className="ade-fr-github ade-fr-github--done" data-state="done" aria-label="GitHub" data-testid="first-run-github">
-        <CheckCircle size={15} weight="fill" className="ade-fr-github-done-mark" />
-        <span>
+      <div className="ade-fr-github" data-state="done" data-testid="first-run-github">
+        <CheckCircle size={14} weight="fill" className="ade-fr-github-done-mark" />
+        <span className="ade-fr-github-text">
           GitHub connected{github.login ? <> as <strong>{github.login}</strong></> : null}
         </span>
-      </section>
+      </div>
+    );
+  }
+
+  // CLI-only mode: nothing to offer once `gh` works here, else only `gh auth login`.
+  if (githubCliOnly && github.state === "cli_only") return null;
+
+  const noteLine = note ? <span className="ade-fr-github-note" role="status" title={note}>{note}</span> : null;
+  const back = <button type="button" className="ade-fr-text-btn" onClick={() => choose("idle")}>Back</button>;
+
+  if (account.connecting) {
+    const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
+    return (
+      <div className="ade-fr-github" data-testid="first-run-github">
+        <CircleNotch size={14} weight="bold" className="animate-spin" />
+        <span className="ade-fr-github-text" role="status">
+          {installing ? "Pick your repositories on GitHub." : "Finish on GitHub in your browser."}
+        </span>
+        {installing ? (
+          <button type="button" className="ade-fr-text-btn" onClick={() => void restartGithubConnectAsSignIn()}>
+            Already installed? Sign in instead
+          </button>
+        ) : null}
+        <button type="button" className="ade-fr-text-btn" onClick={cancelGithubAccountAppSignIn}>
+          Cancel
+        </button>
+      </div>
+    );
+  }
+
+  if (githubCliOnly || mode === "gh") {
+    return (
+      <div className="ade-fr-github" data-testid="first-run-github">
+        <BrandMark brand="github" size={14} />
+        <span className="ade-fr-github-text">
+          Run <code>gh auth login</code> in a terminal, then check again.
+        </span>
+        {noteLine}
+        <button type="button" className="ade-fr-text-btn" data-accent="true" onClick={() => void checkGh()}>
+          Check again
+        </button>
+        {githubCliOnly ? null : back}
+      </div>
+    );
+  }
+
+  if (mode === "pat") {
+    return (
+      <form
+        className="ade-fr-github"
+        data-testid="first-run-github"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void saveToken();
+        }}
+      >
+        <BrandMark brand="github" size={14} />
+        <input
+          type="password"
+          className="ade-fr-github-token"
+          placeholder="ghp_... or github_pat_..."
+          aria-label="GitHub token"
+          autoComplete="off"
+          spellCheck={false}
+          autoFocus
+          value={token}
+          disabled={saving}
+          onChange={(event) => setToken(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || isImeComposing(event)) return;
+            // Leaves the token field, not setup.
+            event.preventDefault();
+            choose("idle");
+          }}
+        />
+        {noteLine}
+        <button type="submit" className="ade-fr-text-btn" data-accent="true" disabled={saving}>
+          {saving ? "Checking..." : "Save"}
+        </button>
+        {back}
+      </form>
     );
   }
 
   const appOnly = github.state === "cli_only";
-  const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
-  const title = appOnly ? "Connect GitHub App" : "Connect GitHub";
-  const sub = appOnly
-    ? "GitHub works here. Add the app for Cloud and mobile."
-    : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;
-
-  const backButton = (
-    <button
-      type="button"
-      className="ade-fr-text-btn"
-      onClick={() => {
-        setNote(null);
-        setMode("idle");
-      }}
-    >
-      Back
-    </button>
-  );
-
+  const pickReposOnly = !appOnly && github.signedUpWithGithub;
   return (
-    <section
-      className="ade-fr-github"
-      data-cue={cued ? "true" : undefined}
-      aria-label={title}
-      data-testid="first-run-github"
-    >
-      <span className="ade-fr-device-glyph">
-        <GithubLogo size={20} weight="fill" />
+    <div className="ade-fr-github" data-testid="first-run-github">
+      <BrandMark brand="github" size={14} />
+      <span className="ade-fr-github-text">
+        {appOnly
+          ? "GitHub works on this computer. Connect it for your other devices too."
+          : pickReposOnly
+            ? `Optional: choose the repositories ${BRAND.NAME} can use.`
+            : "Optional: browse your GitHub repositories."}
       </span>
-      <span className="ade-fr-device-text">
-        <span className="ade-fr-device-title">{title}</span>
-        <span className="ade-fr-device-sub ade-fr-github-sub">{sub}</span>
-        {account.connecting ? (
-          <span className="ade-fr-github-panel" role="status">
-            <span>{installing ? "Pick your repos and authorize in your browser." : "Finish signing in to GitHub in your browser."}</span>
-          </span>
-        ) : appOnly ? null : mode === "gh" ? (
-          <span className="ade-fr-github-panel">
-            <span>
-              Run <code>gh auth login</code> in a terminal, then
-            </span>
-            <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
-              Check again
-            </button>
-            {backButton}
-            {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
-          </span>
-        ) : mode === "pat" ? (
-          <form
-            className="ade-fr-github-panel"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void saveToken();
-            }}
-          >
-            <input
-              type="password"
-              className="ade-fr-github-token"
-              placeholder="ghp_… or github_pat_…"
-              aria-label="GitHub token"
-              autoComplete="off"
-              spellCheck={false}
-              autoFocus
-              value={token}
-              disabled={saving}
-              onChange={(event) => setToken(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape" && !isImeComposing(event)) {
-                  setNote(null);
-                  setMode("idle");
-                }
-              }}
-            />
-            <button type="submit" className="ade-fr-text-btn" disabled={saving}>
-              {saving ? "Checking…" : "Save"}
-            </button>
-            {backButton}
-            {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
-          </form>
-        ) : (
-          // The other ways in, in plain sight: a gh login or a token works on this computer only.
-          <span className="ade-fr-github-panel">
-            <button
-              type="button"
-              className="ade-fr-text-btn"
-              onClick={() => {
-                setNote(null);
-                setMode("gh");
-                captureGithubConnectFallback("gh_cli", "first_run");
-              }}
-            >
-              Use gh CLI
-            </button>
-            <span aria-hidden>·</span>
-            <button
-              type="button"
-              className="ade-fr-text-btn"
-              onClick={() => {
-                setNote(null);
-                setMode("pat");
-                captureGithubConnectFallback("pat", "first_run");
-              }}
-            >
-              Paste a token
-            </button>
-          </span>
-        )}
-      </span>
-      {account.connecting ? (
-        <span className="ade-fr-github-waiting">
-          <span className="ade-fr-github-finish" role="status">
-            <CircleNotch size={13} weight="bold" className="animate-spin" />
-            Finish on GitHub…
-          </span>
-          <span className="ade-fr-github-waiting-actions">
-            {installing ? (
-              <button
-                type="button"
-                className="ade-fr-text-btn"
-                onClick={() => void restartGithubConnectAsSignIn()}
-              >
-                Already installed? Sign in instead
-              </button>
-            ) : null}
-            <button type="button" className="ade-fr-text-btn" onClick={cancelGithubAccountAppSignIn}>
-              Cancel
-            </button>
-          </span>
-        </span>
-      ) : (
-        <button
-          ref={connectRef}
-          type="button"
-          className={primary ? "ade-glass-primary ade-fr-github-connect" : "ade-glass-secondary ade-fr-github-connect"}
-          onClick={() => connectGithubForCloud("first_run")}
-        >
-          {appOnly ? "Connect app" : "Connect GitHub"}
-        </button>
+      {appOnly ? null : (
+        <>
+          <button type="button" className="ade-fr-text-btn" onClick={() => choose("gh")}>Use gh CLI</button>
+          <button type="button" className="ade-fr-text-btn" onClick={() => choose("pat")}>Paste a token</button>
+        </>
       )}
-    </section>
+      <button
+        type="button"
+        className="ade-fr-text-btn"
+        data-accent="true"
+        onClick={() => connectGithubForCloud("first_run")}
+      >
+        Connect GitHub
+      </button>
+    </div>
   );
-});
+}

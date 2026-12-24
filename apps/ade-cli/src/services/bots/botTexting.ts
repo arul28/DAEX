@@ -1,0 +1,1104 @@
+/**
+ * DAEX Scouts: texting a scout from Messages, on the scout's home computer.
+ *
+ * The account server (`scoutTexts.ts` there) owns the number, checks who
+ * sent each text and puts it on a webhook relay hook. This picks texts up
+ * from that hook while the texted scout lives here, sends each into the
+ * scout's own chat as the person's message, and texts the answer back.
+ *
+ * - One scout per account (the `bots.texting` row). Its home connects; every
+ *   other computer does nothing.
+ * - A text's answer is the last message of the turn that read it. A quick
+ *   reply mid-turn is texted at once. A child or another scout reporting back
+ *   later is texted too while the conversation is by text.
+ * - A question goes out with choices to tap, one question at a time. A card
+ *   only the person may answer (a secret, a sign-in, spending) is never
+ *   asked or answered by text: the text links to the scout in DAEX.
+ * - What it still owes, and an answer that hasn't gone out yet, is on disk
+ *   (`texting.json`), so a restart or a bad connection still answers.
+ * - Raw errors are never texted.
+ */
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import fs from "node:fs";
+import { CLOUD_SCOUT_TEXT_CHOICES, CLOUD_SCOUT_TEXT_FILE_MAX_BYTES, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudScoutTextEvent, type CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { stageAttachmentBytes } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
+import { isDroppedSteerDeliveryState, isParentVisibleTranscriptEnvelope, steerReachedModel } from "../../../../desktop/src/shared/chatTranscript";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
+import { isRedirectablePendingRequest, optionsForQuestion } from "../../../../desktop/src/shared/pendingInputAnswers";
+import { pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
+import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEventEnvelope, type AgentChatEventMetadata, type AgentChatFileRef, type AgentChatTextPhase, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import type { BotId } from "../../../../desktop/src/shared/types/bots";
+import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
+import { createWebhookRelayDrain } from "../../../../desktop/src/main/services/automations/webhookRelayDrain";
+import type { AgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
+import { isPersonAuthoredUserMessage } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
+import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { cardTimeoutMs, cardWasDeclined, joinInFlight } from "../../../../desktop/src/main/services/chat/chatCardRequest";
+import {
+  readScoutTextingRequestCard,
+  SCOUT_TEXTING_DONE_VALUE,
+  SCOUT_TEXTING_QUESTION_ID,
+  SCOUT_TEXTING_REQUEST_METADATA_KEY,
+  scoutTextingReport,
+  type ScoutTextingReport,
+} from "../../../../desktop/src/shared/scoutTexting";
+import { attachmentMimeTypeForPath } from "../fileAttachment";
+import { textBubbles } from "./botTextFormat";
+
+type TextEvent = Extract<CloudScoutTextEvent, { type: "text" }>;
+type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "isPendingInputLeftByRestart" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
+/** The texted scout's chat, on this computer. */
+export type BotTextingHost = { chat: Chat; sessionId: string; attachmentsDir: string };
+
+/** What `daex scouts texting setup` tells the scout. */
+export type ScoutTextingSetupResult = { status: "on" | "declined" | "timed_out" | "not_available" | "unknown"; next: string };
+
+export type BotTextingDeps = {
+  /** The account's `bots.texting` row (`BotRegistryParse.texting`). */
+  texting: () => { botId: BotId; at: string } | null;
+  /** Reads the account's scouts again now. False when it couldn't. */
+  pull: () => Promise<boolean>;
+  isHere: (botId: BotId) => boolean;
+  isDeleted: (botId: BotId) => boolean;
+  /** Starts the scout's chat service when it isn't up, and its chat when it has none. */
+  host: (botId: BotId) => Promise<BotTextingHost>;
+  api: () => Promise<CloudApiClient | null>;
+  readAccountToken: () => Promise<string | null>;
+  relayBaseUrl: () => string;
+  fetchImpl: typeof fetch;
+  stateDir: string;
+  /** Which run of DAEX this is; a test names its own. */
+  runId?: string;
+  logger: Logger;
+  now: () => number;
+};
+
+/** A text to the person that hasn't gone out yet. Its key makes a second try land once. */
+type Outgoing = { key: string; text: string; at: number };
+
+/** How a send ended. `refused`: another try would fail the same way. */
+type Sent = { messageId: string | null } | "refused" | "failed";
+const went = (sent: Sent): sent is { messageId: string | null } => typeof sent === "object";
+
+/** The question now out as a text. */
+type Asked = {
+  itemId: string;
+  /** The question of the request being asked, from 0. */
+  index: number;
+  /** `--answer`-style answers to its earlier questions. */
+  answers: string[];
+  /** The poll's id, when it has choices to tap. */
+  messageId: string | null;
+  /** Only the person may answer it, in DAEX. */
+  inApp: boolean;
+  /** Its choices are on their way out. Still set after a restart: the restart cut that off. */
+  sending?: true;
+};
+
+type Written = { key: string; itemId: string; phase?: AgentChatTextPhase; text: string; worked: boolean; owed: boolean };
+const NOTHING_WRITTEN: Written = { key: "", itemId: "", text: "", worked: true, owed: false };
+
+/** Names this run of DAEX in what it saves (`Handed.waiting`): Claude's queue ends with the process, not with this service. */
+const PROCESS_RUN = randomUUID();
+
+/** A text handed to the scout, until Claude says it started on it (`command_lifecycle`). The other providers never say. */
+type Handed = {
+  /** Its message in the chat. */
+  id: string;
+  textId: string;
+  /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
+  left?: true;
+  /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
+  waiting?: string;
+};
+
+type State = {
+  v: 1;
+  botId: BotId | null;
+  sessionId: string | null;
+  /** Where the person last wrote to this scout, and when they last texted. */
+  lastFrom: "text" | "app";
+  lastTextAt: number;
+  /** Texts the scout has not read yet (`phoneText.id`), oldest first. */
+  unread: string[];
+  /** The running turn read a text: its last message is the answer. */
+  owed: boolean;
+  /** How many more texts it read. Each can have an answer of its own before that last message. */
+  more: number;
+  handed: Handed[];
+  asked: Asked | null;
+  /** Texts that came while a question the person must answer first was open. */
+  held: TextEvent[];
+  outgoing: Outgoing[];
+  /** Relay deliveries already handled, newest last. */
+  seen: string[];
+};
+
+const STATE_FILE = "texting.json";
+const SEEN_MAX = 200;
+const STARTED_WORK_MAX = 1_000;
+const HANDED_MAX = 50;
+/** An answer still unsent after this is old news. The server keeps a key for a day. */
+const OUTGOING_KEEP_MS = 6 * 60 * 60_000;
+const OUTGOING_RETRY_MS = 5 * 60_000;
+/** A conversation counts as "by text" this long after the person's last text. */
+const BY_TEXT_MS = 24 * 60 * 60_000;
+/** Messages drops the typing dots after about a minute. */
+const TYPING_REFRESH_MS = 45_000;
+const TYPING_MAX_MS = 15 * 60_000;
+/** A failed turn often goes on by itself (another model, a retry): wait before saying so. */
+const SNAG_DELAY_MS = 25_000;
+/** An `approval_request` is often answered by DAEX at once. */
+const ASK_DELAY_MS = 400;
+/** After a failure the last wait repeats. After "not this scout" it stops there: the row and the server can disagree for a moment, not for long. */
+const CONNECT_RETRY_MS = [3_000, 30_000, 60_000, 5 * 60_000, 15 * 60_000] as const;
+const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
+const HANDLE_TRIES = 3;
+const HANDLE_RETRY_MS = 15_000;
+const QUESTION_CHARS = 1_200;
+const MISSED = "I missed your last text. Can you send it again?";
+/** How often an open setup card asks the account server whether the first text is in. */
+const SETUP_POLL_MS = 3_000;
+
+const YES = /^(y|yes|yep|yeah|yup|sure|ok|okay|approve|approved|accept|allow|go|go ahead|do it|👍)[.!]*$/i;
+const NO = /^(n|no|nope|nah|deny|denied|decline|reject|stop|don'?t|do not|👎)[.!]*$/i;
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
+const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+
+const freshState = (botId: BotId | null): State =>
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, handed: [], asked: null, held: [], outgoing: [], seen: [] });
+
+/** A texted file's extension, for its name on disk. */
+const EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "image/heif": "heif",
+  "application/pdf": "pdf", "text/plain": "txt", "text/csv": "csv", "video/mp4": "mp4", "video/quicktime": "mov",
+  "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/x-caf": "caf",
+};
+
+function eventOf(raw: Buffer): CloudScoutTextEvent | null {
+  try {
+    const event = JSON.parse(raw.toString("utf8")) as Partial<CloudScoutTextEvent> | null;
+    if (event?.v !== 1 || typeof event.id !== "string" || !event.id || typeof event.botId !== "string") return null;
+    if (event.type === "text") return typeof event.text === "string" && Array.isArray(event.files) ? event as CloudScoutTextEvent : null;
+    return event.type === "choice" && typeof event.choice === "string" && typeof event.messageId === "string" ? event as CloudScoutTextEvent : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What one step of a request asks: its words, and the choices when they fit a poll. */
+function stepOf(request: PendingInputRequest, index: number): { text: string; options: string[] } {
+  const question = request.questions?.[index];
+  const words = (...parts: Array<string | null | undefined>) =>
+    clip([...new Set(parts.map((part) => part?.trim()).filter(Boolean))].join("\n\n"), QUESTION_CHARS);
+  if (!pendingInputIsAnswerable(request)) {
+    const card = question ? optionsForQuestion(request, question, 0).map((option) => option.label.trim()) : [];
+    return { text: words(request.title, request.description) || "Can I go ahead?", options: card.length >= 2 && fitsPoll(card) ? card : ["Approve", "No"] };
+  }
+  const offered = question ? optionsForQuestion(request, question, index) : request.options ?? [];
+  const labels = offered.map((option) => option.label.trim());
+  const text = question ? words(question.question || question.header) : words(request.title, request.description);
+  const details = offered.filter((option) => option.description?.trim()).map((option) => `${option.label.trim()}: ${option.description!.trim()}`);
+  if (!labels.length) return { text, options: [] };
+  if (!question?.multiSelect && fitsPoll(labels)) return { text: words(text, details.join("\n")), options: labels };
+  const list = offered.map((option, at) => `${at + 1}. ${option.label.trim()}${option.description?.trim() ? `: ${option.description.trim()}` : ""}`).join("\n");
+  return { text: `${words(text, list)}\n\n${question?.multiSelect ? "Reply with the numbers you want, like 1, 3." : "Reply with a number."}`, options: [] };
+}
+
+function fitsPoll(labels: string[]): boolean {
+  return labels.length >= CLOUD_SCOUT_TEXT_CHOICES.min && labels.length <= CLOUD_SCOUT_TEXT_CHOICES.max && labels.every((label) => label && label.length <= CLOUD_SCOUT_TEXT_CHOICES.labelChars)
+    && new Set(labels).size === labels.length;
+}
+
+/** A request that must never go through a text: only the person may answer it, or an answer is a secret. */
+const mustBeInApp = (request: PendingInputRequest): boolean =>
+  isUserOnlyConsentCard(request.providerMetadata) || (request.questions ?? []).some((question) => question.isSecret);
+
+export function createBotTexting(deps: BotTextingDeps) {
+  const { logger, now } = deps;
+  const file = path.join(deps.stateDir, STATE_FILE);
+  let disposed = false;
+  /** The texting row this computer acts on (`botId|at`), or "" for none. */
+  let currentKey = "";
+  let hookId: string | null = null;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  let snagTimer: ReturnType<typeof setTimeout> | null = null;
+  let askTimer: ReturnType<typeof setTimeout> | null = null;
+  let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextOutgoingRetryAt: number | null = null;
+  /** The deleted scout whose number this computer is giving back. */
+  let givingBack: BotId | null = null;
+  let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
+  let outbox: Promise<unknown> = Promise.resolve();
+  const tries = new Map<string, number>();
+  /** The assistant message being written now (`worked`: the scout went on to do something), and whether the running turn is a report coming back (a child, a scout). */
+  let message: Written = NOTHING_WRITTEN;
+  let reaction: string | null = null;
+  let turnReports = false;
+  /** Commands, edits and searches already seen to start: they report again while they run. */
+  const startedWork = new Set<string>();
+  const runId = deps.runId ?? PROCESS_RUN;
+  let releasing = false;
+  /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
+  let lastSentAt: number | null = null;
+  let sendFailed: string | null = null;
+  /** The question whose choices this run is sending. */
+  let sendingAsk: Asked | null = null;
+  const setups = new Map<string, Promise<ScoutTextingSetupResult>>();
+
+  const load = (): State => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State>;
+      if (saved?.v === 1) return { ...freshState(null), ...saved };
+    } catch (error) {
+      // No file yet means nothing is owed. A broken one may have held an answer; its message can quote a text, so only the kind is logged.
+      const kind = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
+      if (kind !== "ENOENT") logger.warn("bots.texting_state_unreadable", { error: kind });
+    }
+    return freshState(null);
+  };
+  let state = load();
+  const save = (): void => {
+    try {
+      fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
+      writeFileAtomic(file, JSON.stringify(state), { mode: 0o600 });
+    } catch (error) {
+      logger.warn("bots.texting_state_not_saved", { error: errorText(error) });
+    }
+  };
+
+  const linkOf = (botId: BotId): string => buildDeeplink({ kind: "bot", botId }, { form: "https" });
+  const byText = (): boolean => state.lastFrom === "text" && now() - state.lastTextAt < BY_TEXT_MS;
+
+  /* ── Out ── */
+
+  /** One send, in order after the ones before it. */
+  const send = (body: CloudScoutTextSend): Promise<Sent> => {
+    const run = async (): Promise<Sent> => {
+      for (let attempt = 0; !disposed; attempt += 1) {
+        try {
+          const api = await deps.api();
+          if (!api) throw new Error("signed out");
+          const answer = await api.sendScoutText(body);
+          if (body.kind !== "typing") {
+            lastSentAt = now();
+            sendFailed = null;
+          }
+          return answer;
+        } catch (error) {
+          const refused = error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408;
+          if (refused || body.kind === "typing" || attempt >= SEND_RETRY_MS.length) {
+            const code = error instanceof CloudApiError ? error.code : "error";
+            if (body.kind !== "typing") sendFailed = code;
+            logger.warn("bots.text_not_sent", { botId: body.botId, kind: body.kind, code });
+            // Turned off, or moved to another scout: the row says so soon.
+            if (error instanceof CloudApiError && error.code === "not_texting" && body.botId === state.botId) reconnect(CONNECT_RETRY_MS[0]);
+            return refused ? "refused" : "failed";
+          }
+          await wait(SEND_RETRY_MS[attempt]!);
+        }
+      }
+      return "failed";
+    };
+    const sent = outbox.then(run, run);
+    outbox = sent;
+    return sent;
+  };
+
+  const sendKept = async (botId: BotId, { key, text }: Outgoing): Promise<Sent> => {
+    const sent = await send({ botId, kind: "text", text, key });
+    if (disposed || state.botId !== botId) return sent;
+    if (sent === "failed") {
+      if (!outgoingTimer) {
+        nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
+        outgoingTimer = setTimeout(() => {
+          outgoingTimer = null;
+          nextOutgoingRetryAt = null;
+          flushOutgoing(botId);
+        }, OUTGOING_RETRY_MS);
+        outgoingTimer.unref?.();
+      }
+      return sent;
+    }
+    state.outgoing = state.outgoing.filter((entry) => entry.key !== key);
+    if (!state.outgoing.length) {
+      if (outgoingTimer) {
+        clearTimeout(outgoingTimer);
+        outgoingTimer = null;
+      }
+      nextOutgoingRetryAt = null;
+    }
+    save();
+    return sent;
+  };
+  /** Texts the person. Kept on disk until it went, so a restart or a bad connection doesn't lose it. */
+  const say = (botId: BotId, text: string, key: string): Promise<Sent> => {
+    const entry = { key, text, at: now() };
+    state.outgoing = [...state.outgoing.filter((kept) => kept.key !== key), entry];
+    save();
+    return sendKept(botId, entry);
+  };
+  /** Tries again what never went out, oldest first. */
+  function flushOutgoing(botId: BotId): void {
+    if (disposed || state.botId !== botId) return;
+    state.outgoing = state.outgoing.filter((entry) => now() - entry.at < OUTGOING_KEEP_MS);
+    if (!state.outgoing.length) nextOutgoingRetryAt = null;
+    save();
+    for (const entry of state.outgoing) void sendKept(botId, entry);
+  }
+
+  const reply = (botId: BotId, markdown: string, key: string): void => {
+    textBubbles(markdown, linkOf(botId)).forEach((text, index) => void say(botId, text, `${key}:${index}`));
+  };
+
+  const stopTyping = (): void => {
+    if (!typing) return;
+    clearInterval(typing.timer);
+    typing = null;
+  };
+  /** Typing dots, kept up while the scout works. The first one also tells the server this computer has the text. */
+  const startTyping = (botId: BotId): void => {
+    void send({ botId, kind: "typing" });
+    if (typing) {
+      typing.until = now() + TYPING_MAX_MS;
+      return;
+    }
+    const timer = setInterval(() => {
+      if (disposed || !typing || now() > typing.until || state.asked) return stopTyping();
+      void send({ botId, kind: "typing" });
+    }, TYPING_REFRESH_MS);
+    timer.unref?.();
+    typing = { timer, until: now() + TYPING_MAX_MS };
+  };
+
+  /* ── Questions ── */
+
+  const leftByRestart = (host: BotTextingHost, request: PendingInputRequest): boolean =>
+    host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) });
+
+  /**
+   * The question the scout's chat waits on. Not a card a restart left open
+   * that a text can't answer (its subagent stopped, or it needs the app): the
+   * chat takes the text itself, and waiting for that card could hold it for good.
+   */
+  const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
+    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
+      !((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent)
+        && leftByRestart(host, request))) ?? null;
+
+  const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
+    const itemId = pendingInputItemId(request);
+    const inApp = mustBeInApp(request);
+    stopTyping();
+    // Saved before it is sent: an answer can beat the send's own reply.
+    const asking: Asked = inApp ? { itemId, index: 0, answers: [], messageId: null, inApp } : { itemId, index, answers, messageId: null, inApp };
+    const step = inApp ? null : stepOf(request, index);
+    if (step?.options.length) {
+      asking.sending = true;
+      sendingAsk = asking;
+    }
+    state.asked = asking;
+    save();
+    /** Kept and tried again when it fails; one the server refuses is asked anew at the next text. */
+    const askInWords = async (text: string, key: string): Promise<void> => {
+      if (await say(botId, text, key) !== "refused" || state.asked !== asking) return;
+      state.asked = null;
+      save();
+    };
+    if (!step) return await askInWords(`I need you in ${BRAND.NAME} for this one: ${linkOf(botId)}`, `ask:${itemId}:app`);
+    const key = `ask:${itemId}:${index}`;
+    if (!step.options.length) return await askInWords(step.text, key);
+    const sent = await send({ botId, kind: "choices", text: step.text, options: step.options, key });
+    if (disposed || state.asked !== asking) return;
+    delete asking.sending;
+    // No choices to tap then: the same question in words, which an answer in words fits as well.
+    if (!went(sent)) return await askInWords([step.text, ...step.options.map((option, at) => `${at + 1}. ${option}`)].join("\n"), `${key}:words`);
+    asking.messageId = sent.messageId;
+    save();
+  };
+
+  /** Texts the scout's open question, once, while the conversation is by text. */
+  const askIfOpen = async (botId: BotId): Promise<void> => {
+    if (disposed || !currentKey || !byText()) return;
+    const host = await deps.host(botId);
+    const request = openRequest(host);
+    if (!request) return;
+    const asked = state.asked;
+    if (pendingInputItemId(request) !== asked?.itemId) await ask(botId, request, 0, []);
+    // Cut off by a restart: the same step again, under the same key, so it can't arrive twice.
+    else if (asked.sending && asked !== sendingAsk) await ask(botId, request, asked.index, asked.answers);
+  };
+  const askSoon = (botId: BotId): void => {
+    if (askTimer) return;
+    askTimer = setTimeout(() => {
+      askTimer = null;
+      askIfOpen(botId).catch((error: unknown) => logger.warn("bots.text_question_failed", { botId, error: errorText(error) }));
+    }, ASK_DELAY_MS);
+    askTimer.unref?.();
+  };
+
+  const answerWith = async (host: BotTextingHost, request: PendingInputRequest, flags: Partial<PendingInputResponseFlags>): Promise<void> => {
+    const { itemId, decision, answers, responseText } = resolvePendingInputResponse([request], true, { sessionId: host.sessionId, itemId: pendingInputItemId(request), ...flags });
+    const before = { asked: state.asked, owed: state.owed };
+    state.asked = null;
+    // What the scout does with the answer is texted, whoever started the turn.
+    state.owed = true;
+    save();
+    try {
+      await host.chat.respondToInput({ sessionId: host.sessionId, itemId, decision, ...(answers ? { answers } : {}), ...(responseText ? { responseText } : {}) });
+    } catch (error) {
+      // Still open: the retry must find the same question.
+      Object.assign(state, before);
+      save();
+      throw error;
+    }
+  };
+
+  /**
+   * The person's words or tap for the open question. True: they answered it
+   * (or were told how to). False: it is a message of its own.
+   */
+  const takeAnswer = async (botId: BotId, host: BotTextingHost, request: PendingInputRequest, words: string, eventId: string): Promise<boolean> => {
+    const itemId = pendingInputItemId(request);
+    const asked = state.asked?.itemId === itemId ? state.asked : null;
+    if (!asked) return false;
+    if (asked.inApp) {
+      await say(botId, `I'm still waiting on you in ${BRAND.NAME}: ${linkOf(botId)}`, `wait:${eventId}`);
+      return false;
+    }
+    if (!pendingInputIsAnswerable(request)) {
+      const label = stepOf(request, 0).options.find((option) => option.toLowerCase() === words.toLowerCase());
+      const card = request.questions?.[0] ? optionsForQuestion(request, request.questions[0], 0) : [];
+      const picked = label ? card.find((option) => option.label.trim() === label) : undefined;
+      if (picked) await answerWith(host, request, { options: [picked.value] });
+      else if (YES.test(words)) await answerWith(host, request, { decision: "accept" });
+      else if (NO.test(words)) await answerWith(host, request, { decision: "decline" });
+      else return false;
+      return true;
+    }
+    const question = request.questions?.[asked.index];
+    const offered = question ? optionsForQuestion(request, question, asked.index) : request.options ?? [];
+    const matches = (value: string): boolean => /^\d+$/.test(value)
+      ? Boolean(offered[Number(value) - 1])
+      : offered.some((option) => [option.label, option.value].some((name) => name.trim().toLowerCase() === value.toLowerCase()));
+    const parts = question?.multiSelect && !matches(words) ? words.split(/\s*(?:,|\band\b|\n)\s*/i).filter(Boolean) : [words];
+    if (offered.length && !parts.every(matches) && (question?.allowsFreeform ?? request.allowsFreeform) === false) {
+      await say(botId, `I need one of these: ${offered.map((option) => option.label.trim()).join(", ")}`, `again:${eventId}`);
+      return true;
+    }
+    const answers = question
+      ? [...asked.answers, ...(parts.every(matches) ? parts : [words]).map((value) => `${asked.index + 1}=${value}`)]
+      : parts;
+    if (request.questions && asked.index + 1 < request.questions.length) await ask(botId, request, asked.index + 1, answers);
+    else await answerWith(host, request, question ? { answers } : { options: answers });
+    return true;
+  };
+
+  /* ── In ── */
+
+  const download = async (host: BotTextingHost, files: TextEvent["files"]): Promise<AgentChatFileRef[]> => {
+    const refs: AgentChatFileRef[] = [];
+    for (const { id } of files) {
+      const api = await deps.api();
+      if (!api) throw new Error("signed out");
+      const found = await api.scoutTextFile(id);
+      if (!found) continue;
+      const contentType = found.contentType.split(";")[0]!.trim().toLowerCase();
+      const { path: saved } = await stageAttachmentBytes({
+        content: Buffer.from(found.bytes),
+        filename: `text-${id.slice(-8)}.${EXTENSIONS[contentType] ?? "bin"}`,
+        attachmentsDir: host.attachmentsDir,
+      });
+      refs.push({ path: saved, type: contentType.startsWith("image/") ? "image" : "file", mimeType: contentType });
+    }
+    return refs;
+  };
+
+  const deliver = async (host: BotTextingHost, event: TextEvent): Promise<void> => {
+    const attachments = await download(host, event.files);
+    if (!event.text.trim() && !attachments.length) return;
+    if (!state.unread.includes(event.id)) state.unread.push(event.id);
+    save();
+    try {
+      const taken = await host.chat.sendMessage({
+        sessionId: host.sessionId,
+        text: event.text,
+        ...(attachments.length ? { attachments } : {}),
+        metadata: { phoneText: { id: event.id } },
+        clientSendId: `text:${event.id}`,
+        sentByUser: true,
+      }, { routeActiveToSteer: true });
+      if (taken && "queued" in taken && !taken.queued && taken.reason === "queue_full") throw new Error("the scout has too many messages waiting");
+    } catch (error) {
+      state.unread = state.unread.filter((id) => id !== event.id);
+      state.seen = state.seen.filter((id) => id !== event.id);
+      save();
+      throw error;
+    }
+  };
+
+  /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
+  const releaseHeld = async (botId: BotId): Promise<void> => {
+    if (releasing || !state.held.length) return;
+    releasing = true;
+    try {
+      const host = await deps.host(botId);
+      while (state.held.length && !openRequest(host)) {
+        const next = state.held[0]!;
+        try {
+          await deliver(host, next);
+        } catch (error) {
+          // Its message may have taken it off already (`noteUserMessage`).
+          if (!state.held.some((event) => event.id === next.id)) state.held = [next, ...state.held];
+          save();
+          throw error;
+        }
+        state.held = state.held.filter((event) => event.id !== next.id);
+        save();
+      }
+    } catch (error) {
+      logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
+    } finally {
+      releasing = false;
+    }
+  };
+
+  const handle = async (botId: BotId, event: CloudScoutTextEvent): Promise<void> => {
+    startTyping(botId);
+    const host = await deps.host(botId);
+    state.sessionId = host.sessionId;
+    state.lastFrom = "text";
+    state.lastTextAt = now();
+    save();
+    const request = openRequest(host);
+    if (event.type === "choice") {
+      // A tap on an older question changes nothing.
+      if (!request || !state.asked || (state.asked.messageId && state.asked.messageId !== event.messageId)) {
+        stopTyping();
+        await say(botId, "That one's already answered.", `stale:${event.id}`);
+        return;
+      }
+      await takeAnswer(botId, host, request, event.choice.trim(), event.id);
+      return;
+    }
+    const words = event.text.trim();
+    if (request) {
+      if (words && await takeAnswer(botId, host, request, words, event.id)) return;
+      if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
+        // As in the chat: a message instead of a yes declines the card and says what to do.
+        // One a restart left open is closed by the message itself, with no "no" to the agent.
+        if (!leftByRestart(host, request)) {
+          await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        }
+        state.asked = null;
+      } else if (request.blocking !== false) {
+        // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
+        state.held = [...state.held, event].slice(-CLOUD_SCOUT_TEXTS_PER_DAY);
+        save();
+        if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+        return;
+      }
+    }
+    await releaseHeld(botId);
+    await deliver(host, event);
+  };
+
+  const markSeen = (id: string): void => {
+    if (state.seen.includes(id)) return;
+    state.seen = [...state.seen, id].slice(-SEEN_MAX);
+    save();
+  };
+  const drainSoon = (): void => {
+    retryDrainTimer ??= setTimeout(() => {
+      retryDrainTimer = null;
+      void drain.drain();
+    }, HANDLE_RETRY_MS);
+    retryDrainTimer.unref?.();
+  };
+
+  const receive = async (request: { rawBody: Buffer }): Promise<{ outcome: string }> => {
+    const event = eventOf(request.rawBody);
+    if (!event) return { outcome: "ignored" };
+    if (event.botId !== state.botId || !currentKey) {
+      // Every scout's texts share one hook, and this computer may not have heard yet that texting moved.
+      const heard = await deps.pull().catch(() => false);
+      refresh();
+      if (event.botId !== state.botId || !currentKey) {
+        // For a scout nobody texts any more: old, and dropped.
+        if (heard && deps.texting()?.botId !== event.botId) return { outcome: "ignored" };
+        // Another computer's now, or not known yet: left on the relay.
+        const tried = (tries.get(event.id) ?? 0) + 1;
+        tries.set(event.id, tried);
+        if (tried < HANDLE_TRIES) drainSoon();
+        throw new Error(heard ? "texting moved to another computer" : "the account's scouts couldn't be read");
+      }
+      tries.delete(event.id);
+    }
+    const botId = state.botId;
+    if (!botId || state.seen.includes(event.id)) return { outcome: "ignored" };
+    try {
+      await handle(botId, event);
+    } catch (error) {
+      const tried = (tries.get(event.id) ?? 0) + 1;
+      tries.set(event.id, tried);
+      logger.warn("bots.text_not_taken", { botId, tried, error: errorText(error) });
+      if (tried < HANDLE_TRIES) {
+        drainSoon();
+        // Not taken: the relay keeps it for the retry.
+        throw error;
+      }
+      stopTyping();
+      await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${event.id}`);
+    }
+    tries.delete(event.id);
+    markSeen(event.id);
+    return { outcome: "accepted" };
+  };
+
+  const drain = createWebhookRelayDrain({
+    listRelayHookIds: () => (hookId ? [hookId] : []),
+    readAccountToken: deps.readAccountToken,
+    relayBaseUrl: deps.relayBaseUrl,
+    fetchImpl: deps.fetchImpl,
+    logger,
+    receive,
+  });
+
+  /* ── The scout's chat, as it happens ── */
+
+  const noteRead = (botId: BotId): void => {
+    if (state.owed) state.more += 1;
+    state.owed = true;
+    save();
+    startTyping(botId);
+  };
+
+  const noteUserMessage = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): void => {
+    const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
+    const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
+    if (!event.steerId && read) {
+      if (snagTimer) clearTimeout(snagTimer);
+      snagTimer = null;
+      message = NOTHING_WRITTEN;
+      reaction = null;
+      turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
+    }
+    const textId = metadata?.phoneText?.id;
+    if (textId) {
+      // In the chat now: a restart before that is noted anywhere else must not send it twice.
+      state.held = state.held.filter((held) => held.id !== textId);
+      markSeen(textId);
+      if (event.steerId && isDroppedSteerDeliveryState(event.deliveryState) && state.unread.includes(textId)) {
+        // The turn ended before the scout read it. In DAEX the row offers to send it again; a text can't.
+        state.unread = state.unread.filter((id) => id !== textId);
+        save();
+        void say(botId, MISSED, `missed:${textId}`);
+        return;
+      }
+      if (!read || !state.unread.includes(textId)) return;
+      state.unread = state.unread.filter((id) => id !== textId);
+      const messageId = event.steerId ?? event.messageId;
+      if (messageId) state.handed = [...state.handed, { id: messageId, textId }].slice(-HANDED_MAX);
+      noteRead(botId);
+    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
+      state.lastFrom = "app";
+      save();
+    }
+  };
+
+  /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
+  const askAgainForLost = (botId: BotId): void => {
+    const lost = state.handed.filter(({ waiting }) => waiting && waiting !== runId);
+    if (!lost.length) return;
+    state.handed = state.handed.filter((entry) => !lost.includes(entry));
+    // Counted as read when they were handed over.
+    state.more = Math.max(0, state.more - lost.length);
+    logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
+    void say(botId, lost.length > 1 ? `I missed your last ${lost.length} texts. Can you send them again?` : MISSED, `missed:${lost[0]!.textId}`);
+  };
+
+  const settled = (): void => {
+    state.owed = false;
+    state.more = 0;
+    save();
+  };
+
+  /**
+   * The turn goes on after a message that was a whole answer, and its last message won't repeat it: text it now.
+   * Codex says which messages are answers. Elsewhere one the scout ended with no work of its own is, as long as
+   * the turn read more texts than it has answered.
+   */
+  const answerEarly = (botId: BotId): void => {
+    const { phase, owed, worked } = message;
+    const words = message.text.trim();
+    if (!owed || !words || (phase ? phase === "commentary" : worked || !state.more)) return;
+    const key = `early:${message.key}:${message.itemId}`;
+    message = NOTHING_WRITTEN;
+    state.more = Math.max(0, state.more - 1);
+    save();
+    reply(botId, words, key);
+  };
+  const noteWork = (botId: BotId): void => {
+    if (message.phase) answerEarly(botId);
+    if (!message.worked) message = { ...message, worked: true };
+  };
+
+  const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
+    // Written after a restart for a turn that only waited on an answer.
+    if (event.waitedOnPerson) return;
+    for (const handed of state.handed) {
+      handed.left = true;
+      // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
+      if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
+    }
+    if (state.handed.length) save();
+    const words = message.text.trim();
+    const emoji = reaction;
+    message = NOTHING_WRITTEN;
+    reaction = null;
+    const answers = state.owed || (turnReports && byText());
+    turnReports = false;
+    if (!answers) return;
+    stopTyping();
+    if (event.status === "completed") {
+      if (words) reply(botId, words, key);
+      else if (emoji) void say(botId, emoji, key);
+      settled();
+      logger.info("bots.text_answered", { botId, chars: words.length });
+      return;
+    }
+    if (event.status === "interrupted") {
+      // The person pressed Stop in DAEX. (A restart ends no turn here: `owed` stays for the turn that goes on.)
+      settled();
+      return;
+    }
+    // A report's own failure isn't something the person asked about by text.
+    if (!state.owed) return;
+    snagTimer ??= setTimeout(() => {
+      snagTimer = null;
+      settled();
+      void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
+    }, SNAG_DELAY_MS);
+    snagTimer.unref?.();
+  };
+
+  /** Every event of the chat services here; returns at once for any chat but the texted scout's. */
+  const noteEvent = (envelope: AgentChatEventEnvelope): void => {
+    const botId = state.botId;
+    if (!currentKey || !botId || envelope.sessionId !== state.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
+    const { event } = envelope;
+    switch (event.type) {
+      case "user_message":
+        noteUserMessage(botId, event);
+        return;
+      case "command_lifecycle": {
+        const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
+        if (!handed) return;
+        if (event.status === "queued") handed.waiting = runId;
+        else state.handed = state.handed.filter((entry) => entry !== handed);
+        save();
+        if (event.status !== "started" || !handed.left) return;
+        if (snagTimer) clearTimeout(snagTimer);
+        snagTimer = null;
+        noteRead(botId);
+        return;
+      }
+      case "text": {
+        const id = event.messageId ?? event.itemId ?? "";
+        if (event.phase === "partial_answer" && id.startsWith(CTO_INTERIM_REPLY_ID_PREFIX)) {
+          // `replyNow`: an answer in the middle of the work.
+          if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
+          return;
+        }
+        // Two Codex messages in a row can share an id; their items still differ. The label of either says it is
+        // Codex: a message can start with none of its own yet.
+        const nextItem = Boolean(event.itemId && message.itemId && event.itemId !== message.itemId);
+        if (message.worked || (nextItem && (event.phase || message.phase)) || (id && message.key && id !== message.key)) {
+          answerEarly(botId);
+          message = { key: id, itemId: event.itemId ?? "", text: "", worked: false, owed: state.owed };
+        }
+        message = {
+          ...message,
+          key: message.key || id,
+          itemId: event.itemId ?? message.itemId,
+          // Codex can label a message as late as its last words.
+          phase: event.phase ?? message.phase,
+          text: `${message.text}${nextItem && message.text ? "\n\n" : ""}${event.text}`,
+        };
+        return;
+      }
+      case "tool_call":
+        if (event.parentItemId) return;
+        // Claude names the message a call belongs to. A later message's call: this one ended without any.
+        if (event.messageId && message.key && event.messageId !== message.key) answerEarly(botId);
+        noteWork(botId);
+        return;
+      case "command":
+      case "file_change":
+      case "web_search":
+        if (startedWork.has(event.itemId)) return;
+        if (startedWork.size >= STARTED_WORK_MAX) startedWork.clear();
+        startedWork.add(event.itemId);
+        noteWork(botId);
+        return;
+      case "system_notice": {
+        // "Queued message cancelled.": the person took it back in DAEX.
+        const handed = event.steerId ? state.handed.find(({ id }) => id === event.steerId) : undefined;
+        if (!handed?.waiting) return;
+        delete handed.waiting;
+        save();
+        return;
+      }
+      case "user_message_reaction":
+        reaction = event.emoji;
+        return;
+      case "approval_request":
+      case "structured_question":
+        askSoon(botId);
+        return;
+      case "pending_input_resolved":
+        if (state.asked?.itemId === event.itemId) {
+          state.asked = null;
+          save();
+        }
+        // Another may wait behind it; texts held for it can go now.
+        askSoon(botId);
+        void wait(ASK_DELAY_MS * 2).then(() => releaseHeld(botId));
+        return;
+      case "done":
+        noteDone(botId, event, `done:${event.turnId}:${envelope.sequence ?? 0}`);
+        return;
+      default:
+    }
+  };
+
+  /* ── The line ── */
+
+  function stopLine(): void {
+    if (connectTimer) clearTimeout(connectTimer);
+    connectTimer = null;
+    hookId = null;
+    drain.stop();
+    stopTyping();
+  }
+
+  const connectLater = (key: string, botId: BotId, attempt: number, wait: number): void => {
+    if (connectTimer) clearTimeout(connectTimer);
+    connectTimer = setTimeout(() => void connect(key, botId, attempt), wait);
+    connectTimer.unref?.();
+  };
+  /** Lets go of the line and asks for it again, while the row still names a scout here. */
+  function reconnect(wait: number): void {
+    stopLine();
+    if (currentKey && state.botId) connectLater(currentKey, state.botId, 1, wait);
+  }
+
+  async function connect(key: string, botId: BotId, attempt = 0): Promise<void> {
+    try {
+      const api = await deps.api();
+      if (!api) throw new Error("signed out");
+      const answer = await api.connectScoutTexts(botId);
+      if (disposed || key !== currentKey) return;
+      hookId = answer?.hookId ?? null;
+      // Null: the server says this scout isn't the one texted. True for good, or a setup still being saved there.
+      if (!hookId) {
+        const wait = CONNECT_RETRY_MS[attempt];
+        if (wait !== undefined) connectLater(key, botId, attempt + 1, wait);
+        return;
+      }
+      logger.info("bots.texting_connected", { botId });
+      drain.start();
+      flushOutgoing(botId);
+      askAgainForLost(botId);
+      // The chat this scout has now: its turns may already owe an answer from before a restart.
+      if (state.owed || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
+      // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
+      if (state.asked || state.held.length) {
+        askSoon(botId);
+        await releaseHeld(botId);
+      }
+    } catch (error) {
+      if (disposed || key !== currentKey) return;
+      logger.warn("bots.texting_connect_failed", { botId, attempt, error: errorText(error) });
+      connectLater(key, botId, attempt + 1, CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]!);
+    }
+  }
+
+  /** Nobody can text a scout that is gone: its number goes back. Any of the person's computers does it, since the scout's own may be gone with it. */
+  const giveBack = (botId: BotId, attempt = 0): void => {
+    if (disposed || (attempt === 0 && givingBack === botId)) return;
+    givingBack = botId;
+    deps.api().then(async (api) => {
+      if (!api) throw new Error("signed out");
+      await api.turnOffScoutTexts(botId);
+    }).catch((error: unknown) => {
+      logger.warn("bots.texting_not_turned_off", { botId, attempt, error: errorText(error) });
+      setTimeout(() => {
+        if (deps.texting()?.botId === botId) giveBack(botId, attempt + 1);
+      }, CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]!).unref?.();
+    });
+  };
+
+  /** The account's scouts changed (or this brain started): connect, move or stop. Cheap when nothing did. */
+  function refresh(): void {
+    if (disposed) return;
+    const row = deps.texting();
+    const deleted = row !== null && deps.isDeleted(row.botId);
+    const here = row && !deleted && deps.isHere(row.botId) ? row : null;
+    const key = here ? `${here.botId}|${here.at}` : "";
+    if (deleted) giveBack(row.botId);
+    if (key === currentKey) return;
+    currentKey = key;
+    stopLine();
+    if (!here) return;
+    if (state.botId !== here.botId) {
+      state = freshState(here.botId);
+      save();
+      // What the scout before it was writing is not this one's answer.
+      message = NOTHING_WRITTEN;
+      reaction = null;
+      turnReports = false;
+      startedWork.clear();
+      if (snagTimer) clearTimeout(snagTimer);
+      snagTimer = null;
+    }
+    void connect(key, here.botId);
+  }
+
+  /* ── What the scout itself can do about it ── */
+
+  /** `daex scouts texting`: what works, what doesn't and what to do, for any scout hosted here. */
+  const report = async (botId: BotId): Promise<ScoutTextingReport> => {
+    const api = await deps.api();
+    const texts = api ? await api.scoutTexts().catch(() => null) : null;
+    const texted = Boolean(currentKey) && state.botId === botId;
+    if (texts?.state === "on" && texts.botId === botId && !(texted && hookId)) {
+      // On, but not picked up here: hear the newest row and ask for the line now, not at the next retry.
+      void deps.pull().catch(() => false).then(() => {
+        refresh();
+        if (currentKey && !hookId) reconnect(0);
+      });
+    }
+    return scoutTextingReport({
+      botId,
+      texts,
+      here: {
+        pickingUp: texted && hookId !== null,
+        lastSentAt: texted ? lastSentAt : null,
+        sendFailed: texted ? sendFailed : null,
+        waitingOnAnswer: texted && state.asked !== null,
+      },
+    });
+  };
+
+  const textsOn = async (botId: BotId): Promise<boolean> => {
+    const texts = await (await deps.api())?.scoutTexts();
+    return texts?.state === "on" && texts.botId === botId;
+  };
+
+  /**
+   * `daex scouts texting setup`: a card in the scout's chat with the whole
+   * setup on it. The person's own app does each step, so the scout never
+   * handles the number; this only waits, and closes the card once it is on.
+   */
+  const setUp = (botId: BotId, name: string, timeoutMs?: number): Promise<ScoutTextingSetupResult> => joinInFlight(setups, botId, async () => {
+    const before = await report(botId);
+    if (before.texting === "on" || before.texting === "not_available" || before.texting === "unknown") return { status: before.texting, next: before.next };
+    const host = await deps.host(botId);
+    const cardOf = () => host.chat.listPendingInputs({ sessionId: host.sessionId }).requests
+      .find((request) => readScoutTextingRequestCard(request)?.botId === botId);
+    let checking = false;
+    const poll = setInterval(() => {
+      if (checking || disposed) return;
+      checking = true;
+      textsOn(botId).then(async (on) => {
+        const card = on ? cardOf() : undefined;
+        if (card) {
+          await host.chat.respondToDaexCard({ sessionId: host.sessionId, itemId: pendingInputItemId(card), decision: "accept", answers: { [SCOUT_TEXTING_QUESTION_ID]: [SCOUT_TEXTING_DONE_VALUE] } });
+        }
+      }).catch((error: unknown) => logger.warn("bots.texting_setup_check_failed", { botId, error: errorText(error) })).finally(() => { checking = false; });
+    }, SETUP_POLL_MS);
+    poll.unref?.();
+    try {
+      const answer = await host.chat.requestChatInput({
+        chatSessionId: host.sessionId,
+        title: `Text ${name} from iMessage`,
+        body: "Enter your iPhone's number, then send the first text.",
+        timeoutMs: cardTimeoutMs({ timeoutMs }),
+        allowsFreeform: false,
+        eventDescription: `Text ${name} from iMessage`,
+        providerMetadata: { [SCOUT_TEXTING_REQUEST_METADATA_KEY]: { botId, name } },
+        beforeAccept: async () => {
+          if (!await textsOn(botId)) throw new Error("Send the first text from your iPhone, then try again.");
+        },
+        questions: [{
+          id: SCOUT_TEXTING_QUESTION_ID,
+          header: "Texting",
+          // What an app too old for the card, a notification, and `daex chat pending` show.
+          question: `Enter your iPhone's number here, then send the first text. No box for it? Update ${BRAND.NAME}.`,
+          allowsFreeform: false,
+          options: [{ label: "Done", value: SCOUT_TEXTING_DONE_VALUE, recommended: true }],
+        }],
+      });
+      if (answer.timedOut) return { status: "timed_out", next: "Nobody finished the card. Leave it, and offer again only if they bring it up." };
+      if (cardWasDeclined(answer)) return { status: "declined", next: "They closed the card. Don't raise it again unless they ask." };
+      return { status: "on", next: "Texting is on, and you already texted them a hello and your contact card. Tell them in one line that they can text you now." };
+    } finally {
+      clearInterval(poll);
+    }
+  });
+
+  return {
+    refresh,
+    noteEvent,
+    report,
+    setUp,
+    /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
+    hookId: (): string | null => hookId,
+    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    nextWakeAt: (): number | null => {
+      if (disposed || !currentKey || !state.outgoing.length) return null;
+      return nextOutgoingRetryAt ?? now() + 1_000;
+    },
+    /**
+     * `daex scouts text` from the scout's own chat. Null when that chat isn't
+     * the texted scout's here.
+     */
+    async sendFromScout(sessionId: string, args: { text: string; filePath: string | null }): Promise<{ sent: true } | null> {
+      const { botId } = state;
+      if (!currentKey || !botId) return null;
+      state.sessionId ??= (await deps.host(botId)).sessionId;
+      if (state.sessionId !== sessionId) return null;
+      const key = `scout:${now()}`;
+      const bubbles = textBubbles(args.text, linkOf(botId));
+      if (args.filePath) {
+        const stat = await fs.promises.stat(args.filePath).catch(() => null);
+        if (!stat?.isFile()) throw new Error(`There's no file at ${args.filePath}.`);
+        if (stat.size > CLOUD_SCOUT_TEXT_FILE_MAX_BYTES) throw new Error("That file is over 8 MB, too large to text.");
+        const name = path.basename(args.filePath);
+        const contentType = attachmentMimeTypeForPath(name);
+        const dataBase64 = (await fs.promises.readFile(args.filePath)).toString("base64");
+        if (!went(await send({ botId, kind: "file", name, contentType, dataBase64, key: `${key}:file` }))) throw new Error("That file couldn't be texted. Try again in a minute.");
+      }
+      for (const [index, text] of bubbles.entries()) {
+        if (!went(await send({ botId, kind: "text", text, key: `${key}:${index}` }))) throw new Error("That couldn't be texted. Try again in a minute.");
+      }
+      return { sent: true };
+    },
+    dispose(): void {
+      disposed = true;
+      nextOutgoingRetryAt = null;
+      stopLine();
+      for (const timer of [retryDrainTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+export type BotTexting = ReturnType<typeof createBotTexting>;

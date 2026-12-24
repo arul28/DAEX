@@ -17,7 +17,7 @@ import { laneComputersOf, type LaneComputerSource } from "../../shared/laneCompu
 import { rootAppStoreApi } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
-import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { adeCloudLaneComputersNow, cloudLaneIndexFresh, noteCloudLaneMachines } from "../state/adeCloudLaneIndex";
 import { sameRepositoryNow } from "../state/accountProjectListStore";
@@ -51,7 +51,8 @@ async function findSavedChatById(
     };
     const listed = await listSaved(args);
     if (!listed) return null;
-    const match = listed.chats?.find((entry) => entry.chatId === query.chatId) ?? null;
+    // A provider's own subagent is no chat of its own: every list skips it, and so does a link to it.
+    const match = listed.chats?.find((entry) => entry.chatId === query.chatId && !isNativeSubagentCopy(entry)) ?? null;
     if (match) return match;
     if (!listed.nextCursor || seenCursors.has(listed.nextCursor)) return null;
     seenCursors.add(listed.nextCursor);
@@ -385,6 +386,8 @@ export type OtherMachines = {
   ) => string | null;
   /** True when another machine lists the chat (optionally constrained to `allowedMachineIds`). */
   hasSession: (sessionId: string, allowedMachineIds?: readonly string[] | null) => boolean;
+  /** True when a LIVE connected machine (excluding `cloud-saved:` saved-copy entries) lists the chat. */
+  hasLiveSession: (sessionId: string, allowedMachineIds?: readonly string[] | null) => boolean;
   /** True when `machineId` is the machine the project tab is bound to. */
   isActiveMachine: (machineId: string) => boolean;
 };
@@ -413,7 +416,10 @@ export function readOtherMachines(
       savedChatsMachineKey(machineId),
       machineId,
     ];
-    return allowedMachineIds.some((allowed) => candidates.some((cand) => cand != null && sameMachineKey(cand, allowed)));
+    return allowedMachineIds.some((allowed) => {
+      const normalizedAllowed = savedChatsMachineKey(allowed) ?? allowed;
+      return candidates.some((cand) => cand != null && sameMachineKey(cand, normalizedAllowed));
+    });
   };
   return {
     machineIdForLane: (laneId, machineId, allowedMachineIds) => {
@@ -441,26 +447,58 @@ export function readOtherMachines(
       }
       return false;
     },
+    hasLiveSession: (sessionId, allowedMachineIds) => {
+      for (const [machineId, sessions] of all.sessionsByMachineId.entries()) {
+        if (savedChatsMachineKey(machineId) != null) continue;
+        if (!matchesAllowedMachines(machineId, allowedMachineIds)) continue;
+        if (sessions.some((session) => session.id === sessionId)) return true;
+      }
+      return false;
+    },
     isActiveMachine: (machineId) => router.machine(machineId)?.isActiveBinding === true,
   };
 }
 
+function connectionMatchesAllowedMachines(
+  connection: RemoteRuntimeConnectionSnapshot["connections"][number],
+  allowedMachineIds?: readonly string[] | null,
+): boolean {
+  if (!allowedMachineIds || allowedMachineIds.length === 0) return true;
+  const candidates = [
+    connection.target?.pairedMachine?.machineKey,
+    savedChatsMachineKey(connection.target?.id),
+    connection.target?.id,
+  ];
+  return allowedMachineIds.some((allowed) => {
+    const normalizedAllowed = savedChatsMachineKey(allowed) ?? allowed;
+    return candidates.some((cand) => cand != null && sameMachineKey(cand, normalizedAllowed));
+  });
+}
+
 /**
- * Run `find` against the other machines. When it misses and a machine is
- * online, wait up to {@link OTHER_MACHINES_LOOKUP_MS} for the union to report:
- * it may not be loaded yet (no Work, Lanes or Files surface was open, or the app
- * just started). `onWaitChange` brackets the wait so the caller can keep the
- * union sync running for its length.
+ * Run `find` against the other machines. When it misses and a matching machine
+ * is online, wait up to {@link OTHER_MACHINES_LOOKUP_MS} for the union to
+ * report: it may not be loaded yet (no Work, Lanes or Files surface was open,
+ * or the app just started). When `options.allowedMachineIds` is specified and
+ * none of those allowed machines is currently online in the connection snapshot,
+ * return `null` at 0 ms so callers can immediately auto-connect instead of
+ * waiting 3 s for unrelated machines. `onWaitChange` brackets the wait so the
+ * caller can keep the union sync running for its length.
  */
 export async function findOnOtherMachines<T>(
   read: () => OtherMachines,
   find: (other: OtherMachines) => T | null,
   onWaitChange: (waiting: boolean) => void,
+  options?: { allowedMachineIds?: readonly string[] | null },
 ): Promise<T | null> {
   const first = find(read());
   if (first != null) return first;
   const snapshot = await window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
-  if (!snapshot?.connections?.some((connection) => connectionOnline(connection))) return null;
+  const allowed = options?.allowedMachineIds;
+  const hasRelevantOnlineConnection = snapshot?.connections?.some(
+    (connection) => connectionOnline(connection) && connectionMatchesAllowedMachines(connection, allowed),
+  );
+  if (!hasRelevantOnlineConnection) return null;
   onWaitChange(true);
   try {
     return await new Promise<T | null>((resolve) => {

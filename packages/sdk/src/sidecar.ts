@@ -5,7 +5,11 @@ import { runtimeSpawnEnv } from "./download.js";
 import { DaexError, errorMessage } from "./errors.js";
 import { JsonRpcConnection } from "./jsonRpc.js";
 import { removeRuntimePidfile, writeRuntimePidfile } from "./runtimePidfile.js";
-import { ensurePrivateSocketDirectory, isNamedPipePath } from "./socketPath.js";
+import {
+  assertUnixSocketPathWithinLimit,
+  ensurePrivateSocketDirectory,
+  isNamedPipePath,
+} from "./socketPath.js";
 import { resolveTrustedWindowsTool } from "./windowsSystemTools.js";
 import { resolveSpawnInvocation } from "./windowsInvocation.js";
 
@@ -418,6 +422,7 @@ function isRetryableConnectError(error: unknown): boolean {
  */
 async function prepareEndpoint(socketPath: string): Promise<void> {
   if (isNamedPipePath(socketPath)) return;
+  assertUnixSocketPathWithinLimit(socketPath);
   // 0700 AND owned by us: the tmpdir fallback lands in shared /tmp on Linux,
   // where another local user could otherwise pre-create the directory (and the
   // socket in it) and answer our connect.
@@ -437,8 +442,16 @@ async function prepareEndpoint(socketPath: string): Promise<void> {
  * produced three different polarities (`forced`, `exitedOnItsOwn`), which is
  * exactly the shape of bug that inverts a shutdown path silently.
  */
-export function waitForExit(exitPromise: Promise<void>, ms: number): Promise<boolean> {
-  return Promise.race([exitPromise.then(() => true), sleep(ms).then(() => false)]);
+export async function waitForExit(exitPromise: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([exitPromise.then(() => true), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /** Seams for the platform branches; production passes none of them. */
@@ -545,7 +558,6 @@ function killChild(child: ChildProcess, platform: NodeJS.Platform = process.plat
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }

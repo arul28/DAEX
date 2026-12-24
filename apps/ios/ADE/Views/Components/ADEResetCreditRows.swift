@@ -225,6 +225,7 @@ func resetCreditUsedNow(
 /// more than one account with resets banked, and a single outcome would
 /// wrongly replace every account's buttons after one spend.
 struct ADEResetCreditRows: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   /// Accounts on this provider with a reset banked. Empty renders nothing.
   let accounts: [MobileUsageAccount]
   /// This provider's limit windows, for the confirmation's before and after.
@@ -370,7 +371,7 @@ struct ADEResetCreditRows: View {
       Image(systemName: "arrow.counterclockwise")
         .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(ready ? ADEColor.success : ADEColor.textSecondary)
-      Text(resetCreditAccountName(account))
+      Text(streamerMode ? StreamerMode.hidden : resetCreditAccountName(account))
         .font(ADEUsageType.detailFont(.semibold, scale: usageScale))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)

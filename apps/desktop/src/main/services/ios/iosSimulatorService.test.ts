@@ -72,7 +72,9 @@ function writeMinimalXcodeProject(
   const targetId = "PROXTARGET00000000000001";
   const projectPath = path.join(projectRoot, `${projectName}.xcodeproj`);
   fs.mkdirSync(projectPath, { recursive: true });
-  fs.writeFileSync(path.join(projectPath, "project.pbxproj"), `
+  fs.writeFileSync(path.join(projectPath, "project.pbxproj"), `// !$*UTF8*$!
+{
+	objects = {
 /* Begin PBXGroup section */
 		PROXGROUP0000000000000001 /* Products */ = {
 			isa = PBXGroup;
@@ -98,6 +100,8 @@ function writeMinimalXcodeProject(
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
+	};
+}
 `);
   if (options.schemeName) {
     const schemeDir = path.join(projectPath, "xcshareddata", "xcschemes");
@@ -130,9 +134,12 @@ function fakeSimHelper(overrides: {
   onSend?: (command: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** The live helper's pid, read on every call so a test can "restart" it. */
   pid?: () => number | null;
+  /** The capabilities the `ready` line carried. Before `waitUntilReady` answers, there are none. */
+  capabilities?: string[];
 } = {}): { client: SimHelperClient; sent: Array<Record<string, unknown>>; emit: (event: { type: string } & Record<string, unknown>) => void } {
   const sent: Array<Record<string, unknown>> = [];
   const listeners = new Set<(event: { type: string } & Record<string, unknown>) => void>();
+  let ready = false;
   const client: SimHelperClient = {
     binaryPath: "/tmp/ade-sim-helper",
     send: async (command) => {
@@ -161,7 +168,18 @@ function fakeSimHelper(overrides: {
       return () => { listeners.delete(listener); };
     },
     sendGesture: (gesture) => gesture((command) => client.send(command)),
+    post: (command) => {
+      sent.push(command);
+      return true;
+    },
     isReady: () => true,
+    waitUntilReady: async () => {
+      ready = true;
+      return true;
+    },
+    ...(overrides.capabilities
+      ? { hasCapability: (name: string) => ready && overrides.capabilities!.includes(name) }
+      : {}),
     pid: overrides.pid ?? (() => 4321),
     protocolVersion: () => 1,
     refusedProtocol: () => null,
@@ -181,31 +199,6 @@ afterEach(() => {
 });
 
 describe("iosSimulatorService single-owner lock contract", () => {
-  it("IosSimulatorOwnedBySessionError carries a stable code and currentChatSessionId", () => {
-    const previousSession = {
-      id: "session-1",
-      deviceUdid: "udid-1",
-      deviceName: "iPhone 16",
-      bundleId: "com.example.app",
-      appName: "Example",
-      appBundlePath: null,
-      targetId: null,
-      projectRoot: "/tmp",
-      laneId: "lane-1",
-      chatSessionId: "chat-A",
-      mode: "snapshot" as const,
-      bridgeUrl: null,
-      startedAt: new Date().toISOString(),
-      claimedAt: null,
-    };
-    const error = new IosSimulatorOwnedBySessionError(previousSession);
-    expect(error.code).toBe(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE);
-    expect(error.name).toBe("IosSimulatorOwnedBySessionError");
-    expect(error.currentChatSessionId).toBe("chat-A");
-    expect(error.message).toContain(IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE);
-    expect(error.message).toContain("chat-A");
-  });
-
   it("can claim an active simulator drawer session for a lane without relaunching it", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const events: IosSimulatorEventPayload[] = [];
@@ -720,6 +713,10 @@ describe("iosSimulatorService lane-correct build root", () => {
       });
       expect(JSON.stringify(preview)).not.toContain("private");
       createTestDirectoryLink(projectRoot, path.join(lane, "outside"));
+      for (const escaped of ["../../", "../outside"]) {
+        await expect(service.installApp({ ...scope, appBundlePath: escaped })).rejects.toThrow(/workspace root/i);
+        await expect(service.launch({ ...scope, projectPath: escaped })).rejects.toThrow(/workspace root/i);
+      }
       for (const projectRoot of ["..", "outside", "..\\outside"]) {
         await expect(service.expoSkillsSync({ ...scope, projectRoot })).rejects.toThrow();
         await expect(service.shareApp({ ...scope, projectRoot, dryRun: true })).rejects.toThrow();
@@ -755,7 +752,7 @@ describe("iosSimulatorService lane-correct build root", () => {
 
       // An explicit root is the documented escape hatch and outranks the lane,
       // so it still works even when the lane itself is unresolvable.
-      const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, build: true });
+      const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, scheme: "Prox", build: true });
       expect(rescued.buildRoot).toBe(projectRoot);
       expect(builds[0]?.cwd).toBe(projectRoot);
 
@@ -766,6 +763,9 @@ describe("iosSimulatorService lane-correct build root", () => {
       expect(nested.buildRoot).toBe(fs.realpathSync(mobile));
       expect(builds[1]?.cwd).toBe(fs.realpathSync(mobile));
       await expect(service.launch({ laneId: "lane-known", projectPath: "../", build: true })).rejects.toThrow();
+      expect(builds).toHaveLength(2);
+      writeMinimalXcodeProject(projectRoot, "Second", { schemeName: "Prox" });
+      await expect(service.launch({ projectRoot, scheme: "Prox", build: true })).rejects.toThrow(/--project/);
       expect(builds).toHaveLength(2);
     } finally {
       service.dispose();
@@ -854,6 +854,30 @@ describe("iosSimulatorService target provenance", () => {
 
 describe("iosSimulatorService stale binary honesty", () => {
   const installedApps = `"com.example.app" = {\n  CFBundleDisplayName = "Example";\n};\n`;
+
+  it("launches the installed bundle over a matching project only for an unqualified no-build launch", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-installed-"));
+    writeMinimalXcodeProject(path.join(projectRoot, "apps", "ios"), "ADE");
+    const bundleId = "com.ade.ios";
+    const { run, builds } = simulatorRunMock({ installedApps: installedApps.replace("com.example.app", bundleId) });
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger });
+    try {
+      const input = { projectRoot, bundleId, build: false };
+      await expect(service.launch({ ...input, configuration: "Release" })).rejects.toThrow(/Release has not been built/);
+      await service.launch(input);
+      const commands = run.mock.calls.map(([, argv]) => argv);
+      expect(commands.some((argv) => argv[1] === "launch" && argv.includes(bundleId))).toBe(true);
+      expect(commands.some((argv) => argv[1] === "install")).toBe(false);
+      expect(builds).toHaveLength(0);
+    } finally {
+      service.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+      restoreHooks();
+      platformSpy.mockRestore();
+    }
+  });
 
   it("refuses to silently launch a preinstalled app when nothing buildable was found", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
@@ -1326,6 +1350,7 @@ describe("iosSimulatorService boot contract", () => {
     onShutdown?: (udid: string) => void;
     onBoot?: (udid: string) => void;
     helperPid?: () => number | null;
+    helperCapabilities?: string[];
     /** Answer a helper command; `undefined` falls through to the fake's default answer. */
     helperAnswer?: (command: Record<string, unknown>) => Promise<Record<string, unknown>> | undefined;
   } = {}) {
@@ -1345,6 +1370,7 @@ describe("iosSimulatorService boot contract", () => {
         },
       } : {}),
       ...(options.helperPid ? { pid: options.helperPid } : {}),
+      ...(options.helperCapabilities ? { capabilities: options.helperCapabilities } : {}),
     });
     const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
     const events: IosSimulatorEventPayload[] = [];
@@ -1430,6 +1456,22 @@ describe("iosSimulatorService boot contract", () => {
 
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
       expect(helper.sent.slice(sentBefore)).toEqual([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("a chat on screen lists no simulators until its lane uses one", async () => {
+    const { service, calls, dispose } = setup();
+    try {
+      const chat = { laneId: "lane-b", known: true };
+      expect((await service.getStatus(chat)).activeDevice).toBeNull();
+      expect((await service.deviceList(chat)).lane).toBeNull();
+      expect(calls.filter((call) => call.startsWith("xcrun simctl list"))).toEqual([]);
+
+      await service.deviceStart({ laneId: "lane-b", create: { runtime: "iOS 26.3", deviceType: "iPhone 17 Pro" } });
+      expect((await service.getStatus(chat)).activeDevice).toMatchObject({ udid: "device-created", state: "Booted" });
+      expect((await service.deviceList(chat)).installed.map((device) => device.udid)).toContain("device-created");
     } finally {
       dispose();
     }
@@ -1686,6 +1728,115 @@ describe("iosSimulatorService boot contract", () => {
       expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
       relay.dispose();
     } finally {
+      dispose();
+    }
+  });
+
+  it("gives the first phone after a helper start its own encoder, and stops only that one when it leaves", async () => {
+    // Before the helper's `ready` line there are no capabilities, and the first
+    // phone got the Mac's full size local capture, which nobody then stopped.
+    const { service, helper, dispose } = setup({ helperCapabilities: ["streamProfiles", "hevc", "forceKeyframe"] });
+    try {
+      const phone = { deviceUdid: "device-1", laneId: "lane-a", profile: "remote", preferredCodec: "hevc", maxLongEdge: 1600 } as const;
+      const started = await service.startStream(phone);
+      expect(started.profile).toBe("remote");
+      expect(helper.sent.filter((command) => command.type === "capture-start")).toEqual([
+        expect.objectContaining({ udid: "device-1", profile: "remote", codec: "hevc", maxLongEdge: 1600 }),
+      ]);
+
+      await service.startStream({ deviceUdid: "device-1", laneId: "lane-a", localViewer: true });
+      await service.stopStream({ laneId: "lane-a", profile: "remote" });
+      expect(helper.sent.filter((command) => command.type === "capture-stop")).toEqual([
+        expect.objectContaining({ udid: "device-1", profile: "remote" }),
+      ]);
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
+
+      // And the other way round: the phone's encoder outlives the Mac's.
+      await service.startStream(phone);
+      await service.stopStream({ laneId: "lane-a", profile: "local" });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "capture-stop", profile: "local" });
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
+      await expect(service.requestStreamKeyframe({ laneId: "lane-a", profile: "remote" })).resolves.toEqual({ applied: false });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "force-keyframe", profile: "remote" });
+
+      // Remote-only stopStream must still resolve remoteStream.deviceUdid before clearing it.
+      await service.stopStream({ laneId: "lane-a" });
+      expect(helper.sent.at(-1)).toMatchObject({ type: "capture-stop", udid: "device-1" });
+      expect(service.getStreamStatus({ laneId: "lane-a", profile: "remote" }).running).toBe(false);
+      // Capping a stopped remote profile must report stopped rather than falling through to local.
+      const cappedStopped = await service.capLiveStream({ laneId: "lane-a", profile: "remote", bitrateKbps: 2000 });
+      expect(cappedStopped?.running).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("compensates with capture-stop if remote stream stops while capLiveStream is in flight", async () => {
+    const capGate: { finish: (() => void) | null } = { finish: null };
+    const { service, helper, dispose } = setup({
+      helperCapabilities: ["streamProfiles", "hevc"],
+      helperAnswer: (command) => {
+        if (command.type === "capture-start" && command.profile === "remote" && command.bitrateKbps === 1800) {
+          return new Promise((resolve) => {
+            capGate.finish = () => resolve({ type: "capture-started", url: "http://127.0.0.1:1/stream", token: "t" });
+          });
+        }
+        return undefined;
+      },
+    });
+    try {
+      await service.startStream({
+        deviceUdid: "device-1",
+        laneId: "lane-a",
+        profile: "remote",
+        preferredCodec: "hevc",
+        maxLongEdge: 1600,
+        bitrateKbps: 4000,
+      });
+      const capping = service.capLiveStream({ laneId: "lane-a", profile: "remote", bitrateKbps: 1800 });
+      await vi.waitFor(() => expect(capGate.finish).not.toBeNull());
+      // Stop remote while capLiveStream's capture-start is still pending.
+      await service.stopStream({ laneId: "lane-a", profile: "remote" });
+      capGate.finish?.();
+      const result = await capping;
+      expect(result?.running).toBe(false);
+      expect(helper.sent.filter((cmd) => cmd.type === "capture-stop" && cmd.profile === "remote")).toHaveLength(2);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("never leaves a live finger down: it lifts one that goes quiet, is replaced or is let go", async () => {
+    const { service, helper, dispose } = setup({ helperCapabilities: ["streamProfiles", "liveHinge", "liveTouch"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const at = (x: number): [[number, number, number]] => [[0, x, 0.5]];
+      const live = () => helper.sent.filter((command) => command.type === "touch-live").map(({ g, p, s }) => [g, p, s]);
+      // Nothing goes to a helper that has not said it can take it.
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "begin", s: at(0.1) })).toBe(false);
+      await service.startStream({ deviceUdid: "device-1", laneId: "lane-a", profile: "remote" });
+
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "begin", s: at(0.1) })).toBe(true);
+      service.sendLiveTouch("device-1", { g: 1, p: "move", s: at(0.2) });
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(live()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      // No sample means "where the finger is": an old time would run backwards.
+      expect(live().at(-1)).toEqual([1, "end", []]);
+      expect(service.sendLiveTouch("device-1", { g: 1, p: "move", s: at(0.3) })).toBe(false);
+
+      service.sendLiveTouch("device-1", { g: 2, p: "begin", s: at(0.4) });
+      service.sendLiveTouch("device-1", { g: 3, p: "begin", s: at(0.5) });
+      expect(live().slice(-3).map(([g, p]) => [g, p])).toEqual([[2, "begin"], [2, "end"], [3, "begin"]]);
+      // The first viewer's late close must not lift the second one's finger.
+      expect(service.releaseLiveTouch("device-1", 2)).toBe(false);
+      expect(service.releaseLiveTouch("device-1", 3)).toBe(true);
+      expect(live().at(-1)).toEqual([3, "end", []]);
+
+      expect(service.sendLiveHinge("device-1", { angle: 0, orientation: "landscape-left" })).toBe(true);
+      expect(helper.sent.at(-1)).toEqual({ type: "hinge-live", udid: "device-1", angle: 0, orientationValue: 4 });
+    } finally {
+      vi.useRealTimers();
       dispose();
     }
   });
@@ -2008,6 +2159,31 @@ describe("iosSimulatorService boot contract", () => {
     }
   });
 
+  // An open pane starts the live view again after every stop, so promote ends
+  // it itself. Another chat's video is work: ending it would cut it short.
+  it("device-promote ends the live view itself, and refuses while another chat records", async () => {
+    const { service, helper, dispose } = setup();
+    const sentStops = () => helper.sent.filter((command) => command.type === "record-stop");
+    try {
+      const own = await service.deviceCreate({ laneId: "lane-a" });
+      const extra = await service.deviceCreate({ laneId: "lane-a", deviceType: "iPhone 17", extra: true });
+      await service.deviceStart({ laneId: "lane-a", chatSessionId: "chat-a" });
+      await service.recordStart({ laneId: "lane-a", chatSessionId: "chat-b" });
+      const promote = () => service.devicePromote({ laneId: "lane-a", device: extra.udid, chatSessionId: "chat-a", agentCaller: true });
+
+      await expect(promote()).rejects.toThrow(/APPLE_LANE_DEVICE_BUSY.*another chat's recording/);
+      expect(sentStops()).toEqual([]);
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(true);
+      expect((await service.deviceList({ laneId: "lane-a", installed: false })).lane?.udid).toBe(own.udid);
+
+      await service.recordStop({ laneId: "lane-a", chatSessionId: "chat-b" });
+      expect(await promote()).toMatchObject({ device: { udid: extra.udid }, previous: { udid: own.udid }, previousKeptAs: "extra", stopped: ["the live view"] });
+      expect(service.getStreamStatus({ laneId: "lane-a" }).running).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
   it("an agent's deviceStart never takes a simulator its lane does not own", async () => {
     const { service, calls, phases, helper, dispose } = setup();
     try {
@@ -2067,6 +2243,10 @@ describe("expo skills for an agent naming a folder", () => {
     const project = path.join(base, "project");
     const ownLane = path.join(project, ".ade", "worktrees", "lane-own");
     const otherLane = path.join(project, ".ade", "worktrees", "lane-other");
+    // Some test runners put TEMP inside a real DAEX worktree. End ancestor
+    // discovery at the fixture boundary, preserving every path within it.
+    const dirname = path.dirname;
+    const boundary = vi.spyOn(path, "dirname").mockImplementation((p) => p === base ? base : dirname(p));
     const standalone = path.join(base, "standalone-app");
     for (const dir of [ownLane, otherLane, standalone]) fs.mkdirSync(dir, { recursive: true });
     const service = createIosSimulatorService({
@@ -2083,6 +2263,7 @@ describe("expo skills for an agent naming a folder", () => {
       await expect(service.expoSkillsSync({ agentCaller: true, laneId: "lane-own", projectRoot: ownLane }))
         .rejects.toThrow(new RegExp(`No Expo app in ${ownLane.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     } finally {
+      boundary.mockRestore();
       await service.dispose?.();
       fs.rmSync(base, { recursive: true, force: true });
     }
@@ -2112,7 +2293,11 @@ describe("CUA engine fixes (O-12, O-14, O-15, L-08)", () => {
           frame += 1;
           return { points: 3, dispatchMs: 36, droppedMoves: 1, changed: true };
         }
-        if (command.type === "scroll" || command.type === "button" || command.type === "type") {
+        if (command.type === "scroll") {
+          frame += 1;
+          return command.checkEffect ? { scrolled: true, changed: true } : {};
+        }
+        if (command.type === "button" || command.type === "type") {
           frame += 1;
           return {};
         }
@@ -2161,6 +2346,84 @@ describe("CUA engine fixes (O-12, O-14, O-15, L-08)", () => {
       focusedResponse = { supported: false, element: null };
       await expect(service.typeText({ ...device, text: "warned" }))
         .resolves.toMatchObject({ ok: true, focus: "unsupported", warning: expect.stringMatching(/unsupported/i) });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses unchanged IOSurface screenshots, supports --no-screenshot AX-only snapshots, and exposes settle/watchFrame", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-fast-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const minimalPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    let screenshotWrites = 0;
+    const helper = fakeSimHelper({
+      onSend(command) {
+        if (command.type === "screenshot") {
+          if (command.ifUnchangedHash === "h1" && command.ifUnchangedSeq === 1) {
+            return { screenAligned: true, unchanged: true, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+          }
+          screenshotWrites += 1;
+          fs.writeFileSync(String(command.path), minimalPng);
+          return { screenAligned: true, unchanged: false, path: command.path, width: 1, height: 1, frameSeq: 1, hash: "h1" };
+        }
+        if (command.type === "ax-describe") {
+          return {
+            tree: JSON.stringify([{ type: "Application", AXLabel: "Settings", frame: { x: 0, y: 0, width: 393, height: 852 }, children: [] }]),
+            pointWidth: 393,
+            pointHeight: 852,
+            scale: 3,
+            frameSeq: 1,
+            frameHash: "h1",
+          };
+        }
+        if (command.type === "settle") {
+          return { settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96, changes: 2, quietMs: 120 };
+        }
+        if (command.type === "watch-frame") {
+          return { changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 };
+        }
+        return {};
+      },
+    });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1", projectRoot };
+      // First screenshot uses IOSurface directly (zero `xcrun simctl io screenshot` calls).
+      const shot1 = await service.screenshot({ ...device, proof: false });
+      expect(shot1.frameSeq).toBe(1);
+      expect(shot1.frameHash).toBe("h1");
+      expect(shot1.unchanged).toBeUndefined();
+      expect(screenshotWrites).toBe(1);
+      expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes("screenshot"))).toBe(false);
+
+      // Second screenshot on unchanged frame short-circuits PNG encoding and reuses the cached file.
+      const shot2 = await service.screenshot({ ...device, proof: false });
+      expect(shot2.unchanged).toBe(true);
+      expect(shot2.filePath).toBe(shot1.filePath);
+      expect(screenshotWrites).toBe(1);
+
+      // AX-only snapshot (`includeScreenshot: false`) skips screenshot capture and returns frameSeq/frameHash.
+      const snap = await service.getScreenSnapshot({ ...device, includeScreenshot: false });
+      expect(snap.screenshot).toBeNull();
+      expect(snap.screen).toEqual({ width: 393, height: 852, scale: 3 });
+      expect(snap.frameSeq).toBe(1);
+      expect(snap.frameHash).toBe("h1");
+
+      // Event-driven settle & watchFrame pass through cleanly.
+      await expect(service.settle({ ...device, quietMs: 120, timeoutMs: 2000, waitForChange: true }))
+        .resolves.toMatchObject({ ok: true, settled: true, changed: true, frameSeq: 2, hash: "h2", elapsedMs: 96 });
+      await expect(service.watchFrame({ ...device, sinceHash: "h2", timeoutMs: 2000, settleMs: 60 }))
+        .resolves.toMatchObject({ ok: true, changed: true, settled: true, frameSeq: 3, hash: "h3", elapsedMs: 44 });
     } finally {
       service.dispose();
       restore();

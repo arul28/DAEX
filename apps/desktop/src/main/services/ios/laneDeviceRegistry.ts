@@ -139,6 +139,12 @@ export type LaneDeviceRegistryDeps = {
   openProjectDatabase?: ((dbPath: string) => { prepare: (sql: string) => { get: (...params: string[]) => unknown; all: (...params: string[]) => unknown[] }; close: () => void }) | null;
   /** Human name for a lane, used in the device's name. Null falls back to the id. */
   resolveLaneName?: ((laneId: string) => string | null) | null;
+  /**
+   * The simulator model the person chose for this project (the `sim_model`
+   * plan preference), or null. A new lane device starts as it, ahead of the
+   * last-used model; the registry only reads it, never writes it.
+   */
+  readPreferredDeviceType?: (() => string | null) | null;
   /** The lanes DB. Omitted in hosts that have none; the registry then keeps rows in memory. */
   store?: LaneDeviceStore | null;
   /**
@@ -345,12 +351,26 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     }
   };
 
-  const readOne = (laneId: string): AppleLaneDevice | null => {
+  // Short-TTL read-through cache for `readOne` so 60-120 Hz live touch/hinge
+  // ownership checks stay in memory instead of running a synchronous SQLite
+  // SELECT per input packet. Every local write/rebind/forget updates or
+  // invalidates immediately.
+  const oneCache = new Map<string, { value: AppleLaneDevice | null; atMs: number }>();
+  const ONE_CACHE_TTL_MS = 500;
+
+  const readOne = (laneId: string, options?: { fresh?: boolean }): AppleLaneDevice | null => {
     const trimmed = laneId.trim();
     if (!trimmed) return null;
     if (!deps.store) return memory.get(trimmed) ?? null;
+    const nowMs = now().getTime();
+    if (!options?.fresh) {
+      const cached = oneCache.get(trimmed);
+      if (cached && nowMs - cached.atMs < ONE_CACHE_TTL_MS) return cached.value;
+    }
     try {
-      return readLaneAppleDevice(deps.store, trimmed);
+      const value = readLaneAppleDevice(deps.store, trimmed);
+      oneCache.set(trimmed, { value, atMs: nowMs });
+      return value;
     } catch (error) {
       deps.logger.debug("apple.lane_device_read_failed", {
         laneId: trimmed,
@@ -403,6 +423,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         device.createdAt,
       ],
     );
+    oneCache.set(device.laneId.trim(), { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -440,6 +461,8 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         previous.udid,
       ],
     );
+    oneCache.delete(previous.laneId.trim());
+    oneCache.set(device.laneId.trim(), { value: device, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -450,6 +473,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       return;
     }
     deps.store.run(`delete from ${LANE_APPLE_DEVICES_TABLE} where lane_id = ?`, [laneId]);
+    oneCache.set(laneId.trim(), { value: null, atMs: now().getTime() });
     notifyDevicesChanged();
   };
 
@@ -562,6 +586,18 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       const value = deps.store?.getJson<string>(APPLE_LAST_DEVICE_TYPE_KEY);
       return typeof value === "string" && value.trim() ? value.trim() : null;
     } catch {
+      return null;
+    }
+  };
+
+  const preferredDeviceType = (): string | null => {
+    try {
+      return deps.readPreferredDeviceType?.()?.trim() || null;
+    } catch (error) {
+      // The project's chosen model is unreadable: the last-used model decides.
+      deps.logger.warn?.("apple.preferred_device_type_read_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   };
@@ -685,7 +721,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         );
       }
     } else {
-      const existing = readOne(laneId);
+      const existing = readOne(laneId, { fresh: true });
       if (existing) throw new AppleDeviceExistsError(existing);
     }
     const [runtimes, installed] = await Promise.all([
@@ -699,6 +735,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       runtime: args.runtime,
       deviceType: args.deviceType,
       from: args.from,
+      preferredDeviceType: preferredDeviceType(),
       lastDeviceType: lastDeviceType(),
     });
     const laneName = laneNameFor(laneId);
@@ -759,7 +796,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     const laneId = requireLaneId(args.laneId);
     const wanted = args.simulator?.trim();
     if (!wanted) throw new Error("device-attach needs a simulator udid or name.");
-    const existing = readOne(laneId);
+    const existing = readOne(laneId, { fresh: true });
     if (existing) {
       // Already ours. An attach of the device this lane holds is the state the
       // caller asked for, so it is answered, not refused and not moved —
@@ -927,7 +964,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
 
   const remove = async (args: { laneId: string; udid?: string | null }): Promise<void> => {
     const laneId = requireLaneId(args.laneId);
-    const device = readOne(laneId);
+    const device = readOne(laneId, { fresh: true });
     if (!device) return;
     if (args.udid && device.udid !== args.udid) {
       deps.logger.info("apple.lane_device_delete_skipped_changed", { laneId, expected: args.udid, actual: device.udid });
@@ -1001,8 +1038,11 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
   const borrowFreeDevice = async (laneId: string): Promise<AppleLaneDevice | null> => {
     const installed = (await deps.listInstalledSimulators()).filter((sim) => sim.isAvailable);
     const ownership = new Map(ownershipFor(installed).map((info) => [info.udid, info]));
-    const preferredType = lastDeviceType();
-    const rank = (sim: AppleInstalledSimulator): number => (preferredType && sim.deviceTypeIdentifier === preferredType ? 0 : 1);
+    const usual = [preferredDeviceType(), lastDeviceType()];
+    const rank = (sim: AppleInstalledSimulator): number => {
+      const at = sim.deviceTypeIdentifier ? usual.indexOf(sim.deviceTypeIdentifier) : -1;
+      return at < 0 ? usual.length : at;
+    };
     const candidates = installed
       .filter((sim) => {
         const info = ownership.get(sim.udid);
@@ -1077,6 +1117,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
             // Kept, so the next pass tries again.
             result.errors.push({ udid: row.udid, message: `The device of ended lane ${row.laneId} could not be deleted yet.` });
           } else if (ended) {
+            oneCache.delete(row.laneId.trim());
             result.released.push({ laneId: row.laneId, udid: row.udid });
             if (ended.deleted) {
               deletedUdids.add(row.udid);
@@ -1174,7 +1215,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         }
         continue;
       }
-      if (ours && !marker.detachedAt && !marker.extra && isLaneLive(marker.laneId) && !readOne(marker.laneId)) {
+      if (ours && !marker.detachedAt && !marker.extra && isLaneLive(marker.laneId) && !readOne(marker.laneId, { fresh: true })) {
         // The lane is still here and lost only its row. Give the device back.
         try {
           write({
@@ -1233,9 +1274,10 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       // The service's own default, so the picker starts where `device-create`
       // with no flags would land.
       let defaultNewDevice: AppleDeviceListResult["defaultNewDevice"] = null;
+      const last = runtimes ? lastDeviceType() : null;
       if (runtimes?.length) {
         try {
-          const spec = pickAppleDeviceSpec({ runtimes, lastDeviceType: lastDeviceType() });
+          const spec = pickAppleDeviceSpec({ runtimes, preferredDeviceType: preferredDeviceType(), lastDeviceType: last });
           defaultNewDevice = { runtime: spec.runtime.identifier, deviceType: spec.deviceType.identifier };
         } catch {
           defaultNewDevice = null;
@@ -1248,7 +1290,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         owners: ownersFor(laneId),
         laneId,
         disk,
-        ...(runtimes ? { runtimes, defaultNewDevice } : {}),
+        ...(runtimes ? { runtimes, defaultNewDevice, lastDeviceType: last } : {}),
         // The storage read asks with `installed: false`; ownership still needs the list.
         ...(args.disk
           ? { ownership: ownershipFor(wantInstalled ? installed : await deps.listInstalledSimulators().catch(() => [])) }
@@ -1261,7 +1303,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       // A lane that went keeps no "gave up its device", whether or not it
       // holds one now: a lane made later with the same id starts fresh.
       if (args.laneGone === true) releasedByLane.delete(laneId);
-      const device = readOne(laneId);
+      const device = readOne(laneId, { fresh: true });
       if (!device) return null;
       const installedByAde = !isAdeOwnedLaneDevice(device.origin) && deps.store
         ? readLaneAppleDeviceRecord(deps.store, laneId)?.adeInstalledBundleIds ?? []
@@ -1323,7 +1365,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       if (!id) return null;
       const release = releasedByLane.get(id) ?? null;
       // A device the lane got back some other way (another process wrote the row).
-      if (release && readOne(id)) return null;
+      if (release && readOne(id, { fresh: true })) return null;
       return release;
     },
     extras: (laneId: string) => {
@@ -1353,7 +1395,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       const laneId = requireLaneId(args.laneId);
       const extra = readExtras(laneId).find((device) => device.udid === args.udid?.trim());
       if (!extra) return null;
-      const previous = readOne(laneId);
+      const previous = readOne(laneId, { fresh: true });
       if (previous && !isAdeOwnedLaneDevice(previous.origin)) {
         throw new AdeExpectedError(
           `${previous.name} is an attached simulator; detach it before promoting ${extra.name}.`,
@@ -1383,7 +1425,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     list: readAllHeld,
     async ensure(args: { laneId: string }) {
       const laneId = requireLaneId(args.laneId);
-      const existing = readOne(laneId);
+      const existing = readOne(laneId, { fresh: true });
       if (existing) return existing;
       // A chat on another machine borrows a free simulator here before ADE
       // makes a new one: nothing to install, and less disk on this machine.

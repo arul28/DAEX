@@ -56,22 +56,25 @@ private enum RootTab: String, Hashable, CaseIterable, Identifiable {
   }
 }
 
-/// Every `SyncService` value the root draws, presents or navigates from.
-/// `RootContentView` re-renders for nothing else the service publishes, so a
-/// value its body reads (an `.onChange` or `.task` key, a sheet's binding, a
-/// badge) must be here too. Reads inside actions need no field.
+/// Every value the root draws, presents or navigates from, out of
+/// `SyncService`, the account, its projects and the scouts. `RootContentView`
+/// re-renders for nothing else they publish, so a value its body reads (an
+/// `.onChange` or `.task` key, a sheet's binding, a badge) must be here too.
+/// Reads inside actions need no field.
 private struct RootSyncInputs: Equatable {
   // Which root shows, and what covers it.
   let shouldShowProjectHub: Bool
+  let tabsProject: RootTabsProject
   let projectHostContentMayBeStale: Bool
   let shouldShowProjectHostRecovery: Bool
   let accountConnectSuccessLabel: String?
-  // Tab badges.
+  let accountPhase: AccountService.Phase
+  // The tabs and their badges.
+  let showsPullRequests: Bool
   let runningChatSessionCount: Int
-  let ctoIsAwaitingInput: Bool
-  /// Read by the Scouts badge only while the CTO waits (`scoutsTabBadge`).
-  let awaitingCtoBotId: String?
+  let scoutsBadge: Int
   // Deep links.
+  let scoutsOpenRequestId: UUID?
   let linearIssueNavigationId: String?
   let filesNavigationId: String?
   let laneNavigationId: String?
@@ -89,13 +92,15 @@ private struct RootSyncInputs: Equatable {
   @MainActor
   init(_ sync: SyncService) {
     shouldShowProjectHub = sync.shouldShowProjectHub
+    tabsProject = RootTabsProject(sync)
     projectHostContentMayBeStale = sync.projectHostContentMayBeStale
     shouldShowProjectHostRecovery = sync.shouldShowProjectHostRecovery
     accountConnectSuccessLabel = sync.accountConnectSuccessLabel
+    accountPhase = AccountService.shared.phase
+    showsPullRequests = sync.projectSupportsPullRequests
     runningChatSessionCount = sync.runningChatSessionCount
-    let ctoWaits = sync.ctoAttention.isAwaitingInput
-    ctoIsAwaitingInput = ctoWaits
-    awaitingCtoBotId = ctoWaits ? sync.activeProjectCtoBotId : nil
+    scoutsBadge = scoutsTabBadge(bots: .shared, sync: sync)
+    scoutsOpenRequestId = BotsStore.shared.openRequest?.id
     linearIssueNavigationId = sync.requestedLinearIssueNavigation?.id
     filesNavigationId = sync.requestedFilesNavigation?.id
     laneNavigationId = sync.requestedLaneNavigation?.id
@@ -111,20 +116,214 @@ private struct RootSyncInputs: Equatable {
   }
 }
 
-/// The app root: a thin shell that turns `SyncService`'s publishes into
-/// `RootSyncInputs`; the root behind it is `.equatable()` on them (the Work
+/// The app root: a thin shell that turns what the stores publish into
+/// `RootSyncInputs`; the root behind it is a `SteadyView` on them (the Work
 /// tab's pattern). Built in the publish's own update, never a turn later, so a
 /// deep link's Hub close and tab change still land in one frame.
 struct ContentView: View {
   /// `SyncService`, observed through the menu-safe publisher: every screen's
   /// menus sit under the root (see `SyncMenuSafePublisher`).
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
+  @ObservedObject private var bots = BotsStore.shared
+  @State private var steady = SteadyViewHolder<RootContentView>()
 
   var body: some View {
     let syncService = syncPublishes.service
-    RootContentView(syncService: syncService, inputs: RootSyncInputs(syncService))
-      .equatable()
+    steady(RootContentView(syncService: syncService, inputs: RootSyncInputs(syncService)))
   }
+}
+
+/// Whose tabs the root shows, to tell the same project opened again from
+/// another one.
+private struct RootTabsProject: Equatable {
+  let scope: String?
+  let rootPath: String?
+  let hostIdentity: String?
+
+  @MainActor
+  init(_ sync: SyncService) {
+    scope = sync.openProjectScope
+    rootPath = sync.activeProjectRootPath
+    hostIdentity = sync.activeProjectHostIdentity
+  }
+
+  /// The same scope, or the same folder on the same computer under a new id.
+  func isSamePlace(as other: RootTabsProject) -> Bool {
+    if let scope, scope == other.scope { return true }
+    guard let rootPath, let hostIdentity else { return false }
+    return rootPath == other.rootPath && hostIdentity == other.hostIdentity
+  }
+}
+
+/// Which tab tree is mounted. Kept by reference and read in the body that
+/// draws it: the root must swap in the update that shows or leaves the Hub,
+/// never a pass later.
+@MainActor
+private final class RootTabsMount {
+  private var generation: Int?
+  private var lastGeneration = 0
+  private var project: RootTabsProject?
+  private var hubWasShown = true
+
+  /// The tree to mount, nil for none. The same number is the same tree, with
+  /// everything it had open; a new one starts fresh.
+  func update(hubShown: Bool, project next: RootTabsProject, canStayUnderHub: () -> Bool) -> Int? {
+    let isSameProject = project?.isSamePlace(as: next) == true
+    if hubShown {
+      // Asked once, as the Hub comes up. A tree already under it stays until
+      // the open project is another one.
+      if generation != nil, !isSameProject || (!hubWasShown && !canStayUnderHub()) {
+        generation = nil
+      }
+    } else {
+      if generation == nil || (hubWasShown && !isSameProject) {
+        lastGeneration += 1
+        generation = lastGeneration
+      }
+      project = next
+    }
+    hubWasShown = hubShown
+    return generation
+  }
+}
+
+/// The project's tabs, and the Hub over them.
+///
+/// Once a project was opened, its tabs stay mounted under the Hub, so Home and
+/// back keeps every tab's screen, scroll and search. Each tab reads as not
+/// active meanwhile. The Hub is never kept under the tabs: it went on
+/// rebuilding its cards while a Work chat scrolled.
+private struct RootLayers<Hub: View, Tabs: View>: View {
+  let hubShown: Bool
+  let project: RootTabsProject
+  let syncService: SyncService
+  @ViewBuilder let hub: () -> Hub
+  @ViewBuilder let tabs: () -> Tabs
+
+  @Environment(\.duoLayout) private var duo
+  @EnvironmentObject private var dictation: DictationController
+  @State private var mount = RootTabsMount()
+
+  var body: some View {
+    let tree = mount.update(hubShown: hubShown, project: project, canStayUnderHub: canStayUnderHub)
+    ZStack {
+      if let tree {
+        tabs()
+          .id(tree)
+          .opacity(hubShown ? 0 : 1)
+          .allowsHitTesting(!hubShown)
+          .accessibilityHidden(hubShown)
+      }
+      if hubShown {
+        // No transition: SwiftUI drew all of the Hub again to animate it away.
+        hub().transition(.identity)
+      }
+    }
+    .onChange(of: hubShown) { _, shown in
+      // The keyboard of a field on the tabs goes with them. On the next turn:
+      // resigning inside the update that swaps the root re-enters it.
+      guard shown, tree != nil else { return }
+      DispatchQueue.main.async {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+      }
+    }
+  }
+
+  /// False where the tabs must go as the Hub comes up.
+  private func canStayUnderHub() -> Bool {
+    // A Duo: iOS lays the toolbars of every mounted stack along the display's
+    // edge, a hidden one's too (`DuoBarHandover`).
+    if duo.hasFold || duo.hasSideRail { return false }
+    // What ends when its screen disappears, which a covered one never does: an
+    // open chat's stream and live cards, a device stream drawn at the window's
+    // root, and the microphone, whose pill hides while its composer is shown.
+    if !syncService.visibleChatSessionIds.isEmpty || LiveStage.shared.session != nil { return false }
+    if dictation.isPresentingRecording || dictation.isFinishing { return false }
+    // A sheet of a tab would stay up over the Hub.
+    return !UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap(\.windows)
+      .contains { window in
+        guard let presented = window.rootViewController?.presentedViewController else { return false }
+        return !presented.isBeingDismissed
+      }
+  }
+}
+
+/// The Hub, with the update and privacy prompts above it in its flow, so its
+/// bar starts below them. What shows is settled when the Hub comes up: a
+/// version found while it is open waits for its next visit, so nothing pushes
+/// the page down under a finger. The project's screens never show them.
+private struct HubWithPrompts: View {
+  @ObservedObject var advisor: AppUpdateAdvisor
+  @State private var updateVersion: String?
+  @State private var showsPrivacyNotice: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  init(advisor: AppUpdateAdvisor) {
+    self.advisor = advisor
+    _updateVersion = State(initialValue: advisor.isAvailableUpdateDismissed ? nil : advisor.availableVersion)
+    _showsPrivacyNotice = State(initialValue: !PrivacyPolicyNotice.isSeen)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if updateVersion != nil || showsPrivacyNotice {
+        prompts
+      }
+      HubScreen()
+    }
+  }
+
+  private var prompts: some View {
+    VStack(spacing: 8) {
+      if let updateVersion {
+        AppUpdateBanner(
+          version: updateVersion,
+          canUpdate: advisor.updateURL != nil,
+          onUpdate: {
+            guard let url = advisor.updateURL else { return }
+            UIApplication.shared.open(url)
+          },
+          onLater: {
+            advisor.dismissAvailableUpdate()
+            close { self.updateVersion = nil }
+          }
+        )
+        .transition(.move(edge: .top).combined(with: .opacity))
+      }
+      if showsPrivacyNotice {
+        PrivacyPolicyNoticeBanner(
+          onRead: {
+            UIApplication.shared.open(PrivacyPolicyNotice.changesURL)
+            closePrivacyNotice()
+          },
+          onClose: closePrivacyNotice
+        )
+        .transition(.move(edge: .top).combined(with: .opacity))
+      }
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 8)
+    .transition(.move(edge: .top).combined(with: .opacity))
+  }
+
+  private func closePrivacyNotice() {
+    PrivacyPolicyNotice.markSeen()
+    close { showsPrivacyNotice = false }
+  }
+
+  private func close(_ change: () -> Void) {
+    withAnimation(rootBannerAnimation(reduceMotion: reduceMotion), change)
+  }
+}
+
+/// One spring for what mounts at the top of the root (the connect toast, the
+/// Hub's prompts). Reduce Motion keeps the change but drops the spring.
+private func rootBannerAnimation(reduceMotion: Bool) -> Animation {
+  reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.35, dampingFraction: 0.86)
 }
 
 /// Re-renders `content` on every (menu-safe) publish: for a sheet whose own
@@ -171,7 +370,6 @@ private struct RootAccessGate: View {
 }
 
 private struct RootContentView: View, Equatable {
-  @ObservedObject private var bots = BotsStore.shared
   /// Deliberately not observed: what the body reads from it is in `inputs`.
   let syncService: SyncService
   let inputs: RootSyncInputs
@@ -180,53 +378,21 @@ private struct RootContentView: View, Equatable {
     lhs.inputs == rhs.inputs && lhs.syncService === rhs.syncService
   }
 
-  @EnvironmentObject private var accountService: AccountService
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
+  private var showsPullRequests: Bool { inputs.showsPullRequests }
   @State private var selectedTab: RootTab = {
     let saved = UserDefaults.standard.string(forKey: "ade.navigation.lastRootTab")
     return saved.flatMap(RootTab.init(rawValue:)) ?? .work
   }()
-  @State private var mobileLaunchAccess = MobileLaunchAccessPolicy()
+  /// Seeded before the first frame: a phone that holds an account never shows
+  /// the gate while its session is restored.
+  @State private var mobileLaunchAccess = MobileLaunchAccessPolicy(
+    storedOwner: AccountService.shared.openedAsStoredOwner
+  )
   /// The result of the invite held at sign-in, shown over whatever screen the person landed on.
   @State private var inviteToast: ADEToastMessage?
-  /// The privacy policy version this phone last told the person about. A
-  /// sign-in that showed the agree line writes it too (`PrivacyPolicyNotice`).
-  @AppStorage(PrivacyPolicyNotice.seenVersionKey) private var privacySeenVersion = ""
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.scenePhase) private var scenePhase
-
-  /// One spring for the top banner stack (connect toast + update banner), so
-  /// the two cannot slide at different speeds when they overlap. Reduce Motion
-  /// keeps the mount/unmount but drops the spring.
-  private var topBannerAnimation: Animation {
-    reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.35, dampingFraction: 0.86)
-  }
-
-  /// Everything that can mount, swap, or dismiss a banner in the top stack,
-  /// as one comparable value. Both banners carry a move+fade transition, so
-  /// every one of these has to be animated — keying only the toast left the
-  /// update banner to pop in and out with no transition at all.
-  private struct TopBannerKey: Equatable {
-    let connectLabel: String?
-    let updateVersion: String?
-    let updateDismissed: Bool
-    let privacyNotice: Bool
-  }
-
-  private var topBannerKey: TopBannerKey {
-    TopBannerKey(
-      connectLabel: syncService.accountConnectSuccessLabel,
-      updateVersion: appUpdateAdvisor.availableVersion,
-      updateDismissed: appUpdateAdvisor.isAvailableUpdateDismissed,
-      privacyNotice: showsPrivacyNotice
-    )
-  }
-
-  /// Past the access gate only.
-  private var showsPrivacyNotice: Bool {
-    hasMobileAccess && privacySeenVersion != PrivacyPolicyNotice.version
-  }
 
   private var colorSchemeChoice: ADEColorSchemeChoice {
     ADEColorSchemeChoice(rawValue: colorSchemeRaw) ?? .system
@@ -239,9 +405,10 @@ private struct RootContentView: View, Equatable {
     rootWithChrome
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
       // and tried again each time the app comes back to the front while one is still held (no answer before).
-      .task(id: "\(accountService.isSignedIn):\(scenePhase == .active)") {
-        guard accountService.isSignedIn, scenePhase == .active else { return }
+      .activeSceneTask(id: inputs.accountPhase == .signedIn) {
+        guard inputs.accountPhase == .signedIn else { return }
         await syncService.redeemPendingInviteAfterSignIn()
+        await syncService.announcePromoCode()
       }
       .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
         if let outcome { inviteToast = .inviteAtSignIn(outcome) }
@@ -273,6 +440,7 @@ private struct RootContentView: View, Equatable {
       }
       .task(id: syncService.requestedPrNavigation?.id) {
         guard let request = syncService.requestedPrNavigation else { return }
+        guard showsPullRequests else { landDeepLink(on: .work); return }
         // A PR link from a resting DAEX Cloud computer opens directly via
         // GitHub Direct without waking or prompting for the sleeping machine.
         if let key = request.accountMachineKey,
@@ -281,19 +449,21 @@ private struct RootContentView: View, Equatable {
           return
         }
         guard await syncService.ensureAccountMachineForNavigation(
-                request.accountMachineKey
+                request.accountMachineKey, prNavigationId: request.id
               ),
               syncService.requestedPrNavigation?.id == request.id else { return }
         landDeepLink(on: .prs)
       }
       // `daex://bot/<id>` with a project open: the Scouts tab (its list opens the scout).
-      .onChange(of: bots.openRequest?.id) { _, _ in openScoutsForLink() }
+      .onChange(of: inputs.scoutsOpenRequestId) { _, _ in openScoutsForLink() }
       .onAppear { openScoutsForLink() }
       .modifier(WorkSessionNavigationModifier(syncService: syncService, selectedTab: $selectedTab))
       // The inner display's edge bar carries the tabs (Views/Duo/DuoShell.swift):
       // this keeps its items, badges and selection in step with the root.
       .modifier(DuoAppNavigationSync(
         syncService: syncService,
+        showsPullRequests: inputs.showsPullRequests,
+        scoutsBadge: inputs.scoutsBadge,
         drawer: syncService.attentionDrawer,
         selectedTab: $selectedTab
       ))
@@ -301,8 +471,8 @@ private struct RootContentView: View, Equatable {
   }
 
   private func openScoutsForLink() {
-    guard bots.openRequest?.target == .projectTab else { return }
-    bots.openRequest = nil
+    guard BotsStore.shared.openRequest?.target == .projectTab else { return }
+    BotsStore.shared.openRequest = nil
     landDeepLink(on: .cto)
   }
 
@@ -331,19 +501,28 @@ private struct RootContentView: View, Equatable {
       .cloudLaneActionsHost()
       // A lane's share sheet, asked from a lane menu, a lane page or a chat header.
       .laneShareSheetHost()
-      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented) {
+      // A share link or invite opened as a guest, the open shared lane, and
+      // "<Owner> let you in"; reads the sharing directory on sign-in and foreground.
+      .laneShareGuestHost()
+      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
         CursorCloudPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
+          .laneShareRootSheet("cursor-cloud")
       }
-      .sheet(isPresented: syncService.bindings.cloudPanePresented) {
+      .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
         // Its cards read the service (an invite link opened while it shows,
         // a requested section, what the computer allows) without observing it.
         SyncObservingContent { CloudPaneSheet(syncService: $0) }
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
+          .laneShareRootSheet("cloud")
       }
-      .sheet(isPresented: syncService.bindings.githubIssuesPanePresented) {
+      .sheet(isPresented: syncService.bindings.githubIssuesPanePresented, onDismiss: { Self.rootSheetDismissed("github-issues") }) {
         GitHubIssuesPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
+          .laneShareRootSheet("github-issues")
       }
       // Presented rather than bound to the request itself: the card's stage
       // changes under a stable id as the wake runs, and `sheet(item:)` would
@@ -354,42 +533,48 @@ private struct RootContentView: View, Equatable {
           guard !presented else { return }
           syncService.cancelPendingMachineWake()
         }
-      )) {
+      ), onDismiss: { Self.rootSheetDismissed("machine-wake") }) {
         MachineWakeCard()
           .environmentObject(syncService)
+          .laneShareRootSheet("machine-wake")
       }
+  }
+
+  /// A root sheet has fully closed: a guest link or lane waiting on it presents now.
+  @MainActor private static func rootSheetDismissed(_ name: String) {
+    LaneShareGuestPresenter.shared.rootSheetDismissed(name)
   }
 
   @ViewBuilder
   private var rootContent: some View {
-    // The hub is the home screen: all projects open and ready. Opening a
-    // project swaps to the detailed tab view. Keep these roots mutually
-    // mounted: if the hub stays alive under the project tabs it continues
-    // rebuilding roster cards while the user scrolls Work chat detail.
     if !hasMobileAccess {
       RootAccessGate {
         mobileLaunchAccess.grantAccess()
-        if syncService.hasPairedHost, syncService.connectionState.isHostUnreachable {
+        if syncService.hasPairedHost, syncService.presentedConnectionState.isHostUnreachable {
           Task { await syncService.reconnectIfPossible(userInitiated: true) }
         }
       }
-    } else if syncService.shouldShowProjectHub {
-      HubScreen()
     } else {
-      rootTabs
+      // The hub is the home screen: all projects open and ready. Opening a
+      // project shows its tabs. Losing access unmounts both.
+      RootLayers(hubShown: inputs.shouldShowProjectHub, project: inputs.tabsProject, syncService: syncService) {
+        HubWithPrompts(advisor: appUpdateAdvisor)
+      } tabs: {
+        rootTabs
+      }
     }
   }
 
   private var presentedRootContent: some View {
-    // The update and privacy prompts sit above the app in its flow while they show, so
-    // every page (its navigation bar, and a chat's floating header that reaches into the
-    // top safe area) starts below them instead of under them.
+    // A running call sits above the app in its flow while it shows, so every
+    // page (its navigation bar, and a chat's floating header that reaches into
+    // the top safe area) starts below it instead of under it.
     VStack(spacing: 0) {
-      topPrompts
+      VoiceCallPill()
       rootContent
-      // Global capture popup. Sits just below the notch on every tab, stays in
-      // sync with the composer's pill (both observe the same global
-      // DictationController), and lets you Done/Cancel from anywhere.
+        // Global capture popup. Sits just below the notch on every tab, stays in
+        // sync with the composer's pill (both observe the same global
+        // DictationController), and lets you Done/Cancel from anywhere.
         .safeAreaInset(edge: .top, spacing: 0) {
           GlobalDictationPill()
         }
@@ -408,7 +593,7 @@ private struct RootContentView: View, Equatable {
         }
         .padding(.horizontal, 20)
         .padding(.top, 12)
-        .animation(topBannerAnimation, value: topBannerKey)
+        .animation(rootBannerAnimation(reduceMotion: reduceMotion), value: syncService.accountConnectSuccessLabel)
       }
       .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
       .sensoryFeedback(.selection, trigger: selectedTab)
@@ -421,51 +606,17 @@ private struct RootContentView: View, Equatable {
       .environmentObject(DuoShellChrome.shared)
   }
 
-  /// The update banner, then the privacy notice, in the page's flow.
-  @ViewBuilder
-  private var topPrompts: some View {
-    let showsUpdate = appUpdateAdvisor.availableVersion != nil && !appUpdateAdvisor.isAvailableUpdateDismissed
-    VStack(spacing: 8) {
-      if showsUpdate, let version = appUpdateAdvisor.availableVersion {
-        AppUpdateBanner(
-          version: version,
-          canUpdate: appUpdateAdvisor.updateURL != nil,
-          onUpdate: openAppUpdate,
-          onLater: appUpdateAdvisor.dismissAvailableUpdate
-        )
-        .transition(.move(edge: .top).combined(with: .opacity))
-      }
-
-      if showsPrivacyNotice {
-        PrivacyPolicyNoticeBanner(
-          onRead: {
-            UIApplication.shared.open(PrivacyPolicyNotice.changesURL)
-            closePrivacyNotice()
-          },
-          onClose: closePrivacyNotice
-        )
-        .transition(.move(edge: .top).combined(with: .opacity))
-      }
-    }
-    .padding(.horizontal, 20)
-    .padding(.top, showsUpdate || showsPrivacyNotice ? 8 : 0)
-    .padding(.bottom, showsUpdate || showsPrivacyNotice ? 8 : 0)
-    // One key for every value that mounts a prompt, so each transition runs and a
-    // prompt appearing doesn't drag an unrelated root change into the same spring.
-    .animation(topBannerAnimation, value: topBannerKey)
-  }
-
   private var observedRootContent: some View {
     presentedRootContent
       .onAppear {
-        mobileLaunchAccess.observeInitialAccountPhase(accountService.phase)
+        mobileLaunchAccess.observeInitialAccountPhase(inputs.accountPhase)
         captureCurrentRootScreen()
       }
       .onChange(of: hasMobileAccess) { _, hasAccess in
         guard hasAccess else { return }
         captureCurrentRootScreen()
       }
-      .onChange(of: accountService.phase) { _, phase in
+      .onChange(of: inputs.accountPhase) { _, phase in
         mobileLaunchAccess.observeInitialAccountPhase(phase)
       }
       .onChange(of: selectedTab) { _, _ in
@@ -500,33 +651,33 @@ private struct RootContentView: View, Equatable {
     )
   }
 
-  private func closePrivacyNotice() {
-    PrivacyPolicyNotice.markSeen()
-  }
-
-  private func openAppUpdate() {
-    guard let url = appUpdateAdvisor.updateURL else { return }
-    UIApplication.shared.open(url)
+  /// Under the Hub no tab is active, as if another one were selected.
+  private func isActive(_ tab: RootTab) -> Bool {
+    selectedTab == tab && !inputs.shouldShowProjectHub
   }
 
   private var rootTabs: some View {
     // The same five tabs on every display: the bottom bar as always on a phone;
     // on the Duo's inner display each tab hides the bar and the edge bar carries
     // the tabs instead (see Views/Duo/DuoShell.swift).
-    DuoAdaptableTabShell(selection: $selectedTab, values: RootTab.allCases) {
+    DuoAdaptableTabShell(selection: Binding(get: {
+      selectedTab == .prs && !showsPullRequests ? .work : selectedTab
+    }, set: { selectedTab = $0 })) {
       workTab
       lanesTab
-      prsTab
+      if showsPullRequests { prsTab }
       filesTab
       ctoTab
     }
-    .safeAreaInset(edge: .top, spacing: 0) {
-      if syncService.projectHostContentMayBeStale {
-        ProjectHostStartingBanner(
-          syncService: syncService,
-          staleContentNoun: selectedTab.syncDomain?.contentNoun
-        )
-      }
+    // Again when the PRs tab comes or goes: iOS makes the tabs anew.
+    .modifier(TabsBuiltAhead(tabs: RootTab.allCases.filter { $0 != .prs || showsPullRequests }) { tab in
+      opensOnPage(tab)
+    })
+    .onChange(of: showsPullRequests, initial: true) { _, visible in
+      if !visible && selectedTab == .prs { selectedTab = .work }
+    }
+    .overlay {
+      FocusedProjectOfflineGate()
     }
     .overlay {
       if syncService.shouldShowProjectHostRecovery {
@@ -541,14 +692,27 @@ private struct RootContentView: View, Equatable {
     }
   }
 
+  /// The tab was left on a page over its list, and would open on that.
+  private func opensOnPage(_ tab: RootTab) -> Bool {
+    switch tab {
+    case .work: WorkLaunchChat.isWaiting(syncService)
+    case .lanes: LanesRootModel.opensOnPage(syncService)
+    case .prs: PrsListModel.opensOnPage(syncService)
+    case .files: FilesBrowserModel.opensOnPage(syncService)
+    case .cto: ScoutsPlace.tabOpensOnPage
+    }
+  }
+
   // The root tabs are declared with `Tab`, the API Apple's adaptable sidebar
   // needs: `.tabItem` inside a `.sidebarAdaptable` tab view silently drops the
   // sidebar. The compact bar these draw is the same bar as before — same order,
   // same labels, same badges — and the CTO mark stays the same asset.
   private var workTab: some TabContent<RootTab> {
     Tab(value: RootTab.work) {
-      WorkTabView(isActive: selectedTab == .work)
-        .adeRootTabBarVisibility()
+      WorkTab()
+        .duoLayoutOfTab(isActive: isActive(.work), turn: 0)
+        .environment(\.tabIsActive, isActive(.work))
+        .modifier(rootTabChrome(.work))
     } label: {
       Label("Work", systemImage: "terminal")
     }
@@ -559,8 +723,10 @@ private struct RootContentView: View, Equatable {
 
   private var lanesTab: some TabContent<RootTab> {
     Tab(value: RootTab.lanes) {
-      LanesTabShell(isActive: selectedTab == .lanes)
-        .adeRootTabBarVisibility()
+      LanesTabShell(isActive: isActive(.lanes))
+        .duoLayoutOfTab(isActive: isActive(.lanes), turn: 1)
+        .environment(\.tabIsActive, isActive(.lanes))
+        .modifier(rootTabChrome(.lanes))
     } label: {
       Label("Lanes", systemImage: "square.stack.3d.up")
     }
@@ -568,8 +734,10 @@ private struct RootContentView: View, Equatable {
 
   private var prsTab: some TabContent<RootTab> {
     Tab(value: RootTab.prs) {
-      PRsTabShell(isActive: selectedTab == .prs)
-        .adeRootTabBarVisibility()
+      PRsTabShell(isActive: isActive(.prs))
+        .duoLayoutOfTab(isActive: isActive(.prs), turn: 2)
+        .environment(\.tabIsActive, isActive(.prs))
+        .modifier(rootTabChrome(.prs))
     } label: {
       Label("PRs", systemImage: "arrow.triangle.pull")
     }
@@ -577,8 +745,10 @@ private struct RootContentView: View, Equatable {
 
   private var filesTab: some TabContent<RootTab> {
     Tab(value: RootTab.files) {
-      FilesTabView(isActive: selectedTab == .files)
-        .adeRootTabBarVisibility()
+      FilesRootScreen()
+        .duoLayoutOfTab(isActive: isActive(.files), turn: 3)
+        .environment(\.tabIsActive, isActive(.files))
+        .modifier(rootTabChrome(.files))
     } label: {
       Label("Files", systemImage: "doc.text")
     }
@@ -586,10 +756,12 @@ private struct RootContentView: View, Equatable {
 
   /// The Scouts tab: every scout, then the plain project-less chats.
   private var ctoTab: some TabContent<RootTab> {
-    let badgeCount = scoutsTabBadge(bots: bots, sync: syncService)
+    let badgeCount = inputs.scoutsBadge
     return Tab(value: RootTab.cto) {
-      ScoutsRoot(isActive: selectedTab == .cto, onClose: { syncService.showProjectHub() })
-      .adeRootTabBarVisibility()
+      ScoutsRoot(isActive: isActive(.cto))
+        .duoLayoutOfTab(isActive: isActive(.cto), turn: 4)
+        .environment(\.tabIsActive, isActive(.cto))
+        .modifier(rootTabChrome(.cto))
     } label: {
       Label { Text(Brand.botsTabLabel) } icon: { Image(uiImage: BotsIconArt.cluster(size: 16)) }
     }
@@ -603,45 +775,56 @@ private struct RootContentView: View, Equatable {
         : Brand.botsTabLabel
     )
   }
+
+  private func rootTabChrome(_ tab: RootTab) -> RootTabChromeModifier {
+    RootTabChromeModifier(
+      hostIsStarting: inputs.projectHostContentMayBeStale,
+      staleContentNoun: tab.syncDomain?.contentNoun,
+      showsPullRequests: inputs.showsPullRequests,
+      syncService: syncService
+    )
+  }
 }
 
-/// Persistent while this machine's project services are still starting. The
-/// tabs below keep their cached rows, so this banner is what says the machine
-/// is not answering yet — and offers the same retry the recovery screen runs.
-private struct ProjectHostStartingBanner: View {
-  let syncService: SyncService
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  /// What the rows under this banner are, so the stale marker names them.
-  /// `nil` on tabs that show nothing this machine's project services own.
+/// Up while this machine's project services are still starting. The tab under
+/// it keeps its cached rows, so this pill is what says the machine is not
+/// answering yet and that the rows may be old, and offers the same retry the
+/// recovery screen runs. It floats: a strip in the page's flow moved every
+/// tab, and an open chat, down and back up.
+private struct ProjectHostStartingPill: View {
+  /// What the rows under the pill are. `nil` on tabs that show nothing this
+  /// machine's project services own.
   let staleContentNoun: String?
+  let onRetry: () -> Void
 
   var body: some View {
-    VStack(spacing: 6) {
-      HStack(spacing: 10) {
-        ProgressView()
-          .controlSize(.small)
-        Text("Still starting this project's services…")
+    HStack(spacing: 10) {
+      ProgressView()
+        .controlSize(.small)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("Still starting this project's services")
           .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 8)
-        Button("Retry") {
-          Task { await syncService.retryProjectHost() }
+          .foregroundStyle(ADEColor.textPrimary)
+        if let staleContentNoun {
+          Text("These \(staleContentNoun) may be out of date")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
         }
+      }
+      .accessibilityElement(children: .combine)
+      Button("Retry", action: onRetry)
         .buttonStyle(.plain)
         .font(.footnote.weight(.semibold))
         .foregroundStyle(ADEColor.accent)
-      }
-      // The cached rows stay on screen; this is the one place that says they
-      // may be out of date, so no tab has to grow its own marker.
-      if let staleContentNoun {
-        ADEStaleContentMarker(noun: staleContentNoun)
-      }
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 8)
-    .frame(maxWidth: .infinity)
-    .background(.ultraThinMaterial)
+    .padding(.leading, 16)
+    .padding(.trailing, 8)
+    .background(ADEColor.cardBackground.opacity(0.92), in: Capsule())
+    .glassEffect()
+    .overlay(Capsule().stroke(ADEColor.border.opacity(0.6), lineWidth: 0.75))
+    .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
     .accessibilityElement(children: .contain)
   }
 }
@@ -674,9 +857,13 @@ struct AccountConnectStatusToast: View {
 /// `PRIVACY_POLICY_VERSION` (`apps/desktop/src/shared/legalLinks.ts`) so the
 /// notice shows once again. Per device: a notice, not a consent.
 enum PrivacyPolicyNotice {
-  static let version = "2026-12-16"
+  static let version = "2026-12-22"
   static let changesURL = URL(string: "https://daex.dev/privacy#changes")!
   static let seenVersionKey = "ade.privacyPolicyNotice.seenVersion"
+
+  static var isSeen: Bool {
+    UserDefaults.standard.string(forKey: seenVersionKey) == version
+  }
 
   static func markSeen() {
     UserDefaults.standard.set(version, forKey: seenVersionKey)
@@ -716,7 +903,7 @@ private struct AppUpdateBanner: View {
   }
 }
 
-/// The look of a prompt in the top banner stack: an icon, a title with an
+/// The look of a prompt above the Hub: an icon, a title with an
 /// optional detail line, a text button and a capsule button.
 private struct TopPromptBanner: View {
   struct Action {
@@ -814,16 +1001,18 @@ private func scoutsTabBadge(bots: BotsStore, sync: SyncService) -> Int {
 }
 
 private struct DuoAppNavigationSync: ViewModifier {
-  @ObservedObject private var bots = BotsStore.shared
   let syncService: SyncService
+  let showsPullRequests: Bool
+  let scoutsBadge: Int
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var drawer: ActivityDrawerModel
   @Binding var selectedTab: RootTab
 
   private var items: [DuoAppTabItem] {
-    let hasProject = syncService.activeProjectId != nil
+    // An account project with no computer's copy open yet has its tabs too.
+    let hasProject = syncService.activeProjectId != nil || syncService.activeAccountProjectSummary != nil
     var items = [DuoAppTabItem(id: "home", title: "Home", systemImage: "house", role: .home)]
-    for tab in RootTab.allCases {
+    for tab in RootTab.allCases where tab != .prs || showsPullRequests {
       var item = DuoAppTabItem(
         id: tab.rawValue,
         title: tab.title,
@@ -836,7 +1025,7 @@ private struct DuoAppNavigationSync: ViewModifier {
         item.badge = syncService.awaitingInputSessionsCount
         item.badgeNoun = "need you"
       case .cto:
-        item.badge = scoutsTabBadge(bots: bots, sync: syncService)
+        item.badge = scoutsBadge
         // It counts unread replies too, so not "need you".
         item.badgeNoun = "need attention"
       default:
@@ -889,9 +1078,23 @@ private struct DuoAppNavigationSync: ViewModifier {
 /// the tabs. The bottom bar follows `duo.isWide` alone: it holds the inner
 /// display's tabs, and a detail screen hiding the tab bar must not bring it
 /// up on a phone.
-private struct ADERootTabBarVisibilityModifier: ViewModifier {
+///
+/// It also draws the "still starting" pill, over the tab and out of its layout:
+/// above the tab bar, or under the header where a chat's prompt box can have
+/// the bottom.
+private struct RootTabChromeModifier: ViewModifier {
+  let hostIsStarting: Bool
+  let staleContentNoun: String?
+  /// iOS makes the tabs anew when it changes, and shows the bar with them.
+  let showsPullRequests: Bool
+  /// Not a closure: a new one on each switch ran this for every tab.
+  let syncService: SyncService
+
   @Environment(\.duoLayout) private var duo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var detailHidesTabBar = false
+
+  private var pillSitsAtTop: Bool { duo.isWide || detailHidesTabBar }
 
   func body(content: Content) -> some View {
     content
@@ -899,15 +1102,71 @@ private struct ADERootTabBarVisibilityModifier: ViewModifier {
         if detailHidesTabBar != hidden { detailHidesTabBar = hidden }
       }
       .toolbar(duo.isWide || detailHidesTabBar ? .hidden : .automatic, for: .tabBar)
+      .background(
+        RootTabBarHiddenAtOnce(isHidden: duo.isWide || detailHidesTabBar, tabs: showsPullRequests)
+          .accessibilityHidden(true)
+      )
       .toolbar(duo.isWide ? .automatic : .hidden, for: .bottomBar)
+      .overlay(alignment: pillSitsAtTop ? .top : .bottom) {
+        ZStack {
+          if hostIsStarting {
+            ProjectHostStartingPill(staleContentNoun: staleContentNoun, onRetry: {
+              Task { await syncService.retryProjectHost() }
+            })
+              .transition(.opacity)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(pillSitsAtTop ? .top : .bottom, pillSitsAtTop ? 60 : 12)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: hostIsStarting)
+      }
   }
 }
 
-extension View {
-  /// Apply once per root tab, on the tab's own content. See
-  /// `ADERootTabBarVisibilityModifier`.
-  func adeRootTabBarVisibility() -> some View {
-    modifier(ADERootTabBarVisibilityModifier())
+/// `.toolbar(.hidden, for: .tabBar)` reaches the native tab bar one update
+/// after a tab first appears. In a launch those are the frames that fade in
+/// from the launch screen: the bar shows, and the prompt box sits above it and
+/// then drops. This hides the bar before the first layout; the toolbar
+/// visibility on the same tab says the same from the next update on.
+///
+/// It hides it again after `tabs` changed: iOS shows the bar with the new tabs
+/// and does not ask the open one again.
+private struct RootTabBarHiddenAtOnce: UIViewRepresentable {
+  let isHidden: Bool
+  let tabs: Bool
+
+  func makeUIView(context: Context) -> Probe {
+    let probe = Probe()
+    probe.isUserInteractionEnabled = false
+    probe.hidesBar = isHidden
+    probe.tabs = tabs
+    return probe
+  }
+
+  func updateUIView(_ probe: Probe, context: Context) {
+    probe.hidesBar = isHidden
+    guard probe.tabs != tabs else { return }
+    probe.tabs = tabs
+    // After this update: iOS sets the new tabs at its end.
+    DispatchQueue.main.async { probe.hideBarNow() }
+  }
+
+  final class Probe: UIView {
+    var hidesBar = false
+    var tabs = false
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      hideBarNow()
+    }
+
+    func hideBarNow() {
+      guard window != nil, hidesBar else { return }
+      var responder: UIResponder? = self
+      while let current = responder, !(current is UIViewController) { responder = current.next }
+      guard let bar = (responder as? UIViewController)?.tabBarController, !bar.isTabBarHidden else { return }
+      bar.setTabBarHidden(true, animated: false)
+    }
   }
 }
 
@@ -919,8 +1178,9 @@ private struct WorkSessionNavigationModifier: ViewModifier {
   @Binding var selectedTab: RootTab
 
   func body(content: Content) -> some View {
-    // A task runs for an already-present cold-launch request as well as later
-    // changes; onChange alone misses the initial value before this root mounts.
+    // A task runs for a request a launch link left before this root mounted, as
+    // well as for later ones; onChange alone misses the first value. The chat a
+    // launch reopens is not a request (`takeRestoredWorkSessionId`).
     content.task(id: syncService.requestedWorkSessionNavigation?.id) {
       guard let request = syncService.requestedWorkSessionNavigation else { return }
       // Before anything that awaits: fold the chat's transcript in from disk
@@ -965,9 +1225,9 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       }
       // The session id is what lets the guard recover the owning machine of a
       // link that names none — every widget link minted by an already-installed
-      // build is one of those. Only an externally-minted request offers it:
-      // this task also runs for the cold-launch restore, and resolving an owner
-      // there would turn a plain launch into a machine transition.
+      // build is one of those. Only an externally-minted request offers it: an
+      // in-app one is already on its machine, and resolving an owner there
+      // could turn a tap into a machine transition.
       let reached = await syncService.ensureAccountMachineForNavigation(for: request)
       guard syncService.requestedWorkSessionNavigation?.id == request.id else { return }
       guard reached else {
@@ -983,7 +1243,14 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       // A scoped or roster-resolved session may belong to any project. Keep
       // the machine-wide Hub mounted so it can activate and hydrate the target.
       if syncService.navigationDestination(request) == .hub {
-        adeWithoutAnimation { syncService.showProjectHub() }
+        adeWithoutAnimation {
+          if request.origin == .external, syncService.connectionState == .connected,
+             !syncService.listsChat(of: request) {
+            syncService.landOnHub(notice: syncService.unresolvedNavigationNotice(for: request))
+          } else {
+            syncService.showProjectHub()
+          }
+        }
         return
       }
       // One transaction, no motion: the root leaves the Hub and the Work tab
@@ -997,4 +1264,42 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       }
     }
   }
+}
+
+// MARK: - Work that waits for the app to be in front
+
+extension View {
+  /// `.task(id:)` for work that runs only while the app is active: it starts
+  /// again on each return and is cancelled when the app leaves.
+  func activeSceneTask<Key: Equatable>(
+    id key: Key, _ action: @escaping @MainActor () async -> Void
+  ) -> some View {
+    modifier(ActiveSceneTask(key: key, action: action))
+  }
+}
+
+/// Reads the scene phase itself: read in the body of the root or the Hub, each
+/// step of it drew that whole screen again.
+private struct ActiveSceneTask<Key: Equatable>: ViewModifier {
+  let key: Key
+  let action: @MainActor () async -> Void
+  @Environment(\.scenePhase) private var scenePhase
+
+  private struct TaskID: Equatable {
+    let key: Key
+    let isActive: Bool
+  }
+
+  func body(content: Content) -> some View {
+    let isActive = scenePhase == .active
+    content.task(id: TaskID(key: key, isActive: isActive)) {
+      if isActive { await action() }
+    }
+  }
+}
+
+/// Makes Work when its tab first opens, not with the tab bar: Work's init takes
+/// the chat it reopens (`WorkLaunchChat`), and the app can start on another tab.
+private struct WorkTab: View {
+  var body: some View { WorkRootScreen() }
 }

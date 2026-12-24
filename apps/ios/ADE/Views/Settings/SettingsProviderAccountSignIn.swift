@@ -149,6 +149,7 @@ final class ProviderAccountSignInController: ObservableObject {
 }
 
 struct ProviderAccountSignInSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @StateObject private var controller: ProviderAccountSignInController
   let onDone: (String?) -> Void
   @Environment(\.dismiss) private var dismiss
@@ -229,7 +230,7 @@ struct ProviderAccountSignInSheet: View {
   private var header: some View {
     VStack(spacing: 10) {
       VStack(spacing: 6) {
-        Text(account.displayName)
+        Text(streamerMode ? StreamerMode.hidden : account.displayName)
           .font(.title3.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
         HStack(spacing: 5) {
@@ -374,11 +375,11 @@ struct ProviderAccountSignInSheet: View {
   private func deviceCodeCard(_ deviceCode: String) -> some View {
     VStack(spacing: 10) {
       ADEEyebrow("Your code")
-      Text(deviceCode)
+      Text(streamerMode ? StreamerMode.hidden : deviceCode)
         .font(.system(size: 34, weight: .semibold, design: .monospaced))
         .tracking(3)
         .foregroundStyle(ADEColor.textPrimary)
-        .textSelection(.enabled)
+        .streamerSelection(streamerMode, value: deviceCode, label: "Copy code")
         .minimumScaleFactor(0.6)
         .lineLimit(1)
       Button {
@@ -403,6 +404,7 @@ struct ProviderAccountSignInSheet: View {
         .foregroundStyle(ADEColor.textPrimary)
       HStack(spacing: 8) {
         TextField("Code", text: $code)
+          .streamerFieldMask(streamerMode && !code.isEmpty)
           .font(.adeMono(15))
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled()
@@ -450,7 +452,7 @@ struct ProviderAccountSignInSheet: View {
       Text("Signed in")
         .font(.headline)
         .foregroundStyle(ADEColor.textPrimary)
-      if let email = login?.email {
+      if !streamerMode, let email = login?.email {
         Text(email)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textSecondary)

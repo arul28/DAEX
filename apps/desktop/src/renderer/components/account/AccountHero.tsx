@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { useState, type CSSProperties } from "react";
 import { Check, Copy } from "@phosphor-icons/react";
 import type { AdeAccountStatus } from "../../../shared/types";
@@ -66,7 +67,8 @@ export function AccountHero({
   tint: string;
   providerCaption: string | null;
 }) {
-  const palette = useProfilePalette(avatarBroken ? null : avatarImage, tint);
+  const streamerMode = useStreamerMode();
+  const palette = useProfilePalette(streamerMode || avatarBroken ? null : avatarImage, tint);
   const [base, deep, mid, bright, light] = palette.ramp;
 
   return (
@@ -86,15 +88,17 @@ export function AccountHero({
       <WorkToolPickerBackdrop theme="dark" colors={palette} />
       <div className="kit-hero-shade" />
       <div className="kit-hero-row">
-        <FloatingAvatar status={status} image={avatarImage} broken={avatarBroken} onError={onAvatarError} edge={rgbCss(deep!)} />
+        {streamerMode ? null : <FloatingAvatar status={status} image={avatarImage} broken={avatarBroken} onError={onAvatarError} edge={rgbCss(deep!)} />}
         <div className="ade-ah-id">
-          <div className="ade-ah-name">{status.name || status.email || "Your account"}</div>
-          {status.name && status.email ? <div className="ade-ah-email">{status.email}</div> : null}
+          <div className="ade-ah-name">{streamerMode ? "Your account" : status.name || status.email || "Your account"}</div>
+          {!streamerMode && status.name && status.email ? <div className="ade-ah-email">{status.email}</div> : null}
           {providerCaption ? <div className="ade-ah-caption">{providerCaption}</div> : null}
           {status.userId ? (
             <div className="ade-ah-caption ade-ah-account-id">
               <span>Account ID</span>
-              <span className="ade-net-mono" title={status.userId}>{status.userId}</span>
+              <span className="ade-net-mono" title={streamerMode ? undefined : status.userId}>
+                {streamerMode ? "••••••" : status.userId}
+              </span>
               <CopyIdButton value={status.userId} />
             </div>
           ) : null}

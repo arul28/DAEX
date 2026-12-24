@@ -17,15 +17,12 @@ import { checkTrackSwitch } from "./trackSwitchGuard";
 import { deferToRunningWindowsInstall, takeWindowsInstallProgressReport, takeWindowsLaunchRequest } from "./windowsInstallProgress";
 import { switchUpdaterToNodeTransport } from "./updaterNetRecovery";
 import {
-  buildGithubReleaseUrl,
-  buildReleaseNotesUrl,
   compareUpdateVersions,
 } from "./autoUpdateVersions";
 import {
   MAC_UPDATE_ARTIFACT_TOO_LARGE_MESSAGE,
   classifyUpdateError,
   downloadedUpdateArchivePresent,
-  estimateUpdateRequiredBytes,
   isStaleHandoffError,
 } from "./autoUpdateErrors";
 import { runUpdateTransaction, UPDATE_TRANSACTION_FAILURE_COPY } from "./updateTransaction";
@@ -188,25 +185,6 @@ function expectCacheEmpty(updaterCacheDir: string): void {
   expect(fs.readdirSync(updaterCacheDir)).toEqual([]);
 }
 
-describe("buildReleaseNotesUrl", () => {
-  it("points release notes at the docs changelog route", () => {
-    expect(buildReleaseNotesUrl("v1.2.11")).toBe("https://daex.dev/docs/changelog/v1.2.11");
-    expect(buildReleaseNotesUrl("1.2.11", "https://staging.ade-app.dev/")).toBe("https://staging.ade-app.dev/docs/changelog/v1.2.11");
-    expect(buildReleaseNotesUrl(" ", "https://daex.dev")).toBeNull();
-  });
-});
-
-describe("buildGithubReleaseUrl", () => {
-  it("points at the upstream GitHub release tag by default and supports an override", () => {
-    expect(buildGithubReleaseUrl("1.2.18")).toBe("https://github.com/arul28/DAEX/releases/tag/v1.2.18");
-    expect(buildGithubReleaseUrl("v1.2.18")).toBe("https://github.com/arul28/DAEX/releases/tag/v1.2.18");
-    expect(buildGithubReleaseUrl("1.2.18", "acme/custom-ade")).toBe(
-      "https://github.com/acme/custom-ade/releases/tag/v1.2.18",
-    );
-    expect(buildGithubReleaseUrl(" ")).toBeNull();
-  });
-});
-
 describe("auto-update error classification", () => {
   it("classifies read-only filesystem failures as permission errors in each phase", () => {
     const downloadError = new Error("read-only file system") as NodeJS.ErrnoException;
@@ -242,11 +220,6 @@ describe("auto-update error classification", () => {
     });
   });
 
-  it("uses conservative compressed-size defaults", () => {
-    expect(estimateUpdateRequiredBytes("download", null)).toBe(1536 * 1024 * 1024);
-    expect(estimateUpdateRequiredBytes("install", null)).toBe(3072 * 1024 * 1024);
-  });
-
   it("treats a vanished macOS zip or Windows installer as present only when a nonempty archive remains", () => {
     const emptyDir = makeEmptyUpdaterCacheDir();
     expect(downloadedUpdateArchivePresent(emptyDir)).toBe(false);
@@ -276,6 +249,12 @@ describe("auto-update error classification", () => {
     expect(isStaleHandoffError(new Error("The command is disabled and cannot be executed"))).toBe(false);
   });
 });
+
+// Each test represents a different computer, including its machine preferences.
+beforeEach(() => {
+  vi.stubEnv("ADE_HOME", path.dirname(makeStatePath()));
+});
+afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("createAutoUpdateService", () => {
   afterEach(() => {
@@ -3885,6 +3864,7 @@ describe("update transaction on the snapshot", () => {
     // 3. Active `wentBackFrom` rollback pause (`currentVersion <= wentBackFrom.version`):
     // does NOT flip ON yet, sets `pausedAutomaticInstall: true`, and resumes ON once a newer version lands.
     const rollbackPath = makeStatePath();
+    vi.stubEnv("ADE_HOME", path.dirname(rollbackPath));
     writeGlobalState(rollbackPath, {
       autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
       wentBackFrom: {
@@ -3930,6 +3910,7 @@ describe("update transaction on the snapshot", () => {
     // 3b. Explicit opt-out while rolled back clears `pausedAutomaticInstall` so a
     // newer build never turns automatic installs back on over the user's choice.
     const rollbackOptOutPath = makeStatePath();
+    vi.stubEnv("ADE_HOME", path.dirname(rollbackOptOutPath));
     writeGlobalState(rollbackOptOutPath, {
       autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
       wentBackFrom: {
@@ -3966,6 +3947,7 @@ describe("update transaction on the snapshot", () => {
 
     // 4. `manualInstallOnly` builds never auto-apply or install-on-quit even when default-ON migrates.
     vi.useFakeTimers();
+    vi.stubEnv("ADE_HOME", path.dirname(makeStatePath()));
     const manualUpdater = new FakeAutoUpdater();
     const manualService = createAutoUpdateService({
       logger: makeLogger(),

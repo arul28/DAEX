@@ -58,12 +58,20 @@ import {
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
 } from "../../../../account-directory/src/cloud/contract";
 import { readCloudSnapshotEnv, type SnapshotDeltaSyncResult } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
+import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { HOST_INSTANCE_ENV } from "../sync/hostInstanceGuard";
-import { saveCloudFiles, withAttachmentPaths } from "../cloudChats/cloudAttachmentFiles";
+import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "../cloudChats/cloudAttachmentFiles";
+import {
+  readCloudLaunchFileIntents,
+  readCloudLaunchUploadedFiles,
+} from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
-import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { repositoryLabel } from "../../../../desktop/src/shared/codeHost";
+import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import type {
   ChatLaunchArgs,
   ChatLaunchEvent,
@@ -79,6 +87,7 @@ import { deliverQueuedMessagesWithRetry, isFinalRefusal } from "./cloudLaunchMes
 import { SIGN_IN_STAGE, waitForProviderSignIn, type ProviderReady } from "./cloudLaunchSignInWait";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { applyPickedChatSettings, type ApplyChatSettings } from "../cloudChats/queuedChatSettings";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { providerFieldsNameAccess, type SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
@@ -104,23 +113,26 @@ export type CloudBootLaunchDeps = {
   /** Opens the one-time link here; null when this computer has no headless browser. */
   approveHeadless: ((url: string, signal: AbortSignal) => Promise<HeadlessApprovalResult>) | null;
   /**
-   * Sets the GitHub repository up here with this computer's own Git sign-in
+   * Sets the GitHub or DAEX private repository up here with this computer's own Git sign-in
    * (a partial clone where it can). `freshClone`: this call cloned it now, so
-   * its default branch was fetched seconds ago.
+   * its default branch was fetched seconds ago. `updateSavedCopy`: a folder
+   * that came from a saved copy gets the newest code first.
    */
-  setUpProject: (originUrl: string) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
+  setUpProject: (originUrl: string, options: { partialClone: boolean; updateSavedCopy: boolean }) => Promise<{ projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null }>;
   /**
    * After the clone, before the lane: brings `origin/<branch>` here for a
    * lane on an existing branch (a partial clone has its default branch only).
-   * Best effort; a branch GitHub lacks comes from the lane's backup.
+   * Best effort; a branch the remote lacks comes from the lane's backup.
    */
-  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<boolean | void>;
+  fetchLaneBranch?: (rootPath: string, branch: string) => Promise<"fetched" | "missing" | "failed" | void>;
   /**
    * Before the lane: puts back on disk, in the project's main folder, the
    * tracked files its lane setup reads from there (a partial clone checks out
-   * only the lane's worktree). Best effort.
+   * only the lane's worktree). A primary launch requires the whole tree.
    */
-  preparePrimary?: (projectId: string, rootPath: string) => Promise<void>;
+  preparePrimary?: (projectId: string, rootPath: string, paths?: string[]) => Promise<void>;
+  /** Before any lane or chat: whether this computer works in the main checkout (`cloudComputerLaneHold.ts`). */
+  markCheckout?: (mainCheckout: boolean) => void;
   /**
    * Once the launch this boot set up has started its chat: fills the clone's
    * history in the background (`startPartialCloneBackfill`). Never awaited;
@@ -131,6 +143,10 @@ export type CloudBootLaunchDeps = {
   launches: (projectId: string) => Promise<{
     start: (args: ChatLaunchArgs) => Promise<ChatLaunchSnapshot>;
     get: (launchId: string) => Promise<ChatLaunchSnapshot | null>;
+    /** Stops a launch the person cancelled on the server; its finished lane and its chat stay. */
+    cancelKeepingLane?: (launchId: string) => Promise<unknown>;
+    /** The first message waits (a few seconds at most) until `serverAnswered` settles. */
+    holdFirstMessage?: (launchId: string, serverAnswered: () => Promise<void>) => void;
     subscribe: (listener: (event: ChatLaunchEvent) => void) => () => void;
   }>;
   /** Signed in: let ADE Cloud sleep this computer when idle (its brain keeps it awake while it works), and name this machine on the computer (`ade_machine_key`). */
@@ -138,7 +154,7 @@ export type CloudBootLaunchDeps = {
   /** Holds the computer awake from the join to the hand-off (nothing on its busy list sees them). */
   hold?: <T>(run: () => Promise<T>) => Promise<T>;
   /** Holds the computer awake for one named step, up to `ttlMs` (the provider sign-in wait outlasts `hold`'s limit). */
-  holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
+  holdFor?: HoldCloudWork;
   /** Told when the provider sign-in wait begins and ends: the first remote work during it goes to the server at once. */
   onSignInWait?: (waiting: boolean) => void;
   /**
@@ -172,7 +188,7 @@ export type CloudBootLaunchDeps = {
   sendChatMessage?: (
     projectId: string,
     sessionId: string,
-    message: { text: string; clientSendId: string; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
+    message: { text: string; clientSendId: string; attachments?: SavedCloudFile[]; compactFirst?: boolean },
   ) => Promise<void>;
   /**
    * Types a queued message at a restored CLI's prompt (`typeIntoAgentCliWhenFree`
@@ -215,6 +231,8 @@ export type CloudBootLaunchDeps = {
    * repository clones and the lane sets up. Never awaited.
    */
   prefetchAgentTools?: (agent: LaunchAgent) => void;
+  /** Whether the launch still makes or sets up its lane, told on each of its changes: a Retry sets up again. */
+  onSettingUp?: (settingUp: boolean) => void;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -240,6 +258,8 @@ type BootState = {
   launchId: string;
   phase: "joining" | "handed_off" | "ended";
   projectId?: string | null;
+  /** What came of bringing the saved copy up to date. A later boot shows it, and doesn't update again: a chat or a person can work in the folder by then. */
+  savedCopy?: SnapshotDeltaSyncResult | null;
   /** A setup failure's last report that never landed: a later boot sends it before anything else. */
   unsent?: CloudLaunchStagesUpdate | null;
   /**
@@ -277,30 +297,24 @@ type PendingContinue = {
   text: string;
   /** The same id as the person's send, so a retry is the same message. */
   clientMessageId: string;
-  attachments: Array<{ path: string; type: "image" | "file" }>;
+  attachments: SavedCloudFile[];
   /** The person's picked settings (a chat only, never a CLI); applied once the chat is restored. */
   settings?: CloudChatMessageSettings;
 };
 
-/** A just-booted computer's device sign-in is tried this many times (each one retries the network itself). */
-const JOIN_ATTEMPTS = 3;
-/** A device sign-in a person still has to approve: asked again this often, each a fresh 10-minute code, never past the join window. */
-const APPROVAL_ROUNDS = 6;
-/** The join's refusals a fresh device sign-in can get past (the code was given back, or the server was busy). */
-const JOIN_RETRY_CODES: ReadonlySet<string> = new Set(["expired", "not_found", "already_used", "unavailable", "network", "timeout"]);
-/** The server is still making this computer (its create answer was lost): asked again with a backoff, this long at most. */
-const JOIN_NOT_READY_CODE = "join_not_ready";
-const JOIN_NOT_READY_MAX_MS = 10 * 60_000;
-const JOIN_NOT_READY_FIRST_DELAY_MS = 5_000;
-const JOIN_NOT_READY_MAX_DELAY_MS = 60_000;
-/** A device sign-in with less time left than this is replaced before it is named in a join. */
-const LOGIN_MIN_LEFT_MS = 2 * 60_000;
 /** The last stage report (`done` or `failed`) is sent this many times before a later boot is left to send it. */
 const TERMINAL_REPORT_ATTEMPTS = 4;
 const TERMINAL_REPORT_FIRST_DELAY_MS = 2_000;
-/** The needs-approval report's refusals that end the wait: the join window closed, or the launch did. */
-const JOIN_OVER_CODES: ReadonlySet<string> = new Set(["join_expired", "launch_closed", "join_refused"]);
+
+/** How long the first copy waits for its computer's registration, and how often it asks for its Git sign-in. */
+const REGISTRATION_WAIT_MS = 60_000;
+const REGISTRATION_RETRY_MS = 1_500;
+/** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
+const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
+/** Whether the launch still makes its lane or runs the lane's setup: not once its agent works (background setup), nor while that waits for a sign-in. */
+const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
+  && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
   completed: "done",
@@ -350,8 +364,8 @@ function takeCloudLaunchEnv(env: NodeJS.ProcessEnv = process.env): { launchId: s
 /** The env launch a join file replaced (`takeCloudLaunch`), under `$ADE_HOME`: left alone at every later start. */
 const REPLACED_ENV_LAUNCH_FILE = "cloud/launch-env-replaced";
 
-/** The join file's two values; the file is gone once this returns, read or not. */
-function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: string; joinCode: string } | null {
+/** The join file's values; the file is gone once this returns, read or not. */
+function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: string; joinCode: string; signInOf?: string } | null {
   const file = path.join(adeDir, CLOUD_LAUNCH_JOIN_FILE);
   let text: string;
   try {
@@ -367,10 +381,11 @@ function takeCloudLaunchJoinFile(adeDir: string, logger: Logger): { launchId: st
     logger.warn("cloud_boot_launch.join_file_left", { error: errorText(error) });
   }
   try {
-    const parsed = JSON.parse(text) as { launchId?: unknown; join?: unknown };
+    const parsed = JSON.parse(text) as { launchId?: unknown; join?: unknown; signInOf?: unknown };
     const launchId = typeof parsed.launchId === "string" ? parsed.launchId.trim().toLowerCase() : "";
     const joinCode = typeof parsed.join === "string" ? parsed.join.trim() : "";
-    if (isUuid(launchId) && joinCode) return { launchId, joinCode };
+    const signInOf = typeof parsed.signInOf === "string" ? parsed.signInOf.trim() : "";
+    if (isUuid(launchId) && joinCode) return { launchId, joinCode, ...(signInOf ? { signInOf } : {}) };
   } catch {
     // Read as unreadable below; the text holds the code, so it is never logged.
   }
@@ -395,6 +410,17 @@ function readReplacedEnvLaunch(adeDir: string): string | null {
 const TAKEN_FILE_LAUNCH_FILE = "cloud/launch-join-taken.json";
 /** `runCloudBootLaunch`'s state, under `$ADE_HOME` (`startCloudBootLaunch`). */
 const BOOT_STATE_FILE = "cloud/boot-launch.json";
+/** The same for a "Sign in again", so the computer's own launch keeps its state. */
+const SIGN_IN_STATE_FILE = "cloud/sign-in-again.json";
+
+/** What a brain start runs: a launch, or a "Sign in again" of the account `signInOf` and then the computer's own launch. */
+export type TakenCloudLaunch = {
+  launchId: string;
+  joinCode: string | null;
+  signInOf?: string;
+  /** With `signInOf` only: the launch a plain restart would go on with. */
+  ownLaunch?: { launchId: string; joinCode: string | null } | null;
+};
 
 function noteTakenFileLaunch(adeDir: string, launchId: string, env: NodeJS.ProcessEnv, logger: Logger): void {
   const host = env[HOST_INSTANCE_ENV]?.trim();
@@ -442,10 +468,18 @@ function takenFileLaunch(adeDir: string, env: NodeJS.ProcessEnv, logger: Logger)
  * - A restart after the file was read and before its launch ended goes on
  *   with that launch, with no code: signed in, it reports the launch done;
  *   not signed in, it can't join, and the server hands the file again.
+ * - A file that names an account (`signInOf`) is a "Sign in again" of this
+ *   same computer: it replaces no launch and is not gone on with after a
+ *   restart. The computer's own launch goes on after it (`ownLaunch`).
  */
-export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env): { launchId: string; joinCode: string | null } | null {
+export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env): TakenCloudLaunch | null {
   const fromEnv = takeCloudLaunchEnv(env);
   const fromFile = takeCloudLaunchJoinFile(adeDir, logger);
+  if (fromFile?.signInOf) {
+    const ownLaunch = takeOwnLaunch(adeDir, logger, env, fromEnv);
+    logger.info("cloud_boot_launch.sign_in_file_read", { launchId: fromFile.launchId, ownLaunch: ownLaunch?.launchId ?? null });
+    return { ...fromFile, ownLaunch };
+  }
   if (fromFile) {
     noteTakenFileLaunch(adeDir, fromFile.launchId, env, logger);
     if (fromEnv && fromEnv.launchId !== fromFile.launchId) {
@@ -460,6 +494,11 @@ export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.Proc
     logger.info("cloud_boot_launch.join_file_read", { launchId: fromFile.launchId, replacedEnvLaunch: fromEnv?.launchId ?? null });
     return fromFile;
   }
+  return takeOwnLaunch(adeDir, logger, env, fromEnv);
+}
+
+/** The launch of a start with no join file: the env's unless a file replaced it, else one a file named that hasn't ended. */
+function takeOwnLaunch(adeDir: string, logger: Logger, env: NodeJS.ProcessEnv, fromEnv: { launchId: string; joinCode: string | null } | null): { launchId: string; joinCode: string | null } | null {
   const envLaunch = fromEnv && readReplacedEnvLaunch(adeDir) === fromEnv.launchId ? null : fromEnv;
   if (fromEnv && !envLaunch) logger.info("cloud_boot_launch.env_launch_replaced", { launchId: fromEnv.launchId });
   if (envLaunch) return envLaunch;
@@ -469,6 +508,26 @@ export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.Proc
 }
 
 const doneStage = (id: string, detail: string | null = null): CloudLaunchStage => ({ id, status: "done", detail });
+
+/** The copy step's end. `old`: the folder came from a saved copy, and the newest code could not be put in it. */
+const clonedStage = (repository: string | null, old: boolean): CloudLaunchStage => old
+  ? { id: "clone", status: "warning", detail: repository, error: `${BRAND.NAME} couldn't get the newest code for this copy of the repository. It may be missing recent changes.` }
+  : doneStage("clone", repository);
+
+/** For the log: whether the folder came from a saved copy, and what its update did (`project_scaffold.snapshot_delta_failed` says why it didn't work). */
+const savedCopyFields = (delta: SnapshotDeltaSyncResult | null) => ({
+  snapshotUsed: delta !== null,
+  ...(delta ? { snapshotUpdated: delta.ok, snapshotCommitsBehind: delta.commitsBehind, snapshotLockfileChanged: delta.lockfileChanged } : {}),
+});
+
+/**
+ * The copy step as the server keeps it. The apps' cards know only "done" for
+ * this step there and wait at any other word, so a warning goes as the text
+ * of a step that is done. The computer's own card shows it as a warning.
+ */
+const serverStage = (stage: CloudLaunchStage): CloudLaunchStage => stage.id === "clone" && stage.status === "warning"
+  ? doneStage("clone", stage.error ?? stage.detail)
+  : stage;
 
 /** The brain's stage rows as the server keeps them. */
 function stagesOf(snapshot: ChatLaunchSnapshot): CloudLaunchStage[] {
@@ -494,9 +553,24 @@ function reportShapeOf(phase: ChatLaunchPhase, stages: CloudLaunchStage[]): stri
  * Cloud lane starts. A name from the prompt (`autoName`) is renamed with the AI
  * name, the lane and its branch, as a lane on the person's own computer is.
  */
+/** Checkout mode requested by a Cloud boot launch (`new-lane` default, or `primary` for main checkout). */
+export type CloudBootCheckoutMode = "new-lane" | "primary";
+
+function cloudCheckoutModeOf(request: CloudServerLaunchRequest): CloudBootCheckoutMode {
+  const laneRaw = (request.lane as Record<string, unknown> | undefined)?.checkoutMode;
+  const launchRaw = request.launch && typeof request.launch === "object"
+    ? (request.launch as Record<string, unknown>).checkoutMode
+    : undefined;
+  const mode = request.checkoutMode ?? laneRaw ?? launchRaw;
+  return mode === "primary" ? "primary" : "new-lane";
+}
+
 function laneConfigOf(request: CloudServerLaunchRequest): ChatLaunchLaneConfig {
   // The app's pick for the lane's color; none (an older app, the web): the lane service picks one from the lane id.
   const color = cloudLaneColorOf(request.lane.color);
+  if (cloudCheckoutModeOf(request) === "primary") {
+    return { mode: "primary", ...(color ? { color } : {}) };
+  }
   if (request.lane.existingBranch) return { mode: "existing", branchRef: request.lane.existingBranch, ...(color ? { color } : {}) };
   return {
     mode: "new",
@@ -519,7 +593,7 @@ function launchPayloadOf(
   launchId: string,
   record: Pick<CloudLaunchRecord, "createdAt">,
   request: CloudServerLaunchRequest,
-  attachments: Array<{ path: string; type: "image" | "file" }>,
+  attachments: SavedCloudFile[],
   priorStages: CloudLaunchStage[],
   options: { startFetched?: boolean } = {},
 ): Record<string, unknown> {
@@ -536,9 +610,11 @@ function launchPayloadOf(
     ? {
         ...baseLane,
         mode: facts.mode,
-        ...(facts.mode === "existing"
-          ? { branchRef: facts.branchRef, start: null }
-          : { start: { ...(baseLane.start && typeof baseLane.start === "object" ? baseLane.start : {}), ...facts.start } }),
+        ...(facts.mode === "primary"
+          ? { branchRef: null, start: null }
+          : facts.mode === "existing"
+            ? { branchRef: facts.branchRef, start: null }
+            : { start: { ...(baseLane.start && typeof baseLane.start === "object" ? baseLane.start : {}), ...facts.start } }),
         ...(facts.autoName ? { autoName: true } : { autoName: undefined }),
         ...(facts.color ? { color: facts.color } : {}),
       }
@@ -590,7 +666,7 @@ function launchPayloadOf(
     ...chatPayload,
     // Never a target again: this computer is the launch's.
     cloud: null,
-    priorStages: priorStages.map((stage) => ({ id: stage.id, status: "done", endedAt, detail: stage.detail ?? null })),
+    priorStages: priorStages.map((stage) => ({ id: stage.id, status: stage.status, endedAt, detail: stage.detail ?? null, error: stage.error ?? null })),
     // The clone just fetched the default branch a new lane starts from: no second fetch. Always
     // written, so an app's own args never carry one in.
     startFetched: options.startFetched === true && facts.mode === "new" && facts.start?.from === "default" ? true : undefined,
@@ -602,6 +678,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const state = readState(deps.stateFile, logger);
   const known = state?.launchId === launchId ? state : null;
+  // An automation's run can go on for long after its launch.
+  if (known?.phase === "ended") deps.onSettingUp?.(false);
   // Messages a chat was still owed when the last boot stopped go first.
   if (known?.messagesOwed && known.projectId) await deliverOwedMessages(deps, known.projectId, known.messagesOwed, sleep);
   if (known?.phase === "ended") {
@@ -620,6 +698,22 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     return;
   }
   const hold = deps.hold ?? (<T>(run: () => Promise<T>) => run());
+  // The copy starts right after the sign-in, beside this computer's own registration. DAEX's
+  // server gives no Git sign-in for a project it keeps before that lands, so the copy asks again.
+  const setUpProject = async (originUrl: string, options: { partialClone: boolean }) => {
+    const giveUpAt = Date.now() + REGISTRATION_WAIT_MS;
+    for (let tries = 1; ; tries += 1) {
+      try {
+        const project = await deps.setUpProject(originUrl, { ...options, updateSavedCopy: !known?.savedCopy });
+        if (project.snapshotSync) writeState(deps.stateFile, { launchId, phase: "joining", savedCopy: project.snapshotSync });
+        return project;
+      } catch (error) {
+        if (Date.now() >= giveUpAt || !isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
+        logger.info("cloud_boot_launch.clone_waits_for_registration", { launchId, tries });
+        await sleep(REGISTRATION_RETRY_MS);
+      }
+    }
+  };
   const report = stageReporter(deps);
 
   if (known?.phase === "handed_off" && known.projectId) {
@@ -634,11 +728,12 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   let snapshotDelta = null as SnapshotDeltaSyncResult | null;
   let launchRepoOrigin = null as string | null;
   let launchSetupKey = "" as string;
+  let handedOff = null as { projectId: string; followed: Promise<FollowOutcome> } | null;
   await hold(async () => {
     // Before the join, so a restart mid-sign-in finds a launch in progress here.
-    writeState(deps.stateFile, { launchId, phase: "joining" });
+    writeState(deps.stateFile, { launchId, phase: "joining", ...(known?.savedCopy ? { savedCopy: known.savedCopy } : {}) });
     if (!deps.account.isSignedIn()) {
-      const joined = await join(deps, sleep);
+      const joined = await joinCloudBootLaunch(deps, sleep);
       if (!joined) return;
     }
     // Start afterJoin (identify + sleep setup + machine-key recording) so it
@@ -655,20 +750,36 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       return;
     }
     const record = await api.launchStatus(launchId);
-    if (record.kind === "machine" || record.kind === "bot") {
-      // A computer with nothing on it (a move's new computer, a new one from
-      // the phone) or a scout's own computer (its brain restores the scout
-      // from the account copy): signed in and named on the computer above, it
-      // is done. The server takes it from here; a launch left joining would be
-      // failed and its computer deleted by the minute cron.
+    if (record.kind === "machine" || record.kind === "bot" || record.kind === "runner") {
+      // A computer with nothing on it (a move's new computer), a scout's home,
+      // or a borrowed local-chat runner: sign in and publish `ade_machine_key`
+      // first, then (for a runner naming a repository) warm-clone the repo from
+      // its snapshot before reporting `done` so the calling chat can drive it.
       await afterJoinDone;
       if (record.state === "cancelled" || record.state === "done" || record.state === "failed") {
         writeState(deps.stateFile, { launchId, phase: "ended" });
         return;
       }
-      const update: CloudLaunchStagesUpdate = { state: "done", stages: [doneStage("computer"), doneStage("join")] };
+      const stages: CloudLaunchStage[] = [doneStage("computer"), doneStage("join")];
+      const runnerOrigin = record.kind === "runner" ? record.runner?.projectOrigin?.trim() || null : null;
+      if (runnerOrigin) {
+        const repoLabel = repositoryLabel(runnerOrigin);
+        await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
+        try {
+          const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
+          if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
+          const savedCopy = cloned.snapshotSync ?? known?.savedCopy ?? null;
+          logger.info("cloud_boot_launch.clone_done", { launchId, kind: "runner", freshClone: cloned.freshClone === true, ...savedCopyFields(savedCopy) });
+          stages.push(clonedStage(repoLabel, savedCopy?.ok === false));
+        } catch (error) {
+          // Best effort: the local chat can still push its work copy even if
+          // GitHub warm-clone failed (e.g. a local-only or non-GitHub repo).
+          logger.warn("cloud_boot_launch.runner_clone_skipped", { launchId, origin: runnerOrigin, error: errorText(error) });
+        }
+      }
+      const update: CloudLaunchStagesUpdate = { state: "done", stages };
       const landed = await reportFinal(report, update, sleep);
-      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "machine" });
+      if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: record.kind });
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }
@@ -690,28 +801,35 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     }
     const computerStage = doneStage("computer");
     const joinStage = doneStage("join");
-    const repository = request.project.origin.replace(/^github\.com\//, "");
+    const github = request.project.origin.startsWith("github.com/");
+    const repository = repositoryLabel(request.project.origin);
     await report({ state: "joined", stages: [computerStage, joinStage, { id: "clone", status: "running", detail: repository }] });
 
     let project: { projectId: string; rootPath: string; freshClone?: boolean; snapshotSync?: SnapshotDeltaSyncResult | null };
+    const primary = cloudCheckoutModeOf(request) === "primary";
     const cloneStartedAt = Date.now();
     try {
-      project = await deps.setUpProject(`https://${request.project.origin}.git`);
+      project = await setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
     } catch (error) {
       const raw = errorText(error);
-      const sentence = /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
+      const kind = expectedErrorKind(error);
+      const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
         ? `The new computer can't read this repository. Check that ${BRAND.CLOUD_NAME} can sign in to GitHub for it, then start again.`
-        : `${BRAND.NAME} couldn't clone the repository on the new computer.`;
-      logger.warn("cloud_boot_launch.clone_failed", { launchId, error: raw });
+        : isDaexCredentialRefusal(error)
+          ? `The new computer couldn't copy this project. ${raw}`
+          : kind === "network"
+            ? `The new computer couldn't copy the repository, because the connection failed or was too slow. Start again.`
+            : `${BRAND.NAME} couldn't clone the repository on the new computer.`;
+      logger.warn("cloud_boot_launch.clone_failed", { launchId, kind, error: raw });
       const update: CloudLaunchStagesUpdate = { state: "failed", stages: [computerStage, joinStage, { id: "clone", status: "failed", error: sentence }], error: sentence };
       const landed = await reportFinal(report, update, sleep);
       if (!landed) logger.warn("cloud_boot_launch.final_report_unsent", { launchId, phase: "clone_failed" });
       writeState(deps.stateFile, { launchId, phase: "ended", ...(landed ? {} : { unsent: update }) });
       return;
     }
-    const cloneStage = doneStage("clone", repository);
     setUpRoot = project.rootPath;
-    snapshotDelta = project.snapshotSync ?? null;
+    const fetchedAt = Date.now();
+    snapshotDelta = project.snapshotSync ?? known?.savedCopy ?? null;
     launchRepoOrigin = request.project.origin;
     const reqLaneCfg = request.launch && typeof request.launch === "object"
       ? (request.launch as { laneConfig?: { templateId?: unknown } }).laneConfig
@@ -722,22 +840,21 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       launchId,
       ms: Date.now() - cloneStartedAt,
       freshClone: project.freshClone === true,
-      snapshotUsed: snapshotDelta?.ok === true,
-      ...(snapshotDelta?.ok ? { snapshotCommitsBehind: snapshotDelta.commitsBehind, snapshotLockfileChanged: snapshotDelta.lockfileChanged } : {}),
+      ...savedCopyFields(snapshotDelta),
     });
     const setupStartedAt = Date.now();
     // Inside the clone's time: a lane on a branch the clone didn't bring, and the main folder's files its setup reads.
+    let branchFetch: "fetched" | "missing" | "failed" | void = undefined;
     if (request.lane.existingBranch && deps.fetchLaneBranch) {
-      await deps.fetchLaneBranch(project.rootPath, request.lane.existingBranch).catch((error: unknown) => {
+      branchFetch = await deps.fetchLaneBranch(project.rootPath, request.lane.existingBranch).catch((error: unknown) => {
         logger.warn("cloud_boot_launch.branch_fetch_failed", { launchId, error: errorText(error) });
+        return "failed" as const;
       });
     }
-    if (deps.preparePrimary) {
-      await deps.preparePrimary(project.projectId, project.rootPath).catch((error: unknown) => {
-        logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
-      });
-    }
-
+    // A new lane fetches its own start (the Fetch step) and says there when it can't. The main folder and a
+    // branch that a saved copy brought have no such step.
+    const cloneStage = clonedStage(repository, snapshotDelta !== null
+      && (primary ? !snapshotDelta.ok : branchFetch === "failed"));
     // Past the clone, anything that stops the hand-off is the launch's failure, reported as one.
     let pendingContinue: PendingContinue | null = null;
     // A lane that comes back (its branch is kept, or a chat of it continues) brings its other chats.
@@ -745,9 +862,25 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ? { laneId: request.lane.id, projectKey: request.project.origin }
       : null;
     try {
+      deps.markCheckout?.(primary);
+      if (deps.preparePrimary) {
+        await deps.preparePrimary(project.projectId, project.rootPath, primary ? ["."] : undefined).catch((error: unknown) => {
+          logger.warn("cloud_boot_launch.primary_prepare_failed", { launchId, error: errorText(error) });
+          if (primary) throw error;
+        });
+      }
+      const fallbackIntents = readCloudLaunchFileIntents(request.launch);
+      const rawLaunchFiles = request.chat?.attachments?.length
+        ? request.chat.attachments
+        : readCloudLaunchUploadedFiles(request.launch);
+      const launchFiles = rawLaunchFiles.map((file, index) => (
+        file.intent === "user_prompt" || fallbackIntents[index] !== "user_prompt"
+          ? file
+          : { ...file, intent: "user_prompt" as const }
+      ));
       const attachments = await saveCloudFiles(
         path.join(resolveProjectAdeDir(project.rootPath), "attachments", `launch-${launchId}`),
-        request.chat?.attachments ?? [],
+        launchFiles,
         (file) => api.readLaunchFile(launchId, file.fileId),
         "launch",
       );
@@ -794,9 +927,20 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       const continuing = request.continueChat && request.chat && deps.continueChat ? request.continueChat : null;
       const payloadRequest: CloudServerLaunchRequest = continuing ? { ...request, kind: "lane", chat: undefined } : request;
       const args = parseChatLaunchArgs(launchPayloadOf(launchId, record, payloadRequest, attachments, startStages, {
-        startFetched: project.freshClone === true || project.snapshotSync?.ok === true,
+        // Not after a long wait for the person's sign-in: the origin can have new commits by then.
+        startFetched: (project.freshClone === true || project.snapshotSync?.ok === true) && Date.now() - fetchedAt < START_FETCH_STANDS_MS,
       }));
       const launches = await deps.launches(project.projectId);
+      // The clone, the files and a sign-in take minutes. A launch cancelled meanwhile starts nothing on a computer the
+      // person keeps. A read that fails stops nothing.
+      const latest = await api.launchStatus(launchId).catch((error: unknown) => {
+        logger.warn("cloud_boot_launch.last_status_read_failed", { launchId, error: errorText(error) });
+        return null;
+      });
+      if (latest?.state === "cancelled") {
+        writeState(deps.stateFile, { launchId, phase: "ended", projectId: project.projectId });
+        return;
+      }
       await launches.start(args);
       if (continuing && request.chat) {
         pendingContinue = {
@@ -830,12 +974,15 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
       ...(laneChatsOwed ? { laneChatsOwed } : {}),
     });
     logger.info("cloud_boot_launch.handed_off", { launchId, projectId: project.projectId, msSinceClone: Date.now() - setupStartedAt });
+    // Followed at once: the machine key can take a minute, and a cancel during it must reach the start.
+    handedOff = { projectId: project.projectId, followed: follow(deps, project.projectId, report, "", afterJoinDone) };
+    handedOff.followed.catch(() => {}); // Thrown where it is awaited, below.
     await afterJoinDone;
   });
 
-  const after = readState(deps.stateFile, logger);
-  if (after?.launchId === launchId && after.phase === "handed_off" && after.projectId) {
-    const followed = await follow(deps, after.projectId, report, after.reported ?? "");
+  const after = handedOff;
+  if (after) {
+    const followed = await after.followed;
     // The lane is set up and its chat started, so the fill never slows the first turn's setup.
     if (setUpRoot) {
       try {
@@ -849,7 +996,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     if (
       followed.phase === "completed"
       && followed.environmentClean
-      && snapshotDelta?.ok
+      && snapshotDelta
       && launchRepoOrigin
       && (snapshotDelta.lockfileChanged || snapshotDelta.commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT)
     ) {
@@ -871,7 +1018,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 }
 
 /** Sends one stage update; true when it landed, or the server refused it for good. */
-function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
+function stageReporter(deps: CloudBootLaunchDeps, onRefused?: () => Promise<void>): ReportStages {
   const { launchId, logger } = deps;
   return async (update) => {
     const api = deps.api();
@@ -880,12 +1027,13 @@ function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
       return false;
     }
     try {
-      await api.reportLaunchStages(launchId, update);
+      await api.reportLaunchStages(launchId, { ...update, ...(update.stages ? { stages: update.stages.map(serverStage) } : {}) });
       return true;
     } catch (error) {
       // The server's own no (a closed or finished launch) is final: sending it again changes nothing.
       const final = isFinalRefusal(error);
       logger.warn("cloud_boot_launch.report_failed", { launchId, final, error: errorText(error) });
+      if (final) await onRefused?.();
       return final;
     }
   };
@@ -919,133 +1067,6 @@ async function reportAutomationRunEnd(deps: CloudBootLaunchDeps, projectId: stri
   const landed = await reportFinal(stageReporter(deps), { state: "done", stages, ...(end.ok ? {} : { error: runStage.error }) }, sleep);
   if (landed) logger.info("cloud_boot_launch.automation_run_ended", { launchId, ok: end.ok });
   else logger.warn("cloud_boot_launch.automation_run_end_report_failed", { launchId });
-}
-
-/**
- * Signs this computer in with its join code. True once signed in; false
- * when it can't (a code that isn't valid any more, the join window closed,
- * or no account server).
- */
-async function join(deps: CloudBootLaunchDeps, sleep: (ms: number) => Promise<void>): Promise<boolean> {
-  const { launchId, instanceId, logger } = deps;
-  const api = deps.api();
-  const joinCode = deps.joinCode;
-  if (!api || !joinCode) {
-    logger.warn("cloud_boot_launch.cannot_join", { launchId, hasCode: Boolean(joinCode) });
-    return false;
-  }
-  // The server's join window; unknown until its first answer.
-  let joinEnds = Number.POSITIVE_INFINITY;
-  const windowOpen = () => Date.now() < joinEnds;
-  // Kept across a `join_not_ready` wait while it has time left, so the wait doesn't start a sign-in per ask.
-  let pending: Awaited<ReturnType<CloudBootLaunchDeps["account"]["startDeviceLogin"]>> | null = null;
-  let notReadySince: number | null = null;
-  let notReadyDelay = JOIN_NOT_READY_FIRST_DELAY_MS;
-  for (let attempt = 1; attempt <= JOIN_ATTEMPTS && windowOpen(); attempt += 1) {
-    let login: Awaited<ReturnType<CloudBootLaunchDeps["account"]["startDeviceLogin"]>>;
-    let url: string;
-    try {
-      login = pending && Date.parse(pending.expiresAt) - Date.now() > LOGIN_MIN_LEFT_MS ? pending : await deps.account.startDeviceLogin();
-      pending = login;
-      const answer = await api.joinLaunch(launchId, instanceId, { nonce: joinCode, userCode: login.userCode });
-      if (typeof answer.joinExpiresAt === "number") joinEnds = answer.joinExpiresAt;
-      if (!("url" in answer)) throw new Error("The account server answered the join without a link.");
-      url = answer.url;
-    } catch (error) {
-      const code = error instanceof CloudApiError ? error.code : "unknown";
-      if (code === JOIN_NOT_READY_CODE) {
-        // The server is still making this computer: not a failed attempt, asked again with a backoff, for a bounded time.
-        notReadySince ??= Date.now();
-        if (Date.now() - notReadySince < JOIN_NOT_READY_MAX_MS) {
-          logger.info("cloud_boot_launch.join_not_ready", { launchId, waitMs: notReadyDelay });
-          await sleep(notReadyDelay);
-          notReadyDelay = Math.min(notReadyDelay * 2, JOIN_NOT_READY_MAX_DELAY_MS);
-          attempt -= 1;
-          continue;
-        }
-        logger.warn("cloud_boot_launch.join_never_ready", { launchId, waitedMs: Date.now() - notReadySince });
-        return false;
-      }
-      logger.warn("cloud_boot_launch.join_refused", { launchId, attempt, code, error: errorText(error) });
-      // A refused join gets a fresh device sign-in next time (its code may have been given back or spent).
-      pending = null;
-      // A network still coming up (`unknown`: the device sign-in itself), or a link that couldn't be minted.
-      if (code === "unknown" || JOIN_RETRY_CODES.has(code)) {
-        await sleep(3_000);
-        continue;
-      }
-      return false;
-    }
-    pending = null;
-    const controller = new AbortController();
-    const opened: HeadlessApprovalResult = deps.approveHeadless
-      ? await deps.approveHeadless(url, controller.signal).catch((error: unknown) => {
-          logger.warn("cloud_boot_launch.headless_approval_failed", { launchId, error: errorText(error) });
-          return "closed" as const;
-        })
-      : "closed";
-    logger.info("cloud_boot_launch.headless_approval", { launchId, result: opened });
-    if (opened === "signed_in" && await waitSignedIn(deps, login, joinEnds, sleep, true)) return true;
-    // A person has to confirm: one tap in their own browser, a fresh code each 10 minutes, inside the join window.
-    // The join's own sign-in link claimed the first code, and an approval page refuses a claimed code ("Sign-in
-    // already started"), so the person gets a fresh one from the first round on.
-    let current = login;
-    try {
-      current = await deps.account.startDeviceLogin();
-    } catch (error) {
-      logger.warn("cloud_boot_launch.device_login_failed", { launchId, error: errorText(error) });
-    }
-    for (let round = 0; round < APPROVAL_ROUNDS && windowOpen(); round += 1) {
-      try {
-        const answer = await api.joinLaunch(launchId, instanceId, { nonce: joinCode, needsApproval: true, userCode: current.userCode });
-        if (typeof answer.joinExpiresAt === "number") joinEnds = answer.joinExpiresAt;
-      } catch (error) {
-        const code = error instanceof CloudApiError ? error.code : "unknown";
-        logger.warn("cloud_boot_launch.needs_approval_failed", { launchId, code, error: errorText(error) });
-        if (JOIN_OVER_CODES.has(code)) return deps.account.isSignedIn();
-      }
-      if (await waitSignedIn(deps, current, joinEnds, sleep)) return true;
-      if (deps.account.isSignedIn()) return true;
-      if (!windowOpen()) break;
-      try {
-        current = await deps.account.startDeviceLogin();
-      } catch (error) {
-        logger.warn("cloud_boot_launch.device_login_failed", { launchId, error: errorText(error) });
-        await sleep(3_000);
-      }
-    }
-    return deps.account.isSignedIn();
-  }
-  if (!windowOpen()) logger.warn("cloud_boot_launch.join_window_closed", { launchId });
-  return deps.account.isSignedIn();
-}
-
-/** Polls one device sign-in until it ends or the join window closes; true when this computer is signed in. */
-async function waitSignedIn(
-  deps: CloudBootLaunchDeps,
-  login: { sessionId: string; intervalSec: number; expiresAt: string },
-  joinEnds: number,
-  sleep: (ms: number) => Promise<void>,
-  immediate = false,
-): Promise<boolean> {
-  let interval = Math.max(2, login.intervalSec);
-  const until = Math.min(Date.parse(login.expiresAt) || Date.now() + 10 * 60_000, joinEnds);
-  let skipNextSleep = immediate;
-  while (Date.now() < until) {
-    if (skipNextSleep) skipNextSleep = false;
-    else await sleep(interval * 1_000);
-    let polled: Awaited<ReturnType<CloudBootLaunchDeps["account"]["pollDeviceLogin"]>>;
-    try {
-      polled = await deps.account.pollDeviceLogin(login.sessionId);
-    } catch (error) {
-      deps.logger.warn("cloud_boot_launch.poll_failed", { launchId: deps.launchId, error: errorText(error) });
-      continue;
-    }
-    if (polled.status === "signed_in") return true;
-    if (polled.status === "expired" || polled.status === "error") return deps.account.isSignedIn();
-    if (polled.intervalSec) interval = Math.max(2, polled.intervalSec);
-  }
-  return deps.account.isSignedIn();
 }
 
 /**
@@ -1103,10 +1124,21 @@ async function follow(
   projectId: string,
   report: ReportStages,
   reported: string,
+  /** Settles once this computer is known to the account: the launch ends (and a saved chat comes back) only then. */
+  joined: Promise<void> = Promise.resolve(),
 ): Promise<FollowOutcome> {
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
+  // Only the server's clear "cancelled" stops the start. A cancelled launch never runs again (a new try has
+  // a new launch id), so this can't stop a newer one. No answer, or any other state: the start goes on.
+  const cancelledOnServer = async (): Promise<boolean> =>
+    (await deps.api()?.launchStatus(launchId).catch(() => null))?.state === "cancelled";
+  const reportRunning = stageReporter(deps, async () => {
+    if (!await cancelledOnServer()) return;
+    await launches.cancelKeepingLane?.(launchId).catch((error: unknown) =>
+      logger.warn("cloud_boot_launch.cancel_failed", { launchId, error: errorText(error) }));
+  });
   let last = reported;
   // A failure's shape is saved so a restart doesn't report it twice; once a Retry reports a
   // new attempt it's cleared, or a restart that fails the same step again would match it
@@ -1216,7 +1248,15 @@ async function follow(
   let continueFailed = false;
   const send = async (snapshot: ChatLaunchSnapshot): Promise<boolean> => {
     const stages = stagesOf(snapshot);
+    if (snapshot.phase === "completed") await joined;
     if (snapshot.phase === "completed" && pendingContinue) {
+      if (await cancelledOnServer()) {
+        // The lane stays; no saved chat is restored, and the message isn't sent.
+        pendingContinue = laneChatsOwed = null;
+        continueFailed = true;
+        save({ launchId, phase: "ended", projectId });
+        return true;
+      }
       const failure = await continueNow(snapshot, pendingContinue);
       if (failure) {
         // The lane is there, but the chat isn't: the launch failed, and the person sends again.
@@ -1242,21 +1282,22 @@ async function follow(
       save({ launchId, phase: "handed_off", projectId });
     }
     const terminal = TERMINAL.has(snapshot.phase);
-    // The chat's creation is part of the shape, so the report that names the chat goes even with no stage change.
+    // The checkout and chat can resolve independently of stage changes.
     const chatId = chatOf(snapshot);
-    const shape = `${reportShapeOf(snapshot.phase, stages)}${chatId ? "|chat" : ""}`;
+    const shape = `${reportShapeOf(snapshot.phase, stages)}|${snapshot.laneId ?? ""}${chatId ? "|chat" : ""}`;
     if (shape === last) return terminal;
     last = shape;
     const error = snapshot.phase === "cancelled" ? STOPPED_ON_COMPUTER : snapshot.phase === "failed" ? snapshot.error : null;
     const update: CloudLaunchStagesUpdate = {
       state: REPORTED_STATE[snapshot.phase] ?? "running",
       stages,
+      ...(snapshot.laneId ? { laneId: snapshot.laneId } : {}),
       // Named only once the chat exists: the server then marks the first message sent and takes no more.
       ...(chatId ? { sessionId: chatId } : {}),
       ...(error ? { error } : {}),
     };
     if (!terminal) {
-      if (await report(update)) sendQueued(snapshot);
+      if (await reportRunning(update)) sendQueued(snapshot);
       if (savedFailure) {
         save({ launchId, phase: "handed_off", projectId });
         savedFailure = false;
@@ -1290,6 +1331,7 @@ async function follow(
       if (ended) return;
       ended = true;
       unsubscribe?.();
+      deps.onSettingUp?.(false);
       // Queued messages on their way finish first (the state file still names any left).
       void Promise.resolve(delivery).then(() => resolve());
     };
@@ -1306,6 +1348,7 @@ async function follow(
     };
     // A failed launch waits for a retry on this computer; it is reported once and followed on.
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
+      deps.onSettingUp?.(setsUpLane(snapshot));
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
           if (terminal && snapshot.phase !== "failed") {
@@ -1317,6 +1360,8 @@ async function follow(
         (error: unknown) => logger.warn("cloud_boot_launch.follow_report_failed", { launchId, error: errorText(error) }),
       );
     };
+    // By then the queue holds the report that the agent starts. The server takes that or a cancel, never both.
+    launches.holdFirstMessage?.(launchId, () => queue);
     unsubscribe = launches.subscribe((event) => {
       if (event.type === "launch-updated" && event.launch.launchId === launchId) onSnapshot(event.launch);
       if (event.type === "launch-removed" && event.launchId === launchId) gone();
@@ -1334,8 +1379,6 @@ async function follow(
   });
   return { phase: finalPhase, environmentClean };
 }
-
-type HoldCloudWork = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
 
 /** What the brain hands a server launch at start (`runServe`). */
 export type CloudBootLaunchHost = {
@@ -1356,12 +1399,14 @@ export type CloudBootLaunchHost = {
   clerkIssuer: () => string;
   projectRegistry: ProjectRegistry;
   /** The launch pipeline of one project's runtime, once its scope is open. */
-  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "subscribe"> | null | undefined>;
+  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "cancel" | "holdFirstMessage" | "subscribe"> | null | undefined>;
   /** This brain's ADE Cloud client (`cloudBrainAccess`). */
   cloudClient: () => Promise<CloudProvider | null>;
   holdCloudWork: HoldCloudWork | null;
   /** Told when the provider sign-in wait begins and ends (`CloudComputerRest.noteSignInWait`). */
   onSignInWait?: (waiting: boolean) => void;
+  /** Called once `recordCloudMachineKey` finishes (or boot launch exits early), so scout home claim can publish safely. */
+  onMachineKeyRecorded?: () => void;
   /** An automation's run (C9): resolves when the run's chat ends (`CloudBootLaunchDeps.waitForChatEnd`). */
   waitForChatEnd?: CloudBootLaunchDeps["waitForChatEnd"];
   /** A chat whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
@@ -1378,6 +1423,7 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
+  onSettingUp?: CloudBootLaunchDeps["onSettingUp"];
   /**
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
@@ -1415,11 +1461,38 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
  * A server launch on this cloud computer (C6): the launch the server named in
  * this computer's env, wired to the brain's own services. Runs in the
  * background; nothing awaits it, and a failure is logged.
+ *
+ * A "Sign in again" (`signInOf`) runs first, with a state file of its own;
+ * then the computer's own launch goes on as after a plain restart.
  */
-export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: string | null }, host: CloudBootLaunchHost): void {
-  const { logger } = host;
+export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLaunchHost): void {
+  let machineKeyNotified = false;
+  // Told once: by the first of the two that records the key, or when both have ended.
+  const onMachineKeyRecorded = (): void => {
+    if (machineKeyNotified) return;
+    machineKeyNotified = true;
+    try {
+      host.onMachineKeyRecorded?.();
+    } catch {
+      // Best effort.
+    }
+  };
+  const bootHost: CloudBootLaunchHost = { ...host, onMachineKeyRecorded };
   void (async () => {
-    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }] = await Promise.all([
+    // It sets up no lane: only the computer's own launch does.
+    if (taken.signInOf) await bootCloudLaunch(taken, { ...bootHost, onSettingUp: undefined }, SIGN_IN_STATE_FILE);
+    const launch = taken.signInOf ? taken.ownLaunch : taken;
+    if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
+  })().finally(() => {
+    onMachineKeyRecorded();
+    host.onSettingUp?.(false);
+  });
+}
+
+async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
+  const { logger } = host;
+  await (async () => {
+    const [{ createCloudApiClient }, headless, { setUpRepositoryOnThisMachine }, { enableCloudSleep }, { recordCloudMachineKey }, { startPinnedToolsForLaunch }, { startPartialCloneBackfill, fetchCloneBranch, materializePrimaryPaths }, { markCloudComputerCheckout }] = await Promise.all([
       import("../../../../desktop/src/shared/cloudApiClient"),
       import("./cloudHeadlessApproval"),
       import("../../multiProjectRpcServer"),
@@ -1427,14 +1500,29 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       import("../../../../desktop/src/main/services/adeCloud/cloudMachines"),
       import("../../../../desktop/src/main/services/ai/pinnedProviderTools"),
       import("../../../../desktop/src/main/services/projects/cloudPartialClone"),
+      import("../../../../desktop/src/main/services/adeCloud/cloudComputerLaneHold"),
     ]);
     const chromium = headless.findHeadlessChromium();
     const { account, cloudInstanceId } = host;
+    /** Signed in, and for a "Sign in again" with the computer's own account. */
+    const isSignedIn = (): boolean => {
+      const status = account.getStatus();
+      return status.signedIn && (!launchEnv.signInOf || status.userId === launchEnv.signInOf);
+    };
+    // Another account's session ends here before anything else of it is kept on this computer.
+    const endOtherAccount = (): boolean => {
+      if (!account.getStatus().signedIn || isSignedIn()) return false;
+      logger.warn("cloud_boot_launch.other_account_signed_out", { launchId: launchEnv.launchId });
+      account.signOut();
+      return true;
+    };
+    endOtherAccount();
     await runCloudBootLaunch({
       launchId: launchEnv.launchId,
       joinCode: launchEnv.joinCode,
       instanceId: cloudInstanceId,
-      stateFile: path.join(host.adeDir, BOOT_STATE_FILE),
+      stateFile: path.join(host.adeDir, stateFile),
+      markCheckout: (mainCheckout) => markCloudComputerCheckout(host.adeDir, mainCheckout),
       logger,
       api: () => {
         const base = host.directoryBaseUrl();
@@ -1452,11 +1540,12 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
           : null;
       },
       account: {
-        isSignedIn: () => account.getStatus().signedIn,
+        isSignedIn,
         // A computer that just booted can start its sign-in before its network is up.
         startDeviceLogin: () => account.startDeviceLogin({ retryUnreachableForMs: 60_000 }),
         pollDeviceLogin: async (sessionId) => {
           const result = await account.pollDeviceLogin(sessionId);
+          if (result.status === "signed_in" && endOtherAccount()) return { ...result, status: "error" };
           if (result.status === "signed_in") host.onAccountSignedIn?.(result.authStatus);
           return result;
         },
@@ -1468,16 +1557,16 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         trust: () => ({ clerkIssuer: host.clerkIssuer(), directoryBaseUrl: host.directoryBaseUrl() }),
         logger,
       }),
-      setUpProject: async (originUrl) => {
-        const snapshotSync = readCloudSnapshotEnv();
+      setUpProject: async (originUrl, { partialClone, updateSavedCopy }) => {
+        const snapshotSync = updateSavedCopy ? readCloudSnapshotEnv() : null;
         return await setUpRepositoryOnThisMachine(host.projectRegistry, originUrl, host.holdCloudWork, {
-          partialClone: true,
+          partialClone,
           ...(snapshotSync ? { snapshotSync } : {}),
         });
       },
       fetchLaneBranch: (rootPath, branch) => fetchCloneBranch(rootPath, branch, logger),
-      preparePrimary: async (projectId, rootPath) => {
-        const paths = await host.laneSetupPaths(projectId);
+      preparePrimary: async (projectId, rootPath, requestedPaths) => {
+        const paths = requestedPaths ?? await host.laneSetupPaths(projectId);
         if (paths.length) await materializePrimaryPaths(rootPath, paths, logger);
       },
       // Not on a DAEX Cloud Mac: its drive is a fixed 20 GB, and the fill downloads the whole history the partial clone saved.
@@ -1493,6 +1582,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       typeIntoCli: host.typeIntoCli,
       continueChat: host.continueChat,
       restoreLaneChats: host.restoreLaneChats,
+      onSettingUp: host.onSettingUp,
       prefetchAgentTools: (agent) => {
         const tools = startPinnedToolsForLaunch(agent.kind, agent.provider);
         logger.info("cloud_boot_launch.tools_prefetch", {
@@ -1508,6 +1598,8 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
         return {
           start: (args) => service.start(args),
           get: async (launchId) => service.get({ launchId }),
+          cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
+          holdFirstMessage: (launchId, serverAnswered) => service.holdFirstMessage(launchId, serverAnswered),
           subscribe: (listener) => service.subscribe(listener),
         };
       },
@@ -1533,6 +1625,8 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
           else logger.warn("cloud_boot_launch.machine_key_missing", { launchId: launchEnv.launchId });
         })().catch((error: unknown) => {
           logger.warn("cloud_boot_launch.machine_key_record_failed", { error: errorText(error) });
+        }).finally(() => {
+          host.onMachineKeyRecorded?.();
         });
         await Promise.all([sleepSetup, recordKey]);
       },

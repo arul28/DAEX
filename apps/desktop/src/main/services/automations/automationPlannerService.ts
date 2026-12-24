@@ -54,7 +54,7 @@ import type { createLaneService } from "../lanes/laneService";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
-import { getErrorMessage, quoteIfNeeded, resolvePathWithinRoot } from "../shared/utils";
+import { getErrorMessage, quoteIfNeeded, resolvePathWithinRoot, terminateChildProcessTree } from "../shared/utils";
 import { normalizeWebhookTriggerConfig } from "../../../shared/automationWebhooks";
 import { customNotificationProblem } from "../../../shared/types/attention";
 
@@ -538,34 +538,54 @@ async function runCodexExec(args: {
     TERM: "dumb"
   };
   const invocation = resolveCliSpawnInvocation(codexExecutable, cliArgs, env);
-  const child = spawn(invocation.command, invocation.args, {
-    cwd: args.cwd,
-    env,
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-    windowsHide: true,
-  });
-
-  let stderr = "";
-  child.stderr?.on("data", (c) => {
-    const text = Buffer.isBuffer(c) ? c.toString("utf8") : String(c);
-    stderr = (stderr + text).slice(-120_000);
-  });
-
-  const exitCode = await new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    // `close` rather than `exit`: on Windows the stdio pipes drain after the
-    // process is reaped, so settling on `exit` truncates the stderr that ends
-    // up in the "Codex exited with code N" message.
-    child.on("close", (code) => resolve(code));
-    child.stdin?.on("error", () => {
-      // Codex can exit before the prompt is fully written; the exit code and
-      // stderr are the authoritative failure signal.
-    });
-    child.stdin?.end(args.prompt);
-  });
-
+  const PLANNER_HEADLESS_TIMEOUT_MS = 10 * 60_000;
   try {
+    const child = spawn(invocation.command, invocation.args, {
+      cwd: args.cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      windowsHide: true,
+    });
+
+    let stderr = "";
+    child.stderr?.on("data", (c) => {
+      const text = Buffer.isBuffer(c) ? c.toString("utf8") : String(c);
+      stderr = (stderr + text).slice(-120_000);
+    });
+
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        terminateChildProcessTree(child, null, 1_500).unref?.();
+        reject(new Error(`Codex planner timed out after ${Math.round(PLANNER_HEADLESS_TIMEOUT_MS / 60_000)}m`));
+      }, PLANNER_HEADLESS_TIMEOUT_MS);
+      timer.unref?.();
+      child.on("error", (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      });
+      // `close` rather than `exit`: on Windows the stdio pipes drain after the
+      // process is reaped, so settling on `exit` truncates the stderr that ends
+      // up in the "Codex exited with code N" message.
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(code);
+      });
+      child.stdin?.on("error", () => {
+        // Codex can exit before the prompt is fully written; the exit code and
+        // stderr are the authoritative failure signal.
+      });
+      child.stdin?.end(args.prompt);
+    });
+
     const out = fs.readFileSync(outPath, "utf8");
     const jsonText = extractFirstJsonObject(out) ?? out.trim();
     if (!jsonText) throw new Error("Codex produced empty output");
@@ -632,10 +652,12 @@ async function runClaudeHeadless(args: {
     TERM: "dumb"
   });
   const invocation = resolveCliSpawnInvocation(claudeExecutable, cliArgs, env);
+  const PLANNER_HEADLESS_TIMEOUT_MS = 10 * 60_000;
   const child = spawn(invocation.command, invocation.args, {
     cwd: args.cwd,
     env,
     stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
     windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     windowsHide: true,
   });
@@ -652,8 +674,26 @@ async function runClaudeHeadless(args: {
   });
 
   const exitCode = await new Promise<number | null>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("exit", (code) => resolve(code));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      terminateChildProcessTree(child, null, 1_500).unref?.();
+      reject(new Error(`Claude planner timed out after ${Math.round(PLANNER_HEADLESS_TIMEOUT_MS / 60_000)}m`));
+    }, PLANNER_HEADLESS_TIMEOUT_MS);
+    timer.unref?.();
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(code);
+    });
   });
 
   if (exitCode !== 0) {
@@ -1558,6 +1598,7 @@ export function createAutomationPlannerService({
         origin: normalized.origin,
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
+        ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),
         ...(normalized.oneShot === true ? { oneShot: true } : {}),
         ...(normalized.maxRuns ? { maxRuns: normalized.maxRuns } : {}),
         mode: normalized.mode,
@@ -1580,7 +1621,7 @@ export function createAutomationPlannerService({
         ...(execution.kind === "built-in" && normalized.actions.length ? { actions: normalized.actions } : {}),
       };
       // Filed in the account when the rule can follow it (keeping its home
-      // unless the draft names one), else in `.ade/local.yaml`.
+      // unless the draft names one), else in `local.yaml`.
       const homeBefore = idRaw ? projectConfigService.get().effective.automations.find((r) => r.id === id)?.home?.deviceId ?? null : null;
       projectConfigService.saveAutomationRule(nextRule as ConfigAutomationRule, {
         home: req.draft.home,

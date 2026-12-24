@@ -1,3 +1,5 @@
+import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+
 /**
  * The ADE tools (`ade/actions/call` by tool name, `adeRpcServer.ts`) that only
  * read. Here, apart from the server, so the brain's door for calls from other
@@ -5,6 +7,7 @@
  * reads it without loading the server.
  */
 export const READ_ONLY_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "listEventWaits",
   "check_conflicts",
   "preview_scene",
   "read_remote_caller_capture",
@@ -48,6 +51,8 @@ export const READ_ONLY_ADE_TOOLS: ReadonlySet<string> = new Set([
 
 /** The ADE tools that change something (`adeRpcServer.ts` runs these, the reads above, `spawn_agent` and `ask_user`; it refuses any other name). */
 export const MUTATION_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "waitForEvent",
+  "cancelEventWait",
   "remember",
   "forget",
   "replyNow",
@@ -56,6 +61,8 @@ export const MUTATION_ADE_TOOLS: ReadonlySet<string> = new Set([
   "setNeed",
   // A chat on another machine deleting its own work copy here.
   "release_remote_work_copy",
+  // Deleting one chat's work copy by its id (`remote-work-…`): that chat, one above it, or the person.
+  DELETE_REMOTE_WORK_COPY_TOOL,
   // A chat on another machine whose turn ended letting go of the devices it holds here.
   "release_remote_work_devices",
   // A chat on another machine copying a file into or out of its own work copy here.
@@ -117,8 +124,13 @@ export function isAdeToolWrite(name: string): boolean {
 }
 
 /**
- * Tool writes a chat on another machine sends on its own when its turn ends
- * (it lets go of its work copy or devices here): cleanup, not use, so they
- * never keep a computer awake. The freeze before a sleep still refuses them.
+ * Tool writes that only let go of a work copy or devices here (a chat on
+ * another machine sends them when its turn ends or it is done): cleanup, not
+ * use, so they never keep a computer awake. The freeze before a sleep still
+ * refuses them.
  */
-export const CLEANUP_ADE_TOOLS: ReadonlySet<string> = new Set(["release_remote_work_copy", "release_remote_work_devices"]);
+export const CLEANUP_ADE_TOOLS: ReadonlySet<string> = new Set([
+  "release_remote_work_copy",
+  DELETE_REMOTE_WORK_COPY_TOOL,
+  "release_remote_work_devices",
+]);

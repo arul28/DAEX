@@ -1,4 +1,6 @@
 import React from "react";
+import type { LaneShareRights } from "../../../shared/laneShareRights";
+import { Banner } from "../ui/notice";
 import "./laneShare.css";
 
 /**
@@ -62,4 +64,26 @@ export const LANE_SHARE_REASONING_TITLES: Record<string, string> = { low: "Low",
 /** A reasoning level in plain words. */
 export function laneShareReasoningTitle(level: string): string {
   return LANE_SHARE_REASONING_TITLES[level] ?? level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+/** These rights let a guest start agent turns or drive a CLI here (the same test as iOS). */
+export function laneShareStartsAgentWork(rights: LaneShareRights): boolean {
+  return rights.speak.send || rights.speak.steer || rights.run.startChats || rights.run.startCliSessions || rights.run.typeInCliSessions;
+}
+
+/** The one amber note for a main-checkout share whose rights start agent work. */
+export function LaneSharePrimaryWarning() {
+  return (
+    <Banner
+      layout="inline"
+      testId="lane-share-primary-warning"
+      model={{
+        id: "lane-share-primary",
+        tone: "warning",
+        title: "Main checkout",
+        detail: "Agents run in your repo root, not an isolated lane.",
+        report: false,
+      }}
+    />
+  );
 }

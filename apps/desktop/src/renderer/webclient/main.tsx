@@ -9,7 +9,7 @@ import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
 import { installStaleChunkReload, reloadForStaleChunk } from "../lib/staleChunkReload";
-import { rememberSignupSourceFromUrl } from "./preConnectAnalytics";
+import { rememberSignupSourceFromUrl, resolveWebGravityRegion } from "./preConnectAnalytics";
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
 // (extra tabs, onboarding tour, native window controls, updater) hides cleanly.
@@ -60,6 +60,7 @@ document.documentElement.setAttribute("data-theme", document.documentElement.get
 // The marketing site's first-touch slug (`?daex_src=`) and button
 // (`?daex_entry=`), kept for the sign-up before the shell rewrites the address bar.
 rememberSignupSourceFromUrl();
+resolveWebGravityRegion();
 
 // Scrollbars show only while you scroll the region under the pointer.
 installScrollingIndicator();

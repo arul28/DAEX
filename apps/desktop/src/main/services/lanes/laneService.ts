@@ -32,6 +32,7 @@ import {
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import { isGitObjectId, readHeadSymbolicRefViaFs, readRefShaViaFs, resolveGitDirViaFs } from "../git/gitHeadFs";
 import { markFeatureFound } from "../onboarding/featureFound";
+import { reviewIgnoredLaneFiles } from "../git/ignoredWorktreeFiles";
 import { describeUnsavedWorktreeWork, describeWorkInOtherRepos, readWorktreeDirty, UNCOMMITTED_CHANGES_REASON } from "../git/worktreeState";
 import {
   applySavedLaneFiles,
@@ -40,6 +41,7 @@ import {
   findDeletedLaneSnapshot,
   finishLaneRestore,
   listDeletedLaneSnapshots,
+  listFreedLaneSaves,
   NESTED_REPO_WORK_NOT_KEPT,
   pruneDeletedLaneSnapshots,
   putBackFreedLaneWork,
@@ -48,10 +50,14 @@ import {
   saveDeletedLaneSnapshot,
 } from "./deletedLaneSnapshots";
 import { runGitPushOrThrow } from "../git/gitPushFailure";
+import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
+import { hasNoCommitYet } from "../git/firstCommit";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
-import { isWithinDir, normalizeBranchName, parseDiffNameOnly, resolvePathWithinRoot } from "../shared/utils";
+import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -62,9 +68,10 @@ import {
   LaneFolderBusyError,
   moveLaneFolderAsideWhenReleased,
   findOwnWorktreeRecord,
-  moveWorktreeAsideAndPrune,
+  moveWorktreeAsideAndUnregister,
   removeWorktreeRecord,
   removeLaneTrashInBackground,
+  removeWorktreeCheckout,
   removeWorktreeDirectoryWithRecovery,
   sweepLaneDeletingTrash,
   LaneUnsavedWorkError,
@@ -78,13 +85,12 @@ import {
 } from "./hotSparePool";
 // Imported from here by the Windows lock-retry regression test.
 export { removeWorktreeDirectoryWithRecovery };
-import { gitLongPathArgs } from "../git/gitLongPaths";
 import { removeCopilotGuidance, removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { forgetLaneMcpFiles } from "../mcp/laneMcpConfigFile";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { detectConflictKind } from "../git/gitConflictState";
 import { invalidateProjectPathInspectionCache } from "../projects/projectPathInspector";
-import { branchNameFromLaneRef } from "../../../shared/laneBaseResolution";
+import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import { readLaneCompareBase } from "./laneCompareBase";
 import { PRIMARY_LANE_COLOR, allocateLaneColor, laneColorFromId } from "../../../shared/laneColorPalette";
 import { linearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -117,6 +123,7 @@ import { measureTree } from "../storage/diskUsage";
 import {
   assertCloudComputerHasRoomForLane as assertCloudComputerRoom,
   claimCloudComputerLane,
+  cloudComputerIsForMainCheckout,
   cloudComputerLaneRuleApplies,
   releaseCloudComputerLaneClaim,
   type CloudComputerLaneRow,
@@ -195,6 +202,8 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { pruneKeptDeletedChatFiles, readLaneChatRecords, recordChatsDeletedWithLane } from "../chat/deletedChats";
 import { chatOwnFilePaths, keepDeletedChatFiles } from "../chat/deletedChatFiles";
 import { retireCursorSdkWorkspace } from "../chat/cursorSdkPool";
+import { acpSessionPool } from "../chat/acpHost/acpSessionPool";
+import { reapLaneFolderProcesses } from "../processes/laneFolderProcessReaper";
 import { releaseOpenCodeDirectory } from "../opencode/openCodeServer";
 import { requireNormalizedUuid } from "../../../shared/uuid";
 import {
@@ -335,6 +344,8 @@ export type LaneAutoArchiveFacts = {
    * read as unpushed work.
    */
   mergedPrHasHead: boolean;
+  /** True when a non-GitHub `lanes.finish` merge on this lane was subsequently undone. */
+  finishUndone?: boolean;
 };
 
 export type LinkedIssueSnapshotPatch = {
@@ -1694,6 +1705,8 @@ export type LaneDeleteTeardownDeps = {
   agentChatService?: {
     countActiveForLane: (laneId: string) => number;
     listArchivedWorkingChats?: (laneId: string) => TerminalSessionSummary[];
+    /** Set for the chat of the CTO or a scout. */
+    sessionIdentityKeyNow?: (sessionId: string) => string | null;
     /** Writes the lane's live chats to their record files (each one's own agent session) before a stop. */
     persistChatRecordsForLane?: (laneId: string) => number;
     /** `deleting`: the lane is going, so each closed chat writes nothing after its close. */
@@ -1722,6 +1735,8 @@ export type LaneDeleteTeardownDeps = {
    */
   macDesktopService?: {
     destroyForLane: (laneId: string) => Promise<{ destroyed: boolean }>;
+    /** Deletes what the lane's screen kept on disk, its browser's sign-ins included. */
+    removeLaneData?: (laneId: string) => Promise<void>;
   };
   /**
    * The lane's App Control session: quits the app ADE launched for the lane and
@@ -2965,7 +2980,7 @@ export function createLaneService({
   };
 
   const getActiveWorkForLane = (laneId: string): LaneBranchActiveWorkItem[] => {
-    const terminalRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
+    const liveRows = db.all<{ id: string; title: string; status: string; tool_type: string | null }>(
       `
         select id, title, status, tool_type
         from terminal_sessions
@@ -2973,10 +2988,16 @@ export function createLaneService({
           and archived_at is null
           and ended_at is null
         order by started_at desc
-        limit 10
       `,
       [laneId],
     );
+    // The chat of the CTO or a scout never ends, so it would ask before every
+    // switch. A terminal it is running does count, like any other.
+    const terminalRows: typeof liveRows = [];
+    for (const row of liveRows) {
+      if (terminalRows.length === 10) break;
+      if (!teardownDeps?.agentChatService?.sessionIdentityKeyNow?.(row.id)) terminalRows.push(row);
+    }
     const archivedWorkingChats = teardownDeps?.agentChatService?.listArchivedWorkingChats?.(laneId) ?? [];
     const additionalLiveSessions = teardownDeps?.ptyService?.listAdditionalLiveSessionsForLane?.(laneId) ?? [];
     return [
@@ -3187,44 +3208,44 @@ export function createLaneService({
     }
   };
 
-  /** `git worktree prune`: null when it succeeded, else what git said. */
-  const pruneGitWorktrees = async (): Promise<string | null> => {
-    const prune = await runGit([...gitLongPathArgs(), "worktree", "prune"], { cwd: projectRoot, timeoutMs: 30_000 });
-    if (prune.exitCode === 0) return null;
-    return (prune.stderr || prune.stdout || "git worktree prune failed").trim();
-  };
-
-  /** Whether git lists `target` as a (non-bare) worktree; null when git could not say. */
+  /** Git's (non-bare) worktree at `target`; null when it lists none there. */
   // `sameFolder` reads real paths only for folders that exist, and this is
   // asked after the folder moved aside: `canonicalPath` resolves through the
   // nearest parent that still does, so git's real-path spelling (a OneDrive
   // or 8.3 path on Windows) still matches.
-  const isListedGitWorktree = (target: string): Promise<boolean | null> => listGitWorktrees().then(
-    (worktrees) => {
-      const canonicalTarget = canonicalPath(target);
-      return worktrees.some((worktree) =>
-        !worktree.isBare && (sameFolder(worktree.path, target) || canonicalPath(worktree.path) === canonicalTarget));
-    },
-    () => null,
-  );
+  const listedGitWorktree = async (target: string): Promise<GitWorktreeInfo | null> => {
+    const worktrees = await listGitWorktrees();
+    const canonicalTarget = canonicalPath(target);
+    return worktrees.find((worktree) =>
+      !worktree.isBare && (sameFolder(worktree.path, target) || canonicalPath(worktree.path) === canonicalTarget)) ?? null;
+  };
+
+  /** Whether git lists `target` as a (non-bare) worktree; null when git could not say. */
+  const isListedGitWorktree = (target: string): Promise<boolean | null> =>
+    listedGitWorktree(target).then((worktree) => worktree !== null, () => null);
 
   /**
-   * Whether git lists a worktree other than `target` that `git worktree
-   * prune` would drop (its `.git` entry is gone); true when git could not
-   * say. Read from disk as well as git's `prunable` mark, which git before
-   * 2.31 does not print. A locked one counts too: never wrong, only slower.
+   * Drop git's record of the worktree at `target`, and of no other, once its
+   * folder has left that place. Never `git worktree prune`: it drops every
+   * worktree whose folder is missing right now (on an unplugged drive, being
+   * moved), and the reconcile then takes those lanes off the list. One
+   * `--force`, so git still keeps a locked one. Null when no record is left,
+   * else why it was kept.
    */
-  const hasOtherPrunableWorktree = (target: string): Promise<boolean> => listGitWorktrees().then(
-    (worktrees) => {
-      const canonicalTarget = canonicalPath(target);
-      return worktrees.some((worktree) =>
-        !worktree.isBare
-        && (worktree.isPrunable || !fs.existsSync(path.join(worktree.path, ".git")))
-        && !sameFolder(worktree.path, target)
-        && canonicalPath(worktree.path) !== canonicalTarget);
-    },
-    () => true,
-  );
+  const dropGoneWorktreeRecord = async (target: string): Promise<string | null> => {
+    // Git for Windows would empty what a junction in the folder points to.
+    if (fs.existsSync(target)) return "The folder is still in its place.";
+    const listed = await listedGitWorktree(target).catch(() => undefined);
+    if (listed === null) return null;
+    const remove = await runGit(
+      ["worktree", "remove", "--force", listed?.path ?? target],
+      { cwd: projectRoot, timeoutMs: 30_000, env: GIT_ENGLISH_MESSAGES_ENV },
+    );
+    // A failed command can still have dropped it: the listing decides.
+    if (remove.exitCode === 0 || (await isListedGitWorktree(target)) === false) return null;
+    const said = (remove.stderr || remove.stdout || "git worktree remove failed").trim();
+    return /cannot remove a locked/i.test(said) ? "Git has this worktree locked." : said;
+  };
 
   const registeredWorktreeForLane = async (
     worktreePath: string,
@@ -4929,6 +4950,8 @@ export function createLaneService({
   };
   /** The delete running for each lane, so a second call for it waits for that one. */
   const deleteInFlightByLaneId = new Map<string, LaneDeleteInFlight>();
+  /** Lanes whose branch DAEX renames right now (git, then the row). */
+  const branchMovesRunning = new Map<string, Promise<unknown>>();
   /**
    * External folders left behind after a successful lane delete, keyed by the
    * removed lane id. `dev` and `ino` are the directory itself at delete time,
@@ -5657,10 +5680,8 @@ export function createLaneService({
 
   /**
    * Remove a worktree + branch that no lane row owns (a failed or cancelled
-   * create). `remove --force --force` also removes a worktree still locked
-   * "initializing" by a killed `git worktree add`, which a single `--force`
-   * (and `worktree prune`) refuse; the fallback unlocks before pruning for the
-   * same reason. Returns the cleanup errors; never throws.
+   * create), also one still locked "initializing" by a killed `git worktree
+   * add`. Returns the cleanup errors; never throws.
    */
   async function removeUnownedWorktreeAndBranch(args: {
     worktreePath: string;
@@ -5668,23 +5689,7 @@ export function createLaneService({
   }): Promise<string[]> {
     const cleanupErrors: string[] = [];
     try {
-      await runGitWorktreeMutation(async () => {
-        try {
-          await runGitOrThrow(
-            ["worktree", "remove", "--force", "--force", args.worktreePath],
-            { cwd: projectRoot, timeoutMs: 60_000 },
-          );
-        } catch {
-          try {
-            await removeWorktreeDirectoryWithRecovery(args.worktreePath);
-          } finally {
-            // Even when the directory could not be removed (a Windows handle
-            // still open), drop git's registration so the path is reusable.
-            await runGit(["worktree", "unlock", args.worktreePath], { cwd: projectRoot, timeoutMs: 15_000 });
-            await runGit(["worktree", "prune"], { cwd: projectRoot, timeoutMs: 30_000 });
-          }
-        }
-      });
+      await runGitWorktreeMutation(() => removeWorktreeCheckout(args.worktreePath, projectRoot));
     } catch (error) {
       cleanupErrors.push(`worktree cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -5929,6 +5934,77 @@ export function createLaneService({
       });
   };
 
+  const evictAndReapLaneFolderProcesses = async (
+    laneId: string,
+    worktreePath: string | null | undefined,
+    reason: string,
+    logPrefix: "lane.archive" | "lane.delete" | "lane.reclaim",
+  ): Promise<void> => {
+    if (!worktreePath) return;
+    const normalizedTarget = normAbs(worktreePath);
+    if (protectedRootPaths.has(normalizedTarget) || protectedRootPaths.has(canonicalPath(normalizedTarget))) {
+      return;
+    }
+    // Never reap processes in a worktree still shared with another active lane
+    // or enclosing a nested active lane. Do NOT treat an outer parent lane (such
+    // as the primary lane at `projectRoot`, which contains `.ade/worktrees/*`)
+    // as a conflict: reaping `normalizedTarget` only stops processes inside
+    // `normalizedTarget` itself.
+    const otherActiveLanes = db.all<{ worktree_path: string }>(
+      "select worktree_path from lanes where project_id = ? and id != ? and status != 'archived'",
+      [projectId, laneId],
+    );
+    const targetCanon = canonicalPath(normalizedTarget);
+    const sharedWithOtherActiveLane = otherActiveLanes.some((other) => {
+      if (!other.worktree_path) return false;
+      const otherNorm = normAbs(other.worktree_path);
+      const otherCanon = canonicalPath(otherNorm);
+      return pathsEqual(otherNorm, normalizedTarget)
+        || pathsEqual(otherCanon, targetCanon)
+        || isPathInside(otherNorm, normalizedTarget)
+        || isPathInside(otherCanon, targetCanon);
+    });
+    if (sharedWithOtherActiveLane) return;
+
+    // For adopted/external worktrees outside DAEX's managed worktrees root,
+    // verify the directory is still a git worktree belonging to this repo if
+    // it exists on disk so we never reap processes in a user directory that
+    // later replaced an externally removed worktree.
+    const managedPath = residualWorktreeCleanup.isDirectManagedWorktreePath(normalizedTarget);
+    if (!managedPath && fs.existsSync(normalizedTarget)) {
+      let isSymlink = false;
+      try {
+        isSymlink = fs.lstatSync(normalizedTarget).isSymbolicLink();
+      } catch {
+        isSymlink = false;
+      }
+      if (isSymlink || !(await isExpectedGitWorktreeRoot(normalizedTarget))) {
+        logger.warn(`${logPrefix}.folder_process_reap_skipped_unrecognized_root`, {
+          laneId,
+          worktreePath: normalizedTarget,
+        });
+        return;
+      }
+    }
+
+    try {
+      acpSessionPool.evictForWorkspace(worktreePath, reason, { immediate: true });
+    } catch (error) {
+      logger.warn(`${logPrefix}.acp_evict_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    try {
+      await reapLaneFolderProcesses(worktreePath, { logger });
+    } catch (error) {
+      logger.warn(`${logPrefix}.folder_process_reap_failed`, {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /**
    * The archive itself: stop the lane's running work, run whatever the caller
    * wants done between that and the status write, then write the archived
@@ -5953,6 +6029,9 @@ export function createLaneService({
     // owned rather than hidden with live processes behind it.
     await stopLaneRuntimeWork(laneId);
     await options.afterStopWork?.();
+    if (row.lane_type !== "primary" && row.worktree_path) {
+      await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane archived", "lane.archive");
+    }
 
     const now = new Date().toISOString();
     db.run("update lanes set status = 'archived', archived_at = ? where id = ? and project_id = ?", [now, laneId, projectId]);
@@ -6116,12 +6195,16 @@ export function createLaneService({
           // The folder was absent before `add`, so anything there now is this
           // failed attempt's. Clear it and its registration, or every later
           // attempt would see a folder and stop without a reason.
-          await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 }).catch(() => null);
+          // Never `git worktree remove` on a folder Windows has (see
+          // `removeWorktreeCheckout`).
+          const isWindows = process.platform === "win32";
+          const removeWithGit = () => runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 }).catch(() => null);
+          if (!isWindows) await removeWithGit();
           if (fs.existsSync(targetPath)) await removeWorktreeDirectoryWithRecovery(targetPath).catch(() => undefined);
           // With the folder gone, a path-scoped `remove` clears an entry the
           // first one could not. Never a repository-wide `prune`: that would
           // also drop other lanes whose folders are only briefly missing.
-          await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: 30_000 }).catch(() => null);
+          if (!isWindows || !fs.existsSync(targetPath)) await removeWithGit();
           throw error;
         } finally {
           untrack();
@@ -6158,6 +6241,15 @@ export function createLaneService({
     findActiveBranchOwner,
     normalizeBranchKey,
     autoLaneIdentityInFlight,
+    moveUnlessDeleting: (laneId, move) => {
+      if (deleteInFlightByLaneId.has(laneId)) return null;
+      const moving = move().finally(() => branchMovesRunning.delete(laneId));
+      branchMovesRunning.set(laneId, moving);
+      return moving;
+    },
+    laneDeleteEnded: async (laneId) => {
+      await deleteInFlightByLaneId.get(laneId)?.result.catch(() => undefined);
+    },
     renameLane: (args) => laneServiceApi.rename(args),
     settleUpstreamPush: (laneId) => settleUpstreamPush(laneId),
     updateBranchRef: (laneId, branchRef) => laneServiceApi.updateBranchRef(laneId, branchRef),
@@ -6182,6 +6274,10 @@ export function createLaneService({
       remoteName = "origin",
       force = false
     } = args;
+    // The delete removes the branch this row names, so a rename that already runs lands first. No await before this:
+    // `delete()` marks the lane as being deleted in the same step.
+    const branchMove = branchMovesRunning.get(laneId)?.catch(() => undefined);
+    if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
     if (laneReclaimInFlight.has(laneId)) {
@@ -6404,19 +6500,8 @@ export function createLaneService({
         logger.warn("lane.delete.chat_records_read_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
       }
 
-      // No Cursor SDK worker may run in the folder or start in it again: a
-      // title or summary job one second after the delete rebuilt
-      // `<lane>/.ade/cache/cursor-sdk/…/state/index.db` and kept its worker
-      // alive. Pi, Droid and Copilot workers end with their chats (the pools
-      // dispose on the last release); only Cursor keeps warm workers.
-      if (hasWorktree && row.worktree_path) {
-        try {
-          endCursorWorkspaceRetire = await retireCursorSdkWorkspace(row.worktree_path);
-        } catch (error) {
-          logger.warn("lane.delete.cursor_workers_stop_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
-        }
-      }
-
+      // Mark chats closed before evicting their processes, so a rejected
+      // in-flight request cannot mark the provider unhealthy for other lanes.
       await runStep("stop_chats", async () => {
         const svc = teardownDeps?.agentChatService;
         if (!svc) return { detail: "no service" };
@@ -6433,6 +6518,24 @@ export function createLaneService({
         const disposed = await svc.disposeForLane(laneId, { deleting: true });
         return { detail: `closed ${disposed} ${disposed === 1 ? "chat" : "chats"}` };
       }, { fatal: false });
+
+      // No Cursor SDK worker may run in the folder or start in it again: a
+      // title or summary job one second after the delete rebuilt
+      // `<lane>/.ade/cache/cursor-sdk/…/state/index.db` and kept its worker
+      // alive. Pi, Droid and Copilot workers end with their chats (the pools
+      // dispose on the last release); only Cursor keeps warm workers.
+      if (hasWorktree && row.worktree_path) {
+        try {
+          endCursorWorkspaceRetire = await retireCursorSdkWorkspace(row.worktree_path);
+        } catch (error) {
+          logger.warn("lane.delete.cursor_workers_stop_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
+        try {
+          acpSessionPool.evictForWorkspace(row.worktree_path, "lane deleting", { immediate: true });
+        } catch (error) {
+          logger.warn("lane.delete.acp_evict_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
 
       await runStep("stop_ptys", async () => {
         const svc = teardownDeps?.ptyService;
@@ -6506,7 +6609,12 @@ export function createLaneService({
       // Not a named step either (the dialog's step list is shared). OpenCode
       // servers outlive the lane's chats and keep watchers in its folder;
       // Windows then refuses the rename below for as long as they run.
-      if (hasWorktree && row.worktree_path) await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+      if (hasWorktree && row.worktree_path) {
+        await releaseOpenCodeLaneFolder(laneId, row.worktree_path);
+        // Stop any remaining background servers, browsers, watchers or shells
+        // running inside this lane folder before renaming or removing it.
+        await evictAndReapLaneFolderProcesses(laneId, row.worktree_path, "lane deleting", "lane.delete");
+      }
 
       // Brief grace period so kernel-level handle releases settle on macOS before
       // git tries to unlink the worktree directory.
@@ -6654,17 +6762,21 @@ export function createLaneService({
                 return fs.existsSync(worktreeMetadataPath);
               }
             };
-            const pruneWorktreesBestEffort = pruneGitWorktrees;
             const removeResidualDirectory = async (detail: string, failurePrefix?: string) => {
+              // Read first: the delete can take the folder's `.git` pointer and then stop.
+              const ownRecord = findOwnWorktreeRecord(row.worktree_path, projectRoot);
               try {
                 await removeWorktreeDirectoryWithRecovery(row.worktree_path);
               } catch (rmError) {
                 const cleanupMessage = `${failurePrefix ? `${failurePrefix}; ` : ""}manual cleanup failed: ${
                   rmError instanceof Error ? rmError.message : String(rmError)
                 }`;
-                const pruneFailure = await pruneWorktreesBestEffort();
-                const fullMessage = pruneFailure
-                  ? `${cleanupMessage}; git worktree prune failed: ${pruneFailure}`
+                // Without its `.git` pointer the rest is no checkout any more.
+                const recordFailure = ownRecord && !fs.existsSync(path.join(row.worktree_path, ".git"))
+                  ? await removeWorktreeRecord(ownRecord)
+                  : null;
+                const fullMessage = recordFailure
+                  ? `${cleanupMessage}; Git kept its record of this worktree: ${recordFailure}`
                   : cleanupMessage;
                 if (await isStillRegisteredWorktree()) {
                   throw new Error(fullMessage);
@@ -6679,12 +6791,11 @@ export function createLaneService({
                 return { detail: `${detail}; warning: ${fullMessage}` };
               }
               residualWorktreeCleanup.deleteRow(row.worktree_path);
-              const pruneFailure = await pruneWorktreesBestEffort();
-              if (pruneFailure) {
-                const message = `git worktree prune failed: ${pruneFailure}`;
-                if (await isStillRegisteredWorktree()) {
-                  throw new Error(message);
-                }
+              const recordFailure = await dropGoneWorktreeRecord(row.worktree_path);
+              if (recordFailure) {
+                // The folder is gone, so the lane goes too: a locked record
+                // would refuse every later try the same way.
+                const message = `Git kept its record of this worktree: ${recordFailure}`;
                 recordNonFatalFailure("git_worktree_remove", message);
                 return { detail: `${detail}; warning: ${message}` };
               }
@@ -6694,43 +6805,49 @@ export function createLaneService({
             // minutes on Windows (each one scanned by Defender) and 16-28 s
             // on macOS, and every lane create and delete in the project
             // waits behind it in this queue. Renaming the checkout aside is
-            // instant on the same volume; once Git prunes the now-missing
-            // worktree the lane is gone, and the files are removed after the
+            // instant on the same volume; once Git's record of the worktree
+            // is dropped the lane is gone, and the files are removed after the
             // queue moves on. The git_status step already refused a dirty
             // tree without `force`, which is the check `git worktree remove`
             // would make. Off Windows only a folder DAEX made (a direct
             // child of `.ade/worktrees`, checked for links above) is moved:
             // a rename there never waits on open files, and a folder of the
             // user's own stays where they put it until git removes it.
+            const isWindows = process.platform === "win32";
+            let folderHeld = false;
+            let keptReason: string | undefined;
+            // Chats and terminals were still running after the git_status
+            // check; a forced removal would take whatever they wrote since.
+            const refuseWorkWrittenSince = async (): Promise<void> => {
+              const unsavedWork = await describeUnsavedWorktreeWork(row.worktree_path);
+              if (!unsavedWork) return;
+              logger.info("lane.delete.unsaved_work", { laneId, reason: unsavedWork, stage: "submodules" });
+              throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
+            };
             const renameAsideWorktree = async (): Promise<{ detail: string } | null> => {
-              const isWindows = process.platform === "win32";
               if (!isWindows && !managedWorktreePath) return null;
               const target = normAbs(row.worktree_path);
               if (!fs.existsSync(target) || !(await isExpectedGitWorktreeRoot(target))) return null;
-              // Git refuses to remove a worktree with submodules unless forced.
-              if (!force && fs.existsSync(path.join(target, ".gitmodules"))) return null;
-              // Only a folder Git lists as this worktree is renamed: pruning
-              // the missing entry is what makes the rename a removal.
+              // Git refuses to remove a worktree with submodules unless
+              // forced, so elsewhere its own removal decides that below.
+              if (!force && fs.existsSync(path.join(target, ".gitmodules"))) {
+                if (!isWindows) return null;
+                await refuseWorkWrittenSince();
+              }
+              // Only a folder Git lists as this worktree is renamed: dropping
+              // its record is what makes the rename a removal.
               if ((await isListedGitWorktree(target)) !== true) return null;
-              // `git worktree prune` drops every entry whose folder is gone.
-              // Off Windows only this worktree's own record is removed
-              // (`findOwnWorktreeRecord`, read before the move); the global
-              // prune is a fallback for a record it cannot recognize, and then
-              // only while this worktree is the one it will drop: a lane whose
-              // folder the user moved keeps its entry (and so its row) until
-              // they repair it. (Windows keeps its rename and prune on every
-              // delete: a removal in place there waits on Defender for minutes
-              // and stops at the first held file.)
-              const ownRecord = isWindows ? null : findOwnWorktreeRecord(target, projectRoot);
-              if (!isWindows && !ownRecord && await hasOtherPrunableWorktree(target)) return null;
+              // Read before the move. A record laid out in a way this does
+              // not recognize is dropped by Git itself.
+              const ownRecord = findOwnWorktreeRecord(target, projectRoot);
               // Snapshot the lane's `.git/index` (~1 ms) before removing its worktree record
               // so background recycling can fast-reset only changed files.
               if (hotSparePool) {
-                hotSparePool.captureIndexForRecycle(laneId, ownRecord ?? findOwnWorktreeRecord(target, projectRoot));
+                hotSparePool.captureIndexForRecycle(laneId, ownRecord);
               }
-              // Git kept the worktree (it is locked, or prune failed): the
-              // folder is back and `git worktree remove` decides.
-              const { trashPath } = await moveWorktreeAsideAndPrune(target, {
+              // Git kept the worktree (it is locked, or its record could not
+              // be dropped): the folder is back, and what follows decides.
+              const aside = await moveWorktreeAsideAndUnregister(target, {
                 moveAside: async (folder) => {
                   try {
                     // The lane's chats, terminals and agent CLIs were just
@@ -6743,8 +6860,9 @@ export function createLaneService({
                     // waiting does not fix (permissions), so it is tried once.
                     return await moveLaneFolderAsideWhenReleased(folder, { waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0 });
                   } catch (error) {
-                    // A handle still open inside the tree blocks the rename;
-                    // `git worktree remove` gets its usual chance below.
+                    // A handle still open inside the tree blocks the rename.
+                    folderHeld = error instanceof LaneFolderBusyError;
+                    keptReason = error instanceof Error ? error.message : String(error);
                     logger.info("lane.delete.rename_aside_skipped", {
                       laneId,
                       error: error instanceof Error ? error.message : String(error),
@@ -6752,9 +6870,11 @@ export function createLaneService({
                     return null;
                   }
                 },
-                prune: () => (ownRecord ? removeWorktreeRecord(ownRecord) : pruneWorktreesBestEffort()),
+                dropRecord: () => (ownRecord ? removeWorktreeRecord(ownRecord) : dropGoneWorktreeRecord(target)),
                 isListed: () => isListedGitWorktree(target),
               });
+              keptReason ??= aside.keptReason;
+              const { trashPath } = aside;
               if (!trashPath) return null;
               residualWorktreeCleanup.deleteRow(target);
               if (hotSparePool) {
@@ -6781,8 +6901,47 @@ export function createLaneService({
               }
               return { detail: `${target} (removing files in the background)` };
             };
+            // The folder of the user's own lost its `.git` pointer file
+            // (someone deleted it) while Git still lists it, so no removal can
+            // check it (ADE-DESKTOP-DX). Not a prune: Git's entry still holds
+            // the checkout's index, HEAD log and submodule repositories, and
+            // the unsaved-work checks above could not read the folder. Repair
+            // writes the pointer back, so the next delete checks it like any
+            // other lane.
+            const repairLostPointer = async (): Promise<void> => {
+              const repairRes = await runGit(["worktree", "repair", row.worktree_path], {
+                cwd: projectRoot,
+                timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS,
+                env: GIT_ENGLISH_MESSAGES_ENV,
+              });
+              // By the file, not the exit code: Git also fails for another worktree it could not repair.
+              if (fs.existsSync(path.join(row.worktree_path, ".git"))) {
+                throw new AdeExpectedError(
+                  `This lane's folder had lost its link to Git, so ${BRAND.NAME} could not check it for unsaved work. The link is restored; delete the lane again.`,
+                  "user",
+                );
+              }
+              logger.warn("lane.delete.worktree_repair_failed", {
+                laneId,
+                error: (repairRes.stderr || repairRes.stdout || "").trim() || `exit ${repairRes.exitCode}`,
+              });
+            };
             const renamedAside = await renameAsideWorktree();
             if (renamedAside) return renamedAside;
+            // On Windows `git worktree remove` never gets a folder that exists
+            // (see `removeWorktreeCheckout`). DAEX deletes a folder of its own
+            // in place; one of the user's stays whole, with the reason.
+            if (isWindows && fs.existsSync(row.worktree_path)) {
+              if (managedWorktreePath) {
+                return removeResidualDirectory(`${row.worktree_path} (${folderHeld ? "removed while files were in use" : "recovered from stale state"})`, keptReason);
+              }
+              if (!fs.existsSync(path.join(row.worktree_path, ".git"))) await repairLostPointer();
+              const refusal = folderHeld
+                ? `A program still uses files in this lane's folder, so ${BRAND.NAME} deleted nothing. Close it, then delete the lane again.`
+                : await worktreeRemovalRefusal(row.worktree_path, true);
+              if (refusal) throw new AdeExpectedError(refusal, "user");
+              throw new Error(`${BRAND.NAME} could not take this lane's folder out of its place, so it deleted nothing.${keptReason ? ` ${keptReason}` : ""}`);
+            }
             // A large worktree (node_modules, say) can take minutes to walk, and a
             // timeout mid-remove leaves a half-deleted worktree that blocks
             // future deletes.
@@ -6821,13 +6980,7 @@ export function createLaneService({
             // changes and unpushed commits, so let Git remove it with one
             // --force instead of deleting the folder by hand.
             if (!force && /containing submodules/i.test(original)) {
-              // Chats and terminals were still running after the check; a
-              // forced removal would take whatever they wrote since.
-              const unsavedWork = await describeUnsavedWorktreeWork(row.worktree_path);
-              if (unsavedWork) {
-                logger.info("lane.delete.unsaved_work", { laneId, reason: unsavedWork, stage: "submodule_retry" });
-                throw new AdeExpectedError(`${unsavedWork} Enable force delete after confirming warnings.`, "user");
-              }
+              await refuseWorkWrittenSince();
               setDeleteStoppable(true);
               const forcedRes = await runGit(
                 ["worktree", "remove", "--force", row.worktree_path],
@@ -6841,31 +6994,8 @@ export function createLaneService({
               }
             }
             if (!managedWorktreePath) {
-              // The folder lost its `.git` pointer file (someone deleted it)
-              // while Git still lists it: `git worktree remove` refuses with
-              // "validation failed … '.git' does not exist" forever
-              // (ADE-DESKTOP-DX). Not a prune: Git's entry still holds the
-              // checkout's index, HEAD log and submodule repositories, and the
-              // unsaved-work checks above could not read the folder. Repair
-              // writes the pointer back, so the next delete checks it like
-              // any other lane.
-              if (/cannot remove working tree: .*\.git'? does not exist/i.test(original)) {
-                const repairRes = await runGit(["worktree", "repair", row.worktree_path], {
-                  cwd: projectRoot,
-                  timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS,
-                  env: GIT_ENGLISH_MESSAGES_ENV,
-                });
-                if (repairRes.exitCode === 0 && fs.existsSync(path.join(row.worktree_path, ".git"))) {
-                  throw new AdeExpectedError(
-                    `This lane's folder had lost its link to Git, so ${BRAND.NAME} could not check it for unsaved work. The link is restored; delete the lane again.`,
-                    "user",
-                  );
-                }
-                logger.warn("lane.delete.worktree_repair_failed", {
-                  laneId,
-                  error: (repairRes.stderr || repairRes.stdout || "").trim() || `exit ${repairRes.exitCode}`,
-                });
-              }
+              // "validation failed … '.git' does not exist", and forever.
+              if (/cannot remove working tree: .*\.git'? does not exist/i.test(original)) await repairLostPointer();
               // Git can give up partway: it unregisters the worktree and
               // deletes `.git`, then fails on a file Windows still holds open
               // (an AV scan, an indexer) somewhere in a huge node_modules.
@@ -6891,7 +7021,7 @@ export function createLaneService({
             // Recovery path: a previous failed delete (or this one's first attempt)
             // can leave the worktree dir present without its `.git` pointer file, or
             // the dir gone with stale metadata still registered. Either way: rm the
-            // dir if any, then prune git's metadata.
+            // dir if any, then drop git's record of it.
             return removeResidualDirectory(
               `${row.worktree_path} (recovered from stale state)`,
               `git worktree remove failed (${original})`
@@ -7036,6 +7166,12 @@ export function createLaneService({
         // simulator it did not create.
         releaseAppleSideOfLane(laneId, { worktreePath: row.worktree_path || null, removeRecordings: true });
         releaseAndroidSideOfLane(laneId);
+        void teardownDeps?.macDesktopService?.removeLaneData?.(laneId).catch((error: unknown) => {
+          logger.warn("lane.delete.screen_data_failed", {
+            laneId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
         if (!laneArtifactFiles.length || removedProofFiles === 0) return undefined;
         return removedProofFiles === laneArtifactFiles.length
           ? { detail: `${removedProofFiles} proof file(s) removed` }
@@ -7135,6 +7271,26 @@ export function createLaneService({
         worktreePath: row.worktree_path,
         branchRef: row.branch_ref || primary.branch_ref,
       };
+    },
+
+    /**
+     * The lane new work goes in on a DAEX Cloud computer: the one it holds.
+     * Null on a normal computer, on one that holds no lane (a scout's), on one
+     * started in the main checkout (a new project's first message), and on one
+     * from the older flow that holds several, where none is the answer.
+     */
+    getCloudComputerLane(): { id: string; name: string; color: string | null } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes().filter((lane) => lane.status !== "archived");
+      const row = lanes.length === 1 ? getLaneRow(lanes[0]!.id) : null;
+      return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
+    },
+
+    /** The one lane a DAEX Cloud computer holds, when it is archived: the computer takes no new work until it is restored. */
+    getArchivedCloudComputerLane(): { name: string } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes();
+      return lanes.length === 1 && lanes[0]!.status === "archived" ? { name: lanes[0]!.name ?? "" } : null;
     },
 
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {
@@ -7888,6 +8044,7 @@ export function createLaneService({
           folders,
           skipFetch: runtimeOptions.skipStartFetch === true,
           fetchedRemote: runtimeOptions.fetchedStart ?? null,
+          logger,
         });
         let resolved: Awaited<ReturnType<typeof resolveLaneStart>>;
         const fallbackNotes: string[] = [];
@@ -8234,31 +8391,7 @@ export function createLaneService({
 
         const cleanupErrors: string[] = [];
         if (worktreeAdded) {
-          try {
-            await runGitWorktreeMutation(() =>
-              runGitOrThrow(["worktree", "remove", "--force", worktreePath], {
-                cwd: projectRoot,
-                timeoutMs: 60_000,
-              })
-            );
-          } catch (cleanupError) {
-            try {
-              await removeWorktreeDirectoryWithRecovery(worktreePath);
-              // Directory removed but git metadata may be orphaned; prune to clean up
-              try {
-                await runGitWorktreeMutation(() =>
-                  runGitOrThrow(["worktree", "prune"], {
-                    cwd: projectRoot,
-                    timeoutMs: 60_000,
-                  })
-                );
-              } catch (pruneError) {
-                cleanupErrors.push(`worktree prune failed: ${pruneError instanceof Error ? pruneError.message : String(pruneError)}`);
-              }
-            } catch {
-              cleanupErrors.push(`remove worktree failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
-            }
-          }
+          cleanupErrors.push(...await removeUnownedWorktreeAndBranch({ worktreePath, branchRef: null }));
         }
         if (branchCreated) {
           try {
@@ -8380,7 +8513,7 @@ export function createLaneService({
             throw new Error(`Branch '${preview.targetBranchRef}' is already active in lane '${preview.duplicateLaneName ?? preview.duplicateLaneId}'.`);
           }
           if (preview.activeWork.length > 0 && !args.acknowledgeActiveWork) {
-            throw new Error("This lane has active sessions. Confirm the branch switch to continue.");
+            throw new Error(`This lane has active sessions. Run daex chat list --lane ${laneId} --text before confirming the switch. For drift resolve, use --expected-head with the observed branch name and add --acknowledge-active-work only after checking those sessions.`);
           }
 
           const previousBranchRef = row.branch_ref;
@@ -9379,9 +9512,10 @@ export function createLaneService({
       const worktreeAvailable = Boolean(registeredWorktree) || finishRemoval;
       const { adeDir: packAdeDir, lanePackDir } = lanePackDirectory(projectRoot, laneId);
       const packSymlinkPath = await hasSymlinkInManagedPath(packAdeDir, lanePackDir);
-      const [worktreeBytes, generatedBytes] = await Promise.all([
+      const [worktreeBytes, generatedBytes, ignored] = await Promise.all([
         worktreeAvailable && !symlinkPath ? managedTreeBytes(normalizedWorktree) : Promise.resolve(0),
         packSymlinkPath ? Promise.resolve(0) : managedTreeBytes(lanePackDir),
+        registeredWorktree && !packSymlinkPath ? reviewIgnoredLaneFiles(normalizedWorktree) : null,
       ]);
       const branchName = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
       let unmerged = false;
@@ -9437,6 +9571,14 @@ export function createLaneService({
           disposition: "confirmation_required",
         });
       }
+      if (ignored) {
+        blockedReasons.push({
+          code: "ignored_files",
+          message: ignored.title,
+          detail: ignored.detail,
+          disposition: ignored.review ? "confirmation_required" : "blocked",
+        });
+      }
       if (unmerged || deleteRisk.hasUnpushedCommits) {
         blockedReasons.push({
           code: "unmerged_work",
@@ -9457,6 +9599,7 @@ export function createLaneService({
         reclaimableBytes: worktreeBytes + generatedBytes,
         worktreeAvailable,
         ...(finishRemoval ? { finishRemoval: true } : {}),
+        ...(ignored?.review ? { ignoredFilesReview: ignored.review } : {}),
         blockedReasons,
         lastFailure: state?.last_error ?? null,
         retryCount: state?.attempts ?? 0,
@@ -9497,7 +9640,14 @@ export function createLaneService({
       await settleUpstreamPush(args.laneId);
       const risk = await laneServiceApi.getReclaimRisk({ laneId: args.laneId });
       const hardBlock = risk.blockedReasons.find((reason) => reason.disposition === "blocked");
+      if (hardBlock?.code === "ignored_files") throw new LaneUnsavedWorkError(hardBlock.message);
       if (hardBlock) throw new AdeExpectedError(hardBlock.message, "user");
+      const checkIgnoredFiles = (review: string | undefined) => {
+        if (review && review !== args.ignoredFilesReview) {
+          throw new LaneUnsavedWorkError("Review ignored files before reclaiming. Reopen the lane’s cleanup preview to see what could be lost.");
+        }
+      };
+      checkIgnoredFiles(risk.ignoredFilesReview);
       if (risk.dirty && args.forceDirty !== true) {
         throw new LaneUnsavedWorkError("This lane has uncommitted files. Confirm that those changes may be lost.");
       }
@@ -9539,18 +9689,27 @@ export function createLaneService({
              updated_at = excluded.updated_at`,
           [args.laneId, projectId, row.worktree_path, risk.reclaimableBytes, now],
         );
-        await stopLaneRuntimeWork(args.laneId);
-        if (runtimeOpts?.teardownEnv) {
-          try {
-            await runtimeOpts.teardownEnv();
-          } catch (error) {
-            warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
-          }
+        let endReclaimCursorRetire: ((outcome: "deleted" | "kept") => void) | null = null;
+        try {
+          endReclaimCursorRetire = await retireCursorSdkWorkspace(normalizedWorktree);
+        } catch (error) {
+          logger.warn("lane.reclaim.cursor_workers_stop_failed", { laneId: args.laneId, error: error instanceof Error ? error.message : String(error) });
         }
-        await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+        let worktreeRemoved = false;
+        try {
+          await stopLaneRuntimeWork(args.laneId);
+          if (runtimeOpts?.teardownEnv) {
+            try {
+              await runtimeOpts.teardownEnv();
+            } catch (error) {
+              warnings.push(`Environment cleanup did not finish: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          await releaseOpenCodeLaneFolder(args.laneId, normalizedWorktree);
+          await evictAndReapLaneFolderProcesses(args.laneId, normalizedWorktree, "lane reclaiming", "lane.reclaim");
 
-        let worktreeRemoved = !fs.existsSync(normalizedWorktree);
-        if (!worktreeRemoved) {
+          worktreeRemoved = !fs.existsSync(normalizedWorktree);
+          if (!worktreeRemoved) {
           const initialStat = await fs.promises.lstat(normalizedWorktree);
           if (!initialStat.isDirectory() || initialStat.isSymbolicLink()) {
             throw new Error("The lane worktree is no longer a safe managed folder.");
@@ -9577,6 +9736,13 @@ export function createLaneService({
             ) {
               throw new Error(`The lane worktree changed while ${BRAND.NAME} was preparing cleanup.`);
             }
+            // Recheck after teardown, snapshot writes and any wait for busy files,
+            // as close to removal as possible. This cannot lock out external writers.
+            const recheckIgnoredFiles = async () => {
+              const ignored = await reviewIgnoredLaneFiles(normalizedWorktree);
+              if (ignored?.review === null) throw new LaneUnsavedWorkError(ignored.title);
+              checkIgnoredFiles(ignored?.review);
+            };
             // A leftover has no git metadata left to ask, and git run inside it
             // would answer for the main checkout instead.
             if (!risk.finishRemoval) {
@@ -9635,9 +9801,9 @@ export function createLaneService({
               if (risk.finishRemoval) {
                 trashPath = await moveLaneFolderAsideWhenReleased(normalizedWorktree);
               } else {
-                const aside = await moveWorktreeAsideAndPrune(normalizedWorktree, {
-                  moveAside: moveLaneFolderAsideWhenReleased,
-                  prune: pruneGitWorktrees,
+                const aside = await moveWorktreeAsideAndUnregister(normalizedWorktree, {
+                  moveAside: (folder) => moveLaneFolderAsideWhenReleased(folder, { beforeRename: recheckIgnoredFiles }),
+                  dropRecord: () => dropGoneWorktreeRecord(normalizedWorktree),
                   isListed: () => isListedGitWorktree(normalizedWorktree),
                 });
                 // Git still has the worktree: the folder is back, still a
@@ -9661,6 +9827,7 @@ export function createLaneService({
               // And any an earlier reclaim or delete left beside it.
               void sweepLaneDeletingTrash(path.dirname(normalizedWorktree), logger);
             } else {
+              await recheckIgnoredFiles();
               const remove = await runGit(
                 ["worktree", "remove", "--force", normalizedWorktree],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS },
@@ -9690,17 +9857,15 @@ export function createLaneService({
                     throw error;
                   }
                 }
+                const recordFailure = await dropGoneWorktreeRecord(normalizedWorktree);
+                if (recordFailure) warnings.push(`Git kept its record of this worktree: ${recordFailure}`);
               }
-            }
-            const prune = await runGit(
-              [...gitLongPathArgs(), "worktree", "prune"],
-              { cwd: projectRoot, timeoutMs: 30_000 },
-            );
-            if (prune.exitCode !== 0) {
-              warnings.push((prune.stderr || prune.stdout || "Git worktree cleanup did not finish.").trim());
             }
           });
           worktreeRemoved = !fs.existsSync(normalizedWorktree);
+        }
+        } finally {
+          endReclaimCursorRetire?.(worktreeRemoved ? "deleted" : "kept");
         }
         if (!worktreeRemoved) throw new Error("The managed worktree folder could not be removed.");
 
@@ -9952,11 +10117,10 @@ export function createLaneService({
         try {
           commitLaneRestoreState(laneId, targetPath);
         } catch (error) {
-          await runGitWorktreeMutation(async () => {
-            await runGit(["worktree", "remove", "--force", targetPath], { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS });
-            await removeWorktreeDirectoryWithRecovery(targetPath);
-            await runGit(["worktree", "prune"], { cwd: projectRoot, timeoutMs: 30_000 });
-          });
+          const cleanupErrors = await removeUnownedWorktreeAndBranch({ worktreePath: targetPath, branchRef: null });
+          if (cleanupErrors.length > 0) {
+            logger.warn("laneService.unarchive.failed_restore_cleanup_failed", { laneId, targetPath, cleanupErrors });
+          }
           throw error;
         }
         restoreLaneSessions(laneId, row.archived_at);
@@ -10249,33 +10413,28 @@ export function createLaneService({
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const worktreeExists = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
       const worktreeUsable = worktreeExists && await isExpectedGitWorktreeRoot(row.worktree_path);
-      let dirty = false;
-      if (worktreeUsable) {
-        dirty = await readWorktreeDirty(row.worktree_path, 6_000);
-      }
-      let hasUnpushedCommits = false;
-      let unpushedCommitCount = 0;
-      let remoteBranchExists = false;
       // Normalize the same way delete() does, so the risk the user confirms
       // against matches the branch the delete actually touches (a remote-shaped
       // ref like "origin/feature" must probe "feature").
       const riskBranchName = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
-      if (riskBranchName) {
-        const cwd = worktreeUsable ? row.worktree_path : projectRoot;
-        const unpushed = await runGit(
-          ["rev-list", "--count", riskBranchName, "--not", "--remotes"],
-          { cwd, timeoutMs: 8_000 }
-        );
-        if (unpushed.exitCode === 0) {
-          unpushedCommitCount = Number.parseInt(unpushed.stdout.trim(), 10) || 0;
-          hasUnpushedCommits = unpushedCommitCount > 0;
-        }
-        const remoteCheck = await runGitWithGithubAuthFallback(
-          ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
-          { cwd: projectRoot, timeoutMs: 8_000 }
-        );
-        remoteBranchExists = remoteCheck.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
-      }
+      const cwd = worktreeUsable ? row.worktree_path : projectRoot;
+      // Side by side: the dialog waits for these, and ls-remote is a network
+      // round trip that needs nothing from the two local reads.
+      const [dirty, unpushed, remoteCheck] = await Promise.all([
+        worktreeUsable ? readWorktreeDirty(row.worktree_path, 6_000) : false,
+        riskBranchName
+          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 })
+          : null,
+        riskBranchName
+          ? runGitWithGithubAuthFallback(
+              ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
+              { cwd: projectRoot, timeoutMs: 8_000 }
+            )
+          : null,
+      ]);
+      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
+      const hasUnpushedCommits = unpushedCommitCount > 0;
+      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;
@@ -10317,24 +10476,31 @@ export function createLaneService({
      * measured against GitHub, not against itself. Commits whose changes are
      * already all in the remote's base branch count as saved: a branch that
      * was squash-merged and then deleted on GitHub has no tracking ref left,
-     * but nothing on it would be lost. Throws when either count can't be
-     * read, so "unreadable" is never taken for "nothing to save".
+     * but nothing on it would be lost. `setAside`: Archive & Reclaim kept
+     * uncommitted files of the lane in this repository and no push carries
+     * them. Throws when any of it can't be read, so "unreadable" is never
+     * taken for "nothing to save".
      */
-    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number }> {
+    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
-      const hasFolder = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
+      const hasFolder = Boolean(row.worktree_path) && pathEntryExists(row.worktree_path);
       if (hasFolder && !(await isExpectedGitWorktreeRoot(row.worktree_path))) {
         throw new Error(`The lane's folder is not the git worktree ${BRAND.NAME} expects.`);
       }
+      // A lean main folder hides work put there from git until this.
+      if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
       const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-        if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
-        // A branch that no longer exists holds no commits; any other failure is unreadable.
-        if (ref.startsWith("refs/heads/")) {
-          const exists = await runGit(["show-ref", "--verify", "--quiet", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-          if (exists.exitCode === 1) return 0;
+        if (result.exitCode === 0) {
+          const count = Number.parseInt(result.stdout.trim(), 10) || 0;
+          // The first commit DAEX makes in an empty project holds no work.
+          return count === 1 && (await runGit(["rev-parse", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid ? 0 : count;
         }
+        // A main folder with no commit yet: its files, if any, show as uncommitted work.
+        if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return 0;
+        // A branch that no longer exists holds no commits; any other failure is unreadable.
+        if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return 0;
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;
         throw new Error(`${BRAND.NAME} couldn't count the commits on ${ref} that GitHub doesn't have (${reason}).`);
       };
@@ -10347,33 +10513,30 @@ export function createLaneService({
         }
         return null;
       };
-      // Merging `ref` into the base changes nothing: every change on it is already on GitHub.
-      // Any failure (no base, a conflict, a git without `merge-tree --write-tree`) keeps the count.
-      const changesAlreadyInBase = async (ref: string, cwd: string): Promise<boolean> => {
-        const base = await baseOnRemote(cwd);
-        if (!base) return false;
-        const [merged, baseTree] = await Promise.all([
-          runGit(["merge-tree", "--write-tree", base, ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-          runGit(["rev-parse", `${base}^{tree}`], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-        ]);
-        if (merged.exitCode !== 0 || baseTree.exitCode !== 0) return false;
-        const tree = merged.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
-        return tree.length > 0 && tree === baseTree.stdout.trim();
-      };
       const unsavedCommits = async (ref: string, cwd: string): Promise<number> => {
         const count = await notOnRemotes(ref, cwd);
-        return count > 0 && (await changesAlreadyInBase(ref, cwd)) ? 0 : count;
+        if (count === 0) return 0;
+        const base = await baseOnRemote(cwd);
+        return base && (await changesAlreadyIn(cwd, base, ref, UNSAVED_WORK_GIT_TIMEOUT_MS)) ? 0 : count;
       };
-      const branch = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
-      const [dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+      // Files a reclaim set aside when it removed the folder: git holds them, no branch does.
+      const setAside = async (): Promise<boolean> => {
+        for (const save of await listFreedLaneSaves(projectRoot, laneId)) {
+          if (save.uncommitted || (save.baseCommit && (await unsavedCommits(save.baseCommit, projectRoot)) > 0)) return true;
+        }
+        return false;
+      };
+      const [filesSetAside, dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+        setAside(),
         hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
-        branch ? unsavedCommits(`refs/heads/${branch}`, projectRoot) : 0,
+        Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
+          .then((counts) => Math.max(0, ...counts)),
         hasFolder ? unsavedCommits("HEAD", row.worktree_path) : 0,
       ]);
       // The commit reads can take a while on a cold disk; a file changed
       // meanwhile shows in one more read of the tree after them.
       const dirty = dirtyAtStart || (hasFolder ? await readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false);
-      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits) };
+      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits), setAside: filesSetAside };
     },
 
     /**

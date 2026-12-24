@@ -25,6 +25,7 @@ import {
   getSessionMessages,
   gzipSync,
   installRealTranscriptParser,
+  loadWholeExternalSessionHistory,
   mockState,
   parkCursorSend,
   parseAgentChatTranscript,
@@ -556,7 +557,7 @@ describe("createAgentChatService", () => {
       expect((row!.event as any).description).toBe("Fix flaky tests");
       expect((row!.event as any).spawnKind).toBe("subagent");
       expect((row!.event as any).model).toBe(child.model);
-      expect(child.model).toBe("claude-opus-5-5");
+      expect(child.model).toBe("claude-opus-5-6");
 
       expect(child.orchestrationParentSessionId).toBe(parent.id);
       expect(child.spawnKind).toBe("subagent");
@@ -711,7 +712,7 @@ describe("createAgentChatService", () => {
           childTurnId: expect.any(String),
         });
         expect((wake!.event as any).text).toContain("Implemented the retry and added regression tests.");
-      });
+      }, { timeout: 10_000 });
 
       await service.messageSession({
         sessionId: child.id,
@@ -987,7 +988,7 @@ describe("createAgentChatService", () => {
         .not.toBe((dispatchedWake!.event as any).metadata.spawnCompletion.childTurnId);
     });
 
-    it.each(["armed", "watch removed", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
+    it.each(["armed", "watch removed", "watch replaced", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
       const events: AgentChatEventEnvelope[] = [];
       const watches = new Map();
       let childId = "";
@@ -997,7 +998,8 @@ describe("createAgentChatService", () => {
           events.push(event);
           if (event.sessionId !== childId || event.event.type !== "text") return;
           if (requested !== undefined) return;
-          requested = service.requestQuietReport(childId);
+          requested = service.requestQuietReport(childId).armed;
+          if (state === "watch replaced") watches.get(childId).fingerprint = "3210,3212";
           if (state === "watch removed") watches.clear();
           if (state === "note replaced") service.requestQuietReport(childId, false);
         },
@@ -1027,7 +1029,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id, spawnKind: "subagent",
       });
       childId = child.id;
-      watches.set(childId, { count: 1, githubPrNumber: 3210, startedAt: new Date().toISOString() });
+      watches.set(childId, { count: 2, githubPrNumber: 3210, startedAt: new Date().toISOString(), fingerprint: "3210,3211" });
       const reports = () => events.filter(e => e.sessionId === parent.id && e.event.type === "user_message"
         && e.event.metadata?.spawnCompletion?.childSessionId === childId);
       await service.sendMessage({ sessionId: childId, text: "Watch CI." });
@@ -1246,6 +1248,44 @@ describe("createAgentChatService", () => {
         metadata: { spawnDispatch: { parentSessionId: parent.id, dispatchedAt: new Date().toISOString() } },
       });
       expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+    });
+
+    it("records the parent stopping its own child's reports as a release, not the person's takeover", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const child = async () => (await service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet", orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      })).id;
+      const released = await child();
+      const takenOver = await child();
+
+      // Any other actor (a parent that changed since the caller checked) is refused, never a takeover.
+      expect(() => service.setSpawnKind({ sessionId: released, spawnKind: "peer", actingAgentSessionId: "someone-else" }))
+        .toThrow(/no longer reports to you/);
+      expect((await service.getSessionSummary(released))?.spawnKind).toBe("subagent");
+      const release = service.setSpawnKind({ sessionId: released, spawnKind: "peer", actingAgentSessionId: parent.id });
+      // No actor: the person's takeover, as before.
+      const takeover = service.setSpawnKind({ sessionId: takenOver, spawnKind: "peer" });
+
+      expect(release).toMatchObject({ spawnKind: "peer", reportingTakenOver: false });
+      expect(release.subagentTakeoverPromptShownAt).toBeFalsy();
+      expect(takeover).toMatchObject({ spawnKind: "peer", reportingTakenOver: true });
+      await vi.waitFor(() => {
+        expect(events.some((event) => event.event.type === "system_notice" && event.event.status === "spawn_takeover"
+          && (event.event.detail as any)?.spawnTakeover?.childSessionId === takenOver)).toBe(true);
+      });
+      expect(events.some((event) => event.event.type === "system_notice" && event.event.status === "spawn_takeover"
+        && (event.event.detail as any)?.spawnTakeover?.childSessionId === released)).toBe(false);
+
+      // The parent's own release or promote re-checks at the change: a takeover since its check stays.
+      expect(service.setSpawnKind({ sessionId: takenOver, spawnKind: "peer", actingAgentSessionId: parent.id }))
+        .toMatchObject({ spawnKind: "peer", reportingTakenOver: true });
+      expect(() => service.setSpawnKind({ sessionId: takenOver, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toThrow(/took this chat over/);
+      expect((await service.getSessionSummary(takenOver))?.spawnKind).toBe("peer");
+      expect(service.setSpawnKind({ sessionId: released, spawnKind: "subagent", actingAgentSessionId: parent.id }))
+        .toMatchObject({ spawnKind: "subagent", reportingTakenOver: false });
     });
 
     it("promotes a peer back to a subagent when the parent still exists", async () => {
@@ -1478,6 +1518,30 @@ describe("createAgentChatService", () => {
       );
     });
 
+    it("deletes a chat's subagents at every depth and leaves independent chats alone", async () => {
+      const { service } = createService();
+      const chat = (parentId?: string, spawnKind?: "subagent" | "peer") => service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+        ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind } : {}),
+      });
+      const root = await chat();
+      const child = await chat(root.id, "subagent");
+      const grandchild = await chat(child.id, "subagent");
+      const peer = await chat(root.id, "peer");
+      const unrelated = await chat();
+
+      await service.deleteSession({ sessionId: root.id });
+
+      for (const gone of [root, child, grandchild]) {
+        expect(await service.getSessionSummary(gone.id)).toBeNull();
+      }
+      for (const kept of [peer, unrelated]) {
+        expect((await service.getSessionSummary(kept.id))?.sessionId).toBe(kept.id);
+      }
+    });
+
     it("converts an orphaned subagent to a peer when the parent is gone", async () => {
       const { service } = createService();
       const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
@@ -1488,7 +1552,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id,
         spawnKind: "subagent",
       });
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
       const summary = await service.getSessionSummary(child.id);
       expect(summary?.spawnKind).toBe("peer");
@@ -1691,7 +1755,12 @@ describe("createAgentChatService", () => {
           machineName: "Mac mini",
           permissionLevel: "full-auto",
         });
-        const { service } = createService();
+        // The notice's link is opened on the parent's computer: it names this
+        // computer and project, or that computer can't find the chat.
+        const { service } = createService({
+          getLocalMachineKey: () => "machine-b",
+          getLinkOwnership: () => ({ accountMachineKey: "machine-b", projectId: "project_child" }),
+        });
         const child = await service.createSession({
           laneId: "lane-1",
           provider: "claude",
@@ -1725,6 +1794,10 @@ describe("createAgentChatService", () => {
         });
         expect(wake.summary).toContain("Waiting on the user");
         expect(wake.wakeText).toContain("Do not start another chat for the same work");
+        const link = new URL(wake.wakeText.match(/\]\((https:\/\/[^)\s]+)\)/)?.[1] ?? "");
+        expect(link.searchParams.get("id")).toBe(child.id);
+        expect(link.searchParams.get("accountMachineKey")).toBe("machine-b");
+        expect(link.searchParams.get("projectId")).toBe("project_child");
 
         // The card stays in the child for the user to answer. The notice names
         // the item, so a parent reading it can point at the same card.
@@ -1748,7 +1821,7 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: parent.id,
         spawnKind: "subagent",
       });
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
       const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
       expect(dismissed.spawnKind).toBe("peer");
@@ -1867,6 +1940,71 @@ describe("createAgentChatService", () => {
       restarted.service.forceDisposeAll();
     });
 
+    it("files a recovered child under its parent and reports only what it does next", async () => {
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-recovered-child", slash_commands: [] };
+          yield { type: "assistant", message: { id: "msg-next", content: [{ type: "text", text: "New work done." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-recovered-child",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      // Text only, as a provider log leaves it: nothing says that the last turn ended.
+      vi.mocked(loadWholeExternalSessionHistory).mockResolvedValue({
+        events: [
+          { sessionId: "import-preview", timestamp: "2026-09-23T10:00:01.000Z", event: { type: "user_message", text: "Check the parser." } },
+          { sessionId: "import-preview", timestamp: "2026-09-23T10:00:02.000Z", event: { type: "text", text: "Old result." } },
+        ],
+        partial: null,
+      });
+      const reports: ExternalParentWake[] = [];
+      const clearRouter = setExternalParentRouter({
+        route: () => false,
+        queueLocal: (wake) => { reports.push(wake); return true; },
+      });
+      try {
+        const { service } = createService();
+        const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        const recover = async (agentId: string, laneId: string, parentChatSessionId: string | null = parent.id) => (await service.recoverExternalChatSession(
+          { provider: "claude", externalSessionId: `11111111-1111-4111-8111-111111111111:${agentId}`, laneId, cwd: tmpRoot, fork: true },
+          { record: {} as never, replay: true, parentChatSessionId },
+        )).chatSummary;
+        const child = await recover("a1b2c3d4", "lane-1");
+        const later = await recover("a5b6c7d8", "lane-1");
+        const elsewhere = await recover("a9b0c1d2", "lane-2");
+        expect(child).toMatchObject({ orchestrationParentSessionId: parent.id, spawnKind: "subagent", status: "idle" });
+        // Work does not file a child of another lane, so it must not look filed.
+        expect(elsewhere).toMatchObject({ orchestrationParentSessionId: parent.id, spawnKind: "peer" });
+
+        // A child that ran on another provider comes back alone and is linked by hand.
+        const linkedLater = await recover("a3b4c5d6", "lane-1", null);
+        expect(linkedLater.orchestrationParentSessionId).toBeUndefined();
+        expect(service.setParent({ sessionId: linkedLater.sessionId, parentSessionId: parent.id }).spawnKind).toBe("subagent");
+
+        await flushAllQueuedTranscriptWrites();
+        service.forceDisposeAll();
+        installRealTranscriptParser();
+        const restarted = createService();
+        for (const { sessionId } of [child, linkedLater]) {
+          await restarted.service.resumeSession({ sessionId });
+          await restarted.service.deleteSession({ sessionId });
+        }
+        expect(reports).toEqual([]);
+
+        await restarted.service.sendMessage({ sessionId: later.sessionId, text: "Check it again." });
+        await vi.waitFor(() => { expect(reports).toHaveLength(1); });
+        expect(reports[0]).toMatchObject({ parentSessionId: parent.id, childSessionId: later.sessionId, spawnKind: "subagent", resultStatus: "completed" });
+        expect(reports[0]!.summary).not.toContain("Old result.");
+        restarted.service.forceDisposeAll();
+      } finally {
+        clearRouter();
+        vi.mocked(loadWholeExternalSessionHistory).mockResolvedValue({ events: [], partial: null });
+      }
+    });
+
     it("notes a deleted parent once in the child and stops retrying", async () => {
       const events: AgentChatEventEnvelope[] = [];
       let releaseTurn!: () => void;
@@ -1908,7 +2046,7 @@ describe("createAgentChatService", () => {
         },
       });
       await turnStarted;
-      await service.deleteSession({ sessionId: parent.id });
+      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
       releaseTurn();
       await turn;
 

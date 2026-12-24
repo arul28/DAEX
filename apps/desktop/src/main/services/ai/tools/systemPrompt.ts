@@ -1,6 +1,27 @@
 import { buildAdeCliAgentGuidance } from "../../../../shared/adeCliGuidance";
+import { parseCodeHostRemote, type CodeHostKind } from "../../../../shared/codeHost";
 import { describeAdeCloudComputer, laneWriteScopeSentence } from "../../adeCloud/cloudComputerRules";
+import { checkoutConfigRulesOutOrigin, readGitOriginUrl } from "../../projects/recentProjectSummary";
+import { resolveGitMetadataDirectory } from "../../projects/worktreeParent";
 import { adePromptAgentSkillRoots } from "../../skills/agentSkillRuntimeService";
+
+/**
+ * Resolve the active project's code host kind from `.git/config` when `cwd` is a
+ * real Git checkout on disk. `"local"` only when the config files rule an origin
+ * out; undefined when they cannot tell (an included or per-worktree config, an
+ * address it cannot place) and for non-git paths. Runs as a chat starts: never starts git.
+ */
+export function resolveCodeHostKindForCwd(cwd: string | null | undefined): CodeHostKind | undefined {
+  if (!cwd) return undefined;
+  try {
+    if (!resolveGitMetadataDirectory(cwd)) return undefined;
+    const origin = readGitOriginUrl(cwd);
+    if (origin) return parseCodeHostRemote(origin)?.kind;
+    return checkoutConfigRulesOutOrigin(cwd) ? "local" : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The opening of every coding-agent system prompt ADE builds. Session import
@@ -41,7 +62,7 @@ export type AdeRuntimeKind =
  * MCP-server lines live in the shared `## ADE` block, which every one of these
  * prompts carries.
  */
-const adeScheduledWorkGuidance = "**Scheduled work:** to wake yourself later, run `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. Details: **daex-cli-control-plane**.";
+const adeScheduledWorkGuidance = "**Waking this chat:** for a merge use `daex prs watch 12,13 --on merge --base main` (both), for GitHub, Linear or a private callback use `daex chat wait-event <event>` (see `daex chat events-list`). End the turn after arming. For a time, run `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. Details: **daex-cli-control-plane**.";
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
 
@@ -187,6 +208,8 @@ export function buildCodingAgentSystemPrompt(args: {
   nativeSkillListing?: boolean;
   /** The caller appends the computer-use directive to this same prompt. */
   computerUseDirectiveIncluded?: boolean;
+  /** Project code host kind (when omitted, inferred from `.git/config` when `cwd` is a real repo). */
+  codeHostKind?: CodeHostKind;
 }): string {
   const mode = args.mode ?? "coding";
   const permissionMode = args.permissionMode ?? "edit";
@@ -290,6 +313,7 @@ export function buildCodingAgentSystemPrompt(args: {
       // The runtime block already names the subagent route.
       subagentRouteStated: Boolean(runtime),
       computerUseDirectiveIncluded: args.computerUseDirectiveIncluded === true,
+      codeHostKind: args.codeHostKind ?? resolveCodeHostKindForCwd(args.cwd),
     }),
     // The activity line belongs with the Work row line that ends the block above.
     ...(args.sessionActivityGuidance ? [args.sessionActivityGuidance] : []),

@@ -3,9 +3,10 @@ import { MARKETING_CTA_POSITIONS, type MarketingCtaPosition } from "../../lib/ma
 import { OpenSourceLink } from "./Community";
 import { cn } from "../../lib/cn";
 import { reducedMotion } from "../../lib/scrollFrame";
+import { useAdVisitor } from "../../lib/adVisitor";
 import { Container } from "./Section";
 import { Reveal } from "./Reveal";
-import { CloudSignupButton, DownloadButton, OpenWebButton } from "./ctas";
+import { AdVisitorCtas, CloudSignupButton, DownloadButton, OpenWebButton } from "./ctas";
 
 /** The close: the offer once more, on the dusk mist, under a violet glow that follows the pointer. */
 /**
@@ -15,6 +16,7 @@ import { CloudSignupButton, DownloadButton, OpenWebButton } from "./ctas";
  */
 export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title = ["Free on your machines.", "Free in the cloud."], crew }: { position?: MarketingCtaPosition; title?: [string, string]; crew?: boolean }) {
   const ref = useRef<HTMLElement>(null);
+  const adVisitor = useAdVisitor();
   useEffect(() => {
     const node = ref.current;
     if (!node || reducedMotion() || !window.matchMedia("(pointer: fine)").matches) return;
@@ -80,12 +82,20 @@ export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title 
           </h2>
           {/* Phones: the pair stacks at one width, as in the hero. */}
           <div className="dx-glide mt-8 flex w-full max-w-[380px] flex-col gap-3 sm:w-auto sm:max-w-none sm:flex-row sm:justify-center">
-            <DownloadButton position={position} className="max-sm:w-full" />
-            <OpenWebButton position={position} tone="glass" className="dx-glass-strong max-sm:w-full" />
+            {adVisitor ? (
+              <AdVisitorCtas position={position} className="max-sm:w-full" />
+            ) : (
+              <>
+                <DownloadButton position={position} className="max-sm:w-full" />
+                <OpenWebButton position={position} tone="glass" className="dx-glass-strong max-sm:w-full" />
+              </>
+            )}
           </div>
-          <div className="mt-5 text-[16px]">
-            <CloudSignupButton position={position} tone="link" label="Get a free cloud computer" className="min-h-[44px] text-[color:var(--dx-lilac)] hover:text-white" />
-          </div>
+          {!adVisitor && (
+            <div className="mt-5 text-[16px]">
+              <CloudSignupButton position={position} tone="link" label="Get a free cloud computer" className="min-h-[44px] text-[color:var(--dx-lilac)] hover:text-white" />
+            </div>
+          )}
           <OpenSourceLink />
         </Reveal>
       </Container>

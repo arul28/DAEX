@@ -2,6 +2,7 @@ import type { createAgentChatService } from "../chat/agentChatService";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { captureError } from "../../../shared/sentry/capture";
 import type { CloudPhoneService } from "../adeCloud/cloudPhoneService";
+import type { DevicePickService } from "../devicePicks/devicePickService";
 
 // The Brain registers cross-project chat lookup and tracks phone ownership
 // before the first action. Keep those hooks independent of the action graph.
@@ -11,6 +12,8 @@ export type CloudCardChatTarget = {
   projectRoot?: string | null;
   projectScoutId?: string | null;
   projectId?: string | null;
+  /** The device picks of the project that holds the chat. */
+  devicePicks?: (() => DevicePickService) | null;
 };
 
 /**

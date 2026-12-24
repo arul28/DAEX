@@ -1,6 +1,6 @@
 import React from "react";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
-import { ArrowsClockwise, ArrowsLeftRight, ChatCircle, FolderPlus, Plus, Robot, SignOut, Terminal, TerminalWindow, X } from "@phosphor-icons/react";
+import { ArrowsClockwise, ArrowsLeftRight, ChatCircle, ClockCountdown, FolderPlus, Plus, Robot, SignOut, Terminal, TerminalWindow, X } from "@phosphor-icons/react";
 import type { LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
 import { laneShareGuestCliTyping, laneShareMayMove, type LaneShareGuestState } from "../../../../shared/laneShareRights";
 import { parseCodedErrorMessage } from "../../../../shared/codedError";
@@ -12,8 +12,10 @@ import { confirmDialog } from "../../ui/dialog";
 import { showToast } from "../../app/toast/toastStore";
 import { CloneLocallyDialog, type CloneLocallyTarget } from "../../projects/CloneLocallyDialog";
 import { openProjectCopy } from "../../projects/AddProjectForm";
-import { formatLaneShareEnd } from "../laneShareModel";
-import { LaneShareMeta, LaneShareState } from "../laneShareUi";
+import { formatLaneShareEnd, laneShareRightsPreset } from "../laneShareModel";
+import { LaneShareState } from "../laneShareUi";
+import { LaneShareAvatar, laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
+import { LaneShareRoleChip } from "../laneShareRoleSeg";
 import { laneShareGuestStatusLabel, type LaneShareGuestConnection, type LaneShareGuestConnectionState, type LaneShareGuestSession } from "./laneShareGuestConnection";
 import {
   clearLaneShareGuestNotice,
@@ -162,11 +164,11 @@ function GuestTerminal({
   };
   const live = canType && connected && exited === undefined;
   const modelLabel = laneShareGuestModelLabel(session.modelId, guestState);
-  const facts = [modelLabel, session.permissionMode ? `Mode: ${session.permissionMode}` : null].filter(Boolean).join(" · ");
+  const facts = [modelLabel, session.permissionMode ? `${session.permissionMode} mode` : null].filter(Boolean).join(", ");
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="lane-share-guest-terminal">
       <pre ref={ref} className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-[11.5px] leading-[1.45] text-fg/85">
-        {text || (connected ? "Waiting for output…" : "Waiting for the owner's computer…")}
+        {text || (connected ? "Waiting for output…" : "Waiting for host…")}
       </pre>
       <div className="flex shrink-0 flex-col gap-1.5 border-t border-fg/[0.06] px-4 py-2 text-[11.5px] text-fg/50">
         {refusal ? (
@@ -178,7 +180,7 @@ function GuestTerminal({
               className="kit-input kit-num min-w-0 flex-1" data-size="sm"
               value={line}
               disabled={typing}
-              placeholder="Type a line for the CLI"
+              placeholder="Send a line to the CLI"
               aria-label="A line for the CLI"
               onChange={(event) => setLine(event.target.value)}
               onKeyDown={(event) => {
@@ -196,7 +198,7 @@ function GuestTerminal({
         {live && commandChar ? <span className="text-[var(--color-warning)]">{LANE_SHARE_PLAIN_TEXT_ONLY_MESSAGE}</span> : null}
         <span>
           {exited !== undefined ? `Exited${exited != null ? ` (${exited})` : ""}. ` : ""}
-          {live ? "Each line counts as one message." : typingUnavailableNote ?? "Read only: you can watch this session, not type in it."}
+          {live ? "Each line counts as one message." : typingUnavailableNote ?? "Read-only session."}
           {facts ? ` ${facts}` : ""}
         </span>
       </div>
@@ -293,7 +295,7 @@ function GuestStartPanel({
     <div className="kit-panel flex max-w-[640px] flex-col gap-2 p-3" data-testid={`lane-share-guest-start-${kind}`}>
       <span className="text-[12.5px] font-medium text-fg/85">{kind === "chat" ? "New chat" : "New CLI session"}</span>
       {models.length === 0 ? (
-        <span className="text-[12px] text-fg/55">The owner has not allowed a model that can start this here.</span>
+        <span className="text-[12px] text-fg/55">No allowed model available to start this session.</span>
       ) : (
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           {select("Model", modelId, models, setModelId)}
@@ -305,7 +307,7 @@ function GuestStartPanel({
         <input
           className="kit-input min-w-0" data-size="sm"
           value={firstLine}
-          placeholder="First line for the CLI (optional, counts as one message)"
+          placeholder="Initial prompt (optional, counts as 1 message)"
           aria-label="First line for the CLI"
           onChange={(event) => setFirstLine(event.target.value)}
         />
@@ -368,7 +370,7 @@ export function LaneShareGuestView({
   const leave = async () => {
     const ok = await confirmDialog({
       title: "Leave this lane?",
-      message: "You lose access to this lane. The owner can invite you again.",
+      message: "You'll lose access until the owner invites you again.",
       confirmLabel: "Leave",
       destructive: true,
     });
@@ -384,13 +386,15 @@ export function LaneShareGuestView({
 
   const stopped = connectionState?.kind === "stopped" ? connectionState : null;
   const rights = guestState?.rights ?? null;
+  const guestRole = laneShareRoleOf(rights ? laneShareRightsPreset(rights) : entry.preset);
+  const messagesLeft = guestState ? laneShareMessagesLeftText(guestState) : null;
   const paused = guestState?.state === "paused";
   const canStartChat = Boolean(rights?.run.startChats) && connected && !paused;
   const canStartCli = Boolean(rights?.run.startCliSessions) && connected && !paused;
   // The host's capability, not the viewer's OS. The note names neither the OS nor the machine ("Hide my machines").
   const cliTypingAvailable = laneShareGuestCliTyping(guestState).available;
   const canTypeCli = Boolean(rights?.run.typeInCliSessions) && cliTypingAvailable && !paused;
-  const typingUnavailableNote = cliTypingAvailable ? null : `Typing into a CLI is not available on this computer of ${ownerLabel}.`;
+  const typingUnavailableNote = cliTypingAvailable ? null : "CLI input isn't supported on the host computer.";
   const waiting = connectionState?.kind === "retrying" || connectionState?.kind === "host_offline" ? connectionState : null;
   // Moving a chat to the owner needs Collaborate (send and start chats); the host checks it again.
   const canMoveOut = laneShareMayMove(rights) && connected && !paused;
@@ -409,21 +413,25 @@ export function LaneShareGuestView({
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col" data-testid="lane-share-guest-view">
-      <div className="flex min-w-0 shrink-0 items-center gap-2 border-b border-fg/[0.06] px-4 py-2">
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className="min-w-0 truncate text-[13px] font-medium text-fg/90" title={laneName ?? undefined}>
-            {laneName ?? "Shared lane"}
-            {selected ? <span className="text-fg/50"> / {selected.title}</span> : null}
-          </span>
-          <LaneShareMeta
-            parts={[
-              `Shared by ${ownerLabel}`,
-              entry.projectLabel,
-              machineName ? `on ${machineName}` : null,
-              entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null,
-              guestState ? laneShareMessagesLeftText(guestState) : null,
-            ]}
-          />
+      <div className="ade-ls-guest-bar">
+        <div className="ade-ls-guest-who">
+          <LaneShareAvatar person={{ name: ownerLabel, seed: (entry.giverLabel ?? ownerLabel).toLowerCase() }} size={28} />
+          <div className="ade-ls-guest-text">
+            <span className="ade-ls-guest-title" title={laneName ?? undefined}>
+              {laneName ?? "Shared lane"}
+              {selected ? <span className="ade-ls-guest-title-session"> / {selected.title}</span> : null}
+            </span>
+            <span className="ade-ls-guest-line">
+              <LaneShareRoleChip role={guestRole} label={laneShareRoleLabel(guestRole)} />
+              <span>
+                From <strong>{ownerLabel}</strong>
+                {entry.projectLabel ? ` in ${entry.projectLabel}` : null}
+                {machineName ? ` on ${machineName}` : null}
+              </span>
+              {entry.endsAt != null ? <span className="inline-flex items-center gap-1"><ClockCountdown size={11} aria-hidden />{formatLaneShareEnd(entry.endsAt)}</span> : null}
+              {messagesLeft ? <span className="tabular-nums">{messagesLeft}</span> : null}
+            </span>
+          </div>
         </div>
         <LaneShareState label={label.text} tone={label.tone} />
         {stopped ? null : <LaneShareAskForMore entry={entry} rights={rights} ownerLabel={ownerLabel} />}
@@ -435,11 +443,11 @@ export function LaneShareGuestView({
             type="button"
             className="kit-btn kit-btn-ghost"
             data-size="sm"
-            title="Clone the repository of this lane to one of your computers. The share works without it."
+            title="Clone this repository locally. Sharing works without it."
             onClick={openAddProject}
           >
             <FolderPlus size={13} />
-            Clone this project
+            Clone repo
           </button>
         ) : null}
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => { void leave(); }}>
@@ -479,7 +487,7 @@ export function LaneShareGuestView({
           {waiting.kind === "host_offline" ? <LaneShareGuestWake grantId={grantId} ownerLabel={ownerLabel} /> : null}
           <button type="button" className="kit-btn" data-size="sm" onClick={() => laneShareGuestConnection(grantId)?.reconnect()}>
             <ArrowsClockwise size={13} />
-            Try now
+            Retry
           </button>
         </div>
       ) : null}
@@ -512,8 +520,8 @@ export function LaneShareGuestView({
         ) : (
           <div className="h-full overflow-y-auto px-4 py-3">
             {stopped ? null : <div className="mb-3 max-w-[640px] empty:hidden"><LaneShareGuestWelcome entry={entry} rights={rights} ownerLabel={ownerLabel} laneName={laneName ?? "this lane"} /></div>}
-            {connected && sessions.length === 0 ? <div className="text-[12px] text-fg/55">Nothing you can see on this lane yet.</div> : null}
-            {!connected && !stopped && !waiting ? <div className="text-[12px] text-fg/50">Waiting for the owner's computer…</div> : null}
+            {connected && sessions.length === 0 ? <div className="text-[12px] text-fg/55">No sessions in this lane yet.</div> : null}
+            {!connected && !stopped && !waiting ? <div className="text-[12px] text-fg/50">Connecting to host…</div> : null}
             {moveCard ? <div className="mb-3 max-w-[640px] empty:hidden">{moveCard}</div> : null}
             {(canStartChat || canStartCli) && !starting ? (
               <div className="mb-2 flex items-center gap-2">
@@ -532,7 +540,7 @@ export function LaneShareGuestView({
                 {canMoveOut && !movingOut ? (
                   <button type="button" className="kit-btn" data-size="sm" onClick={() => setMovingOut(true)}>
                     <ArrowsLeftRight size={13} />
-                    Move a chat to {ownerLabel}'s computer
+                    Move chat to {ownerLabel}
                   </button>
                 ) : null}
               </div>
@@ -567,7 +575,7 @@ export function LaneShareGuestView({
                   <span className="shrink-0 text-fg/55">{laneShareGuestSessionIcon(session.kind)}</span>
                   <span className="min-w-0 flex-1 truncate" title={session.title}>{session.title}</span>
                   <span className="shrink-0 text-[11px] text-fg/45">
-                    {session.kind === "shell" || (session.kind === "cli" && !canTypeCli) ? "Read only" : laneShareGuestStatusLabel(session)}
+                    {session.kind === "shell" || (session.kind === "cli" && !canTypeCli) ? "Read-only" : laneShareGuestStatusLabel(session)}
                   </span>
                 </button>
               ))}

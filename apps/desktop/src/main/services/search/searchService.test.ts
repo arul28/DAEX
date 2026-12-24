@@ -5,6 +5,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalSessionSummary } from "../../../shared/types/sessions";
 import { createSearchService, type SearchService } from "./searchService";
+import { openSearchIndexDb, openSearchIndexDbReadOnly } from "./searchIndexDb";
 import { parseSearchQuery } from "./searchQueryParser";
 import {
   RANK_TIER_BODY,
@@ -112,6 +113,51 @@ describe("searchService", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    ["ddlHash", "stale-ddl-hash"],
+    ["schemaVersion", "5"], // Indexed private subagent messages alongside the parent.
+  ])("rejects a stale %s for read-only search and rebuilds it on write", async (key, value) => {
+    const cacheDir = path.join(root, "cache");
+    const first = openSearchIndexDb(cacheDir);
+    first.db.prepare(
+      "INSERT INTO sources (source_id, kind, cursor, doc_seq) VALUES ('src:1', 'chat', 1, 1)",
+    ).run();
+    first.db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(value, key);
+    first.close();
+
+    expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+
+    // Windows can deny deletion while SQLite can still write the file.
+    // The failed upgrade must leave it incompatible for every reader.
+    const remove = fs.rmSync;
+    const lock = vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
+      if (file === first.path) throw Object.assign(new Error("locked"), { code: "EBUSY" });
+      remove(file, options);
+    });
+    try {
+      expect(() => openSearchIndexDb(cacheDir)).toThrow(expect.objectContaining({ code: "EBUSY" }));
+      service.rebuildIndex();
+      await service.processPendingNow();
+      expect(openSearchIndexDbReadOnly(cacheDir)).toEqual({ status: "unusable" });
+    } finally {
+      lock.mockRestore();
+    }
+
+    // Retry on the same queue. A writable reopen here could hide a failed rebuild.
+    service.rebuildIndex();
+    await service.processPendingNow();
+    const recovered = openSearchIndexDbReadOnly(cacheDir);
+    expect(recovered.status).toBe("open");
+    if (recovered.status === "open") {
+      try {
+        const row = recovered.index.db.prepare("SELECT count(*) as count FROM sources").get() as { count: number };
+        expect(row.count).toBe(0);
+      } finally {
+        recovered.index.close();
+      }
+    }
+  });
+
   it("indexes appended chat messages and finds them immediately after processing", async () => {
     const session = makeSession({ id: "chat-1", title: "Fix login flow" });
     sessions.push(session);
@@ -120,9 +166,15 @@ describe("searchService", () => {
       { type: "user_message", text: "please investigate the flaky retry logic" },
       "2026-07-05T10:00:00.000Z"
     );
+    fs.appendFileSync(path.join(root, "transcripts", "chat", "chat-1.jsonl"), JSON.stringify({
+      sessionId: "chat-1", timestamp: "2026-07-05T10:00:01.000Z",
+      provenance: { targetKind: "codex_subagent" },
+      event: { type: "text", text: "private child message" },
+    }) + "\n");
     service.notifyChatEvent("chat-1");
     await service.processPendingNow();
 
+    expect((await service.query({ query: "private child" })).results).toEqual([]);
     const result = await service.query({ query: "flaky retry" });
     expect(result.results.length).toBeGreaterThan(0);
     const hit = result.results.find((item) => item.kind === "chat" && item.id.includes(":0"));

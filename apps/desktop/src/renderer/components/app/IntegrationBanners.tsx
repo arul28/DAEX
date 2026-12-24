@@ -498,6 +498,23 @@ export function IntegrationBanners({
     // family can never be silenced without its replacement being shown.
     const githubSuppressed = currentProjectRoot != null && outage != null;
 
+    const hasWorkingLocalWrite = Boolean(githubStatus?.connected && githubStatusHasWriteCredential(githubStatus));
+    // Never show "GitHub isn't connected" on local-only or non-GitHub projects (unless local credential store is unreadable).
+    const projectHasGithubOrigin = Boolean(githubStatus?.repo);
+    const willShowGithubCli =
+      (!githubSuppressed || githubStatus?.credentialStoreUnreadable === true)
+      && Boolean(currentProjectRoot)
+      && githubStatus != null
+      && !hasWorkingLocalWrite
+      && (projectHasGithubOrigin || githubStatus.credentialStoreUnreadable === true)
+      // Offline: "could not reach GitHub" is the offline banner's to say. An
+      // unreadable credential store is a local repair, so it still shows.
+      && !(offline && githubStatus.authFailure?.kind === "network" && githubStatus.credentialStoreUnreadable !== true);
+    // Optional App setup reminders stay silent while local status is still loading,
+    // when local CLI/PAT read+write already works, or when the unified GitHub
+    // setup/CLI banner below is already showing (never stack two GitHub banners).
+    const suppressOptionalAppSetup = githubStatus == null || hasWorkingLocalWrite || willShowGithubCli;
+
     // 1) GitHub App real-time block (NEW). Only once a real read has landed FOR
     // the current project (loadedScope === appStatusScope), so an unloaded/
     // absent API never masquerades as "not authorized" and a project switch
@@ -521,7 +538,9 @@ export function IntegrationBanners({
       const account = effectiveAccountState;
       const repo = deriveGithubRepoConnectionState(appInstall, account);
       const block = deriveGithubRealtimeBlock(account, repo);
-      if (block?.kind === "account") {
+      const isActionableRepoIssue =
+        block?.kind === "repo" && (block.repo === "webhook_off" || block.repo === "access_pending");
+      if (block?.kind === "account" && (block.account === "needs_reauth" || !suppressOptionalAppSetup)) {
         const copy = githubAccountIssueCopy(block.account);
         list.push({
           id: "github-app-account",
@@ -539,7 +558,7 @@ export function IntegrationBanners({
           // Repository setup snoozes and credential alarms are separated below.
           dismiss: { key: "github-app-account", fingerprint: block.account },
         });
-      } else if (block?.kind === "repo") {
+      } else if (block?.kind === "repo" && (isActionableRepoIssue || !suppressOptionalAppSetup)) {
         const repoLabel = appInstall?.repo ? `${appInstall.repo.owner}/${appInstall.repo.name}` : null;
         const copy = githubRepoIssueCopy(block.repo, repoLabel);
         const actions: NoticeAction[] = [];
@@ -579,34 +598,28 @@ export function IntegrationBanners({
     }
 
     let githubCliShown = false;
-    // 2) gh CLI / PAT not connected (MIGRATED). A DISTINCT concern from the App
-    // block: this is the token ADE uses for git & PR operations, not webhooks.
+    // 2) Unified GitHub setup / CLI credential banner.
     // An unreadable credential store pierces the outage suppression: it is a
     // local, repairable fact that outlives any GitHub incident, and this banner
     // is the discovery surface for the Repair path — an outage must not hide
     // the one thing the user can actually fix.
-    if (
-      (!githubSuppressed || githubStatus?.credentialStoreUnreadable === true)
-      && currentProjectRoot
-      && githubStatus
-      && (!githubStatus.connected || !githubStatusHasWriteCredential(githubStatus))
-      // Offline: "could not reach GitHub" is the offline banner's to say. An
-      // unreadable credential store is a local repair, so it still shows.
-      && !(offline && githubStatus.authFailure?.kind === "network" && githubStatus.credentialStoreUnreadable !== true)
-    ) {
+    if (willShowGithubCli && githubStatus) {
       githubCliShown = true;
       const described = describeGithubCliBanner(githubStatus, githubCliOnly);
-      // ADE Web can't run `gh auth login` on the project's computer: the account's GitHub sign-in reaches it.
-      const cli = !githubCliOnly && isWebClientMode() && described.subState === "no-token"
+      // When neither the GitHub App nor local CLI/PAT is connected, show one
+      // unified GitHub setup notice instead of stacking App + CLI banners.
+      const cli = !githubCliOnly && described.subState === "no-token"
         ? {
           ...described,
           title: "GitHub isn't connected",
-          detail: `Connect GitHub to your ${BRAND.NAME} account so ${BRAND.NAME} can push and open pull requests from this project.`,
+          detail: isWebClientMode()
+            ? `Connect GitHub to your ${BRAND.NAME} account so ${BRAND.NAME} can push and open pull requests from this project.`
+            : `Connect ${BRAND.NAME} for GitHub, GitHub CLI (gh auth login), or a personal access token to sync pull requests and push changes.`,
         }
         : described;
       list.push({
         id: "github-cli",
-        tone: "warning",
+        tone: described.subState === "no-token" ? "info" : "warning",
         icon: GITHUB_ICON,
         title: cli.title,
         detail: cli.detail,
@@ -812,12 +825,14 @@ export function IntegrationBanners({
         model,
         options: {
           placement: "docked",
-          priority: model.id === "github-outage" || model.id === "this-computer-offline"
-            ? APP_BANNER_PRIORITY.outage
-            : APP_BANNER_PRIORITY.integration + index / 100,
+          priority: model.id === "github-cli" && githubStatus?.credentialStoreUnreadable === true
+            ? APP_BANNER_PRIORITY.app
+            : model.id === "github-outage" || model.id === "this-computer-offline"
+              ? APP_BANNER_PRIORITY.outage
+              : APP_BANNER_PRIORITY.integration + index / 100,
         },
       })),
-    [models],
+    [githubStatus?.credentialStoreUnreadable, models],
   );
   useAppBanners(registrations);
 

@@ -43,6 +43,10 @@ function runningVersion(): string {
   return typeof version === "string" && version.trim() ? version.trim() : UNKNOWN_VERSION;
 }
 
+export function skipBootSplash(): boolean {
+  return typeof window !== "undefined" && (window.__adeBrowserMock === true || document.visibilityState === "hidden");
+}
+
 function readRevealOwed(): boolean {
   try {
     return window.localStorage.getItem(REVEALED_VERSION_KEY) !== runningVersion();
@@ -178,15 +182,18 @@ export function BootSplashReveal({
  */
 export function useBootSplashHold(booting: boolean): boolean {
   const [, rerender] = useReducer((n: number) => n + 1, 0);
-  const remaining = holdRemainingMs();
+  const remaining = skipBootSplash() ? 0 : holdRemainingMs();
   const held = remaining > 0;
 
   useEffect(() => {
+    if (!booting && !held) return;
     listeners.add(rerender);
+    document.addEventListener("visibilitychange", rerender);
     return () => {
+      document.removeEventListener("visibilitychange", rerender);
       listeners.delete(rerender);
     };
-  }, []);
+  }, [booting, held]);
 
   useEffect(() => {
     if (!held) return;

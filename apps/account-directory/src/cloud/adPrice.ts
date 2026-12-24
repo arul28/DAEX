@@ -245,7 +245,7 @@ const reaches = (mode: string, tester: boolean): boolean => mode === "all" || (m
  * counts as seen, so an older app on Free keeps its ads. Where the proof came
  * from was checked when it came.
  */
-export const adsOnOf = (consent: Pick<ConsentRow, "consent" | "notice_seen_at"> | null, account: Pick<AccountRow, "plan" | "paid_plan">): boolean =>
+export const adsOnOf = (consent: Pick<ConsentRow, "consent" | "notice_seen_at"> | null, account: Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">): boolean =>
   consent?.consent === "granted" && (consent.notice_seen_at != null || shownPlanIdOf(account) === "free");
 
 /**

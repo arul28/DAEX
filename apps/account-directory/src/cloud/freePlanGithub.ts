@@ -1,6 +1,6 @@
 import { readGithubUser, readPublicGithubUser, type GithubUser, type PublicGithubUserFailure } from "../githubApp/oauth";
 import { githubAppRuntime, serveToken, type GithubAppEnv } from "../githubApp/grants";
-import { captureCloudFreePlan, type CloudFreePlanStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudFreePlan, captureCloudSafety, type CloudFreePlanStep, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
   cloudFreeGithubSentence,
@@ -11,7 +11,8 @@ import {
 } from "./contract";
 import { lookupClerkUser, type ClerkGithubAccount } from "./email";
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
-import { sendOwnerAlert } from "./blocks";
+import { readCloudSettings } from "./settings";
+import { isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { PAID_RULES_SQL, accountRules, isProduction, loadAccount, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
 
 /**
@@ -86,7 +87,7 @@ function ageRetryWaitMs(failures: number): number {
 export type FreeGithubHold = "no_github" | "github_too_new" | "github_used" | "github_checking";
 const HOLDS = new Set<string>(["no_github", "github_too_new", "github_used", "github_checking"]);
 
-const FREE_RULES_SQL = `not ${PAID_RULES_SQL}`;
+const freeRulesSql = () => `not ${PAID_RULES_SQL}`;
 
 type Ctx = { now: number; waitUntil: CloudWaitUntil };
 
@@ -163,7 +164,7 @@ async function hasClaim(env: CloudEnv, userId: string): Promise<boolean> {
  * as `github_checking` (its first free hours wait until the check works).
  */
 async function holdUnsettled(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
-  if (account.free_github_exempt === 1 || account.free_github_hold != null) return false;
+  if (account.free_github_exempt === 1 || account.unverified_admitted_at != null || account.free_github_hold != null) return false;
   if (await hasClaim(env, account.user_id)) return false;
   return applyHold(env, account, "github_checking", ctx);
 }
@@ -423,12 +424,12 @@ async function applyHold(env: CloudEnv, account: AccountRow, next: FreeGithubHol
   if ((account.free_github_hold ?? null) === next) return false;
   const result = next
     ? await env.DB.prepare(`
-      update cloud_accounts set free_github_hold = ?, included_milli = case when ${FREE_RULES_SQL} then 0 else included_milli end, updated_at = ?
+      update cloud_accounts set free_github_hold = ?, included_milli = case when ${freeRulesSql()} then 0 else included_milli end, updated_at = ?
       where user_id = ? and free_github_hold is not ?
     `).bind(next, now, account.user_id, next).run()
     : await env.DB.prepare(`
       update cloud_accounts set free_github_hold = null,
-        included_milli = case when ${FREE_RULES_SQL} and free_refused_at is null then ? else included_milli end,
+        included_milli = case when ${freeRulesSql()} and free_refused_at is null then ? else included_milli end,
         warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
       where user_id = ? and free_github_hold is not null
     `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id).run();
@@ -498,11 +499,58 @@ async function handleBlockedGithub(
   return changed;
 }
 
+/** On the free plan with neither a card nor the owner's exemption: only a GitHub claim verifies it. */
+const verifiedByClaimOnly = (account: AccountRow): boolean =>
+  accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0;
+
+export async function isUnverifiedFreeAccount(env: CloudEnv, account: AccountRow): Promise<boolean> {
+  return verifiedByClaimOnly(account) && !await hasClaim(env, account.user_id);
+}
+
+/**
+ * {@link isUnverifiedFreeAccount} for a job that asks it of many accounts: the claims of all of them are read
+ * once, when the first account needs one. The account row still comes with each question, as a period roll changes it.
+ */
+export function unverifiedFreeAccountCheck(env: CloudEnv, userIds: readonly string[]): (account: AccountRow) => Promise<boolean> {
+  let claims: Promise<Set<string>> | null = null;
+  const readClaims = async (): Promise<Set<string>> => {
+    const rows = await env.DB.prepare("select user_id from cloud_free_github_claims where user_id in (select value from json_each(?))")
+      .bind(JSON.stringify(userIds)).all<{ user_id: string }>();
+    return new Set((rows.results ?? []).map((row) => row.user_id));
+  };
+  return async (account) => verifiedByClaimOnly(account) && !(await (claims ??= readClaims())).has(account.user_id);
+}
+
+async function withoutGithub(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
+  if (account.free_github_hold === "github_used") return false;
+  if (account.free_refused_at == null && (await readCloudSettings(env)).free_github_gate === "open"
+      && !await isCloudBlocked(env, account.user_id)) {
+    if (account.unverified_admitted_at == null) {
+      const admitted = await env.DB.prepare("update cloud_accounts set unverified_admitted_at = ? where user_id = ? and unverified_admitted_at is null")
+        .bind(ctx.now, account.user_id).run();
+      account.unverified_admitted_at = ctx.now;
+      if ((admitted.meta.changes ?? 0) === 1) {
+        captureCloudSafety(env, ctx.waitUntil, account.user_id, "free_github_gate_admitted", account.user_id, ctx.now);
+      }
+    }
+    return applyHold(env, account, null, ctx);
+  }
+  // Closing admission cannot zero a running computer's hours. New creates recheck the switch.
+  if (account.unverified_admitted_at != null && account.free_github_hold == null) return false;
+  return applyHold(env, account, "no_github", ctx);
+}
+
 async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
   // Paid accounts use no free hours: nothing to claim or hold. A hold left from the free plan stays until it is settled there.
   if (accountRules(account) !== "free") return false;
   const rules = await rulesOn(env);
   if (rules === "off") {
+    if (account.free_github_hold === "github_used") return false;
+    if ((await readCloudSettings(env)).free_github_gate === "open") {
+      const facts = await readFacts(env, account.user_id);
+      if (facts.blocked_github_id != null) return handleBlockedGithub(env, account, facts.blocked_github_id, ctx);
+      if (!facts.own && !facts.github_user_id) return withoutGithub(env, account, ctx);
+    }
     // Turned off (no GitHub App outside production): a hold from before gives its hours back.
     if (account.free_github_hold != null) return applyHold(env, account, null, ctx);
     return false;
@@ -531,12 +579,12 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
     if (facts.holder != null && facts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
     let createdAt: number | null | "disconnected" = facts.github_created_at;
     if (createdAt == null) createdAt = await fetchGithubAge(env, account.user_id, facts, ctx.now);
-    if (createdAt === "disconnected") return applyHold(env, account, "no_github", ctx);
+    if (createdAt === "disconnected") return withoutGithub(env, account, ctx);
     if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
     if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
     // A stored age outlives the connection: before the claim, the GitHub account must still be connected (not revoked or deleted).
     const live = await githubConnected(env, account.user_id, ctx.now);
-    if (live === "disconnected") return applyHold(env, account, "no_github", ctx);
+    if (live === "disconnected") return withoutGithub(env, account, ctx);
     if (live === "unknown") return applyHold(env, account, "github_checking", ctx);
     // Old enough (or unlocked by a card): claim. Lost a race to another account at the same moment: refused.
     if (!(await claimGithub(env, account, facts.github_user_id, ctx))) return applyHold(env, account, "github_used", ctx);
@@ -546,7 +594,7 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   // a verified `oauth_github` external account in Clerk still satisfies the free-plan identity rule.
   const clerk = await resolveClerkGithub(env, account, ctx.now, true);
   if (clerk.kind === "unavailable") return holdUnsettled(env, account, ctx);
-  if (clerk.kind === "none") return applyHold(env, account, "no_github", ctx);
+  if (clerk.kind === "none") return withoutGithub(env, account, ctx);
   const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
   if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
   if (idFacts.holder != null && idFacts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
@@ -587,7 +635,7 @@ export async function retryGithubChecks(env: CloudEnv, scheduledMs: number, wait
   const now = Date.now();
   const { results } = await env.DB.prepare(`
     select user_id from cloud_accounts
-    where free_github_hold = 'github_checking' and updated_at > ? and deleted_at is null and ${FREE_RULES_SQL}
+    where free_github_hold = 'github_checking' and updated_at > ? and deleted_at is null and ${freeRulesSql()}
     order by random() limit ?
   `).bind(now - CHECK_RETRY_WINDOW_MS, CHECK_RETRY_BATCH).all<{ user_id: string }>();
   let released = 0;
@@ -653,7 +701,7 @@ const cardOnFile = (account: Pick<AccountRow, "free_card_unlocked_at" | "stripe_
 /* ---- ADE Free Models (`freeModels.ts`) ---- */
 
 /** The account fields the ADE Free Models lock reads. */
-export type FreeModelsLockFields = Pick<AccountRow, "plan" | "stripe_status" | "free_github_hold" | "free_card_unlocked_at" | "stripe_subscription_id">;
+export type FreeModelsLockFields = Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "free_github_hold" | "free_card_unlocked_at" | "stripe_subscription_id">;
 
 /**
  * ADE Free Models follow the free plan's GitHub rule: the hold that keeps

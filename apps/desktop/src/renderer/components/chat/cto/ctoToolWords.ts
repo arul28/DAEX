@@ -10,18 +10,30 @@ import { toolResultRecord } from "../../../../shared/toolResultRecord";
  * chips) and the CTO page's "Now" line read the same words.
  */
 
+const DAEX_MCP_SINGLE_UNDERSCORE_RE = /^(?:mcp_)?(?:daex|ade)[-_](?:cto|apps)_(?!_)(.+)$/i;
+const ACP_TOOL_TITLE_SUFFIX_RE = /\s+\((?:(?:daex|ade)[-_](?:cto|apps)(?:\s+MCP(?:\s+Server)?)?|MCP(?:\s+Server)?)\)$/i;
+const MCP_TOOL_TITLE_PREFIX_RE = /^MCP\s+Tool\s+/i;
+
 /**
  * The bare tool name, whatever namespace the provider wrapped it in:
- * `mcp__ade__scheduleWork` (Claude), `ade.scheduleWork` / `ade_cto.scheduleWork`
- * (Codex and the ACP hosts), `ade/scheduleWork`, or plain `scheduleWork`.
+ * `mcp__daex-cto__scheduleWork` (Claude), `mcp_daex-cto_scheduleWork`
+ * (Antigravity / Droid), `daex-cto_scheduleWork` (OpenCode),
+ * `daex-cto:scheduleWork` (Copilot / Cursor), `daex_cto.scheduleWork` (Codex),
+ * `daex-cto/scheduleWork`, ACP title suffixes, or plain `scheduleWork`.
  */
 export function ctoToolBaseName(toolName: string | null | undefined, mcpTool?: string | null): string {
   const fromMcp = mcpTool?.trim();
   if (fromMcp) return fromMcp;
   const raw = (toolName ?? "").trim();
   if (!raw) return "";
-  const parts = raw.split(/__|[./:]/).filter(Boolean);
-  return parts[parts.length - 1] ?? raw;
+  const cleaned = raw
+    .replace(ACP_TOOL_TITLE_SUFFIX_RE, "")
+    .replace(MCP_TOOL_TITLE_PREFIX_RE, "")
+    .trim();
+  const singleUnderscore = DAEX_MCP_SINGLE_UNDERSCORE_RE.exec(cleaned);
+  if (singleUnderscore?.[1]) return singleUnderscore[1];
+  const parts = cleaned.split(/__|[./:]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cleaned;
 }
 
 function entryToolName(entry: ChatWorkLogEntry): string {
@@ -72,7 +84,16 @@ function providerFromModelId(modelId: unknown): string | null {
   return provider ? humanizeProvider(provider) : null;
 }
 
-export type CtoChipKind = "scheduled" | "cancelled" | "paused" | "resumed" | "tracking" | "done" | "started";
+export type CtoChipKind =
+  | "scheduled"
+  | "cancelled"
+  | "paused"
+  | "resumed"
+  | "waiting"
+  | "wait_stopped"
+  | "tracking"
+  | "done"
+  | "started";
 
 export type CtoToolChip = {
   /** The entry it came from; stable key for the row. */
@@ -88,6 +109,13 @@ export type CtoToolChip = {
   tooltip?: string | null;
   /** The call failed: the chip says it did not happen. */
   failed: boolean;
+  /**
+   * What the call was for, as keys. Two calls that share one were after the
+   * same thing, so a later one that worked recovers one that failed.
+   */
+  objectives: readonly string[];
+  /** `tracking` only: the chat a `trackWork` call linked. */
+  tracked?: CtoTrackedChatInfo;
   /**
    * `started` only: a chat `spawnChat` started on another machine or on ADE
    * Cloud. No subagent card lands here for it, so the call draws the
@@ -151,18 +179,16 @@ const CHIP_TOOL_NAMES: ReadonlySet<string> = new Set([
   "scheduleWork",
   "cancelScheduledWork",
   "setScheduledWorkPaused",
+  "waitForEvent",
+  "cancelEventWait",
   "trackWork",
   "finishWork",
   // Only a remote or ADE Cloud spawn (`ctoRemoteSpawnForEntry`) or a failed one draws.
   "spawnChat",
 ]);
 
-export function isCtoChipEntry(entry: ChatWorkLogEntry): boolean {
+function isCtoChipEntry(entry: ChatWorkLogEntry): boolean {
   return entry.entryKind === "tool" && CHIP_TOOL_NAMES.has(entryToolName(entry));
-}
-
-export function hasCtoChipEntries(entries: readonly ChatWorkLogEntry[]): boolean {
-  return entries.some(isCtoChipEntry);
 }
 
 /**
@@ -170,7 +196,7 @@ export function hasCtoChipEntries(entries: readonly ChatWorkLogEntry[]): boolean
  * chat's sessionId and the item's title/description; otherwise null (PR links,
  * unlinked items, running calls, or failed/declined calls stay separate chips).
  */
-export function ctoTrackedChatForEntry(entry: ChatWorkLogEntry): CtoTrackedChatInfo | null {
+function ctoTrackedChatForEntry(entry: ChatWorkLogEntry): CtoTrackedChatInfo | null {
   if (entry.entryKind !== "tool" || entryToolName(entry) !== "trackWork" || entry.status === "running") return null;
   if (isFailedToolEntry(entry)) return null;
   const result = toolResultRecord(entry.result);
@@ -189,7 +215,7 @@ export function ctoTrackedChatForEntry(entry: ChatWorkLogEntry): CtoTrackedChatI
   };
 }
 
-function rowTurnId(row: ChatTranscriptGroupedEnvelope): string | null {
+export function ctoRowTurnId(row: ChatTranscriptGroupedEnvelope): string | null {
   const event = row.event;
   if (event.type === "work_log_group") return event.turnId ?? event.entries[0]?.turnId ?? null;
   if (event.type === "subagent_card_grid") {
@@ -234,7 +260,7 @@ export function deriveCtoTurnTrackedSpawns(rows: readonly ChatTranscriptGroupedE
   };
 
   for (const row of rows) {
-    const tid = rowTurnId(row);
+    const tid = ctoRowTurnId(row);
     // Start a new turn bucket when an explicit turnId changes to a different turn.
     if (tid && currentTurnId && tid !== currentTurnId) {
       current = null;
@@ -262,15 +288,14 @@ export function deriveCtoTurnTrackedSpawns(rows: readonly ChatTranscriptGroupedE
       }
     } else if (event.type === "work_log_group") {
       for (const entry of event.entries) {
-        const spawn = ctoRemoteSpawnForEntry(entry);
-        if (spawn?.remote.sessionId) {
+        const chip = ctoChipForEntry(entry);
+        if (chip?.remote?.sessionId) {
           const bucket = ensureBucket();
-          bucket.startedIds.add(spawn.remote.sessionId);
+          bucket.startedIds.add(chip.remote.sessionId);
           bucket.spawnRowKeys.push(row.key);
         }
-        const info = ctoTrackedChatForEntry(entry);
-        if (info) {
-          ensureBucket().trackEntries.push({ rowKey: row.key, info });
+        if (chip?.tracked) {
+          ensureBucket().trackEntries.push({ rowKey: row.key, info: chip.tracked });
         }
       }
     } else if (event.type === "done") {
@@ -374,94 +399,212 @@ export function deriveCtoStallNudgeOutcomes(
   return outcomes;
 }
 
-/** True when a tool group has at least one finished state change to draw as a chip. */
-export function drawsCtoChips(
-  entries: readonly ChatWorkLogEntry[],
-  suppressedTrackedSessionIds?: ReadonlySet<string>,
-): boolean {
-  return hasCtoChipEntries(entries) && ctoChipsForEntries(entries, suppressedTrackedSessionIds).length > 0;
-}
-
-/** A tool group in the CTO thread that draws chips: it stays visible under the turn fold. */
-export function keepCtoChipRowsVisible(
-  row: ChatTranscriptGroupedEnvelope,
-  suppressedTrackedSessionIdsByRowKey?: ReadonlyMap<string, ReadonlySet<string>>,
-): boolean {
-  if (row.event.type !== "work_log_group") return false;
-  return drawsCtoChips(row.event.entries, suppressedTrackedSessionIdsByRowKey?.get(row.key));
-}
+const CHIP_VERB: Record<CtoChipKind, string> = {
+  scheduled: "Scheduled",
+  cancelled: "Cancelled",
+  paused: "Paused",
+  resumed: "Resumed",
+  waiting: "Waiting",
+  wait_stopped: "Stopped waiting",
+  tracking: "Tracking",
+  done: "Closed to-do",
+  started: "Started a new task",
+};
 
 const FAILED_VERB: Record<CtoChipKind, string> = {
   scheduled: "Couldn't schedule",
   cancelled: "Couldn't cancel",
   paused: "Couldn't pause",
   resumed: "Couldn't resume",
+  waiting: "Couldn't wait",
+  wait_stopped: "Couldn't stop waiting",
   tracking: "Couldn't track",
   done: "Couldn't close to-do",
   started: "Couldn't start",
 };
 
+/** A tooltip shows more than its chip, but a schedule named by its prompt can run to 4,000 characters. */
+const CHIP_TOOLTIP_MAX_CHARS = 280;
+
+function objectiveKeys(tool: string, ...targets: ReadonlyArray<string | null>): string[] {
+  return targets.flatMap((target) => (target ? [`${tool}:${target}`] : []));
+}
+
+function objectiveText(value: unknown): string | null {
+  return str(value)?.replace(/\s+/g, " ").toLowerCase() ?? null;
+}
+
+/** Why a call failed: its result's `error`, or the plain text a refused call comes back with. */
+function failureText(value: unknown, result: Record<string, unknown> | null): string {
+  const named = str(result?.error) ?? (result ? null : str(value));
+  if (named) return named;
+  const blocks = Array.isArray(value) ? value : record(value)?.content;
+  if (!Array.isArray(blocks)) return "";
+  return str(record(blocks.find((block) => record(block)?.type === "text"))?.text) ?? "";
+}
+
+/** Compare the launch requested by the caller, independent of where its result is drawn. */
+function ctoSpawnObjective(title: string | null | undefined, args: Record<string, unknown>): string | null {
+  const text = objectiveText(title);
+  if (!text) return null;
+  return `spawnChat:${JSON.stringify([text, str(args.machine), str(args.project), str(args.laneId),
+    str(args.instanceId), str(args.modelId), str(args.initialPrompt)])}`;
+}
+
+/** A successful local spawn gets a task card instead of a chip. */
+export function ctoLocalSpawnObjective(entry: ChatWorkLogEntry): string | null {
+  if (entry.entryKind !== "tool" || entry.status !== "completed" || entryToolName(entry) !== "spawnChat") return null;
+  const result = toolResultRecord(entry.result);
+  if (!str(result?.sessionId) || result?.success === false) return null;
+  const args = record(entry.args) ?? {};
+  return ctoSpawnObjective(spawnTitle(args, result), args);
+}
+
+/** An error about when a schedule runs. Its retry must name another time. */
+const SCHEDULE_TIME_ERROR_RE = /cron|runAt|delaySeconds|recur/i;
+
+/** The host refused a schedule's check command, by its words or the field's name. Its retry changes or drops it. */
+const SCHEDULE_CHECK_ERROR_RE = /\bcheck (?:gates|must)\b|"check"/;
+
+/**
+ * A one-time job and a repeating job can use the same cron. A corrected
+ * retry can change the rejected time or check while keeping the other fields.
+ */
+function scheduleObjectives(args: Record<string, unknown>, error: string | null): string[] {
+  const chat = str(args.sessionId) ?? "";
+  const time = String(args.cron ?? args.runAt ?? args.delaySeconds ?? "").trim();
+  const reason = objectiveText(args.reason);
+  const prompt = objectiveText(args.prompt);
+  if (!reason && !prompt) return [];
+  const recurring = str(args.cron) != null && args.recurring !== false;
+  const check = str(args.check) ?? "";
+  const key = (when: string | null, gate: string | null) =>
+    `scheduleWork:${JSON.stringify([chat, reason, prompt, recurring, when, gate])}`;
+  if (error == null) return [key(time, check), key(time, null), key(null, check)];
+  if (SCHEDULE_CHECK_ERROR_RE.test(error)) return [key(time, null)];
+  return [key(SCHEDULE_TIME_ERROR_RE.test(error) ? null : time, check)];
+}
+
+/** The PR or issue numbers of a `waitForEvent` call, in order. */
+function waitNumbers(args: Record<string, unknown>): number[] {
+  if (!Array.isArray(args.numbers)) return [];
+  return args.numbers.map(Number).filter(Number.isFinite).sort((left, right) => left - right);
+}
+
+/** "PR merged #12, #14", for a wait that named no title and failed before the host gave it one. */
+function waitWords(args: Record<string, unknown>): string | null {
+  const event = str(args.event);
+  if (!event) return null;
+  const words = event.slice(event.lastIndexOf(".") + 1).replace(/[_-]+/g, " ").replace(/^pr\b/, "PR");
+  return [words, waitNumbers(args).map((number) => `#${number}`).join(", ")].filter(Boolean).join(" ");
+}
+
+/** Accept a retry that corrected a missing provider prefix, never a different event or another thing to do on it. */
+function waitObjectives(args: Record<string, unknown>): string[] {
+  const event = objectiveText(args.event);
+  if (!event) return [];
+  const canonical = event.startsWith("pr_") ? `github.${event}` : event;
+  const subject = [
+    canonical, waitNumbers(args), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
+    objectiveText(args.title), objectiveText(args.prompt),
+  ];
+  return [`waitForEvent:${JSON.stringify(subject)}`];
+}
+
+/**
+ * Chips by entry. Entries keep their identity while their call is unchanged,
+ * so a streamed event reads each tool result once, and a chip keeps its
+ * identity for the rows that draw it.
+ */
+const chipCache = new WeakMap<ChatWorkLogEntry, CtoToolChip | null>();
+
 /**
  * The chip for one finished state-changing CTO call, or null while it runs
  * (the working line shows it then) and for every other tool.
  */
-export function ctoChipForEntry(
-  entry: ChatWorkLogEntry,
-  suppressedTrackedSessionIds?: ReadonlySet<string>,
-): CtoToolChip | null {
-  if (!isCtoChipEntry(entry)) return null;
-  if (entry.status === "running") return null;
+export function ctoChipForEntry(entry: ChatWorkLogEntry): CtoToolChip | null {
+  if (entry.status === "running" || !isCtoChipEntry(entry)) return null;
+  let chip = chipCache.get(entry);
+  if (chip === undefined) {
+    chip = buildCtoChip(entry);
+    chipCache.set(entry, chip);
+  }
+  return chip;
+}
+
+function buildCtoChip(entry: ChatWorkLogEntry): CtoToolChip | null {
   const name = entryToolName(entry);
-  if (name === "spawnChat") {
-    const spawn = ctoRemoteSpawnForEntry(entry);
-    if (spawn) {
-      return { id: entry.id, kind: "started", verb: "Started a new task", text: spawn.title ? clipWords(spawn.title) : null, failed: false, remote: spawn.remote };
-    }
-    // A local spawn that started draws its row from its subagent card. One
-    // that failed, on any machine, says so in the thread.
-    if (!isFailedToolEntry(entry)) return null;
-    const title = spawnTitle(record(entry.args) ?? {}, toolResultRecord(entry.result));
-    return { id: entry.id, kind: "started", verb: FAILED_VERB.started, text: title ? clipWords(title) : null, failed: true };
-  }
-  if (name === "trackWork" && suppressedTrackedSessionIds?.size) {
-    const tracked = ctoTrackedChatForEntry(entry);
-    if (tracked && suppressedTrackedSessionIds.has(tracked.sessionId)) return null;
-  }
   const args = record(entry.args) ?? {};
   const result = toolResultRecord(entry.result);
-  const payload = record(result?.result) ?? record(result?.item) ?? result;
   const failed = isFailedToolEntry(entry);
+  const error = failed ? failureText(entry.result, result) : null;
+  if (name === "spawnChat") {
+    const spawn = ctoRemoteSpawnForEntry(entry);
+    // A local spawn that started draws its row from its subagent card. One
+    // that failed, on any machine, says so in the thread.
+    if (!spawn && !failed) return null;
+    const title = spawn ? spawn.title : spawnTitle(args, result);
+    const objective = ctoSpawnObjective(title, args);
+    return {
+      id: entry.id,
+      kind: "started",
+      verb: spawn ? CHIP_VERB.started : FAILED_VERB.started,
+      text: title ? clipWords(title) : null,
+      ...(spawn ? { remote: spawn.remote } : { tooltip: chipTooltip(FAILED_VERB.started, title, null, error) }),
+      failed: !spawn,
+      objectives: objective ? [objective] : [],
+    };
+  }
+  const payload = record(result?.result) ?? record(result?.item) ?? result;
+  // The schedule tools wrap their job: `{ schedule }` from cancel and pause, `{ item }` from create.
+  const job = record(payload?.schedule) ?? record(payload?.item) ?? payload;
+  const cancels = name === "cancelScheduledWork" || name === "cancelEventWait";
   // A declined confirm is not a failure of the call, but nothing changed.
-  if (result?.declined === true || result?.cancelled === true) return null;
+  // `cancelled` on a cancel's own result is what it was asked to do.
+  if (result?.declined === true || (result?.cancelled === true && !cancels)) return null;
 
   let kind: CtoChipKind;
   let text: string | null = null;
   let detail: string | null = null;
-  let tooltip: string | null = null;
+  let extra: string | null = null;
+  let objectives: string[];
+  let tracked: CtoTrackedChatInfo | null = null;
   switch (name) {
     case "scheduleWork":
       kind = "scheduled";
-      text = str(payload?.title) ?? str(args.reason) ?? str(args.prompt);
+      text = str(job?.title) ?? str(args.reason) ?? str(args.prompt);
+      objectives = scheduleObjectives(args, error);
       break;
     case "cancelScheduledWork":
       kind = "cancelled";
-      text = str(payload?.title) ?? str(payload?.reason) ?? str(payload?.prompt);
+      text = str(job?.title) ?? str(job?.reason) ?? str(job?.prompt);
+      objectives = objectiveKeys(name, str(args.scheduleId));
       break;
     case "setScheduledWorkPaused": {
       kind = args.paused === false ? "resumed" : "paused";
-      text = str(payload?.title) ?? (args.scheduleId ? null : "every routine on that chat");
+      text = str(job?.title) ?? (args.scheduleId ? null : "every routine on that chat");
+      objectives = objectiveKeys(`${name}:${kind}`, str(args.scheduleId) ?? str(args.sessionId));
       break;
     }
+    case "waitForEvent":
+      kind = "waiting";
+      text = str(job?.title) ?? str(args.title) ?? waitWords(args);
+      objectives = waitObjectives(args);
+      break;
+    case "cancelEventWait":
+      kind = "wait_stopped";
+      text = str(job?.title);
+      objectives = objectiveKeys(name, str(args.id));
+      break;
     case "trackWork": {
       kind = "tracking";
       const title = str(payload?.title) ?? str(args.title);
       const description = str(args.text) ?? str(payload?.text);
       text = title ?? description;
-      if (title && description && description !== title) {
-        tooltip = `${failed ? FAILED_VERB.tracking : "Tracking"} · ${title}\n${description}`;
-      } else if (text) {
-        tooltip = `${failed ? FAILED_VERB.tracking : "Tracking"} · ${text}`;
-      }
+      extra = title && description !== title ? description : null;
+      const target = [str(args.owner) ?? "cto", str(args.machine), str(args.chatSessionId), args.prNumber];
+      objectives = objectiveKeys(`${name}:${JSON.stringify(target)}`, objectiveText(args.title) ?? objectiveText(args.text));
+      tracked = ctoTrackedChatForEntry(entry);
       break;
     }
     case "finishWork": {
@@ -471,48 +614,36 @@ export function ctoChipForEntry(
       const outcome = str(payload?.outcome) ?? str(args.outcome);
       const primary = title ?? description;
       text = primary ?? outcome;
-      detail = primary && outcome && outcome !== primary ? clipWords(outcome, 64) : null;
-      const fullHead = `${failed ? FAILED_VERB.done : "Closed to-do"}${text ? ` · ${text}` : ""}`;
-      const fullTail = primary && outcome && outcome !== primary ? ` — ${outcome}` : "";
-      const extraDesc = title && description && description !== title ? `\n${description}` : "";
-      tooltip = `${fullHead}${fullTail}${extraDesc}`;
+      detail = primary && outcome !== primary ? outcome : null;
+      extra = title && description !== title ? description : null;
+      objectives = objectiveKeys(name, str(args.id));
       break;
     }
     default:
       return null;
   }
-  const verbs: Record<CtoChipKind, string> = {
-    scheduled: "Scheduled",
-    cancelled: "Cancelled",
-    paused: "Paused",
-    resumed: "Resumed",
-    tracking: "Tracking",
-    done: "Closed to-do",
-    started: "Started a new task",
-  };
-  const verb = failed ? FAILED_VERB[kind] : verbs[kind];
-  const clipped = text ? clipWords(text) : null;
+  let verb = failed ? FAILED_VERB[kind] : CHIP_VERB[kind];
+  // Nothing named the job (it is gone, or its result was cut): still say what was cancelled.
+  if (kind === "cancelled" && !text) verb = `${verb} a schedule`;
+  const shown = [text, detail].filter(Boolean).join(" — ") || null;
   return {
     id: entry.id,
     kind,
     verb,
-    text: clipped,
-    ...(detail ? { detail } : {}),
-    ...(tooltip ? { tooltip } : {}),
+    text: text ? clipWords(text) : null,
+    ...(detail ? { detail: clipWords(detail, 64) } : {}),
+    tooltip: chipTooltip(verb, shown, extra, error),
     failed,
+    objectives,
+    ...(tracked ? { tracked } : {}),
   };
 }
 
-export function ctoChipsForEntries(
-  entries: readonly ChatWorkLogEntry[],
-  suppressedTrackedSessionIds?: ReadonlySet<string>,
-): CtoToolChip[] {
-  const chips: CtoToolChip[] = [];
-  for (const entry of entries) {
-    const chip = ctoChipForEntry(entry, suppressedTrackedSessionIds);
-    if (chip) chips.push(chip);
-  }
-  return chips;
+/** The chip in full: its line uncut, then its description, then why it failed. */
+function chipTooltip(verb: string, text: string | null, extra: string | null, error: string | null): string {
+  return [text ? `${verb} · ${clipWords(text, CHIP_TOOLTIP_MAX_CHARS)}` : verb, extra, error ? clipWords(error, CHIP_TOOLTIP_MAX_CHARS) : null]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -520,8 +651,8 @@ export function ctoChipsForEntries(
  * "Starting a chat on Codex". Null for a tool this does not know; the caller
  * falls back to the generic label.
  */
-export function ctoStepWords(toolName: string, rawArgs: unknown): string | null {
-  const name = ctoToolBaseName(toolName);
+export function ctoStepWords(toolName: string, rawArgs: unknown, mcpTool?: string | null): string | null {
+  const name = ctoToolBaseName(toolName, mcpTool);
   const args = record(rawArgs) ?? {};
   const prNumber = typeof args.prNumber === "number" ? args.prNumber : typeof args.number === "number" ? args.number : null;
   const pr = prNumber != null ? `PR #${prNumber}` : "a PR";
@@ -617,6 +748,10 @@ export function ctoStepWords(toolName: string, rawArgs: unknown): string | null 
       return "Cancelling a routine";
     case "setScheduledWorkPaused":
       return args.paused === false ? "Resuming a routine" : "Pausing a routine";
+    case "waitForEvent":
+      return "Setting up a wait";
+    case "cancelEventWait":
+      return "Stopping a wait";
     case "runTests":
       return "Running tests";
     case "listLinearIssues":
@@ -731,7 +866,7 @@ export function ctoLatestStepWords(entries: readonly ChatWorkLogEntry[]): string
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     if (entry.status !== "running" || entry.entryKind !== "tool" || !entry.toolName) continue;
-    const words = ctoStepWords(entry.mcp?.tool ?? entry.toolName, entry.args);
+    const words = ctoStepWords(entry.toolName, entry.args, entry.mcp?.tool ?? null);
     if (words) return words;
   }
   return null;
@@ -742,7 +877,7 @@ export function ctoStepList(entries: readonly ChatWorkLogEntry[]): Array<{ id: s
   const steps: Array<{ id: string; words: string; status: ChatWorkLogEntry["status"] }> = [];
   for (const entry of entries) {
     let words: string | null = null;
-    if (entry.entryKind === "tool" && entry.toolName) words = ctoStepWords(entry.mcp?.tool ?? entry.toolName, entry.args);
+    if (entry.entryKind === "tool" && entry.toolName) words = ctoStepWords(entry.toolName, entry.args, entry.mcp?.tool ?? null);
     if (!words && entry.entryKind === "command" && entry.command?.trim()) words = "Running a command";
     if (!words && entry.entryKind === "web_search") words = "Searching the web";
     if (!words) words = entry.label?.trim() || "Working";

@@ -44,7 +44,7 @@ import {
   workspaceOf,
   type WorkspaceRow,
 } from "./phoneRevylWorkspace";
-import { accountRules, logCloud, reportCloudFailure, type CloudEnv } from "./store";
+import { accountRules, spendStatements, logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
 export const REVYL_MICROS_PER_SECOND = 1_000;
@@ -475,7 +475,7 @@ async function revylViewUrl(env: CloudEnv, userId: string, ref: string, origin: 
 /** Revyl's phone time: `cloud_phones.cost_micros` already counts it, so a day's other costs leave it out. */
 const PHONE_METER = "ios_simulator_seconds";
 
-type CostWorkspace = WorkspaceRow & { plan: string | null; stripe_status: string | null };
+type CostWorkspace = WorkspaceRow & { plan: string | null; stripe_status: string | null; comp_plan: string | null };
 type RevylCostEnv = Pick<CloudEnv, "DB" | "REVYL_PARTNER_API_KEY">;
 
 /** Revyl's price for each meter (`GET /partner/usage`), or null when it can't be read (reported). */
@@ -521,14 +521,24 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
         if (price == null) continue;
         // A meter counts seconds or, for AI use, millicents; Revyl's price is per that unit.
         const amount = Number(feature.endsWith("_millicents") ? row.millicents : row.seconds);
-        if (Number.isFinite(amount) && amount > 0) usd += amount * price;
+        if (!Number.isFinite(amount) || amount < 0 || price < 0) {
+          usd = NaN;
+          break;
+        }
+        usd += amount * price;
+      }
+      const micros = Math.round(usd * 1_000_000);
+      if (!Number.isSafeInteger(micros) || micros < 0) {
+        unread += 1;
+        continue;
       }
       const free = phoneFree.get(workspace.user_id)
-        ?? (accountRules({ plan: workspace.plan === "paid" ? "paid" : "free", stripe_status: workspace.stripe_status }) === "free" ? 1 : 0);
+        ?? (accountRules({ plan: workspace.plan === "paid" ? "paid" : "free", stripe_status: workspace.stripe_status, comp_plan: workspace.comp_plan }) === "free" ? 1 : 0);
+      if (free) statements.push(...spendStatements(env, workspace.user_id, "revyl", micros, now, "workspace:" + day));
       statements.push(env.DB.prepare(`
         insert into cloud_revyl_days (user_id, day, cost_micros, free, read_at) values (?, ?, ?, ?, ?)
         on conflict (user_id, day) do update set cost_micros = excluded.cost_micros, read_at = excluded.read_at
-      `).bind(workspace.user_id, day, Math.round(usd * 1_000_000), free, now));
+      `).bind(workspace.user_id, day, micros, free, now));
     }
   }
   if (statements.length) await env.DB.batch(statements);
@@ -536,7 +546,7 @@ async function writeWorkspaceDays(env: RevylCostEnv, prices: Map<string, number>
 }
 
 const COST_WORKSPACES_SQL = `
-  select r.user_id, r.external_id, r.app_id, a.plan, a.stripe_status
+  select r.user_id, r.external_id, r.app_id, a.plan, a.stripe_status, a.comp_plan
   from cloud_phone_revyl r left join cloud_accounts a on a.user_id = r.user_id`;
 
 /**

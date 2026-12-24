@@ -30,6 +30,45 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    // MARK: - Started by a notification
+
+    /// The chat this launch opened on, until its notification is handled.
+    private var launchChatId: String?
+
+    /// A tap that started the app arrives before the first screen is made: that
+    /// screen is the chat then, not what the last session left.
+    @MainActor
+    private func openLaunch(on userInfo: [AnyHashable: Any]) {
+        guard !LaunchGateState.isOpen, !ClientUpdateGateStore.shared.isPhoneBlocked,
+              let sessionId = Self.sessionId(from: userInfo),
+              AppServices.sync.openLaunch(
+                  onTappedChat: sessionId, accountMachineKey: Self.accountMachineKey(from: userInfo)
+              )
+        else { return }
+        UserDefaults.standard.set("work", forKey: "ade.navigation.lastRootTab")
+        launchChatId = sessionId
+    }
+
+    /// The tap's own request follows once Work shows the chat: before that it
+    /// would take the chat's place in the first screen.
+    @MainActor
+    private func launchShows(_ userInfo: [AnyHashable: Any]) async {
+        guard let sessionId = launchChatId, sessionId == Self.sessionId(from: userInfo) else { return }
+        launchChatId = nil
+        for _ in 0..<60 where AppServices.sync.hasRestoredWorkSession {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// The computer a push is about: its own key, or the one in its link.
+    static func accountMachineKey(from userInfo: [AnyHashable: Any]) -> String? {
+        let link = (userInfo["deepLink"] as? String).flatMap { URLComponents(string: $0) }
+        let named = userInfo["accountMachineKey"] as? String
+            ?? link?.queryItems?.first { $0.name == "accountMachineKey" || $0.name == "machine" }?.value
+        guard let key = named?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        return key
+    }
+
     /// Transcript render caches (parsed Markdown blocks, inline attributed
     /// strings, syntax highlighting) are all derived state — a long chat can
     /// hold megabytes of it, and every entry can be rebuilt on demand. When the
@@ -93,7 +132,25 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category, laneShareRequest])
+        // Out-of-chat DAEX Cloud approval (terminal CLI or DAEX MCP): Approve/Decline
+        // sent back to the brain via `cloud.respondExternalApproval`.
+        let cloudApprove = UNNotificationAction(
+            identifier: ADEAppDelegate.cloudApproveActionIdentifier,
+            title: "Approve",
+            options: [.authenticationRequired]
+        )
+        let cloudDecline = UNNotificationAction(
+            identifier: ADEAppDelegate.cloudDeclineActionIdentifier,
+            title: "Decline",
+            options: [.authenticationRequired, .destructive]
+        )
+        let cloudApproval = UNNotificationCategory(
+            identifier: ADEAppDelegate.cloudApprovalCategoryIdentifier,
+            actions: [cloudApprove, cloudDecline],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category, laneShareRequest, cloudApproval])
     }
 
     // Identifiers shared with the brain's APNs payload contract.
@@ -103,6 +160,9 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
     static let laneShareRequestCategoryIdentifier = "ADE_LANE_SHARE_REQUEST"
     static let laneShareApproveActionIdentifier = "ADE_LANE_SHARE_APPROVE"
     static let laneShareDenyActionIdentifier = "ADE_LANE_SHARE_DENY"
+    static let cloudApprovalCategoryIdentifier = "ADE_CLOUD_APPROVAL"
+    static let cloudApproveActionIdentifier = "ADE_CLOUD_APPROVE"
+    static let cloudDeclineActionIdentifier = "ADE_CLOUD_DECLINE"
 
     // MARK: - Background refresh
 
@@ -213,16 +273,22 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
-        await MainActor.run { PushNotificationService.shared.notePushReceived() }
-        // A cold background push wake has no active scene, so the root view's
-        // bootstrap task may not have run yet. Bootstrap AccountService first
-        // (idempotent when already configured) so `refreshAttentionSnapshot`
-        // sees the signed-in session instead of returning early.
-        await AccountService.shared.bootstrap()
+        let arrivedAt = ContinuousClock.now
         let previousRevision = await MainActor.run {
-            AccountService.shared.attentionSnapshotRevision
+            PushNotificationService.shared.notePushReceived()
+            return AccountService.shared.attentionSnapshotRevision
         }
-        await AccountService.shared.refreshAttentionSnapshot()
+        let reads = Task { @MainActor in
+            // A cold background push wake has no active scene, so the root view's
+            // bootstrap task may not have run yet. Bootstrap AccountService first
+            // (idempotent when already configured) so `refreshAttentionSnapshot`
+            // sees the signed-in session instead of returning early.
+            await AccountService.shared.bootstrap()
+            async let chat: Void = Self.readChat(of: userInfo)
+            await AccountService.shared.refreshAttentionSnapshot()
+            await chat
+        }
+        await Self.wait(for: reads, until: arrivedAt + .seconds(24))
         let refreshedRevision = await MainActor.run {
             AccountService.shared.attentionSnapshotRevision
         }
@@ -232,6 +298,35 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
             WidgetCenter.shared.reloadAllTimelines()
         }
         return refreshedRevision != previousRevision ? .newData : .noData
+    }
+
+    /// iOS ends an app that takes longer than 30 seconds over a push. A slow
+    /// network or a computer that does not answer can: the reads stop here,
+    /// unless a person has opened the app by now.
+    @MainActor
+    private static func wait(for read: Task<Void, Never>, until deadline: ContinuousClock.Instant) async {
+        let (ended, end) = AsyncStream<Void>.makeStream()
+        Task {
+            await read.value
+            end.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            end.finish()
+        }
+        for await _ in ended {}
+        timer.cancel()
+        if UIApplication.shared.applicationState == .background { read.cancel() }
+    }
+
+    @MainActor
+    private static func readChat(of userInfo: [AnyHashable: Any]) async {
+        guard let sessionId = sessionId(from: userInfo) else { return }
+        // Made here when the push started the app: it has no screen then.
+        _ = AppServices.fleet
+        await AppServices.sync.readPushedChat(
+            sessionId: sessionId, accountMachineKey: accountMachineKey(from: userInfo)
+        )
     }
 }
 
@@ -246,9 +341,17 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         let userInfo = notification.request.content.userInfo
+        let isLaneSharePush = Self.isLaneShareNotification(
+            userInfo: userInfo,
+            categoryIdentifier: notification.request.content.categoryIdentifier
+        )
         Task { @MainActor in
             await AccountService.shared.refreshAttentionSnapshot()
+            if isLaneSharePush {
+                await LaneShareGuestStore.shared.refreshAll(force: true)
+            }
         }
+        Task { await Self.readChat(of: userInfo) }
         return await MainActor.run {
             PushNotificationService.shared.notePushReceived()
             if let sessionId = ADEAppDelegate.sessionId(from: userInfo),
@@ -264,13 +367,32 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
     /// keys and flip navigation (or pop a "send to Mac" card).
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        // At once, not in the task: that one runs after the first screen.
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            openLaunch(on: response.notification.request.content.userInfo)
+        }
+        Task {
+            await handle(response)
+            completionHandler()
+        }
+    }
+
+    private func handle(_ response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
         let sessionId = (userInfo["sessionId"] as? String) ?? ""
         let itemId = (userInfo["itemId"] as? String) ?? ""
+        let isLaneSharePush = Self.isLaneShareNotification(
+            userInfo: userInfo,
+            categoryIdentifier: response.notification.request.content.categoryIdentifier
+        )
         Task { @MainActor in
             await AccountService.shared.refreshAttentionSnapshot()
+            if isLaneSharePush {
+                await LaneShareGuestStore.shared.refreshAll(force: true)
+            }
         }
 
         // Both ids are required to target the pending approval — a payload
@@ -322,9 +444,37 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                 payload["accountMachineKey"] = machineKey
             }
             await ADEIntentCommandRegistry.dispatch(approve ? .approveLaneShareRequest : .denyLaneShareRequest, payload: payload)
+        case ADEAppDelegate.cloudApproveActionIdentifier where !itemId.isEmpty,
+             ADEAppDelegate.cloudDeclineActionIdentifier where !itemId.isEmpty:
+            let approve = response.actionIdentifier == ADEAppDelegate.cloudApproveActionIdentifier
+            await MainActor.run {
+                PushNotificationService.shared.notePushReceived()
+                ProductAnalytics.shared.captureFeature(
+                    .pushAction,
+                    outcome: approve ? .approved : .denied,
+                    source: approve ? .notificationApprove : .notificationDeny
+                )
+            }
+            var payload: [String: Any] = ["itemId": itemId]
+            let directMachineKey = (userInfo["accountMachineKey"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let linkMachineKey: String? = {
+                guard let rawLink = userInfo["deepLink"] as? String,
+                      let components = URLComponents(string: rawLink),
+                      let value = components.queryItems?.first(where: { $0.name == "machine" })?.value else {
+                    return nil
+                }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }()
+            if let machineKey = (directMachineKey?.isEmpty == false ? directMachineKey : linkMachineKey) {
+                payload["accountMachineKey"] = machineKey
+            }
+            await ADEIntentCommandRegistry.dispatch(approve ? .approveCloudApproval : .declineCloudApproval, payload: payload)
         default:
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.
+            await launchShows(userInfo)
             await MainActor.run {
                 PushNotificationService.shared.notePushReceived()
                 ProductAnalytics.shared.captureFeature(
@@ -332,7 +482,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                     outcome: .opened,
                     source: .notification
                 )
-                DeepLinkRouter.shared.handleNotificationUserInfo(userInfo)
+                LaunchGateState.whenShown { DeepLinkRouter.shared.handleNotificationUserInfo(userInfo) }
             }
         }
     }
@@ -367,6 +517,30 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
             return components.first.flatMap { $0.removingPercentEncoding ?? $0 }
         }
         return nil
+    }
+
+    /// True when an APNs payload belongs to lane sharing (incoming request, invite,
+    /// or knock-approved notification), so the app refreshes `LaneShareGuestStore`
+    /// alongside the attention snapshot.
+    static func isLaneShareNotification(
+        userInfo: [AnyHashable: Any],
+        categoryIdentifier: String
+    ) -> Bool {
+        if categoryIdentifier == ADEAppDelegate.laneShareRequestCategoryIdentifier {
+            return true
+        }
+        if let grantId = (userInfo["grantId"] as? String) ?? (userInfo["laneShareGrantId"] as? String),
+           !grantId.isEmpty {
+            return true
+        }
+        if let deepLink = userInfo["deepLink"] as? String,
+           let url = URL(string: deepLink),
+           ADEDeepLinkURLParsing.isADELinkScheme(url.scheme),
+           let host = url.host?.lowercased(),
+           host == "lane-share" || host == "lane-share-link" || host == "lane-share-request" {
+            return true
+        }
+        return false
     }
 }
 

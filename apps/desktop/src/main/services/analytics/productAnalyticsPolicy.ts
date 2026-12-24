@@ -45,10 +45,26 @@ import { JEV_FEATURES, JEV_KEY_SKIP_REASONS } from "../../../shared/types/jev";
 import { ADE_ACTION_DOMAIN_NAMES } from "../adeActions/domains";
 import { APPLE_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/iosSimulator";
 import { ANDROID_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/androidEmulator";
-import type {
-  ProductAnalyticsCapture,
-  ProductAnalyticsEventName,
-  ProductAnalyticsPropertyValue,
+import {
+  APP_BANNER_ANALYTICS_ACTIONS,
+  APP_BANNER_ANALYTICS_IDS,
+  APP_BANNER_ANALYTICS_TONES,
+  GITHUB_AUTH_CONNECT_MODE_VALUES,
+  GITHUB_AUTH_METHOD_VALUES,
+  GITHUB_GH_EXPIRING_VALUES,
+  GITHUB_WRITE_METHOD_VALUES,
+  HOME_CHECKOUT_MODES,
+  HOME_LANDING_GATE_MODES,
+  HOME_PROMPT_DESTINATIONS,
+  PROJECT_COPY_OUTCOMES,
+  PUBLISH_CREDENTIAL_SOURCES,
+  PUBLISH_FAILURE_KINDS,
+  PUBLISH_STORAGE_KINDS,
+  PUBLISH_TRIGGERS,
+  TOUR_TRIGGERS,
+  type ProductAnalyticsCapture,
+  type ProductAnalyticsEventName,
+  type ProductAnalyticsPropertyValue,
 } from "../../../shared/types/productAnalytics";
 
 /** The `jev` daily summary row's counters (`captureDailyJevAnalytics`); numbers only. */
@@ -81,6 +97,7 @@ export const INTERNAL_ONLY_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_tool_fetched",
   "ade_brain_action_failed",
   "ade_resource_pressure",
+  "ade_github_auth_resolved",
   // Rolled up from agents' calls in the brain or main.
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   // Recorded by the co-pilot's service in the brain.
@@ -144,6 +161,9 @@ export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // One per episode, and the brain dedupes per kind for six hours, so a machine
   // that stays short of memory all day sends at most four.
   ade_resource_pressure: 4,
+  // Emitted once per process on first resolved GitHub status and again only
+  // when one of its four closed fields changes (`githubAuthTelemetry.ts`).
+  ade_github_auth_resolved: 12,
   // One per distinct set of dimensions per half hour (`cuaProductAnalytics.ts`),
   // whatever the number of calls in it.
   cua_observe: 150,
@@ -201,6 +221,7 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // ceiling is what stops the first minute of an outage from spending the day.
   ade_brain_action_failed: 3,
   ade_resource_pressure: 1,
+  ade_github_auth_resolved: 3,
   // A window is sent at once; what does not fit waits for the next one.
   cua_observe: 30,
   cua_action: 50,
@@ -229,13 +250,17 @@ const STRING_PROPERTIES = new Set([
   "cua_surface", "backend", "diff_mode", "action_kind", "effect_status", "execution_tier", "confidence_bucket",
   "route", "cap_hit_reason",
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
+  "auth_method", "write_method", "gh_expiring", "connect_mode",
+  "banner_id", "banner_action", "banner_tone",
+  "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
+  "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
   "terminal_session_count", "active_lane_count", "lanes_created", "lanes_archived", "commits_created",
   "push_operations", "pr_landings", "files_changed", "artifacts_captured", "automation_runs", "worker_runs",
   "active_days", "current_streak_days", "token_count", "input_token_count", "output_token_count", "call_count",
-  "duration_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
+  "duration_ms", "wait_ms", "provider_count", "model_count", "error_count", "bytes_freed", "files_compressed", "blocked_ms",
   "failing_minutes", "attempt",
   "time_since_install_seconds",
   "available_pct", "ade_mb", "ade_pct_of_ram",
@@ -247,12 +272,19 @@ const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
   "dev_brain_running", "replay_active", "layer_applied",
   "unchanged", "cached", "safety_blocked",
+  "has_projects",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
 // are still meaningful product facts. Kept here rather than in the usage-stats
 // MEANINGFUL_ACTIONS set because they never correspond to a persisted mutation.
 const ANALYTICS_ONLY_ACTIONS = new Set([
+  // DAEX Cloud ads (feature "cloud_ads"): the first ads notice ("ads are on", outcome starts_on) or
+  // question ("turn on ads?", outcome ask_first) shown under a reply, and the person's answer
+  // (outcome granted | declined). Never the country, the chat or the account.
+  "ads_notice_shown",
+  "ads_question_shown",
+  "ads_answered",
   // ADE MCP decisions (feature "ade_mcp"): switched on or off (outcome
   // enabled | disabled), an app connected, a token made, a connection removed.
   "server_toggled",
@@ -291,6 +323,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // A GitHub clone from the Add project form or onboarding (feature
   // "projects"): how often it works. completed | failed, with `failure_kind`.
   "project_clone",
+  // Import from T3 Code (feature "projects"): completed | cancelled (Stop) |
+  // failed, with how many chats it copied as `count_bucket`.
+  "t3_import",
   // Settings → Background service → "Stop and quit ADE": whether people turn
   // the always-on service off at all. completed | rejected (a guard refused) | failed.
   "background_service_stop",
@@ -435,13 +470,22 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_machine_create",
   // The box actions on a provider card (feature "connections"): which ones
   // people take from ADE. Outcome is the action, prefixed (box_sleep |
-  // box_wake | box_resize | box_backup | box_delete | box_set_sleep |
+  // box_wake | box_sign_in | box_resize | box_backup | box_delete | box_set_sleep |
   // box_copy | box_move | box_reconnect), only when it worked.
   // Never the box, its size, price, workspace, or a refusal.
   "cloud_machine_action",
   // ADE Cloud's plan and hours (feature "connections"): plan_checkout | plan_portal
   // (the Stripe page opened) | extra_on | extra_off (the switch). Never an amount.
   "cloud_plan",
+  // "Where should iPhone work run?" (feature "connections"), one action per kind
+  // of work: started (the card showed) | completed (a place picked) | denied (No) |
+  // dismissed (closed) | blocked (an agent aimed at another place than the pick).
+  // `device_pick_changed`: a person moved a pick from the small line. Never the
+  // place, a computer, a price, or why it was asked.
+  "device_pick_ios",
+  "device_pick_android",
+  "device_pick_mac",
+  "device_pick_changed",
   // Sign-ins for cloud machines (feature "connections"): which providers
   // people sign in once for every new cloud machine. Outcome is the
   // provider, prefixed (signin_claude | signin_codex | …), only once it is
@@ -455,7 +499,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // partial: its chats couldn't all be deleted | failed). `cloud_clear_caches`: a computer's caches cleared
   // (completed | failed | denied, an agent's ask declined). `cloud_disk_grow`: an
   // agent's grow of its computer's disk (completed: a grow was asked | denied: the
-  // person or the agent limits said no | rejected: at the storage limit | failed:
+  // person said no | rejected: at the storage limit | failed:
   // busy or couldn't run); none when it already fits. `cloud_default_size`:
   // the person picked another size for new lanes (size_<tier>). Never the
   // lane, project, computer, branch, prompt, size of a computer, or an error.
@@ -497,8 +541,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // coarse outcomes and nothing about the lane, the chat, or the screen.
   "mac_desktop",
   // The same three coarse outcomes for the lane's App Control session: one
-  // started, an agent drove it, or a recording was filed as proof.
+  // started, an agent drove it, or a recording was filed as proof. Plus a live
+  // view of it opened, as video or as pictures.
   "app_control",
+  // A live view of a browser tab opened from another device or window, as
+  // video or as pictures. Never the page, its URL or title, or the viewer.
+  "browser_live_view",
   // Whether agents use the user's own browser (`ade browser attach`): one
   // coarse `started` outcome. Never the browser, machine, tab, URL, or chat.
   "user_browser",
@@ -520,6 +568,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // couldn't read the account yet (`failed`). Never the machine, the
   // repository, the notes, the conversation, or the routines.
   "cto_home_move",
+  "cto_copy_recovery",
   // The person put an emoji on a CTO reply. Adoption only: never the emoji,
   // the message, the chat, or the machine.
   "cto_message_reaction",
@@ -541,10 +590,14 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Scouts (the CTO's kind, many per account): a brain hosts one on this
   // computer (`scout_hosted`, `started`, automatic, once a day) and a scout's
   // home accepts an ask (`scout_ask`, `completed`; `mode` automatic from an
-  // agent, manual from a terminal; once an hour per mode). Never the scout,
-  // its name, project or model, the question, the asker, or the machine.
+  // agent, manual from a terminal; once an hour per mode), and a scout's
+  // "Buy this?" card ends (`scout_purchase`: `approved`, `declined`, or
+  // `timeout` with no answer; once per outcome every four hours). Never the
+  // scout, its name, project or model, the question, the asker, the site, the
+  // total, or the machine.
   "scout_hosted",
   "scout_ask",
+  "scout_purchase",
   // Take over and hand back of a chat's browser, screen or device: an agent
   // asked (`started`, automatic), a person took one on their own (`opened`) or
   // took the agent's ask (`approved`), and the end: handed back (`completed`),
@@ -618,6 +671,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // Claude answered on its fallback model (outcome completed: the chat moved
+  // to it | kept). Automatic. Never the models or the chat.
+  "model_fallback",
   // A user resumed an interrupted turn (outcome completed | re_asked). Never
   // the chat, the turn, or why it stopped.
   "turn_resumed",
@@ -629,9 +685,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "turn_nudged",
   "turn_retried",
   "new_lane_launch",
-  // One event after Codex realtime answers a chat's voice offer. It is scoped
-  // to a chat session locally; no audio, transcript, or voice preferences.
+  // One event after Codex realtime or DAEX Voice (Gemini Live 1) starts/ends a
+  // chat voice call. Scoped to a chat session locally; closed enums and counts
+  // only — never audio, transcript, or voice preferences.
   "voice_conversation_started",
+  "voice_conversation_ended",
   // How an external CLI session came into ADE: continued or copied, into a
   // chat or a terminal. Never the session, its folder, or its title.
   "session_continue_chat",
@@ -736,12 +794,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // the free plan"). The "Invite friends, get free cloud hours" pill: seen,
   // clicked, dismissed (outcome: which showing, prompt_first | prompt_second |
   // prompt_third). The invite link copied (outcome: where, from_pill |
-  // from_settings | from_dashboard). A friend's code entered (outcome: accepted,
+  // from_settings | from_dashboard). A friend's code or a promo code entered (outcome: accepted,
   // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable;
   // the code held through sign-up and entered right after it adds `_at_sign_in`:
   // accepted_at_sign_in, refused_at_sign_in_<reason>).
   // Never the code, the link, the friend, or an email. The reward itself is
-  // counted on the server (`ade_cloud_referral`), where it is decided.
+  // counted on the server (`ade_cloud_referral`, `ade_cloud_promo_code`), where it is decided.
   "invite_pill_shown",
   "invite_pill_clicked",
   "invite_pill_dismissed",
@@ -759,9 +817,30 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "onboarding_projects_shown",
   "onboarding_completed",
   "onboarding_skipped",
-  // The in-project tour: its finish card closed, or Skip tour.
+  // The in-project tour: started, finish card closed, or Skip tour.
+  "onboarding_tour_started",
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
+  // Focus Home zero-GitHub onboarding funnel (feature "home"):
+  // landing seen, first prompt attempted/blocked/sent, instant hosted project
+  // created, and cloud chat auto-opened. Closed enums and numeric ms only.
+  "home_landing_seen",
+  "home_prompt_attempted",
+  "home_prompt_blocked",
+  "home_prompt_sent",
+  "instant_project_created",
+  "cloud_chat_auto_opened",
+  // Publish to GitHub funnel (feature "projects"): started, completed, failed
+  // with closed storage_kind, credential_source, trigger, and failure_kind.
+  "publish_started",
+  "publish_completed",
+  "publish_failed",
+  // Artifacts auto-save health (feature "artifacts") and on-demand project
+  // copy outcomes (feature "projects"). Never file names, repo names, or paths.
+  "auto_save_skipped_file",
+  "auto_save_approaching_limit",
+  "auto_save_cap_hit",
+  "project_copy",
   // Onboarding & activation funnel telemetry:
   // - `provider_setup` (feature "onboarding"): provider/model setup shown,
   //   completed, or failed (with `provider` and coarse `reason`/`error_code`,
@@ -778,6 +857,13 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "cloud_computer_create",
   "free_plan_github_connect",
   "github_connect_fallback_used",
+  // App-wide banners (feature "app_banner", `renderer/lib/bannerAnalytics.ts`):
+  // impression (`shown`, mode automatic, deduped once per banner_id per session),
+  // primary/secondary action click (`clicked`), and dismissal (`dismissed`).
+  // Closed allowlisted `banner_id`, `banner_action`, and `banner_tone` only.
+  "banner_shown",
+  "banner_clicked",
+  "banner_dismissed",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -794,6 +880,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "error_kind",
     // Closed onboarding/activation failure reason (`FEATURE_FAILURE_REASONS`) and structured slug error code.
     "reason", "error_code",
+    // Voice call end summary (`voice_conversation_ended`): fallback cause + closed counters only.
+    "cause", "duration_ms", "call_count", "interaction_count", "input_token_count", "output_token_count",
     "bytes_freed", "files_compressed", "count_bucket",
     // Why the account directory refused to register this machine. Its own key
     // rather than `code`, which is unallowlisted free-slug shared with the
@@ -805,6 +893,12 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "hot_spare", "background_setup", "cloud_snapshot",
     // The GitHub connect funnel (`free_plan_github_connect`): closed values only.
     ...GITHUB_CONNECT_FUNNEL_KEYS,
+    // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
+    "banner_id", "banner_action", "banner_tone",
+    // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
+    "has_projects", "project_count_bucket", "free_github_gate_mode",
+    "destination", "checkout_mode", "wait_ms", "trigger",
+    "storage_kind", "credential_source",
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -871,6 +965,9 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     // and how much of it ADE's own processes held. Numbers and one closed enum.
     "ram_gb_bucket", "available_pct", "ade_mb", "ade_pct_of_ram",
   ]),
+  // Active GitHub auth method snapshot (`githubAuthTelemetry.ts`): closed enums
+  // only — zero tokens, repo names, usernames, or paths.
+  ade_github_auth_resolved: new Set(["auth_method", "write_method", "gh_expiring", "connect_mode"]),
   // `cua_surface` is the screen an agent drove (`surface` is the DAEX client).
   // Closed words, an authored error code and means of numbers; never screen
   // text, labels, URLs, titles or app names.
@@ -1008,6 +1105,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "star_prompt",
     // ADE Cloud's referral program: the invite pill, the link, the code box.
     "cloud_invite",
+    // DAEX Cloud ads: the notice or question shown, and the answer.
+    "cloud_ads",
     // The first-run cards of the launch gate (actions "onboarding_*").
     "onboarding",
     // Passwords: on/off per computer, imports, and agents' sign-ins,
@@ -1016,11 +1115,17 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Reports to ADE: the error screens' report dialog and its send, the
     // public GitHub issue after a send, and ADE's automatic sends.
     "issue_report",
-    // Adding a project to this computer (action "project_clone").
+    // Adding a project to this computer (action "project_clone", "project_copy", "publish_*").
     "projects",
+    // DAEX-hosted Artifacts auto-save health (skipped files, storage limits).
+    "artifacts",
+    // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
+    "app_banner",
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
+    // DAEX Cloud ads (feature "cloud_ads"): which rule the notice followed, and the answer.
+    "starts_on", "ask_first", "granted", "declined",
     "shown", "returned",
     // The GitHub connect funnel after the reads (`free_plan_github_connect`):
     // the free credits on, still held by a GitHub rule, or no free rules at all.
@@ -1114,7 +1219,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // confused with another action's outcome.
     "mode_focus", "mode_focus_grid",
     // The cloud box actions, prefixed like the tool ids.
-    "box_sleep", "box_wake", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
+    "box_sleep", "box_wake", "box_sign_in", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
     // ADE Cloud's plan: the Stripe pages opened and the extra-hours switch.
     "plan_checkout", "plan_portal", "extra_on", "extra_off",
     // The size an ADE Cloud lane starts with by default (`CLOUD_TIER_IDS`).
@@ -1132,6 +1237,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // being created; these two are an agent driving it and a recording filed
     // as proof. A fourth spelling is dropped, not widened.
     "agent_drove", "recorded",
+    // A live view of App Control or a browser tab: encoded video, the picture
+    // fallback where no encoder runs, and somebody taking control in it.
+    "viewed_video", "viewed_pictures", "took_control",
     // The Apple panel's facts (`apple_device`), closed in
     // `APPLE_DEVICE_ANALYTICS_OUTCOMES`.
     ...APPLE_DEVICE_ANALYTICS_OUTCOMES,
@@ -1208,8 +1316,20 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "prompt_third", "from_pill", "from_dashboard",
     "accepted", "refused_invalid_code", "refused_unknown_code", "refused_own_code", "refused_already_referred",
     "refused_mutual", "refused_too_late", "refused_rate_limited", "refused_unavailable",
+    // A promo code's own refusals, and the code held through a sign-in.
+    "refused_code_used", "refused_code_ended", "refused_code_used_up", "refused_computer_used",
+    "accepted_at_sign_in", "refused_at_sign_in_invalid_code", "refused_at_sign_in_unknown_code",
+    "refused_at_sign_in_own_code", "refused_at_sign_in_already_referred", "refused_at_sign_in_mutual",
+    "refused_at_sign_in_too_late", "refused_at_sign_in_code_used", "refused_at_sign_in_code_ended",
+    "refused_at_sign_in_code_used_up", "refused_at_sign_in_computer_used",
     // What a saved computer-use sequence did (`cua_replay`).
     ...CUA_REPLAY_OUTCOMES,
+    // Focus Home prompt blocked & auto-open cloud chat outcomes.
+    "blocked",
+    // Artifacts auto-save skipped-file categories (never file names or paths).
+    "large_file", "secret_file", "large_and_secret",
+    // On-demand project copy outcomes (`project_copy`).
+    ...PROJECT_COPY_OUTCOMES,
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
@@ -1236,7 +1356,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "browser", "device_code",
   ]),
   // `cloud` | `own_machine`: which kind of machine a remote connect was to (action "remote_connect").
-  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine", ...CUA_JEV_MODES]),
+  // `daex_voice` | `daex_voice_byo` | `codex_voice`: voice engine/source on voice call events.
+  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine", "daex_voice", "daex_voice_byo", "codex_voice", ...CUA_JEV_MODES]),
   entry_point: new Set([
     "project_file", "environment", "app_icon", "machine_runtime", "project_runtime", "hosted_web_client",
     "local", "remote",
@@ -1261,6 +1382,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "work_session_completed", "cli_session_started",
     // What started an agent turn (`TURN_TRIGGERS`, on the turn events).
     "user", "restart_resume", "scheduled_wake", "automation", "other",
+    // Onboarding tour triggers and Publish to GitHub entry triggers.
+    ...TOUR_TRIGGERS,
+    ...PUBLISH_TRIGGERS,
   ]),
   user_action: new Set(["accepted", "deferred", "dismissed"]),
   // A closed, code-authored vocabulary with no user data in it, which is why it
@@ -1286,9 +1410,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   // build has never heard of. The brain's user-facing sentence is NOT a
   // fallback: it is free text.
   refusal_code: new Set<string>([...ACCOUNT_MACHINE_REFUSAL_CODES, "other"]),
-  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other"]),
+  failure_kind: new Set<string>(["timeout", "auth", "network", "exists", "other", ...PUBLISH_FAILURE_KINDS]),
   busy_reason: new Set<string>(["writer_lock", "turn_active"]),
-  cause: new Set<string>(ACCOUNT_PUBLISH_FAILURE_CAUSES),
+  cause: new Set<string>([...ACCOUNT_PUBLISH_FAILURE_CAUSES, "fallback_from_daex", "fallback_from_codex"]),
   kind: new Set<string>(["memory", "swap", "wal", "cpu"]),
   severity: new Set<string>(["warn", "critical"]),
   emulator_count: new Set<string>(["0", "1", "2", "3_4", "5_plus"]),
@@ -1309,6 +1433,18 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   copilot_end_reason: new Set<string>(COPILOT_END_REASONS),
   brake_cause: new Set<string>(COPILOT_BRAKE_CAUSES),
   annotation_kind: new Set<string>(COPILOT_ANNOTATION_KINDS),
+  auth_method: new Set<string>(GITHUB_AUTH_METHOD_VALUES),
+  write_method: new Set<string>(GITHUB_WRITE_METHOD_VALUES),
+  gh_expiring: new Set<string>(GITHUB_GH_EXPIRING_VALUES),
+  banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
+  banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
+  banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
+  project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
+  free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
+  destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
+  checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
+  storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),
+  credential_source: new Set<string>(PUBLISH_CREDENTIAL_SOURCES),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1352,8 +1488,15 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
   "github_missing", "github_too_new", "github_used", "github_checking",
   "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
-  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress", "other",
+  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
+  // Voice call end reasons (`voice_conversation_ended`, feature "chat").
+  "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
+  // Focus Home prompt block & instant project failure reasons, plus Artifacts auto-save cap reasons.
+  "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+  "push_too_large", "file_too_large", "storage_quota",
 ]);
+
+const GITHUB_AUTH_CONNECT_MODE_SET: ReadonlySet<string> = new Set(GITHUB_AUTH_CONNECT_MODE_VALUES);
 
 function safeStringProperty(
   event: ProductAnalyticsEventName,
@@ -1377,6 +1520,9 @@ function safeStringProperty(
   if (key === "reason" && event === "ade_feature_used") {
     return FEATURE_FAILURE_REASONS.has(safe) ? safe : null;
   }
+  if (key === "connect_mode" && event === "ade_github_auth_resolved") {
+    return GITHUB_AUTH_CONNECT_MODE_SET.has(safe) ? safe : null;
+  }
   const allowlist = SAFE_STRING_VALUES[key];
   return !allowlist || allowlist.has(safe) ? safe : null;
 }
@@ -1399,7 +1545,7 @@ const BACKGROUND_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_update_auto_applied", "ade_update_auto_apply_cancelled", "ade_update_prompted",
   "ade_brain_recovered", "ade_renderer_recovered", "ade_publish_failing", "ade_relay_suppressed",
   "ade_account_session_unreadable", "ade_tool_fetched", "ade_brain_action_failed",
-  "ade_resource_pressure",
+  "ade_resource_pressure", "ade_github_auth_resolved",
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   "copilot_session", "copilot_brake", "copilot_annotation",
   "$exception",

@@ -99,6 +99,8 @@ export type LayerReleaseComponent = {
 };
 
 export type LayerReleaseShellCompat = {
+  minShellVersion?: string;
+  maxShellVersion?: string;
   shellNativeHash: string;
   abiHash: string;
   schemaFingerprint: string;
@@ -126,6 +128,8 @@ export type LayerRelease = {
 export type LayerGateFailure =
   | "platform_unsupported"
   | "shell_compat_missing"
+  | "shell_too_old"
+  | "shell_too_new"
   | "shell_native_hash_mismatch"
   | "abi_hash_mismatch"
   | "schema_changed"
@@ -274,6 +278,10 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
     platforms = parsedPlatforms.length > 0 ? parsedPlatforms : null;
   }
   const compat = asRecord(rec.shellCompat);
+  const minShellVersion = compat?.minShellVersion == null ? null : str(compat.minShellVersion, 64);
+  const maxShellVersion = compat?.maxShellVersion == null ? null : str(compat.maxShellVersion, 64);
+  if (compat?.minShellVersion != null && !minShellVersion) return null;
+  if (compat?.maxShellVersion != null && !maxShellVersion) return null;
   const shellNativeHash = str(compat?.shellNativeHash, 256);
   const abiHash = str(compat?.abiHash, 256);
   const schemaFingerprint = str(compat?.schemaFingerprint, 256);
@@ -312,7 +320,15 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
     seq,
     keyId,
     createdAt: str(rec.createdAt, 64),
-    shellCompat: { shellNativeHash, abiHash, schemaFingerprint, dbCompat, syncProtocol },
+    shellCompat: {
+      ...(minShellVersion ? { minShellVersion } : {}),
+      ...(maxShellVersion ? { maxShellVersion } : {}),
+      shellNativeHash,
+      abiHash,
+      schemaFingerprint,
+      dbCompat,
+      syncProtocol,
+    },
     components: { desktop, brain },
     media,
   };
@@ -334,6 +350,7 @@ export function evaluateLayerReleaseGates(input: {
   offer: LayerOffer;
   platform: NodeJS.Platform;
   builtin: BuiltinShellCompat | null;
+  shellVersion?: string;
   effectiveVersion: string;
   effectiveFloor: number;
   quarantinedLayerIds: ReadonlySet<string>;
@@ -357,7 +374,20 @@ export function evaluateLayerReleaseGates(input: {
   if (!builtin) {
     return { ok: false, gate: "shell_compat_missing", detail: "Built-in shell-compat.json is missing." };
   }
-  // Gate 2 + 3: native and ABI contract of this exact shell.
+  // Gate 2 + 3: native, ABI, and shell version bounds of this exact shell.
+  const shellVersion = input.shellVersion ?? builtin.shellVersion;
+  if (release.shellCompat.minShellVersion) {
+    const shellVsMin = compareLayerSemver(shellVersion, release.shellCompat.minShellVersion);
+    if (shellVsMin === null || shellVsMin < 0) {
+      return { ok: false, gate: "shell_too_old", detail: "Installed shell is older than the release's minShellVersion." };
+    }
+  }
+  if (release.shellCompat.maxShellVersion) {
+    const shellVsMax = compareLayerSemver(shellVersion, release.shellCompat.maxShellVersion);
+    if (shellVsMax === null || shellVsMax > 0) {
+      return { ok: false, gate: "shell_too_new", detail: "Installed shell is newer than the release's maxShellVersion." };
+    }
+  }
   if (release.shellCompat.shellNativeHash !== builtin.shellNativeHash) {
     return { ok: false, gate: "shell_native_hash_mismatch", detail: "Release targets another native shell." };
   }
@@ -422,6 +452,24 @@ class LayerDownloadError extends Error {
   }
 }
 
+function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0): boolean {
+  if (signal.aborted) return true;
+  if (depth >= 8) return false;
+  const rec = asRecord(error);
+  if (!rec) return false;
+  if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+  if (
+    rec.code === "UND_ERR_CONNECT_TIMEOUT"
+    || rec.code === "UND_ERR_HEADERS_TIMEOUT"
+    || rec.code === "UND_ERR_BODY_TIMEOUT"
+    || rec.code === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+  if (rec.cause && rec.cause !== error) return isDownloadTimeoutError(rec.cause, signal, depth + 1);
+  return false;
+}
+
 /**
  * Downloads `url` with a hard byte cap and timeout. Never sends credentials:
  * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
@@ -432,6 +480,7 @@ async function fetchBoundedBytes(
   url: string,
   options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
 ): Promise<Buffer> {
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs);
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -440,10 +489,11 @@ async function fetchBoundedBytes(
       credentials: "omit",
       cache: "no-store",
       redirect: "follow",
-      signal: AbortSignal.timeout(options.timeoutMs),
+      signal: timeoutSignal,
     });
   } catch (error) {
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
@@ -455,7 +505,13 @@ async function fetchBoundedBytes(
     throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
   }
   if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
+    let buffer: Buffer;
+    try {
+      buffer = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+      throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
+    }
     if (buffer.length > options.maxBytes) throw new LayerDownloadError("too_large", "Layer download exceeds its size cap.");
     options.onBytes?.(buffer.length);
     return buffer;
@@ -478,7 +534,8 @@ async function fetchBoundedBytes(
     }
   } catch (error) {
     if (error instanceof LayerDownloadError) throw error;
-    throw new LayerDownloadError("network", error instanceof Error ? error.message : String(error));
+    const reason = isDownloadTimeoutError(error, timeoutSignal) ? "timeout" : "network";
+    throw new LayerDownloadError(reason, error instanceof Error ? error.message : String(error));
   }
   return Buffer.concat(chunks, total);
 }
@@ -631,6 +688,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     offer: options.offer,
     platform,
     builtin: options.builtinCompat,
+    shellVersion: options.runtimeEnv.shellVersion,
     effectiveVersion: options.effectiveVersion,
     effectiveFloor: effectiveFloorFor([...stores.values()], options.runtimeEnv.bakedFloor ?? 0),
     quarantinedLayerIds: quarantined,

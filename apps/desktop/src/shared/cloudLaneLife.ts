@@ -159,6 +159,9 @@ export async function cloudRestingWorkState(
   return { unpushed: null, unpushedLanes: [], message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true };
 }
 
+/** Said when `CloudLaneDeleteOptions.onlyBefore` passed on the way to the delete (the device slept). */
+export const CLOUD_LANE_CHECK_TOO_OLD = `The check of this computer is too old to delete it now, so ${BRAND.NAME} kept it. Try again.`;
+
 /** What a person picked when they deleted a cloud lane. */
 export type CloudLaneDeleteOptions = {
   /** Keep its saved chats on ADE Cloud. Off: they go with the lane. */
@@ -180,6 +183,11 @@ export type CloudLaneDeleteOptions = {
    * and the answer says to check again.
    */
   onlyIfRestedAt?: number;
+  /**
+   * Epoch ms on this device: a move's check of the computer holds until then
+   * (the computer refuses new work that long). Later, nothing is deleted.
+   */
+  onlyBefore?: number;
 };
 
 export type CloudLaneDeleteResult = {
@@ -280,6 +288,8 @@ export type CloudLaneJobSnapshot = {
   requestedByChat: string | null;
   /** That request card's id, so the card matches this job and no later one. Absent on older records. */
   requestId?: string | null;
+  /** True once a tier-request job is online while the asking chat is still being told to resume. */
+  requestResumePending?: boolean;
   /**
    * A resize that also grows the disk: the disk's new size in GB. Null (or
    * absent, from an older record) keeps the disk as it is.
@@ -327,6 +337,7 @@ export type CloudLaneLifeMethod =
   | "changeTier"
   | "listJobs"
   | "retryJob"
+  | "promoteJobNow"
   | "cancelJob"
   | "dismissJob";
 
@@ -342,6 +353,7 @@ export type CloudLaneLifeResults = {
   changeTier: CloudLaneJobSnapshot;
   listJobs: CloudLaneJobSnapshot[];
   retryJob: CloudLaneJobSnapshot | null;
+  promoteJobNow: CloudLaneJobSnapshot | null;
   cancelJob: CloudLaneJobSnapshot | null;
   dismissJob: CloudLaneJobSnapshot | null;
 };

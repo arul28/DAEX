@@ -45,12 +45,35 @@ final class MachineConnection {
   let machineKey: String
   private(set) var profile: HostConnectionProfile
   private(set) var phase: Phase = .idle
+  /// What the screens draw for this link. `phase` and `isLive` are the socket.
+  private(set) var presentedLink: SyncPresentedLink = .offline {
+    didSet {
+      if presentedLink == .live { linkDroppedAt = nil }
+      guard presentedLink != .resuming else { return }
+      endLinkHold()
+      resumingWaiters.releaseAll()
+    }
+  }
+  /// When the live link went down. Nil while it is up.
+  private(set) var linkDroppedAt: Date?
+  /// Runs while a dropped link keeps its place on the screens (`SyncLinkHold`).
+  private var linkHoldTask: Task<Void, Never>?
+  /// Waits, in seconds, before the first dials after a link that held dropped.
+  /// They come before `machineConnectionBackoffNanoseconds` and do not count
+  /// as its failures.
+  private var quickRedials: [Double] = []
+  private let resumingWaiters = SyncResumingWaiters()
   private(set) var rosterProjects: [RemoteRosterProject]
   private(set) var rosterRevision = 0
+  /// The live link brought its roster, or said that nothing changed. False
+  /// from the hello until then, while the rows are the last link's.
+  private(set) var rosterAnswered = false
+  private(set) var liveMetaRevision = 0
   /// Older chats the user loaded per project id (`rosterChatPagesV1`), beyond
-  /// the roster's head rows. Not persisted; a full snapshot drops them.
+  /// the roster's head rows. Not persisted; a full snapshot has them read again.
   private(set) var rosterOlderChats: [String: RosterOlderChats] = [:]
   private var rosterOlderChatsGeneration = 0
+  private var rosterOlderChatsReread: Task<Void, Never>?
 
   /// The roster with the older chats the user loaded.
   var rosterProjectsIncludingOlderChats: [RemoteRosterProject] {
@@ -96,7 +119,15 @@ final class MachineConnection {
   private(set) var hostLiveUpdating: SyncHostLiveUpdating?
   /// Going-away notice announced over `host_health.goingAway` (sleep, quit,
   /// drain, or cloud rest). Replaced by every hello and `host_health` frame.
-  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway?
+  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway? {
+    didSet { syncService?.noteCloudRestAnnounced(fleetKey: machineKey, goingAway: hostLiveGoingAway) }
+  }
+
+  /// Chats read here in the seconds a push gives the app in the background
+  /// (`SyncService.readPushedChat`): the one dial that is made there. The link
+  /// stays up until the last of them is done.
+  var pushedChatReads = 0
+  var readsPushedChat: Bool { pushedChatReads > 0 }
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
@@ -115,8 +146,14 @@ final class MachineConnection {
   private var compressionThresholdBytes = syncApplicationCompressionThresholdBytes
   private var chunkedEnvelopes = false
   private var maxFrameBytes = syncDefaultMaxFrameBytes
+  private static var nextIncarnation: UInt64 = 0
+  /// Monotonic incarnation unique to this `MachineConnection` instance so
+  /// recreating a connection under the same `machineKey` never aliases an old
+  /// `rosterRevision`.
+  let incarnation: UInt64
   private var rosterSeq: Int?
   private var rosterPersistTask: Task<Void, Never>?
+  private var rosterPersistDirty = false
   private var heartbeatTask: Task<Void, Never>?
   private var lastInboundUptime: TimeInterval = 0
   private var consecutiveFailures = 0
@@ -125,6 +162,9 @@ final class MachineConnection {
   private(set) var gaveUp = false
   /// The route the live socket took (nil while not live).
   private(set) var liveRouteKind: SyncConnectionRouteKind?
+  /// The route of the last live socket, for the screens while the link is
+  /// dialed again after a return to the app.
+  private(set) var presentedRouteKind: SyncConnectionRouteKind?
   /// The address the live socket dialed (nil while not live). A side channel
   /// to this machine (the Apple device video) resolves against it, never
   /// against the focused machine's address.
@@ -180,8 +220,8 @@ final class MachineConnection {
     let lateWrite: LateWriteWaiter?
   }
 
-  /// App Group key of this machine's offline roster (shared with the focused
-  /// connection's cache for the same machine).
+  /// `RosterCacheStore` key of this machine's offline roster (shared with the
+  /// focused connection's cache for the same machine).
   private let rosterCacheKey: String?
 
   init(
@@ -190,13 +230,15 @@ final class MachineConnection {
     syncService: SyncService,
     registry: ChatThreadRegistry
   ) {
+    Self.nextIncarnation &+= 1
+    self.incarnation = Self.nextIncarnation
     self.machineKey = machineKey
     self.profile = profile
     self.syncService = syncService
     self.registry = registry
     let cacheKey = syncService.fleetRosterCacheKey(for: profile)
     self.rosterCacheKey = cacheKey
-    self.rosterProjects = cacheKey.map(MachineConnection.loadCachedRoster(cacheKey:)) ?? []
+    self.rosterProjects = cacheKey.map(RosterCacheStore.shared.roster(for:)) ?? []
     self.hostName = nonEmptyTrimmed(profile.hostName)
   }
 
@@ -209,6 +251,8 @@ final class MachineConnection {
     return BotChatLink(machineKey: machineKey, generation: generation, chatStreaming: supportsChatStreaming, chatLogV2: supportsChatLogV2)
   }
   var isRunning: Bool { runTask != nil }
+  /// A dial runs or follows by itself.
+  var redials: Bool { isRunning && !gaveUp && !isAttentionPhase }
 
   func updateProfile(_ profile: HostConnectionProfile) {
     if self.profile.port != profile.port {
@@ -234,12 +278,46 @@ final class MachineConnection {
   }
 
   /// Stop and close the socket. `clearAttention` lets a user retry a machine
-  /// that needed attention.
-  func stop(reason: String, clearAttention: Bool = false) {
+  /// that needed attention. Ordinary disconnects/backgrounding flush any
+  /// pending coalesced roster save so recent updates survive offline relaunch;
+  /// sign-out and machine removal pass `discardPendingRoster: true`.
+  /// `resumes` is for an app that leaves the screen: a link that was live keeps
+  /// its place on the screens until the fleet dials it again.
+  /// `keepsWaiters`: the same link is dialed again at once, so a tap that waits
+  /// for it goes on waiting.
+  func stop(
+    reason: String,
+    clearAttention: Bool = false,
+    discardPendingRoster: Bool = false,
+    resumes: Bool = false,
+    keepsWaiters: Bool = false
+  ) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
-    discardPendingRosterSave()
+    presentedLink = resumes && presentedLink.showsLive ? .resuming : .offline
+    endLinkHold()
+    quickRedials = []
+    // What a person asked for before they left the app does not run later.
+    if !keepsWaiters { resumingWaiters.releaseAll() }
+    if discardPendingRoster {
+      discardPendingRosterSave()
+      rosterOlderChatsGeneration &+= 1
+      if !rosterOlderChats.isEmpty {
+        rosterOlderChats = [:]
+      }
+    } else {
+      flushPendingRosterSave()
+      var clearedLoading = false
+      for (projectId, var state) in rosterOlderChats where state.loading {
+        state.loading = false
+        rosterOlderChats[projectId] = state
+        clearedLoading = true
+      }
+      if clearedLoading {
+        rosterOlderChatsGeneration &+= 1
+      }
+    }
     waitingToRetry = false
     closeSocket(reason: reason)
     if clearAttention {
@@ -285,6 +363,18 @@ final class MachineConnection {
     }
   }
 
+  /// The app leaves the screen. A link that already gave up, or waits for the
+  /// user, keeps saying so.
+  func stopForBackground() {
+    if isRunning || isLive {
+      stop(reason: "App in background.", resumes: true)
+      // The return's own dial says how long the link is away.
+      linkDroppedAt = nil
+    } else {
+      flushPendingRosterSave()
+    }
+  }
+
   /// Let a connection that ran out of retries dial again (the caller starts
   /// it). A no-op for any other connection.
   func resumeAfterGivingUp() {
@@ -296,7 +386,7 @@ final class MachineConnection {
 
   /// Something says the machine may answer now (the user tapped Connect, the
   /// account shows it online, the network changed): a connection sleeping
-  /// out its backoff (up to 5 minutes) or one that gave up is stopped with a
+  /// out its backoff (up to 2 minutes) or one that gave up is stopped with a
   /// fresh retry budget, so the caller's `start()` dials at once. A dial in
   /// progress or a live link is left alone.
   func dialSoonerIfWaiting() {
@@ -306,7 +396,10 @@ final class MachineConnection {
     }
     guard waitingToRetry else { return }
     consecutiveFailures = 0
-    stop(reason: "Retrying now.")
+    let held = linkHoldTask != nil
+    let droppedAt = linkDroppedAt
+    stop(reason: "Retrying now.", resumes: held, keepsWaiters: held)
+    if held, let droppedAt { holdDroppedLink(since: droppedAt) }
   }
 
   private var isAttentionPhase: Bool {
@@ -380,7 +473,10 @@ final class MachineConnection {
           consecutiveFailures = 0
           await receiveLoop(for: result.task, generation: dialGeneration)
           guard generation == dialGeneration, !Task.isCancelled else { return }
+          let liveFor = liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+          if liveFor >= 10 { quickRedials = [1, 3, 5] }
           closeSocket(reason: "Connection closed.")
+          holdDroppedLink()
           setPhase(.offline(message: nil))
         }
       } catch is CancellationError {
@@ -403,6 +499,16 @@ final class MachineConnection {
         }
         setPhase(.offline(message: SyncUserFacingError.message(for: error)))
       }
+      if presentedLink != .offline, linkHoldTask == nil {
+        presentedLink = .offline
+        onChange?()
+      }
+      if let wait = nextQuickRedial() {
+        waitingToRetry = true
+        try? await Task.sleep(for: .seconds(wait))
+        if generation == runGeneration { waitingToRetry = false }
+        continue
+      }
       consecutiveFailures += 1
       guard let delay = machineConnectionBackoffNanoseconds(failures: consecutiveFailures) else {
         machineConnectionLog.notice("fleet gives up machine=\(self.machineKey, privacy: .public) failures=\(self.consecutiveFailures)")
@@ -417,8 +523,21 @@ final class MachineConnection {
     }
   }
 
+  /// The wait before the next dial of a link that dropped a moment ago. The
+  /// screens say "Reconnecting…" all that time, so a computer that is on again
+  /// is back within seconds, as on the desktop.
+  private func nextQuickRedial() -> Double? {
+    if !quickRedials.isEmpty { return quickRedials.removeFirst() }
+    guard let droppedAt = linkDroppedAt ?? syncService?.machineFleet?.dropTime(of: machineKey),
+          SyncLinkHold.applies(after: hostLiveGoingAway),
+          Date().timeIntervalSince(droppedAt) < MachineRowState.redialingWindow
+    else { return nil }
+    return 5
+  }
+
   private func mayDial(_ syncService: SyncService) -> Bool {
     !syncService.fleetHelloOnHold && !syncService.fleetBlockedMachineKeys.contains(machineKey)
+      && (readsPushedChat || syncService.machineFleet?.isInBackground != true)
   }
 
   /// Apply `hello_ok`. Returns false when the host cannot serve a roster peer.
@@ -471,10 +590,12 @@ final class MachineConnection {
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
+    presentedRouteKind = liveRouteKind
     liveAddress = result.address
     liveSinceUptime = ProcessInfo.processInfo.systemUptime
     lastInboundUptime = ProcessInfo.processInfo.systemUptime
     lastUpdateAt = Date()
+    rosterAnswered = false
     setPhase(.live)
     startHeartbeat(
       intervalNanoseconds: syncClientHeartbeatIntervalNanoseconds(serverIntervalMs: payload["heartbeatIntervalMs"]),
@@ -484,6 +605,8 @@ final class MachineConnection {
     if pipelinedAccepted < 1 || (supportsRosterFocus && rosterFocusProjectId != dialedFocusProjectId) {
       subscribeRoster()
     }
+    // Older chats whose read again the last link did not finish.
+    readStaleOlderRosterChatsAgain()
     restoreChatSubscriptions()
     restoreTerminalSubscriptions()
     // Over the relay the host closes this socket when the account proof in
@@ -551,74 +674,176 @@ final class MachineConnection {
       "phase": String(describing: next).prefix(160).description,
     ])
     phase = next
+    switch next {
+    case .live: presentedLink = .live
+    // A dial after a return to the app keeps `.resuming` until it ends.
+    case .idle, .connecting: break
+    case .offline where linkHoldTask != nil: break
+    case .offline, .needsUpdate, .needsAttention: presentedLink = .offline
+    }
     onChange?()
+  }
+
+  /// The live link dropped and is dialed again: the screens keep it for a
+  /// moment.
+  private func holdDroppedLink(since droppedAt: Date = Date()) {
+    guard presentedLink.showsLive else { return }
+    linkDroppedAt = droppedAt
+    guard SyncLinkHold.applies(after: hostLiveGoingAway) else { return }
+    let isCloud = syncService?.machineFleet?.cloudMachineKeys.contains(machineKey) == true
+    let left = SyncLinkHold.duration(isCloud: isCloud) - Date().timeIntervalSince(droppedAt)
+    guard left > 0 else {
+      presentedLink = .offline
+      return
+    }
+    presentedLink = .resuming
+    linkHoldTask?.cancel()
+    linkHoldTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(left))
+      guard !Task.isCancelled, let self else { return }
+      self.linkHoldTask = nil
+      guard self.presentedLink == .resuming, self.phase != .live else { return }
+      self.presentedLink = .offline
+      self.onChange?()
+    }
+  }
+
+  /// This computer was live over the focused link since.
+  func forgetDrop() {
+    guard linkHoldTask == nil else { return }
+    linkDroppedAt = nil
+  }
+
+  private func endLinkHold() {
+    linkHoldTask?.cancel()
+    linkHoldTask = nil
   }
 
   // MARK: - Receive
 
   private func receiveLoop(for task: URLSessionWebSocketTask, generation loopGeneration: UInt64) async {
-    while socket === task, generation == loopGeneration, !Task.isCancelled {
-      let message: URLSessionWebSocketTask.Message
-      do {
-        message = try await task.receive()
-      } catch {
-        if socket === task {
-          let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-          machineConnectionLog.notice(
-            "fleet socket closed machine=\(self.machineKey, privacy: .public) code=\(task.closeCode.rawValue) reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
-          )
-          if heartbeatClosedSocket !== task { SyncLiveDropReport.report(
-            connection: "fleet",
-            routeKind: liveRouteKind,
-            closeCode: syncWebSocketCloseCode(task),
-            connectionAgeSeconds: liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 },
-            error: error
-          ) }
+    let workerTask = Task.detached(priority: .userInitiated) { [weak self] in
+      let decoder = JSONDecoder()
+      let chunkBox = SyncReceiveChunkAssemblerBox()
+      defer { chunkBox.cancel() }
+      while !Task.isCancelled {
+        let message: URLSessionWebSocketTask.Message
+        do {
+          message = try await task.receive()
+        } catch {
+          await self?.handleReceiveSocketError(error, task: task, generation: loopGeneration)
+          return
         }
-        return
-      }
-      guard socket === task, generation == loopGeneration else { return }
-      var binaryFrame: Data?
-      let text: String
-      switch message {
-      case .string(let value):
-        text = value
-      case .data(let data):
-        if SyncBinaryFrame.isBinaryFrame(data) {
-          binaryFrame = data
+        var binaryFrame: Data?
+        let text: String
+        switch message {
+        case .string(let value):
+          text = value
+        case .data(let data):
+          if SyncBinaryFrame.isBinaryFrame(data) {
+            binaryFrame = data
+            text = ""
+          } else {
+            text = String(decoding: data, as: UTF8.self)
+          }
+        @unknown default:
           text = ""
-        } else {
-          text = String(decoding: data, as: UTF8.self)
         }
-      @unknown default:
-        text = ""
-      }
-      lastInboundUptime = ProcessInfo.processInfo.systemUptime
-      // `receiveLoop` only runs after `hello_ok` has already completed in
-      // `dialFleetConnection`. Keep a zero-allocation prefilter for any stray
-      // relay control frame so normal traffic never calls `JSONSerialization`
-      // on `@MainActor` before `Task.detached` decodes it.
-      if binaryFrame == nil,
-         syncRelayTransportControl(fromText: text) != nil {
-        continue
-      }
-      do {
-        let frame = binaryFrame
-        let preprocessed = try await Task.detached(priority: .userInitiated) {
-          if let frame { return try syncPreprocessIncomingData(frame) }
-          return try syncPreprocessIncoming(text)
-        }.value
-        guard socket === task, generation == loopGeneration else { return }
-        if let preprocessed {
-          await handle(preprocessed, generation: loopGeneration)
+        // `receiveLoop` only runs after `hello_ok` has already completed in
+        // `dialFleetConnection`. Record inbound activity before dropping stray
+        // relay control frames so heartbeat silence checks see the live link.
+        if binaryFrame == nil,
+           syncRelayTransportControl(fromText: text) != nil {
+          let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+          if !keepGoing { return }
+          continue
         }
-      } catch {
-        machineConnectionLog.error(
-          "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
-        )
-        return
+        do {
+          switch try chunkBox.preprocess(
+            binaryFrame: binaryFrame,
+            text: text,
+            decoder: decoder,
+            discardNestedDecodeErrors: true
+          ) {
+          case .envelope(let preprocessed):
+            let keepGoing = await self?.deliverPreprocessedFrame(
+              preprocessed,
+              task: task,
+              generation: loopGeneration
+            ) ?? false
+            if !keepGoing { return }
+          case .bufferedOrDroppedChunk:
+            // Validated partial chunk or unreadable inner nested envelope:
+            // record live wire traffic and continue reading.
+            let keepGoing = await self?.noteInboundActivity(task: task, generation: loopGeneration) ?? false
+            if !keepGoing { return }
+            continue
+          case .ignored:
+            continue
+          }
+        } catch {
+          await self?.handleReceiveDecodeError(error, task: task, generation: loopGeneration)
+          return
+        }
       }
     }
+    await withTaskCancellationHandler {
+      await workerTask.value
+    } onCancel: {
+      workerTask.cancel()
+    }
+  }
+
+  private func handleReceiveSocketError(
+    _ error: Error,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) {
+    guard socket === task, generation == loopGeneration else { return }
+    let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    machineConnectionLog.notice(
+      "fleet socket closed machine=\(self.machineKey, privacy: .public) code=\(task.closeCode.rawValue) reason=\(reason, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+    )
+    if heartbeatClosedSocket !== task {
+      SyncLiveDropReport.report(
+        connection: "fleet",
+        routeKind: liveRouteKind,
+        closeCode: syncWebSocketCloseCode(task),
+        connectionAgeSeconds: liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 },
+        error: error
+      )
+    }
+  }
+
+  private func handleReceiveDecodeError(
+    _ error: Error,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) {
+    guard socket === task, generation == loopGeneration else { return }
+    machineConnectionLog.error(
+      "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
+    )
+  }
+
+  private func noteInboundActivity(
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) -> Bool {
+    guard socket === task, generation == loopGeneration else { return false }
+    lastInboundUptime = ProcessInfo.processInfo.systemUptime
+    return true
+  }
+
+  private func deliverPreprocessedFrame(
+    _ pre: SyncPreprocessedEnvelope,
+    task: URLSessionWebSocketTask,
+    generation loopGeneration: UInt64
+  ) async -> Bool {
+    guard socket === task, generation == loopGeneration else { return false }
+    lastInboundUptime = ProcessInfo.processInfo.systemUptime
+    await handle(pre, generation: loopGeneration)
+    return socket === task && generation == loopGeneration
   }
 
   private func handle(_ pre: SyncPreprocessedEnvelope, generation frameGeneration: UInt64) async {
@@ -658,19 +883,27 @@ final class MachineConnection {
           "dbVersion": 0,
         ])
       }
+    case "account_projects_changed":
+      Task { await AccountProjectStore.shared.refresh() }
     case "command_ack":
       if let dict = payload as? [String: Any], let accepted = dict["accepted"] as? Bool, !accepted {
         let message = dict["message"] as? String ?? "Remote command rejected."
-        resolve(requestId: pre.requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
+        var details = [NSLocalizedDescriptionKey: message]
+        details["ADEErrorCode"] = dict["code"] as? String ?? (dict["error"] as? [String: Any])?["code"] as? String
+        resolve(requestId: pre.requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: details)))
       }
-    case "command_result", "chat_history", "chat_tool_result", "file_response", "relay_reauthorize_result",
+    case "command_result", "chat_history", "chat_history_page", "chat_tool_result", "file_response", "relay_reauthorize_result",
          "project_set_icon_result", "roster_chats", "terminal_snapshot", "terminal_history",
          // The project actions Start on and Add project send to a computer
          // that is not the primary.
          "project_browse_result", "project_default_parent_dir", "project_open_result",
          "project_create_result", "project_clone_result", "project_forget_result",
          "project_list_my_github_repos_result":
-      resolve(requestId: pre.requestId, result: .success(payload))
+      if case let .chatHistoryPage(decodedPage) = pre.decodedHotPayload {
+        resolve(requestId: pre.requestId, result: .success(decodedPage))
+      } else {
+        resolve(requestId: pre.requestId, result: .success(payload))
+      }
     case "terminal_data":
       handleTerminalData(payload)
     case "terminal_exit":
@@ -678,25 +911,52 @@ final class MachineConnection {
     case "terminal_input_ack":
       if let dict = payload as? [String: Any] { terminalStream.handleAcknowledgement(dict) }
     case "roster_snapshot":
-      // Decoded off the main actor: a full roster is large enough to hang the
-      // app. The receive loop awaits each frame, so ordering holds.
-      let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
-      guard let snapshot, generation == frameGeneration else { return }
-      applyRosterSnapshot(snapshot)
+      if case let .rosterSnapshot(snapshot) = pre.decodedHotPayload {
+        applyRosterSnapshot(snapshot)
+      } else {
+        // Legacy fallback when frame bypassed single-pass hot decode.
+        let snapshot = await machineConnectionDecodeOffMain(payload, as: RemoteRosterSnapshotPayload.self)
+        guard let snapshot, generation == frameGeneration else { return }
+        applyRosterSnapshot(snapshot)
+      }
     case "roster_delta":
-      let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
-      guard let delta, generation == frameGeneration else { return }
-      applyRosterDelta(delta)
-    case "chat_subscribe" where BotChatStreams.shared.claims(payload, machineKey: machineKey),
-         "chat_event" where BotChatStreams.shared.claims(payload, machineKey: machineKey):
-      // A scout's chat: its stream owns the answer and the rows.
-      await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      if case let .rosterDelta(delta) = pre.decodedHotPayload {
+        applyRosterDelta(delta)
+      } else {
+        let delta = await machineConnectionDecodeOffMain(payload, as: RemoteRosterDeltaPayload.self)
+        guard let delta, generation == frameGeneration else { return }
+        applyRosterDelta(delta)
+      }
+    case "chat_subscribe":
+      if case let .chatSubscribe(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: machineKey) {
+          if let dict = (try? JSONSerialization.jsonObject(with: frame.rawData)) as? [String: Any] {
+            await BotChatStreams.shared.receive(type: pre.type, payload: dict, machineKey: machineKey, generation: frameGeneration)
+          }
+        } else {
+          applyDecodedChatSnapshot(frame)
+        }
+      } else if BotChatStreams.shared.claims(payload, machineKey: machineKey) {
+        await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      } else {
+        await handleChatSnapshot(payload, generation: frameGeneration)
+      }
+    case "chat_event":
+      if case let .chatEvent(frame) = pre.decodedHotPayload {
+        if BotChatStreams.shared.claims(sessionId: frame.sessionId, machineKey: machineKey) {
+          if let dict = (try? JSONSerialization.jsonObject(with: frame.liveEvent.raw)) as? [String: Any] {
+            await BotChatStreams.shared.receive(type: pre.type, payload: dict, machineKey: machineKey, generation: frameGeneration)
+          }
+        } else {
+          applyDecodedChatEvent(frame)
+        }
+      } else if BotChatStreams.shared.claims(payload, machineKey: machineKey) {
+        await BotChatStreams.shared.receive(type: pre.type, payload: payload, machineKey: machineKey, generation: frameGeneration)
+      } else {
+        await handleChatEvent(payload, generation: frameGeneration)
+      }
     case "bots_event":
       BotsStore.shared.handleEvent(payload)
-    case "chat_subscribe":
-      await handleChatSnapshot(payload, generation: frameGeneration)
-    case "chat_event":
-      await handleChatEvent(payload, generation: frameGeneration)
     case "appControl.streamFrame":
       syncService?.receiveAppControlFrame(payload, machineKey: machineKey) { receipt in
         _ = send(type: "appControl.streamAck", requestId: nil, payload: receipt)
@@ -782,11 +1042,21 @@ final class MachineConnection {
         Task { @MainActor [weak self] in
           guard let self, self.generation == sendGeneration, self.socket === socket else { return }
           self.closeSocket(reason: "Send failed.")
+          self.holdDroppedLink()
           self.setPhase(.offline(message: nil))
         }
       }
     }
     return true
+  }
+
+  /// Holds what is asked for while the link dials again after a return to the
+  /// app or a drop. It is then sent once, over that dial, or fails as with no
+  /// link.
+  func waitForResumingLink() async throws {
+    guard presentedLink == .resuming else { return }
+    await resumingWaiters.wait(atMost: linkHoldTask == nil ? nil : SyncLinkHold.requestWait)
+    try Task.checkCancellation()
   }
 
   func request(
@@ -800,6 +1070,7 @@ final class MachineConnection {
     lateWriteAction: String? = nil,
     lateWriteMachineName: String? = nil
   ) async throws -> Any {
+    try await waitForResumingLink()
     guard socket != nil, phase == .live else {
       throw NSError(
         domain: "ADE",
@@ -948,6 +1219,7 @@ final class MachineConnection {
       ])
     }
     requestRosterSnapshot()
+    Task { await AccountProjectStore.shared.refresh(startingNow: true) }
   }
 
   /// Removes a folder's entry from this machine (`project_forget_request`).
@@ -1171,11 +1443,36 @@ final class MachineConnection {
     subscribeRoster()
   }
 
+  /// True while this live connection still has older roster chats to page in
+  /// for `projectId`.
+  func hasMoreOlderRosterChats(projectId: String) -> Bool {
+    guard presentedLink.showsLive,
+          let project = rosterProjects.first(where: { $0.projectId == projectId })
+    else { return false }
+    if let older = rosterOlderChats[projectId] {
+      if older.reachedEnd { return false }
+      return older.next != nil || project.unloadedChatCount > 0
+    }
+    return project.unloadedChatCount > 0
+  }
+
+  /// True while an older roster chat page request is in flight for `projectId`.
+  func isLoadingOlderRosterChats(projectId: String) -> Bool {
+    rosterOlderChats[projectId]?.loading == true
+  }
+
+  /// True once at least one older-chat paging state exists for `projectId`.
+  func hasLoadedOlderRosterChats(projectId: String) -> Bool {
+    rosterOlderChats[projectId] != nil
+  }
+
   /// Load older chats of a project (`roster_chats_request`): the next page,
   /// or with `all` every page left. Does nothing when the host sent every chat.
   func loadOlderRosterChats(projectId: String, all: Bool = false) async {
+    // The next page starts where a read that is running ends.
+    await rosterOlderChatsReread?.value
     for _ in 0..<(all ? 40 : 1) {
-      guard isLive,
+      guard presentedLink.showsLive,
             let project = rosterProjects.first(where: { $0.projectId == projectId }),
             project.unloadedChatCount > 0 || rosterOlderChats[projectId] != nil
       else { return }
@@ -1183,12 +1480,16 @@ final class MachineConnection {
       guard !state.reachedEnd, !state.loading else { return }
       state.loading = true
       rosterOlderChats[projectId] = state
+      onChange?()
       var payload: [String: Any] = ["projectId": projectId, "limit": all ? 500 : 100]
       if let next = state.next { payload["before"] = next.payload }
-      guard let page = await requestRosterChats(payload: payload) else {
+      guard let page = await requestRosterChats(payload: payload),
+            page.projectId == projectId
+      else {
         if var failed = rosterOlderChats[projectId] {
           failed.loading = false
           rosterOlderChats[projectId] = failed
+          onChange?()
         }
         return
       }
@@ -1205,10 +1506,11 @@ final class MachineConnection {
   @discardableResult
   func loadRosterChats(projectId: String, ids: [String]) async -> Bool {
     let wanted = ids.filter { !$0.isEmpty }
-    guard !wanted.isEmpty, isLive,
+    guard !wanted.isEmpty, presentedLink.showsLive,
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
+          page.projectId == projectId,
           !page.chats.isEmpty
     else { return false }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
@@ -1218,8 +1520,36 @@ final class MachineConnection {
     return true
   }
 
+  /// A chat the roster leaves out, found as `SyncService.findUnlistedChat`
+  /// finds one on the focused computer: by id, then in the list as it is now.
+  func findUnlistedChat(_ sessionId: String) async {
+    if await loadUnlistedChat(sessionId) { return }
+    requestRosterSnapshot()
+    // A list that arrives cancels the reads by id before it, so the second one
+    // waits for it.
+    let clock = ContinuousClock()
+    let end = clock.now + .seconds(2)
+    let generation = rosterOlderChatsGeneration
+    while rosterOlderChatsGeneration == generation, clock.now < end, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    guard !Task.isCancelled,
+          !rosterProjects.contains(where: { $0.chats.contains { $0.id == sessionId } })
+    else { return }
+    await loadUnlistedChat(sessionId)
+  }
+
+  @discardableResult
+  private func loadUnlistedChat(_ sessionId: String) async -> Bool {
+    for project in rosterProjects where project.unloadedChatCount > 0 {
+      if await loadRosterChats(projectId: project.projectId, ids: [sessionId]) { return true }
+    }
+    return false
+  }
+
   private func requestRosterChats(payload: [String: Any]) async -> RemoteRosterChatsPayload? {
     let generation = rosterOlderChatsGeneration
+    let accountGeneration = syncService?.accountDataGeneration
     do {
       let raw = try await request(
         type: "roster_chats_request",
@@ -1227,9 +1557,13 @@ final class MachineConnection {
         timeoutNanoseconds: 20_000_000_000,
         timeoutMessage: "Timed out loading older chats."
       )
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == syncService?.accountDataGeneration
+      else { return nil }
       let page = await machineConnectionDecodeOffMain(raw, as: RemoteRosterChatsPayload.self)
-      guard generation == rosterOlderChatsGeneration else { return nil }
+      guard generation == rosterOlderChatsGeneration,
+            accountGeneration == syncService?.accountDataGeneration
+      else { return nil }
       return page
     } catch {
       return nil
@@ -1243,14 +1577,20 @@ final class MachineConnection {
     send(type: "roster_subscribe", requestId: nil, payload: rosterSubscribePayload(includeSinceSeq: false))
   }
 
+  private func noteRosterAnswered() {
+    guard !rosterAnswered else { return }
+    rosterAnswered = true
+    onChange?()
+  }
+
   private func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
     let next = snapshot.projects.map { $0.excludingIdentityChats() }
     rosterSeq = snapshot.seq
-    // A full snapshot is a fresh start: older chats loaded before it may have
-    // changed or gone, so the user loads them again.
     rosterOlderChatsGeneration &+= 1
-    if !rosterOlderChats.isEmpty {
-      rosterOlderChats = [:]
+    let older = rosterOlderChatsAfterSnapshot(rosterOlderChats, previous: rosterProjects, next: next)
+    let olderChatsChanged = rosterOlderChats.contains { $0.value.chats != older[$0.key]?.chats }
+    rosterOlderChats = older
+    if olderChatsChanged {
       rosterRevision &+= 1
       onChange?()
     }
@@ -1261,7 +1601,34 @@ final class MachineConnection {
       schedulePersistRoster()
       onChange?()
     }
+    noteRosterAnswered()
     applyRosterFreshness(next)
+    readStaleOlderRosterChatsAgain()
+  }
+
+  /// Reads the older chats a full snapshot left stale again and puts each
+  /// project's rows in place at once. A read that fails keeps the rows.
+  private func readStaleOlderRosterChatsAgain() {
+    rosterOlderChatsReread?.cancel()
+    rosterOlderChatsReread = nil
+    let stale = rosterOlderChats.filter(\.value.isStale)
+    guard !stale.isEmpty else { return }
+    let generation = rosterOlderChatsGeneration
+    rosterOlderChatsReread = Task { @MainActor [weak self] in
+      for (projectId, older) in stale {
+        guard let self, !Task.isCancelled, generation == self.rosterOlderChatsGeneration else { return }
+        guard let project = self.rosterProjects.first(where: { $0.projectId == projectId }),
+              let fresh = await rosterOlderChatsReadAgain(older, project: project, request: { payload in
+                await self.requestRosterChats(payload: payload)
+              }),
+              !Task.isCancelled, generation == self.rosterOlderChatsGeneration
+        else { continue }
+        RosterChatLiveMetaStore.shared.ingest(fresh.chats)
+        self.rosterOlderChats[projectId] = fresh
+        self.rosterRevision &+= 1
+        self.onChange?()
+      }
+    }
   }
 
   private func applyRosterDelta(_ delta: RemoteRosterDeltaPayload) {
@@ -1271,34 +1638,50 @@ final class MachineConnection {
       send(type: "roster_subscribe", requestId: nil, payload: [:])
     case .dropped:
       break
-    case let .applied(projects, seq):
+    case let .applied(next, seq):
       rosterSeq = seq
-      let byId = Dictionary(projects.map { ($0.projectId, $0) }, uniquingKeysWith: { first, _ in first })
-      // Keep the previous order stable; new projects go last.
-      var next: [RemoteRosterProject] = rosterProjects.compactMap { byId[$0.projectId] }
-      let known = Set(next.map(\.projectId))
-      next.append(contentsOf: projects.filter { !known.contains($0.projectId) })
+      let changedProjectIds = delta.touchedProjectIds
       let delivered = delta.deliveredChatRows(in: next)
       RosterChatLiveMetaStore.shared.ingest(delivered)
-      if next != rosterProjects {
+      if rosterDeltaChangesContent(changedProjectIds, next: next) {
         // A streaming chat's preview or activity time alone: keep the rows
-        // without a revision or a fleet rebuild (`MachineFleet.machines`
+        // without a structural revision or a fleet rebuild (`MachineFleet.machines`
         // publishes on it). Those rows read the fields from
         // `RosterChatLiveMetaStore`, fed above.
         let liveMetaOnly = rosterChangeIsLiveMetaOnly(
           previous: rosterProjects,
           next: next,
-          changedProjectIds: delta.touchedProjectIds
+          changedProjectIds: changedProjectIds
         )
         rosterProjects = next
-        schedulePersistRoster()
-        if !liveMetaOnly {
+        if liveMetaOnly {
+          // Kept for the flush as the app leaves; a preview is not worth
+          // writing the whole roster every few seconds.
+          rosterPersistDirty = true
+          liveMetaRevision &+= 1
+        } else {
+          schedulePersistRoster()
           rosterRevision &+= 1
           onChange?()
         }
       }
+      noteRosterAnswered()
       applyRosterFreshness(delivered)
     }
+  }
+
+  private func rosterDeltaChangesContent(
+    _ changedProjectIds: Set<String>,
+    next: [RemoteRosterProject]
+  ) -> Bool {
+    guard next.count == rosterProjects.count,
+          next.map(\.projectId) == rosterProjects.map(\.projectId)
+    else { return true }
+    guard !changedProjectIds.isEmpty else { return false }
+    for (index, project) in next.enumerated() where changedProjectIds.contains(project.projectId) {
+      if rosterProjects[index] != project { return true }
+    }
+    return false
   }
 
   private func applyRosterFreshness(_ projects: [RemoteRosterProject]) {
@@ -1312,12 +1695,6 @@ final class MachineConnection {
     registry.applyRosterFreshness(machineKey: machineKey, generationBySessionId: generations)
   }
 
-  static func loadCachedRoster(cacheKey: String) -> [RemoteRosterProject] {
-    guard let data = ADESharedContainer.defaults.data(forKey: cacheKey),
-          let projects = try? JSONDecoder().decode([RemoteRosterProject].self, from: data)
-    else { return [] }
-    return projects.map { $0.excludingIdentityChats() }
-  }
 
   /// Drops a roster save that waits to run. The fleet calls it when the
   /// account leaves: the account change purges the roster caches, and a save
@@ -1325,21 +1702,36 @@ final class MachineConnection {
   func discardPendingRosterSave() {
     rosterPersistTask?.cancel()
     rosterPersistTask = nil
+    rosterPersistDirty = false
+  }
+
+  /// Flushes any pending coalesced roster save on ordinary app backgrounding so
+  /// an offline relaunch still sees recent project updates.
+  func flushPendingRosterSave() {
+    guard rosterPersistDirty || rosterPersistTask != nil else { return }
+    rosterPersistTask?.cancel()
+    rosterPersistTask = nil
+    rosterPersistDirty = false
+    guard let key = rosterCacheKey else { return }
+    RosterCacheStore.shared.saveBeforeSuspension(rosterProjects, for: key)
   }
 
   private func schedulePersistRoster() {
-    rosterPersistTask?.cancel()
     guard let key = rosterCacheKey else { return }
-    let snapshot = rosterProjects
-    rosterPersistTask = Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 600_000_000)
-      guard !Task.isCancelled else { return }
-      // Encode off `@MainActor` so fleet roster updates never hitch UI scrolling.
-      let encoded = await Task.detached(priority: .utility) {
-        try? JSONEncoder().encode(snapshot)
-      }.value
-      guard !Task.isCancelled, let data = encoded else { return }
-      ADESharedContainer.defaults.set(data, forKey: key)
+    rosterPersistDirty = true
+    // Leading-window 3s coalescing: the window that is open keeps its deadline
+    // during a sustained delta stream, so offline state advances with it.
+    guard rosterPersistTask == nil else { return }
+    let accountGeneration = syncService?.accountDataGeneration
+    rosterPersistTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 3_000_000_000)
+      guard let self, !Task.isCancelled else { return }
+      self.rosterPersistTask = nil
+      guard self.rosterPersistDirty else { return }
+      self.rosterPersistDirty = false
+      // An account that left in between took this roster with it.
+      guard accountGeneration == self.syncService?.accountDataGeneration else { return }
+      RosterCacheStore.shared.save(self.rosterProjects, for: key)
     }
   }
 
@@ -1484,6 +1876,98 @@ final class MachineConnection {
         self.registry.markSnapshotStalled(key, message: nil)
       }
       self.onChange?()
+    }
+  }
+
+  private func applyDecodedChatSnapshot(_ frame: SyncDecodedChatSubscribeFrame) {
+    let sessionId = frame.sessionId
+    let rawEventCount = frame.rawEventCount
+    guard supportsChatStreaming else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "noChatStreaming", rawEventCount: rawEventCount)
+      return
+    }
+    guard chatScopes[sessionId] != nil else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "notSubscribed", rawEventCount: rawEventCount)
+      return
+    }
+    if let unavailable = frame.unavailable {
+      let code = unavailable.code ?? "unknown"
+      let message = unavailable.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+      CrashReporting.breadcrumb("chat.stream", message: "fleet chat_subscribe unavailable", data: [
+        "machine": machineKey,
+        "session": sessionId,
+        "code": code,
+      ])
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].unavailableCode = code
+      pendingSnapshotSessionIds.remove(sessionId)
+      snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
+      stalledChatSessionIds.insert(sessionId)
+      if let key = chatThreadKey(sessionId: sessionId) {
+        registry.markSnapshotStalled(key, message: message?.isEmpty == false ? message : nil)
+      }
+      onChange?()
+      return
+    }
+    guard var decoded = frame.snapshot else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "decodeFailed", rawEventCount: rawEventCount)
+      return
+    }
+    decoded.hostSupportsChatLogV2 = supportsChatLogV2
+    guard let key = chatThreadKey(sessionId: sessionId) else {
+      noteSnapshotDropped(sessionId: sessionId, reason: "unsubscribedDuringDecode", rawEventCount: rawEventCount)
+      return
+    }
+    var trace = chatStreamTraces[sessionId, default: ChatStreamTrace()]
+    trace.noteSnapshotApplied(
+      rawEventCount: rawEventCount,
+      decodedEventCount: decoded.events.count,
+      resumed: decoded.resumed,
+      gap: decoded.gap
+    )
+    chatStreamTraces[sessionId] = trace
+    CrashReporting.breadcrumb("chat.stream", message: "fleet chat_subscribe ack", data: [
+      "machine": machineKey,
+      "session": sessionId,
+      "rawEvents": String(rawEventCount),
+      "decodedEvents": String(decoded.events.count),
+      "resumed": String(decoded.resumed),
+      "resumeKind": decoded.resumeKind ?? "nil",
+      "gap": String(decoded.gap),
+      "truncated": String(decoded.truncated),
+    ])
+    registry.routeSnapshot(decoded, key: key)
+    pendingSnapshotSessionIds.remove(sessionId)
+    snapshotWatchdogs.removeValue(forKey: sessionId)?.cancel()
+    stalledChatSessionIds.remove(sessionId)
+    if !decoded.resumed || decoded.resumeKind == "sequence" {
+      chatLastSeq.removeValue(forKey: sessionId)
+    }
+  }
+
+  private func applyDecodedChatEvent(_ frame: SyncDecodedChatEventFrame) {
+    guard supportsChatStreaming else { return }
+    let sessionId = frame.sessionId
+    guard chatScopes[sessionId] != nil else {
+      chatStreamTraces[sessionId]?.liveEventsDropped += 1
+      return
+    }
+    if let seq = frame.seq, let lastSeq = chatLastSeq[sessionId], seq <= lastSeq {
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDroppedAsOld += 1
+      return
+    }
+    guard let key = chatThreadKey(sessionId: sessionId) else {
+      chatStreamTraces[sessionId, default: ChatStreamTrace()].liveEventsDropped += 1
+      return
+    }
+    chatStreamTraces[sessionId, default: ChatStreamTrace()].noteLiveEvent()
+    if let seq = frame.seq { chatLastSeq[sessionId] = seq }
+    registry.routeLive(frame.liveEvent, key: key)
+    let typeName = frame.liveEvent.envelope.event.typeName
+    if typeName == "session_meta_updated" || typeName == "system_notice" {
+      if let dict = (try? JSONSerialization.jsonObject(with: frame.liveEvent.raw)) as? [String: Any] {
+        syncService?.applyChatSessionMetaModeUpdateIfNeeded(envelope: frame.liveEvent.envelope, rawPayload: dict)
+        syncService?.applyCrossMachineHandoffNoticeIfNeeded(sessionId: sessionId, rawPayload: dict)
+      }
     }
   }
 
@@ -1689,6 +2173,12 @@ final class MachineConnection {
   }
 
   private func decodeOlderPage(_ raw: Any, sessionId: String) async throws -> ChatThreadOlderPageInput {
+    if var alreadyDecoded = raw as? ChatThreadOlderPageInput {
+      if alreadyDecoded.sessionId.isEmpty {
+        alreadyDecoded.sessionId = sessionId
+      }
+      return alreadyDecoded
+    }
     let decoded = await Task.detached(priority: .userInitiated) {
       chatThreadDecodeOlderPage(raw, requestedSessionId: sessionId)
     }.value
@@ -1702,10 +2192,11 @@ final class MachineConnection {
 // MARK: - Pure helpers
 
 /// Waits before each retry of a machine that does not answer.
-private let machineConnectionRetryDelaysSeconds: [Double] = [5, 15, 60, 300]
+private let machineConnectionRetryDelaysSeconds: [Double] = [5, 15, 60, 120, 120, 120]
 
 /// The wait before the next dial after `failures` failures in a row, with
-/// jitter: 5 s, 15 s, 1 min, 5 min. Nil once those run out: the machine then
+/// jitter: 5 s, 15 s, 1 min, then 2 min (the desktop's longest wait), for about
+/// the desktop's 10 minutes. Nil once those run out: the machine then
 /// shows "Offline · Tap to retry" and is not dialed again until a retry
 /// trigger. A switched-off machine used to cost a dial every 5 minutes for as
 /// long as the app was open.

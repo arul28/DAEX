@@ -11,8 +11,11 @@ import UIKit
 /// stays neutral and the one signal is a small flat count badge for needs-you
 /// rows.
 struct ActivityBellButton: View {
-    @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-    private var syncService: SyncService { syncPublishes.service }
+    // Non-observed access: `body` never reads `SyncService` state, only
+    // `openDrawer()` writes `attentionDrawerPresented`. Observing
+    // `SyncMenuSafePublisher` re-evaluated this toolbar button on every
+    // background roster/changeset publish across all machines.
+    private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
     @EnvironmentObject private var drawer: ActivityDrawerModel
 
     private var hasUnread: Bool { drawer.unreadCount > 0 }

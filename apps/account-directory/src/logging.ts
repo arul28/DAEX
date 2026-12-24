@@ -223,6 +223,38 @@ export function logJevBonusRequest(args: {
 }
 
 /**
+ * One `/voice/*` call: route, status, timing and token/cost totals only, never
+ * tokens, instructions or transcripts. `elapsedSeconds` is the time from mint to
+ * the usage report: far more than `durationSeconds` hints at an under-reported call.
+ */
+export function logDaexVoiceRequest(args: {
+  route: string;
+  status: number;
+  reason?: string;
+  plan?: string;
+  upstreamStatus?: number;
+  durationSeconds?: number;
+  elapsedSeconds?: number;
+  estimatedCostMicros?: number;
+  durationMs: number;
+}): void {
+  console.log(JSON.stringify({
+    ts: new Date().toISOString(),
+    svc: SERVICE,
+    kind: "daex_voice_request",
+    route: args.route,
+    status: args.status,
+    ...(args.reason ? { reason: args.reason } : {}),
+    ...(args.plan ? { plan: args.plan } : {}),
+    ...(args.upstreamStatus != null ? { upstreamStatus: args.upstreamStatus } : {}),
+    ...(args.durationSeconds != null ? { durationSeconds: args.durationSeconds } : {}),
+    ...(args.elapsedSeconds != null ? { elapsedSeconds: args.elapsedSeconds } : {}),
+    ...(args.estimatedCostMicros != null ? { estimatedCostMicros: args.estimatedCostMicros } : {}),
+    durationMs: Math.max(0, Math.round(args.durationMs)),
+  }));
+}
+
+/**
  * One line per `GET /music/developer-token`. Never the token: status, a fixed
  * reason, and how long signing took.
  */
@@ -348,7 +380,9 @@ export function logLaneShare(args: {
     | "lane_share.recovery_failed"
     | "lane_share.clerk_cache_write_failed"
     | "lane_share.clerk_cache_delete_failed"
-    | "lane_share.clerk_cache_read_failed";
+    | "lane_share.clerk_cache_read_failed"
+    | "lane_share.guest_push_failed"
+    | "lane_share.guest_push_lookup_failed";
   userId: string;
   grantId?: string;
   code?: string;
@@ -402,6 +436,10 @@ export function logGithubApp(args: {
     | "github_app.sign_in_started"
     | "github_app.sign_in_completed"
     | "github_app.sign_in_failed"
+    /** The person pressed Cancel, at GitHub or on the confirm page. An answer, not a failure: never a Sentry event. */
+    | "github_app.sign_in_cancelled"
+    /** GitHub limited the code exchange: the person got a page to try again. */
+    | "github_app.sign_in_waits_for_github"
     | "github_app.sign_in_refused"
     | "github_app.token_served"
     | "github_app.refreshed"
@@ -419,8 +457,12 @@ export function logGithubApp(args: {
     | "github_app.account_age_save_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
+    | "github_app.sign_in_update_reauth"
     | "github_app.clerk_read_failed"
-    | "github_app.auto_mode_unknown";
+    | "github_app.auto_mode_unknown"
+    | "github_app.account_auth_started"
+    | "github_app.account_auth_completed"
+    | "github_app.account_auth_failed";
   userId: string;
   [field: string]: string | number | boolean | undefined;
 }): void {
@@ -433,19 +475,21 @@ export function logGithubApp(args: {
   const failed = event === "github_app.refresh_failed"
     || event === "github_app.refresh_unpersisted"
     || event === "github_app.refresh_unpersisted_dropped"
-    || event === "github_app.account_age_save_failed";
+    || event === "github_app.account_age_save_failed"
+    || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));
   // Worker logs keep one request in ten, so a failed sign-in can leave no
   // record of GitHub's reason. Sentry keeps every one. Kind and GitHub's
   // short code only, never a token, code, state or verifier.
-  if (event === "github_app.sign_in_failed") {
+  if (event === "github_app.sign_in_failed" || event === "github_app.account_auth_failed") {
     const kind = typeof fields.kind === "string" ? fields.kind.slice(0, 64) : "unknown";
     const oauthError = typeof fields.oauthError === "string" ? fields.oauthError.slice(0, 64) : null;
     Sentry.captureMessage(`${event}: ${kind}`, {
       level: "warning",
-      fingerprint: [event, kind, oauthError ?? "none"],
+      fingerprint: [event, kind, oauthError ?? "none", ...(fields.app === "upstream" ? ["upstream"] : [])],
       tags: {
         area: "github_app",
+        "github_app.app": fields.app === "upstream" ? "upstream" : "app",
         "github_app.kind": kind,
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),

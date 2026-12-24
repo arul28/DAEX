@@ -1,11 +1,12 @@
+import { tightenedBar, unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
-import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
+import { handleCloudWakeRequest, isCloudWakeRequest, type LinuxTimedWakeCheck, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
-import { captureCloudAction, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
+import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
 import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
@@ -13,8 +14,10 @@ import { handleCloudBootstrap } from "./bootstrap";
 import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
-import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
+import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
+import { payPromoQuietly } from "./promoCodes";
 import { routeReferrals } from "./referrals";
+import { routeFirstAgentRun } from "./gravityAdvertiser";
 import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
@@ -28,19 +31,23 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
+import { computersInJobs } from "./jobs";
+import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
-import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
-import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
+import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
-import { routeCloudLimits } from "./limits";
+import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
+import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
 import { routeGitSummaries } from "./gitSummaries";
 import { routeMentionSnapshots } from "./mentionSnapshots";
@@ -63,10 +70,12 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
 import {
+  CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_COMMANDS,
@@ -75,13 +84,17 @@ import {
   CLOUD_COMPUTER_LIMIT_CODE,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_METADATA,
+  CLOUD_RUNNER_HAS_COMPUTER_CODE,
+  CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
   CLOUD_MAC_START_FAILED_SENTENCES,
   CLOUD_MAC_UNSUPPORTED_SENTENCES,
   type CloudComputerAction,
+  type CloudComputerSignInAnswer,
   cloudAutoSizeRefusalSentence,
   computerLimitSentence,
   overPlanLimitsMoveSentence,
@@ -124,8 +137,10 @@ import {
   cloudSizeFor,
   isMeteredStatus,
   isPaidPlanId,
+  isRestingStatus,
   nextPlanOffer,
   setupStartDiskGb,
+  snapshotStartDiskGb,
   tierOf,
   type CloudSize,
   type V3Rate,
@@ -135,19 +150,23 @@ import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
+  boughtPlanIdOf,
   cloudOffers,
   computerLimitOf,
   computerLimitPlanOf,
   diskDayStatement,
   hasNoFreePlan,
+  isCompAccount,
   limitsPlanIdOf,
   planIdOf,
   logCloud,
   nameMachineAfterComputerStatement,
   reportCloudFailure,
+  stripeRules,
   PENDING_TIMEOUT_MS,
   AWAKE_CAP_COUNT_SQL,
   CLOUD_ENV_METADATA,
@@ -162,6 +181,7 @@ import {
   isPendingId,
   listComputers,
   liveUsedMilli,
+  isProduction,
   loadAccount,
   newPendingId,
   ownedComputer,
@@ -174,6 +194,7 @@ import {
   SAVED_DELETE_CLAIM_STALE_MS,
   takeFromDeletes,
   takeRequest,
+  isSignedOut,
   withBotLinks,
   type AccountRow,
   type CloudEnv,
@@ -191,10 +212,16 @@ import {
   channelOfComputer,
   channelTemplate,
   followAccountTrack,
+  isRollbackInFlight,
+  isUpdateOrRollbackInFlight,
+  isWakeBootUpdateInFlight,
+  needsFailedUpdateRollbackOnWake,
   readUpdateChannel,
   readUpdateTargets,
   recordBootReport,
+  rollbackFailedRestingUpdate,
   startCloudUpdate,
+  triesNewerImage,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -300,8 +327,8 @@ const agentLaneSentenceFor = (said: string, freeUnderV3: boolean): string | null
   return freeUnderV3 && said === outOfHoursSentence(false, null) ? agentLaneOutOfHours(null) : null;
 };
 /** Free with no free plan on this computer (`free_refused_at`, one free plan per computer): every size stops, so the refusal says why. */
-const refusedFreePlan = (account?: Pick<AccountRow, "plan" | "free_refused_at">): boolean => account?.plan === "free" && account.free_refused_at != null;
-const outOfHours = (account?: Pick<AccountRow, "plan" | "free_refused_at" | "free_github_hold">, smallFree = true, freeGithub: CloudFreePlanGithub | null = null, wayOut: keyof typeof SMALL_WAY_OUT | null = null) => fail(
+const refusedFreePlan = (account?: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at">): boolean => account?.plan === "free" && !isCompAccount(account) && account.free_refused_at != null;
+const outOfHours = (account?: Pick<AccountRow, "plan" | "comp_plan" | "free_refused_at" | "free_github_hold">, smallFree = true, freeGithub: CloudFreePlanGithub | null = null, wayOut: keyof typeof SMALL_WAY_OUT | null = null) => fail(
   "out_of_hours",
   freeGithub?.sentence ?? (refusedFreePlan(account)
     ? `You're out of DAEX Cloud credits for this period.${CLOUD_NO_FREE_PLAN_WAY_OUT}`
@@ -447,7 +474,7 @@ async function awakeRoom(env: CloudEnv, computer: ComputerRow, now: number, wait
   }
 }
 
-const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. Its work was saved to its branch on GitHub, and its lane stays: your next message to the lane makes a new computer.";
+const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. DAEX saved its work and kept the lane. Your next message to the lane starts a new computer.";
 /** The delete of a lane's move from its saved copy (`claimSavedDelete`): no idle cleanup holds the computer. */
 const COMPUTER_MOVING_MESSAGE = "DAEX Cloud is moving this lane to another machine from its saved copy, and deletes this computer. Open the lane on its new machine.";
 
@@ -487,11 +514,11 @@ function overPlanLimits(env: CloudEnv, account: AccountRow, computers: ComputerR
   return over ? { response: fail("over_plan_limits", sentence(over), 403), refusal: "over_plan_limits" } : null;
 }
 
-/** The plan to label an event with, for a route that didn't load the account. */
-async function planIdFor(env: CloudEnv, userId: string): Promise<CloudPlanId> {
-  const row = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
-    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
-  return row ? planIdOf(row) : "free";
+/** The plan (and whether it is gifted) to label an event with, for a route that didn't load the account. */
+async function planFactsFor(env: CloudEnv, userId: string): Promise<{ plan: CloudPlanId; comp: boolean }> {
+  const row = await env.DB.prepare("select plan, paid_plan, stripe_status, comp_plan from cloud_accounts where user_id = ?")
+    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan">>();
+  return row ? { plan: planIdOf(row), comp: isCompAccount(row) } : { plan: "free", comp: false };
 }
 
 /** An agent's create or copy carries the chat that asked, or the agent that made it; a person's doesn't. */
@@ -514,8 +541,14 @@ function stringMap(value: unknown, maxEntries: number): Record<string, string> |
   return out;
 }
 
-/** Metadata only the server writes: its environment tag, and which bot a computer is home to (a `bot` launch's). */
-const SERVER_METADATA_KEYS: readonly string[] = [CLOUD_ENV_METADATA, CLOUD_BOT_METADATA.botId, CLOUD_BOT_METADATA.projectOrigin];
+/** Metadata only the server writes: its environment tag, bot home, and borrowed chat runner ownership. */
+const SERVER_METADATA_KEYS: readonly string[] = [
+  CLOUD_ENV_METADATA,
+  CLOUD_BOT_METADATA.botId,
+  CLOUD_BOT_METADATA.projectOrigin,
+  CLOUD_RUNNER_METADATA.chatId,
+  CLOUD_RUNNER_METADATA.projectOrigin,
+];
 
 /**
  * A client's metadata. The server's own entries (`SERVER_METADATA_KEYS`) are
@@ -589,7 +622,8 @@ const macOutOfHoursSentence = (way: string): string => `You're out of DAEX Cloud
 function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: CloudFreePlanGithub | null, wayOut: keyof typeof SMALL_WAY_OUT | null): Response {
   // A GitHub hold names itself, for a Mac too.
   if (freeGithub?.sentence) return outOfHours(account, smallFree, freeGithub, wayOut);
-  const way = account.plan !== "free" ? MAC_WAY_OUT.credits
+  const way = stripeRules(account) === "paid" ? MAC_WAY_OUT.credits
+    : isCompAccount(account) ? MAC_WAY_OUT.small_free
     : refusedFreePlan(account) ? CLOUD_NO_FREE_PLAN_WAY_OUT
     : hasNoFreePlan(account) ? MAC_WAY_OUT.plan
       : smallFree ? MAC_WAY_OUT.small_free
@@ -597,18 +631,31 @@ function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: Clou
   return fail("out_of_hours", macOutOfHoursSentence(way), 402);
 }
 
+/** Whether `requestId` or `laneId` belongs to a DAEX Upstream task for `userId`. */
+async function isUpstreamTaskRef(env: Pick<CloudEnv, "DB">, userId: string, requestId: string | null | undefined, laneId: string | null | undefined): Promise<boolean> {
+  const ids = [requestId, laneId].filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (ids.length === 0) return false;
+  const row = await env.DB.prepare(
+    ids.length === 1
+      ? "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id = ? limit 1"
+      : "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id in (?, ?) limit 1",
+  ).bind(userId, ...ids).first<{ found: number }>();
+  return Boolean(row);
+}
+
 /**
  * The account, its computers, and whether a computer at a rate may not run
  * for lack of hours (`isOutOfHoursFor`: Small never uses hours, except on an
- * account with no free plan).
+ * account with no free plan). Upstream computers draw from the account's
+ * separate monthly Upstream credits first.
  */
 async function getAccountContext(env: CloudEnv, userId: string, now: number): Promise<{
   account: AccountRow;
   computers: ComputerRow[];
-  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). */
-  outOfHoursFor: (multiplierMilli: number, mac?: boolean) => Refused | null;
+  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). `upstream`: an Upstream computer draws from monthly Upstream credits first. */
+  outOfHoursFor: (multiplierMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** The same check at the rate the computer runs at, as it is (Pricing v3's price now). */
-  outOfHoursAt: (rateMilli: number, mac?: boolean) => Refused | null;
+  outOfHoursAt: (rateMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** Small runs without hours for this account now (`smallUsesNoHours`). */
   smallFree: boolean;
   /**
@@ -631,6 +678,7 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
   ]);
   const computers = snapshot.computers;
   const liveUsed = snapshot.liveUsedMilli ?? liveUsedMilli(account, computers, now);
+  const upstreamLeftMilli = snapshot.upstreamCredits?.leftMilli ?? 0;
   const held = freeGithub && freeGithub.state !== "ok" ? freeGithub : null;
   // Free under Pricing v3 with no credits left: the refusal says how its Small keeps working. Read only then.
   const wayOut = !smallFree && !hasNoFreePlan(account) && isOutOfHours(account, liveUsed) ? await freeSmallWayOut(env as GravityEnv, account) : null;
@@ -639,11 +687,15 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
     account,
     computers,
     smallFree,
-    outOfHoursFor: (multiplierMilli, mac = false) => {
+    outOfHoursFor: (multiplierMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
       const rate = multiplierMilli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli;
       return isOutOfHoursFor(account, liveUsed, rate) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
     },
-    outOfHoursAt: (rateMilli, mac = false) => (isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null),
+    outOfHoursAt: (rateMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
+      return isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
+    },
     noAdRoom: async (which, instanceId) => {
       if (held || hasNoFreePlan(account)) return { response: refusal(false), refusal: "out_of_hours" };
       const room = await noRoomOf(env as GravityEnv, account.user_id, instanceId, now);
@@ -666,12 +718,13 @@ async function wakeBlocker(
   now: number,
   multiplierMilli = computer.multiplier_milli,
 ): Promise<{ blocked: Refused | null; account: AccountRow; noAdRoom: (which: NoAdRoomKind, instanceId: string | null) => Promise<Refused>; adDayFull: (which: NoAdRoomKind) => Refused }> {
-  const { account, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
+  const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
   // Pricing v3: the computer wakes at the price it has now (a Small on Free with a live proof at the
   // price with ads, 0; a paid plan's Small, 0), not its size's rule. A resize keeps the size's rule.
   const v3Rate = multiplierMilli === computer.multiplier_milli ? await wakeRateMilli(env as GravityEnv, account, computer, now) : null;
   const mac = isMacRow(computer);
-  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac) : outOfHoursFor(multiplierMilli, mac) };
+  const upstream = computer.upstream ?? Boolean(computers.find((entry) => entry.instance_id === computer.instance_id)?.upstream);
+  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac, upstream) : outOfHoursFor(multiplierMilli, mac, upstream) };
 }
 
 /**
@@ -711,7 +764,7 @@ const MAC_REFUSED_ROUTES: Readonly<Record<string, CloudComputerAction>> = {
 };
 
 /** The instance actions that start, restart or wake the computer. */
-const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST update", "POST resize", "POST move", "POST free"]);
+const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST sign-in", "POST update", "POST resize", "POST move", "POST free"]);
 
 /**
  * Writes the status from a provider answer, on change only. A wake (a person's
@@ -738,6 +791,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
+  if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return `refused:${blocked.refusal}`;
@@ -762,7 +816,7 @@ async function wakeRestingComputer(
   userId: string,
   instanceId: string,
   now: number,
-  reason: "pr_wake" | "timed_wake" | "lane_share_wake",
+  reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake",
   options: { requireMac?: boolean } = {},
 ): Promise<EventWakeOutcome | "gone"> {
   const computer = await ownedComputer(env, userId, instanceId);
@@ -778,9 +832,43 @@ async function wakeRestingComputer(
   }
 }
 
-/** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
+/**
+ * Fallback wake for a text to a scout whose cloud computer rests without an
+ * event-wake listener for this hook (e.g. texting turned on while asleep, or
+ * only other webhook rules registered). Uses the same wake slot, cooldown,
+ * and normal event-wake checks as the relay path.
+ */
+async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, hookId: string, now: number): Promise<void> {
+  const computer = await liveBotComputer(env, userId, botId);
+  if (!computer || !isRestingStatus(computer.status)) return;
+  const listener = await env.DB.prepare("select filter_json from cloud_event_wakes where instance_id = ? and user_id = ? and topic = ? limit 1")
+    .bind(computer.instance_id, userId, `hooks-account:${userId}`).first<{ filter_json: string | null }>();
+  if (listener && webhookListenerWantsHook(listener.filter_json, hookId)) return;
+  const claimed = await claimEventWakeSlot(env, computer, now, { newSleep: true });
+  if (!claimed) return;
+  let outcome: EventWakeOutcome = "failed";
+  try {
+    const raw = await wakeRestingComputer(env, userId, computer.instance_id, claimed.claimAt, "event_wake");
+    outcome = raw === "gone" ? "awake" : raw;
+  } catch (error) {
+    reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
+  }
+  await settleWake(env, claimed, "hooks-account", outcome);
+}
+
+/**
+ * The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under
+ * `pr_wake`. A computer another wake or an update holds is not awake yet, and
+ * that wake can fail: `refused:computer_updating` keeps the change for later.
+ */
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
-  return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+  return async (row, now) => {
+    const outcome = await wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+    // `woken` too: a wake that lost the update to another one only knows that the other still runs.
+    if (outcome !== "awake" && outcome !== "woken") return outcome;
+    const status = (await ownedComputer(env, row.user_id, row.instance_id))?.status ?? "";
+    return status === "updating" || isRestingStatus(status) ? "refused:computer_updating" : outcome;
+  };
 }
 
 /**
@@ -801,9 +889,11 @@ export function macTimedWake(env: CloudEnv): MacTimedWake {
 /**
  * Gate for a Linux computer's timed wake (`runCloudWakes`) before pinging its
  * wake URL: enforces the same block, credits, awake-cap, and delete-claim
- * checks as Mac/event wakes, and skips computers that are already awake.
+ * checks as Mac/event wakes, and skips computers that are already awake. One
+ * whose last update failed is woken here (`woken`), as every other wake does it:
+ * the ping would start the image that failed again.
  */
-export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; instance_id: string }, now: number) => Promise<"ok" | "awake" | "gone" | `refused:${string}`> {
+export function linuxTimedWakeCheck(env: CloudEnv): LinuxTimedWakeCheck {
   return async (row, now) => {
     const computer = await ownedComputer(env, row.user_id, row.instance_id);
     if (!computer) return "gone";
@@ -825,6 +915,8 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
+    if (computer.update_state === "failed") return wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake");
+    if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;
@@ -838,6 +930,9 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
   await env.DB.batch(goneFromProviderStatements(env, computer, now));
 }
 
+/** The create's launch, when it ended with no computer (a second Retry was refused meanwhile, `endRefusedRetry`), or a later Retry has just taken it: it gets none from here. */
+const ENDED_LAUNCH_SQL = "select error from cloud_launches where launch_id = ? and user_id = ? and (state = 'retrying' or (state = 'failed' and instance_id is null))";
+
 /**
  * A reservation that makes the awake cap and the computer limit hold under
  * concurrent creates: the counts are in the same write as the insert, and the
@@ -850,6 +945,7 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
  * the account's own count while the move runs.
  */
 async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
+  soft?: boolean;
   size: CloudSize;
   diskGb: number;
   moveFromInstanceId: string | null;
@@ -864,6 +960,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
    * already has a live computer; a CTO home an older desktop makes is not, and records no bot then.
    */
   bot?: CloudBotFacts | null;
+  /** The local chat borrowing this runner computer (`runnerComputers.ts`), if any. */
+  runner?: CloudRunnerFacts | null;
   /**
    * Pricing v3: the create's gate priced it at the ad price for a person's first message: it runs at
    * those rates from its first minute, and keeps the message until it counts (`countStoredFirstProof`).
@@ -893,6 +991,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const botId = args.bot?.botId ?? null;
   const liveBot = botId ? { sql: LIVE_BOT_COMPUTER_SQL, binds: liveBotComputerBinds(account.user_id, botId, args.moveFromInstanceId, args.now) } : null;
   const botGuard = liveBot && !args.bot?.legacyCto ? { sql: `and not ${liveBot.sql}`, binds: liveBot.binds } : { sql: "", binds: [] };
+  // One live runner computer per (chat, OS), in this same write (a move leaves its source out).
+  const runnerChatId = args.runner?.chatId ?? null;
+  const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
+  const liveRunner = runnerChatId
+    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    : null;
+  const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -902,7 +1007,9 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
+      and not exists (${ENDED_LAUNCH_SQL})
       ${botGuard.sql}
+      ${runnerGuard.sql}
       ${proofGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
@@ -910,21 +1017,30 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.lane.laneId, args.lane.laneName, args.lane.projectOrigin, args.lane.branch,
     args.adPrice?.rates.fullMilli ?? null, args.adPrice ? JSON.stringify([args.adPrice.proof.chatId, args.adPrice.proof.messageId]) : null,
     account.user_id, cutoff, AWAKE_COMPUTER_CAP,
-    account.user_id, ...count.binds, computerLimitOf(account),
+    account.user_id, ...count.binds, args.soft ? 1 : computerLimitOf(account),
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
+    args.requestId, account.user_id,
     ...botGuard.binds,
+    ...runnerGuard.binds,
     ...proofGuard.binds,
   );
-  // Its bot link, in the same batch (`cloud_bot_computers`: `cloud_computers` is at D1's column cap): only when the
-  // insert above made the row, and only while no other live computer holds the bot. A bot's own create was refused
-  // above in that case; a legacy CTO home's goes ahead and records no bot.
-  const link = liveBot && botId ? env.DB.prepare(`
-    insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
-    select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
-  `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds) : null;
-  const [result] = link ? await env.DB.batch([insert, link]) : [await insert.run()];
+  // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
+  const batchStatements: D1PreparedStatement[] = [insert];
+  if (liveBot && botId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
+      select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
+    `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
+  }
+  if (liveRunner && runnerChatId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
+      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+  }
+  const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
   // A twin request with this id got its row in first (D1 runs one write at a
   // time, so only one insert can pass the check): answer as a repeat. A
@@ -937,9 +1053,15 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const tagTaken = await env.DB.prepare("select 1 as taken from cloud_computers where request_id = ? and user_id <> ? limit 1")
     .bind(args.requestId, account.user_id).first<{ taken: number }>();
   if (tagTaken) return { ok: false, response: badRequest("That request can't be used."), refusal: null };
+  const ended = await env.DB.prepare(ENDED_LAUNCH_SQL).bind(args.requestId, account.user_id).first<{ error: string | null }>();
+  if (ended) return { ok: false, response: fail("launch_closed", ended.error ?? "This launch isn't running.", 409), refusal: null };
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
+  }
+  if (runnerGuard.sql && liveRunner) {
+    const held = await env.DB.prepare(`select ${liveRunner.sql} as held`).bind(...liveRunner.binds).first<{ held: number }>();
+    if (held?.held) return { ok: false, response: fail(CLOUD_RUNNER_HAS_COMPUTER_CODE, RUNNER_HAS_COMPUTER_MESSAGE, 409), refusal: null };
   }
   if (adPriceRefused && taken && room) {
     // Why the ad price went: the message was taken, or the account's room for a window-opening message was
@@ -973,6 +1095,7 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(pendingId),
     env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(pendingId),
+    env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(pendingId),
   ]);
 }
 
@@ -983,7 +1106,8 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
  * is safe to repeat: a block that landed stops it and cuts it off the
  * internet, an outside agent's computer runs its work at the full price, and
  * the first message its create was priced at the ad price for counts once
- * (`countStoredFirstProof`, never a message the replay names).
+ * (`countStoredFirstProof`, never a message the replay names). An accepted
+ * promo code's credits land with the account's first computer (`promoCodes.ts`).
  */
 async function finishMadeComputer(
   env: CloudEnv,
@@ -991,10 +1115,11 @@ async function finishMadeComputer(
   userId: string,
   instance: CloudInstance,
   now: number,
-  options: { hadAdFirstProof?: boolean } = {},
+  options: { hadAdFirstProof?: boolean; waitUntil?: CloudWaitUntil } = {},
 ): Promise<void> {
   await enforceBlockAfterCreate(env, provider, userId, instance.id, now);
   if (isOutsideAgentMetadata(instance.metadata)) await noteOutsideAgentWork(env as GravityEnv, { instance_id: instance.id, user_id: userId }, now);
+  await payPromoQuietly(env, userId, { now, waitUntil: options.waitUntil });
   if (options.hadAdFirstProof === false) return;
   const unproved = await env.DB.prepare("select instance_id, created_at, ad_first_proof from cloud_computers where instance_id = ? and deleted_at is null and ad_first_proof is not null")
     .bind(instance.id).first<Pick<ComputerRow, "instance_id" | "created_at" | "ad_first_proof">>();
@@ -1122,6 +1247,62 @@ async function finishRestingUpdateWake(
 }
 
 /**
+ * The answer of a wake whose computer another request changed first: its state
+ * when it is awake or that update still runs. Null when the other request
+ * ended and left it asleep, so this wake goes on, from the row as it is now.
+ */
+async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: ComputerRow): Promise<{ status: string; updated: boolean } | null> {
+  const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+  if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
+  const row = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  // The provider gave no answer, and the row says it runs: a start or an update now would interrupt it.
+  if (!seen && AWAKE_OR_WAKING_STATUSES.has(row.status)) return { status: row.status, updated: true };
+  Object.assign(computer, row);
+  return null;
+}
+
+/**
+ * Puts a computer stranded on a failed update image back on the version before
+ * (`rollbackFailedRestingUpdate`), as its wake. Null when it could not: the
+ * wake goes on without it. A refusal that a later try can't change throws.
+ */
+async function goBackOnWake(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  now: number,
+  wakeReason: string,
+  waitUntil?: CloudWaitUntil,
+): Promise<{ status: string; updated: boolean } | null> {
+  const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
+  if (rolled.outcome === "already_in_flight") return await wokenByAnother(env, provider, computer);
+  if (rolled.outcome === "rolled_back") {
+    let status = rolled.status;
+    if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+      status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+    }
+    return { status, updated: true };
+  }
+  if (rolled.outcome === "rollback_failed") {
+    const providerError = rolled.providerError;
+    if (
+      providerError
+      && (providerError.code === "instance_suspended"
+        || (providerError.status >= 400 && providerError.status < 500 && providerError.status !== 429))
+    ) {
+      throw providerError;
+    }
+    logCloud("cloud.wake_rollback_fallback", {
+      instanceId: computer.instance_id,
+      wakeReason,
+      code: providerError?.code ?? "unknown",
+    });
+  }
+  return null;
+}
+
+/**
  * Wakes a computer, updating a resting Linux computer to its channel's checked
  * automatic image (`auto_update_<channel>`) first when behind. Updating on
  * wake keeps computers current even if an older brain's idle updater could not
@@ -1135,10 +1316,11 @@ async function wakeOrUpdateComputer(
   computer: ComputerRow,
   now: number,
   wakeReason: string,
+  waitUntil?: CloudWaitUntil,
 ): Promise<{ status: string; updated: boolean }> {
-  // Already mid-update: if coming up/running, don't issue a competing start;
+  // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
-  if (computer.update_state === "updating") {
+  if (isUpdateOrRollbackInFlight(computer)) {
     if (AWAKE_OR_WAKING_STATUSES.has(computer.status)) {
       return { status: computer.status, updated: true };
     }
@@ -1149,8 +1331,21 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
-    const targets = await readUpdateTargets(env);
+    let targets = await readUpdateTargets(env);
     await followAccountTrack(env, computer, now, { targets });
+    // Stranded on a failed update image whose computer went to rest before rolling back:
+    // roll it back to its compatible `previous_template` instead of booting the dead image again.
+    // When that didn't work before, a newer channel image goes first, and going back is what a refusal of it leaves.
+    const stranded = needsFailedUpdateRollbackOnWake(computer);
+    const newerFirst = stranded && triesNewerImage(computer, targets, now);
+    if (stranded && !newerFirst) {
+      const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+      if (back) return back;
+      // Not possible now (the disk, the cooldown, a passing refusal): a newer channel image can
+      // still rescue it, else it wakes as it is. The settings can have changed while the provider answered.
+      targets = await readUpdateTargets(env);
+      await followAccountTrack(env, computer, now, { targets });
+    }
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) {
       let started: { status: string; templateVersion: string } | null = null;
@@ -1160,19 +1355,20 @@ async function wakeOrUpdateComputer(
           target,
           expectsReport: true,
           now,
+          waitUntil,
           onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
         });
       } catch (error) {
         if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
         if (error instanceof CloudUpdateInProgressError) {
-          // Another concurrent wake already claimed the update: never issue a competing start.
-          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-          return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+          // Another concurrent wake already claimed the update: never issue a competing start while it runs.
+          const other = await wokenByAnother(env, provider, computer);
+          if (other) return other;
         }
         logCloud("cloud.wake_update_fallback", {
           instanceId: computer.instance_id,
           wakeReason,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
+          code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "claimed_by_another" : "unknown",
         });
       }
       if (started) {
@@ -1184,6 +1380,10 @@ async function wakeOrUpdateComputer(
           status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
         }
         return { status, updated: true };
+      }
+      if (newerFirst) {
+        const back = await goBackOnWake(env, provider, computer, now, wakeReason, waitUntil);
+        if (back) return back;
       }
     }
   }
@@ -1216,7 +1416,7 @@ async function handleCreate(request: Request, env: CloudEnv, userId: string, pro
   // Pricing v3: the app makes a new lane's computer for a person's first message (`adProof`, as on `/start`).
   const raw = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const ids = raw ? proofIds(raw.chatId, raw.messageId) : null;
-  return createAnswerOf(await createComputer(env, userId, provider, { body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
+  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
 }
 
 /**
@@ -1249,8 +1449,8 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const name = computerName(body.name) ?? "DAEX computer";
   const sentMetadata = clientMetadataOf(body.metadata);
-  // The bot a computer is home to comes from the `bot` launch only, never a client's metadata.
-  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot) } : null;
+  // Bot and runner ownership come from the server launcher only, never client metadata.
+  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
   if (!clientMetadata || !requestedEnv || !publicPorts) return refused(badRequest(UNREADABLE_REQUEST_MESSAGE));
@@ -1292,9 +1492,22 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
+  const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return refused(network.refusal);
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
+    if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
+        && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
+      captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", "cloud_create_soft", now, { operation: "cloud_create" });
+      return refused(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
-  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
+  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
   // The owner's kill switch (a move replaces a computer, so it still runs) and the hourly limit.
   const newWork = await newWorkRefusal(env, userId, isMove ? "move" : "create", now, waitUntil);
   if (newWork) return refused(newWork);
@@ -1307,7 +1520,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const first = firstProof ? await firstMessageRate(env as GravityEnv, account, size, firstProof, now, waitUntil) : null;
   const adRates = first?.rates ?? null;
   // Only the size being made: a Small computer never uses hours.
-  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac") : outOfHoursFor(size.multiplierMilli, size.type === "mac");
+  const moveSource = isMove && typeof body.moveFromInstanceId === "string"
+    ? computers.find((computer) => computer.instance_id === body.moveFromInstanceId) ?? null
+    : null;
+  const isUpstream = Boolean(moveSource?.upstream) || await isUpstreamTaskRef(env, userId, requestId, laneFactsOf(metadata).laneId);
+  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac", isUpstream) : outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
   // A Small at 0 credits whose first message lost the price with ads for want of room (`noAdRoom`) or to the
   // day's proofs (`adDayFull`) says which; any other refusal keeps its own words.
   const adPriceRefusal = async (refusal: Refused, why: "room" | "day" | null | undefined): Promise<Refused> => {
@@ -1336,14 +1553,16 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= size.diskMaxGb
     ? extras.repoSnapshot
     : null;
-  if (repoSnapshot && repoSnapshot.diskGb > diskGb) {
-    diskGb = repoSnapshot.diskGb;
+  if (repoSnapshot) {
+    const snapshotDiskGb = snapshotStartDiskGb(size, repoSnapshot);
+    if (snapshotDiskGb > diskGb) diskGb = snapshotDiskGb;
   }
   let recordedTemplateVersion = repoSnapshot ? repoSnapshot.baseTemplateVersion : templateVersion;
   let moveFromInstanceId: string | null = null;
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
+  let runner: CloudRunnerFacts | null = extras.runner ?? null;
   if (isMove) {
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
@@ -1360,12 +1579,19 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
+  // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
+  // Read before the reservation: a read that fails leaves nothing behind.
+  const kept = lane.laneId && !isMove
+    ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
+    : null;
+  if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1373,7 +1599,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (reservation.adPriceTaken) {
     // Another create took the message, or the last room for a window-opening message, first: this one is at the
     // full price, and its hours are checked at it. A Small that lost the last room (or met the day's proofs) says so, as above.
-    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac");
+    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
     if (fullEmpty) {
       await releasePending(env, reservation.pendingId);
       return refused(refuse(await adPriceRefusal(fullEmpty, reservation.adPriceTaken === true ? null : reservation.adPriceTaken)));
@@ -1402,7 +1628,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
         }
         logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
         if (snapError.code === "not_found") {
-          await markSnapshotMissing(env, repoSnapshot.id, now).catch((err) => {
+          await markSnapshotMissing(env, userId, repoSnapshot.id, now).catch((err) => {
             logCloud("cloud.repo_snapshot_mark_missing_failed", {
               snapshotId: repoSnapshot.id,
               error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
@@ -1445,7 +1671,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
       ...(extras.onMade?.(instance) ?? []),
     ]);
     // A block that landed while the provider made it (a launch mid-create), an outside agent's work, its first message.
-    await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken) });
+    await finishMadeComputer(env, provider, userId, instance, Date.now(), { hadAdFirstProof: Boolean(adPrice && !reservation.adPriceTaken), waitUntil });
     const cloudSnapshot = usedSnapshot
       ? "warm"
       : extras.snapshotEligible
@@ -1454,7 +1680,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
           ? "cold"
           : "none";
     track({ action, tier: tierOf(size), ...(action === "create" ? { cloudSnapshot } : {}) });
-    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
+    return { kind: "made", instance, answer: withUpdateFacts(instance, { channel, template_version: recordedTemplateVersion, update_state: null, update_reason: null, update_started_at: null, updated_at: null, update_error: null, provider: size.type === "mac" ? "nomac" : null }, targets) };
   } catch (error) {
     if (isOriginTimeoutError(error)) {
       // Cloudflare in front of Agent 37 cuts synchronous creates at ~120 s with
@@ -1478,6 +1704,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
 /** A copy's size, disk and room on the account, worked out once its rules said yes (`planFork`). */
 type ForkPlan = {
+  soft: boolean;
   account: AccountRow;
   size: CloudSize;
   diskGb: number;
@@ -1497,11 +1724,12 @@ async function planFork(
   body: Record<string, unknown>,
   metadataIn: Record<string, string>,
   { now, waitUntil }: CloudRequestContext,
+  clientRequest?: Request,
 ): Promise<{ ok: true; plan: ForkPlan } | { ok: false; response: Response }> {
   const no = (response: Response) => ({ ok: false as const, response });
   const { account, computers, outOfHoursFor } = await getAccountContext(env, computer.user_id, now);
   const { track, refuse } = cloudActionTracker({
-    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: originOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
+    env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(metadataIn), key: computer.instance_id, refusedAction: "copy", now,
   });
   const newWork = await newWorkRefusal(env, computer.user_id, "copy", now, waitUntil);
   if (newWork) return no(newWork);
@@ -1512,8 +1740,22 @@ async function planFork(
     ? cloudSizeFor(computer.type, resources.cpu, resources.memory)
     : cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   if (!size) return no(badRequest("That size isn't one DAEX Cloud offers."));
+  const network = clientRequest ? await unverifiedLimit(env, clientRequest, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return no(network.refusal);
+  // A queued copy runs without its original HTTP request. Recheck the
+  // account's recorded network limits before reserving the computer.
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if (await isUnverifiedFreeAccount(env, account)) {
+    if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
+      return no(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   // Only the copy's own size: a Small copy never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  // A copy receives a fresh identity outside `cloud_upstream_tasks`, so it meters against regular credits.
+  const empty = outOfHoursFor(size.multiplierMilli, false, false);
   if (empty) return no(refuse(empty));
   if (await freeCapRefuses(env, account, now, waitUntil)) return no(refuse({ response: cantMakeComputer(), refusal: "owner_limit" }));
   const over = overPlanLimits(env, account, computers);
@@ -1528,14 +1770,14 @@ async function planFork(
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   const tooBig = tierRefusal(size, requestedDisk, requestedDisk === computer.disk_gb);
   if (tooBig) return no(refuse(tooBig));
-  return { ok: true, plan: { account, size, diskGb: requestedDisk, track, refuse } };
+  return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
 
 /** Why a copy of `computer` with this fork body would be refused now, or null when it may go ahead (the server copy's start). */
-export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext): Promise<Response | null> {
+export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext, clientRequest?: Request): Promise<Response | null> {
   const metadataIn = clientMetadataOf(body.metadata);
   if (!metadataIn) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, clientRequest);
   return planned.ok ? null : planned.response;
 }
 
@@ -1544,7 +1786,7 @@ export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Re
  * server copy): the same replay, rules, reservation, billing and metadata as
  * a create. `extras.onMade`'s statements land in the fork's adoption batch.
  */
-export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   const refused = (response: Response): CreateComputerOutcome => ({ kind: "refused", response });
   const { body } = extras;
   const { now } = ctx;
@@ -1556,7 +1798,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
     const replay = await replayAndFinish(env, provider, computer.user_id, metadataIn.ade_request_id, now);
     if (replay) return replay;
   }
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, extras.clientRequest);
   if (!planned.ok) return refused(planned.response);
   const { account, size, diskGb, track, refuse } = planned.plan;
 
@@ -1564,6 +1806,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
   const name = computerName(body.name);
   const reservation = await reserveComputer(env, account, {
     size,
+    soft: planned.plan.soft,
     diskGb,
     moveFromInstanceId: null,
     name: name ?? computer.name,
@@ -1589,7 +1832,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
       diskDayStatement(env, account, now),
       ...(extras.onMade?.(instance) ?? []),
     ]);
-    await finishMadeComputer(env, provider, computer.user_id, instance, Date.now());
+    await finishMadeComputer(env, provider, computer.user_id, instance, Date.now(), { waitUntil: ctx.waitUntil });
     track({ action: "copy", tier: tierOf(size) });
     return { kind: "made", instance, answer: instance };
   } catch (error) {
@@ -1599,7 +1842,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
 }
 
 /** `forkComputer` for a step nobody's request runs (the minute cron's server copy): the free plan's GitHub rules are settled first, as `createComputerSettled` does. */
-export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   await settleFreePlanGithub(env, await loadAccount(env, computer.user_id, ctx.now), ctx);
   return forkComputer(env, computer, provider, extras, ctx);
 }
@@ -1607,7 +1850,7 @@ export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, 
 async function handleFork(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  return createAnswerOf(await forkComputer(env, computer, provider, { body }, ctx));
+  return createAnswerOf(await forkComputer(env, computer, provider, { body, clientRequest: request }, ctx));
 }
 
 /**
@@ -1672,15 +1915,17 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   // The computer's own disk grower says so (`auto`), and an outside agent (`mcp`); anything else is a person or their agent.
   const origin: CloudActionOrigin = body.origin === "auto" ? "system" : body.origin === "mcp" ? "agent" : "person";
   const refusedAction: CloudRefusedAction = body.disk !== undefined ? "grow" : "tier_change";
-  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin, key: computer.instance_id, refusedAction, now });
+  const { track, refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin, key: computer.instance_id, refusedAction, now });
   // An outside agent on the free plan: a resize may wake an asleep computer, as a start would.
   const outside = outsideAgentRefusal(account, body.origin === "mcp");
   if (outside) return refuse(outside);
 
   const size = cloudSizeFor(computer.type, body.cpu ?? computer.cpu, body.memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(computer.upstream));
   if (empty) return refuse(empty);
 
   if (body.disk !== undefined && (typeof body.disk !== "number" || !Number.isInteger(body.disk))) return badRequest("That disk size isn't valid.");
@@ -1916,45 +2161,123 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
 }
 
-async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
-  const body = await readJson(request);
-  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+/**
+ * Wakes one owned computer under the standard wake policy: optional account
+ * block and signed-out checks, `wakeBlocker` (+ Pricing v3 `proveWakeMessage`
+ * when a person provides `adProof`), `awakeRoom` (with wait), `idleUseRefusal`,
+ * and `wakeOrUpdateComputer`. Returns `{ status }` on success or a refusal `Response`.
+ */
+async function wakeOwnedComputer(
+  request: Request,
+  env: CloudEnv,
+  computer: ComputerRow,
+  provider: CloudProvider,
+  { now, waitUntil }: CloudRequestContext,
+  options: {
+    reason: string;
+    adProof?: { chatId?: unknown; messageId?: unknown } | null;
+    /** Who is waking it: `"mcp"` refuses on free plans; `"bot"` skips person ad-proof and tracks refusals as `"agent"`. */
+    caller?: "person" | "mcp" | "bot";
+    /** Check account block and signed-out status here (used when the route has not checked them already). */
+    checkAccountAndSignIn?: boolean;
+  },
+): Promise<{ status: string } | Response> {
+  if (options.checkAccountAndSignIn) {
+    const accountBlock = await blockedNow(env, computer.user_id);
+    if (accountBlock) return accountBlock;
+    if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
+  }
+  const caller = options.caller ?? "person";
   let { account, blocked } = await wakeBlocker(env, computer, now);
-  // `origin: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
-  const outside = outsideAgentRefusal(account, body.origin === "mcp");
+  // `caller: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
+  const outside = outsideAgentRefusal(account, caller === "mcp");
   // Pricing v3: a person's message wakes it (`adProof`): at 0 credits that message is its proof first,
   // so a Small on Free with ads on wakes at the price with ads (`adProof.ts`).
-  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
-  if (blocked && !outside && body.origin !== "mcp" && adProof) {
-    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, adProof.chatId, adProof.messageId, now, waitUntil);
+  if (blocked && !outside && caller === "person" && options.adProof) {
+    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, options.adProof.chatId, options.adProof.messageId, now, waitUntil);
     ({ account, blocked } = await wakeAfterProof(env, computer, now, proof));
   }
-  if (outside || blocked) {
-    // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: outside ? "agent" : "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse((outside ?? blocked)!);
-  }
+  const { refuse } = cloudActionTracker({
+    env,
+    waitUntil,
+    userId: computer.user_id,
+    plan: planIdOf(account),
+    comp: isCompAccount(account),
+    origin: outside || caller === "bot" ? "agent" : "person",
+    key: computer.instance_id,
+    refusedAction: "wake",
+    now,
+  });
+  // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
+  if (outside || blocked) return refuse((outside ?? blocked)!);
   // At the awake cap, a wake waits a few seconds for another computer to sleep before it says so.
   const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
-  if (capped) {
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse(capped);
-  }
+  if (capped) return refuse(capped);
   // Before the provider is asked: an idle cleanup in flight sees this start before its delete.
   const refused = await idleUseRefusal(env, computer, now);
   if (refused) return refused;
-  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
-  // the power log says so. It changes nothing else about the start.
-  const reason = body.cause === "machine_call" ? "machine_call" : "user";
-  let status: string;
   try {
-    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason));
+    const { status } = await wakeOrUpdateComputer(env, provider, computer, now, options.reason, waitUntil);
+    return { status };
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
     throw error;
   }
-  return json({ status });
+}
+
+async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
+  // the power log says so. It changes nothing else about the start.
+  const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+    reason: body.cause === "machine_call" ? "machine_call" : "user",
+    adProof,
+    caller: body.origin === "mcp" ? "mcp" : "person",
+  });
+  return result instanceof Response ? result : json(result);
+}
+
+/**
+ * A wake never brings a lost sign-in back, so it would only use credits:
+ * refused for a resting computer that lost it (`computerSignIn.ts`). "Sign in
+ * again" is what wakes one.
+ */
+async function wakesForNothing(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
+  return isRestingStatus(computer.status) && await isSignedOut(env, computer.instance_id);
+}
+
+/**
+ * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
+ * one step for each request: the client asks again until `done`. A resting
+ * computer wakes first, by the rules of a person's start. Only the first
+ * request wakes it: `started` marks the ones after it, so a computer that
+ * went back to rest meanwhile (the person's own Sleep) stays there.
+ */
+async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  // Its launch, move or copy signs it in: a second code would end the first. Before a wake, which uses credits.
+  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
+    .bind(computer.instance_id).first();
+  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
+    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
+  }
+  if (computer.status === "running") {
+    // The row can still say `running` after the provider put it to sleep, and a command would wake it past the checks of a start.
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (live && isRestingStatus(live.status)) await recordStatus(env, computer, live.status, ctx.now, "seen_by_tick");
+  }
+  if (isRestingStatus(computer.status)) {
+    if ((await readJson(request.clone() as Request))?.started === true) return fail("computer_asleep", "It stopped before it signed in. Try again.", 409);
+    const started = await handleStart(request, env, computer, provider, ctx);
+    return started.ok ? json({ state: "waking" } satisfies CloudComputerSignInAnswer) : started;
+  }
+  const refused = await idleUseRefusal(env, computer, ctx.now);
+  if (refused) return refused;
+  if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
+  const answer = await signInComputer(env, provider, computer, ctx.now);
+  return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);
 }
 
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
@@ -1995,7 +2318,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     reportCloudFailure("cloud.update_refused_no_template_version", { userId: computer.user_id, instanceId: computer.instance_id, channel });
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
-  if (computer.update_state === "updating") return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
@@ -2139,7 +2462,7 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
 
 /** A delete that didn't happen gives its claim back, so the computer takes work again. */
-const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
+export const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
   env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
     .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
@@ -2301,7 +2624,8 @@ export async function deleteComputerAsAsked(
   }
   const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   // An agent's delete names its chat; a person's desktop leaves `who` unset.
-  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: await planIdFor(env, computer.user_id), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
+  const deletedPlan = await planFactsFor(env, computer.user_id);
+  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
   return json({ deleted: true });
 }
 
@@ -2443,8 +2767,21 @@ async function buildInstancesPayload(
   };
 }
 
-async function handleList(env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
-  return json(await buildInstancesPayload(env, userId, provider));
+async function handleList(request: Request, env: CloudEnv, userId: string, provider: CloudProvider): Promise<Response> {
+  return await jsonWithEtag(request, await buildInstancesPayload(env, userId, provider));
+}
+
+async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
+  if (size.tier === "small") return null;
+  const network = request ? await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return network.refusal;
+  if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
+  }
+  if (network?.soft ?? await tightenedBar(env, account.user_id, now)) {
+    return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
+  }
+  return null;
 }
 
 /**
@@ -2453,14 +2790,16 @@ async function handleList(env: CloudEnv, userId: string, provider: CloudProvider
  * (`createComputer` with `moveFromInstanceId`), so a move that can't run is
  * refused at once and never makes anything. Null when it may start.
  */
-async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
+async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
   const userId = source.user_id;
   const { account, computers, outOfHoursFor } = await getAccountContext(env, userId, now);
-  const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
+  const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
   const newWork = await newWorkRefusal(env, userId, "move", now, waitUntil);
   if (newWork) return newWork;
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(source.upstream));
   if (empty) return refuse(empty);
   if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantMakeComputer(), refusal: "owner_limit" });
   if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {
@@ -2477,7 +2816,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   return null;
 }
 
-function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): MoveRouteDeps {
+function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request?: Request): MoveRouteDeps {
   return {
     provider,
     now: ctx.now,
@@ -2485,13 +2824,13 @@ function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
     // The step runs after this request: its own clock, and the free plan's GitHub rules settled as a launch's are.
     createComputer: (userId, launchProvider, extras) => createComputerSettled(env, userId, launchProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
     forkComputer: (source, jobProvider, extras) => forkComputerSettled(env, source, jobProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
-    refusal: (source, size) => moveRefusal(env, source, size, ctx),
+    refusal: (source, size) => moveRefusal(env, source, size, ctx, request),
   };
 }
 
 /** A server copy's deps: a move's, with the copy's own rules (a fork's). */
-function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): CopyRouteDeps {
-  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx) };
+function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request: Request): CopyRouteDeps {
+  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx, request) };
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
@@ -2515,7 +2854,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     else await rewake;
     return slept;
   },
-  "POST start": handleStart,
+  "POST start": async (request, env, computer, provider, ctx) =>
+    await wakesForNothing(env, computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
+  "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
   // The computer asks whether it should update itself (its idle step), and reports in after each brain start.
@@ -2619,9 +2960,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST resize": handleResize,
   "POST fork": handleFork,
   // A copy run here a step at a time, signed in with no app open (`copies.ts`).
-  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx)),
+  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx, request)),
   // To the other kind (Standard ↔ Full), run here a step at a time (`moves.ts`).
-  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx)),
+  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx, request)),
   "POST free": (request, env, computer, provider, ctx) => handleFreeStart(request, env, computer, {
     ...moveDepsFor(env, provider, ctx),
     // A resting computer wakes to push its work: the same rules as a command's wake (hours, the awake cap).
@@ -2678,6 +3019,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
+      ...runnerMetadataOf(computer.runner_chat_id ? { chatId: computer.runner_chat_id, projectOrigin: computer.runner_project_origin ?? null } : null),
       [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
     };
     await provider.setInstanceMetadata(computer.instance_id, metadata);
@@ -2816,8 +3158,8 @@ async function routeCheckout(
   // A build from before Max reads a Max plan as Plus, so its "Move to Pro" would be a silent downgrade.
   // Builds that know Max say so (`knowsMax`); an older one changes a Max plan only in the billing portal.
   if (body.knowsMax !== true) {
-    const bought = await env.DB.prepare("select plan, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<{ plan: string; paid_plan: string | null }>();
-    if (bought?.plan === "paid" && bought.paid_plan === "max") {
+    const bought = await env.DB.prepare("select plan, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "comp_plan">>();
+    if (bought && boughtPlanIdOf(bought) === "max") {
       logCloud("cloud.plan_change_old_build_refused", { userId });
       return fail("update_needed", "Update DAEX to change your Max plan, or change it in Manage billing.", 409);
     }
@@ -2952,7 +3294,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
   return {
     provider,
     now: ctx.now,
-    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, extras, ctx),
+    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, { ...extras, clientRequest: request }, ctx),
     // When a create hit an upstream timeout and left a `pending:` reservation,
     // a launch status poll adopts the computer immediately instead of waiting
     // for the next minute cron tick.
@@ -3000,6 +3342,17 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       const account = await loadAccount(env, userId, ctx.now);
       return freeModelGateOf(await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now));
     },
+    wakeComputer: provider
+      ? async (computer, options) => {
+        const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+          reason: "bot_launch",
+          adProof: options?.adProof,
+          caller: options?.origin === "bot" ? "bot" : "person",
+          checkAccountAndSignIn: true,
+        });
+        return result instanceof Response ? result : null;
+      }
+      : undefined,
   };
 }
 
@@ -3008,8 +3361,13 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
  * message drained, a person at its terminal). Moves `last_active_at`, which
  * calls an idle cleanup's delete off (`cameBack`, `claimDelete`), and marks
  * the use during a save like a person's start (`recordIdleUse`).
+ *
+ * `busy`: a Mac's brain keeps it awake, also for the launch's own clone and
+ * sign-in wait. That is no person's use: their first work during the wait is
+ * its own report (`noteRemoteWork` in cloudComputerRest.ts).
  */
-async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+async function handleComputerUse(request: Request, env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+  const busy = (await readJson(request))?.busy === true;
   await env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
     .bind(now, computer.instance_id).run();
   // A Mac's busy brain: a command keeps NoMac's idle clock from stopping it (`touchMac`). Never holds the answer.
@@ -3020,10 +3378,12 @@ async function handleComputerUse(env: CloudEnv, computer: ComputerRow, now: numb
     if (waitUntil) waitUntil(touch);
     else await touch;
   }
-  // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
-  if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
-  // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
-  await noteLaunchComputerUse(env, computer.instance_id, now);
+  if (!busy) {
+    // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
+    if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
+    // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
+    await noteLaunchComputerUse(env, computer.instance_id, now);
+  }
   const refused = await idleUseRefusal(env, computer, now);
   return refused ?? json({ ok: true });
 }
@@ -3061,7 +3421,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     }
     const outside = outsideAgentRefusal(account, outsideAgent);
     if (outside) {
-      cloudActionTracker({ env, waitUntil: ctx.waitUntil, userId: computer.user_id, plan: planIdOf(account), origin: "agent", key: computer.instance_id, refusedAction: "wake", now }).refuse(outside);
+      cloudActionTracker({ env, waitUntil: ctx.waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: "agent", key: computer.instance_id, refusedAction: "wake", now }).refuse(outside);
       return outside.response;
     }
     return blocked?.response ?? null;
@@ -3071,7 +3431,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     check: async (computer, { outsideAgent, message }) => {
       const planRefused = await planRefusal(computer, outsideAgent, computer.multiplier_milli, message);
       if (planRefused) return planRefused;
-      const wakeUpdating = computer.update_state === "updating" && computer.update_reason === "wake";
+      const wakeUpdating = isWakeBootUpdateInFlight(computer);
       if (computer.update_state === "updating" && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
       // A computer whose boot report didn't list `chat_queue` can't drain, and the image a
       // wake would update it to may have no drain either: the client wakes it and sends.
@@ -3099,7 +3459,16 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      if (computer.update_state === "updating" && computer.update_reason === "wake") {
+      // Signed out, it is never woken or updated: the message is kept, and read when its brain starts after "Sign in
+      // again". One that runs is still told: it can have signed in just now, and it reads its messages at its start
+      // only. A failed read stops no message: nothing asks for this wake again.
+      if (await isSignedOut(env, computer.instance_id).catch(() => false)) {
+        if (!isRestingStatus(computer.status) && (await provider.getInstance(computer.instance_id).catch(() => null))?.status === "running") {
+          await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+        }
+        return;
+      }
+      if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to
         // drain in case its startup drain ran just before this message arrived;
@@ -3179,6 +3548,12 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isPhoneViewerRequest(path, request.method)) return handlePhoneViewer();
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
+  // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
+  if (isScoutTextsWebhookRequest(path, request.method)) {
+    return handleScoutTextsWebhook(request, env, Date.now(), waitUntil, {
+      wakeBotComputer: (userId, botId, hookId, at) => wakeScoutForText(env, userId, botId, hookId, at),
+    });
+  }
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));
@@ -3197,7 +3572,10 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isDeletedAccountsListRequest(path)) return handleDeletedAccountsList(request, env);
   // The webhook relay's event wake: its shared secret is the proof, no account token.
   if (isInternalEventWakeRequest(path)) {
-    return providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now()));
+    const answered = providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now(), waitUntil));
+    // The relay hangs up after 10 s and a computer can take longer to start: held, so a wake it began still finishes.
+    waitUntil?.(answered.catch(() => undefined));
+    return answered;
   }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -3293,6 +3671,7 @@ async function todaysOutOfHours(env: CloudEnv, userId: string, response: Respons
 function holdsAccountSecrets(path: string): boolean {
   return path === CLOUD_PATHS.signIns
     || path.startsWith(`${CLOUD_PATHS.signIns}/`)
+    || path === CLOUD_PATHS.upstreamGithubToken
     || path === CLOUD_EDGE_PATHS.limits
     || path === CLOUD_EDGE_PATHS.accountSecrets
     || path === CLOUD_EDGE_PATHS.cto
@@ -3306,7 +3685,7 @@ function holdsAccountSecrets(path: string): boolean {
 async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, path: string, userId: string, waitUntil?: CloudWaitUntil): Promise<Response> {
   const caller = { userId };
   // Every account may use ADE Cloud, except one the owner blocked (`safety.ts`).
-  const blocked = await isCloudBlockedForRequest(env, caller.userId);
+  const blocked = await isCloudBlockedForRequest(env, caller.userId, request);
   if (path === CLOUD_PATHS.access) {
     // Older apps still ask before they show ADE Cloud. A blocked account still reads what it has.
     if (request.method !== "GET") return fail("not_found", NOT_FOUND_MESSAGE, 404);
@@ -3362,6 +3741,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // If either settle updated `cloud_accounts` (e.g. `included_milli`,
     // `free_refused_at`, or `free_github_hold`), reload fresh in `buildAccountState`.
     if (computerChanged || githubChanged) preloadedAccount = undefined;
+    // An accepted promo code not paid yet, on an account that has used DAEX Cloud: a start's own payment that failed,
+    // or a computer the tick adopted. One primary-key read when there is none.
+    if (freePlanMoment === "read" && await payPromoQuietly(env, caller.userId, ctx) !== "none") preloadedAccount = undefined;
   }
   if (path === CLOUD_PATHS.account) {
     return request.method === "GET"
@@ -3389,6 +3771,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (phone) return phone;
   const referrals = await routeReferrals(request, path, env, caller.userId, ctx);
   if (referrals) return referrals;
+  // A first agent run, for a Gravity ad that brought the account (`gravityAdvertiser.ts`): one row write, no provider.
+  const firstAgentRun = await routeFirstAgentRun(request, path, env, caller.userId, waitUntil);
+  if (firstAgentRun) return firstAgentRun;
   const surveyRewards = await routeSurveyRewards(request, path, env, caller.userId, ctx);
   if (surveyRewards) return surveyRewards;
   const billing = await routeBilling(request, url, path, env, caller.userId, ctx);
@@ -3412,6 +3797,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     const freeModels = await routeFreeModels(request, path, env, caller.userId, now, waitUntil);
     if (freeModels) return freeModels;
   }
+  // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
+  const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
+  if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   const writeBucket = writeBucketOf(path, request.method);
   if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();
@@ -3448,7 +3836,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     if (!computer) return notFound();
     if (computerRoute.action === "messages") return routeComputerMessages(request, env, computer, computerRoute.rest, now);
     if (computerRoute.rest.length || request.method !== "POST") return notFound();
-    return handleComputerUse(env, computer, now, waitUntil);
+    return handleComputerUse(request, env, computer, now, waitUntil);
   }
   // Hosted PR proof upload fallback (ADE-343): R2 + D1 daily cap, no provider.
   if (path === CLOUD_PATHS.prProof) {
@@ -3456,6 +3844,14 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Saved chats need no provider: they stay readable when the computer can't be.
   if (path === CLOUD_PATHS.chats || path.startsWith(`${CLOUD_PATHS.chats}/`)) {
+    const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
+      // Only a computer that is on: an edit never wakes one.
+      if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
+      // The provider's word: a command wakes a computer that fell asleep since the row was written.
+      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
+      await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+    });
+    if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
   }
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
@@ -3463,14 +3859,15 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
-      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId);
+      // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
+      if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
     }, () => macReaches(env, caller.userId));
   }
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
   // Account data and integrations with no computer; no provider needed.
-  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudLimits(request, env);
+  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
   if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
   if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.
@@ -3488,6 +3885,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     }
     return routeBotShelf(request, url, env, userId);
   }
+  // Texting a scout from Messages: rows, Photon and the two relays, no computer.
+  if (isScoutTextsRequest(path)) return routeScoutTexts(request, path, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.linearQuery) return routeLinearQuery(request, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.jiraSearch) return routeJiraSearch(request, env, caller.userId, now);
   if (path === CLOUD_EDGE_PATHS.jiraIssue) return routeJiraIssue(request, env, caller.userId, now);
@@ -3502,9 +3901,19 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Automations on ADE Cloud: rows only, except a run's start (Run now), which makes a computer.
   if (path === CLOUD_PATHS.automations || path.startsWith(`${CLOUD_PATHS.automations}/`)) {
+    const registering = request.method === "PUT" && /^\/[^/]+$/.test(path.slice(CLOUD_PATHS.automations.length));
+    if (registering || (request.method === "POST" && (path === CLOUD_PATHS.automations || path.endsWith("/run")))) {
+      const account = preloadedAccount ?? await loadAccount(env, caller.userId, now);
+      const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
+      if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+        return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
+      }
+    }
     return providerCall(() => routeAutomations(request, url, path, env, caller.userId, {
       provider,
       now,
+      // The request was counted above, including runs queued for later.
       createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, extras, ctx),
     }));
   }
@@ -3528,7 +3937,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   return providerCall(async () => {
     if (path === CLOUD_PATHS.instances) {
-      if (request.method === "GET") return handleList(env, caller.userId, provider);
+      if (request.method === "GET") return handleList(request, env, caller.userId, provider);
       if (request.method === "POST") return handleCreate(request, env, caller.userId, provider, ctx);
       return notFound();
     }

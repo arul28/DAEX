@@ -376,6 +376,14 @@ export type AndroidEmulatorStatus = {
   capabilities?: AndroidCapabilities | null;
 };
 
+/**
+ * What DAEX knows with no look at the SDK: `getStatus({ known: true })`. For
+ * everything that shows with a chat (cards, pills, the tool's place in a
+ * menu); the full status is for the open Android tool and for agents. An older
+ * brain ignores `known` and answers in full.
+ */
+export type AndroidKnownStatus = Pick<AndroidEmulatorStatus, "platformSupported" | "unsupportedReason" | "lane">;
+
 export type AndroidAvdListing = AndroidAvd & {
   /** The lane that holds this AVD, if any (`lane_android_devices`). */
   heldByLaneId: string | null;
@@ -486,7 +494,7 @@ export type AndroidStartStreamArgs = AndroidLaneArgs & {
 export type AndroidStreamViewerArgs = AndroidLaneArgs & { remoteViewer?: boolean | null };
 
 export type AndroidTouchArgs = AndroidLaneArgs & AndroidInputRecordArgs & { events: AndroidTouchEvent[] };
-export type AndroidTapArgs = AndroidLaneArgs & AndroidInputRecordArgs & { x: number; y: number };
+export type AndroidTapArgs = AndroidLaneArgs & AndroidInputRecordArgs & { x: number; y: number; count?: number | null };
 export type AndroidSwipeArgs = AndroidLaneArgs & AndroidInputRecordArgs & {
   fromX: number;
   fromY: number;
@@ -554,6 +562,7 @@ export type AndroidEmulatorEvent =
   | AndroidRenderRequestEvent;
 
 export type AndroidEmulatorServiceApi = {
+  getStatus(args: { laneId?: string | null; known: true }): Promise<AndroidKnownStatus>;
   getStatus(args?: { laneId?: string | null }): Promise<AndroidEmulatorStatus>;
   listDevices(args?: AndroidListDevicesArgs): Promise<AndroidDeviceInventory>;
   /** Make a new AVD for the lane from a profile and hold it. */
@@ -770,6 +779,7 @@ type Pin = OpenProjectBinding | null | undefined;
 
 /** `window.ade.androidEmulator`. Every call takes the optional machine pin last. */
 export type AndroidEmulatorPreloadApi = {
+  getStatus(args: { laneId?: string | null; known: true }, pin?: Pin): Promise<AndroidKnownStatus>;
   getStatus(args?: { laneId?: string | null }, pin?: Pin): Promise<AndroidEmulatorStatus>;
   listDevices(args?: AndroidListDevicesArgs, pin?: Pin): Promise<AndroidDeviceInventory>;
   createDevice(args: AndroidCreateDeviceArgs, pin?: Pin): Promise<AndroidLaneDeviceStatus>;

@@ -16,6 +16,7 @@
 import type { CloudMachineState } from "./adeCloud";
 import type { CloudLaneMachine, CloudMachineLaneFacts } from "./cloudLaneLaunch";
 import type { MachineAddress } from "./machineAddress";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "./cloudComputerChange";
 import { cloudMacPhaseOf, type CloudComputerAction, type CloudMacPhase } from "./cloudMac";
 
 /** The computer a cloud lane runs on now. */
@@ -30,8 +31,12 @@ export type LaneComputer = CloudMachineLaneFacts & {
   macPhase?: CloudMacPhase;
   /** The server can't wake it or send to it now (`CloudMachine.unavailable`). */
   unavailable?: true;
-  /** The computer is updating its image while waking or restarting. */
-  updating?: true;
+  /** It lost its DAEX sign-in, so nothing reaches it (`CloudMachine.signedOut`). */
+  signedOut?: true;
+  /** The computer restarts, and why: for a new image (also while it wakes), or for a size or disk change. */
+  restart?: CloudComputerRestart;
+  /** The computer's last image update failed (`update.state === "failed"`). */
+  updateFailed?: string;
   /** What the server refuses on it (`CloudInstance.unsupported`); absent: nothing. */
   unsupported?: CloudComputerAction[];
 };
@@ -62,9 +67,10 @@ export type LaneComputerSource = Pick<CloudLaneMachine, "instanceId" | "machineK
   status?: string;
   os?: CloudLaneMachine["os"];
   mac?: CloudLaneMachine["mac"];
-  update?: { state?: string } | null;
+  update?: { state?: string; error?: string | null } | null;
   unsupported?: CloudLaneMachine["unsupported"];
   unavailable?: CloudLaneMachine["unavailable"];
+  signedOut?: CloudLaneMachine["signedOut"];
 };
 
 /**
@@ -79,6 +85,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
   for (const machine of machines) {
     if (!machine.lane || machine.state === "deleting") continue;
     if (machine.replacesInstanceId && machine.replacesInstanceId !== machine.instanceId && listed.has(machine.replacesInstanceId)) continue;
+    const restart = cloudComputerRestartOf(machine);
     const computer: LaneComputer = {
       ...machine.lane,
       instanceId: machine.instanceId,
@@ -87,7 +94,9 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.os === "mac" ? { os: "mac" as const, macPhase: cloudMacPhaseOf(machine.mac, machine.status) } : {}),
       ...(machine.unsupported?.length ? { unsupported: [...machine.unsupported] } : {}),
       ...(machine.unavailable ? { unavailable: true as const } : {}),
-      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
+      ...(machine.signedOut ? { signedOut: true as const } : {}),
+      ...(restart ? { restart } : {}),
+      ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
     };
     const createdAtMs = machine.createdAtMs ?? 0;
     const current = byLane.get(computer.laneId);

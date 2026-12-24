@@ -1,18 +1,105 @@
 import SwiftUI
 import UIKit
 
+/// What a lane's page draws from `SyncService`, narrowed so a publish that
+/// changes none of it does not draw the page again.
+struct LaneDetailInputs: Equatable {
+  /// Moves when the phone's saved copy of this lane may have changed. The
+  /// per-lane part keeps the page from reading again for an unrelated lane;
+  /// the global one still catches broad triggers (CRR-synced lanes, PR and
+  /// linear rows, project-scope changes).
+  var revision = ""
+  /// The actions are drawn as usable. One tapped while the link is coming
+  /// back after a return to the app waits for it.
+  var canRunLiveActions = false
+  /// The lane's computer can be asked now: a change to true reads it again.
+  var canAskComputer = false
+  /// Why there may be nothing to show: offline, unpaired, or a failed sync.
+  var problem: LaneEmptyStatePresentation?
+  /// The lane's own computer is another one, and it is away.
+  var offlineLine: String?
+  var supportsBranchDiff = false
+  /// The lane's share sheet target, when the phone may share it: any lane
+  /// (the main checkout too, marked `isPrimary`), not archived, on a
+  /// computer that takes shares.
+  var shareTarget: LaneShareTarget?
+  var isShared = false
+
+  @MainActor
+  init(lane: LaneSummary, sync: SyncService) {
+    let status = sync.status(for: .lanes)
+    func allowed(_ connectionState: RemoteConnectionState, fleet isFleetMachineLive: (String) -> Bool) -> Bool {
+      laneAllowsLiveActions(
+        laneId: lane.id,
+        focusedConnectionState: connectionState,
+        focusedLaneStatus: status,
+        focusedMachineKey: sync.focusedMachineKey,
+        isFleetMachineLive: isFleetMachineLive
+      )
+    }
+    revision = "\(sync.laneDetailProjectionRevision)-\(sync.laneDetailRevisions[lane.id] ?? 0)"
+    canRunLiveActions = allowed(sync.presentedConnectionState) { sync.machineFleet?.isLive($0) == true }
+    canAskComputer = allowed(sync.connectionState) { sync.machineFleet?.hasLink($0) == true }
+    let isOnLiveFleetMachine = workParseRemoteLaneId(lane.id).map { remote in
+      remote.machineKey != sync.focusedMachineKey && sync.machineFleet?.isLive(remote.machineKey) == true
+    } ?? false
+    problem = laneDetailEmptyState(
+      connectionState: sync.presentedConnectionState,
+      laneStatus: status,
+      hasHostProfile: sync.activeHostProfile != nil,
+      hasLiveFleetMachine: isOnLiveFleetMachine
+    )
+    if let name = laneOfflineComputerName(lane.id, sync: sync) {
+      offlineLine = "\(name) is offline. Its lane is shown as last reported and cannot be acted on."
+      problem = LaneEmptyStatePresentation(
+        symbol: "wifi.slash",
+        title: "\(name) is offline",
+        message: "This phone has no saved Git state for the lane yet.",
+        actionTitle: nil,
+        action: nil
+      )
+    }
+    supportsBranchDiff = sync.supportsBranchDiff
+    if sync.canShareLane(lane, focusedLive: canRunLiveActions),
+       let target = sync.laneShareTarget(laneId: lane.id, laneName: lane.displayName, isPrimary: lane.laneType == "primary") {
+      shareTarget = target
+      isShared = LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: sync).contains(where: \.isLive)
+    }
+  }
+}
+
+/// The other computer a lane is on, once it no longer counts as online. Nil for
+/// a DAEX Cloud computer: its lines say what it does.
+@MainActor
+private func laneOfflineComputerName(_ laneId: String, sync: SyncService) -> String? {
+  guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
+        machineKey != sync.focusedMachineKey, !sync.isCloudFleetKey(machineKey),
+        let fleet = sync.machineFleet, fleet.hasReadPairings else { return nil }
+  let machine = fleet.machine(for: machineKey)
+  guard machine?.rowState.countsOnline != true else { return nil }
+  return machine?.name ?? "This computer"
+}
+
+/// One lane's page: a thin shell that turns `SyncService`'s publishes into
+/// `LaneDetailInputs`; the page behind it is a `SteadyView` on them (the Lanes
+/// tab's pattern). Behind another tab it stays on what it drew last.
 struct LaneDetailScreen: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duoLayout
+  private struct Shown {
+    let snapshot: LaneListSnapshot
+    let siblings: [LaneListSnapshot]
+    let inputs: LaneDetailInputs
+  }
+
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  var syncService: SyncService { syncPublishes.service }
+  @Environment(\.tabIsActive) private var tabIsActive
+  @State private var lastDrawn = LastDrawn<Shown>()
+  @State private var steady = SteadyViewHolder<LaneDetailContent>()
 
   let laneId: String
   let initialSnapshot: LaneListSnapshot
   let allLaneSnapshots: [LaneListSnapshot]
   let transitionNamespace: Namespace.ID?
-  let initialSection: LaneDetailSection?
+  let initialPage: LaneDetailPage
   /// False when the screen is a split column's detail: there is nothing to go
   /// back to in that column.
   let showsBackButton: Bool
@@ -21,482 +108,695 @@ struct LaneDetailScreen: View {
   let embedded: Bool
   /// The machine the lane lives on, for the Duo's subtitle and dashboard.
   let machineName: String?
-  let onRefreshRoot: @MainActor () async -> Void
   /// Set by the host after "Wake and move" on the lane at rest: the move
   /// sheet opens once the lane's chats are read.
   @Binding var moveAfterWake: Bool
-
-  @State private(set) var detail: LaneDetailPayload?
-  @State var errorMessage: String?
-  @State private(set) var busyAction: String?
-  @State var selectedDiffRequest: LaneDiffRequest?
-  @State var managePresented = false
-  @State var showBranchPicker = false
-  @State private var lanePullRequests: [PullRequestListItem] = []
-  @State var commitMessage = ""
-  @State var amendCommit = false
-  @State var stashMessage = ""
-  @State var pendingFileConfirmation: LaneFileConfirmation?
-  @State private var filesWorkspaceId: String?
-  @State var showCommitDiffPicker = false
-  @State var commitDiffFiles: [String] = []
-  @State var commitDiffSha = ""
-  @State var commitDiffSubject = ""
-  @State var cachedCommitDiffFilesBySha: [String: [String]] = [:]
-  @State var pendingGitConfirmation: LaneGitConfirmation?
-  @State private var lastLaneDetailLocalReload = Date.distantPast
-  /// Field diagnostics: this screen's open-to-ready timings.
-  @State private var openTiming = ScreenOpenTiming()
-  /// The opening load (cache, then one host read) has finished. Until then the
-  /// keyed reload task stays out of its way.
-  @State private var openingLoadFinished = false
-
-  var laneDetailProjectionReloadKey: String {
-    // Per-lane revision keeps this screen from reloading when an unrelated lane's
-    // local detail cache changes; the global revision still catches broad triggers
-    // (CRR-synced lanes/PR/linear rows, project-scope changes).
-    "\(laneId)-\(syncService.laneDetailProjectionRevision)-\(syncService.laneDetailRevisions[laneId] ?? 0)"
-  }
-  @State private var copiedLinkNotice: String?
-  @State private var newLaneWithChangesPresented = false
-  @State private var movePresented = false
-  /// The Duo's git column shows this diff in place of the git list.
-  @State private var inlineDiffRequest: LaneDiffRequest?
+  /// Which page shows and which file is open, when the host remembers them.
+  let page: Binding<LaneDetailPage>?
+  let openDiff: Binding<LaneDiffRequest?>?
+  /// The host shows the open file as a page of its own stack.
+  let pushesDiff: Bool
+  let onRefreshRoot: @MainActor () async -> Void
 
   init(
     laneId: String,
     initialSnapshot: LaneListSnapshot,
     allLaneSnapshots: [LaneListSnapshot],
     transitionNamespace: Namespace.ID? = nil,
-    initialSection: LaneDetailSection? = nil,
+    initialPage: LaneDetailPage = .overview,
     showsBackButton: Bool = true,
     embedded: Bool = false,
     machineName: String? = nil,
     moveAfterWake: Binding<Bool> = .constant(false),
+    page: Binding<LaneDetailPage>? = nil,
+    openDiff: Binding<LaneDiffRequest?>? = nil,
+    pushesDiff: Bool = false,
     onRefreshRoot: @escaping @MainActor () async -> Void
   ) {
     self.laneId = laneId
     self.initialSnapshot = initialSnapshot
     self.allLaneSnapshots = allLaneSnapshots
     self.transitionNamespace = transitionNamespace
-    self.initialSection = initialSection
+    self.initialPage = initialPage
     self.showsBackButton = showsBackButton
     self.embedded = embedded
     self.machineName = machineName
-    self.onRefreshRoot = onRefreshRoot
     _moveAfterWake = moveAfterWake
+    self.page = page
+    self.openDiff = openDiff
+    self.pushesDiff = pushesDiff
+    self.onRefreshRoot = onRefreshRoot
   }
 
-  var currentSnapshot: LaneListSnapshot {
-    if let detail {
-      return LaneListSnapshot(
+  private var shown: Shown {
+    if !tabIsActive, let last = lastDrawn.value, last.snapshot.lane.id == laneId { return last }
+    let snapshot = allLaneSnapshots.first { $0.lane.id == laneId } ?? initialSnapshot
+    let next = Shown(
+      snapshot: snapshot,
+      siblings: allLaneSnapshots,
+      inputs: LaneDetailInputs(lane: snapshot.lane, sync: syncPublishes.service)
+    )
+    lastDrawn.value = next
+    return next
+  }
+
+  var body: some View {
+    let sync = syncPublishes.service
+    let shown = self.shown
+    steady(LaneDetailContent(
+      sync: sync,
+      snapshot: shown.snapshot,
+      allLaneSnapshots: shown.siblings,
+      transitionNamespace: transitionNamespace,
+      startsOnGit: embedded || initialPage == .git,
+      embedded: embedded,
+      machineName: machineName,
+      moveAfterWake: $moveAfterWake,
+      page: page,
+      openDiff: openDiff,
+      pushesDiff: pushesDiff,
+      onRefreshRoot: onRefreshRoot,
+      inputs: shown.inputs
+    ))
+    // The page's state belongs to one lane.
+    .id(shown.snapshot.lane.id)
+    .modifier(LanePresence(laneId: openDiff == nil ? laneId : nil, sync: sync))
+  }
+}
+
+/// Tells other devices the lane is open here, for as long as it is on screen.
+/// The Lanes tab does this for its own lane: a page pushed over the lane's
+/// would otherwise close it and open it again.
+private struct LanePresence: ViewModifier {
+  let laneId: String?
+  let sync: SyncService
+
+  func body(content: Content) -> some View {
+    content
+      .onAppear {
+        if let laneId { sync.announceLaneOpen(laneId: laneId) }
+      }
+      .onDisappear {
+        if let laneId { sync.releaseLaneOpen(laneId: laneId) }
+      }
+  }
+}
+
+private struct LaneDetailContent: View, Equatable {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var dismiss = SteadyDismiss()
+  /// Deliberately not observed: what the page draws arrives in `inputs`.
+  let sync: SyncService
+  let snapshot: LaneListSnapshot
+  let allLaneSnapshots: [LaneListSnapshot]
+  let transitionNamespace: Namespace.ID?
+  let embedded: Bool
+  let machineName: String?
+  @Binding var moveAfterWake: Bool
+  let page: Binding<LaneDetailPage>?
+  let openDiff: Binding<LaneDiffRequest?>?
+  let pushesDiff: Bool
+  let onRefreshRoot: @MainActor () async -> Void
+  let inputs: LaneDetailInputs
+  /// What the bindings held when the host drew this page. A binding always
+  /// reads the newest value, so two of them never compare as different.
+  private let givenPage: LaneDetailPage?
+  private let givenDiff: LaneDiffRequest?
+  private let givenMoveAfterWake: Bool
+
+  @State private var model: LaneDetailModel
+  @State private var ownPage: LaneDetailPage
+  @State private var ownDiff: LaneDiffRequest?
+  @State private var managePresented = false
+  @State private var showBranchPicker = false
+  @State private var pendingGitConfirmation: LaneGitConfirmation?
+  @State private var openCommit: GitCommitSummary?
+  @State private var newLaneWithChangesPresented = false
+  @State private var movePresented = false
+  /// Field diagnostics: this screen's open-to-ready timings.
+  @State private var openTiming = ScreenOpenTiming()
+
+  private var laneId: String { snapshot.lane.id }
+
+  init(
+    sync: SyncService,
+    snapshot: LaneListSnapshot,
+    allLaneSnapshots: [LaneListSnapshot],
+    transitionNamespace: Namespace.ID?,
+    startsOnGit: Bool,
+    embedded: Bool,
+    machineName: String?,
+    moveAfterWake: Binding<Bool>,
+    page: Binding<LaneDetailPage>?,
+    openDiff: Binding<LaneDiffRequest?>?,
+    pushesDiff: Bool,
+    onRefreshRoot: @escaping @MainActor () async -> Void,
+    inputs: LaneDetailInputs
+  ) {
+    self.sync = sync
+    self.snapshot = snapshot
+    self.allLaneSnapshots = allLaneSnapshots
+    self.transitionNamespace = transitionNamespace
+    self.embedded = embedded
+    self.machineName = machineName
+    _moveAfterWake = moveAfterWake
+    self.page = page
+    self.openDiff = openDiff
+    self.pushesDiff = pushesDiff
+    self.onRefreshRoot = onRefreshRoot
+    self.inputs = inputs
+    givenPage = page?.wrappedValue
+    givenDiff = openDiff?.wrappedValue
+    givenMoveAfterWake = moveAfterWake.wrappedValue
+    _model = State(initialValue: LaneDetailModel.remembered(
+      laneId: snapshot.lane.id,
+      surface: embedded ? "tools" : openDiff == nil ? "sheet" : "page",
+      sync: sync
+    ))
+    _ownPage = State(initialValue: startsOnGit ? .git : .overview)
+  }
+
+  nonisolated static func == (lhs: LaneDetailContent, rhs: LaneDetailContent) -> Bool {
+    lhs.inputs == rhs.inputs
+      && lhs.snapshot == rhs.snapshot
+      && lhs.allLaneSnapshots == rhs.allLaneSnapshots
+      && lhs.machineName == rhs.machineName
+      && lhs.pushesDiff == rhs.pushesDiff
+      && lhs.givenPage == rhs.givenPage
+      && lhs.givenDiff == rhs.givenDiff
+      && lhs.givenMoveAfterWake == rhs.givenMoveAfterWake
+  }
+
+  private var canRunLiveActions: Bool { inputs.canRunLiveActions }
+
+  /// The lane as it was last read, with this phone's own changes over it.
+  private var currentSnapshot: LaneListSnapshot {
+    var shown = model.detail.map { detail in
+      LaneListSnapshot(
         lane: detail.lane,
         runtime: detail.runtime,
         conflictStatus: detail.conflictStatus,
         stateSnapshot: detail.stateSnapshot
       )
-    }
-    return allLaneSnapshots.first(where: { $0.lane.id == laneId }) ?? initialSnapshot
+    } ?? snapshot
+    shown.lane = LaneEdits.shared.applied(to: shown.lane)
+    return shown
   }
+
+  /// Why the page has nothing to show. Nil while it is still finding out.
+  private var problem: LaneEmptyStatePresentation? {
+    guard model.detail == nil else { return nil }
+    return inputs.problem ?? model.readError.map { message in
+      LaneEmptyStatePresentation(
+        symbol: "exclamationmark.triangle.fill",
+        title: "Couldn’t load this lane",
+        message: message,
+        actionTitle: "Retry",
+        action: .retry
+      )
+    }
+  }
+
+  private var shownPage: Binding<LaneDetailPage> { page ?? $ownPage }
+  private var shownDiff: Binding<LaneDiffRequest?> { openDiff ?? $ownDiff }
+  /// The file drawn over the git list, in this same page.
+  private var inlineDiff: LaneDiffRequest? { pushesDiff ? nil : shownDiff.wrappedValue }
 
   var body: some View {
     // One design on every display: the header over Overview | Git, the
     // controls in the toolbar (the edge bar held landscape on the Duo, the
     // navigation bar on a phone), pushed on a phone and a split's detail on
     // the inner display and an iPad.
-    duoBody
-    .adeNavigationZoomTransition(id: transitionNamespace == nil ? nil : "lane-container-\(laneId)", in: transitionNamespace)
-    .adeAnalyticsScreen(.laneDetail)
-    .onAppear {
-      ScrollDiagnostics.shared.enter(.laneDetail)
-      openTiming.opened()
-    }
-    .onChange(of: detail != nil) { _, loaded in
-      if loaded { openTiming.mark("laneDetail.content") }
-    }
-    // "Share lane…" or "Manage sharing…": the lane machine's list, read at most once a minute.
-    .laneShareStatusRefresh(laneId: currentSnapshot.lane.laneType == "primary" ? nil : laneId, sync: syncService)
-    .task {
-      syncService.announceLaneOpen(laneId: laneId)
-      let openingKey = laneDetailProjectionReloadKey
-      await loadDetail(refreshRemote: canRunLiveActions)
-      openingLoadFinished = true
-      // A local bump landed during the host read: read the cache once more
-      // so the newest local state wins over an older host reply.
-      if laneDetailProjectionReloadKey != openingKey {
-        await loadDetail(refreshRemote: false)
+    layout
+      .fills(dismiss)
+      .safeAreaInset(edge: .top, spacing: 0) {
+        if let line = inputs.offlineLine, !embedded {
+          ADESettingsNotice(message: line, tone: .neutral)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(ADEColor.pageBackground)
+        }
       }
-    }
-    .modifier(LaneDetailReloadAndPresentations(screen: self))
+      .adeNavigationZoomTransition(id: transitionNamespace == nil ? nil : "lane-container-\(laneId)", in: transitionNamespace)
+      .adeAnalyticsScreen(.laneDetail)
+      .adeToast($model.toast)
+      .onAppear {
+        ScrollDiagnostics.shared.enter(.laneDetail)
+        openTiming.opened()
+        if model.detail != nil { openTiming.mark("laneDetail.content") }
+      }
+      .onDisappear { ScrollDiagnostics.shared.leave(.laneDetail) }
+      .onChange(of: model.detail != nil) { _, loaded in
+        if loaded { openTiming.mark("laneDetail.content") }
+      }
+      .modifier(LaneDetailReads(laneId: laneId, sync: sync, model: model, inputs: inputs) {
+        openTiming.mark("laneDetail.fresh")
+      })
+      .modifier(LaneDetailPresentations(content: self))
   }
 
-  /// The keyed reload and the sheets and alerts both layouts present. A
-  /// modifier so the body's type stays small enough to type-check quickly.
-  fileprivate struct LaneDetailReloadAndPresentations: ViewModifier {
-    let screen: LaneDetailScreen
+  /// The page's reads, only in the tab on screen. The tab is read here, so a
+  /// switch runs these and does not draw the page again.
+  private struct LaneDetailReads: ViewModifier {
+    let laneId: String
+    let sync: SyncService
+    let model: LaneDetailModel
+    let inputs: LaneDetailInputs
+    let onFresh: () -> Void
+    @Environment(\.tabIsActive) private var tabIsActive
 
     func body(content: Content) -> some View {
-      screen.reloadAndPresentations(content)
+      let readsBranch = inputs.canAskComputer && inputs.supportsBranchDiff && model.detail != nil
+      content
+        // "Share lane…" or "Manage sharing…": the lane machine's list, read at most once a minute.
+        .laneShareStatusRefresh(laneId: tabIsActive ? laneId : nil, sync: sync)
+        // On opening, on coming back to the tab, and when the computer can be
+        // asked again.
+        .activeTabTask(id: inputs.canAskComputer) { canAsk in
+          await model.readPhone()
+          guard canAsk, !Task.isCancelled else { return }
+          await model.refresh()
+          onFresh()
+        }
+        .onChange(of: inputs.revision) { _, _ in model.phoneCopyChanged() }
+        .activeTabTask(id: readsBranch ? model.branchKey : nil) { _ in
+          await model.readBranchChanges()
+        }
     }
   }
 
-  fileprivate func reloadAndPresentations<Content: View>(_ content: Content) -> some View {
+  /// The sheets and alerts. A modifier so the body's type stays small enough
+  /// to type-check quickly.
+  private struct LaneDetailPresentations: ViewModifier {
+    let page: LaneDetailContent
+
+    init(content: LaneDetailContent) { page = content }
+
+    func body(content: Content) -> some View {
+      page.presentations(content)
+    }
+  }
+
+  private func presentations<Content: View>(_ content: Content) -> some View {
     content
-    .task(id: laneDetailProjectionReloadKey) {
-      // The opening load owns the first read, and reads again itself if
-      // this key moved while it ran.
-      guard busyAction == nil, openingLoadFinished else { return }
-      if detail == nil, canRunLiveActions {
-        await loadDetail(refreshRemote: true)
-        return
-      }
-      guard detail != nil else { return }
-      let revision = laneDetailProjectionReloadKey
-      let elapsed = Date().timeIntervalSince(lastLaneDetailLocalReload)
-      if elapsed < 0.35 {
-        // Defer (don't drop) a bump that lands inside the throttle window: sleep
-        // out the remainder, then re-check. A newer bump cancels/restarts this
-        // task, so only the trailing reload proceeds.
-        try? await Task.sleep(for: .milliseconds(max(1, Int((0.35 - elapsed) * 1_000))))
-        guard !Task.isCancelled, laneDetailProjectionReloadKey == revision else { return }
-      }
-      lastLaneDetailLocalReload = Date()
-      await loadDetail(refreshRemote: false)
-    }
-    .sheet(item: $selectedDiffRequest) { request in
-      LaneDiffScreen(request: request)
-    }
-    .alert(item: $pendingFileConfirmation) { confirmation in
-      Alert(
-        title: Text(confirmation.title),
-        message: Text(confirmation.message),
-        primaryButton: .destructive(Text(confirmation.confirmTitle)) {
-          Task { await performConfirmedFileAction(confirmation) }
-        },
-        secondaryButton: .cancel()
-      )
-    }
-    .alert(item: $pendingGitConfirmation) { confirmation in
-      Alert(
-        title: Text(confirmation.title),
-        message: Text(confirmation.message),
-        primaryButton: .destructive(Text(confirmation.confirmTitle)) {
-          Task { await performConfirmedGitAction(confirmation) }
-        },
-        secondaryButton: .cancel()
-      )
-    }
-    .sheet(isPresented: $managePresented) {
-      LaneManageSheet(
-        snapshot: currentSnapshot,
-        allLaneSnapshots: allLaneSnapshots,
-        onDeleted: {
-          dismiss()
-          // SyncService refreshes once its retained host cleanup finishes;
-          // starting another snapshot request here would duplicate that work.
-        },
-        onRenamed: {
-          await loadDetail(refreshRemote: true)
-          await onRefreshRoot()
-        }
-      ) {
-        await loadDetail(refreshRemote: true)
-        await onRefreshRoot()
-      }
-    }
-    .sheet(isPresented: $showCommitDiffPicker) {
-      commitDiffPickerSheet
-    }
-    .sheet(isPresented: $movePresented) {
-      LaneMoveSheet(source: laneMoveSource(
-        laneId: laneId,
-        // The primary lane is the main checkout in every screen's copy.
-        laneName: currentSnapshot.lane.displayName,
-        machineName: machineName,
-        sessions: detail?.sessions ?? [],
-        chats: detail?.chatSessions ?? [],
-        sync: syncService
-      ))
-    }
-    // "Wake and move" on the lane at rest: the computer is up, so the move
-    // sheet opens once the lane's chats are read.
-    .onChange(of: detail != nil && moveAfterWake, initial: true) { _, ready in
-      guard ready else { return }
-      moveAfterWake = false
-      if !laneMoveChats(detail?.chatSessions ?? []).isEmpty {
-        movePresented = true
-      }
-    }
-    .sheet(isPresented: $showBranchPicker) {
-      if let detail {
-        LaneBranchPickerSheet(
-          laneId: laneId,
-          branchRef: detail.lane.branchRef,
-          onComplete: { await loadDetail(refreshRemote: true) }
+      .alert(item: $pendingGitConfirmation) { confirmation in
+        Alert(
+          title: Text(confirmation.title),
+          message: Text(confirmation.message),
+          primaryButton: .destructive(Text(confirmation.confirmTitle)) { performConfirmed(confirmation) },
+          secondaryButton: .cancel()
         )
       }
-    }
-    .sheet(isPresented: $newLaneWithChangesPresented) {
-      newLaneWithChangesSheet
-    }
-    .onDisappear {
-      ScrollDiagnostics.shared.leave(.laneDetail)
-      syncService.releaseLaneOpen(laneId: laneId)
-    }
-  }
-
-  @ViewBuilder
-  private var detailBannerStack: some View {
-    VStack(spacing: 8) {
-      if let busyAction {
-        busyBanner(busyAction)
-      }
-      if let errorMessage {
-        errorBanner(errorMessage)
-      }
-      if let copiedLinkNotice {
-        copiedBanner(copiedLinkNotice)
-      }
-    }
-    .padding(.horizontal, 16)
-    .padding(.top, 4)
-    .frame(maxWidth: 800)
-    .frame(maxWidth: .infinity)
-  }
-
-  @ViewBuilder
-  private func gitActionsPane(detail: LaneDetailPayload) -> some View {
-    LaneDetailGitActionsPane(
-      snapshot: currentSnapshot,
-      detail: detail,
-      linkedPullRequests: lanePullRequests,
-      canRunLiveActions: canRunLiveActions,
-      busyAction: busyAction,
-      commitMessage: $commitMessage,
-      amendCommit: $amendCommit,
-      stashMessage: $stashMessage,
-      onRefresh: {
-        Task { await loadDetail(refreshRemote: true) }
-      },
-      onCommit: {
-        Task {
-          await performAction("commit") {
-            try await syncService.commitLane(laneId: laneId, message: commitMessage, amend: amendCommit)
+      .sheet(isPresented: $managePresented) {
+        LaneManageSheet(
+          snapshot: currentSnapshot,
+          allLaneSnapshots: allLaneSnapshots,
+          onDeleted: {
+            dismiss()
+            // SyncService refreshes once its retained host cleanup finishes;
+            // starting another snapshot request here would duplicate that work.
+          },
+          onRenamed: { await refreshAll() },
+          onChange: { change in
+            LaneEdits.shared.perform(change) {
+              await refreshAll() && sync.canSendLiveCommand(targetProjectId: nil, laneId: laneId)
+            } failed: { toast in
+              model.toast = toast
+            }
           }
-          if errorMessage == nil {
-            commitMessage = ""
-            amendCommit = false
-          }
+        ) {
+          await refreshAll()
         }
-      },
-      onPull: { mode in
-        Task { await performAction("pull \(mode)") { try await syncService.syncGit(laneId: laneId, mode: mode) } }
-      },
-      onPush: { force in
-        Task { await performAction(force ? "force push" : "push") { try await syncService.pushGit(laneId: laneId, forceWithLease: force) } }
-      },
-      onFetch: {
-        Task { await performAction("fetch") { try await syncService.fetchGit(laneId: laneId) } }
-      },
-      onStageFile: { file in
-        Task { await performAction("stage file") { try await syncService.stageFile(laneId: laneId, path: file.path) } }
-      },
-      onUnstageFile: { file in
-        Task { await performAction("unstage file") { try await syncService.unstageFile(laneId: laneId, path: file.path) } }
-      },
-      onDiscardFile: { file in
-        Task { await performConfirmedFileAction(.discardUnstaged(file)) }
-      },
-      onRestoreStaged: { file in
-        Task { await performConfirmedFileAction(.restoreStaged(file)) }
-      },
-      onStageAll: {
-        let paths = (detail.diffChanges?.unstaged ?? []).map(\.path)
-        guard !paths.isEmpty else { return }
-        Task { await performAction("stage all") { try await syncService.stageAll(laneId: laneId, paths: paths) } }
-      },
-      onUnstageAll: {
-        let paths = (detail.diffChanges?.staged ?? []).map(\.path)
-        guard !paths.isEmpty else { return }
-        Task { await performAction("unstage all") { try await syncService.unstageAll(laneId: laneId, paths: paths) } }
-      },
-      onDiscardAllUnstaged: {
-        let files = detail.diffChanges?.unstaged ?? []
-        guard !files.isEmpty else { return }
-        Task { await performConfirmedFileAction(.discardAllUnstaged(files)) }
-      },
-      onRestoreAllStaged: {
-        let files = detail.diffChanges?.staged ?? []
-        guard !files.isEmpty else { return }
-        Task { await performConfirmedFileAction(.restoreAllStaged(files)) }
-      },
-      onOpenDiff: { file, staged in
-        openDiff(LaneDiffRequest(
+      }
+      .sheet(item: $openCommit) { commit in
+        LaneCommitFilesSheet(laneId: laneId, commit: commit, model: model)
+      }
+      .sheet(item: $model.authProblem) { problem in
+        LaneGitHubAuthSheet(message: problem.message) { await model.refresh() }
+      }
+      .sheet(isPresented: $movePresented) {
+        LaneMoveSheet(source: laneMoveSource(
           laneId: laneId,
-          path: file.path,
-          mode: staged ? "staged" : "unstaged",
-          compareRef: nil,
-          compareTo: nil,
-          title: (file.path as NSString).lastPathComponent
-        ))
-      },
-      onOpenFiles: { file in
-        Task { await openFiles(path: file.path) }
-      },
-      onStashPush: { message in
-        Task {
-          await performAction("stash") {
-            try await syncService.stashPush(laneId: laneId, message: message, includeUntracked: true)
-          }
-        }
-      },
-      onStashApply: { ref in
-        Task { await performAction("stash apply") { try await syncService.stashApply(laneId: laneId, stashRef: ref) } }
-      },
-      onStashPop: { ref in
-        Task { await performAction("stash pop") { try await syncService.stashPop(laneId: laneId, stashRef: ref) } }
-      },
-      onStashDrop: { ref in
-        Task { await performAction("stash drop") { try await syncService.stashDrop(laneId: laneId, stashRef: ref) } }
-      },
-      onOpenCommitDiff: { commit in await openCommitDiffs(for: commit) },
-      onCopyCommitMessage: { commit in
-        do {
-          UIPasteboard.general.string = try await syncService.getCommitMessage(laneId: laneId, commitSha: commit.sha)
-          ADEHaptics.success()
-        } catch {
-          ADEHaptics.error()
-          errorMessage = error.localizedDescription
-        }
-      },
-      onRevertCommit: { commit in
-        Task { await performAction("revert commit") { try await syncService.revertCommit(laneId: laneId, commitSha: commit.sha) } }
-      },
-      onCherryPickCommit: { commit in
-        Task { await performAction("cherry pick") { try await syncService.cherryPickCommit(laneId: laneId, commitSha: commit.sha) } }
-      },
-      onSwitchBranch: { showBranchPicker = true },
-      onRebaseLane: { requestGitConfirmation(.rebaseLane) },
-      onRebaseAndPush: { requestGitConfirmation(.rebaseAndPush) },
-      onForcePush: { requestGitConfirmation(.forcePush) },
-      onOpenLinkedPullRequest: { pr in openPullRequest(pr) },
-      onCreateLaneFromChanges: { openNewLaneWithChanges() },
-      loadBranchChanges: syncService.supportsBranchDiff
-        ? { try await syncService.fetchBranchChanges(laneId: laneId) }
-        : nil,
-      onOpenBranchDiff: { file in
-        openDiff(LaneDiffRequest(
-          laneId: laneId,
-          path: file.path,
-          mode: "branch",
-          compareRef: nil,
-          compareTo: nil,
-          title: (file.path as NSString).lastPathComponent
+          // The primary lane is the main checkout in every screen's copy.
+          laneName: currentSnapshot.lane.displayName,
+          machineName: machineName,
+          sessions: model.detail?.sessions ?? [],
+          chats: model.detail?.chatSessions ?? [],
+          sync: sync
         ))
       }
-    )
+      // "Wake and move" on the lane at rest: the computer is up, so the move
+      // sheet opens once the lane's chats are read.
+      .onChange(of: model.detail != nil && moveAfterWake, initial: true) { _, ready in
+        guard ready else { return }
+        moveAfterWake = false
+        if !laneMoveChats(model.detail?.chatSessions ?? []).isEmpty {
+          movePresented = true
+        }
+      }
+      .sheet(isPresented: $showBranchPicker) {
+        if let detail = model.detail {
+          LaneBranchPickerSheet(
+            laneId: laneId,
+            branchRef: detail.lane.branchRef,
+            onComplete: { await model.refresh(afterChange: true) }
+          )
+        }
+      }
+      .sheet(isPresented: $newLaneWithChangesPresented) {
+        newLaneWithChangesSheet
+      }
   }
 
-  /// A file's diff, in place of the git list (its back control returns).
-  private func openDiff(_ request: LaneDiffRequest) {
-    withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) { inlineDiffRequest = request }
+  /// After a change that a sheet made. Says whether the page read it back.
+  @discardableResult
+  private func refreshAll() async -> Bool {
+    let isRead = await model.refresh(afterChange: true)
+    await onRefreshRoot()
+    return isRead
   }
 
-  // MARK: - Duo
+  // MARK: - Layout
 
-  private var duoPullRequest: PullRequestListItem? {
-    lanePullRequests.first { $0.state == "open" || $0.state == "draft" } ?? lanePullRequests.first
+  private var pullRequest: PullRequestListItem? {
+    model.pullRequests.first { $0.state == "open" || $0.state == "draft" } ?? model.pullRequests.first
   }
 
-  private var canCreateDuoPullRequest: Bool {
+  private var canCreatePullRequest: Bool {
     canRunLiveActions && currentSnapshot.lane.laneType != "primary" && currentSnapshot.lane.archivedAt == nil
   }
 
-  /// The lane's share sheet target, when the phone may share it: a lane (not
-  /// the main checkout), not archived, on a computer that takes shares.
-  private var shareTarget: LaneShareTarget? {
-    guard syncService.canShareLane(currentSnapshot.lane, focusedLive: canRunLiveActions) else { return nil }
-    return syncService.laneShareTarget(laneId: laneId, laneName: currentSnapshot.lane.displayName)
+  private func createPullRequest() {
+    sync.requestedPrNavigation = PrNavigationRequest(createLaneId: laneId)
   }
 
   /// `LaneDuoDetailLayout` over this screen's state: the dashboard, and the
-  /// git column (banners, then the git pane or a diff in its place).
-  private var duoBody: some View {
-    LaneDuoDetailLayout(
-      snapshot: currentSnapshot,
+  /// git column.
+  private var layout: some View {
+    let shown = currentSnapshot
+    return LaneDuoDetailLayout(
+      snapshot: shown,
       machineName: machineName,
-      pullRequest: duoPullRequest,
-      canCreatePullRequest: canCreateDuoPullRequest,
+      pullRequest: pullRequest,
+      canCreatePullRequest: canCreatePullRequest,
       onOpenPullRequest: openPullRequest,
-      onCreatePullRequest: {
-        syncService.requestedPrNavigation = PrNavigationRequest(createLaneId: laneId)
-      },
-      onRefresh: { Task { await loadDetail(refreshRemote: true) } },
+      onCreatePullRequest: createPullRequest,
+      onRefresh: { Task { await model.refresh(asked: true) } },
       onOpenFiles: { Task { await openFiles() } },
       onManage: { managePresented = true },
       onCopyLaneLink: copyLaneLink,
       onCopyBranchLink: copyBranchLink,
       // A lane moves only with its chats, so a lane with none has no item.
-      onMove: canRunLiveActions && !laneMoveChats(detail?.chatSessions ?? []).isEmpty ? { movePresented = true } : nil,
-      onShare: shareTarget.map { target in { LaneSharePresenter.shared.present(target, fromMenu: true) } },
-      isShared: shareTarget.map { target in
-        LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: syncService).contains(where: \.isLive)
-      } ?? false,
-      startsOnGit: embedded || initialSection == .git,
+      onMove: canRunLiveActions && !laneMoveChats(model.detail?.chatSessions ?? []).isEmpty ? { movePresented = true } : nil,
+      onShare: inputs.shareTarget.map { target in { LaneSharePresenter.shared.present(target, fromMenu: true) } },
+      isShared: inputs.isShared,
       gitOnly: embedded,
-      forcesGit: inlineDiffRequest != nil
+      forcesGit: inlineDiff != nil,
+      page: shownPage
     ) {
       LaneDuoDashboard(
-        snapshot: currentSnapshot,
-        detail: detail,
+        snapshot: shown,
+        detail: model.detail,
         machineName: machineName,
-        pullRequests: lanePullRequests,
-        canCreatePullRequest: canCreateDuoPullRequest,
+        pullRequests: model.pullRequests,
+        canCreatePullRequest: canCreatePullRequest,
         onOpenPullRequest: openPullRequest,
-        onCreatePullRequest: {
-          syncService.requestedPrNavigation = PrNavigationRequest(createLaneId: laneId)
-        },
+        onCreatePullRequest: createPullRequest,
         onOpenChat: { chat in
-          syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: chat.sessionId, laneId: laneId)
-        }
+          sync.requestedWorkSessionNavigation = WorkSessionNavigationRequest(sessionId: chat.sessionId, laneId: laneId)
+        },
+        isLoading: model.detail == nil && problem == nil
       )
       .frame(maxWidth: 800)
       .frame(maxWidth: .infinity)
-      .refreshable { await loadDetail(refreshRemote: true) }
+      .refreshable { await model.refresh(asked: true) }
     } git: {
-      if let inlineDiffRequest {
-        LaneDiffScreen(request: inlineDiffRequest, inline: true) {
-          withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) { self.inlineDiffRequest = nil }
-        }
-        .id(inlineDiffRequest.id)
-        .transition(.move(edge: .trailing).combined(with: .opacity))
-      } else if let detail {
-        VStack(spacing: 10) {
-          detailBannerStack
-          if let conflictState = detail.conflictState, conflictState.inProgress {
-            conflictSection(conflictState: conflictState)
-              .padding(.horizontal, 16)
-              .frame(maxWidth: 800)
-              .frame(maxWidth: .infinity)
+      // The git list stays under an open file, so it is where it was left.
+      ZStack {
+        gitColumn
+          .allowsHitTesting(inlineDiff == nil)
+          .accessibilityHidden(inlineDiff != nil)
+        if let inlineDiff {
+          LaneDiffScreen(request: inlineDiff, inline: true) {
+            withAnimation(diffAnimation) { shownDiff.wrappedValue = nil }
+            LaneDiffModel.forget(inlineDiff, scope: sync.screenScope)
           }
-          gitActionsPane(detail: detail)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .refreshable { await loadDetail(refreshRemote: true) }
+          .id(inlineDiff.id)
+          .transition(.move(edge: .trailing).combined(with: .opacity))
         }
-      } else {
-        ScrollView {
-          VStack(spacing: 12) {
-            detailBannerStack
-            if let detailEmptyStatePresentation {
-              detailEmptyStateCard(detailEmptyStatePresentation)
-            }
-          }
-          .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var gitColumn: some View {
+    if let detail = model.detail {
+      VStack(spacing: 10) {
+        if let conflict = detail.conflictState, conflict.inProgress {
+          LaneConflictCard(
+            conflict: conflict,
+            canAct: canRunLiveActions && model.busyAction == nil,
+            busyAction: model.busyAction,
+            onContinue: { continueConflict(conflict) },
+            onAbort: { abortConflict(conflict) }
+          )
+          .padding(.horizontal, 16)
           .frame(maxWidth: 800)
           .frame(maxWidth: .infinity)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        gitActionsPane(detail: detail)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+          .refreshable { await model.refresh(asked: true) }
       }
+    } else if let problem {
+      ScrollView {
+        ADEEmptyStateView(symbol: problem.symbol, title: problem.title, message: problem.message) {
+          if let actionTitle = problem.actionTitle, let action = problem.action {
+            Button(actionTitle) { handleNoticeAction(action) }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+          }
+        }
+        .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+        .frame(maxWidth: 800)
+        .frame(maxWidth: .infinity)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+    } else {
+      LaneGitPlaceholder()
+    }
+  }
+
+  private var diffAnimation: Animation? {
+    reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
+  }
+
+  private func openDiff(_ request: LaneDiffRequest) {
+    if pushesDiff {
+      shownDiff.wrappedValue = request
+    } else {
+      withAnimation(diffAnimation) { shownDiff.wrappedValue = request }
+    }
+  }
+
+  private func openFileDiff(_ path: String, mode: String) {
+    openDiff(LaneDiffRequest(
+      laneId: laneId,
+      path: path,
+      mode: mode,
+      compareRef: nil,
+      compareTo: nil,
+      title: (path as NSString).lastPathComponent
+    ))
+  }
+
+  private func gitActionsPane(detail: LaneDetailPayload) -> some View {
+    LaneDetailGitActionsPane(
+      snapshot: currentSnapshot,
+      detail: detail,
+      linkedPullRequests: model.pullRequests,
+      canRunLiveActions: canRunLiveActions,
+      busyAction: model.busyAction,
+      commitMessage: $model.commitMessage,
+      amendCommit: $model.amendCommit,
+      stashMessage: $model.stashMessage,
+      onRefresh: { Task { await model.refresh(asked: true) } },
+      onCommit: {
+        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+          model.commit(refreshRoot: onRefreshRoot)
+        }
+      },
+      onPull: { mode in
+        run("pull", failure: "Couldn’t pull") { try await sync.syncGit(laneId: laneId, mode: mode) }
+      },
+      onPush: { force in
+        run(force ? "force push" : "push", failure: "Couldn’t push") {
+          try await sync.pushGit(laneId: laneId, forceWithLease: force)
+        }
+      },
+      onFetch: {
+        run("fetch", failure: "Couldn’t fetch") { try await sync.fetchGit(laneId: laneId) }
+      },
+      onStageFile: { file in
+        move(.stage([file.path]), failure: "Couldn’t stage the file") {
+          try await sync.stageFile(laneId: laneId, path: file.path)
+        }
+      },
+      onUnstageFile: { file in
+        move(.unstage([file.path]), failure: "Couldn’t unstage the file") {
+          try await sync.unstageFile(laneId: laneId, path: file.path)
+        }
+      },
+      onDiscardFile: { file in
+        move(.discard([file.path]), failure: "Couldn’t discard the changes", refreshesRoot: true) {
+          try await sync.discardFile(laneId: laneId, path: file.path)
+        }
+      },
+      onRestoreStaged: { file in
+        move(.restoreStaged([file.path]), failure: "Couldn’t discard the changes", refreshesRoot: true) {
+          try await sync.restoreStagedFile(laneId: laneId, path: file.path)
+        }
+      },
+      onStageAll: {
+        let paths = (detail.diffChanges?.unstaged ?? []).map(\.path)
+        guard !paths.isEmpty else { return }
+        move(.stage(Set(paths)), failure: "Couldn’t stage the files") {
+          try await sync.stageAll(laneId: laneId, paths: paths)
+        }
+      },
+      onUnstageAll: {
+        let paths = (detail.diffChanges?.staged ?? []).map(\.path)
+        guard !paths.isEmpty else { return }
+        move(.unstage(Set(paths)), failure: "Couldn’t unstage the files") {
+          try await sync.unstageAll(laneId: laneId, paths: paths)
+        }
+      },
+      onDiscardAllUnstaged: {
+        let paths = (detail.diffChanges?.unstaged ?? []).map(\.path)
+        guard !paths.isEmpty else { return }
+        move(.discard(Set(paths)), failure: "Couldn’t discard every change", refreshesRoot: true) {
+          for path in paths { try await sync.discardFile(laneId: laneId, path: path) }
+        }
+      },
+      onRestoreAllStaged: {
+        let paths = (detail.diffChanges?.staged ?? []).map(\.path)
+        guard !paths.isEmpty else { return }
+        move(.restoreStaged(Set(paths)), failure: "Couldn’t discard every change", refreshesRoot: true) {
+          for path in paths { try await sync.restoreStagedFile(laneId: laneId, path: path) }
+        }
+      },
+      onOpenDiff: { file, staged in openFileDiff(file.path, mode: staged ? "staged" : "unstaged") },
+      onOpenFiles: { file in Task { await openFiles(path: file.path) } },
+      onStashPush: { message in
+        run("stash", failure: "Couldn’t stash the changes") {
+          try await sync.stashPush(laneId: laneId, message: message, includeUntracked: true)
+        }
+      },
+      onStashApply: { ref in
+        run("stash apply", failure: "Couldn’t apply the stash") { try await sync.stashApply(laneId: laneId, stashRef: ref) }
+      },
+      onStashPop: { ref in
+        run("stash pop", failure: "Couldn’t pop the stash") { try await sync.stashPop(laneId: laneId, stashRef: ref) }
+      },
+      onStashDrop: { ref in
+        run("stash drop", failure: "Couldn’t drop the stash") { try await sync.stashDrop(laneId: laneId, stashRef: ref) }
+      },
+      onOpenCommitDiff: { commit in openCommit = commit },
+      onCopyCommitMessage: { commit in
+        do {
+          UIPasteboard.general.string = try await sync.getCommitMessage(laneId: laneId, commitSha: commit.sha)
+          ADEHaptics.success()
+          model.toast = ADEToastMessage(text: "Copied commit message")
+        } catch {
+          model.report(error, as: "Couldn’t copy the message")
+        }
+      },
+      onRevertCommit: { commit in
+        run("revert", failure: "Couldn’t revert the commit") {
+          try await sync.revertCommit(laneId: laneId, commitSha: commit.sha)
+        }
+      },
+      onCherryPickCommit: { commit in
+        run("cherry-pick", failure: "Couldn’t cherry-pick the commit") {
+          try await sync.cherryPickCommit(laneId: laneId, commitSha: commit.sha)
+        }
+      },
+      onSwitchBranch: { showBranchPicker = true },
+      onRebaseLane: { pendingGitConfirmation = .rebaseLane },
+      onRebaseAndPush: { pendingGitConfirmation = .rebaseAndPush },
+      onForcePush: { pendingGitConfirmation = .forcePush },
+      onOpenLinkedPullRequest: { pr in openPullRequest(pr) },
+      onCreateLaneFromChanges: { openNewLaneWithChanges() },
+      branch: inputs.supportsBranchDiff ? LaneBranchState(changes: model.branchChanges, error: model.branchError) : nil,
+      branchExpanded: $model.branchExpanded,
+      place: model.gitPlace,
+      onOpenBranchDiff: { file in openFileDiff(file.path, mode: "branch") }
+    )
+  }
+
+  // MARK: - Commands
+
+  /// A file move, drawn with the tap.
+  private func move(
+    _ change: LaneGitChange,
+    failure: String,
+    refreshesRoot: Bool = false,
+    send: @escaping @MainActor () async throws -> Void
+  ) {
+    var command = LaneDetailModel.Command(change: change, failure: failure, send: send)
+    if refreshesRoot { command.refreshRoot = onRefreshRoot }
+    withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) { model.perform(command) }
+  }
+
+  /// A command whose row shows its progress; the rest of the page waits for it.
+  private func run(_ label: String, failure: String, send: @escaping @MainActor () async throws -> Void) {
+    model.perform(LaneDetailModel.Command(label: label, failure: failure, refreshRoot: onRefreshRoot, send: send))
+  }
+
+  private func performConfirmed(_ confirmation: LaneGitConfirmation) {
+    switch confirmation {
+    case .rebaseLane:
+      run("rebase", failure: "Couldn’t rebase the lane") { try await sync.startLaneRebase(laneId: laneId) }
+    case .forcePush:
+      run("force push", failure: "Couldn’t push") { try await sync.pushGit(laneId: laneId, forceWithLease: true) }
+    case .rebaseAndPush:
+      run("rebase and push", failure: "Couldn’t rebase and push") { try await runRebaseAndPush() }
+    }
+  }
+
+  private func continueConflict(_ conflict: GitConflictState) {
+    run("continue", failure: "Couldn’t continue") {
+      if conflict.kind == "merge" {
+        try await sync.mergeContinueGit(laneId: laneId)
+      } else {
+        try await sync.rebaseContinueGit(laneId: laneId)
+      }
+    }
+  }
+
+  private func abortConflict(_ conflict: GitConflictState) {
+    run("abort", failure: "Couldn’t abort") {
+      if conflict.kind == "merge" {
+        try await sync.mergeAbortGit(laneId: laneId)
+      } else {
+        try await sync.rebaseAbortGit(laneId: laneId)
+      }
+    }
+  }
+
+  private func runRebaseAndPush() async throws {
+    try await sync.startLaneRebase(laneId: laneId, pushMode: "none")
+    try? await sync.fetchGit(laneId: laneId)
+    let syncStatus = try await sync.fetchSyncStatus(laneId: laneId)
+    if syncStatus.hasUpstream == false {
+      try await sync.pushGit(laneId: laneId)
+      return
+    }
+    if syncStatus.diverged && syncStatus.ahead > 0 {
+      try await sync.pushGit(laneId: laneId, forceWithLease: true)
+      return
+    }
+    if syncStatus.ahead > 0 {
+      try await sync.pushGit(laneId: laneId)
     }
   }
 
@@ -517,7 +817,7 @@ struct LaneDetailScreen: View {
   /// machine's checkout of the project.
   private var newLaneTarget: LaneCreateTarget? {
     guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
-          let repo = syncService.remoteLaneRepo(machineKey: machineKey) else { return nil }
+          let repo = sync.remoteLaneRepo(machineKey: machineKey) else { return nil }
     return LaneCreateTarget(projectId: repo.markedProjectId, rootPath: repo.rootPath)
   }
 
@@ -528,7 +828,11 @@ struct LaneDetailScreen: View {
     // the focused one.
     if workParseRemoteLaneId(laneId) != nil, newLaneTarget == nil {
       ADEHaptics.error()
-      errorMessage = "This lane's machine no longer lists this project."
+      model.toast = ADEToastMessage(
+        text: "Couldn’t make the lane",
+        kind: .failure,
+        detail: "This lane’s computer no longer lists this project."
+      )
       return
     }
     newLaneWithChangesPresented = true
@@ -555,336 +859,84 @@ struct LaneDetailScreen: View {
     )
   }
 
-  @MainActor
+  // MARK: - Links and other tabs
+
   private func copyLaneLink() {
-    let target = syncService.laneDeeplinkTarget(laneId: laneId)
-    let url = LaneDeeplinkHelpers.laneLink(
+    let target = sync.laneDeeplinkTarget(laneId: laneId)
+    UIPasteboard.general.string = LaneDeeplinkHelpers.laneLink(
       laneId: target.laneId,
       envelope: LaneDeeplinkHelpers.envelope(
         lane: currentSnapshot.lane,
-        pullRequest: lanePullRequests.first
+        pullRequest: model.pullRequests.first
       ),
       ownership: target.ownership
     )
-    UIPasteboard.general.string = url
     ADEHaptics.success()
     // Without its computer (still connecting, or an older host) the link
     // opens wherever it is tapped; say so rather than claim a full link.
-    let notice = target.ownership == nil ? "Copied lane link, without its computer" : "Copied lane link"
-    copiedLinkNotice = notice
-    Task {
-      try? await Task.sleep(for: .seconds(2))
-      if copiedLinkNotice == notice { copiedLinkNotice = nil }
-    }
+    model.toast = ADEToastMessage(
+      text: target.ownership == nil ? "Copied lane link, without its computer" : "Copied lane link"
+    )
   }
 
-  @MainActor
   private func copyBranchLink() {
     let branch = normalizedPrBranchName(currentSnapshot.lane.branchRef)
     guard !branch.isEmpty else {
       copyLaneLink()
       return
     }
-    if let pr = lanePullRequests.first {
-      let url = LaneDeeplinkHelpers.branchLink(
+    if let pr = model.pullRequests.first {
+      UIPasteboard.general.string = LaneDeeplinkHelpers.branchLink(
         repoOwner: pr.repoOwner,
         repoName: pr.repoName,
         branch: branch,
         prNumber: pr.githubPrNumber
       )
-      UIPasteboard.general.string = url
-      ADEHaptics.success()
-      copiedLinkNotice = "Copied branch link"
+      model.toast = ADEToastMessage(text: "Copied branch link")
     } else {
-      let target = syncService.laneDeeplinkTarget(laneId: laneId)
+      let target = sync.laneDeeplinkTarget(laneId: laneId)
       UIPasteboard.general.string = LaneDeeplinkHelpers.laneLink(
         laneId: target.laneId,
         envelope: LaneDeeplinkHelpers.envelope(lane: currentSnapshot.lane, pullRequest: nil),
         ownership: target.ownership
       )
-      ADEHaptics.success()
-      copiedLinkNotice = "No GitHub remote — copied lane link instead"
+      model.toast = ADEToastMessage(text: "Copied lane link", detail: "This branch has no GitHub remote.")
     }
-    Task {
-      try? await Task.sleep(for: .seconds(2.5))
-      if copiedLinkNotice?.hasPrefix("Copied") == true || copiedLinkNotice?.hasPrefix("No GitHub") == true {
-        copiedLinkNotice = nil
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func busyBanner(_ label: String) -> some View {
-    HStack(spacing: 10) {
-      ProgressView().controlSize(.small)
-      Text(label.capitalized)
-        .font(.system(size: 13.5))
-        .foregroundStyle(ADEColor.textSecondary)
-      Spacer()
-    }
-    .adeKitCard(padding: 12)
-  }
-
-  @ViewBuilder
-  private func errorBanner(_ message: String) -> some View {
-    ADESettingsNotice(message: message, tone: .crit)
-  }
-
-  @ViewBuilder
-  private func copiedBanner(_ message: String) -> some View {
-    HStack(spacing: 10) {
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.success)
-      Text(message)
-        .font(.system(size: 13.5))
-        .foregroundStyle(ADEColor.textSecondary)
-      Spacer()
-    }
-    .adeKitCard(padding: 12)
-  }
-
-  var isLiveRemoteFleetLane: Bool {
-    guard let remote = workParseRemoteLaneId(laneId),
-          remote.machineKey != syncService.focusedMachineKey
-    else { return false }
-    return syncService.machineFleet?.isLive(remote.machineKey) == true
-  }
-
-  var canRunLiveActions: Bool {
-    laneAllowsLiveActions(
-      laneId: laneId,
-      focusedConnectionState: syncService.connectionState,
-      focusedLaneStatus: syncService.status(for: .lanes),
-      focusedMachineKey: syncService.focusedMachineKey,
-      isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
-    )
-  }
-
-  var liveActionDisabledSubtitle: String {
-    if isWorkRemoteLaneId(laneId) {
-      return "Reconnect to \(syncService.laneMachineName(laneId: laneId)) to run git actions."
-    }
-    let laneStatus = syncService.status(for: .lanes)
-    if syncService.connectionState == .connected {
-      return laneStatus.phase == .ready ? "Waiting for live lane actions." : "Waiting for lane sync."
-    }
-    return "Reconnect to run git actions."
-  }
-
-  private var detailEmptyStatePresentation: LaneEmptyStatePresentation? {
-    laneDetailEmptyState(
-      connectionState: syncService.connectionState,
-      laneStatus: syncService.status(for: .lanes),
-      hasHostProfile: syncService.activeHostProfile != nil,
-      hasLiveFleetMachine: isLiveRemoteFleetLane
-    )
-  }
-
-  @MainActor
-  func loadDetail(refreshRemote: Bool) async {
-    do {
-      if let cachedDetail = try await syncService.fetchLaneDetail(laneId: laneId) {
-        if detail != cachedDetail {
-          detail = cachedDetail
-        }
-      }
-
-      let cachedPullRequests = try await syncService.fetchPullRequestListItems(laneId: laneId)
-      if lanePullRequests != cachedPullRequests {
-        lanePullRequests = cachedPullRequests
-      }
-
-      if refreshRemote, canRunLiveActions {
-        let refreshedDetail = try await syncService.refreshLaneDetail(laneId: laneId)
-        if detail != refreshedDetail {
-          detail = refreshedDetail
-        }
-        openTiming.mark("laneDetail.fresh")
-        let refreshedPullRequests = try await syncService.fetchPullRequestListItems(laneId: laneId)
-        if lanePullRequests != refreshedPullRequests {
-          lanePullRequests = refreshedPullRequests
-        }
-      }
-
-      errorMessage = nil
-    } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
-    }
-  }
-
-  @MainActor
-  func performAction(_ label: String, refreshRoot: Bool = true, operation: () async throws -> Void) async {
-    do {
-      busyAction = label
-      errorMessage = nil
-      try await operation()
-      await loadDetail(refreshRemote: true)
-      if refreshRoot {
-        await onRefreshRoot()
-      }
-    } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
-    }
-    busyAction = nil
-  }
-
-  @MainActor
-  func requestGitConfirmation(_ confirmation: LaneGitConfirmation) {
-    pendingGitConfirmation = confirmation
-  }
-
-  @MainActor
-  private func performConfirmedGitAction(_ confirmation: LaneGitConfirmation) async {
-    pendingGitConfirmation = nil
-    switch confirmation {
-    case .rebaseLane:
-      await performAction(confirmation.actionLabel) {
-        try await syncService.startLaneRebase(laneId: laneId)
-      }
-    case .forcePush:
-      await performAction(confirmation.actionLabel) {
-        try await syncService.pushGit(laneId: laneId, forceWithLease: true)
-      }
-    case .rebaseAndPush:
-      await performAction(confirmation.actionLabel) {
-        try await runRebaseAndPush()
-      }
-    }
-  }
-
-  @MainActor
-  private func performConfirmedFileAction(_ confirmation: LaneFileConfirmation) async {
-    pendingFileConfirmation = nil
-    switch confirmation {
-    case .discardUnstaged(let file):
-      await performAction(confirmation.actionLabel, refreshRoot: true) {
-        try await syncService.discardFile(laneId: laneId, path: file.path)
-      }
-    case .discardAllUnstaged(let files):
-      await performAction(confirmation.actionLabel, refreshRoot: true) {
-        for file in files {
-          try await syncService.discardFile(laneId: laneId, path: file.path)
-        }
-      }
-    case .restoreStaged(let file):
-      await performAction(confirmation.actionLabel, refreshRoot: true) {
-        try await syncService.restoreStagedFile(laneId: laneId, path: file.path)
-      }
-    case .restoreAllStaged(let files):
-      await performAction(confirmation.actionLabel, refreshRoot: true) {
-        for file in files {
-          try await syncService.restoreStagedFile(laneId: laneId, path: file.path)
-        }
-      }
-    }
-  }
-
-  func runRebaseAndPush() async throws {
-    try await syncService.startLaneRebase(laneId: laneId, pushMode: "none")
-    try? await syncService.fetchGit(laneId: laneId)
-    let syncStatus = try await syncService.fetchSyncStatus(laneId: laneId)
-    if syncStatus.hasUpstream == false {
-      try await syncService.pushGit(laneId: laneId)
-      return
-    }
-    if syncStatus.diverged && syncStatus.ahead > 0 {
-      try await syncService.pushGit(laneId: laneId, forceWithLease: true)
-      return
-    }
-    if syncStatus.ahead > 0 {
-      try await syncService.pushGit(laneId: laneId)
-    }
+    ADEHaptics.success()
   }
 
   private func openPullRequest(_ pr: PullRequestListItem) {
-    syncService.requestedPrNavigation = PrNavigationRequest(prId: pr.id, laneId: pr.laneId)
-  }
-
-  @ViewBuilder
-  private func detailEmptyStateCard(_ presentation: LaneEmptyStatePresentation) -> some View {
-    ADEEmptyStateView(symbol: presentation.symbol, title: presentation.title, message: presentation.message) {
-      if let actionTitle = presentation.actionTitle, let action = presentation.action {
-        Button(actionTitle) {
-          handleNoticeAction(action)
-        }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-      }
-    }
+    sync.requestedPrNavigation = PrNavigationRequest(prId: pr.id, laneId: pr.laneId)
   }
 
   private func handleNoticeAction(_ action: LaneConnectionNoticeAction) {
     switch action {
     case .openSettings:
-      syncService.settingsPresented = true
+      sync.settingsPresented = true
     case .reconnect:
       Task {
-        await syncService.reconnectIfPossible(userInitiated: true)
-        await loadDetail(refreshRemote: true)
-        await onRefreshRoot()
+        await sync.reconnectIfPossible(userInitiated: true)
+        await refreshAll()
       }
     case .retry:
-      Task { await loadDetail(refreshRemote: true) }
+      Task { await model.refresh(asked: true) }
     }
   }
 
-  @MainActor
-  func openFiles(path: String? = nil) async {
+  private func openFiles(path: String? = nil) async {
     do {
-      let workspaceId: String
-      if let filesWorkspaceId {
-        workspaceId = filesWorkspaceId
-      } else {
-        let workspaces = try await syncService.listWorkspaces()
-        guard let workspace = workspaces.first(where: { $0.laneId == laneId }) else {
-          errorMessage = "No Files workspace for this lane."
-          return
-        }
-        filesWorkspaceId = workspace.id
-        workspaceId = workspace.id
+      guard let workspaceId = try await laneFilesWorkspaceId(laneId: laneId, sync: sync) else {
+        ADEHaptics.warning()
+        model.toast = ADEToastMessage(text: "This lane has no files to browse yet", kind: .failure)
+        return
       }
-      syncService.requestedFilesNavigation = FilesNavigationRequest(
+      sync.requestedFilesNavigation = FilesNavigationRequest(
         workspaceId: workspaceId,
         laneId: laneId,
         relativePath: path
       )
     } catch {
-      filesWorkspaceId = nil
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      model.report(error, as: "Couldn’t open Files")
     }
-  }
-
-  @ViewBuilder
-  var commitDiffPickerSheet: some View {
-    NavigationStack {
-      List(commitDiffFiles, id: \.self) { filePath in
-        Button {
-          showCommitDiffPicker = false
-          selectedDiffRequest = LaneDiffRequest(
-            laneId: laneId,
-            path: filePath,
-            mode: "commit",
-            compareRef: commitDiffSha,
-            compareTo: nil,
-            title: (filePath as NSString).lastPathComponent
-          )
-        } label: {
-          Text(filePath)
-            .font(.system(.subheadline, design: .monospaced))
-            .foregroundStyle(ADEColor.textPrimary)
-        }
-      }
-      .navigationTitle(commitDiffSubject)
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Done") { showCommitDiffPicker = false }
-        }
-      }
-    }
-    .presentationDetents([.medium, .large])
   }
 }

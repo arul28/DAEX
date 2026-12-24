@@ -65,6 +65,11 @@ snapshot). A window with no local project borrows a booted brain scope
   compared.
 - **Cadence**: an adaptive demand lease, 60 s while usage is visible, 2 min
   normally, 5 min after 15 min idle. One provider batch at a time.
+- **Switched-off providers are not polled**, on the timer or on a Refresh, and
+  their windows leave the snapshot. One poll serves every project, so
+  `ai.disabledProviders` counts when each open project has the provider off.
+  With no project open, the desktop reads this computer's own list from the
+  saved account settings (`ai/disabledProvidersHere.ts`).
 - **Quota refresh never scans history.** `forceRefresh()` is quota-only;
   `refreshHistory()` owns ledger scans.
 - **Stale is visible.** Each provider keeps unexpired last-good windows with
@@ -128,6 +133,17 @@ Google's page (`USAGE_READ_ELSEWHERE`), never an error. agy meters model
 families separately: "Gemini Models" and "Claude and GPT models" each report
 their own weekly and 5-hour buckets, so each becomes its own labelled window
 ("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar.
+
+Grok is read in the background only when this computer uses it: a chat, a
+terminal, a one-shot task or a sign-in made in DAEX, or another agent launched
+on its sign-in, in the last 30 days (`tools/agentToolDemand.ts`). A sign-in on
+disk alone is not use, and no record means no request. Such a Grok's limits are
+read only on a person's Refresh. Limits on screen do not count, because the
+project home page, the header panel and the phone's new-chat page start that
+read by themselves; nor does another computer that asks for this one's limits.
+The last reading stays until its reset, for the same login only. The same gate stops the background refresh of Grok's model
+list; its saved or curated rows stay, and its page in the model picker still
+reads it. An off switch wins over recent use.
 
 Gemini, Droid, Pi and Qwen have no remaining-quota source; their spend comes
 from history. Droid session credits come from the Factory API only with an
@@ -207,6 +223,8 @@ History reads provider-owned files in place and never copies or rewrites them.
 - **Lifetime stats survive lane deletion**: deleting a lane writes one
   aggregate `lane_usage_tombstones` row first
   ([Lanes](../lanes/README.md#what-a-deleted-lane-leaves-behind)).
+- **A chat copied from T3 Code is not use of DAEX.** It keeps its old dates, so
+  every count, active day and streak leaves it out (`RAN_IN_DAEX_SQL`).
 
 ## Where a token price comes from
 
@@ -515,7 +533,7 @@ account server's `/account/spend`
   the phone read and change them; a brain picks a change up on its next
   settings pull (the 30-second heartbeat). A folder with no GitHub repository,
   a signed-out computer, or a brain without the account store (`--no-sync`)
-  uses this computer's cap in `.ade/local.yaml` (`usage.spendCap`), which
+  uses this computer's cap in `local.yaml` (`usage.spendCap`), which
   counts this computer's own turns of the folder.
 - **Kinds.** Dollars a day or a week (pay-per-use turns: `account.kind ===
   "api_key"` or `routedAway`; a list-price figure counts and shows
@@ -541,11 +559,11 @@ account server's `/account/spend`
   this machine's turns the answer could not include. An unreachable server
   never blocks: the last totals plus own turns stand, else own turns alone.
   Two computers spending at once can pass a cap by the turns already running.
-- **The old cap** (`usage` in `.ade/local.yaml`, which earlier versions read
+- **The old cap** (`usage` in `local.yaml`, which earlier versions read
   but never saved) moves to the account once per account and repository, after
   the account settings synced. A second computer's different old cap joins a
   moved one, the stricter rule winning, and the cap says so; a cap a person
-  saved is never replaced. The file keeps the old cap for older versions.
+  saved is never replaced. The file keeps the old cap, for when nobody is signed in.
 
 | Provider | Chat: dollars | Chat: plan % | CLI |
 |---|---|---|---|
@@ -581,7 +599,10 @@ it off).
 - `daex router shadow | routes | pick | refresh | efficiency` and `daex models
   catalog | sheet` read it (`usage.getRouterShadowSummary`,
   `usage.getRouterEfficiency`, `usage.getModelCatalog`, `usage.getModelSheet`).
-  None changes routing.
+  None changes routing. `daex models --provider antigravity` filters the local
+  inventory, which stays available without registry ratings (`profile: null`).
+  `daex harness routes` lists cross-harness choices for `--via` and names
+  signed-in providers that run directly with `--provider` and `--model`.
 - Efficiency replays the turn ledger, changing route only at free switch points
   (first turn, after compaction, after cache expiry, a user model change).
 - Known limits: burn rates count DAEX turns only, so cross-plan picks are not

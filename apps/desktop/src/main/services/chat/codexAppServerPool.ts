@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
 import { tailTextAtCodePoint } from "../../../shared/codePointText";
+import { terminateProcessTree, terminateProcessTreeSync } from "../shared/processExecution";
 
 /**
  * One `codex app-server` process serving many Codex chats.
@@ -41,6 +42,10 @@ export type CodexAppServerClient = {
   awaitingThread(): boolean;
   /** True while this client has an active turn that may spawn a child subagent thread. */
   acceptsSubagents?(): boolean;
+  /** True while lines for this client wait for its drive: one of them can name a new thread. */
+  holdsLines?(): boolean;
+  /** Counts a line that waits here for a client that holds lines. */
+  noteHeldBytes?(bytes: number): void;
   /** A notification or server request for this client. */
   deliver(line: CodexAppServerLine): void;
   onProcessError(error: Error): void;
@@ -75,6 +80,8 @@ export type CodexAppServerHost = {
    * another one. Returns how many clients remain.
    */
   detach(client: CodexAppServerClient, releasedThreadIds?: readonly string[]): number;
+  /** For an answer whose chat left: unsubscribes the thread that it loaded, unless a chat here owns it. */
+  releaseOrphanThread(line: CodexAppServerLine): void;
   clientCount(): number;
   /**
    * Removes this host from the shared pool so no new chat joins it, without
@@ -99,6 +106,10 @@ export type CodexAppServerHost = {
   stderrTail(): string;
   /** Stops the process now; every attached chat hears the exit. */
   kill(): void;
+  /** Non-blocking SIGKILL of the process tree for shutdown preludes. */
+  killImmediate(): void;
+  /** Synchronous SIGKILL of the process tree for `process.once("exit")` shutdown. */
+  killSync(): void;
 };
 
 /** False once the app-server exited, was killed by a signal, or closed its input. */
@@ -119,10 +130,13 @@ export type CodexAppServerPool = {
    * `unloaded`: all of them let it go.
    */
   unloadReleasedThread(args: { threadId: string; except?: CodexAppServerHost | null; timeoutMs: number }): Promise<{ found: number; unloaded: boolean }>;
+  /** Stops every live Codex app-server process owned by this pool. */
+  disposeAll(options?: { immediate?: boolean }): void;
 };
 
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
 const UNCLAIMED_THREAD_LINE_TTL_MS = 10_000;
+/** Not while a client waits for its drive: `noteHeldBytes` then counts the lines, and that client's own limit ends the wait. */
 const UNCLAIMED_THREAD_LINE_MAX = 500;
 const ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS = 10_000;
 /** Enough for a panic or a config error and the lines before it. */
@@ -139,6 +153,8 @@ export function createCodexAppServerPool(args: {
   const shared = new Map<string, CodexAppServerHost>();
   /** Every process still running, shared or not, retired or not. */
   const live = new Set<CodexAppServerHost>();
+  /** Hosts being stopped by `disposeAll()` that have not exited yet, so force/exit cleanup can still reach them. */
+  const terminating = new Set<CodexAppServerHost>();
 
   const createHost = (key: string | null, proc: ChildProcessWithoutNullStreams): CodexAppServerHost => {
     const reader = readline.createInterface({ input: proc.stdout });
@@ -207,8 +223,10 @@ export function createCodexAppServerPool(args: {
       return typeof fromSpawn === "string" && fromSpawn.trim() ? fromSpawn.trim() : null;
     };
 
+    const aClientHoldsLines = (): boolean => clients.some((client) => client.holdsLines?.() === true);
+
     const canBufferUnclaimed = (): boolean =>
-      clients.some((client) => client.awaitingThread() || client.acceptsSubagents?.() === true);
+      clients.some((client) => client.awaitingThread() || client.acceptsSubagents?.() === true) || aClientHoldsLines();
 
     const refuseServerRequest = (line: CodexAppServerLine, threadId: string | null) => {
       if (line.id == null) return;
@@ -229,12 +247,15 @@ export function createCodexAppServerPool(args: {
       if (!unclaimed.length) return;
       const now = Date.now();
       const mayClaim = canBufferUnclaimed();
+      const held = aClientHoldsLines();
       const keep: typeof unclaimed = [];
       for (const entry of unclaimed) {
         if (onlyThreadId && entry.threadId !== onlyThreadId) {
           keep.push(entry);
           continue;
         }
+        // Its ten seconds start when the client goes on.
+        if (held) entry.at = now;
         const owner = ownerOf(entry.threadId);
         if (owner) owner.deliver(entry.line);
         else if (mayClaim && now - entry.at < UNCLAIMED_THREAD_LINE_TTL_MS) keep.push(entry);
@@ -255,8 +276,8 @@ export function createCodexAppServerPool(args: {
 
     const routeThreadLine = (threadId: string, line: CodexAppServerLine) => {
       if (line.method === "thread/closed") settleCloseWaiters(threadId, true);
-      if (unclaimed.some((entry) => entry.threadId === threadId)) flushUnclaimed(threadId);
       const owner = ownerOf(threadId);
+      if (owner && unclaimed.some((entry) => entry.threadId === threadId)) flushUnclaimed(threadId);
       if (owner) {
         releasedThreadIds.delete(threadId);
         owner.deliver(line);
@@ -287,9 +308,12 @@ export function createCodexAppServerPool(args: {
       // A `thread/start` or a subagent spawn can deliver early child lines before
       // the owning chat records the new thread id; hold them briefly so child
       // notifications and approval requests are not dropped or refused with -32001.
-      if (canBufferUnclaimed() && unclaimed.length < UNCLAIMED_THREAD_LINE_MAX) {
+      const holders = clients.filter((client) => client.holdsLines?.() === true);
+      if (canBufferUnclaimed() && (holders.length > 0 || unclaimed.length < UNCLAIMED_THREAD_LINE_MAX)) {
         unclaimed.push({ threadId, line, at: Date.now() });
         scheduleUnclaimedFlush();
+        const bytes = holders.length ? JSON.stringify(line).length : 0;
+        for (const client of holders) client.noteHeldBytes?.(bytes);
         return;
       }
       dropUnowned(threadId, line);
@@ -357,10 +381,19 @@ export function createCodexAppServerPool(args: {
       }
     };
 
+    const onProcessExit = () => {
+      host.killSync();
+    };
+    const detachProcessExitHook = () => {
+      process.off("exit", onProcessExit);
+    };
+
     proc.on("error", (error) => {
       gone = true;
       forgetShared();
       live.delete(host);
+      terminating.delete(host);
+      detachProcessExitHook();
       if (unclaimedFlushTimer) {
         clearTimeout(unclaimedFlushTimer);
         unclaimedFlushTimer = null;
@@ -375,6 +408,8 @@ export function createCodexAppServerPool(args: {
       gone = true;
       forgetShared();
       live.delete(host);
+      terminating.delete(host);
+      detachProcessExitHook();
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = null;
@@ -477,21 +512,23 @@ export function createCodexAppServerPool(args: {
         for (const route of responseRoutes.values()) {
           if (route.owner !== client) continue;
           route.owner = null;
-          route.onResponse = (line) => {
-            const thread = line.result && typeof line.result === "object"
-              ? (line.result as { thread?: { id?: unknown } }).thread
-              : undefined;
-            if (typeof thread?.id !== "string" || !thread.id) return;
-            releasedThreadIds.add(thread.id);
-            request("thread/unsubscribe", { threadId: thread.id }, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).catch((error: unknown) => {
-              args.logger?.warn("agent_chat.codex_shared_orphan_unsubscribe_failed", {
-                threadId: thread.id,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          };
+          route.onResponse = host.releaseOrphanThread;
         }
         return clients.length;
+      },
+      releaseOrphanThread: (line) => {
+        const thread = line.result && typeof line.result === "object"
+          ? (line.result as { thread?: { id?: unknown } }).thread
+          : undefined;
+        const threadId = thread?.id;
+        if (typeof threadId !== "string" || !threadId || clients.length === 0 || ownerOf(threadId)) return;
+        releasedThreadIds.add(threadId);
+        request("thread/unsubscribe", { threadId }, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).catch((error: unknown) => {
+          args.logger?.warn("agent_chat.codex_shared_orphan_unsubscribe_failed", {
+            threadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       },
       clientCount: () => clients.length,
       poison: () => {
@@ -523,7 +560,32 @@ export function createCodexAppServerPool(args: {
         try { reader.close(); } catch { /* ignore */ }
         killTimer = args.terminate(proc, killTimer);
       },
+      killImmediate: () => {
+        forgetShared();
+        if (gone) return;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        try { reader.close(); } catch { /* ignore */ }
+        // Non-blocking tree kill (async `taskkill /T /F` on Windows, `-pgid`
+        // SIGKILL on POSIX) so shutdown preludes never block the event loop.
+        terminateProcessTree(proc, "SIGKILL");
+      },
+      killSync: () => {
+        forgetShared();
+        if (gone) return;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        try { reader.close(); } catch { /* ignore */ }
+        terminateProcessTreeSync(proc, "SIGKILL");
+      },
     };
+    if ((proc.exitCode ?? null) === null && (proc.signalCode ?? null) === null) {
+      process.once("exit", onProcessExit);
+    }
     return host;
   };
 
@@ -546,6 +608,23 @@ export function createCodexAppServerPool(args: {
         .map((host) => host.unloadReleasedThread(threadId, timeoutMs)));
       const held = outcomes.filter((outcome) => outcome === "unloaded" || outcome === "timeout");
       return { found: held.length, unloaded: held.length > 0 && held.every((outcome) => outcome === "unloaded") };
+    },
+    disposeAll: (options?: { immediate?: boolean }) => {
+      shared.clear();
+      const newlyStopping = [...live];
+      live.clear();
+      for (const host of newlyStopping) {
+        if (!host.isGone()) terminating.add(host);
+      }
+      if (options?.immediate) {
+        for (const host of [...terminating]) {
+          host.killImmediate();
+        }
+        return;
+      }
+      for (const host of newlyStopping) {
+        host.kill();
+      }
     },
   };
 }

@@ -13,6 +13,7 @@ import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ChatCircleDots,
+  Cloud,
   Command,
   Desktop,
   GearSix,
@@ -75,6 +76,7 @@ export type ChatCommandMenuItem =
   | { type: "mention"; mention: ChatMentionSuggestion }
   | { type: "pr"; pr: ComposerPrSuggestion }
   | { type: "model"; model: ComposerModelSuggestion }
+  | { type: "cloud" }
   | { type: "more"; sectionKey: string; count: number; label: string };
 
 /** One row in the `#` pull-request menu. */
@@ -121,8 +123,12 @@ type ChatCommandMenuProps = {
   modelOptions?: ComposerModelSuggestion[];
   /** This machine's model list is being read; the @ menu says so in a quiet row. */
   modelsLoading?: boolean;
+  /** Why the model list may lack some of the computer's models; the @ menu says it in a quiet row. */
+  modelsPartialNote?: string | null;
   /** Model ids picked recently, newest first; matching ones lead the Models section. */
   recentModelIds?: readonly string[];
+  /** Present when DAEX Cloud is available: adds one `DAEX Cloud` row to Machines that inserts a segmented `@cloud:` chip. */
+  cloudOption?: { subtitle: string } | null;
   /** Anchor position in viewport coordinates. */
   anchor: { top: number; left: number; bottom?: number } | null;
   /** Called when user selects an item. */
@@ -472,7 +478,7 @@ function getViewportMenuStyle(anchor: NonNullable<ChatCommandMenuProps["anchor"]
 
 export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenuProps>(
   function ChatCommandMenu(
-    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, recentModelIds, anchor, onSelect, onClose, onNoMatches },
+    { trigger, slashCommands, onFileSearch, onMentionSearch, onPrSearch, modelOptions, modelsLoading = false, modelsPartialNote = null, recentModelIds, cloudOption = null, anchor, onSelect, onClose, onNoMatches },
     ref,
   ) {
     const [selectedIndex, setSelectedIndex] = useState(0);
@@ -611,13 +617,32 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
             { item: a.mention, score: a.match.score, titlePrefixLength: a.match.titlePrefixLength },
             { item: b.mention, score: b.match.score, titlePrefixLength: b.match.titlePrefixLength },
           ));
+        const sectionRows: Array<{ item: ChatCommandMenuItem; score: number }> = rows.map((row) => ({
+          item: { type: "mention" as const, mention: row.mention },
+          score: row.match.score,
+        }));
+        if (kind === "machine" && cloudOption) {
+          const cloudMatch = scoreChatMentionCandidate(
+            { title: BRAND.CLOUD_NAME, subtitle: `cloud ${cloudOption.subtitle}` },
+            atSearchQuery,
+          );
+          if (cloudMatch) {
+            if (!atSearchQuery.trim()) {
+              // Put DAEX Cloud first on a bare `@` so it never hides behind "+N more machines".
+              sectionRows.unshift({ item: { type: "cloud" as const }, score: cloudMatch.score });
+            } else {
+              sectionRows.push({ item: { type: "cloud" as const }, score: cloudMatch.score });
+              sectionRows.sort((a, b) => a.score - b.score);
+            }
+          }
+        }
         sections.push({
           key: `${kind}s`,
           label: MENTION_SECTION_LABEL[kind],
           Icon: MENTION_SECTION_ICON[kind],
           accent: SECTION_ACCENT[`${kind}s`] ?? SECTION_ACCENT.chats,
           moreLabel: MENTION_SECTION_LABEL[kind].toLowerCase(),
-          rows: rows.map((row) => ({ item: { type: "mention" as const, mention: row.mention }, score: row.match.score })),
+          rows: sectionRows,
         });
       }
 
@@ -638,7 +663,7 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       }
 
       return { sections, bestFirst: true, fixedOrder: AT_SECTION_ORDER };
-    }, [trigger, rankedCommands, mentionResults, prResults, atQuery, atFilter, fileResults, modelOptions, recentModelIds]);
+    }, [trigger, rankedCommands, mentionResults, prResults, atQuery, atFilter, fileResults, modelOptions, recentModelIds, cloudOption]);
 
     const bestKey = useMemo(() => lowestScore(rawSections.sections), [rawSections]);
 
@@ -727,6 +752,8 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
     const loading = fileLoading || mentionLoading || prLoading;
     // Models are part of a plain @ search only (a kind word narrows them out).
     const atModelsLoading = isAtTrigger && !atFilter.kind && modelsLoading;
+    // One word can be the name of a model that this list lacks. More words are a sentence.
+    const atModelsNote = isAtTrigger && !atFilter.kind && !modelsLoading && query.length > 0 && !/\s/.test(query) ? modelsPartialNote : null;
 
     // ---- Dead-query dismissal ----
     // An @ query that settles with zero rows is reported once so the owner can
@@ -746,11 +773,12 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
       }
       // A failed file search shows its sentence; it is not a dead query.
       // A model list still being read can still match: not a dead query yet.
-      if (!trigger.query.trim() || loading || atModelsLoading || items.length > 0 || (trigger.type === "at" && fileError)) return;
+      // A list that may lack models says so.
+      if (!trigger.query.trim() || loading || atModelsLoading || atModelsNote || items.length > 0 || (trigger.type === "at" && fileError)) return;
       if (reportedEmptyQueryRef.current === trigger.query) return;
       reportedEmptyQueryRef.current = trigger.query;
       onNoMatches?.(trigger);
-    }, [trigger, canSearchAt, loading, atModelsLoading, items.length, onNoMatches, onPrSearch, fileError]);
+    }, [trigger, canSearchAt, loading, atModelsLoading, atModelsNote, items.length, onNoMatches, onPrSearch, fileError]);
 
     // One empty-state message; the branches are mutually exclusive by construction.
     const emptyMessage = !trigger || loading || (atModelsLoading && items.length === 0)
@@ -839,6 +867,9 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                   <span className="text-[11px] text-fg/30">Loading models…</span>
                 </div>
               )}
+
+              {/* The computer can't be asked, and its last known list may be short */}
+              {atModelsNote && <div role="note" className="px-3 py-2 text-[11px] text-fg/40">{atModelsNote}</div>}
 
               {/* Empty state */}
               {emptyMessage && <div className="px-3 py-2 text-[11px] text-fg/30">{emptyMessage}</div>}
@@ -944,6 +975,26 @@ export const ChatCommandMenu = forwardRef<ChatCommandMenuHandle, ChatCommandMenu
                           {item.mention.subtitle ? (
                             <span className="ml-auto max-w-[40%] shrink-0 truncate text-fg/34">
                               {item.mention.subtitle}
+                            </span>
+                          ) : null}
+                        </MenuRow>
+                      );
+                    }
+
+                    if (item.type === "cloud") {
+                      return (
+                        <MenuRow
+                          key="machine:daex-cloud"
+                          index={index}
+                          selected={isSelected}
+                          onHover={setSelectedIndex}
+                          onSelect={handleSelect}
+                        >
+                          <Cloud size={13} weight="duotone" className={cn("shrink-0", isSelected ? "text-sky-300" : "text-sky-400/75")} />
+                          <span className={cn("truncate", labelClass)}>{BRAND.CLOUD_NAME}</span>
+                          {cloudOption?.subtitle ? (
+                            <span className="ml-auto max-w-[55%] shrink-0 truncate text-fg/34">
+                              {cloudOption.subtitle}
                             </span>
                           ) : null}
                         </MenuRow>

@@ -110,6 +110,13 @@ const textDecoder = new TextDecoder();
 // A join or leave the account object refused is retried this often while the
 // control socket stays open: the brain sends mcp_state only on open and change.
 const MCP_ACCOUNT_RETRY_MS = 60 * 1000;
+// Zero-alarm zombie control detection: if consecutive non-waiting ready-v2
+// clients stall past this threshold without any pipe opening or control
+// traffic on the same epoch, the host control socket is half-open (e.g. VM
+// froze without TCP FIN). Evicting it lets subsequent dials fail in 1 RTT
+// (4501) instead of hanging until TCP timeout, with zero DO alarms or idle cost.
+const ZOMBIE_CONTROL_OPEN_STALL_MS = 3_500;
+const ZOMBIE_CONTROL_UNANSWERED_THRESHOLD = 2;
 
 function parseWaitForHostMs(raw: string | null): number {
   if (!raw) return 0;
@@ -144,6 +151,22 @@ function sanitizedCloseReason(reason: unknown, fallback: string): string {
 
 function bufferedFrameBytes(message: string | ArrayBuffer): number {
   return typeof message === "string" ? textEncoder.encode(message).byteLength : message.byteLength;
+}
+
+/**
+ * Returns the exact UTF-8 byte length if `message` exceeds `limit`, or `null`
+ * when guaranteed within `limit`. Each UTF-16 code unit encodes to at most 3
+ * UTF-8 bytes (a 2-unit surrogate pair encodes to 4 bytes <= 6), so
+ * `message.length * 3 <= limit` avoids `textEncoder.encode` allocations on
+ * 99.99% of established relay text frames.
+ */
+function frameBytesOverLimit(message: string | ArrayBuffer, limit: number): number | null {
+  if (typeof message !== "string") {
+    return message.byteLength > limit ? message.byteLength : null;
+  }
+  if (message.length * 3 <= limit) return null;
+  const exact = textEncoder.encode(message).byteLength;
+  return exact > limit ? exact : null;
 }
 
 type SocketRole = "control" | "client" | "pipe";
@@ -242,6 +265,10 @@ export class TunnelDurableObject implements DurableObject {
   private cachedAlarmAt: number | null | undefined = undefined;
   private pendingAlarmRead: Promise<number | null> | null = null;
   private alarmEpoch = 0;
+  /** Consecutive unanswered stalled ready-v2 opens per control epoch (in-memory only). */
+  private readonly unansweredOpensByEpoch = new Map<string, number>();
+  /** Prevents a single stalled client firing both webSocketError and webSocketClose from double-counting. */
+  private readonly zombieCountedSockets = new WeakSet<WebSocket>();
 
   constructor(
     private readonly state: DurableObjectState,
@@ -647,8 +674,10 @@ export class TunnelDurableObject implements DurableObject {
     for (const existing of this.state.getWebSockets("control")) {
       const attachment = this.normalizedAttachment(existing);
       if (attachment?.role === "control") {
+        const replacedEpoch = this.epochOf(attachment) ?? LEGACY_CONTROL_EPOCH;
+        this.unansweredOpensByEpoch.delete(replacedEpoch);
         this.closePendingForControlEpoch(
-          this.epochOf(attachment) ?? LEGACY_CONTROL_EPOCH,
+          replacedEpoch,
           CLOSE_CONTROL_REPLACED,
           "control replaced",
         );
@@ -832,6 +861,7 @@ export class TunnelDurableObject implements DurableObject {
     if (this.epochOf(controlAttachment) !== epoch) {
       return this.rejectSocket(pipeBase, CLOSE_STALE_PIPE, "stale control epoch");
     }
+    this.unansweredOpensByEpoch.delete(epoch);
     // Pairing is not data-ready until the brain confirms its local bridge is
     // also OPEN with an epoch-matched control {t:"ready"} message. A legacy
     // pipe arrival already proves its old Node bridge is OPEN, so that branch
@@ -1109,6 +1139,7 @@ export class TunnelDurableObject implements DurableObject {
     if (!att) return;
 
     if (att.role === "control") {
+      this.unansweredOpensByEpoch.delete(this.epochOf(att) ?? LEGACY_CONTROL_EPOCH);
       // Native WebSocket ping/pong frames are handled by the Cloudflare edge
       // without waking this object. The JSON ping branch remains only for old
       // hosts; unknown types stay ignored for forward/backward compatibility.
@@ -1223,8 +1254,9 @@ export class TunnelDurableObject implements DurableObject {
       partner = this.partnerOf(ws, att);
     }
     if (att.established) {
-      if (bufferedFrameBytes(message) > MAX_ESTABLISHED_FRAME_BYTES) {
-        logTunnel("frame_too_large", { role: att.role, bytes: bufferedFrameBytes(message), correlationId: att.correlationId ?? null });
+      const oversizedBytes = frameBytesOverLimit(message, MAX_ESTABLISHED_FRAME_BYTES);
+      if (oversizedBytes !== null) {
+        logTunnel("frame_too_large", { role: att.role, bytes: oversizedBytes, correlationId: att.correlationId ?? null });
         this.closePair(ws, att, CLOSE_MESSAGE_TOO_BIG, "frame exceeds relay limit");
         return;
       }
@@ -1410,6 +1442,7 @@ export class TunnelDurableObject implements DurableObject {
       failMcpForControl(this.mcp, ws);
       failExpoForControl(this.expo, ws);
       const epoch = this.epochOf(att) ?? LEGACY_CONTROL_EPOCH;
+      this.unansweredOpensByEpoch.delete(epoch);
       // If another open control socket already owns this epoch (legacy-v1),
       // do not disturb clients already paired onto the live replacement.
       const liveControl = this.currentControl();
@@ -1436,6 +1469,55 @@ export class TunnelDurableObject implements DurableObject {
         partner.close(code, reason);
       } catch {
         // already closing
+      }
+      return Number.POSITIVE_INFINITY;
+    }
+    if (
+      !this.zombieCountedSockets.has(ws)
+      && att.role === "client"
+      && !att.established
+      && att.readyVersion === RELAY_READY_VERSION
+      && att.waitingHostUntil == null
+      && att.openedAt != null
+      && Date.now() - att.openedAt >= ZOMBIE_CONTROL_OPEN_STALL_MS
+      && sourceCode !== CLOSE_HOST_OFFLINE
+      && sourceCode !== CLOSE_CONTROL_REPLACED
+      && sourceCode !== CLOSE_BRIDGE_REJECTED
+      && sourceCode !== CLOSE_NOT_READY
+      && sourceCode !== CLOSE_TOO_MANY
+    ) {
+      this.zombieCountedSockets.add(ws);
+      const epoch = this.epochOf(att);
+      const control = this.currentControl();
+      const controlAtt = control ? this.normalizedAttachment(control) : null;
+      const controlEpoch = controlAtt ? this.epochOf(controlAtt) : null;
+      if (
+        control
+        && epoch
+        && controlEpoch === epoch
+        && epoch !== LEGACY_CONTROL_EPOCH
+        && epoch !== WAITING_HOST_EPOCH
+      ) {
+        const misses = (this.unansweredOpensByEpoch.get(epoch) ?? 0) + 1;
+        this.unansweredOpensByEpoch.set(epoch, misses);
+        if (misses >= ZOMBIE_CONTROL_UNANSWERED_THRESHOLD) {
+          this.unansweredOpensByEpoch.delete(epoch);
+          logTunnel("control_zombie_evicted", {
+            machineKey: controlAtt?.machineKey?.slice(0, 8) ?? null,
+            unansweredOpens: misses,
+            correlationId: att.correlationId ?? null,
+          });
+          failMcpForControl(this.mcp, control);
+          failExpoForControl(this.expo, control);
+          const earliestWaitUntil = this.closePendingForControlEpoch(
+            epoch,
+            CLOSE_HOST_OFFLINE,
+            "host control unresponsive",
+            ws,
+          );
+          this.safeClose(control, CLOSE_HOST_OFFLINE, "host control unresponsive");
+          return earliestWaitUntil;
+        }
       }
     }
     return Number.POSITIVE_INFINITY;
@@ -1563,10 +1645,16 @@ export class TunnelDurableObject implements DurableObject {
     }
   }
 
-  private closePendingForControlEpoch(epoch: string, code: number, reason: string): number {
+  private closePendingForControlEpoch(
+    epoch: string,
+    code: number,
+    reason: string,
+    excludeClient?: WebSocket,
+  ): number {
     const now = Date.now();
     let earliestWaitUntil = Number.POSITIVE_INFINITY;
     for (const client of this.openSocketsForRole("client")) {
+      if (client === excludeClient) continue;
       let attachment = this.normalizedAttachment(client);
       if (
         attachment?.id

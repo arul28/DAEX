@@ -175,6 +175,7 @@ type PinnedRuntimeEventPumpState = {
   pin: OpenProjectBinding;
   suppressReplay: boolean;
   listeners: Set<PinnedRuntimeEventListener>;
+  listenersSnapshot: readonly PinnedRuntimeEventListener[];
   timer: ReturnType<typeof setTimeout> | null;
   inFlight: boolean;
   repollWhenDone: boolean;
@@ -350,7 +351,9 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
   ): void => {
     if (!rememberPinnedRuntimeEventId(state.seenEventIds, event.id)) return;
     state.cursor = Math.max(state.cursor, event.id);
-    for (const listener of [...state.listeners]) {
+    const listeners = state.listenersSnapshot;
+    for (let i = 0; i < listeners.length; i += 1) {
+      const listener = listeners[i]!;
       try {
         listener.dispatch(event);
       } catch (error) {
@@ -360,7 +363,9 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
   };
 
   const resyncPinnedRuntimeEventListeners = (state: PinnedRuntimeEventPumpState): void => {
-    for (const listener of [...state.listeners]) {
+    const listeners = state.listenersSnapshot;
+    for (let i = 0; i < listeners.length; i += 1) {
+      const listener = listeners[i]!;
       try {
         listener.onResync?.();
       } catch (error) {
@@ -455,7 +460,11 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       state.inFlight = false;
       if (state.repollWhenDone) {
         state.repollWhenDone = false;
-        if (delay != null) delay = 0;
+        // Also for a poll that just parked: the news that asked for this
+        // re-read may be the link it parked for. A machine that is still
+        // offline parks it again.
+        state.parked = false;
+        delay = 0;
       }
       if (!state.cancelled && delay != null) {
         state.timer = setTimeout(() => {
@@ -476,6 +485,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       pin,
       suppressReplay,
       listeners: new Set(),
+      listenersSnapshot: [],
       timer: null,
       inFlight: false,
       repollWhenDone: false,
@@ -558,6 +568,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       ...(passiveKeepalive ? { passiveKeepalive: true } : {}),
     };
     pump.listeners.add(listener);
+    pump.listenersSnapshot = [...pump.listeners];
     if (startsPump) {
       void pollPinnedRuntimeEvents(pump);
     } else if (wasPassive && !listener.passiveKeepalive) {
@@ -570,6 +581,7 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       if (removed) return;
       removed = true;
       pump.listeners.delete(listener);
+      pump.listenersSnapshot = pump.listeners.size === 0 ? [] : [...pump.listeners];
       if (pump.listeners.size === 0 && !pump.cancelled) stopPinnedRuntimeEventPump(pump);
     };
   };
@@ -809,7 +821,8 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
       state.inFlight = false;
       if (state.repollWhenDone) {
         state.repollWhenDone = false;
-        if (nextDelayMs != null) nextDelayMs = 0;
+        state.parked = false;
+        nextDelayMs = 0;
       }
       if (nextDelayMs != null) {
         schedulePinnedPtyEventPoll(state, nextDelayMs);
@@ -899,15 +912,30 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
    * between a catch-up and a re-anchor, as after any failed poll.
    */
   const resumePinnedRuntimeEventPumps = (targetId: string): void => {
+    repollPinnedRuntimeEventPumps(targetId, (state) => state.parked);
+  };
+
+  /**
+   * The machine `targetId` has a new link: every pump on it reads now, parked
+   * or not. Main lost the old link's subscriptions with it, and a pump whose
+   * polls failed meanwhile would otherwise wait up to
+   * `PINNED_RUNTIME_EVENT_FAILURE_MAX_POLL_MS`.
+   */
+  const repollPinnedRuntimeEventPumps = (
+    targetId: string,
+    only: (state: { parked: boolean }) => boolean = () => true,
+  ): void => {
     for (const state of [...pinnedRuntimeEventPumps.values()]) {
-      if (!state.parked || state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId || !only(state)) continue;
       state.parked = false;
+      state.resyncOnNextPoll = true;
       pollPinnedRuntimeEventsNow(state);
     }
     for (const state of [...pinnedPtyEventStates.values()]) {
-      if (!state.parked || state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId || !only(state)) continue;
       state.parked = false;
-      repollPinnedPtyEventsNow(state);
+      if (state.inFlight) state.repollWhenDone = true;
+      else repollPinnedPtyEventsNow(state);
     }
   };
 
@@ -976,5 +1004,6 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     handlePinnedPtyRuntimeEventNotification,
     releaseRuntimeEventSubscriptionIfUnpinned,
     resumePinnedRuntimeEventPumps,
+    repollPinnedRuntimeEventPumps,
   };
 }

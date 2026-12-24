@@ -55,6 +55,7 @@ struct MacDesktopViewer: View {
   @Environment(\.liveStageEmbeddedInDrawer) private var embeddedInDrawer
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
 
   /// Seeded with the caller's last snapshot so the ribbon and the picture's
   /// geometry are right on the first frame rather than after the first poll.
@@ -85,6 +86,8 @@ struct MacDesktopViewer: View {
   @State private var readFailed = false
   @State private var orientation = MacDesktopViewerOrientation()
   @ObservedObject private var turns = LiveStageTurns.shared
+  @ObservedObject private var chatHolds = WorkChatToolHoldsStore.shared
+  @ObservedObject private var holdRuns = WorkToolHoldRuns.shared
   /// The Turn key from before Take over turned the phone; nil otherwise.
   @State private var controlTurnKey: String?
   @State private var menuOpen = false
@@ -92,7 +95,7 @@ struct MacDesktopViewer: View {
   @State private var railShortcutsOpen = false
   @State private var laptopCombinedPad = false
   /// Trackpad (the deck drives a pointer) or Touch (the finger is the pointer).
-  @AppStorage(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
+  @SavedSetting(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
   @State private var hint: String?
   @State private var hintTask: Task<Void, Never>?
   #if DEBUG
@@ -169,7 +172,8 @@ struct MacDesktopViewer: View {
     if isPreview { return desktop?.display != nil }
     #endif
     if cloudMac.inUse { return desktop?.display != nil }
-    return isLiveCapable && desktop?.display != nil && session != nil
+    // A paused session keeps its picture, and so its layout, through a drop.
+    return desktop?.display != nil && session != nil
   }
 
   private var activeLaptopMode: MacDesktopLaptopMode {
@@ -251,7 +255,7 @@ struct MacDesktopViewer: View {
 
   /// The subscription's and the poll's lifetime.
   private func lifecycleModifiers<Content: View>(_ content: Content) -> some View {
-    content
+    streamModifiers(content
       .task(id: laneId) {
         guard !isPreview else { return }
         await refresh()
@@ -263,18 +267,35 @@ struct MacDesktopViewer: View {
       }
       .onAppear {
         orientation.openedIn = MacDesktopViewerRotation.currentOrientation()
+        lease.onReturn = { handBackHold() }
         updateLifecycle()
         updateIdleTimer()
       }
       .notesLaneWatching(laneId: laneId, tool: "mac-desktop", using: syncService)
+      // The agent waits for the person here: show Take over with what it asks.
+      .onChange(of: screenHold?.isWaiting == true && !controlling, initial: true) { _, waits in
+        if waits, !isPreview { menuOpen = true }
+      }
       .onDisappear {
         hintTask?.cancel()
         cloudMac.stop()
         stopSession()
         // Take over holds the lease with no session of this view's own.
         lease.release(laneId: laneId, using: syncService)
+        // It holds this view, which holds the lease.
+        lease.onReturn = nil
         restoreOrientationOnClose()
         if !isPreview { UIApplication.shared.isIdleTimerDisabled = false }
+      }
+      .task(id: givenControlKey) {
+        guard givenControlKey != nil, !controlling else { return }
+        if cloudMac.inUse { return cloudMacTakeOver() }
+        // The key is set with the session, before its first picture, and
+        // `takeControl` refuses until the picture is live.
+        while session?.phase != .live {
+          do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        if !controlling { takeControl() }
       }
       // A Cloud Mac's page renews the lease here; the video's picture renews its own.
       .task(id: cloudMac.inUse ? lease.holderId : nil) {
@@ -314,7 +335,13 @@ struct MacDesktopViewer: View {
       // viewer went away): the lease Take over took goes back with it.
       .onChange(of: cloudMac.wantsControl) { _, wants in
         if !wants { lease.release(laneId: laneId, using: syncService) }
-      }
+      })
+  }
+
+  /// What starts, stops and picks the picture's source. Apart from the rest:
+  /// one chain of all of them is too long for the type checker.
+  private func streamModifiers<Content: View>(_ content: Content) -> some View {
+    content
       .onChange(of: scenePhase) { _, phase in
         if phase == .background { lease.release(laneId: laneId, using: syncService) }
         updateLifecycle()
@@ -332,6 +359,11 @@ struct MacDesktopViewer: View {
       .onChange(of: cloudMacInstanceId) { _, _ in updateLifecycle() }
       // An older account server (no link) hands the picture back to this view's video.
       .onChange(of: cloudMac.phase) { _, _ in updateLifecycle() }
+      .dropsHeldPicture(using: syncService) {
+        guard session?.isPaused == true else { return }
+        stopSession()
+        updateLifecycle()
+      }
   }
 
   private var machineListChanges: AnyPublisher<Void, Never> {
@@ -416,39 +448,42 @@ struct MacDesktopViewer: View {
       } else {
         cloudMacStage(display)
       }
+    } else if let session, let display = desktop?.display {
+      // Before the reasons below: a paused session has a picture to show, and a
+      // dropped connection makes some of them true.
+      ZStack {
+        takeoverStage(
+          display: display,
+          session: session,
+          safe: safe,
+          rightRail: rightRail,
+          isLaptopFold: isLaptopFold,
+          chromeInControlHalf: chromeInControlHalf,
+          previewControlling: nil
+        )
+        .overlay { controlRing }
+        MacDesktopViewerStatusOverlay(
+          session: session,
+          hostError: desktop?.stream?.lastError,
+          offline: !syncService.presentedLink.showsLive && !syncService.isLaneMachineConnected(laneId: laneId),
+          onReconnect: { reconnect() }
+        )
+        .onReceive(session.$phase.receive(on: DispatchQueue.main)) { phase in
+          guard case .failed = phase, self.session === session,
+                let id = cloudMacInstanceId, failedNativeCloudID != id else { return }
+          failedNativeCloudID = id
+          updateLifecycle()
+        }
+      }
     } else if !syncService.supportsMacDesktopStream(laneId: laneId) {
-      stageMessage(syncService.isLaneMachineConnected(laneId: laneId)
+      MacDesktopStageMessage(text: syncService.laneMachineShowsLive(laneId: laneId)
         ? "Live video isn't available from \(syncService.laneMachineName(laneId: laneId))."
         : "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
     } else if desktop?.supported == false {
-      stageMessage("A lane screen can't run on \(syncService.laneMachineName(laneId: laneId)).")
-    } else if let display = desktop?.display {
-      if let session {
-        ZStack {
-          takeoverStage(
-            display: display,
-            session: session,
-            safe: safe,
-            rightRail: rightRail,
-            isLaptopFold: isLaptopFold,
-            chromeInControlHalf: chromeInControlHalf,
-            previewControlling: nil
-          )
-          .overlay { controlRing }
-          MacDesktopViewerStatusOverlay(
-            session: session,
-            hostError: desktop?.stream?.lastError,
-            onReconnect: { reconnect() }
-          )
-          .onReceive(session.$phase.receive(on: DispatchQueue.main)) { phase in
-            guard case .failed = phase, self.session === session,
-                  let id = cloudMacInstanceId, failedNativeCloudID != id else { return }
-            failedNativeCloudID = id
-            updateLifecycle()
-          }
-        }
-      } else if !syncService.isLaneMachineConnected(laneId: laneId) {
-        stageMessage("Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
+      MacDesktopStageMessage(text: "A lane screen can't run on \(syncService.laneMachineName(laneId: laneId)).")
+    } else if desktop?.display != nil {
+      if !syncService.laneMachineShowsLive(laneId: laneId) {
+        MacDesktopStageMessage(text: "Waiting for the connection to \(syncService.laneMachineName(laneId: laneId))…")
       } else {
         ProgressView().tint(.white)
       }
@@ -644,7 +679,7 @@ struct MacDesktopViewer: View {
       }
     case .error(let message):
       VStack(spacing: 12) {
-        stageMessage(message)
+        MacDesktopStageMessage(text: message)
         Button {
           ADEHaptics.light()
           cloudMac.retry()
@@ -662,7 +697,7 @@ struct MacDesktopViewer: View {
     default:
       VStack(spacing: 10) {
         ProgressView().tint(.white)
-        stageMessage("Opening the Mac's screen…")
+        MacDesktopStageMessage(text: "Opening the Mac's screen…")
       }
     }
   }
@@ -729,7 +764,7 @@ struct MacDesktopViewer: View {
     } else {
       returnControl()
     }
-    releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService)
+    handBackHold()
   }
 
   private var chromeModel: MachineDesktopPlayerChromeModel {
@@ -882,46 +917,23 @@ struct MacDesktopViewer: View {
     )
   }
 
-  /// "The macOS desktop is off." and Start, like the Apple Off card. The poll brings
-  /// the display in once the host has made it.
+  /// "The macOS desktop is off." and Start. The poll brings the display in once the host has made it.
   private var offCard: some View {
-    VStack(spacing: 12) {
-      if starting {
-        ProgressView().tint(.white)
-      }
-      stageMessage(macDesktopOffCardMessage(
+    let canStart = syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true
+    return MacDesktopOffCard(
+      message: macDesktopOffCardMessage(
         starting: starting,
         error: startError,
-        canStart: syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true,
+        canStart: canStart,
         hostIsWindows: desktop?.windowsDesktop != nil,
         hostIsLinux: desktop?.linuxDesktop != nil,
         pcOperation: desktop?.windowsDesktop?.operation?.kind
-      ))
-      if !starting && syncService.laneCommandDescriptor("macDesktop.start", laneId: laneId)?.policy.allowsPhone == true && desktop?.windowsDesktop?.operation == nil {
-        Button {
-          ADEHaptics.light()
-          startDesktop()
-        } label: {
-          Text("Start")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 9)
-            .background(Color.white.opacity(0.16), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!syncService.isLaneMachineConnected(laneId: laneId))
-        .accessibilityHint("Starts this lane's screen on its machine")
-      }
-    }
-  }
-
-  private func stageMessage(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(.white.opacity(0.85))
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 32)
+      ),
+      starting: starting,
+      offersStart: canStart && desktop?.windowsDesktop?.operation == nil,
+      connected: syncService.laneMachineShowsLive(laneId: laneId),
+      onStart: startDesktop
+    )
   }
 
   // MARK: - Menu
@@ -938,28 +950,27 @@ struct MacDesktopViewer: View {
         recording: desktop?.recording?.running == true
       )
 
-      LiveStageSourceSwitcherRow(
-        kind: .screen,
-        sessionId: chatSessionId,
-        laneId: laneId,
-        currentLabel: syncService.laneMachineName(laneId: laneId),
-        isAgentActive: desktop?.lease?.holder == "agent",
-        onMenuDismiss: { menuOpen = false }
-      )
+      // A scout's screen is always its home's.
+      if syncService.scoutId(forToolSession: chatSessionId) == nil {
+        LiveStageSourceSwitcherRow(
+          kind: .screen,
+          sessionId: chatSessionId,
+          laneId: laneId,
+          currentLabel: syncService.laneMachineName(laneId: laneId),
+          isAgentActive: desktop?.lease?.holder == "agent",
+          onMenuDismiss: { menuOpen = false }
+        )
+      }
 
-      LiveStageHoldMenuRow(
-        holdKind: "screen",
-        sessionId: chatSessionId,
-        laneId: laneId,
-        onHandBack: {
-          if cloudMac.inUse {
-            cloudMac.setControl(false)
-          } else if controlling {
-            returnControl()
-          }
-        },
-        onActionDone: { menuOpen = false }
-      )
+      // The view's own rows do both at once: one Take over, one Return to agent.
+      if !controlling, !(controlRowTakesOver && screenHold?.isWaiting == true) {
+        LiveStageHoldMenuRow(
+          holdKind: "screen",
+          sessionId: chatSessionId,
+          laneId: laneId,
+          onActionDone: { menuOpen = false }
+        )
+      }
 
       controlRows
 
@@ -1026,13 +1037,14 @@ struct MacDesktopViewer: View {
         LiveStageMenuRow(title: cloudMac.switching ? "Returning…" : "Return to agent", systemImage: "arrow.uturn.backward", disabled: cloudMac.switching) {
           menuOpen = false
           cloudMac.setControl(false)
-          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService)
+          handBackHold()
         }
         .accessibilityIdentifier("MacDesktopViewer.CloudMacWatchOnly")
       } else if cloudMac.phase == .ready {
         LiveStageMenuRow(
           title: cloudMac.switching ? "Taking over…" : "Take over",
           systemImage: "hand.point.up.left",
+          detail: waitingReason,
           tint: ADEColor.warning,
           disabled: cloudMac.switching
         ) {
@@ -1045,13 +1057,14 @@ struct MacDesktopViewer: View {
       LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward", detail: "Esc") {
         menuOpen = false
         returnControl()
-        releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService)
+        handBackHold()
       }
       .accessibilityIdentifier("MacDesktopViewer.ReturnControl")
     } else if showsControl {
       LiveStageMenuRow(
         title: lease.busy ? "Taking over…" : "Take over",
         systemImage: "hand.point.up.left",
+        detail: waitingReason,
         tint: ADEColor.warning,
         disabled: controlBlocker != nil || lease.busy
       ) {
@@ -1068,6 +1081,41 @@ struct MacDesktopViewer: View {
     }
   }
 
+  /// The chat's hold on this screen: the agent asks for a person, or a person has it.
+  private var screenHold: WorkToolHoldRecord? {
+    chatSessionId.flatMap { chatHolds.hold(sessionId: $0, kind: "screen") }
+  }
+
+  /// What the agent wants done here, while it waits for someone to take over.
+  private var waitingReason: String? {
+    screenHold.flatMap { $0.isWaiting ? $0.reason : nil }
+  }
+
+  /// `controlRows` offers Take over now.
+  private var controlRowTakesOver: Bool {
+    cloudMac.inUse ? cloudMac.phase == .ready && cloudMac.link?.control != true : showsControl
+  }
+
+  /// The agent waits on this screen: the person's Take over answers it too, so
+  /// Return to agent lets it go on. False, with the reason shown, when that failed.
+  private func takeWaitingHold() async -> Bool {
+    guard let chatSessionId, let hold = screenHold, hold.isWaiting else { return true }
+    guard await chatHolds.takeOver(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService) else {
+      if let error = chatHolds.lastError { flashHint(error, warning: true) }
+      return false
+    }
+    holdRuns.noteTaken(hold.holdId)
+    return true
+  }
+
+  /// The other half of Return to agent: the chat's hold goes back with the control,
+  /// or the agent would wait on. A failure shows, and the menu offers the row again.
+  private func handBackHold() {
+    releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService) {
+      flashHint($0, warning: true)
+    }
+  }
+
   /// The host lets a phone drive the screen at all.
   private var showsControl: Bool {
     isPreview || syncService.supportsMacDesktopControl(laneId: laneId)
@@ -1076,9 +1124,19 @@ struct MacDesktopViewer: View {
   /// Why Take over is off right now, or nil when it is on.
   private var controlBlocker: String? {
     if isPreview { return nil }
-    guard desktop?.display != nil, session != nil else { return "Waiting for the picture." }
+    guard desktop?.display != nil, session != nil else { return macDesktopWaitingForPictureMessage }
     if macDesktopDisplayGeometry(desktop?.display) == nil { return macDesktopNoGeometryMessage }
     return nil
+  }
+
+  /// Set when the person already pressed Take over in the chat on this phone
+  /// and the screen can take it: control then starts with the picture.
+  private var givenControlKey: String? {
+    guard !isPreview, showsControl,
+          let hold = screenHold, hold.isHeld,
+          holdRuns.tookOver(hold.holdId) else { return nil }
+    let ready = cloudMac.inUse ? cloudMac.phase == .ready && cloudMac.canTakeOver : controlBlocker == nil
+    return ready ? hold.holdId : nil
   }
 
   private func takeControl() {
@@ -1090,8 +1148,14 @@ struct MacDesktopViewer: View {
     }
     #endif
     guard controlBlocker == nil else { return }
+    // Asked at the tap: the menu does not watch the session's phase.
+    guard session?.phase == .live else {
+      flashHint(macDesktopWaitingForPictureMessage, warning: true)
+      return
+    }
     ADEHaptics.success()
     Task {
+      guard await takeWaitingHold() else { return }
       await lease.take(laneId: laneId, using: syncService)
       if lease.controlling {
         menuOpen = false
@@ -1105,6 +1169,7 @@ struct MacDesktopViewer: View {
   private func cloudMacTakeOver() {
     ADEHaptics.success()
     Task {
+      guard await takeWaitingHold() else { return }
       await lease.take(laneId: laneId, using: syncService)
       guard lease.controlling else { return }
       guard cloudMac.canTakeOver else {
@@ -1206,6 +1271,9 @@ struct MacDesktopViewer: View {
   /// Keeps the last good snapshot on a failed read, like the Apple viewer: a
   /// timeout must not blank the ribbon or tear down the picture.
   private func refresh() async {
+    if let chatSessionId, syncService.supportsWorkToolHolds(sessionId: chatSessionId) {
+      await chatHolds.refresh(sessionId: chatSessionId, laneId: laneId, using: syncService)
+    }
     guard syncService.supportsWorkToolsState(laneId: laneId) else { return }
     let readStartedAt = Date()
     let next = try? await syncService.fetchWorkToolsLaneState(laneId: laneId)
@@ -1276,7 +1344,7 @@ struct MacDesktopViewer: View {
   }
 
   private var turnKey: String {
-    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, layout: duo)
+    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, isLandscape: windowIsLandscape)
   }
   private var turned: Bool { turns.isTurned(turnKey) }
 
@@ -1291,7 +1359,8 @@ struct MacDesktopViewer: View {
   // MARK: - Live stream lifecycle
 
   /// Same rule as the tools sheet: on screen, foreground, connected, and the
-  /// lane has a display.
+  /// lane has a display. A trip to the background, a dropped connection and an
+  /// inspect only pause it: the last picture stays until a new one.
   private func updateLifecycle() {
     guard !isPreview else { return }
     // A connected Cloud Mac uses exactly the same picture, input and lease as
@@ -1303,21 +1372,26 @@ struct MacDesktopViewer: View {
     cloudMac.show(instanceId: inspect == nil && !nativeReady ? cloudMacInstanceId : nil, client: { [syncService] in
       await syncService.cloudServerClient()
     })
-    let shouldRun = isLiveCapable
-      && !cloudMac.inUse
-      && inspect == nil
-      // Control Center and the app switcher (inactive) keep the picture.
-      && scenePhase != .background
-      && connected
-    if shouldRun {
-      startSessionIfNeeded()
-    } else {
+    // What the machine can do is known only while it is connected.
+    guard desktop?.supported == true, desktop?.display != nil, !cloudMac.inUse,
+          !connected || syncService.supportsMacDesktopStream(laneId: laneId) else {
       stopSession()
+      return
     }
+    // Control Center and the app switcher (inactive) keep the picture running.
+    guard connected, scenePhase != .background, inspect == nil else {
+      pauseSession()
+      return
+    }
+    startSessionIfNeeded()
   }
 
   private func startSessionIfNeeded() {
-    guard session == nil else { return }
+    if let session {
+      guard session.isPaused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
     // Distinct from the sheet's id so the two can never unsubscribe each other.
     let next = mountMacDesktopLiveSession(
       laneId: laneId,
@@ -1327,6 +1401,17 @@ struct MacDesktopViewer: View {
     )
     session = next
     Task { await next.start(using: syncService) }
+  }
+
+  /// Keeps the picture for the return and hands back any control. With no
+  /// picture yet there is nothing to keep.
+  private func pauseSession() {
+    guard let current = session, current.hasFrame else {
+      stopSession()
+      return
+    }
+    current.pause(using: syncService)
+    lease.release(laneId: laneId, using: syncService)
   }
 
   /// Unmounting the picture hands back any control it held.
@@ -1339,7 +1424,7 @@ struct MacDesktopViewer: View {
 
   // MARK: - Inspect
 
-  /// Freezes the desktop for inspect: stops the live subscription, then asks
+  /// Freezes the desktop for inspect: pauses the live subscription, then asks
   /// the host for one accessibility observation and its screenshot. The
   /// desktop itself keeps running.
   private func beginInspect() {
@@ -1348,7 +1433,7 @@ struct MacDesktopViewer: View {
     let model = LiveInspectMarkupModel(surface: .macDesktop, laneId: laneId, chatSessionId: chatSessionId)
     model.begin(plan: .macDesktop, using: syncService)
     inspect = model
-    stopSession()
+    pauseSession()
   }
 
   private func exitInspect() {
@@ -1380,57 +1465,5 @@ struct MacDesktopViewer: View {
           syncService.isLaneMachineConnected(laneId: laneId)
     else { return }
     Task { await current.start(using: syncService) }
-  }
-}
-
-/// Reconnect in the menu, shown only when the status card offers one. Its own
-/// view so it observes the session's phase.
-private struct MacDesktopViewerReconnectRow: View {
-  @ObservedObject var session: MacDesktopLiveSession
-  let onReconnect: () -> Void
-
-  var body: some View {
-    if macDesktopViewerOverlay(phase: session.phase, hasFrame: session.hasFrame, hostError: nil)?.offersReconnect == true {
-      LiveStageMenuRow(title: "Reconnect", systemImage: "arrow.clockwise", action: onReconnect)
-    }
-  }
-}
-
-/// The status card over the picture: connecting, stopped, or failed.
-struct MacDesktopViewerStatusOverlay: View {
-  @ObservedObject var session: MacDesktopLiveSession
-  let hostError: String?
-  let onReconnect: () -> Void
-
-  var body: some View {
-    if let overlay = macDesktopViewerOverlay(phase: session.phase, hasFrame: session.hasFrame, hostError: hostError, hostName: session.hostName) {
-      VStack(spacing: 12) {
-        if overlay.busy {
-          ProgressView().tint(.white)
-        }
-        Text(overlay.message)
-          .font(.footnote)
-          .foregroundStyle(.white.opacity(0.85))
-          .multilineTextAlignment(.center)
-          .padding(.horizontal, 32)
-        if overlay.offersReconnect {
-          Button {
-            ADEHaptics.light()
-            onReconnect()
-          } label: {
-            Text("Reconnect")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .padding(.vertical, 9)
-              .background(Color.white.opacity(0.16), in: Capsule())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.vertical, 18)
-      .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-      .padding(.horizontal, 24)
-    }
   }
 }

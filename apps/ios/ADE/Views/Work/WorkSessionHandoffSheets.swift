@@ -72,7 +72,8 @@ struct WorkSessionHandoffMenu: View {
   }
 
   var body: some View {
-    if isChat && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
+    // A T3 Code copy has no agent to hand off.
+    if isChat && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
       Section {
         ADEMenu {
           moveItems

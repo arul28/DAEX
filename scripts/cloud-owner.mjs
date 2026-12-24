@@ -12,8 +12,16 @@
 const USAGE = `Usage: node scripts/cloud-owner.mjs <command> [args]
 
 Accounts (an email, or a Clerk user id that starts with user_):
-  show <account>                         the real plan, the test, what is in force, the change log
-  act-as <account> <free|plus|pro|max>   the account acts as that plan (limits, hours, cards); Stripe untouched
+  show <account>                         the real plan, gift, bonus credits, test, what is in force, the change log
+  comp <account> <plus|pro|max|off>      give a real paid plan everywhere (Revyl, App Store builds, monthly renewals,
+                                         idle cleanup) at $0 with no end date by default; off takes it back like a
+                                         normal downgrade. Options: --days N (optional end date), --note "why",
+                                         --force (stack on an active Stripe sub), --no-email (skip welcome email)
+  comp-list                              list every active gifted account and every active act-as/limits test
+  bonus <account> <credits>              add never-expiring bonus credits to any account (same bucket as promo codes
+                                         and referrals; credits in the account's app scale). Options: --note "why",
+                                         --no-email (skip notification email)
+  act-as <account> <free|plus|pro|max>   testing only: account acts as that plan (max 90 days); real-plan routes stay real
   limits <account> [--computers N] [--credits N | --hours N]
                                          its own computer limit and monthly credits this period
                                          (the iPhone draws from them; none: clear it; no option: clear both).
@@ -26,6 +34,11 @@ Accounts (an email, or a Clerk user id that starts with user_):
   mac <account> <on|off>                 on the DAEX Cloud Mac's testers list (switch mac_computers "testers");
                                          off stops their Macs and keeps the drives
   mac-testers                            the Mac's testers and the emails still waiting for an account
+  upstream                               DAEX Upstream: the switch, its testers, the emails still waiting, its projects,
+                                         and the projects that ask to join
+  upstream-tester <account> <on|off>     on DAEX Upstream's testers list (switch upstream "testers")
+  upstream-project <owner/name> <on|off> approves a public GitHub project for DAEX Upstream, or takes it out.
+                                         Refused when it is private, archived, or closed to issues or pull requests
   mac-template [stable|beta] [--drive <name>] [--min-version <x.y.z>]
                                          a channel's Mac template drive and DAEX release ("" clears); no channel: both
   ad-format <account> <below_reply|above_prompt|inline|switch>
@@ -41,8 +54,19 @@ Accounts (an email, or a Clerk user id that starts with user_):
   ledger-accounts                        list accounts with Agent Friction Ledger access rows
   ledger-pull [--days N] [--since <iso>] [--category C] [--status S] [--source S] [--severity S]
               [--provider P] [--os O] [--account <email|user_...>] [--limit N] [--all] [--json]
-                                         pull cross-machine agent ledger entries for analysis/consolidation
+                                         pull unresolved entries by default, add --include-resolved for history
+  ledger-resolve [--key <k>]... [--entry <userId>:<sessionId>:<key>]... [--before <iso>]
+                 [--note "why/pr"] [--reopen]
+                                         resolve or reopen matching reports, optionally restricted to older reports
   ledger-delete <user_id>                delete all stored ledger entries for one Clerk user id
+
+Promo codes (apps/account-directory/src/cloud/promoCodes.ts; one per ad, each gives bonus DAEX Cloud credits):
+  promo                                  every code: its credits, on or off, its cap, and its uses (waiting for
+                                         a first DAEX Cloud use, paid, refused)
+  promo <CODE> [--credits N] [--max-uses N|none]
+                                         makes a code (needs --credits, as the app shows them) or changes one.
+                                         A new amount changes new uses only; a code already accepted keeps its own
+  promo <CODE> <on|off>                  off stops new uses at once; a code already accepted still pays
 
   Options for act-as and limits: --days N (how long the test lasts, default 7, at most 90),
   --note "why" (kept in the change log).
@@ -60,6 +84,7 @@ Switches:
                                          ad_discount_pct 0-50 in steps of 5 (start 20),
                                          ad_window_minutes 5|10|15|30|45|60|90|120|240|480|720|1440 (start 60),
                                          mac_computers off|testers|all, mac_idle_stop_minutes 5|3|10|15,
+                                         upstream off|testers|all,
                                          gravity_format below_reply|above_prompt|inline|split,
                                          gravity_format_split 70-20-10|80-15-5|60-25-15|50-30-20|34-33-33
                                          (under the reply - inline - above the prompt box),
@@ -114,6 +139,8 @@ function fail(message) {
 
 /** The options each command takes; any other is refused before a request goes. */
 const COMMAND_OPTIONS = {
+  comp: ["days", "note", "force", "no-email"],
+  bonus: ["note", "no-email"],
   "act-as": ["days", "note"],
   limits: ["computers", "credits", "hours", "days", "note"],
   set: ["note"],
@@ -123,10 +150,12 @@ const COMMAND_OPTIONS = {
   winback: ["confirm"],
   "launch-live": ["confirm", "ph-link", "offset"],
   ledger: ["note"],
-  "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json"],
+  promo: ["credits", "max-uses"],
+  "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json", "include-resolved"],
+  "ledger-resolve": ["key", "entry", "before", "note", "reopen"],
 };
 /** Options that take no value. */
-const FLAG_OPTIONS = new Set(["confirm", "all", "json"]);
+const FLAG_OPTIONS = new Set(["confirm", "all", "json", "include-resolved", "reopen", "force", "no-email"]);
 
 function readOptions(command, args) {
   const allowed = COMMAND_OPTIONS[command] ?? [];
@@ -145,7 +174,11 @@ function readOptions(command, args) {
     }
     const value = args[index + 1];
     if (value === undefined || value.startsWith("--")) fail(`${arg} needs a value.\n\n${USAGE}`);
-    options[arg.slice(2)] = value;
+    if (command === "ledger-resolve" && (arg === "--key" || arg === "--entry")) {
+      (options[arg.slice(2)] ??= []).push(value);
+    } else {
+      options[arg.slice(2)] = value;
+    }
     index += 1;
   }
   return { options, rest };
@@ -190,10 +223,18 @@ function printAccount({ account, warnings = [] }) {
   // Credits in the scale the account's DAEX app shows (10 under Pricing v3); an older server answers old units only.
   const scale = account.creditScale ?? 1;
   const credits = (part, key) => count(part[key === "used" ? "usedCredits" : "credits"] ?? part[key === "used" ? "usedHours" : "hours"]);
+  const realPlan = account.real.effectivePlan ?? account.real.plan;
+  const stripeLabel = account.real.stripeStatus ? `${account.real.plan} (${account.real.stripeStatus})` : "none";
   const lines = [
     `${account.email ?? account.userId} (${account.userId})`,
     `  Credits:    ${scale > 1 ? `Pricing v3 scale (x${scale}), as a current DAEX app shows them; an app before Pricing v3 shows a tenth` : "the old scale (Pricing v3 doesn't reach this account)"}`,
-    `  Real plan:  ${account.real.plan} · ${account.real.computers} computers · ${credits(account.real)} credits this period · Stripe ${account.real.stripeStatus ?? "none"}`,
+    `  Real plan:  ${realPlan} · ${account.real.computers} computers · ${credits(account.real)} credits this period · Stripe ${stripeLabel}`,
+    account.comp
+      ? `  Gifted:     ${account.comp.plan} · ${account.comp.until ? `ends ${when(account.comp.until)}` : "no end date"}${account.comp.note ? ` · "${account.comp.note}"` : ""}`
+      : "  Gifted:     none",
+    ...(account.bonus
+      ? [`  Bonus:      ${count(account.bonus.leftCredits ?? account.bonus.leftHours)} credits left (${count(account.bonus.grantedCredits ?? account.bonus.grantedHours)} granted, never expire)`]
+      : []),
     account.test
       ? `  Test:       ${[account.test.plan && `acts as ${account.test.plan}`, account.test.computers != null && `${account.test.computers} computers`, account.test.hours != null && `${credits(account.test)} credits`].filter(Boolean).join(" · ")} · ends ${when(account.test.until)}${account.test.note ? ` · "${account.test.note}"` : ""}`
       : "  Test:       none",
@@ -229,6 +270,63 @@ switch (command) {
   case "show":
     printAccount(await call("account", accountRef(rest[0])));
     break;
+  case "comp": {
+    const target = rest[1];
+    if (!["plus", "pro", "max", "off"].includes(target)) fail(`comp takes plus, pro, max or off.\n\n${USAGE}`);
+    const compDays = options.days !== undefined ? whole("days", options.days) : undefined;
+    if (compDays === 0) fail("--days must be at least 1.");
+    printAccount(await call("account", {
+      ...accountRef(rest[0]),
+      comp: target === "off" ? null : target,
+      ...(compDays !== undefined ? { compDays } : {}),
+      ...(options.note ? { note: options.note } : {}),
+      ...(options.force ? { force: true } : {}),
+      ...(options["no-email"] ? { sendEmail: false } : {}),
+    }));
+    break;
+  }
+  case "comp-list": {
+    const result = await call("comps", {});
+    const comps = result.comps ?? [];
+    const tests = result.tests ?? [];
+    if (!comps.length) {
+      console.log("No active gifted accounts.");
+    } else {
+      console.log(`Gifted accounts (${comps.length}${result.compsTruncated ? "+; showing first 200" : ""}):`);
+      console.table(comps.map((row) => ({
+        user: row.userId,
+        plan: row.plan,
+        stripe: row.stripeStatus ? `${row.stripePlan} (${row.stripeStatus})` : "none",
+        used: `${count(row.usedCredits)} / ${count(row.includedCredits)}`,
+        bonus: count(row.bonusCredits),
+        ends: row.until ? when(row.until) : "never",
+        note: row.note ?? "-",
+      })));
+    }
+    if (tests.length) {
+      console.log(`\nActive act-as / limits tests (${tests.length}${result.testsTruncated ? "+; showing first 200" : ""}):`);
+      console.table(tests.map((row) => ({
+        user: row.userId,
+        real: row.compPlan ? `${row.compPlan} (gifted)` : row.stripePlan,
+        test: [row.testPlan && `acts as ${row.testPlan}`, row.computers != null && `${row.computers} computers`, row.credits != null && `${count(row.credits)} credits`].filter(Boolean).join(" · "),
+        ends: when(row.until),
+        note: row.note ?? "-",
+      })));
+    }
+    break;
+  }
+  case "bonus": {
+    const raw = rest[1];
+    const amount = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isSafeInteger(amount) || amount < 1) fail(`bonus takes an account and a positive whole number of credits.\n\n${USAGE}`);
+    printAccount(await call("account", {
+      ...accountRef(rest[0]),
+      bonusCredits: amount,
+      ...(options.note ? { note: options.note } : {}),
+      ...(options["no-email"] ? { sendEmail: false } : {}),
+    }));
+    break;
+  }
   case "act-as": {
     const plan = rest[1];
     if (!["free", "plus", "pro", "max"].includes(plan)) fail(`act-as takes free, plus, pro or max.\n\n${USAGE}`);
@@ -287,6 +385,53 @@ switch (command) {
     console.log(`Switch mac_computers in force: ${list.mode}`);
     console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: new Date(user.added_at).toISOString() })));
     if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: new Date(entry.added_at).toISOString() })));
+    break;
+  }
+  case "upstream": {
+    const list = await call("upstream", {});
+    console.log(`Switch upstream in force: ${list.mode}`);
+    const added = (at) => new Date(at).toISOString();
+    console.table(list.projects.map((row) => ({ project: row.repo, started: row.started, merged: row.merged, added: added(row.added_at) })));
+    console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: added(user.added_at) })));
+    if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: added(entry.added_at) })));
+    const asking = (list.asking ?? []).filter((entry) => entry.found_at !== null);
+    const coming = (list.asking ?? []).filter((entry) => entry.found_at === null);
+    if (asking.length) console.table(asking.map((entry) => ({ "asks to join": entry.repo, asked: added(entry.asked_at) })));
+    if (coming.length) console.table(coming.map((entry) => ({ "no file yet": entry.repo, asked: added(entry.asked_at) })));
+    break;
+  }
+  case "upstream-tester": {
+    if (rest[1] !== "on" && rest[1] !== "off") fail(`upstream-tester takes on or off.\n\n${USAGE}`);
+    console.log(JSON.stringify(await call("upstream", { ...accountRef(rest[0]), enabled: rest[1] === "on" }), null, 2));
+    break;
+  }
+  case "upstream-project": {
+    if (!rest[0]?.includes("/") || (rest[1] !== "on" && rest[1] !== "off")) fail(`upstream-project takes owner/name, then on or off.\n\n${USAGE}`);
+    console.log(JSON.stringify(await call("upstream", { repo: rest[0], enabled: rest[1] === "on" }), null, 2));
+    break;
+  }
+  case "promo": {
+    if (rest[1] !== undefined && !["on", "off"].includes(rest[1])) fail(`promo takes a code, then on or off.\n\n${USAGE}`);
+    const credits = whole("credits", options.credits);
+    if (credits === null) fail("--credits is a whole number.");
+    const maxUses = whole("max-uses", options["max-uses"]);
+    const change = {
+      ...(credits !== undefined ? { credits } : {}),
+      ...(maxUses !== undefined ? { maxUses } : {}),
+      ...(rest[1] ? { enabled: rest[1] === "on" } : {}),
+    };
+    if (!rest[0] && Object.keys(change).length) fail(`Name the code to change.\n\n${USAGE}`);
+    if (rest[0] && !Object.keys(change).length) fail(`Say what to change on ${rest[0]}: on, off, --credits or --max-uses.\n\n${USAGE}`);
+    const { codes } = await call("promo", rest[0] ? { code: rest[0], ...change } : {});
+    console.table(codes.map((code) => ({
+      code: code.code,
+      credits: code.credits,
+      on: code.enabled ? "on" : "off",
+      "max uses": code.maxUses ?? "no cap",
+      waiting: code.waiting,
+      paid: code.paid,
+      refused: code.refused,
+    })));
     break;
   }
   case "reset":
@@ -457,6 +602,22 @@ switch (command) {
     }
     break;
   }
+  case "ledger-resolve": {
+    if (rest.length || !(options.key || options.entry || options.before)) {
+      fail("ledger-resolve requires --key, --entry or --before and takes no positional arguments.");
+    }
+    const entries = options.entry?.map(value => {
+      // Session ids can themselves contain colons.
+      const match = /^([^:]+):(.+):([^:]+)$/.exec(value);
+      if (!match) fail("--entry requires userId:sessionId:key.");
+      return { userId: match[1], sessionId: match[2], key: match[3] };
+    });
+    const result = await call("ledger", {
+      action: "resolve", keys: options.key, entries, before: options.before, note: options.note, reopen: options.reopen,
+    });
+    console.log(`Updated ${result.updated} ledger entries to ${result.status}.`);
+    break;
+  }
   case "ledger-pull": {
     let since;
     if (options.since) {
@@ -468,6 +629,7 @@ switch (command) {
     const limit = options.limit !== undefined ? whole("limit", options.limit) : 100;
     const baseBody = {
       action: "pull",
+      includeResolved: options["include-resolved"],
       ...(since !== undefined ? { since } : {}),
       ...(days !== undefined ? { days } : {}),
       ...(options.category ? { category: options.category } : {}),
@@ -495,6 +657,7 @@ switch (command) {
         const meta = [entry.category, entry.severity, entry.status, entry.provider, entry.os, entry.daexVersion].filter(Boolean).join(" · ");
         console.log(`[${when(entry.updatedAt)}] (${meta}) ${entry.surface} — ${entry.key} (x${entry.hitCount})`);
         console.log(`  ${entry.summary}`);
+        if (entry.resolvedAt) console.log(`  resolved: ${when(entry.resolvedAt)} ${entry.resolvedNote ?? ""}`);
         if (entry.wish) console.log(`  wish: ${entry.wish}`);
         if (entry.userSentiment) console.log(`  sentiment: ${entry.userSentiment}`);
         if (entry.commandOrError) console.log(`  cmd/err: ${entry.commandOrError}`);

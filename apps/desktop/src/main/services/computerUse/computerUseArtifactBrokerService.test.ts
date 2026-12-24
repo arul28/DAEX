@@ -595,7 +595,7 @@ describe("computerUseArtifactBrokerService", () => {
     expect(broken[0]).toMatchObject({ artifactId: "dead-1", reason: "outside_artifact_store" });
     // Compared by suffix: the resolver realpaths, and on macOS the temp dir
     // resolves through the /private symlink.
-    expect(broken[0]?.recoverablePath?.endsWith("/.daex/worktrees/lane-a/survivor.png")).toBe(true);
+    expect(broken[0]?.recoverablePath?.endsWith(path.normalize("/.daex/worktrees/lane-a/survivor.png"))).toBe(true);
 
     // Recovery re-imports the surviving bytes rather than dropping the record.
     const recovered = broker.recoverArtifact({ artifactId: "dead-1" });

@@ -194,7 +194,13 @@ export function refreshTokens(config: GithubOAuthConfig, refreshToken: string, n
 }
 
 /** `createdAt`: when the GitHub account was made (ms), when GitHub's answer named it (`GET /user` does; the token check's user doesn't). */
-export type GithubUser = { id: number; login: string; createdAt?: number | null };
+export type GithubUser = {
+  id: number;
+  login: string;
+  createdAt?: number | null;
+  name?: string | null;
+  email?: string | null;
+};
 export type GithubUserResult = { ok: true; user: GithubUser } | { ok: false; kind: "invalid_token" | "transient" };
 /** Why a public read failed, for the log and Sentry: `code` is a closed code, `status` 0 when GitHub never answered. */
 export type PublicGithubUserFailure = {
@@ -217,7 +223,81 @@ function parseUser(value: unknown): GithubUser | null {
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
   if (typeof login !== "string" || !LOGIN.test(login)) return null;
   const createdAt = typeof record.created_at === "string" ? Date.parse(record.created_at) : NaN;
-  return { id, login, createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : null };
+  const name = typeof record.name === "string" && record.name.trim() ? record.name.trim().slice(0, 128) : null;
+  const email = typeof record.email === "string" && record.email.trim() ? record.email.trim().toLowerCase().slice(0, 254) : null;
+  return {
+    id,
+    login,
+    createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : null,
+    ...(name ? { name } : {}),
+    ...(email ? { email } : {}),
+  };
+}
+
+export type GithubVerifiedEmailsResult =
+  | { ok: true; emails: string[] }
+  | { ok: false; kind: "invalid_token" | "transient" };
+
+const SIMPLE_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * `GET /user/emails` with the App's user token: returns strictly verified email
+ * addresses, primary first and non-noreply before GitHub noreply addresses.
+ */
+export async function readGithubVerifiedEmails(
+  config: GithubOAuthConfig,
+  accessToken: string,
+): Promise<GithubVerifiedEmailsResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${config.apiBase}/user/emails`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${accessToken}`,
+        "user-agent": USER_AGENT,
+        "x-github-api-version": API_VERSION,
+      },
+      signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false, kind: "transient" };
+  }
+  if (response.status === 401) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, kind: "invalid_token" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, kind: "transient" };
+  }
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return { ok: false, kind: "transient" };
+  }
+  if (!Array.isArray(raw)) return { ok: false, kind: "transient" };
+  const verified: Array<{ email: string; primary: boolean; noreply: boolean }> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    if (record.verified !== true || typeof record.email !== "string") continue;
+    const email = record.email.trim().toLowerCase();
+    if (!email || email.length > 254 || !SIMPLE_EMAIL.test(email) || seen.has(email)) continue;
+    seen.add(email);
+    verified.push({
+      email,
+      primary: record.primary === true,
+      noreply: email.endsWith("@users.noreply.github.com"),
+    });
+  }
+  verified.sort((a, b) => {
+    if (a.primary !== b.primary) return a.primary ? -1 : 1;
+    if (a.noreply !== b.noreply) return a.noreply ? 1 : -1;
+    return 0;
+  });
+  return { ok: true, emails: verified.map((entry) => entry.email) };
 }
 
 /** `GET /user` with the user token: the GitHub id and login it belongs to. */

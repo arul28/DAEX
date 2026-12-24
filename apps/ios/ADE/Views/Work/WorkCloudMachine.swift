@@ -28,6 +28,9 @@ enum CloudLaneState: Hashable {
   /// ADE Cloud refuses work for the account now (blocked, out of hours): the
   /// server's sentence. It stays while the account state holds.
   case refused(String)
+  /// The computer lost its DAEX sign-in, awake or not: nothing reaches it
+  /// until it signs in again. `signingIn`: that runs now, from this phone.
+  case signedOut(signingIn: Bool)
 }
 
 /// The live computer that took over a deleted computer's lane: a computer
@@ -85,8 +88,11 @@ func cloudJoinedMachineKeys(_ instances: [CloudServerInstance], accountMachineKe
 @MainActor
 func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudStore) -> CloudLaneState? {
   guard let fleetKey, sync.isCloudFleetKey(fleetKey) else { return nil }
-  if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.focusedMachineKey && sync.connectionState == .connected) {
+  if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.focusedMachineKey && sync.presentedLink.showsLive) {
     return .awake
+  }
+  if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut, box.unavailable == nil {
+    return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
   }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
   if sync.wakingCloudMachineKeys.contains(fleetKey) { return .waking }
@@ -105,11 +111,15 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
 }
 
 /// Wakes a cloud lane's computer through the chat's own path (and connects the
-/// chat). Any failure surfaces as the lane's wake-failed state.
+/// chat). Any failure surfaces as the lane's wake-failed state. A computer
+/// that lost its DAEX sign-in never answers a wake: it signs in again first.
 @MainActor
 func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
   sync.clearCloudWakeFailure(fleetKey: fleetKey)
   Task { @MainActor in
+    if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+      guard await signInCloudComputerAgain(box, sync: sync) else { return }
+    }
     _ = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
   }
 }
@@ -131,6 +141,8 @@ func cloudSendBlockedReason(fleetKey: String?, sync: SyncService, store: Account
       return CloudMacWords.sentence(instance.mac) ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
     }
     return nil
+  case .signedOut?:
+    return "This chat's computer is signed out of \(Brand.name). Your draft is safe."
   case .awake?, .waking?, .wakeFailed?, nil:
     return nil
   }
@@ -152,6 +164,9 @@ func cloudHeldWorkingPresentation(
       return ("Starting \(providerLabel)…", nil)
     }
     return ("Sending to the agent…", nil)
+  }
+  if case .signedOut(let signingIn)? = state {
+    return (signingIn ? "Signing in…" : "Waiting for a sign-in…", "Sent once the computer is signed in.")
   }
   if computer.macPhase == .queued {
     return ("Waiting for a free Mac…", "Starts as soon as one is free.")
@@ -237,6 +252,9 @@ struct CloudLaneStateLines: View {
   var showsRestingState = true
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
+  @ObservedObject private var botsStore = BotsStore.shared
+  @Environment(\.workPageBotId) private var pageBotId
   private var syncService: SyncService { syncPublishes.service }
   @State private var keeping = false
   @State private var keepError: String?
@@ -247,6 +265,12 @@ struct CloudLaneStateLines: View {
   var body: some View {
     let replacementInstance = syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
     let instance = syncService.cloudServerInstance(fleetKey: fleetKey) ?? replacementInstance
+    let scout = pageBotId.flatMap { botsStore.bot($0) }
+      ?? botsStore.cloudScout(
+        instanceId: instance?.id,
+        machineKey: instance?.machineKey ?? fleetKey.flatMap { syncService.cloudAccountMachineKey(fleetKey: $0) }
+      )
+    let isScout = scout != nil || pageBotId != nil
     let deleting = store.deletingSoon(instanceId: instance?.id)
     // Kept after a failed save: its own words, never "deleted in N days … saved first".
     let held = deleting.flatMap { CloudIdleHeldWords($0, now: Date().timeIntervalSince1970 * 1000) }
@@ -267,6 +291,8 @@ struct CloudLaneStateLines: View {
       deletingDays: held == nil ? deleting.map { cloudDeletingSoonDays(deletesAt: $0.deletesAt) } : nil,
       held: held,
       deletingSizeLabel: cloudQueueSizeLabel(account: store.account),
+      scoutName: scout?.name,
+      isScout: isScout,
       deleted: deleted,
       computer: CloudLaneComputerWords(instance),
       context: context,
@@ -320,7 +346,7 @@ struct CloudLaneStateLines: View {
     }
     .sheet(isPresented: $statusSheetOpen) {
       if let fleetKey {
-        CloudLaneStatusSheet(fleetKey: fleetKey)
+        CloudLaneStatusSheet(fleetKey: fleetKey, displayName: scout?.name)
       }
     }
   }
@@ -339,6 +365,9 @@ struct CloudLaneStateLinesContent: View {
   var held: CloudIdleHeldWords? = nil
   /// The size a message after that delete starts the new computer at ("Small").
   var deletingSizeLabel: String? = nil
+  /// Scout owning this computer, when it belongs to a scout instead of a lane.
+  var scoutName: String? = nil
+  var isScout = false
   /// What the `.deleted` line says: what happened and what makes the new
   /// computer, or why ADE can't make one.
   var deleted: CloudDeletedComputerFacts = .unknown
@@ -397,12 +426,13 @@ struct CloudLaneStateLinesContent: View {
         line(
           symbol: "moon",
           title: "Going to sleep",
-          detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
+          detail: "You're reading the saved copy. Sending a message wakes the computer."
         )
       case .waking? where showsRestingState:
         CloudComputerWakeBanner(
           machineName: isStartingReplacement ? "a new \(Brand.cloudName) computer" : "your \(Brand.cloudName) computer",
           titleOverride: isStartingReplacement ? "Starting a new \(Brand.cloudName) computer…" : nil,
+          subtitleOverride: context == .lane && !computer.updating ? "The lane opens when it is connected." : nil,
           updating: computer.updating,
           onCheckStatus: onCheckStatus
         )
@@ -411,16 +441,24 @@ struct CloudLaneStateLinesContent: View {
           message: message,
           action: onRetryWake.map { .retryAndDismiss(retry: $0, dismiss: onDismissFailure) } ?? .dismiss(onDismissFailure)
         )
+      case .signedOut(let signingIn)?:
+        signedOutLine(signingIn: signingIn)
       case .refused(let message)?:
         CloudComputerWakeFailedBanner(
           message: message,
           action: onOpenCloudPage.map { .custom(title: "Open \(Brand.cloudName)", run: $0) } ?? .none
         )
+      case .asleep? where showsRestingState && context == .lane:
+        line(
+          symbol: "moon.zzz",
+          title: "Your \(Brand.cloudName) computer is asleep.",
+          detail: "This is the lane as it was last saved."
+        )
       case .asleep? where showsRestingState:
         line(
           symbol: "moon.zzz",
           title: "Asleep on \(Brand.cloudName)",
-          detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
+          detail: "You're reading the saved copy. Sending a message wakes the computer."
         )
       case .deleted?:
         deletedLine
@@ -468,6 +506,44 @@ struct CloudLaneStateLinesContent: View {
     .accessibilityElement(children: showCheckStatus && onCheckStatus != nil ? .contain : .combine)
     .accessibilityAddTraits(.updatesFrequently)
     .adeInspectable("CloudLane.Waking")
+  }
+
+  /// The computer lost its DAEX sign-in: what that means, and "Sign in again".
+  private func signedOutLine(signingIn: Bool) -> some View {
+    HStack(alignment: .center, spacing: 10) {
+      Group {
+        if signingIn {
+          ProgressView().controlSize(.small)
+        } else {
+          Image(systemName: "exclamationmark.icloud")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(ADEColor.warning)
+            .accessibilityHidden(true)
+        }
+      }
+      .frame(width: 18)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(CloudMacWords.signedOutTitle(signingIn: signingIn))
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(CloudMacWords.signedOutDetail(signingIn: signingIn))
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if !signingIn, let onRetryWake {
+        Button(CloudMacWords.signInLabel, action: onRetryWake)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(.borderless)
+          .foregroundStyle(ADEColor.accent)
+          .frame(minHeight: 44)
+          .adeInspectable("CloudLane.SignedOut.SignIn")
+      }
+    }
+    .stateLineChrome()
+    .accessibilityElement(children: signingIn ? .combine : .contain)
+    .adeInspectable("CloudLane.SignedOut")
   }
 
   private func line(symbol: String, title: String, detail: String) -> some View {
@@ -635,13 +711,21 @@ struct CloudLaneStateLinesContent: View {
   }
 
   private func deletingSoonLine(days: Int) -> some View {
-    HStack(alignment: .center, spacing: 10) {
+    let when = "is deleted in \(days) \(days == 1 ? "day" : "days")"
+    let message: String
+    if isScout || nonEmptyTrimmed(scoutName) != nil {
+      let subject = nonEmptyTrimmed(scoutName) ?? "This \(Brand.botNoun)"
+      message = "\(subject)'s cloud computer \(when) because it isn't being used. Its memory, skills and routines stay in your \(Brand.name) account. Your next message makes a new computer."
+    } else {
+      message = "This lane's cloud computer \(when) because it is unused. Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved. After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "")."
+    }
+    return HStack(alignment: .center, spacing: 10) {
       Image(systemName: "clock.badge.exclamationmark")
         .font(.system(size: 14, weight: .semibold))
         .foregroundStyle(ADEColor.warning)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        Text("This lane's cloud computer is deleted in \(days) \(days == 1 ? "day" : "days") because it is unused. Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved. After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "").")
+        Text(message)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textPrimary)
           .fixedSize(horizontal: false, vertical: true)
@@ -866,6 +950,8 @@ extension WorkChatSessionView {
           title: "Can't start computer",
           message: message
         )
+      case .signedOut(let signingIn):
+        CloudComputerSignedOutEmptyState(signingIn: signingIn, signIn: onWakeCloudComputer)
       case .awake:
         ADEEmptyStateView(
           symbol: "icloud",
@@ -876,6 +962,27 @@ extension WorkChatSessionView {
             .controlSize(.regular)
             .padding(.top, 4)
         }
+      }
+    }
+  }
+}
+
+/// A chat with no saved messages here, on a computer that lost its DAEX sign-in.
+struct CloudComputerSignedOutEmptyState: View {
+  let signingIn: Bool
+  let signIn: (() -> Void)?
+
+  var body: some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.icloud",
+      title: CloudMacWords.signedOutTitle(signingIn: signingIn),
+      message: CloudMacWords.signedOutDetail(signingIn: signingIn)
+    ) {
+      if signingIn {
+        ProgressView().controlSize(.regular).padding(.top, 4)
+      } else if let signIn {
+        Button(CloudMacWords.signInLabel, action: signIn)
+          .buttonStyle(ADEKitButtonStyle())
       }
     }
   }

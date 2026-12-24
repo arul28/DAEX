@@ -173,15 +173,58 @@ export function keyEventsForAgentInput(input: string): {
     windowsVirtualKeyCode: base.windowsVirtualKeyCode,
     ...(modifiers ? { modifiers } : {}),
   };
+  const editingCommands = macEditingCommandsForKey(base.key, modifiers);
   const text = typesText ? base.text : undefined;
   return {
     down: {
       type: text ? "keyDown" : "rawKeyDown",
       ...common,
       ...(text ? { text, unmodifiedText: text } : {}),
+      ...(editingCommands ? { commands: editingCommands } : {}),
     },
     up: { type: "keyUp", ...common },
   };
+}
+
+/**
+ * Chromium CDP on macOS requires explicit editing commands on `Input.dispatchKeyEvent`
+ * for selection/navigation/clipboard chords (e.g. `Shift+ArrowLeft`, `Meta+a`) because
+ * synthetic key events bypass AppKit's `NSStandardKeyBindingResponding` table.
+ */
+function macEditingCommandsForKey(key: string, modifiers: number): string[] | undefined {
+  if (typeof process === "undefined" || process.platform !== "darwin") return undefined;
+  const alt = (modifiers & 1) !== 0;
+  const ctrl = (modifiers & 2) !== 0;
+  const meta = (modifiers & 4) !== 0;
+  const shift = (modifiers & 8) !== 0;
+  if (shift && !ctrl && !meta && !alt) {
+    switch (key) {
+      case "ArrowLeft": return ["moveBackwardAndModifySelection"];
+      case "ArrowRight": return ["moveForwardAndModifySelection"];
+      case "ArrowUp": return ["moveUpAndModifySelection"];
+      case "ArrowDown": return ["moveDownAndModifySelection"];
+      case "Home": return ["moveToBeginningOfLineAndModifySelection"];
+      case "End": return ["moveToEndOfLineAndModifySelection"];
+      default: return undefined;
+    }
+  }
+  if (shift && alt && !ctrl && !meta) {
+    if (key === "ArrowLeft") return ["moveWordBackwardAndModifySelection"];
+    if (key === "ArrowRight") return ["moveWordForwardAndModifySelection"];
+    return undefined;
+  }
+  if (meta && !ctrl && !alt) {
+    const lower = key.toLowerCase();
+    if (!shift && lower === "a") return ["selectAll"];
+    if (!shift && lower === "c") return ["copy"];
+    if (!shift && lower === "x") return ["cut"];
+    if (!shift && lower === "v") return ["paste"];
+    if (!shift && lower === "z") return ["undo"];
+    if (shift && lower === "z") return ["redo"];
+    if (shift && key === "ArrowLeft") return ["moveToBeginningOfLineAndModifySelection"];
+    if (shift && key === "ArrowRight") return ["moveToEndOfLineAndModifySelection"];
+  }
+  return undefined;
 }
 
 /**
@@ -212,12 +255,19 @@ export type ObservedHandleBinding = {
   timeOrigin?: number | null;
 };
 
+/** A positional selector alone cannot distinguish two reordered, unnamed editors. */
+export function canIgnoreEditorText(element: AgentElementSnapshot): boolean {
+  return Boolean(element.editable && (element.label || element.context
+    || (element.selector && !/:nth-(?:child|of-type)\(/.test(element.selector))));
+}
+
 /** Serializes an `ObservedHandleBinding` for atomic in-page pre-mutation verification inside `AGENT_DOM_COLLECTOR_FUNCTION`. */
 export function observedTargetBindingForCollector(observed: ObservedHandleBinding | null) {
   if (!observed) return undefined;
   return {
     url: observed.url ?? null,
     timeOrigin: typeof observed.timeOrigin === "number" && Number.isFinite(observed.timeOrigin) ? observed.timeOrigin : null,
+    editable: canIgnoreEditorText(observed.element),
     tagName: observed.element.tagName ?? null,
     role: observed.element.role ?? null,
     testId: observed.element.testId ?? null,
@@ -270,7 +320,10 @@ export function verifyAgentElementTarget(
     }
     const baseKeys = ["tagName", "role", "testId", "href", "label", "text"] as const;
     if (
-      baseKeys.some((key) => (observed.element[key] ?? null) !== (current[key] ?? null))
+      baseKeys.some((key) => {
+        if (key === "text" && canIgnoreEditorText(observed.element) && current.editable) return false;
+        return (observed.element[key] ?? null) !== (current[key] ?? null);
+      })
       || JSON.stringify(observed.element.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
       || JSON.stringify(observed.element.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])
     ) {
@@ -411,6 +464,8 @@ function(inputArg) {
   const shouldClear = input.clear === true;
   const editableRequired = input.editableRequired === true;
   const allowAmbiguousText = input.allowAmbiguousText === true;
+  const visibilityOnly = input.visibilityOnly === true;
+  const requiresPointerEvents = input.pointer === true || shouldFocus;
   const inputProbeSalt = typeof input.inputProbeSalt === "string" && input.inputProbeSalt.length > 0
     ? input.inputProbeSalt
     : null;
@@ -461,32 +516,34 @@ function(inputArg) {
   };
   const quoteAttr = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
   const selectorFor = (node) => {
+    const root = node.getRootNode?.() || node.ownerDocument;
     const parts = [];
-    let current = node;
-    while (current && current.nodeType === Node.ELEMENT_NODE && parts.length < 6) {
-      let part = current.localName || current.tagName.toLowerCase();
-      const testId = current.getAttribute("data-testid")
-        || current.getAttribute("data-test-id")
-        || current.getAttribute("data-cy");
+    const unique = () => {
+      try {
+        const matches = root.querySelectorAll(parts.join(" > "));
+        return matches.length === 1 && matches[0] === node;
+      } catch { return false; }
+    };
+    for (let current = node; current; current = current.parentElement) {
+      parts.unshift(escapeIdent(current.localName || current.tagName.toLowerCase()));
       if (current.id) {
-        part += "#" + escapeIdent(current.id);
-        parts.unshift(part);
-        break;
+        parts[0] += "#" + escapeIdent(current.id);
+        if (unique()) break;
       }
-      if (testId) {
-        part += "[data-testid=\"" + quoteAttr(testId) + "\"]";
-        parts.unshift(part);
-        break;
+      let qualified = Boolean(current.id);
+      for (const attr of ["data-testid", "data-test-id", "data-cy", "name", "type"]) {
+        const value = current.getAttribute(attr);
+        if (!value) continue;
+        qualified = true;
+        parts[0] += "[" + attr + "=\"" + escapeIdent(value) + "\"]";
+        if (unique()) return parts.join(" > ");
       }
-      const parent = current.parentElement;
-      if (parent) {
-        const siblings = Array.from(parent.children).filter((candidate) => candidate.localName === current.localName);
-        if (siblings.length > 1) {
-          part += ":nth-of-type(" + (siblings.indexOf(current) + 1) + ")";
-        }
+      if (!qualified && unique()) break;
+      const parent = current.parentNode;
+      if (parent && parent.children.length > 1) {
+        parts[0] += ":nth-child(" + (Array.prototype.indexOf.call(parent.children, current) + 1) + ")";
+        if (unique()) break;
       }
-      parts.unshift(part);
-      current = parent;
     }
     return parts.join(" > ");
   };
@@ -523,7 +580,106 @@ function(inputArg) {
       height: raw.height
     };
   };
-  const isDisplayed = (node, ctx) => {
+  const isFadingOut = (node, ctx) => {
+    const win = ctx.win || window;
+    for (let cur = node, depth = 0; cur && cur.nodeType === Node.ELEMENT_NODE && depth < 6; cur = cur.parentElement, depth += 1) {
+      const style = computedStyleFor(cur, ctx);
+      if (!style) continue;
+      const opacity = Number(style.opacity || "1");
+      let animDirection = 0;
+      if (opacity < 0.99 && typeof cur.getAnimations === "function") {
+        try {
+          for (const anim of cur.getAnimations()) {
+            if (anim.playState !== "running") continue;
+            const effect = anim.effect;
+            if (!effect || typeof effect.getKeyframes !== "function") continue;
+            const frames = effect.getKeyframes();
+            const timing = typeof effect.getTiming === "function" ? effect.getTiming() : null;
+            const dir = timing && typeof timing.direction === "string" ? timing.direction : "normal";
+            const reversed = (dir === "reverse" || dir === "alternate-reverse") !== (typeof anim.playbackRate === "number" && anim.playbackRate < 0);
+            const targetFrame = frames.length ? (reversed ? frames[0] : frames[frames.length - 1]) : null;
+            if (targetFrame && targetFrame.opacity !== undefined) {
+              const targetOpacity = Number(targetFrame.opacity);
+              if (targetOpacity <= 0.05) { animDirection = -1; break; }
+              if (targetOpacity >= 0.5) animDirection = 1;
+            }
+          }
+        } catch {}
+      }
+      if (animDirection === -1) return true;
+      if (animDirection === 1) continue;
+      if (opacity <= 0.08) return true;
+      const doc = win && win.document ? win.document : document;
+      if (doc && (cur === doc.body || cur === doc.documentElement)) break;
+    }
+    return false;
+  };
+  const isVisuallyHiddenNode = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const style = computedStyleFor(node, ctx);
+    if (!style || style.display === "none" || style.visibility === "hidden" || Number(style.opacity || "1") <= 0.01) return true;
+    const rect = rectFor(node, ctx);
+    if (!rect || rect.width <= 0 || rect.height <= 0) return true;
+    if (rect.width <= 1.5 && rect.height <= 1.5 && style.overflow === "hidden") return true;
+    if (style.clip === "rect(0px, 0px, 0px, 0px)") return true;
+    if (typeof style.clipPath === "string" && /inset\(\s*50%/i.test(style.clipPath)) return true;
+    return false;
+  };
+  const pseudoContentFor = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
+    const win = ctx.win || window;
+    const parts = [];
+    for (const pseudo of ["::before", "::after"]) {
+      try {
+        const raw = win.getComputedStyle(node, pseudo)?.content;
+        if (!raw || raw === "none" || raw === "normal" || raw === '""' || raw === "''") continue;
+        const unquoted = raw.replace(/^["']|["']$/g, "").replace(/\\"/g, '"').trim();
+        if (unquoted) parts.push(unquoted);
+      } catch {}
+    }
+    return normalizeText(parts.join(" "));
+  };
+  const walkVisibleText = (node, opts) => {
+    const doc = node.ownerDocument || document;
+    const { ctx, exclude, skipHidden } = opts;
+    const view = ctx ? null : (doc && doc.defaultView ? doc.defaultView : window);
+    const parts = [];
+    const visit = (current, depth) => {
+      if (!current || depth > 24 || current === exclude) return;
+      if (current.nodeType === Node.TEXT_NODE) {
+        parts.push(current.textContent || "");
+        return;
+      }
+      if (current.nodeType !== Node.ELEMENT_NODE) return;
+      if (depth > 0) {
+        if (current.hasAttribute("inert")) return;
+        if (skipHidden && isVisuallyHiddenNode(current, ctx)) return;
+      }
+      if (current.tagName === "BR") {
+        parts.push(" ");
+        return;
+      }
+      let isBlock = false;
+      if (depth > 0) {
+        const st = ctx ? computedStyleFor(current, ctx) : view.getComputedStyle(current);
+        isBlock = Boolean(st && !String(st.display || "inline").startsWith("inline"));
+        if (isBlock) parts.push(" ");
+      }
+      for (let child = current.firstChild; child; child = child.nextSibling) {
+        visit(child, depth + 1);
+      }
+      if (isBlock) parts.push(" ");
+    };
+    visit(node, 0);
+    return parts.join("");
+  };
+  const visibleOwnText = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "";
+    const text = normalizeText(walkVisibleText(node, { ctx, exclude: null, skipHidden: true }));
+    if (text) return text;
+    return pseudoContentFor(node, ctx);
+  };
+  const isVisuallyVisible = (node, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE || typeof node.getBoundingClientRect !== "function") return false;
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return false;
@@ -532,8 +688,59 @@ function(inputArg) {
     if (typeof node.closest === "function" && node.closest("[inert]")) return false;
     const style = computedStyleFor(node, ctx);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
-    if (style.pointerEvents === "none") return false;
-    return Number(style.opacity || "1") > 0.01;
+    if (Number(style.opacity || "1") <= 0.01) return false;
+    if (isFadingOut(node, ctx)) return false;
+    return true;
+  };
+  const isDisplayed = (node, ctx) => {
+    if (!isVisuallyVisible(node, ctx)) return false;
+    const style = computedStyleFor(node, ctx);
+    return Boolean(style && style.pointerEvents !== "none");
+  };
+  const isLocateMatchVisible = (node, ctx) => {
+    if (visibilityOnly) return isVisuallyVisible(node, ctx);
+    if (requiresPointerEvents) return isDisplayed(node, ctx);
+    if (typeof node.matches === "function" && node.matches(interactiveSelector)) {
+      return isDisplayed(node, ctx);
+    }
+    return isVisuallyVisible(node, ctx);
+  };
+  const describeHiddenReason = (node, ctx) => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return "not-element";
+    if (typeof node.closest === "function" && node.closest("[inert]")) return "inert";
+    const style = computedStyleFor(node, ctx);
+    if (style) {
+      if (style.display === "none") return "display:none";
+      if (style.visibility === "hidden") return "visibility:hidden";
+      if (Number(style.opacity || "1") <= 0.01) return "opacity:0";
+    }
+    const rect = rectFor(node, ctx);
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+        const parentStyle = computedStyleFor(cur, ctx);
+        if (parentStyle && parentStyle.display === "none") return "display:none";
+        if (parentStyle && parentStyle.visibility === "hidden") return "visibility:hidden";
+      }
+      return "zero-size";
+    }
+    if (style && style.pointerEvents === "none") return "pointer-events:none";
+    return "hidden";
+  };
+  const formatHiddenSummary = (hiddenReasons) => {
+    const counts = new Map();
+    for (const reason of hiddenReasons) {
+      counts.set(reason, (counts.get(reason) || 0) + 1);
+    }
+    const parts = Array.from(counts.entries())
+      .slice(0, 3)
+      .map(([reason, count]) => {
+        const label = reason === "pointer-events:none" ? "matched element has pointer-events: none" : reason;
+        return count > 1 ? count + " " + label : label;
+      });
+    const n = hiddenReasons.length;
+    return "No matching element was found (" + n + " hidden " + (n === 1 ? "match" : "matches")
+      + (parts.length ? ": " + parts.join(", ") : "")
+      + "). Scope the selector to the visible section or observe + --handle.";
   };
   const intersectsViewport = (node, ctx) => {
     const rect = rectFor(node, ctx);
@@ -565,7 +772,7 @@ function(inputArg) {
     const label = labelFor(hit);
     const sel = selectorFor(hit);
     const parts = [role || tag, label ? JSON.stringify(label.slice(0, 60)) : null, sel ? "(" + sel + ")" : null].filter(Boolean);
-    return { reachable: false, blocker: parts.join(" ") || tag };
+    return { reachable: false, blocker: parts.join(" ") || tag, blockerFading: isFadingOut(hit, ctx) };
   };
   const centerReachable = (node, ctx) => targetReachability(node, ctx).reachable;
   const findByIdInRoot = (node, id) => {
@@ -605,21 +812,80 @@ function(inputArg) {
       .filter(Boolean)
       .join(" ");
   };
-  const labelFor = (node) => {
+  const wordsDisjoint = (a, b) => {
+    const wa = new Set(lowerText(a).match(/[a-z0-9]{2,}/g) || []);
+    const wb = lowerText(b).match(/[a-z0-9]{2,}/g) || [];
+    if (!wa.size || !wb.length) return false;
+    return !wb.some((w) => wa.has(w));
+  };
+  const labelFor = (node, ctx, precomputedOwnText) => {
     const id = node.getAttribute("id");
     const explicitLabel = id ? normalizeText(findLabelForId(node, id)?.textContent) : "";
-    const implicitLabel = normalizeText(node.closest("label")?.textContent);
+    const label = node.closest("label");
+    const textEditor = node.localName === "textarea" || isContentEditableNode(node);
+    const implicitLabel = normalizeText(textEditor && label ? textOutsideInert(label, node) : label?.textContent);
+    const ariaLabel = normalizeText(node.getAttribute("aria-label"));
+    const tag = node.tagName ? node.tagName.toLowerCase() : "";
+    const role = String(node.getAttribute("role") || "").toLowerCase();
+    const isTextControl = !textEditor && (
+      tag === "button" || tag === "a" || role === "button" || role === "link"
+      || role === "option" || role === "tab" || role === "menuitem"
+    );
+    const visibleText = ctx && !textEditor
+      ? (precomputedOwnText !== undefined ? precomputedOwnText : visibleOwnText(node, ctx))
+      : "";
+    // When a button/link has non-empty rendered visible text and a completely
+    // contradictory aria-label (lying/stale accessibility label), visible text is truth.
+    if (isTextControl && visibleText && ariaLabel && wordsDisjoint(ariaLabel, visibleText)) {
+      return visibleText.slice(0, 300);
+    }
+    // For form fields in a compact 2-child wrapper (e.g. <div><span>Amount</span><input .../></div>),
+    // prefer the visible sibling label over a contradictory lying aria-label/placeholder
+    // (or when the bare input has no accessible name at all).
+    const labelledBy = labelledByText(node);
+    const isFieldControl = tag === "input" || tag === "textarea" || tag === "select";
+    const isVisibleSibling = (el) => Boolean(
+      el
+      && el.nodeType === Node.ELEMENT_NODE
+      && !el.hasAttribute("inert")
+      && (!ctx || !isVisuallyHiddenNode(el, ctx)),
+    );
+    if (isFieldControl && !explicitLabel && !implicitLabel && !labelledBy && node.parentElement) {
+      const parent = node.parentElement;
+      if (parent.children && parent.children.length === 2) {
+        const sibling = parent.children[0] === node ? parent.children[1] : parent.children[0];
+        if (isVisibleSibling(sibling) && !/^(input|textarea|select|button)$/i.test(sibling.tagName || "")) {
+          const sibText = ctx ? visibleOwnText(sibling, ctx) : normalizeText(sibling.innerText || sibling.textContent);
+          const candidateAttr = ariaLabel || normalizeText(node.getAttribute("placeholder"));
+          if (sibText && sibText.length <= 60 && (!candidateAttr || wordsDisjoint(candidateAttr, sibText))) {
+            return sibText.slice(0, 300);
+          }
+        }
+      }
+      // Bare-div forms stacked inside a shared parent (e.g. <div>Full name</div><input/>):
+      // when the input has no accessible name at all, read a short preceding label element.
+      const prev = node.previousElementSibling;
+      if (
+        isVisibleSibling(prev) && !ariaLabel && !node.getAttribute("placeholder")
+        && !/^(input|textarea|select|button|a|form|table|ul|ol)$/i.test(prev.tagName || "")
+        && (prev.childElementCount ?? 0) <= 1
+      ) {
+        const prevText = ctx ? visibleOwnText(prev, ctx) : normalizeText(prev.innerText || prev.textContent);
+        if (prevText && prevText.length <= 60) {
+          return prevText.slice(0, 300);
+        }
+      }
+    }
     return normalizeText(
-      node.getAttribute("aria-label")
-      || labelledByText(node)
+      ariaLabel
+      || labelledBy
       || explicitLabel
       || implicitLabel
       || node.getAttribute("placeholder")
       || node.getAttribute("title")
       || node.getAttribute("alt")
       || node.getAttribute("name")
-      || node.innerText
-      || node.textContent
+      || (textEditor ? "" : visibleText || node.innerText || node.textContent)
     ).slice(0, 300) || null;
   };
   const testIdFor = (node) => node.getAttribute("data-testid")
@@ -642,30 +908,10 @@ function(inputArg) {
   // innerText and textContent both include inert text, so a container holding
   // a hidden panel would otherwise "contain" that panel's labels.
   const hasInertInside = (node) => typeof node.querySelector === "function" && Boolean(node.querySelector("[inert]"));
-  const textOutsideInert = (node) => {
-    const doc = node.ownerDocument || document;
-    const walker = doc.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (current) => current.nodeType === Node.ELEMENT_NODE && current.hasAttribute("inert")
-        ? NodeFilter.FILTER_REJECT
-        : NodeFilter.FILTER_ACCEPT,
-    });
-    const view = doc.defaultView || window;
-    const parts = [];
-    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
-      if (current.nodeType === Node.TEXT_NODE) {
-        parts.push(current.textContent || "");
-      } else if (current.tagName === "BR") {
-        parts.push(" ");
-      } else if (!String(view.getComputedStyle(current).display || "inline").startsWith("inline")) {
-        // A block starts a new line where it renders, as innerText reads it.
-        parts.push(" ");
-      }
-    }
-    return parts.join("");
-  };
+  const textOutsideInert = (node, exclude) => walkVisibleText(node, { ctx: null, exclude, skipHidden: false });
   const PRIMARY_CONTEXT_SELECTOR = "[role='row'],tr,li,[role='listitem'],[role='dialog'],[role='alertdialog'],dialog";
   const FALLBACK_CONTEXT_SELECTOR = "article,section";
-  const extractContainerContext = (container, isSectionLike) => {
+  const extractContainerContext = (container, isSectionLike, editor) => {
     if (!container || container.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = container.tagName ? container.tagName.toLowerCase() : "";
     const role = typeof container.getAttribute === "function" ? String(container.getAttribute("role") || "").toLowerCase() : "";
@@ -682,37 +928,59 @@ function(inputArg) {
         if (headingText) return headingText.slice(0, 140);
       }
     }
-    const raw = hasInertInside(container) ? textOutsideInert(container) : (container.innerText || container.textContent);
+    const raw = editor || hasInertInside(container)
+      ? textOutsideInert(container, editor) : (container.innerText || container.textContent);
     return normalizeText(raw).slice(0, 140);
   };
-  const contextFor = (node, label, text) => {
+  const contextFor = (node, label, text, ctx) => {
     if (!node || !node.parentElement || typeof node.parentElement.closest !== "function") return null;
-    const selfLower = lowerText(label || text || "");
+    const editor = node.localName === "textarea" || isContentEditableNode(node) ? node : null;
+    const selfLower = lowerText(label || (!editor && text) || "");
     const trySelector = (selector, isSectionLike) => {
       let current = node.parentElement;
       for (let hops = 0; current && hops < 4; hops += 1) {
         const container = typeof current.closest === "function" ? current.closest(selector) : null;
         if (!container) return null;
-        const candidate = extractContainerContext(container, isSectionLike);
+        const candidate = extractContainerContext(container, isSectionLike, editor);
         if (candidate && lowerText(candidate) !== selfLower) return candidate;
         current = container.parentElement;
       }
       return null;
     };
-    return trySelector(PRIMARY_CONTEXT_SELECTOR, false) || trySelector(FALLBACK_CONTEXT_SELECTOR, true) || null;
+    const primary = trySelector(PRIMARY_CONTEXT_SELECTOR, false) || trySelector(FALLBACK_CONTEXT_SELECTOR, true);
+    if (primary) return primary;
+    // Compact label+control field row (e.g. <div><span>Amount</span><input .../></div>):
+    // surface the visible sibling label as context so swapped aria-labels/placeholders can be disambiguated.
+    const parent = node.parentElement;
+    if (parent && parent.children && parent.children.length >= 2 && parent.children.length <= 3) {
+      const siblingTexts = [];
+      for (const child of Array.from(parent.children)) {
+        if (child === node || child.contains(node)) continue;
+        if (child.hasAttribute("inert") || (ctx && isVisuallyHiddenNode(child, ctx))) continue;
+        const t = ctx ? visibleOwnText(child, ctx) : normalizeText(child.innerText || child.textContent);
+        if (t && t.length <= 80) siblingTexts.push(t);
+      }
+      const joined = normalizeText(siblingTexts.join(" ")).slice(0, 140);
+      if (joined && lowerText(joined) !== selfLower) return joined;
+    }
+    return null;
   };
   const describe = (node, index, ctx) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
     const rect = rectFor(node, ctx);
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    const text = normalizeText(node.innerText || node.textContent).slice(0, 300) || null;
-    const label = labelFor(node);
-    const context = contextFor(node, label, text);
+    const ownText = visibleOwnText(node, ctx);
+    const text = (ownText || normalizeText(node.innerText || node.textContent)).slice(0, 300) || null;
+    const label = labelFor(node, ctx, ownText);
+    const context = contextFor(node, label, text, ctx);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
     const ariaChecked = node.getAttribute("aria-checked");
     const mixed = ariaChecked === "mixed" || (node.type === "checkbox" && node.indeterminate);
     const editableNode = resolveEditableNode(node);
     const editable = Boolean(editableNode && editableNode === node && tagName !== "select");
+    const reach = targetReachability(node, ctx);
+    const covered = !reach.reachable && reach.blocker && reach.blocker !== "outside the viewport";
+    const fadingOut = isFadingOut(node, ctx);
     let options;
     if (tagName === "select" && node.options && typeof node.options.length === "number") {
       options = [];
@@ -740,6 +1008,8 @@ function(inputArg) {
       testId: testIdFor(node),
       href: tagName === "a" ? node.href : null,
       disabled: disabledFor(node) || node.getAttribute("aria-disabled") === "true",
+      ...(covered ? { covered: true, coveredBy: reach.blocker } : {}),
+      ...(fadingOut ? { fadingOut: true } : {}),
       mixed: Boolean(mixed),
       checked: mixed ? null : ["true", "false"].includes(ariaChecked)
         ? ariaChecked === "true"
@@ -771,7 +1041,7 @@ function(inputArg) {
         } catch {
           inner = null;
         }
-        if (inner && inner !== node.contentDocument.body) {
+        if (inner && (inner !== node.contentDocument.body || isContentEditableNode(inner))) {
           node = inner;
           continue;
         }
@@ -909,7 +1179,7 @@ function(inputArg) {
   const pageGuardShadowRoots = [];
   let pageGuardOverflow = false;
   const dialogSelector = includePageGuard
-    ? ("dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]"
+    ? ("dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]"
       + (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("selector(:popover-open)") ? ",:popover-open" : ""))
     : "";
   const collectContexts = (root, doc, win, offsetX, offsetY, framePath, shadowPath, depth) => {
@@ -987,18 +1257,71 @@ function(inputArg) {
     if (locateShadowPath && !arrayEquals(ctx.shadowPath, locateShadowPath)) return false;
     return true;
   };
+  const hasReactClickHandler = (node) => {
+    try {
+      for (const key of Object.keys(node)) {
+        if (key.startsWith("__reactProps")) {
+          const props = node[key];
+          if (props && (typeof props.onClick === "function" || typeof props.onPointerDown === "function" || typeof props.onMouseDown === "function")) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  };
   const stableElements = () => {
     const seen = new Set();
     const elements = [];
+    const pushIfVisible = (node, ctx) => {
+      if (!node || seen.has(node) || !isDisplayed(node, ctx)) return false;
+      const rect = rectFor(node, ctx);
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+      if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) return false;
+      seen.add(node);
+      elements.push({ node, ctx, rect });
+      return true;
+    };
     for (const ctx of contexts) {
       for (const raw of Array.from(ctx.root.querySelectorAll(interactiveSelector))) {
         const node = actionableElement(raw);
-        if (!node || seen.has(node) || !isDisplayed(node, ctx)) continue;
-        const rect = rectFor(node, ctx);
-        if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-        if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) continue;
-        seen.add(node);
-        elements.push({ node, ctx, rect });
+        pushIfVisible(node, ctx);
+      }
+      // Expose non-semantic interactive surfaces: canvases (>= 48x48), clickable
+      // unnamed SVG icons, and bare clickable tiles (React onClick / cursor:pointer
+      // / CSS ::before/::after labeled buttons) so adversarial UIs are observable.
+      let extras = 0;
+      for (const canvas of Array.from(ctx.root.querySelectorAll("canvas"))) {
+        if (extras >= 12) break;
+        const rect = rectFor(canvas, ctx);
+        if (rect && rect.width >= 48 && rect.height >= 48 && pushIfVisible(canvas, ctx)) extras += 1;
+      }
+      for (const svg of Array.from(ctx.root.querySelectorAll("svg"))) {
+        if (extras >= 40) break;
+        if (svg.closest(interactiveSelector)) continue;
+        const rect = rectFor(svg, ctx);
+        if (!rect || rect.width < 12 || rect.height < 12) continue;
+        const st = computedStyleFor(svg, ctx);
+        const parent = svg.parentElement;
+        const clickable = hasReactClickHandler(svg) || (parent && hasReactClickHandler(parent))
+          || (st && st.cursor === "pointer")
+          || (parent && computedStyleFor(parent, ctx)?.cursor === "pointer");
+        if (clickable && pushIfVisible(svg, ctx)) extras += 1;
+      }
+      if (elements.length < maxElements) {
+        for (const el of Array.from(ctx.root.querySelectorAll("div,span,p,li"))) {
+          if (extras >= 40) break;
+          if (seen.has(el) || el.closest(interactiveSelector)) continue;
+          const st = computedStyleFor(el, ctx);
+          if (!st || st.display === "none" || st.visibility === "hidden") continue;
+          const clickable = hasReactClickHandler(el) || (st.cursor === "pointer" && el.children.length <= 2);
+          if (!clickable) continue;
+          const rect = rectFor(el, ctx);
+          if (!rect || rect.width < 16 || rect.height < 16 || rect.width > window.innerWidth * 0.95) continue;
+          // Skip container divs whose own clickable children will be added instead.
+          if (el.children.length > 0 && Array.from(el.children).some((c) => hasReactClickHandler(c))) continue;
+          if (pushIfVisible(el, ctx)) extras += 1;
+        }
       }
     }
     elements.sort((a, b) => {
@@ -1040,6 +1363,8 @@ function(inputArg) {
     capturedAt: new Date().toISOString(),
     viewport: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
     scroll: { x: window.scrollX, y: window.scrollY },
+    visibilityState: typeof document.visibilityState === "string" ? document.visibilityState : null,
+    readyState: typeof document.readyState === "string" ? document.readyState : null,
     elementCount: stable.length,
     elements,
     focusKey: focusKeyNow(),
@@ -1047,28 +1372,80 @@ function(inputArg) {
     ...(timeOrigin != null ? { timeOrigin } : {})
   };
 
+  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
+  const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const sameControl = (candidate) => {
+    const keys = ["tagName", "role", "testId", "href", "label", "text"];
+    return keys.every((key) => (key === "text" && expectedTarget.editable && candidate.editable)
+        || normStr(expectedTarget[key]) === normStr(candidate[key]))
+      && arrayEquals(expectedTarget.framePath || [], candidate.framePath || [])
+      && arrayEquals(expectedTarget.shadowPath || [], candidate.shadowPath || []);
+  };
   const findBySelector = (selector) => {
-    let invalidSelector = false;
+    const seen = new Set();
+    let firstVisible = null;
+    let firstAny = null;
+    const hiddenReasons = [];
+    let visibleMatch = null;
+    let visibleAmbiguous = false;
+    let hiddenMatch = null;
+    let hiddenAmbiguous = false;
+    const indexed = stable[locate.matchIndex - 1];
     for (const ctx of contexts) {
       if (!contextMatches(ctx)) continue;
+      let nodes;
       try {
-        const found = ctx.root.querySelector(selector);
-        if (found) return { node: actionableElement(found), ctx };
-      } catch (error) {
-        invalidSelector = true;
+        nodes = ctx.root.querySelectorAll(selector);
+      } catch {
+        return { error: "Invalid element selector: " + String(selector) };
+      }
+      for (const raw of nodes) {
+        const node = visibilityOnly ? raw : actionableElement(raw);
+        if (!node || seen.has(node)) continue;
+        seen.add(node);
+        const entry = { node, ctx };
+        const visible = isLocateMatchVisible(node, ctx);
+        if (!firstAny) firstAny = entry;
+        if (visible) {
+          if (!firstVisible) firstVisible = entry;
+        } else {
+          hiddenReasons.push(describeHiddenReason(node, ctx));
+        }
+        if (!expectedTarget) {
+          if (indexed && indexed.node === node) {
+            return visible ? entry : { error: formatHiddenSummary([describeHiddenReason(node, ctx)]) };
+          }
+          if (visible && !indexed) return entry;
+          continue;
+        }
+        const candidate = describe(node, 0, ctx);
+        if (!candidate || !sameControl(candidate) || normStr(candidate.context) !== normStr(expectedTarget.context)) continue;
+        if (indexed && indexed.node === node && visible) return entry;
+        if (visible) {
+          if (visibleMatch && visibleMatch.node !== node) visibleAmbiguous = true;
+          visibleMatch = entry;
+        } else {
+          if (hiddenMatch && hiddenMatch.node !== node) hiddenAmbiguous = true;
+          hiddenMatch = entry;
+        }
       }
     }
-    return invalidSelector ? { error: "Invalid element selector: " + String(selector) } : null;
+    if (!expectedTarget) {
+      if (firstVisible) return firstVisible;
+      if (hiddenReasons.length > 0) return { error: formatHiddenSummary(hiddenReasons) };
+      return null;
+    }
+    if (visibleAmbiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
+    if (visibleMatch) return visibleMatch;
+    // Keep the first visible mismatch for the detailed page, identity and row guards below.
+    if (firstVisible) return firstVisible;
+    if (hiddenAmbiguous) return { error: "Multiple controls match this handle. Observe again before acting." };
+    if (hiddenMatch || (firstAny && hiddenReasons.length > 0)) return { error: formatHiddenSummary(hiddenReasons) };
+    return null;
   };
   const findByTestId = (testId) => {
     const quoted = quoteAttr(testId);
-    const selector = "[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]";
-    for (const ctx of contexts) {
-      if (!contextMatches(ctx)) continue;
-      const found = ctx.root.querySelector(selector);
-      if (found) return { node: actionableElement(found), ctx };
-    }
-    return null;
+    return findBySelector("[data-testid=\"" + quoted + "\"],[data-test-id=\"" + quoted + "\"],[data-cy=\"" + quoted + "\"]");
   };
   // What a control declares as its name, not the text of what it contains.
   const declaredText = (node) => {
@@ -1173,7 +1550,7 @@ function(inputArg) {
     const candidates = [];
     const seen = new Set();
     const addCandidate = (raw, ctx) => {
-      if (!raw || seen.has(raw) || !isDisplayed(raw, ctx)) return;
+      if (!raw || seen.has(raw) || !isLocateMatchVisible(raw, ctx)) return;
       seen.add(raw);
       candidates.push({ node: raw, ctx });
     };
@@ -1258,7 +1635,7 @@ function(inputArg) {
           : root.node.querySelectorAll("*");
         const nodes = [root.node, ...Array.from(scoped)];
         for (const node of nodes) {
-          if (!(node instanceof Element) || !isDisplayed(node, root.ctx)) continue;
+          if (!(node instanceof Element) || !isLocateMatchVisible(node, root.ctx)) continue;
           if (!ownText(node).includes(needle)) continue;
           const value = ownTextShown(node);
           if (!value.includes(needle)) continue;
@@ -1289,8 +1666,10 @@ function(inputArg) {
         const distinctTies = innermostEntries(tieClickables);
         if (distinctTies.length > 1) return { error: describeAmbiguous(distinctTies) };
       }
-      const clickable = closestClickable(textBest.node, textBest.ctx);
-      if (clickable) return { node: clickable, ctx: textBest.ctx };
+      if (!visibilityOnly) {
+        const clickable = closestClickable(textBest.node, textBest.ctx);
+        if (clickable) return { node: clickable, ctx: textBest.ctx };
+      }
     }
     if (includesBest && !textBest) {
       // No shown text in the control carries the needle: it matched on text
@@ -1300,7 +1679,7 @@ function(inputArg) {
       // it is shown instead.
       if (declaredText(includesBest.entry.node).includes(needle)) return includesBest.entry;
       textBest = smallestShownText(wholePage());
-      if (textBest) {
+      if (textBest && !visibilityOnly) {
         const clickable = closestClickable(textBest.node, textBest.ctx);
         if (clickable) return { node: clickable, ctx: textBest.ctx };
       }
@@ -1347,7 +1726,11 @@ function(inputArg) {
     scrolledIntoView = true;
     clearLayoutCaches();
   }
-  if (target && !isDisplayed(target, targetContext)) target = null;
+  let postScrollHiddenReason = null;
+  if (target && !isLocateMatchVisible(target, targetContext)) {
+    postScrollHiddenReason = describeHiddenReason(target, targetContext);
+    target = null;
+  }
   // Capture the private pre-action input digest BEFORE focus/clear mutates the
   // element, so fill and clear compare the true before-action value against
   // the post-action value. Never placed on snapshot (disk/agent-visible).
@@ -1355,7 +1738,6 @@ function(inputArg) {
     ? privateInputStateFor(resolveEditableNode(target) || deepActiveElement(), inputProbeSalt)
     : undefined;
   const preDescribedTarget = target ? describe(target, 0, targetContext) : null;
-  const expectedTarget = input.expectedTarget && typeof input.expectedTarget === "object" ? input.expectedTarget : null;
   if (preDescribedTarget && expectedTarget) {
     if (expectedTarget.url && snapshot.url && expectedTarget.url !== snapshot.url) {
       return { snapshot, target: preDescribedTarget, error: "The observed page URL changed since this handle was captured. Observe again before acting." };
@@ -1369,18 +1751,14 @@ function(inputArg) {
     ) {
       return { snapshot, target: preDescribedTarget, error: "The observed document reloaded since this handle was captured. Observe again before acting." };
     }
-    const normStr = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
-    const baseKeys = ["tagName", "role", "testId", "href", "label", "text"];
-    const changed = baseKeys.some((key) => normStr(expectedTarget[key]) !== normStr(preDescribedTarget[key]))
-      || JSON.stringify(expectedTarget.framePath || []) !== JSON.stringify(preDescribedTarget.framePath || [])
-      || JSON.stringify(expectedTarget.shadowPath || []) !== JSON.stringify(preDescribedTarget.shadowPath || []);
-    if (changed) {
+    if (!sameControl(preDescribedTarget)) {
       return { snapshot, target: preDescribedTarget, error: "The observed control changed. Observe again before acting." };
     }
     if (normStr(expectedTarget.context) !== normStr(preDescribedTarget.context)) {
       return { snapshot, target: preDescribedTarget, error: "The observed control's row or container context changed (recycled or reordered item). Observe again before acting." };
     }
   }
+  let deleteSelection = false;
   if (target && shouldFocus) {
     const editableNode = resolveEditableNode(target);
     const editable = Boolean(editableNode);
@@ -1397,13 +1775,25 @@ function(inputArg) {
       } catch {}
     }
     if (shouldClear) {
-      if ("value" in target) {
-        target.value = "";
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
-        target.dispatchEvent(new Event("change", { bubbles: true }));
-      } else if (isContentEditableNode(target)) {
-        target.textContent = "";
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      const view = target.ownerDocument.defaultView;
+      if (isContentEditableNode(target)) {
+        const editor = editableNode;
+        editor.focus({ preventScroll: true });
+        if (deepActiveElement() !== editor) return { snapshot, target: null, error: "The editor lost focus before clearing." };
+        const selection = view.getSelection();
+        selection.selectAllChildren(editor);
+        // The browser completes the edit through CDP, so the editor owns
+        // beforeinput, undo and its model. Other collector users edit here.
+        if (input.cdpDelete) deleteSelection = !selection.isCollapsed;
+        else editor.ownerDocument.execCommand("delete");
+      } else {
+        const prototype = target.localName === "textarea" ? view.HTMLTextAreaElement.prototype
+          : target.localName === "select" ? view.HTMLSelectElement.prototype : view.HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, "value").set.call(target, "");
+        target.dispatchEvent(new view.InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
+        if (input.commitClear) target.dispatchEvent(new view.Event("change", { bubbles: true }));
+        // A controlled field can synchronously restore the previous value.
+        if (shouldSelect && target.value && typeof target.select === "function") target.select();
       }
     }
   }
@@ -1419,6 +1809,7 @@ function(inputArg) {
     hasIframes,
     ...(includePageGuard ? { pageGuard: pageGuardValue } : {}),
     target: describedTarget,
+    ...(deleteSelection ? { deleteSelection } : {}),
     ...(shouldClear && preDescribedTarget ? { preClearTarget: preDescribedTarget } : {}),
     // What the locate itself did before any input was sent: it may have
     // focused the target and scrolled it into view. The action-effect check
@@ -1429,8 +1820,11 @@ function(inputArg) {
     // miss it, so a click there cannot be called a hit.
     targetReachable: reachability ? reachability.reachable : undefined,
     targetBlocker: reachability ? reachability.blocker : undefined,
+    targetBlockerFading: reachability ? Boolean(reachability.blockerFading) : undefined,
     ...(inputProbeSalt ? { inputState } : {}),
-    error: locate && !describedTarget ? "No matching element was found." : null
+    error: locate && !describedTarget
+      ? (postScrollHiddenReason ? formatHiddenSummary([postScrollHiddenReason]) : "No matching element was found.")
+      : null
   };
 }
 `;

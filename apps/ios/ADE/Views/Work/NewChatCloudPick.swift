@@ -5,7 +5,7 @@ import SwiftUI
 /// a start asks for, and why Send is off.
 @MainActor
 struct NewChatCloudPick {
-  /// The computer a new lane starts (`CloudComputerSegment` and its line);
+  /// The computer a new lane starts (the Run on sheet's sizes);
   /// nil unless DAEX Cloud is picked and the lane is new.
   let choice: CloudComputerChoice?
   /// What the start runs on, as far as the phone knows.
@@ -35,7 +35,6 @@ struct NewChatCloudPick {
     mac: Binding<Bool>,
     sizeId pickedSizeId: Binding<String>,
     sizePicked: Binding<Bool>,
-    menuOpen: Binding<Bool>,
     cloudStore: AccountCloudStore,
     cloudLaunches: AccountCloudLaunchStore
   ) {
@@ -68,6 +67,8 @@ struct NewChatCloudPick {
     os = onMac ? "mac" : nil
     sizeId = onMac || !isNewLane ? nil : pickedSizeId.wrappedValue
     sizeChoice = onMac || !isNewLane ? nil : (sizePicked.wrappedValue ? "picked" : "default")
+    // The size sits behind the Run on pill, so a new person meets no size
+    // question before the first message: Small until picked.
     choice = isCloud && isNewLane
       ? CloudComputerChoice(
           offer: offer,
@@ -75,7 +76,6 @@ struct NewChatCloudPick {
           mac: mac,
           sizeId: pickedSizeId,
           sizePicked: sizePicked,
-          menuOpen: menuOpen,
           words: CloudBalanceWords(account),
           leftMilli: account?.displayHoursLeftMilli,
           refusal: macRefusal,
@@ -83,60 +83,6 @@ struct NewChatCloudPick {
           loading: account == nil
         )
       : nil
-  }
-}
-
-/// One capsule holding a destination control and, while a new DAEX Cloud
-/// lane is picked, the computer as its right part (a hairline, then
-/// `CloudComputerSegment`). Work's machine pill and the Hub's destination
-/// pill are this one container.
-struct CloudJoinedPill<Leading: View>: View {
-  let computer: CloudComputerChoice?
-  let textSize: CGFloat
-  let pillHeight: CGFloat
-  /// Where the computer part grows from as it joins.
-  var growsFrom: UnitPoint = .leading
-  var computerDisabled = false
-  @ViewBuilder let leading: () -> Leading
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    HStack(spacing: 0) {
-      leading()
-      if let computer {
-        CloudPillDivider(pillHeight: pillHeight)
-          .transition(.opacity)
-        CloudComputerSegment(choice: computer, textSize: textSize, pillHeight: pillHeight)
-          .disabled(computerDisabled)
-          .transition(reduceMotion ? .opacity : .asymmetric(
-            insertion: .scale(scale: 0.6, anchor: growsFrom).combined(with: .opacity),
-            removal: .opacity
-          ))
-      }
-    }
-    .background {
-      Capsule(style: .continuous)
-        .fill(ADEKit.surface)
-        .overlay(Capsule(style: .continuous).strokeBorder(ADEKit.edge, lineWidth: 0.75))
-        .frame(height: pillHeight)
-    }
-    .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(.snappy(duration: 0.32, extraBounce: 0.04)), value: computer != nil)
-  }
-}
-
-extension View {
-  /// The New computer sheet (`CloudComputerMenuSheet`), held by the screen
-  /// that owns the pick: the pill's segment is drawn again on an iPhone Duo
-  /// unfold, and a sheet it held would close with it.
-  func cloudComputerMenuSheet(isPresented: Binding<Bool>, choice: CloudComputerChoice?) -> some View {
-    sheet(isPresented: isPresented) {
-      if let choice {
-        CloudComputerMenuSheet(choice: choice)
-          .presentationDetents([.medium, .large])
-          .presentationDragIndicator(.visible)
-      }
-    }
   }
 }
 
@@ -203,8 +149,9 @@ extension NewChatCloudPick {
     cloudLaunches: AccountCloudLaunchStore,
     into ask: Binding<WorkCloudFreeModelsAsk?>
   ) async -> FreeModelsAnswer {
+    let trackingOff = CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized
     guard workAdeFreeModel(modelId: modelId) != nil, let free = cloudStore.account?.freeModels,
-          free.available, free.locked == nil, !free.granted else { return .send }
+          free.available, free.locked == nil, (!free.granted || trackingOff) else { return .send }
     switch await workAskCloudFreeModels(modelId: modelId, modelName: modelName, into: ask) {
     case CloudSponsoredState.granted?:
       return .send

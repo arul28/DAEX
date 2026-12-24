@@ -6,6 +6,7 @@ import type {
   AndroidEmulatorEvent,
   AndroidEmulatorHostServiceApi,
   AndroidEmulatorStatus,
+  AndroidKnownStatus,
   AndroidLaneDevice,
   AndroidLaneDeviceStatus,
   AndroidRunningEmulator,
@@ -15,12 +16,13 @@ import type {
 } from "../../../shared/types/androidEmulator";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { cloudAndroidNeedsVmMessage, cloudShapeForResources } from "../../../shared/adeCloud";
-import { listAndroidAvds, readAdeAvdLaneId, readAndroidAvd, sameAvdName } from "./androidAvds";
+import { listAndroidAvds, loadAndroidAvd, readAdeAvdLaneId, readAndroidAvd, sameAvdName } from "./androidAvds";
 import { createAndroidInspect } from "./androidInspect";
 import { createAndroidLaneMaintenance, readUseOnDevice } from "./androidLaneMaintenance";
 import { AndroidEmulatorFailure, requireLaneId } from "./androidEmulatorErrors";
 import {
   androidDiscoveryDirs,
+  loadAndroidDiscoveryFiles,
   readAndroidBootCompleted,
   readAndroidDiscoveryFiles,
   type AndroidDiscoveredEmulator,
@@ -60,6 +62,7 @@ import {
   type ReadyAndroidSdk,
 } from "./androidSdk";
 import { createAndroidPosture } from "./androidPosture";
+import { createAndroidLiveInput } from "./androidLiveInput";
 import { createAndroidStoreShots } from "./androidStoreShots";
 import { createAndroidWindows } from "./androidWindows";
 import { createAndroidComposePreviews } from "./androidComposePreviews";
@@ -246,6 +249,10 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     lastSdkKey = key;
     return sdk;
   };
+  const locateAdb = async (): Promise<string | null> => {
+    const located = await locateAndroidSdk({ settingPath: readSdkSettingPath(), env, platform, home });
+    return located ? androidSdkPaths(located.root, platform).adb : null;
+  };
 
   /** The SDK with adb and the emulator, or the refusal that says what is missing. */
   const requireSdk = async (needs: { emulator: boolean }): Promise<ReadyAndroidSdk> => {
@@ -304,20 +311,22 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   const runningFor = (avdName: string): AndroidDiscoveredEmulator | null =>
     discovered().find((emulator) => sameAvdName(emulator.avdName, avdName)) ?? null;
+  const runningNow = async (avdName: string): Promise<AndroidDiscoveredEmulator | null> =>
+    (await loadAndroidDiscoveryFiles(discoveryDirs)).find((emulator) => sameAvdName(emulator.avdName, avdName)) ?? null;
 
   /* ---------- lane status ---------- */
 
   const laneStatus = createAndroidLaneStatus({
     laneDevices: deps.laneDevices,
-    platform,
     peekLane: (laneId) => lanes.get(laneId),
-    readSdk: () => readSdk(),
-    runningFor,
+    avdHome: androidAvdHome(env, home),
+    locateAdb,
+    runningNow,
     asRunning,
     crashWatch,
     laneStatusFields: (avdName, startedByAde) => use.laneStatusFields(avdName, startedByAde),
     poweredOffRecord: (laneId) => maintenance.poweredOffRecord(laneId),
-    extraStatuses: (laneId, sdk) => extras.statuses(laneId, sdk),
+    extraStatuses: (laneId) => extras.statuses(laneId),
   });
 
   /** P1 look: `ade android render`, drawn by a desktop window (`androidRender.ts`). */
@@ -399,6 +408,8 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     slots,
     emit,
     runningFor,
+    runningNow,
+    locateAdb,
     asRunning,
     bootedNow,
     requireSdk,
@@ -502,7 +513,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   /* ---------- P3 fold: the hinge of a foldable (`androidPosture.ts`) ---------- */
 
-  const posture = createAndroidPosture({
+  const laneAvd = (laneId: string): string | null => deps.laneDevices.get(laneId)?.avdName ?? null;
+  const { followHinge, ...posture } = createAndroidPosture({
+    laneAvd,
     requireBooted,
     onScreenChanged: (laneId) => {
       agent.invalidateUi(laneId);
@@ -513,8 +526,39 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       emit({ type: "android.device.posture", laneId, posture: next });
     },
     captureAnalytics: deps.captureAnalytics,
+    onFollowFailed: (laneId, error) => logger?.warn("android.live_hinge_failed", { laneId, error: getErrorMessage(error) }),
     signal: lifetime.signal,
     now: () => now().getTime(),
+  });
+
+  /* ---------- live input on a viewer's stream socket (`androidLiveInput.ts`) ---------- */
+
+  const liveInput = createAndroidLiveInput({
+    streams,
+    laneAvd,
+    laneOf: (avdName) => deps.laneDevices.holder(avdName),
+    liveStreamSerial,
+    servesAvd: (serial, avdName) => runningFor(avdName)?.serial === serial,
+    leaseOwner: agent.leaseOwner,
+    followHinge,
+    onTouched: (laneId) => agent.invalidateUi(laneId),
+    onGesture: (laneId, { frame, from, to, dragged, startedAtMs }) => {
+      const serial = agent.isRecording(laneId) ? liveStreamSerial(laneId) : null;
+      const screen = serial ? streams.screenSize(serial) : null;
+      // A gesture that ended in a fold was made on another screen.
+      if (!screen || (screen.width > screen.height) !== (frame.width > frame.height)) return;
+      const at = (point: { x: number; y: number }) => ({ x: point.x * screen.width, y: point.y * screen.height });
+      agent.autoRecord.note({
+        laneId,
+        chatSessionId: null,
+        source: "user",
+        atMs: startedAtMs,
+        ...at(from),
+        ...(dragged
+          ? { kind: "drag" as const, to: at(to), seconds: (Date.now() - startedAtMs) / 1000 }
+          : { kind: "tap" as const }),
+      });
+    },
   });
 
   /* ---------- parity: Play Store screenshots and window layout (`androidStoreShots.ts`, `androidWindows.ts`) ---------- */
@@ -693,10 +737,6 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   /** Running emulators the project's state files (the lanes' and the extras') list as ADE's. */
   const startedHere = () => discovered().filter((emulator) => registry.owns(emulator) || extraRegistry.owns(emulator));
-  const locateAdb = () => {
-    const located = locateAndroidSdk({ settingPath: readSdkSettingPath(), env, platform, home });
-    return located ? androidSdkPaths(located.root, platform).adb : null;
-  };
   const use = createAndroidEmulatorUse({
     lifecycle,
     laneDevices: deps.laneDevices,
@@ -722,7 +762,10 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       return emulator && ownsEmulator(emulator) ? emulator : null;
     },
     startedHere,
-    describe: (avdName) => ({ adbPath: locateAdb(), guestRamMb: readAndroidAvd(androidAvdHome(env, home), avdName)?.ramMb ?? null }),
+    describe: async (avdName) => ({
+      adbPath: await locateAdb(),
+      guestRamMb: (await loadAndroidAvd(androidAvdHome(env, home), avdName))?.ramMb ?? null,
+    }),
     serialize,
     stopIdleLocked: rows.stopIdleLocked,
     stopIdleExtra: (laneId, extra, idleMinutes, check) => extras.stopIdle(laneId, extra, idleMinutes, check),
@@ -839,6 +882,16 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
     return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? `raw:${hash}` : null;
   };
+
+  function getStatus(args: { laneId?: string | null; known: true }): Promise<AndroidKnownStatus>;
+  function getStatus(args?: { laneId?: string | null }): Promise<AndroidEmulatorStatus>;
+  async function getStatus(args?: { laneId?: string | null; known?: boolean }): Promise<AndroidEmulatorStatus | AndroidKnownStatus> {
+    const laneId = args?.laneId?.trim() || null;
+    const lane = laneId ? await laneStatus(laneId) : null;
+    if (args?.known === true) return { platformSupported, unsupportedReason, lane };
+    const sdk = await readSdk();
+    return { platformSupported, unsupportedReason, sdk, lane, capabilities: await agent.capabilities(sdk) };
+  }
 
   const service: AndroidEmulatorService = {
     async inputFrameHash(laneId) {
@@ -970,7 +1023,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       }
       return makeResult(false, "adb", stableSince, samples, null, lastHash);
     },
-    streamRelaySource: laneStreams.relaySource,
+    streamRelaySource: { ...laneStreams.relaySource, ...liveInput.relay },
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,
     deviceLeaseHoldingChats: agent.leaseHoldingChats,
 
@@ -1002,18 +1055,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     installSystemImage: systemImages.installSystemImage,
     removeSystemImage: systemImages.removeSystemImage,
 
-    async getStatus(args) {
-      const sdk = await readSdk();
-      const laneId = args?.laneId?.trim() || null;
-      const status: AndroidEmulatorStatus = {
-        platformSupported,
-        unsupportedReason,
-        sdk,
-        lane: laneId ? await laneStatus(laneId, sdk) : null,
-        capabilities: await agent.capabilities(sdk),
-      };
-      return status;
-    },
+    getStatus,
 
     ...inventory.api,
 
@@ -1034,7 +1076,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
         // ADE never stops an emulator it did not start, so it has nothing to
         // pin; without a lifecycle nothing stops it either. The status says so
         // (`keepRunning: null`).
-        if (ownsEmulator(emulator)) use.setKeepRunning(laneId, device.avdName, args.keepRunning);
+        if (ownsEmulator(emulator)) await use.setKeepRunning(laneId, device.avdName, args.keepRunning);
         return emitDeviceState(laneId);
       });
     },
@@ -1156,6 +1198,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       renders.dispose();
       setup.dispose();
       crashWatch.dispose();
+      liveInput.dispose();
       // Recordings end (and are filed) while their stream still runs.
       await agent.dispose().catch((error: unknown) => {
         logger?.warn("android.agent_dispose_failed", { error: getErrorMessage(error) });

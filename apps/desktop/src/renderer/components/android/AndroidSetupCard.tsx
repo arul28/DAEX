@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Minus, PencilSimple, X } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AndroidSdkSetupPart, AndroidSdkSetupPlan, AndroidSdkStatus } from "../../../shared/types/androidEmulator";
@@ -175,6 +175,17 @@ export function AndroidSetupCard({
   const { plan, install } = setup;
   const [reviewing, setReviewing] = useState(false);
   const running = install.state === "running";
+  // Web polls the installer without receiving a lane event. Refresh the
+  // owning pane once when a running job completes, including after a remount.
+  const runningJob = useRef<string | null>(null);
+  useEffect(() => {
+    if (install.state === "running") {
+      runningJob.current = install.jobId;
+    } else if (install.state === "done" && runningJob.current === install.jobId) {
+      runningJob.current = null;
+      onRefresh();
+    }
+  }, [install, onRefresh]);
   const parts = plan?.parts ?? [];
   const required = parts.filter((part) => !part.optional);
   const cli = parts.find((part) => part.id === "android-cli") ?? null;

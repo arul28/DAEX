@@ -1,9 +1,10 @@
+import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar } from "./unverifiedBackstop";
 import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import type { CloudFreeModelsUsage } from "./contract";
 import { utcDay } from "./plans";
 import type { CloudSettings } from "./settings";
-import { planIdOf, reportCloudFailure, type AccountRow } from "./store";
+import { isCompAccount, planIdOf, reportCloudFailure, type AccountRow } from "./store";
 import { tokenCount } from "./freeModelsStream";
 
 /**
@@ -48,7 +49,7 @@ export async function readFreeModelsBar(env: GravityEnv, userId: string, setting
     select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
       + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
   `).bind(day, userId, now - HOLD_STALE_MS).first<{ used: number }>();
-  return { day, usedMicros: row?.used ?? 0, limitMicros: barLimitMicros(settings) };
+  return { day, usedMicros: row?.used ?? 0, limitMicros: await tightenedBar(env, userId, now) ? 500_000 : barLimitMicros(settings) };
 }
 
 export const barEmpty = (bar: FreeModelsBar): boolean => bar.usedMicros >= bar.limitMicros;
@@ -68,6 +69,7 @@ export function usageOfBar(bar: FreeModelsBar): CloudFreeModelsUsage {
  */
 export async function holdAllowance(env: GravityEnv, userId: string, cost: { usual: number; most: number }, limitMicros: number, now: number): Promise<AllowanceHold | null> {
   const day = utcDay(now);
+  if (await tightenedBar(env, userId, now)) limitMicros = Math.min(limitMicros, 500_000);
   const id = crypto.randomUUID();
   const result = await env.DB.prepare(`
     insert into cloud_free_model_holds (id, day, user_id, micros, created_at)
@@ -128,8 +130,11 @@ export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: st
     spendStatement(env, hold.day, ALL, micros, 0, 1, hold.id),
     modelStatement(env, hold.day, hold.userId, alias, micros, hold.id),
     modelStatement(env, hold.day, ALL, alias, micros, hold.id),
+    ...spendStatements(env, hold.userId, "free_models", micros, now, undefined,
+      { sql: "exists (select 1 from cloud_free_model_holds where id = ? and user_id = ?)", binds: [hold.id, hold.userId] }),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
   ]);
+  if (mine?.meta.changes) await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   noteBarSteps(env, hold.userId, hold.day, mine?.results?.[0], micros, settings, now, waitUntil);
   return all?.results?.[0]?.micros ?? 0;
 }
@@ -171,7 +176,7 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
   if (!crossed.length) return;
   const work = (async () => {
     const [account, top] = await Promise.all([
-      env.DB.prepare("select plan, stripe_status, paid_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan">>(),
+      env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">>(),
       env.DB.prepare(`select kind from cloud_sponsored_days where day = ? and user_id = ? and kind glob '${MODEL_KIND}*' order by count desc limit 1`)
         .bind(day, userId).first<{ kind: string }>(),
     ]);
@@ -187,7 +192,7 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
       ]);
       if (!first?.meta?.changes) continue;
       captureFreeModelsBar(env, waitUntil, userId, {
-        percent, day, plan: account ? planIdOf(account) : undefined, topModel: top?.kind.slice(MODEL_KIND.length),
+        percent, day, plan: account ? planIdOf(account) : undefined, ...(account && isCompAccount(account) ? { comp: true } : {}), topModel: top?.kind.slice(MODEL_KIND.length),
       }, now);
     }
   })().catch((error: unknown) => {

@@ -60,12 +60,37 @@ function base64Of(text: string): string {
 /* ---- Sleep holds ---- */
 
 /** Shell: keeps the computer awake for `reason` (`holdCloudBusy` in cloudKeepAwake.ts); expires by itself. */
-export function cloudHoldCommand(reason: string, ttlMs: number): string {
+export function cloudHoldCommand(reason: "move" | "copy", ttlMs: number): string {
   return `d="$ADE_HOME/cloud/holds"; mkdir -p "$d"; printf '{"reason":"${reason}","until":%s}' "$(( $(date +%s%3N) + ${Math.round(ttlMs)} ))" > "$d/${reason}.json"`;
 }
 
-export function cloudReleaseHoldCommand(reason: string): string {
+export function cloudReleaseHoldCommand(reason: "move" | "copy"): string {
   return `rm -f "$ADE_HOME/cloud/holds/${reason}.json"`;
+}
+
+/* ---- Its DAEX sign-in ---- */
+
+/** Whether its brain is signed in. Only a running brain answers. */
+export const SIGN_IN_STATUS_COMMAND = 'export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade auth status --json 2>/dev/null';
+
+/** Signs out the account that is signed in, when one is. Never fails the command it is part of. */
+const SIGN_OUT_OTHER_ACCOUNT_COMMAND = `if (${SIGN_IN_STATUS_COMMAND}) | grep -Eq '"signedIn": *true'; then (export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade logout >/dev/null 2>&1) || true; fi`;
+
+/**
+ * `SIGN_IN_STATUS_COMMAND`'s output read; the sign-in of another account than `ownerId`, the computer's, is not its
+ * own. Null when no brain answered, one that didn't say whose sign-in it has, or one that can't read its saved sign-in
+ * (`unreadable`). That can pass by itself with the sign-in still good, so it never asks for a new one. When it
+ * stays, DAEX there sets the file aside as it saves any other key, and reads as signed out from then on.
+ */
+export function readSignInAnswer(stdout: string, ownerId: string): "signed_in" | "signed_out" | null {
+  try {
+    const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; userId?: unknown; sessionState?: unknown } | null;
+    if (typeof status?.signedIn !== "boolean") return null;
+    if (status.signedIn) return typeof status.userId !== "string" ? null : status.userId === ownerId ? "signed_in" : "signed_out";
+    return status.sessionState === "unreadable" ? null : "signed_out";
+  } catch {
+    return null;
+  }
 }
 
 /* ---- The agent's work and the chats' saved copy ---- */
@@ -178,13 +203,17 @@ export function readProjectRoots(stdout: string): string[] {
  * route) keeps its agent's conversation in that account's home under
  * `~/.ade/provider-homes`, and without it the agent can't resume its own
  * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation files: Claude's
- * `projects/<cwd slug>/<session id>.jsonl` and the folder of the same name
- * beside it, and Codex's `rollout-*.jsonl` files under `sessions` and
- * `archived_sessions`. Nothing else in those homes (logins, settings) goes.
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
  * The home path is the same on both machines, so the cwd in each file and in
  * Claude's folder name stays correct. The second archive is made in full
  * before the stream starts, so a failure there leaves only the first.
+ * Between the two goes `~/.ade/project-data`: the settings of each project
+ * that fit one computer only (`projectHome.ts`). The records of the databases
+ * beside them (`project_*.json`) name files of the old computer and stay.
  */
 export function serveHomeCommand(port: number): string {
   const script = `
@@ -214,30 +243,58 @@ def tree(root):
     return entries, size
 
 def conversations():
-    """Each agent conversation in ADE's provider homes: (time, bytes, home, paths)."""
+    """Each agent conversation in ADE's provider homes (and managed OpenCode store): (time, bytes, home, paths)."""
     found = []
-    root = os.path.join(HOME, ".ade", "provider-homes")
-    homes = glob.glob(os.path.join(root, "*", "*")) + glob.glob(os.path.join(root, "credential", "*", "*"))
-    for home in homes:
-        if not real_dir(home):
-            continue
-        for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
-            if not real_file(transcript):
+    for ade_dir in (".ade", ".daex"):
+        root = os.path.join(HOME, ade_dir, "provider-homes")
+        homes = glob.glob(os.path.join(root, "*", "*")) + glob.glob(os.path.join(root, "credential", "*", "*"))
+        for home in homes:
+            if not real_dir(home):
                 continue
-            paths, size = [transcript], os.path.getsize(transcript)
-            beside = transcript[:-len(".jsonl")]
-            if real_dir(beside):
-                more, more_size = tree(beside)
-                paths += more
-                size += more_size
-            found.append((os.path.getmtime(transcript), size, home, paths))
-        for folder in ("sessions", "archived_sessions"):
-            for dirpath, dirs, files in os.walk(os.path.join(home, folder)):
-                dirs[:] = [name for name in dirs if real_dir(os.path.join(dirpath, name))]
-                for name in files:
-                    path = os.path.join(dirpath, name)
-                    if name.startswith("rollout-") and (name.endswith(".jsonl") or name.endswith(".jsonl.zst")) and real_file(path):
-                        found.append((os.path.getmtime(path), os.path.getsize(path), home, [path]))
+            for transcript in glob.glob(os.path.join(home, "projects", "*", "*.jsonl")):
+                if not real_file(transcript):
+                    continue
+                paths, size = [transcript], os.path.getsize(transcript)
+                beside = transcript[:-len(".jsonl")]
+                if real_dir(beside):
+                    more, more_size = tree(beside)
+                    paths += more
+                    size += more_size
+                found.append((os.path.getmtime(transcript), size, home, paths))
+            for transcript in glob.glob(os.path.join(home, "projects", "*", "chats", "*.jsonl")):
+                if real_file(transcript):
+                    found.append((os.path.getmtime(transcript), os.path.getsize(transcript), home, [transcript]))
+            for folder in ("sessions", "archived_sessions", os.path.join(".factory", "sessions")):
+                folder_root = os.path.join(home, folder)
+                if not real_dir(folder_root):
+                    continue
+                for dirpath, dirs, files in os.walk(folder_root):
+                    dirs[:] = [name for name in dirs if real_dir(os.path.join(dirpath, name))]
+                    for name in files:
+                        path = os.path.join(dirpath, name)
+                        if (name.endswith(".jsonl") or name.endswith(".jsonl.zst") or name == "state.json") and real_file(path):
+                            found.append((os.path.getmtime(path), os.path.getsize(path), home, [path]))
+            for index_name in ("session_index.jsonl", "workspaces.json"):
+                index_path = os.path.join(home, index_name)
+                if real_file(index_path):
+                    found.append((os.path.getmtime(index_path), os.path.getsize(index_path), home, [index_path]))
+            for state_entry in glob.glob(os.path.join(home, "session-state", "*")):
+                if real_dir(state_entry):
+                    paths, size = tree(state_entry)
+                    found.append((os.path.getmtime(state_entry), size, home, paths))
+                elif state_entry.endswith(".jsonl") and real_file(state_entry):
+                    found.append((os.path.getmtime(state_entry), os.path.getsize(state_entry), home, [state_entry]))
+        opencode_root = os.path.join(HOME, ade_dir, "opencode-runtime", "xdg-v1", "data", "opencode")
+        opencode_db = os.path.join(opencode_root, "opencode.db")
+        if real_file(opencode_db):
+            paths, size = [opencode_db], os.path.getsize(opencode_db)
+            mtime = os.path.getmtime(opencode_db)
+            wal_path = opencode_db + "-wal"
+            if real_file(wal_path):
+                paths.append(wal_path)
+                size += os.path.getsize(wal_path)
+                mtime = max(mtime, os.path.getmtime(wal_path))
+            found.append((mtime, size, opencode_root, paths))
     return found
 
 def pack_history():
@@ -289,8 +346,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "application/gzip")
         self.end_headers()
-        # One gzip stream around both archives, one after the other: the
-        # receiver's tar reads past the first one's end into the second.
+        # One gzip stream around all archives, one after the other: the
+        # receiver's tar reads past the end of each into the next.
         # Level 1: this single thread is the move's bottleneck. On node_modules
         # level 6 packed 23 MB/s, level 1 77 MB/s, for 29% of the size instead
         # of 25% (2026-11-25), so a 7.9 GB home copies in about a third of the time.
@@ -299,11 +356,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = packer.compress(chunk)
             if out:
                 self.wfile.write(out)
-        args = ["tar", "-C", HOME, "-cf", "-"] + ["--exclude=" + e for e in EXCLUDE] + ["."]
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE)
-        for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
-            send(chunk)
-        proc.wait()
+        def send_tar(exclude, paths):
+            proc = subprocess.Popen(["tar", "-C", HOME, "-cf", "-"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE)
+            for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+                send(chunk)
+            proc.wait()
+        send_tar(EXCLUDE, ["."])
+        for data in ("./.ade/project-data", "./.daex/project-data"):
+            if real_dir(os.path.join(HOME, data)):
+                send_tar([data + "/project_*", data + "/.lock*"], [data])
         if history:
             try:
                 with gzip.open(history, "rb") as handle:
@@ -357,8 +418,8 @@ export function moveArchiveUrl(signedUrl: string): string {
  * Pulls the old machine's home folder into this one, in the background (a big
  * home outlasts one exec call); the exit code lands in a file. The signed URL
  * goes through a file so no shell ever re-quotes it. `--ignore-zeros` reads
- * on past the end of the first archive into the agent history after it
- * (`serveHomeCommand`).
+ * on past the end of the first archive into the settings and the agent
+ * history after it (`serveHomeCommand`).
  */
 export function receiveHomeCommand(url: string): string {
   return [
@@ -401,18 +462,24 @@ export function moveCopyStateOf(stdout: string): MoveCopyState {
 /** The pull's last words, for a failure's sentence. */
 export const MOVE_LOG_TAIL_COMMAND = "tail -n 3 /tmp/ade-move.log";
 
+/** The projects a move brought to this computer, one path a line, in `$ADE_HOME/project-data` (`projectHome.ts` reads it). */
+export const MOVED_PROJECTS_FILE = "moved-projects.txt";
+
 /**
  * Registers each moved project with the new computer's ADE. Each project's
  * database still names the old machine as its sync host; the marker hands
  * that role to this machine on first open (the same one the copied-home guard
- * leaves; deviceRegistryService.ts). Prints `failed <root>` for each that
- * didn't register.
+ * leaves; deviceRegistryService.ts). The list in DAEX's home says that the
+ * projects were known on the old computer: one that slept through the update
+ * still had their settings in the project folder (`projectHome.ts`). Prints
+ * `failed <root>` for each that didn't register.
  */
-export function registerProjectsCommand(roots: readonly string[]): string {
-  return roots.map((raw) => {
-    const root = raw.replace(/'/g, "");
+export function registerProjectsCommand(raws: readonly string[]): string {
+  const roots = raws.map((raw) => raw.replace(/'/g, ""));
+  const list = `d="$ADE_HOME/project-data"; mkdir -p "$d"; printf '%s\\n' ${roots.map((root) => `'${root}'`).join(" ")} > "$d/${MOVED_PROJECTS_FILE}"`;
+  return [list, ...roots.map((root) => {
     return `mkdir -p '${root}/.ade/secrets' && printf moved > '${root}/.ade/secrets/sync-host-copied'; ade projects add '${root}' >/dev/null 2>&1 || echo "failed ${root}"`;
-  }).join("; ");
+  })].join("; ");
 }
 
 /**
@@ -597,6 +664,7 @@ export const LANE_NOT_ON_COMPUTER_MESSAGE = "This lane isn't on the computer (it
 const COPY_DROPPED_METADATA: ReadonlySet<string> = new Set([
   CLOUD_MACHINE_KEY_METADATA,
   CLOUD_FORMER_MACHINE_KEYS_METADATA,
+  "ade_kept_lane_machine_key",
   "ade_made_by_chat",
   "ade_made_by_agent",
   "ade_request_id",
@@ -624,17 +692,26 @@ export function copiedComputerMetadata(source: Record<string, string>, extra: Re
  * restarts (the entrypoint loop starts it again), so the new brain reads the
  * file, deletes it, and signs in. pkill's pattern is expanded and the
  * command's own shell holds it unexpanded, so pkill never matches itself.
+ * A lock a killed brain left on the sign-in file goes too: a DAEX from before
+ * 1.2.153 waits for the process number in it for ever, and saves no sign-in.
+ * A save takes no minute, so a younger lock is one in use and stays.
  * Prints `handed`. The command holds the code: never logged, never kept.
+ * `signInOf`: the account of a computer that only signs in again
+ * (`computerSignIn.ts`), so it goes on with its own launch after that. A
+ * sign-in it has by then is another account's, and ends first: a computer on
+ * an older DAEX takes any sign-in for its own and would never ask for one.
  */
-export function handCopyJoinCommand(launchId: string, joinCode: string): string {
-  const file = JSON.stringify({ launchId, join: joinCode });
+export function handCopyJoinCommand(launchId: string, joinCode: string, signInOf?: string): string {
+  const file = JSON.stringify({ launchId, join: joinCode, signInOf });
   return [
     "umask 077",
     'd="$ADE_HOME/cloud"; mkdir -p "$d"',
     `printf %s '${base64Of(file)}' | base64 -d > "$d/launch-join.json.tmp" && chmod 600 "$d/launch-join.json.tmp" && mv -f "$d/launch-join.json.tmp" "$d/launch-join.json" || exit 1`,
     'rm -f "$ADE_HOME/logs/cloud-sign-in.log" "$ADE_HOME/logs/cloud-sign-in.pid" "$ADE_HOME/brain.paused"',
     cloudReleaseHoldCommand("copy"),
+    ...(signInOf ? [SIGN_OUT_OTHER_ACCOUNT_COMMAND] : []),
     'pkill -f "serve --socket $ADE_HOME/sock/ade.sock" || true',
+    'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
   ].join("\n");
 }

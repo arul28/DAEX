@@ -21,7 +21,7 @@ import {
   type SocketJsonRpcClient,
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
-import { isBotId } from "../../desktop/src/shared/types/bots";
+import { readChatLocateScope, unwrapChatLocateAnswer, type ChatLocationScope } from "../../desktop/src/shared/chatLocateAnswer";
 import { parseForeignCallerSessionId } from "../../desktop/src/shared/runtimeClientNames";
 import type { DeeplinkOwnership } from "../../desktop/src/shared/deeplinks";
 import type { DeeplinkOwnershipHint } from "./commands/deeplinks";
@@ -57,11 +57,7 @@ const CACHE_FILE = "chat-machines.json";
 const CACHE_MAX_ENTRIES = 200;
 const CACHE_TTL_MS = 24 * 60 * 60_000;
 
-export type ChatLocationScope =
-  | { kind: "project"; projectId: string; name: string | null; rootPath: string | null }
-  | { kind: "personal" }
-  /** A scout's chat (DAEX Scouts). `botId` is null when the brain that has it could not name the scout. */
-  | { kind: "bots"; botId: string | null };
+export type { ChatLocationScope };
 
 export type ChatLocation = {
   machineKey: string | null;
@@ -79,7 +75,8 @@ export type ChatLocateReport = {
    * Of `offline`, the ADE Cloud computers that are asleep. A lookup never
    * wakes one (a wake uses credits); the person or agent wakes it, then asks again.
    */
-  restingCloud?: Array<{ machine: string; machineKey?: string; instanceId: string }>;
+  /** `free`: a size that uses no credits (Small). */
+  restingCloud?: Array<{ machine: string; machineKey?: string; instanceId: string; free?: boolean }>;
   /** Machines that were asked and did not answer (older ADE, timeout, error). */
   unreachable: Array<{ machine: string; error: string }>;
   /** Why other machines were not asked at all (signed out, no brain). */
@@ -265,19 +262,6 @@ function writeCache(update: (entries: Record<string, CacheEntry>) => void): void
   }
 }
 
-function readScope(value: unknown): ChatLocationScope | null {
-  if (!isRecord(value) || value.found !== true || !isRecord(value.scope)) return null;
-  const scope = value.scope;
-  if (scope.kind === "personal") return { kind: "personal" };
-  if (scope.kind === "bots") {
-    const botId = asString(scope.botId);
-    return { kind: "bots", botId: botId && isBotId(botId) ? botId : null };
-  }
-  const projectId = asString(scope.projectId);
-  if (scope.kind !== "project" || !projectId) return null;
-  return { kind: "project", projectId, name: asString(scope.name), rootPath: asString(scope.rootPath) };
-}
-
 function readDeleted(value: unknown, machineName: string): ChatDeletedInfo | null {
   const deleted = isRecord(value) && isRecord(value.deleted) ? value.deleted : null;
   const deletedAt = deleted ? asString(deleted.deletedAt) : null;
@@ -313,8 +297,8 @@ async function askMachine(client: SocketJsonRpcClient, machineKey: string, name:
     request: { method: "chats.locate", params: { sessionId } },
     timeoutMs: LOCATE_TIMEOUT_MS,
   }), LOCATE_TIMEOUT_MS + 1_000, name);
-  const value = isRecord(answer) && "result" in answer ? answer.result : answer;
-  return { scope: readScope(value), deleted: readDeleted(value, name) };
+  const value = unwrapChatLocateAnswer(answer);
+  return { scope: readChatLocateScope(value), deleted: readDeleted(value, name) };
 }
 
 /**
@@ -338,7 +322,7 @@ export async function locateChatOnAccount(
   try {
     if (settings.includeThisMachine !== false) {
       const answer = await client.request("chats.locate", { sessionId }).catch(() => null);
-      const here = readScope(answer);
+      const here = readChatLocateScope(answer);
       if (here) {
         report.matches.push({ machineKey: null, machineName: "this machine", isThisMachine: true, scope: here });
         return report;
@@ -423,20 +407,20 @@ export async function locateChatOnAccount(
 async function restingCloudComputers(
   client: SocketJsonRpcClient,
   offline: ReadonlyArray<{ key: string; name: string }>,
-): Promise<Array<{ machine: string; machineKey: string; instanceId: string }>> {
+): Promise<Array<{ machine: string; machineKey: string; instanceId: string; free: boolean }>> {
   const answer = await Promise.race([
     client.request("cloud.call", { action: "list", args: {} }).catch(() => null),
     new Promise<null>((resolve) => { setTimeout(() => resolve(null), 8_000).unref?.(); }),
   ]);
   const body = isRecord(answer) && isRecord(answer.result) ? answer.result : answer;
   const machines = isRecord(body) && Array.isArray(body.machines) ? body.machines.filter(isRecord) : [];
-  const resting: Array<{ machine: string; machineKey: string; instanceId: string }> = [];
+  const resting: Array<{ machine: string; machineKey: string; instanceId: string; free: boolean }> = [];
   for (const machine of offline) {
     const box = machines.find((entry) => asString(entry.machineKey) === machine.key);
     const instanceId = box ? asString(box.instanceId) : null;
     const state = box ? asString(box.state) : null;
     // Only a computer that sleeps: one that is starting (an update, a restart) answers soon by itself.
-    if (instanceId && (state === "asleep" || state === "stopped")) resting.push({ machine: machine.name, machineKey: machine.key, instanceId });
+    if (instanceId && (state === "asleep" || state === "stopped")) resting.push({ machine: machine.name, machineKey: machine.key, instanceId, free: box?.hoursRate === 0 });
   }
   return resting;
 }
@@ -446,8 +430,8 @@ async function restingCloudComputers(
  * `--machine` call can reach (that call wakes it). Read from the account's
  * copy: it wakes nothing. Null when none of them saved it or it can't be read.
  */
-export async function restingCloudChatLocation(options: GlobalOptions, report: ChatLocateReport): Promise<ChatLocation | null> {
-  const resting = (report.restingCloud ?? []).filter((entry): entry is { machine: string; machineKey: string; instanceId: string } => Boolean(entry.machineKey));
+export async function restingCloudChatLocation(options: GlobalOptions, report: ChatLocateReport): Promise<(ChatLocation & { free: boolean }) | null> {
+  const resting = (report.restingCloud ?? []).filter((entry): entry is { machine: string; machineKey: string; instanceId: string; free?: boolean } => Boolean(entry.machineKey));
   if (!resting.length) return null;
   let client: SocketJsonRpcClient;
   try {
@@ -468,6 +452,7 @@ export async function restingCloudChatLocation(options: GlobalOptions, report: C
     return {
       machineKey: entry.machineKey,
       machineName: entry.machine,
+      free: entry.free === true,
       isThisMachine: false,
       // A saved chat with no project id is a personal chat on that computer.
       scope: projectId
@@ -479,11 +464,12 @@ export async function restingCloudChatLocation(options: GlobalOptions, report: C
   }
 }
 
-function restingCloudSentence(resting: ReadonlyArray<{ machine: string; instanceId: string }>): string | null {
+function restingCloudSentence(resting: ReadonlyArray<{ machine: string; instanceId: string; free?: boolean }>): string | null {
   if (!resting.length) return null;
   const wakes = resting.map((entry) => `\`daex cloud wake ${entry.instanceId}\` (${entry.machine})`).join(", ");
+  const cost = resting.every((entry) => entry.free) ? "" : resting.length === 1 ? " (a wake uses credits)" : " (a wake can use credits)";
   return `asleep on ${BRAND.CLOUD_NAME}, not asked: ${resting.map((entry) => entry.machine).join(", ")}. `
-    + `If the chat is there, wake its computer with ${wakes} (a wake uses credits), then run this again`;
+    + `If the chat is there, wake its computer with ${wakes}${cost}, then run this again`;
 }
 
 /** What the lookup could not cover, for a "not found" message. */
@@ -618,7 +604,7 @@ export function formatChatLocate(value: unknown): string {
     ? record.restingCloud.filter(isRecord).flatMap((entry) => {
       const machine = asString(entry.machine);
       const instanceId = asString(entry.instanceId);
-      return machine && instanceId ? [{ machine, instanceId }] : [];
+      return machine && instanceId ? [{ machine, instanceId, free: entry.free === true }] : [];
     })
     : [];
   const plainOffline = Array.isArray(record.offline)

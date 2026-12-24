@@ -1,0 +1,45 @@
+---
+title: "v1.2.148"
+description: "Release notes for DAEX v1.2.148, December 18, 2026"
+---
+
+DAEX 1.2.148 adds DAEX Voice powered by Gemini Live 1, lets you download and copy files across computers and from your iPhone, streamlines onboarding with 1-step GitHub sign-in, and hardens database upgrades, draft isolation, and fast-layer updates.
+
+## New
+
+- Talk to your workspace with DAEX Voice on Gemini Live 1, including live workspace lookups, delegated CLI actions, mid-call thread syncing, and redesigned Voice settings (#3502, #3526).
+- Download project files, copy files between computers, export files on iPhone, and route cross-machine file links right to the owning copy (#3507).
+- Launch DAEX Cloud environments from terminal CLI sessions and DAEX MCP with native approval cards (#3512).
+- Sign in faster with 1-step GitHub onboarding and streamlined first-run setup (#3531).
+- Plan cards now show what is always free first, followed by what credits buy, and ad promo codes apply bonus DAEX Cloud credits (#3486, #3487).
+- Signed fast-layer updates are now on by default for the Beta track while stable stays gated (#3515).
+
+## Improved
+
+- Apple app previews keep agent screenshots out of your project, drop the unknown-Xcode note, and preview on a free iPhone (#3529).
+- Simulator recovery retries detritus errors, adds a local test project flag, cleans up find state, and persists ultrawide OCR and look settings (#3522).
+- Switching a child chat's CTO reporting updates immediately without an extra confirmation card (#3530).
+- DAEX CLI protects delete previews, PR writes, and cross-lane proof captures (#3523).
+- Cloud launch attachments stay local until needed and the corner slide-out is flattened (#3501).
+- Intel Mac packaging reclaims Mach-O header slack and stages standalone runtimes atomically (#3517).
+
+## Fixed
+
+- Automatic database schema fingerprinting ensures upgrades always run migrations instead of skipping them on warm open (#3516).
+- Unsent prompt restores and warm project panels stay strictly scoped to their own project, real first-load database errors display with a retry button instead of waiting indefinitely, and local search and iOS caches auto-hash their schemas (#3518).
+- Shell-superseded and below-floor fast layers retire cleanly on boot without repeated fallback warnings (#3536).
+- Prevented leaked agent, browser, server, and device processes when closing sessions or switching lanes (#3510).
+- Chat links open the right chat from any connected computer inside DAEX (#3508).
+- Preserved settled parent chats and hydrated off-page targets in the Work sidebar (#3488).
+- Resolved owner feedback by report and pinned foreign chats to their owning machine (#3528).
+
+## Windows
+
+- WSL project discovery, Settings sign-in terminals, and update feed checks handle expected offline and path conditions cleanly (#3524).
+
+## iOS
+
+- Export and download project files directly from your iPhone (#3507).
+- Keep desktop streams connected when folding iPhone Duo and give chat tools more room (#3509).
+- Reduced replay disk writes and UI stalls in the Hub and chat (#3520).
+- Streamlined 1-step GitHub sign-in and App Tracking Transparency recovery on iPhone (#3531).

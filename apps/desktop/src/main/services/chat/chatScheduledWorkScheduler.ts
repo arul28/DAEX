@@ -5,6 +5,7 @@ import {
   UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
 } from "../../../shared/chatAutoResume";
 import { BRAND } from "../../../shared/brand";
+import { MADE_ELSEWHERE_OUTCOME_SUMMARY, type TimersStartedHere } from "./timersStartedHere";
 
 export { nextChatScheduledCronFireAt };
 
@@ -225,6 +226,8 @@ export type ChatScheduledWorkRecord = {
   lastCheckedAt?: number;
   /** Checks that saw nothing new, so no turn ran (0 tokens), since the row was made. */
   quietChecks?: number;
+  /** Made on another computer: it waits here for Resume (`startedHere`). Only on the copies handed out, never stored. */
+  madeElsewhere?: true;
 };
 
 /** One run of a row's check. */
@@ -345,6 +348,11 @@ export type ChatScheduledWorkSchedulerOptions = {
    * delivered the same wake. Returns false when another process holds it.
    */
   claimFire?(schedule: ChatScheduledWorkRecord): boolean;
+  /**
+   * Which rows were set or resumed on this computer; the others wait here for
+   * Resume. Absent for chats of no project: nothing brings those along.
+   */
+  startedHere?: TimersStartedHere;
   /** Gives up a claim whose delivery is being retried at a later boundary. */
   releaseFire?(schedule: ChatScheduledWorkRecord): void;
   /**
@@ -395,7 +403,8 @@ export type ChatScheduledWorkSchedulerOptions = {
 export type ChatScheduledWorkScheduler = {
   start(): Promise<void>;
   dispose(): void;
-  upsert(schedule: ChatScheduledWorkUpsert): Promise<ChatScheduledWorkRecord>;
+  /** `fromSnapshot`: the provider only lists the row again, so one that waits for Resume goes on waiting. */
+  upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean }): Promise<ChatScheduledWorkRecord>;
   cancel(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Settles a one-shot the provider already delivered on its own (it left the
@@ -408,7 +417,8 @@ export type ChatScheduledWorkScheduler = {
    * paused ADE row so a person or reply can resume it later.
    */
   markNativeProviderStopped(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
-  setSchedulePaused(scheduleId: string, paused: boolean): Promise<ChatScheduledWorkRecord | null>;
+  /** `resumeHere`: someone resumed this very row, so it also runs when it was made on another computer. */
+  setSchedulePaused(scheduleId: string, paused: boolean, options?: { resumeHere?: boolean }): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Deliver one row now, out of turn, through `fire`. A cron keeps its next
    * occurrence; a one-shot is spent the way a timer fire spends it. Refused
@@ -427,6 +437,10 @@ export type ChatScheduledWorkScheduler = {
   rearmAfterFreeze(): void;
   list(sessionId?: string): ChatScheduledWorkRecord[];
   isSessionPaused(sessionId: string): boolean;
+  /** Rows of this chat that were made on another computer and wait here for Resume. */
+  waitingForResume(sessionId: string): ChatScheduledWorkRecord[];
+  /** Those of `waitingForResume` that the chat's agent was not told of yet. They count as told from now on. */
+  takeUntoldWaiting(sessionId: string): ChatScheduledWorkRecord[];
   /**
    * `globallyPaused` is the caller's read of the global pause, for a caller that
    * reads many sessions in one pass; it defaults to asking `isGlobalPaused` now.
@@ -602,10 +616,6 @@ function nextCronOccurrence(schedule: ChatScheduledWorkRecord, after: number): n
   return schedule.cron ? nextChatScheduledCronFireAt(schedule.cron, after, schedule.timeZone) ?? undefined : undefined;
 }
 
-function cloneSchedule(schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord {
-  return { ...schedule };
-}
-
 function isDeferred(answer: boolean | { reason: string } | undefined): boolean {
   return answer === true || (typeof answer === "object" && answer !== null);
 }
@@ -617,6 +627,8 @@ export function createChatScheduledWorkScheduler(
   const timers = options.timers ?? defaultTimers;
   const schedules = new Map<string, ChatScheduledWorkRecord>();
   const pausedSessionIds = new Set<string>();
+  /** Rows made on another computer. In memory only: the same project can be open there, and it runs there. */
+  const waitingIds = new Set<string>();
   const unattendedLedgers = new Map<string, ChatScheduledWorkUnattendedLedger>();
   const timerHandles = new Map<string, unknown>();
   // A chat taking a scheduled wake, by when it started. Once the send returns,
@@ -638,11 +650,24 @@ export function createChatScheduledWorkScheduler(
   let startPromise: Promise<void> | null = null;
   let persistenceTail = Promise.resolve();
 
+  const cloneSchedule = (schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord => (
+    waitingIds.has(schedule.id) && !isTerminal(schedule)
+      ? { ...schedule, madeElsewhere: true, outcomeSummary: MADE_ELSEWHERE_OUTCOME_SUMMARY }
+      : { ...schedule }
+  );
+
+  /** As stored: without the wait for Resume, which is this computer's own. */
+  const storedSchedule = (schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord => (
+    schedule.status === "paused" && waitingIds.has(schedule.id) && !isPausedForEveryone(schedule)
+      ? { ...schedule, status: "scheduled" }
+      : { ...schedule }
+  );
+
   const stateSnapshot = (): ChatScheduledWorkState => ({
     version: 1,
     schedules: [...schedules.values()]
       .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
-      .map(cloneSchedule),
+      .map(storedSchedule),
     pausedSessionIds: [...pausedSessionIds].sort(),
     ...(unattendedLedgers.size > 0
       ? {
@@ -679,9 +704,29 @@ export function createChatScheduledWorkScheduler(
     timers.clearTimeout(handle);
   };
 
-  const isEffectivelyPaused = (schedule: ChatScheduledWorkRecord): boolean => (
+  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord): boolean => (
     schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || options.isGlobalPaused()
   );
+
+  const isEffectivelyPaused = (schedule: ChatScheduledWorkRecord): boolean => (
+    waitingIds.has(schedule.id) || isPausedForEveryone(schedule)
+  );
+
+  /** This row runs here from now on, also after a restart. */
+  const startHere = (schedule: ChatScheduledWorkRecord): void => {
+    options.startedHere?.note(schedule);
+    if (!waitingIds.delete(schedule.id)) return;
+    // It picks up at its next occurrence, not with a run for the time it waited.
+    if (schedule.kind === "cron" && (schedule.fireAt == null || schedule.fireAt <= now())) {
+      schedule.fireAt = nextCronOccurrence(schedule, now());
+    }
+  };
+
+  const waitingForResume = (sessionId: string): ChatScheduledWorkRecord[] =>
+    [...waitingIds].flatMap((id) => {
+      const schedule = schedules.get(id);
+      return schedule && schedule.sessionId === sessionId && !isTerminal(schedule) ? [cloneSchedule(schedule)] : [];
+    });
 
   const isTerminal = (schedule: ChatScheduledWorkRecord): boolean =>
     schedule.status === "done" || schedule.status === "cancelled";
@@ -1378,7 +1423,8 @@ export function createChatScheduledWorkScheduler(
       const nextStatus = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       if (nextStatus !== schedule.status) {
         schedule.status = nextStatus;
-        await persist();
+        // The wait for Resume is not stored, so it needs no write (`storedSchedule`).
+        if (nextStatus === "scheduled" || isPausedForEveryone(schedule)) await persist();
         await emitTransition(schedule, nextStatus);
       }
     }
@@ -1435,6 +1481,9 @@ export function createChatScheduledWorkScheduler(
         unattendedLedgers.set(sessionId, ledger);
       }
       migrated = pruneTerminalHistory() || migrated;
+      waitingIds.clear();
+      const pending = [...schedules.values()].filter((schedule) => !isTerminal(schedule));
+      for (const schedule of options.startedHere?.withoutNote(pending) ?? []) waitingIds.add(schedule.id);
       started = true;
       for (const schedule of schedules.values()) await reconcileSchedule(schedule);
       if (migrated) await persist();
@@ -1467,7 +1516,7 @@ export function createChatScheduledWorkScheduler(
       for (const scheduleId of [...timerHandles.keys()]) clearTimer(scheduleId);
     },
 
-    async upsert(input): Promise<ChatScheduledWorkRecord> {
+    async upsert(input, upsertOptions): Promise<ChatScheduledWorkRecord> {
       await start();
       const existing = schedules.get(input.id);
       const schedule: ChatScheduledWorkRecord = {
@@ -1478,6 +1527,8 @@ export function createChatScheduledWorkScheduler(
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
       };
+      delete schedule.madeElsewhere;
+      if (!isTerminal(schedule) && !(upsertOptions?.fromSnapshot && waitingIds.has(schedule.id))) startHere(schedule);
       // Re-registered unpaused: the scheduler's own pause no longer describes it.
       if (!schedule.pausedFlag) delete schedule.autoPauseReason;
       if (schedule.kind === "cron" && schedule.fireAt == null && schedule.cron) {
@@ -1497,7 +1548,14 @@ export function createChatScheduledWorkScheduler(
         schedule.terminalAt = now();
       }
       schedules.set(schedule.id, schedule);
-      await persist();
+      try {
+        await persist();
+      } catch (error) {
+        // A retry looks up the same durable id. Never let a failed insert
+        // look like an already armed routine, or undo a newer upsert.
+        if (!existing && schedules.get(schedule.id) === schedule) schedules.delete(schedule.id);
+        throw error;
+      }
       await emitTransition(schedule, schedule.status);
       arm(schedule);
       return cloneSchedule(schedule);
@@ -1541,7 +1599,7 @@ export function createChatScheduledWorkScheduler(
       return cloneSchedule(schedule);
     },
 
-    async setSchedulePaused(scheduleId, paused): Promise<ChatScheduledWorkRecord | null> {
+    async setSchedulePaused(scheduleId, paused, pauseOptions): Promise<ChatScheduledWorkRecord | null> {
       await start();
       const schedule = schedules.get(scheduleId);
       if (!schedule || isTerminal(schedule)) return schedule ? cloneSchedule(schedule) : null;
@@ -1551,6 +1609,7 @@ export function createChatScheduledWorkScheduler(
       // resume starts the chat's unattended streak over.
       delete schedule.autoPauseReason;
       if (!paused) clearUnattendedFires(schedule.sessionId);
+      if (!paused && pauseOptions?.resumeHere) startHere(schedule);
       if (schedule.status === "scheduled" || schedule.status === "paused") {
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       }
@@ -1566,6 +1625,7 @@ export function createChatScheduledWorkScheduler(
       const schedule = schedules.get(scheduleId);
       if (!schedule) return { fired: false, reason: "That scheduled item no longer exists." };
       if (isTerminal(schedule)) return { fired: false, reason: "That scheduled item has already finished." };
+      if (waitingIds.has(scheduleId) && !byPerson) return { fired: false, reason: MADE_ELSEWHERE_OUTCOME_SUMMARY };
       if (inFlight.has(scheduleId) || schedule.status === "fired") {
         return { fired: false, reason: "It is running right now." };
       }
@@ -1686,7 +1746,10 @@ export function createChatScheduledWorkScheduler(
     async setSessionPaused(sessionId, paused): Promise<void> {
       await start();
       if (paused) pausedSessionIds.add(sessionId);
-      else pausedSessionIds.delete(sessionId);
+      else {
+        pausedSessionIds.delete(sessionId);
+        for (const { id } of waitingForResume(sessionId)) startHere(schedules.get(id)!);
+      }
       await updatePauseStatuses(sessionId);
     },
 
@@ -1712,6 +1775,12 @@ export function createChatScheduledWorkScheduler(
 
     isSessionPaused(sessionId): boolean {
       return pausedSessionIds.has(sessionId);
+    },
+
+    waitingForResume,
+
+    takeUntoldWaiting(sessionId): ChatScheduledWorkRecord[] {
+      return options.startedHere?.tell(waitingForResume(sessionId)) ?? [];
     },
 
     nextWakeAt(sessionId, globallyPaused = options.isGlobalPaused(), skip): number | null {

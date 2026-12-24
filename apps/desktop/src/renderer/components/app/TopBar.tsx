@@ -1,3 +1,4 @@
+import { useStreamerMode, streamerTitle } from "../../lib/streamerMode";
 import React, {
   useCallback,
   useEffect,
@@ -42,6 +43,9 @@ import { remainingCopyOrigins, repoCopyMayRemain, repoKeyForUrl } from "../proje
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { subscribeCopyJobReady } from "../projects/projectCopyJobs";
 import { useProjectCopiesMenu } from "../projects/useProjectCopiesMenu";
+import { clearGithubReturnForm, readGithubReturnForm, type PublishFormDraft } from "../../lib/githubReturnForm";
+import { requestAddProject } from "../../state/addProjectRequest";
+import { hostedPublishTargetFor, type HostedPublishTarget } from "../projects/hostedPublishTarget";
 import type { ProjectIconDialogTarget } from "../projects/ProjectIconDialog";
 import { lastSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
@@ -71,7 +75,8 @@ import {
   useAdeCloudTabsTakeTheirOrigin,
 } from "../../state/adeCloudTabs";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
+import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -79,6 +84,10 @@ import { findMachineProject, remoteProjectBindingKey } from "../../../shared/pro
 import { captureError } from "../../../shared/sentry/capture";
 import { rememberProjectOriginSummaries, rememberPublishedOrigin } from "../lanes/laneMachines";
 import { resetAppZoom, zoomAppIn, zoomAppOut } from "../../lib/appZoom";
+import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
+import { UPSTREAM_SCENE } from "../../scene/sceneLibrary";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { PagePictureContext } from "../../scene/useScene";
 import { consumeAppMenuCommand, installFindKeyBridge } from "../../lib/appMenuCommands";
 import { consumeAppZoomCommand } from "../../lib/appZoomCommands";
 import { cn } from "../ui/cn";
@@ -91,7 +100,7 @@ import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
 } from "./projectSidebar/projectSidebarTabs";
-import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish, usePublishAsks } from "../projects/accountProjectCopies";
+import { usePublishAsks } from "../projects/accountProjectCopies";
 const MusicTabContent = React.lazy(() => import("../music/MusicTabContent").then((m) => ({ default: m.MusicTabContent })));
 function closeMusicTab(): void {
   void import("../music/musicStore").then((m) => m.musicActions.unload()).catch(() => {});
@@ -177,6 +186,8 @@ import { AccountAvatar } from "../account/AccountAvatar";
 import { useAccountStatus, useAccountUserId } from "../../lib/account";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { ProjectTabSearch } from "./ProjectTabSearch";
+import { publishOpenTabs, type OpenTab } from "./openTabModel";
 import { useProjectTabStripOverflow } from "./useProjectTabStripOverflow";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -189,8 +200,11 @@ import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingSt
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
+import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 /** What the window shows in front: the binding, and whether Home covers it. */
 /** Main refused the open because the ADE Cloud computer is asleep (`CloudComputerAsleepError`; Electron keeps the name in the text). */
@@ -724,6 +738,7 @@ export function TopBar({
   personalChatsRouteActive = false,
   browserRouteActive = false,
   musicRouteActive = false,
+  upstreamRouteActive = false,
   accountRouteActive = false,
   hubRouteActive = false,
   sharedLaneGrantId = null,
@@ -737,6 +752,8 @@ export function TopBar({
   browserRouteActive?: boolean;
   /** The machine-level Music tab (`/music`) is in front. */
   musicRouteActive?: boolean;
+  /** DAEX Upstream (`/upstream`) is in front. */
+  upstreamRouteActive?: boolean;
   accountRouteActive?: boolean;
   hubRouteActive?: boolean;
   /**
@@ -754,7 +771,7 @@ export function TopBar({
 } = {}) {
   const project = useAppStore((s) => s.project);
   // A machine-level tab (Chats, Browser) is in front, not a project surface.
-  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || sharedLaneGrantId != null;
+  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || upstreamRouteActive || sharedLaneGrantId != null;
   const laneShareTabCount = useLaneShareGuestStore((s) => s.openTabs.length);
   const theme = useAppStore((s) => s.theme);
   const usageHeaderPreferences = useUsageHeaderPreferences();
@@ -786,6 +803,11 @@ export function TopBar({
   const setBrowserTabOpen = useAppStore((s) => s.setBrowserTabOpen);
   const musicTabOpen = useAppStore((s) => s.musicTabOpen);
   const setMusicTabOpen = useAppStore((s) => s.setMusicTabOpen);
+  // A tab in the background goes when the account it belongs to does.
+  const upstreamTabKept = useAppStore((s) => s.upstreamTabOpen);
+  const upstreamReaches = useUpstreamReaches(upstreamTabKept);
+  const upstreamTabOpen = upstreamTabKept && (upstreamReaches || upstreamRouteActive);
+  const setUpstreamTabOpen = useAppStore((s) => s.setUpstreamTabOpen);
   const projectTransition = useAppStore((s) => s.projectTransition);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   // Which open tabs have a loaded project: only those switch at once.
@@ -838,19 +860,18 @@ export function TopBar({
     [],
   );
   const [publishOpen, setPublishOpen] = useState(false);
-  // A new project made with other computers ticked: Publish opens for it, and they clone it once it is on GitHub.
-  const copiesAwaitingPublish = useCopiesAwaitingPublish();
-  useEffect(() => {
-    if (copiesAwaitingPublish) setPublishOpen(true);
-  }, [copiesAwaitingPublish]);
-  // An action that needs GitHub (a new DAEX Cloud computer) asked for Publish.
+  const [publishTrigger, setPublishTrigger] = useState<"dialog" | "topbar">("dialog");
+  // Held from the open: a publish changes what the tab says about its project.
+  const [publishHosted, setPublishHosted] = useState<HostedPublishTarget | null>(null);
+  const openPublishRef = useRef<(trigger: "dialog" | "topbar", projectId?: string | null) => void>(() => undefined);
+  // An explicit user action asked for Publish to GitHub.
   const publishAsks = usePublishAsks();
   // Only a new ask opens it: a header that mounts again must not replay an old one.
   const seenPublishAsks = useRef(publishAsks);
   useEffect(() => {
     if (publishAsks === seenPublishAsks.current) return;
     seenPublishAsks.current = publishAsks;
-    setPublishOpen(true);
+    openPublishRef.current("dialog");
   }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
@@ -924,6 +945,7 @@ export function TopBar({
   const {
     hasGitHubRemote,
     hasOrigin,
+    isDaexHosted,
     refresh: refreshRemote,
   } = useGithubProjectRemote(projectRootForRemote);
   const publishDefaultName = useMemo(() => {
@@ -932,14 +954,53 @@ export function TopBar({
     const segments = root.split(/[\\/]/).filter(Boolean);
     return segments[segments.length - 1] ?? "";
   }, [project?.rootPath]);
-  // Hide the Publish CTA when ANY origin remote is configured — including
-  // non-GitHub origins, which would cause publishCurrentProject to throw
-  // remote_already_exists.
+  // On the web a project is never a folder of this computer. The account
+  // publishes the one DAEX hosts, with every computer off.
+  const publishProjectList = useAccountProjectList();
+  const activeRepositoryTab = useActiveRepositoryTab();
+  const activeHostedTarget = useMemo(
+    () => (webMode && remoteBinding ? hostedPublishTargetFor(activeRepositoryTab?.id, publishProjectList.projects) : null),
+    [activeRepositoryTab?.id, publishProjectList, remoteBinding, webMode],
+  );
+  openPublishRef.current = (trigger, projectId) => {
+    setPublishHosted(projectId && webMode
+      ? hostedPublishTargetFor(projectId, publishProjectList.projects)
+      : activeHostedTarget);
+    setPublishTrigger(trigger);
+    setPublishOpen(true);
+  };
+  const accountUserId = useAccountUserId();
+  // Back from "Connect GitHub" on the web: the window the person left opens
+  // again with its fields. Once for each page load, and it submits nothing.
+  const [publishRestoredForm, setPublishRestoredForm] = useState<PublishFormDraft | null>(null);
+  const returnFormTaken = useRef(false);
+  useEffect(() => {
+    if (!webMode || returnFormTaken.current || !accountUserId || projectHydrated !== true || publishProjectList.state !== "ready") return;
+    returnFormTaken.current = true;
+    const kept = readGithubReturnForm(accountUserId);
+    if (kept?.kind === "new-project") {
+      const store = useAppStore.getState();
+      if (store.project) store.openNewTab();
+      // The form reads the kept fields itself.
+      requestAddProject("project-create");
+      return;
+    }
+    if (!kept) return;
+    clearGithubReturnForm();
+    if (!hostedPublishTargetFor(kept.form.accountProjectId, publishProjectList.projects)) return;
+    setPublishRestoredForm(kept.form);
+    openPublishRef.current("dialog", kept.form.accountProjectId);
+  }, [accountUserId, projectHydrated, publishProjectList, webMode]);
+  // Show the Publish pill for both local-only projects (no origin) and
+  // DAEX-hosted private sync projects (origin on git.ade-app.dev).
+  // On the project's own tab only: over Chats or Upstream it would publish a
+  // project that is not on the screen.
   const showPublishPill =
-    workspaceProjectOpen &&
-    Boolean(project?.rootPath) &&
-    hasGitHubRemote === false &&
-    hasOrigin === false;
+    projectSurfaceVisible && (activeHostedTarget != null || (
+      workspaceProjectOpen &&
+      hasGitHubRemote === false &&
+      (hasOrigin === false || isDaexHosted)
+    ));
   // Other computers online, as a person counts them: every DAEX Cloud computer
   // is part of the one DAEX Cloud, so any number of awake cloud lanes count once.
   const cloudIndex = useAdeCloudLaneComputers();
@@ -1189,6 +1250,15 @@ export function TopBar({
   }, [openRemoteProjectTabs, remoteSnapshot]);
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
+  // A tab an update still holds back (`BrainDownNotice` opens it when the
+  // service answers) stays the saved front tab: Home only shows meanwhile. So
+  // does one whose open runs now, such as that retry. A New Tab the person
+  // opened during the wait is their own choice.
+  const waitingFrontRoot = useAppStore((s) => {
+    if (activeTabBindingKey != null || s.isNewTabOpen) return null;
+    if (s.projectTransition?.kind === "switching" && !s.projectTransition.remoteOpen) return s.projectTransition.rootPath;
+    return isRuntimeUpdateInProgressError(s.projectTransitionError?.message) ? s.projectTransitionError?.retryRootPath ?? null : null;
+  });
   const activeTabBindingKeyRef = useRef(activeTabBindingKey);
   activeTabBindingKeyRef.current = activeTabBindingKey;
   const knownRemoteProjectTabs = useMemo<RemoteOpenProjectBinding[]>(() => {
@@ -1380,7 +1450,7 @@ export function TopBar({
       // The account's name wins; a cleared one is final (the folder's name);
       // this computer's own shows only while the account holds no value.
       const scope = projectRecordScope(group.origin ?? null);
-      const shared = scope ? recordNames.byScope.get(scope) : undefined;
+      const shared = recordNames.byScope.get(group.id) ?? (scope ? recordNames.byScope.get(scope) : undefined);
       if (shared) return shared;
       if (scope && recordNames.cleared.has(scope)) {
         const machine = group.machines.find((entry) => entry.isLocal) ?? group.machines[0];
@@ -1397,10 +1467,15 @@ export function TopBar({
   const recordIconFor = useCallback(
     (group: ProjectTabGroup): string | null => {
       const scope = projectRecordScope(group.origin ?? null);
-      return scope ? recordNames.iconsByScope.get(scope) ?? null : null;
+      return recordNames.iconsByScope.get(group.id) ?? (scope ? recordNames.iconsByScope.get(scope) ?? null : null);
     },
     [recordNames],
   );
+  const iconCleared = useCallback((group: ProjectTabGroup) =>
+    recordNames.clearedIcons.has(group.id) || recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
+  [recordNames.clearedIcons]);
+  const iconClearedRef = useRef(iconCleared);
+  iconClearedRef.current = iconCleared;
   const recordIconForRef = useRef(recordIconFor);
   recordIconForRef.current = recordIconFor;
 
@@ -1415,9 +1490,10 @@ export function TopBar({
   // Home and a window with no project are titled by the app alone. The main
   // process leaves a title it didn't set alone (`setWindowTitle`), so a late
   // project event can't put the folder's name back over this one.
+  const streamerMode = useStreamerMode();
   useEffect(() => {
-    document.title = frontTabName ? `${frontTabName} - ${BRAND.NAME}` : BRAND.NAME;
-  }, [activeTabBindingKey, frontTabName]);
+    document.title = frontTabName ? `${streamerTitle(frontTabName, streamerMode)} - ${BRAND.NAME}` : BRAND.NAME;
+  }, [activeTabBindingKey, frontTabName, streamerMode]);
 
   useEffect(() => {
     remoteSnapshotRef.current = remoteSnapshot;
@@ -1446,7 +1522,7 @@ export function TopBar({
     projectBusy: isProjectBusy,
     webMode,
     tabGroups,
-    activeBindingKey: activeTabBindingKey,
+    activeBindingKey: waitingFrontRoot ?? activeTabBindingKey,
     openProjectTabRoots,
     openRemoteProjectTabs,
     setOpenProjectTabRoots,
@@ -1454,9 +1530,10 @@ export function TopBar({
     setTabOrder,
     preferredBindingKeyByGroup,
     tabOrder,
-    noTabInFront: showWelcome === true || isNewTabOpen === true,
+    noTabInFront: !waitingFrontRoot && (showWelcome === true || isNewTabOpen === true),
     recordNameFor,
     ownTabKeys: ownTabKeysNow,
+    waitingFrontRoot,
   });
 
   /**
@@ -1477,7 +1554,6 @@ export function TopBar({
   // ADE Cloud is the account's machine: signed out there is no ADE Cloud tab
   // to move to. The shared status is kept current by the account surfaces;
   // this reads nothing itself.
-  const accountUserId = useAccountUserId();
   const signedInRef = useRef(accountUserId != null);
   signedInRef.current = accountUserId != null;
   const moveFailedOpenToAdeCloud = useCallback((
@@ -1587,7 +1663,11 @@ export function TopBar({
         // The tab that was in front comes back in front, unless the launch
         // already opened a project (a startup project, an update restore).
         const active = launchStrip?.active ?? null;
-        if (active && !session.binding && !session.project) {
+        if (strip?.waitingFrontRoot && !session.binding && !session.project) {
+          // Reloaded while an update kept it waiting: ask again, or Home would stay.
+          void useAppStore.getState().switchProjectToPath(strip.waitingFrontRoot, { skipWorktreeGate: true, showCachedView: true })
+            .catch(reportStripRestoreFailure);
+        } else if (active && !session.binding && !session.project) {
           const store = useAppStore.getState();
           if (!active.copy) {
             void store.openAdeCloudProject(adeCloudProjectForTabId(active.id, active.displayName)).catch(reportStripRestoreFailure);
@@ -1846,8 +1926,8 @@ export function TopBar({
       // A copy with no stamped origin still names its repository: the group has it.
       gitOriginUrl: stampedOrigin ?? `https://${group.origin}`,
       // The fallback tab keeps the logo the tab showed while its machine is offline.
-      iconDataUrl: tab.iconDataUrl
-        ?? recordIconForRef.current(group)
+      iconDataUrl: iconClearedRef.current(group) ? null : recordIconForRef.current(group)
+        ?? tab.iconDataUrl
         ?? getLastKnownRemoteIcon([projectRecordScope(group.origin ?? null), tab.key]),
     };
   }, []);
@@ -1931,18 +2011,22 @@ export function TopBar({
   // strip re-checks its clipped edges and scrolls the active tab into view.
   const tabStripLayoutKey = [
     tabGroups.length,
+    laneShareTabCount,
+    sharedLaneGrantId,
     remoteBinding?.key ?? project?.rootPath ?? "",
     personalChatsRouteActive,
     browserRouteActive,
     musicRouteActive,
+    upstreamRouteActive,
     hubRouteActive,
     personalChatsTabOpen,
     browserTabOpen,
     musicTabOpen,
+    upstreamTabOpen,
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
-  useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
+  const revealActiveTab = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
 
   const confirmAndCloseRemoteTargetTabs = useCallback(
     async (
@@ -2280,6 +2364,69 @@ export function TopBar({
       }
     }
   }, [knownRemoteProjectTabs, liveRemoteBindingKeys, recordNames]);
+  const remoteTabIcon = useCallback(
+    (group: ProjectTabGroup, tab: RemoteOpenProjectBinding) => resolveRemoteTabIconDataUrl({
+      liveHostIcon: hostIconByKey.get(tab.key),
+      hostConnected: liveRemoteBindingKeys.has(tab.key),
+      tabIcon: tab.iconDataUrl,
+      recordIcon: recordIconFor(group),
+      recordCleared: iconCleared(group),
+      cacheKeys: [projectRecordScope(group.origin ?? null), tab.key],
+    }),
+    [hostIconByKey, liveRemoteBindingKeys, recordIconFor, iconCleared],
+  );
+
+  // The strip's repository tabs for tab search and the command palette, in
+  // strip order. Each switches through the same handler as a press on it.
+  const openTabs = useMemo(() => {
+    const inFront = !machineRouteActive && !accountRouteActive && !hubRouteActive && !isNewTabOpen;
+    return tabGroups.flatMap((group): OpenTab[] => {
+      const machine = activeMachineForGroup(group);
+      if (!machine) return [];
+      if (!machine.isLocal) {
+        const tab = openRemoteProjectTabs.find((entry) => entry.key === machine.bindingKey)
+          ?? (machine.binding?.kind === "remote" ? machine.binding : null);
+        if (!tab) return [];
+        return [{
+          id: group.id,
+          label: recordNameFor(group) ?? tab.displayName,
+          copyKey: isAdeCloudBinding(tab) ? null : tab.key,
+          icon: remoteTabIcon(group, tab) ?? undefined,
+          current: inFront && remoteBinding?.key === tab.key,
+          switchTo: () => handleSwitchRemoteProject(tab),
+        }];
+      }
+      const rp = projectTabs.find((entry) => entry.rootPath === machine.rootPath);
+      // A missing folder's tab can't be switched to.
+      if (!rp?.exists) return [];
+      return [{
+        id: group.id,
+        label: recordNameFor(group) ?? rp.displayName,
+        copyKey: rp.rootPath,
+        iconRoot: rp.rootPath,
+        current: inFront && !remoteBinding && project?.rootPath === rp.rootPath,
+        switchTo: () => handleSwitchProject(rp.rootPath),
+      }];
+    });
+  }, [
+    accountRouteActive,
+    handleSwitchProject,
+    handleSwitchRemoteProject,
+    hubRouteActive,
+    isNewTabOpen,
+    machineRouteActive,
+    openRemoteProjectTabs,
+    project?.rootPath,
+    projectTabs,
+    recordNameFor,
+    remoteBinding,
+    remoteTabIcon,
+    tabGroups,
+  ]);
+  useEffect(() => {
+    publishOpenTabs({ tabs: openTabs, busy: isPressBlocked, reveal: revealActiveTab });
+  }, [isPressBlocked, openTabs, revealActiveTab]);
+  useEffect(() => () => publishOpenTabs(null), []);
 
   const cloneTargetForGroup = useCallback(
     (group: ProjectTabGroup): CloneLocallyTarget | null => {
@@ -2917,6 +3064,13 @@ export function TopBar({
           no seam. */}
       <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
         <WorkToolPickerBackdrop theme={theme} field="window" />
+        {/* Upstream has a picture of its own. It lies on the one above, so
+            leaving the tab shows that one again at once. */}
+        {upstreamRouteActive ? (
+          <PagePictureContext.Provider value={UPSTREAM_SCENE}>
+            <ChatSceneBackdrop />
+          </PagePictureContext.Provider>
+        ) : null}
       </div>
       {projectSurfaceVisible ? (
         <ProjectSidebarToggle shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
@@ -2956,6 +3110,7 @@ export function TopBar({
           personalChatsTabOpen ||
           browserTabOpen ||
           musicTabOpen ||
+          upstreamTabOpen ||
           laneShareTabCount > 0 ? (
             <>
               {tabGroups.map((group) => {
@@ -3021,14 +3176,7 @@ export function TopBar({
                         isCurrent={isCurrentRemote}
                         animate={false}
                         disabled={false}
-                        iconDataUrlOverride={resolveRemoteTabIconDataUrl({
-                          liveHostIcon: hostIconByKey.get(remoteTab.key),
-                          hostConnected: liveRemoteBindingKeys.has(remoteTab.key),
-                          tabIcon: remoteTab.iconDataUrl,
-                          recordIcon: recordIconFor(group),
-                          recordCleared: recordNames.clearedIcons.has(projectRecordScope(group.origin ?? null) ?? ""),
-                          cacheKeys: [projectRecordScope(group.origin ?? null), remoteTab.key],
-                        })}
+                        iconDataUrlOverride={remoteTabIcon(group, remoteTab)}
                       />
                       <span className="min-w-0 flex-1 truncate text-center text-[12px]">
                         {recordNameFor(group) ?? remoteTab.displayName}
@@ -3097,7 +3245,8 @@ export function TopBar({
                 else if (isMissing) projectTabState = "missing";
                 // While the Chats machine tab or a New Tab is in front, the
                 // bound project tab stays rendered but must not also read active.
-                else if (isCurrent && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
+                // A tab an update keeps waiting is the one in front too.
+                else if ((isCurrent || waitingFrontRoot === rp.rootPath) && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
                 const indicator = terminalAttention?.indicator;
                 const localTabPress = pressActivation(() => {
                   if (projectTabDrag.isDragClick()) return;
@@ -3149,6 +3298,7 @@ export function TopBar({
                       isCurrent={isCurrent}
                       animate={isSwitchTarget || isClosingTarget}
                       disabled={isMissing}
+                      iconDataUrlOverride={iconCleared(group) ? null : recordIconFor(group) ?? undefined}
                       onAccentColorChange={handleProjectAccentColorChange}
                     />
                     {isSwitchTarget || isClosingTarget ? (
@@ -3305,6 +3455,24 @@ export function TopBar({
                   </React.Suspense>
                 </ShellNavTab>
               ) : null}
+              {upstreamTabOpen ? (
+                <ShellNavTab
+                  active={upstreamRouteActive}
+                  label={BRAND.UPSTREAM_TAB_LABEL}
+                  onActivate={() => {
+                    if (remoteOpenPending) cancelRemoteOpen();
+                    if (!upstreamRouteActive) onNavigate?.(UPSTREAM_ROUTE);
+                  }}
+                  onClose={() => {
+                    setUpstreamTabOpen(false);
+                    if (upstreamRouteActive) onNavigate?.("/work", { replace: true });
+                  }}
+                  closeTitle={`Close ${BRAND.UPSTREAM_TAB_LABEL}`}
+                >
+                  <UpstreamMark size={16} />
+                  <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
+                </ShellNavTab>
+              ) : null}
               <LaneShareTabs
                 activeGrantId={sharedLaneGrantId || null}
                 onBeforeActivate={() => { if (remoteOpenPending) cancelRemoteOpen(); }}
@@ -3343,6 +3511,7 @@ export function TopBar({
                         [personalChatsTabOpen, "/bots"],
                         [browserTabOpen, "/browser"],
                         [musicTabOpen, "/music"],
+                        [upstreamTabOpen, UPSTREAM_ROUTE],
                       ] as const).find(([open]) => open)?.[1];
                     if (machineTabRoute) onNavigate?.(machineTabRoute);
                   }}
@@ -3372,6 +3541,8 @@ export function TopBar({
             </>
           ) : null}
         </div>
+
+        <ProjectTabSearch />
 
         {/* Add project button */}
         <button
@@ -3463,10 +3634,10 @@ export function TopBar({
           tooltip={{
             label: "Publish to GitHub",
             description:
-              "Create a GitHub repository for this project and push the current branch.",
+              "Publish all branches and tags to GitHub and enable pull requests.",
           }}
           disabled={isProjectBusy}
-          onClick={() => setPublishOpen(true)}
+          onClick={() => openPublishRef.current("topbar")}
         />
       ) : null}
 
@@ -3500,9 +3671,9 @@ export function TopBar({
         {/* App-global voice capture — visible from any tab while recording. */}
         <GlobalVoiceCaptureIndicator />
 
-        {/* The ADE Cloud iPhone, only while one runs: minutes, idle stop, Stop. */}
+        {/* The ADE Cloud iPhone, only while signed in and one runs: minutes, idle stop, Stop. */}
         {/* Any open project, a remote one too: the phone is the account's. */}
-        <CloudIphoneTopBarButton enabled={projectHydrated === true && showWelcome !== true && isNewTabOpen !== true && Boolean(project?.rootPath || remoteBinding)} />
+        <CloudIphoneTopBarButton enabled={accountUserId !== null && projectHydrated === true && showWelcome !== true && isNewTabOpen !== true && Boolean(project?.rootPath || remoteBinding)} />
 
 
         <div className="hidden md:flex items-center gap-1.5">
@@ -3616,7 +3787,9 @@ export function TopBar({
           if (!copiesMenuView?.repoKey) return;
           startCopyForRepo(copiesMenuView.repoKey, copiesMenuView.projectName, machine);
         }}
-        onPublish={copiesMenuModel?.canPublish && !isProjectBusy ? () => setPublishOpen(true) : null}
+        onPublish={copiesMenuView?.canPublish && !isProjectBusy
+          ? () => openPublishRef.current("topbar", copiesMenu?.groupId)
+          : null}
         onRemove={!webMode && copiesMenuModel && !isProjectBusy
           ? () => openRemoveDialog(copiesMenuModel.group.id)
           : null}
@@ -3628,17 +3801,17 @@ export function TopBar({
             open={publishOpen}
             onOpenChange={(next) => {
               setPublishOpen(next);
-              // Closed without publishing: the project stays on its one computer.
-              if (!next) releaseCopiesAfterPublish();
+              if (!next) setPublishRestoredForm(null);
             }}
-            defaultRepoName={copiesAwaitingPublish?.name ?? publishDefaultName}
-            copyToNames={copiesAwaitingPublish?.places.map((place) => place.name)}
-            onPublished={(result) => {
+            defaultRepoName={publishHosted?.repoName ?? publishDefaultName}
+            storageKind={publishHosted || isDaexHosted ? "daex" : "local"}
+            hostedBinding={publishHosted?.binding ?? null}
+            restoredForm={publishRestoredForm}
+            trigger={publishTrigger}
+            onPublished={(result, pin) => {
               refreshRemote();
               // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.
-              if (projectBinding) rememberPublishedOrigin(projectBinding, result.htmlUrl);
-              const copies = releaseCopiesAfterPublish();
-              if (copies) copyPublishedProjectTo(result.htmlUrl, copies.places);
+              rememberPublishedOrigin(pin, result.htmlUrl);
             }}
           />
         </React.Suspense>

@@ -17,12 +17,20 @@ struct CloudLaneHeaderStateButton: View {
   /// This chat's turn runs now, so Sleep asks first. Nil: the caller can't
   /// tell; the computer's status read decides, and with no answer it asks.
   var turnRunning: Bool? = nil
+  /// Chat link state: when reconnecting/offline while the computer is awake,
+  /// smoothly switches the status dot from green to pulsing amber.
+  var connectionState: WorkChatHeaderConnectionState = .connected
+  /// Name of the scout or subject owning this computer (when it has no lane).
+  var displayName: String? = nil
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   @State private var open = false
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var syncService: SyncService { syncPublishes.service }
 
   /// A wide header has room for the words ("Linux · Awake"); a narrow one,
@@ -38,6 +46,8 @@ struct CloudLaneHeaderStateButton: View {
     let mac: Bool
     /// Status dot color on the header cloud badge; nil hides the dot.
     var dotColor: Color? = nil
+    /// Whether the status dot pulses (e.g. while reconnecting).
+    var dotPulsing = false
     /// Active wake/start in progress: shows a subtle spinner badge.
     var waking = false
     /// Trouble state (failed wake, refusal, unavailable, drive lost).
@@ -65,19 +75,34 @@ struct CloudLaneHeaderStateButton: View {
     // Keep recognizable cloud / Mac symbols in the toolbar & header (never a
     // bare Snooze moon that hides what the button controls).
     let symbol = power == .trouble ? "exclamationmark.icloud" : (mac ? "apple.logo" : "icloud")
+    let isAwakeReconnecting = power == .awake && connectionState == .reconnecting
+    let isAwakeOffline = power == .awake && connectionState == .offline
     let dotColor: Color?
     switch power {
-    case .awake: dotColor = ADEColor.success
+    case .awake:
+      dotColor = (isAwakeReconnecting || isAwakeOffline) ? ADEColor.warning : ADEColor.success
     case .asleep, .stopping: dotColor = ADEColor.textMuted
     case .waking, .trouble: dotColor = ADEColor.warning
     }
-    let word = computer.unavailable != nil && power == .trouble ? CloudMacWords.unavailableLabel : power.text(macPhase: computer.macPhase, updating: computer.updating)
+    let word: String
+    if isAwakeReconnecting {
+      word = "Reconnecting…"
+    } else if isAwakeOffline {
+      word = "Offline"
+    } else if case .signedOut(let signingIn)? = state {
+      word = signingIn ? "Signing in" : CloudMacWords.signedOutLabel
+    } else if computer.unavailable != nil && power == .trouble {
+      word = CloudMacWords.unavailableLabel
+    } else {
+      word = power.text(macPhase: computer.macPhase, updating: computer.updating)
+    }
     return Shown(
       word: word,
       symbol: symbol,
       dim: power == .asleep || power == .stopping,
       mac: mac,
       dotColor: dotColor,
+      dotPulsing: isAwakeReconnecting,
       waking: power == .waking,
       trouble: power == .trouble
     )
@@ -87,8 +112,15 @@ struct CloudLaneHeaderStateButton: View {
     if let shown, let fleetKey {
       let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
       let due = store.deletingSoon(instanceId: instance?.id) != nil
+      let resolvedDisplayName = nonEmptyTrimmed(displayName)
+        ?? botsStore.cloudScout(
+          instanceId: instance?.id,
+          machineKey: instance?.machineKey ?? syncService.cloudAccountMachineKey(fleetKey: fleetKey)
+        )?.name
+      let subjectName = resolvedDisplayName ?? nonEmptyTrimmed(instance?.laneName)
       let noun = shown.mac ? CloudMacWords.name : "\(Brand.cloudName) computer"
-      let accessibilityStateLabel = "\(noun), \(shown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
+      let subjectPrefix = subjectName.map { "\(noun) of \($0)" } ?? noun
+      let accessibilityStateLabel = "\(subjectPrefix), \(shown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
       Group {
         if inToolbar {
           // The side rail's toolbar draws its own item.
@@ -119,7 +151,8 @@ struct CloudLaneHeaderStateButton: View {
           inTerminal: inTerminal,
           turnRunning: turnRunning,
           problem: shown.problem,
-          problemRetry: shown.retry
+          problemRetry: shown.retry,
+          displayName: resolvedDisplayName
         )
       }
     }
@@ -133,10 +166,11 @@ struct CloudLaneHeaderStateButton: View {
         .font(.subheadline.weight(.semibold))
         .foregroundStyle(shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary)
         .lineLimit(1)
+        .contentTransition(.opacity)
       if shown.waking {
         Image(systemName: "ellipsis").font(.caption.weight(.bold)).foregroundStyle(ADEColor.warning)
       } else if let dotColor = shown.dotColor, !shown.trouble {
-        Circle().fill(dotColor).frame(width: 7, height: 7)
+        WorkPulsingStatusDot(color: dotColor, size: 7, pulsing: shown.dotPulsing)
       }
       if due {
         Image(systemName: "exclamationmark.circle.fill").font(.caption).foregroundStyle(ADEColor.warning)
@@ -147,6 +181,7 @@ struct CloudLaneHeaderStateButton: View {
     .fixedSize()
     .contentShape(Capsule())
     .workChatGlass(in: Capsule(style: .continuous), interactive: true)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: connectionState)
   }
 
   /// The kind's mark: a warning cloud for trouble, the Apple mark, or the
@@ -179,10 +214,9 @@ struct CloudLaneHeaderStateButton: View {
           .offset(x: -5, y: -5)
           .accessibilityHidden(true)
       } else if let dotColor = shown.dotColor, !shown.trouble {
-        Circle()
-          .fill(dotColor)
-          .frame(width: 7, height: 7)
+        WorkPulsingStatusDot(color: dotColor, size: 7, pulsing: shown.dotPulsing)
           .offset(x: -7, y: -7)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: connectionState)
           .accessibilityHidden(true)
       }
     }

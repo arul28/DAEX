@@ -12,6 +12,7 @@ import {
   setProjectIconOverride,
   setProjectIconOverrideFromSelection,
 } from "./projectIconResolver";
+import { openLocalProjectHome } from "./projectHome";
 import {
   PROJECT_ICON_TYPE_ERROR,
   REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES,
@@ -36,6 +37,8 @@ function makeProjectRoot(): string {
   // returns canonical realpaths for callers.
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-project-icon-")));
 }
+
+const settingsFile = (root: string): string => path.join(openLocalProjectHome(root, null), "local.yaml");
 
 /**
  * Creates a directory link without requiring Windows Developer Mode or an
@@ -183,7 +186,7 @@ describe("projectIconResolver", () => {
     const root = makeProjectRoot();
     writeFile(root, "apps/web/app/icon.png", Buffer.from("auto"));
     const iconPath = writeFile(root, "brand/custom-logo.svg", "<svg>brand</svg>");
-    writeFile(root, ".ade/local.yaml", "version: 1\nproject:\n  iconPath: brand/custom-logo.svg\n");
+    fs.writeFileSync(settingsFile(root), "version: 1\nproject:\n  iconPath: brand/custom-logo.svg\n");
 
     expect(resolveProjectIconPath(root)).toBe(iconPath);
   });
@@ -195,8 +198,9 @@ describe("projectIconResolver", () => {
     const icon = setProjectIconOverride(root, iconPath);
 
     expect(icon.sourcePath).toBe(iconPath);
-    expect(fs.readFileSync(path.join(root, ".ade", "local.yaml"), "utf8")).toContain("iconPath: assets/icon.svg");
-    expect(fs.statSync(path.join(root, ".ade", "local.yaml")).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(settingsFile(root), "utf8")).toContain("iconPath: assets/icon.svg");
+    // Windows has no POSIX file modes.
+    if (process.platform !== "win32") expect(fs.statSync(settingsFile(root)).mode & 0o777).toBe(0o600);
   });
 
   it("persists a project-relative icon path when the root is spelled non-canonically", () => {
@@ -206,7 +210,7 @@ describe("projectIconResolver", () => {
     // 8.3 short root creates: two spellings of one directory. Resolved icons
     // always come back in the canonical spelling, so a root left in the
     // caller's spelling makes `path.relative` emit a `..` traversal — and that
-    // traversal is written into the local `.ade/local.yaml`.
+    // traversal is written into the project's `local.yaml`.
     const linkRoot = path.join(path.dirname(realRoot), `link-${path.basename(realRoot)}`);
     linkProjectRoot(realRoot, linkRoot);
     expect(fs.realpathSync.native(linkRoot)).toBe(realRoot);
@@ -214,7 +218,7 @@ describe("projectIconResolver", () => {
     const icon = setProjectIconOverride(linkRoot, path.join(linkRoot, "assets", "icon.svg"));
 
     expect(icon.sourcePath).toBe(iconPath);
-    expect(fs.readFileSync(path.join(realRoot, ".ade", "local.yaml"), "utf8"))
+    expect(fs.readFileSync(settingsFile(realRoot), "utf8"))
       .toContain("iconPath: assets/icon.svg");
   });
 
@@ -227,7 +231,7 @@ describe("projectIconResolver", () => {
 
     expect(icon.sourcePath).toContain(path.join(root, ".daex", "project-icons"));
     expect(fs.existsSync(icon.sourcePath ?? "")).toBe(true);
-    expect(fs.readFileSync(path.join(root, ".ade", "local.yaml"), "utf8")).toMatch(/iconPath: \.daex\/project-icons\/brand-[a-f0-9]{12}\.png/);
+    expect(fs.readFileSync(settingsFile(root), "utf8")).toMatch(/iconPath: \.daex\/project-icons\/brand-[a-f0-9]{12}\.png/);
   });
 
   it("rejects selected icons that are too large to render", () => {
@@ -245,7 +249,7 @@ describe("projectIconResolver", () => {
 
     expect(icon.sourcePath).toBeNull();
     expect(resolveProjectIconPath(root)).toBeNull();
-    expect(fs.readFileSync(path.join(root, ".ade", "local.yaml"), "utf8")).toContain("iconPath: null");
+    expect(fs.readFileSync(settingsFile(root), "utf8")).toContain("iconPath: null");
   });
 
   it("does not resolve linked icons outside the project root", () => {
@@ -363,7 +367,7 @@ describe("projectIconResolver", () => {
     expect(dataUrl).toBe(`data:image/png;base64,${PNG_DATA.toString("base64")}`);
   });
 
-  it("drops a thumbnail that exceeds the sync payload cap", () => {
+  it("falls back to a smaller PNG when native thumbnails exceed the sync payload cap", () => {
     const root = makeProjectRoot();
     writeFile(root, "icon.png", PNG_DATA);
 
@@ -379,7 +383,8 @@ describe("projectIconResolver", () => {
       },
     });
 
-    expect(dataUrl).toBeNull();
+    expect(dataUrl).toMatch(/^data:image\/png;base64,/);
+    expect(dataUrl!.length).toBeLessThanOrEqual(PROJECT_ICON_THUMBNAIL_MAX_DATA_URL_BYTES);
   });
 
   it("keeps native and headless mobile thumbnail cache entries separate", () => {

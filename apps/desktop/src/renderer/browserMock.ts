@@ -1,5 +1,9 @@
+import type { AdeCardDevicePick } from "../shared/adeCard";
+import type { DevicePickKind, DevicePickPlace, DevicePickScope } from "../shared/devicePicks";
+import type { AgentChatEventEnvelope } from "../shared/types";
 import { BRAND } from "../shared/brand";
 import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
+import { APPLE_PLAN_PREF_SLOTS } from "../shared/applePlan";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
@@ -218,14 +222,17 @@ import { markPrivacyPolicyNoticeSeen } from "./lib/privacyPolicyNotice";
 import { markUnaskedShown } from "./onboarding/unaskedBudget";
 import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid";
 import { createMockMacScreen } from "./browserMockMacScreen";
-import { applyBrowserMockCloud } from "./browserMockCloud";
+import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
+import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
+import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
+import { applyBrowserMockUpstream, browserMockUpstreamActivity } from "./browserMockUpstream";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
@@ -340,6 +347,7 @@ const BROWSER_MOCK_RUNTIME_DEVICE_TYPES = [
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro", family: "iphone" },
   { identifier: "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M4", name: "iPad Air 11-inch (M4)", family: "ipad" },
 ];
+const mockApplePlanDefaults: Record<string, { value: string; label: string | null }> = {};
 
 const resolved =
   <T>(v: T) =>
@@ -1452,13 +1460,16 @@ if (BROWSER_MOCK_DEMO && typeof window !== "undefined") {
     }
     // The demo has no clipboard hand-off to explain, and never shows unasked notices or "What's new" modals.
     prefs.launchPromptClipboardNoticeEnabled = false;
+    // `?mockWeb` shows DAEX Web's own first picture, as a new account sees it.
+    const webFirstPicture = browserMockFlag("mockWeb");
+    if (webFirstPicture && prefs.interfacePreferences) delete prefs.interfacePreferences.scene;
     window.localStorage.setItem(key, JSON.stringify(prefs));
     markPrivacyPolicyNoticeSeen();
     markUnaskedShown();
     // One fixed window picture, so every visit (and every captured frame)
     // looks the same, unless the visitor picked one. The preference stores
     // keep their own copy, so the picture is set through them once they exist.
-    if (prefs.interfacePreferences?.scene?.choiceMade !== true) {
+    if (!webFirstPicture && prefs.interfacePreferences?.scene?.choiceMade !== true) {
       const scene = {
         ...DEFAULT_SCENE_PREFERENCES,
         mode: "image" as const,
@@ -1752,7 +1763,7 @@ function browserMockBotRows(): BotRegistryRowInput[] {
     add("bot", id, { v: 1, id, kind, name, look, createdAt: at(createdMinutesAgo), createdBy: { kind: "person" } });
   const status = (id: string, homeDeviceId: string, patch: Partial<BotStatus>) =>
     add("status", id, {
-      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
+      v: 1, homeDeviceId, sessionId: browserMockScoutSessionId(id), texts: true, lastReplySeq: 4, lastReplyAt: at(12), needsYou: false,
       needsYouSince: null, working: false, activity: null, updatedAt: at(1), ...patch,
     });
   const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;
@@ -1870,6 +1881,12 @@ function applyBrowserMockRestingScoutChat(ade: any): void {
       },
     };
   }
+  installBrowserMockScoutTexts(ade, {
+    scoutId: BROWSER_MOCK_BOT_IDS.release,
+    otherScoutId: BROWSER_MOCK_BOT_IDS.research,
+    sessionIdOf: browserMockScoutSessionId,
+    emit: (sessionId, event) => emitBrowserMockChatEvent(sessionId, event, true),
+  });
   // Only where the preview has a cloud bridge (`?mockCloud=`): a bare one stalls the app's start.
   const cloud = ade?.cloud;
   if (!cloud) return;
@@ -2716,7 +2733,7 @@ function browserMockActivityItems(): any[] {
     preview: "",
     privacyPreview: "",
   };
-  const items: any[] = [];
+  const items: any[] = browserMockUpstreamActivity(base);
   if (browserMockFlag("mockRunningChats")) {
     const running = [
       ["lane-main", "Polish the welcome page"],
@@ -2841,9 +2858,10 @@ function browserMockOpenActivityItem(item: { id?: string; laneId?: string | null
 /**
  * `?mockFirstRun&mockGate`: a fresh computer. No project is open and nothing
  * is in recents yet, so setup lands on Home with only what it added.
+ * `?mockNoProjects` is the same computer after setup.
  */
 function browserMockFreshComputer(): boolean {
-  return browserMockFlag("mockFirstRun") && browserMockFlag("mockGate");
+  return browserMockFlag("mockNoProjects") || (browserMockFlag("mockFirstRun") && browserMockFlag("mockGate"));
 }
 
 function readBrowserMockWelcomeVideoState() {
@@ -4588,6 +4606,32 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "publishes": true
       },
       {
+        "id": "watch-in-mobile",
+        "label": "Stream to DAEX Mobile",
+        "subtitle": "Live from your Mac. Nothing to install.",
+        "needs": [
+          "Your Mac’s simulator, streamed to DAEX on your iPhone.",
+          "Tap and type on it like a phone.",
+          "Camera and haptics act like a simulator.",
+          "Keep your Mac on while you watch."
+        ],
+        "eta": "About 1 min",
+        "costKind": "free",
+        "costBadge": "Free",
+        "onPhone": {
+          "label": "Stream it here",
+          "subtitle": "Live from your Mac. Nothing to install.",
+          "needs": [
+            "Your Mac’s simulator, streamed here.",
+            "Tap and type on it like a phone.",
+            "Camera and haptics act like a simulator.",
+            "Keep your Mac on while you watch."
+          ]
+        },
+        "recommended": false,
+        "requiresSpendConsent": false
+      },
+      {
         "id": "testflight-my-iphone",
         "label": "TestFlight",
         "subtitle": "Apple’s app. Lasts 90 days.",
@@ -5213,6 +5257,75 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
   }
 };
 
+/** The places a "Where should … work run?" card and its Change panel offer in the preview. */
+const BROWSER_MOCK_DEVICE_PLACES: Record<DevicePickKind, Array<DevicePickPlace & { needs?: string[]; eta?: string }>> = {
+  ios: [
+    { id: "machine:mock-macbook", label: "MacBook", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your MacBook on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-macbook" },
+    { id: "machine:mock-mac-studio", label: "Mac Studio", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your Mac Studio on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: false, requiresSpendConsent: false, machineKey: "mock-mac-studio" },
+    { id: "cloud-iphone", label: `${BRAND.CLOUD_NAME} iPhone`, subtitle: "A virtual iPhone in the cloud.", needs: ["5 credits a minute, only while it runs."], eta: "About 1 min", costKind: "credits", costBadge: "5 credits/min", recommended: false, requiresSpendConsent: true, price: "credits|5|5 credits/min" },
+    { id: "cloud-mac", label: `${BRAND.CLOUD_NAME} Mac`, subtitle: "A Mac in the cloud, just for this chat.", needs: ["It uses credits while it runs.", "It stops by itself when it’s idle."], eta: "5–10 min", costKind: "credits", costBadge: "4 credits/min", recommended: false, requiresSpendConsent: true, price: "credits|4|4 credits/min" },
+  ],
+  android: [
+    { id: "here", label: "Windows PC", subtitle: "Android emulator, live here.", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-pc", platform: "win32" },
+    { id: "machine:mock-linux", label: "Build box", subtitle: "Runs an Android emulator.", costKind: "free", costBadge: "Free", recommended: false, requiresSpendConsent: false, unavailable: "Offline", setup: ["Turn on your Build box.", `Open ${BRAND.NAME} on it.`, "Then ask me again."], machineKey: "mock-linux", platform: "linux" },
+    { id: "cloud-linux", label: `${BRAND.CLOUD_NAME} computer`, subtitle: "Android emulator in the cloud.", eta: "2–4 min", costKind: "credits", costBadge: "60 credits/hour", recommended: false, requiresSpendConsent: true, price: "credits|60|60 credits/hour" },
+  ],
+  mac: [
+    { id: "machine:mock-mac-studio", label: "Mac Studio", subtitle: "Runs the app, live here.", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-mac-studio", platform: "darwin" },
+    { id: "cloud-mac", label: `${BRAND.CLOUD_NAME} Mac`, subtitle: "A Mac in the cloud.", eta: "5–10 min", costKind: "credits", costBadge: "4 credits/min", recommended: false, requiresSpendConsent: true, price: "credits|4|4 credits/min" },
+  ],
+};
+const BROWSER_MOCK_DEVICE_QUESTION = { ios: "Where should iPhone work run?", android: "Where should Android work run?", mac: "Where should Mac app work run?" };
+let browserMockDevicePick: { place: string; label: string; scope: DevicePickScope } = { place: "machine:mock-macbook", label: "MacBook", scope: "lane" };
+
+/**
+ * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=where|where-helper|where-android|where-mac|where-closed|where-line`:
+ * the one card that asks where device work runs, what closing it leaves, and the small line with Change.
+ */
+function browserMockDevicePickEvents(sessionId: string, at: string, variant: string): AgentChatEventEnvelope[] | null {
+  if (!variant.startsWith("where")) return null;
+  const kind: DevicePickKind = variant === "where-android" ? "android" : variant === "where-mac" ? "mac" : "ios";
+  const line = (n: number, pick: AdeCardDevicePick, title: string): AgentChatEventEnvelope => ({
+    sessionId, timestamp: at, sequence: 990_020 + n,
+    event: { type: "ade_card", turnId: "mock-question-turn", cardId: `device_pick:ios:${n}`, variant: "device_pick", state: "terminal", title, fallbackText: title, devicePick: pick },
+  });
+  if (variant === "where-line") {
+    return [
+      line(1, { kind: "ios", place: "cloud-iphone", label: `${BRAND.CLOUD_NAME} iPhone`, scope: "chat", past: true }, `iPhone work ran on ${BRAND.CLOUD_NAME} iPhone`),
+      line(2, { kind: "ios", ...browserMockDevicePick, machineKey: "mock-macbook" }, `iPhone work runs on ${browserMockDevicePick.label}`),
+    ];
+  }
+  const itemId = "mock-where-card";
+  const helper = variant === "where-helper";
+  const scopes = ["chat", "lane", "project", "everywhere"] as const;
+  const card = {
+    v: 1, planId: "where:mock", intent: "preview", question: BROWSER_MOCK_DEVICE_QUESTION[kind], options: BROWSER_MOCK_DEVICE_PLACES[kind],
+    canRemember: true, rememberScopeLabel: "Use this next time", defaultSpendCapMinutes: 30,
+    where: {
+      kind, scopes: [...scopes], defaultScope: kind === "mac" ? "chat" : "lane",
+      reason: helper ? "Check the new sign-in screen on an iPhone" : "Open the Habit Tracker app",
+      ...(helper ? { helper: true, askerName: "Sign-in tests", notice: `The price of ${BRAND.CLOUD_NAME} iPhone changed.` } : {}),
+    },
+  };
+  const request: AgentChatEventEnvelope = {
+    sessionId, timestamp: at, sequence: 990_001,
+    event: {
+      type: "approval_request", kind: "tool_call", itemId, description: card.question, turnId: "mock-question-turn",
+      detail: {
+        request: {
+          requestId: itemId, itemId, source: "ade", kind: "structured_question", title: card.question, description: card.question,
+          blocking: false, allowsFreeform: false, canProceedWithoutAnswer: false, turnId: "mock-question-turn",
+          providerMetadata: { applePlanChoice: card },
+          questions: [{ id: "apple_plan_option", header: "Where", question: card.question, allowsFreeform: false, options: card.options.map((o) => ({ label: o.label, value: o.id, description: o.subtitle })) }],
+        },
+      },
+    },
+  };
+  return variant === "where-closed"
+    ? [request, { sessionId, timestamp: at, sequence: 990_002, event: { type: "pending_input_resolved", itemId, resolution: "cancelled", turnId: "mock-question-turn" } }]
+    : [request];
+}
+
 /**
  * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=preview|test|my-iphone|share|ship|ship-ready|ship-teams|receipt|replaced|waiting|phone-link` makes
  * the blocking card the Apple plan card (`daex apple plan … --ask`), so its
@@ -5221,31 +5334,51 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
 function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | null {
   const variant = browserMockOverride("adeApplePlanCard", "ade.mock.applePlanCard");
   if (!variant) return null;
+  const devicePick = browserMockDevicePickEvents(sessionId, at, variant);
+  if (devicePick) return devicePick;
   // `waiting`: the open preview card and the agent's one waiting line.
   // `replaced`: an older card a newer one closed. `receipt`: a remembered pick.
   // `phone-link`: the "Open on this iPhone" cards (`applePhoneLinkCard.ts`)
   // after a share and a phone preview. Desktop shows their fallback line.
   if (variant === "phone-link") {
-    const linkCard = (n: number, kind: "install_link" | "expo_go", fallbackText: string, phoneLink: Record<string, unknown>) => ({
+    const linkCard = (n: number, kind: "install_link" | "expo_go" | "simulator", fallbackText: string, phoneLink: Record<string, unknown>) => ({
       sessionId,
       timestamp: at,
       sequence: 990_010 + n,
       event: {
         type: "ade_card", turnId: "mock-question-turn", cardId: `apple-phone-link:${kind}:mock`, variant: "apple_phone_link", state: "terminal",
         title: "Habit Tracker is ready",
-        subtitle: kind === "install_link" ? "Tap to install it on this iPhone." : "Tap to open it in Expo Go.",
-        actions: [{ id: "open_on_phone", label: "Open on this iPhone", kind: "primary" }],
+        subtitle: kind === "install_link" ? "Opens in your browser to install." : "Tap to open it in Expo Go.",
+        actions: [{ id: "open_on_phone", label: kind === "install_link" ? "Open install link" : "Open on this iPhone", kind: "primary" }],
         phoneLink, fallbackText,
       },
     });
     return [
-      linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null }),
+      linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null, version: "1.2" }),
       linkCard(2, "expo_go", `Habit Tracker is ready. Open it in ${BRAND.NAME} on your iPhone.`, { kind: "expo_go", laneId: "lane-mobile", expiresAt: null }),
+      linkCard(3, "simulator", `Habit Tracker is running on this Mac's simulator. Watch it live in ${BRAND.NAME} on your iPhone.`, { kind: "simulator", laneId: "lane-mobile" }),
     ];
   }
-  const key = variant === "waiting" || variant === "replaced" ? "preview" : variant;
-  const card = Object.hasOwn(BROWSER_MOCK_APPLE_PLAN_CARDS, key) ? BROWSER_MOCK_APPLE_PLAN_CARDS[key] : null;
-  if (!card) return null;
+  // `sim-model` / `sim-model-choose`: the preview card with the "Simulator:
+  // <model> · Change" line, with a model already known and with none chosen yet.
+  const simModel = variant === "sim-model" || variant === "sim-model-choose";
+  const key = variant === "waiting" || variant === "replaced" || simModel ? "preview" : variant;
+  const base = Object.hasOwn(BROWSER_MOCK_APPLE_PLAN_CARDS, key) ? BROWSER_MOCK_APPLE_PLAN_CARDS[key] : null;
+  if (!base) return null;
+  const simChoices = ["iPhone 18 Pro", "iPhone 18 Pro Max", "iPhone 18", "iPhone Duo", "iPad Pro 13-inch (M5)"].map((label) => ({
+    id: `com.apple.CoreSimulator.SimDeviceType.${label.replace(/[^A-Za-z0-9]+/g, "-").replace(/-$/, "")}`,
+    label,
+  }));
+  const card = simModel
+    ? {
+      ...base,
+      simulatorModel: {
+        optionIds: (base.options as Array<{ id: string }>).slice(0, 1).map((option) => option.id),
+        current: variant === "sim-model" ? simChoices[0] : null,
+        choices: simChoices,
+      },
+    }
+    : base;
   const itemId = variant === "receipt" || variant === "replaced" ? "mock-apple-plan-closed" : "mock-question-blocking";
   const request = {
     sessionId,
@@ -8671,8 +8804,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       localHash: "mock",
     },
     paths: {
-      sharedPath: "/tmp/.ade/ade.yaml",
-      localPath: "/tmp/.ade/local.yaml",
+      sharedPath: "/tmp/daex-home/project-data/demo/ade.yaml",
+      localPath: "/tmp/daex-home/project-data/demo/local.yaml",
     },
   };
 
@@ -8907,6 +9040,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           authStatus: status(),
         }),
         cancelDeviceLogin: async () => status(),
+        promoOffer: async (code: string) => {
+          const milli = MOCK_PROMO_MILLI[code];
+          return milli ? { state: "open" as const, credits: String(milli / 100) } : { state: "closed" as const };
+        },
         signOut: async () => {
           setSignedOut(true);
           return signedOutStatus;
@@ -9573,7 +9710,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       }),
       getWelcomeVideoState: async () => {
         const state = readBrowserMockWelcomeVideoState();
-        if (BROWSER_MOCK_DEMO) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
+        if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
         // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
@@ -10037,9 +10174,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         health: [],
         cleanup: { changed: false, actions: [] },
         config: {
-          sharedPath: `${MOCK_PROJECT.rootPath}/.ade/ade.yaml`,
-          localPath: `${MOCK_PROJECT.rootPath}/.ade/local.yaml`,
-          secretPath: `${MOCK_PROJECT.rootPath}/.ade/local.secret.yaml`,
+          localPath: "/tmp/daex-home/project-data/demo/local.yaml",
+          secretPath: "/tmp/daex-home/project-data/demo/local.secret.yaml",
           trust: {
             sharedHash: "",
             localHash: "",
@@ -10726,6 +10862,72 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             longContextTurns: 1,
             shareOfTokens: 0.2,
             shareOfUsd: 0.17,
+            lastAt: until,
+          },
+          {
+            provider: "antigravity",
+            accountKey: "antigravity:default",
+            model: "antigravity/gemini-4-neon",
+            turns: 31,
+            inputTokens: 420_000,
+            outputTokens: 88_000,
+            cacheReadTokens: 1_240_000,
+            cacheWriteTokens: 0,
+            reasoningTokens: 0,
+            cacheHitRatio: 0.84,
+            apiEquivalentUsd: 3.12,
+            pricedTurns: 31,
+            providerCostUsd: 0,
+            planUsage: [],
+            medianContextTokens: 96_000,
+            maxContextTokens: 154_000,
+            servedModelMismatches: 0,
+            sessionId: "mock-agy-1",
+            laneId: null,
+            sessionTitle: "Antigravity refactor",
+            inProject: true,
+            projectName: "ADE",
+            projectKind: "project",
+            role: "chat",
+            surface: "work",
+            identityKey: null,
+            isSubagent: false,
+            longContextTurns: 0,
+            shareOfTokens: 0.1,
+            shareOfUsd: 0.08,
+            lastAt: until,
+          },
+          {
+            provider: "antigravity",
+            accountKey: "antigravity:default",
+            model: "antigravity/claude-opus-5-5",
+            turns: 11,
+            inputTokens: 160_000,
+            outputTokens: 31_000,
+            cacheReadTokens: 410_000,
+            cacheWriteTokens: 0,
+            reasoningTokens: 0,
+            cacheHitRatio: 0.84,
+            apiEquivalentUsd: 2.05,
+            pricedTurns: 11,
+            providerCostUsd: 0,
+            planUsage: [],
+            medianContextTokens: 96_000,
+            maxContextTokens: 154_000,
+            servedModelMismatches: 0,
+            sessionId: "mock-agy-2",
+            laneId: null,
+            sessionTitle: "Antigravity review",
+            inProject: true,
+            projectName: "ADE",
+            projectKind: "project",
+            role: "chat",
+            surface: "work",
+            identityKey: null,
+            isSubagent: false,
+            longContextTurns: 0,
+            shareOfTokens: 0.1,
+            shareOfUsd: 0.08,
             lastAt: until,
           },
         ];
@@ -11802,6 +12004,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 : botId === BROWSER_MOCK_BOT_IDS.cto
                   ? [{ tool: "browser", since: minutesAgo(25), lastUsedAt: minutesAgo(3), held: false }]
                   : [],
+              owner: botId === BROWSER_MOCK_BOT_IDS.cto
+                ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project" }
+                : { ownerId: botId, ownerKind: "bot", projectId: "daex-bots-scope" },
+              platform: botId === BROWSER_MOCK_BOT_IDS.release ? "linux" : "darwin",
+              browserRoot: "/mock/bots/state",
               // A CTO's lane screen; Release Scout's own screen on its home (Studio Mac).
               screen: botId === BROWSER_MOCK_BOT_IDS.cto
                 ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project", product: "Mac Desktop", seat: "mac", width: 1440, height: 900, windows: [{ id: 1, title: "Login test - Safari", appName: "Safari", minimized: false }], streaming: false, recording: false }
@@ -11858,6 +12065,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               return typeof fn === "function" ? await fn(args ?? {}) : null;
             }
           }
+        },
+        // The page reads the chat's buffer, as with a home that cannot push.
+        onChatEvent: (_botId: BotId, _target: BotMachineTarget, _cb: unknown, onState?: (state: "unsupported", reason: "older_home") => void) => {
+          onState?.("unsupported", "older_home");
+          return () => {};
         },
         onEvent: (cb: (event: BotEvent) => void) => {
           listeners.add(cb);
@@ -12430,7 +12642,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return { ...entry.record, items, state: done ? "completed" as const : "running" as const, updatedAt: new Date().toISOString() };
       },
       retryCrossMachineBatchMove: async (args: { batchId: string }) => browserMockBatchMoves.get(args.batchId)!.record,
-      crossMachineBatchSourceChanged: async () => ({ changed: false }),
+      crossMachineBatchSourceChanged: async () => ({ changed: false, wholeComputer: true }),
       startCrossMachineHandoff: async (args: AgentChatStartCrossMachineHandoffArgs) => {
         const now = new Date().toISOString();
         const record: AgentChatCrossMachineHandoffRecord = {
@@ -12623,6 +12835,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       approve: resolvedArg(undefined),
+      getDevicePick: async ({ sessionId, kind }: { sessionId: string; kind: "ios" | "android" | "mac" }) => ({
+        sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: kind === "ios" ? browserMockDevicePick : null,
+        places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: "lane",
+      }),
+      setDevicePick: async ({ sessionId, kind, place, scope }: { sessionId: string; kind: "ios" | "android" | "mac"; place: string; scope: DevicePickScope }) => {
+        const chosen = BROWSER_MOCK_DEVICE_PLACES[kind].find((entry) => entry.id === place);
+        browserMockDevicePick = { place, label: chosen?.label ?? place, scope };
+        return { sessionId, kind, question: BROWSER_MOCK_DEVICE_QUESTION[kind], current: browserMockDevicePick, places: BROWSER_MOCK_DEVICE_PLACES[kind], scopes: ["chat", "lane", "project", "everywhere"], defaultScope: scope };
+      },
       respondToInput: async (args?: { requestId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
@@ -12658,6 +12879,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         skipped: ["title", "laneName", "statusLine"],
         modelId: null,
       }),
+      listEventWaits: resolved([]),
+      createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
+      cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },
       createScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },
@@ -13091,7 +13315,21 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       setPosture: resolvedArg({ applied: false, posture: { supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } } as any),
       getPosture: resolvedArg({ supported: false, angle: null, orientation: null, tableMode: null, activeScreenId: null, displayOrientation: null } as any),
       getDuoModel: resolved({ base64: null, path: null } as any),
-      setPlanPreference: resolvedArg(null as any),
+      setPlanPreference: async (args?: { slot?: string; value?: string; label?: string | null }) => {
+        if (args?.slot && typeof args.value === "string") {
+          mockApplePlanDefaults[args.slot] = { value: args.value, label: args.label ?? null };
+        }
+        return null as any;
+      },
+      // `slots` says the brain knows `sim_model`, so Settings shows the Default simulator row.
+      getPlanPreferences: async () => ({
+        projectDefaults: { ...mockApplePlanDefaults },
+        slots: [...APPLE_PLAN_PREF_SLOTS],
+      } as any),
+      clearPlanPreference: async (args?: { slot?: string }) => {
+        if (args?.slot) delete mockApplePlanDefaults[args.slot];
+        return null as any;
+      },
       duoAppStoreScreenshots: resolvedArg({ shots: [] } as any),
       addDuoSkill: resolvedArg({ skill: "app-resizability", path: "", added: false } as any),
       attachRenderProof: resolvedArg({ proofArtifactId: null } as any),
@@ -13194,6 +13432,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       longPress: resolved({ ok: true as const, action: "long-press" as const, durationMs: 1000 }),
       typeText: resolved({ ok: true as const }),
       drag: resolved({ ok: true as const }),
+      touch: resolved({ ok: true as const }),
       swipe: resolved({ ok: true as const }),
       selectPoint: resolvedArg({} as any),
       openDevice: resolvedArg({
@@ -15135,6 +15374,114 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       onChange: noop,
     },
     music: createBrowserMockMusic(),
+    projects: (() => {
+      const defaultFolders = new Map<string, string>();
+      const folderKey = (targetId?: string | null) => targetId?.trim() || "__local__";
+      const readFolder = (targetId?: string | null) => defaultFolders.get(folderKey(targetId)) ?? "/Users/mock/Projects";
+      return {
+        createHosted: async (args: { name: string; defaultBranch?: string; initialSeed?: boolean }) => {
+          const stableId = `mock${Date.now().toString(36)}`.padEnd(24, "0").slice(0, 24);
+          const name = (args?.name ?? "project").trim() || "project";
+          const remoteUrl = `https://git.ade-app.dev/p/${stableId}.git`;
+          return {
+            project: {
+              id: `ap_${"0".repeat(32)}`,
+              stableId,
+              storageKind: "daex" as const,
+              host: "git.ade-app.dev",
+              repoId: null,
+              repoKey: `repo:git.ade-app.dev/p/${stableId}`,
+              owner: "p",
+              name,
+              defaultBranch: args?.defaultBranch ?? "main",
+              addedAt: Date.now(),
+              removedAt: null,
+              mergedInto: null,
+              aliases: [`repo:git.ade-app.dev/p/${stableId}`],
+              copies: [],
+            },
+            remoteUrl,
+            cursor: 1,
+          };
+        },
+        nameFromPrompt: async (args: { prompt: string; modelId?: string | null }) => {
+          const words = (args?.prompt ?? "").toLowerCase().replace(/[^a-z0-9\s]+/g, " ").trim().split(/\s+/).filter(Boolean).slice(0, 4);
+          return { name: words.join("-") || "new-project", source: "fallback" as const, modelId: null };
+        },
+        planCopy: async (req: { projectName?: string | null; parentOverride?: string | null; exactDestination?: string | null; targetId?: string | null }) => {
+          const base = req?.parentOverride?.trim() || readFolder(req?.targetId);
+          const leaf = (req?.projectName ?? "project").trim() || "project";
+          const displayPath = req?.exactDestination?.trim() || `${base.replace(/\/+$/, "")}/${leaf}`;
+          return {
+            placement: "clone" as const,
+            planId: `mock-plan-${Date.now()}`,
+            expiresAt: Date.now() + 5 * 60_000,
+            displayPath,
+            foundMatchPath: null,
+            matches: [],
+            reason: null,
+          };
+        },
+        ensureCopy: async (req: { planId: string; chosenMatch?: string | null; targetId?: string | null }) => {
+          const displayPath = req?.chosenMatch?.trim() || `${readFolder(req?.targetId)}/project`;
+          return {
+            jobId: `mock-copy-${Date.now()}`,
+            stage: "ready" as const,
+            sequence: 1,
+            displayPath,
+            result: {
+              rootPath: displayPath,
+              projectId: "mock-project-copy",
+              displayName: displayPath.split("/").filter(Boolean).pop() ?? "project",
+              alreadyExisted: false,
+            } as any,
+          };
+        },
+        copyStatus: async (jobId: string) => ({
+          jobId,
+          stage: "ready" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        cancelCopy: async (jobId: string) => ({
+          jobId,
+          stage: "cancelled" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        getDefaultFolder: async (targetId?: string | null) => readFolder(targetId),
+        setDefaultFolder: async (dir: string | null, targetId?: string | null) => {
+          const key = folderKey(targetId);
+          if (!dir || !dir.trim()) {
+            defaultFolders.delete(key);
+            return readFolder(targetId);
+          }
+          const trimmed = dir.trim();
+          defaultFolders.set(key, trimmed);
+          return trimmed;
+        },
+        browseFolders: async (input: { partialPath?: string } = {}, targetId?: string | null) => {
+          const fallback = readFolder(targetId);
+          const raw = (input?.partialPath ?? "").trim();
+          const dir = !raw || raw === "~" ? fallback : raw;
+          const normalized = dir.replace(/\/+$/, "") || "/";
+          const slash = normalized.lastIndexOf("/");
+          const parentPath = slash > 0 ? normalized.slice(0, slash) : normalized === "/" ? null : "/";
+          return {
+            inputPath: raw || fallback,
+            resolvedPath: normalized,
+            directoryPath: normalized,
+            parentPath,
+            exactDirectoryPath: normalized,
+            openableProjectRoot: null,
+            entries: [
+              { name: "app", fullPath: `${normalized}/app`, isGitRepo: true },
+              { name: "sandbox", fullPath: `${normalized}/sandbox`, isGitRepo: false },
+            ],
+          };
+        },
+      };
+    })(),
     // Recovery screen + hard reset scenarios (`?adeRecovery=<state>`; see
     // browserMockRecovery.ts for every recovery and brain-down preview URL).
     ...createBrowserMockRecoveryBridges(),
@@ -15147,8 +15494,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockProviderLogins((window as any).ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns((window as any).ade); // `?mockWhere=`: sign-ins on each computer
   applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
+  applyBrowserMockUpstream((window as any).ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat((window as any).ade);
+  // `?mockProjectCopy=`, `?mockAccountProjects`, `?mockPublishCard`: the project flows.
+  applyBrowserMockProjectFlows((window as any).ade, { recents: BROWSER_MOCK_RECENT_PROJECTS, openProject: MOCK_PROJECT, sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   applyBrowserMockProjectMove((window as any).ade); // `?mockProjectMove=`: Rename folder… and Move project…
   // `?mockToolsPane=`: the Work tools catalogue across machines.
   applyBrowserMockToolsPane((window as any).ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });

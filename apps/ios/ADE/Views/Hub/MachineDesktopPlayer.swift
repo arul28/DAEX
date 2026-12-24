@@ -36,9 +36,10 @@ struct MachineDesktopPlayer: View {
   @StateObject private var fileSend = MachineDesktopFileSend()
   @Environment(\.scenePhase) private var phase
   @Environment(\.duoLayout) private var deviceLayout
-  private var duo: DuoLayout { MacDesktopChromeLayout.machineLayout(in: deviceLayout) }
+  @Environment(\.desktopWindowGeometry) private var geometry
+  private var duo: DuoLayout { MacDesktopChromeLayout.machineLayout(in: deviceLayout, size: geometry.size) }
   @EnvironmentObject private var fleet: MachineFleet
-  @AppStorage(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
+  @SavedSetting(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
 
   @State private var playing = false
   @State private var controlAvailable = false
@@ -297,6 +298,10 @@ struct MachineDesktopPlayer: View {
       guard !isPreview else { return }
       if !active { resetLocalViewerState() }
     }
+    .dropsHeldPicture(using: service) {
+      guard !isPreview else { return }
+      controller.session.dropHeldPicture()
+    }
     .task(id: !isPreview && playing && controller.isStreamActive && desktop.kind == "physical") {
       guard !isPreview && playing && controller.isStreamActive && desktop.kind == "physical" else { return }
       if refreshTarget == nil { refreshGeometry(controller.session, resize: false) }
@@ -338,8 +343,9 @@ struct MachineDesktopPlayer: View {
       }
       Button("Cancel", role: .cancel) { dismissClosePrompt() }
     } message: { Text($0.message) }
-    .confirmationDialog("Install a browser on \(name)?", isPresented: $offerBrowser, titleVisibility: .visible) {
+    .alert("Install a browser on \(name)?", isPresented: $offerBrowser) {
       Button("Install browser") { installBrowser() }
+      Button("Cancel", role: .cancel) {}
     } message: {
       Text("\(name) has no browser. \(Brand.name) installs one, and any other package a desktop needs, then opens it here.")
     }

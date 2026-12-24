@@ -128,6 +128,9 @@ Json Engine::accessibilityInput(Lane& lane, const std::string& command, const Js
   if (command == "click") {
     UiaElement e = resolveTarget(lane.laneId, payload);
     out["resolvedIndex"] = e.index;
+    if (e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) {
+      fail(code::kWindowActionFailed, "Target is blocked by a modal dialog.");
+    }
     // Windows blocks UI Automation and posted input from an un-elevated
     // driver to an administrator window on either seat; say so up front.
     failIfElevatedWindow(e.window, false);
@@ -185,7 +188,12 @@ Json Engine::accessibilityInput(Lane& lane, const std::string& command, const Js
       // picked (and raised) over the Notepad the agent had just clicked.
       haveTarget = uia_.newestFocused(lane.laneId, e, priv ? currentForeground() : nullptr);
     }
-    if (haveTarget) out["resolvedIndex"] = e.index;
+    if (haveTarget) {
+      out["resolvedIndex"] = e.index;
+      if (e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) {
+        fail(code::kWindowActionFailed, "Target is blocked by a modal dialog.");
+      }
+    }
     if (priv) {
       auto windows = laneWindows(lane);
       HWND window = haveTarget ? e.window : currentForeground();
@@ -224,6 +232,9 @@ Json Engine::accessibilityInput(Lane& lane, const std::string& command, const Js
   if (command == "setValue") {
     UiaElement e = resolveTarget(lane.laneId, payload);
     out["resolvedIndex"] = e.index;
+    if (e.modalBlocked || (e.window && !IsWindowEnabled(e.window))) {
+      fail(code::kWindowActionFailed, "Target is blocked by a modal dialog.");
+    }
     if (priv) failIfElevatedWindow(e.window, false);
     if (!uia_.setValue(e, widen(payload["value"].str()))) {
       fail(code::kInvalidArgument, e.role + " refused a value.");

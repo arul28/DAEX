@@ -337,8 +337,14 @@ export function buildAndroidSuitePlan(
   }
   if (sub === "tap-element") {
     const holdMs = readNumberOption(args, ["--hold-ms"]);
+    const count = readNumberOption(args, ["--count"]);
     return {
-      ...androidAction("android tap-element", "tapElement", { ...laneClaim(), query: readQuery(), ...(holdMs == null ? {} : { holdMs }) }, "android-element"),
+      ...androidAction("android tap-element", "tapElement", {
+        ...laneClaim(),
+        query: readQuery(),
+        ...(holdMs == null ? {} : { holdMs }),
+        ...(count == null ? {} : { count }),
+      }, "android-element"),
       ...elementResult,
     };
   }

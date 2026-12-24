@@ -1,24 +1,29 @@
 import path from "node:path";
 import type { ExternalSessionProvider } from "../../../shared/types/externalSessions";
+import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
 import {
-  asRecord,
   countExternalSessionUserMessages,
+  createBatchYielder,
+  createFileRecordCache,
+  cwdIsInScope,
   firstUserTextFromRecords,
-  readFilePrefix,
-  readJsonlRecords,
-  readJsonlRecordsFromSuffix,
+  isAdeProbeSession,
+  normalizeProviderCwd,
+  readBoundedJsonlFile,
   recentExternalSessionMessagesFromRecords,
   recordWithFile,
-  safeParseJson,
+  safeStat,
   sortDiscoveryRecords,
+  type ExternalSessionConfigHome,
+  type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
-  EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER,
-  JSONL_SCAN_BYTE_LIMIT,
+  type ExternalSessionDiscoveryStats,
+  type ExternalSessionFileCandidate,
 } from "./discoveryUtils";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
 /**
- * Shared plumbing for the ACP-provider discoverers (Qwen, Kimi, Grok, Copilot).
+ * Shared plumbing for the discoverers of Qwen, Kimi, Grok, Copilot and Muse.
  *
  * Each of those CLIs writes its own record shape, so every discoverer first
  * maps its records to one neutral form — `{ type, timestamp, message: { role,
@@ -43,52 +48,6 @@ export function neutralRecord(
   return { type: role, timestamp: timestamp ?? null, message: { role, content: text } };
 }
 
-/**
- * Files at or under this size are read whole, so the prompt count is exact.
- * Larger files get a bounded head and tail, and a null count — the same
- * contract as `countJsonlUserMessagesCheap` in the other discoverers.
- */
-const WHOLE_FILE_MAX_BYTES = 768 * 1024;
-const HEAD_MAX_LINES = 20_000;
-
-export type JsonlWindow = {
-  head: Record<string, unknown>[];
-  tail: Record<string, unknown>[];
-  /** Every record, when the file was small enough to read whole. */
-  all: Record<string, unknown>[] | null;
-};
-
-function parseJsonlText(text: string): Record<string, unknown>[] {
-  return text
-    .split(/\r?\n/u)
-    .filter((line) => line.trim().length > 0)
-    .map((line) => asRecord(safeParseJson(line)))
-    .filter((record): record is Record<string, unknown> => record != null);
-}
-
-/** A bounded read of a JSONL history: whole when small, head + tail when not. */
-export function readJsonlWindow(filePath: string, size: number): JsonlWindow {
-  if (size <= WHOLE_FILE_MAX_BYTES) {
-    const text = size > 0 ? readFilePrefix(filePath, size) : "";
-    const all = text ? parseJsonlText(text) : [];
-    return { head: all, tail: all, all };
-  }
-  const toRecords = (rows: unknown[]) => rows
-    .map(asRecord)
-    .filter((record): record is Record<string, unknown> => record != null);
-  return {
-    head: toRecords(readJsonlRecords(filePath, HEAD_MAX_LINES)),
-    tail: toRecords(readJsonlRecordsFromSuffix(filePath, JSONL_SCAN_BYTE_LIMIT)),
-    all: null,
-  };
-}
-
-/** Small JSON documents (summary.json, state.json, workspaces.json). */
-export function readSmallJson(filePath: string, maxBytes = 256 * 1024): Record<string, unknown> | null {
-  const text = readFilePrefix(filePath, maxBytes);
-  return text ? asRecord(safeParseJson(text)) : null;
-}
-
 const PRODUCT_HEADING_PROMPT = new RegExp(String.raw`^\s*(?:<user_query>\s*)?## ${PRODUCT_NAME_PATTERN}\b`, "u");
 
 /**
@@ -111,10 +70,8 @@ export function expandHomePath(value: string, homeDir: string): string {
 export type AcpRecordSummary = {
   preview: string | null;
   messages: ReturnType<typeof recentExternalSessionMessagesFromRecords>;
-  /** Exact when the whole history was read, else null. */
+  /** Exact when the whole history was read, else null: a history too long to read whole is not empty. */
   messageCount: number | null;
-  /** True when at least one real prompt was seen in the records read. */
-  hasPrompt: boolean;
 };
 
 /** Preview, sampled messages, and prompt count from neutral records. */
@@ -122,59 +79,170 @@ export function summarizeNeutralRecords(
   provider: ExternalSessionProvider,
   window: { head: NeutralSessionRecord[]; tail: NeutralSessionRecord[]; all: NeutralSessionRecord[] | null },
 ): AcpRecordSummary {
-  const messageCount = window.all ? countExternalSessionUserMessages(window.all, provider) : null;
-  const hasPrompt = messageCount != null
-    ? messageCount > 0
-    : countExternalSessionUserMessages(window.head, provider) > 0
-      || countExternalSessionUserMessages(window.tail, provider) > 0;
   return {
     preview: firstUserTextFromRecords(window.head),
     messages: recentExternalSessionMessagesFromRecords(window.tail),
-    messageCount,
-    hasPrompt,
+    messageCount: window.all ? countExternalSessionUserMessages(window.all, provider) : null,
   };
 }
 
-/** `recordWithFile` plus the on-disk size of the history file. */
-export function acpDiscoveryRecord(
-  args: Parameters<typeof recordWithFile>[0] & { sizeBytes: number | null },
-): ExternalSessionDiscoveryRecord {
-  const { sizeBytes, ...rest } = args;
-  return { ...recordWithFile(rest), sizeBytes };
+/** One session's history file, as a provider's folder listing finds it. */
+export type SessionHistoryFile = ExternalSessionFileCandidate<{
+  id: string;
+  /** Where the session ran, for a history that does not say. */
+  fallbackCwd?: string | null;
+  /** The DAEX home the session lives in, so an import resumes it there. */
+  configHome?: ExternalSessionConfigHome | null;
+}>;
+
+export type SessionHistory = {
+  head: Record<string, unknown>[];
+  tail: Record<string, unknown>[];
+  /** Head and tail, or every record once when the whole file was read. */
+  records: Record<string, unknown>[];
+  /** True when `records` is the whole file. */
+  complete: boolean;
+  /** The first prompt as the provider stored it. */
+  openingPrompt: string | null;
+};
+
+export type SessionDetails = {
+  id?: string | null;
+  cwd: string | null;
+  title: string | null;
+  createdAt?: number | null;
+  updatedAt?: number | null;
+  /** The provider's own prompt count, used when the history was too long to read whole. */
+  messageCount?: number | null;
+  launch?: TerminalResumeLaunchConfig | null;
+  /** DAEX's own chat, which an import list leaves out. */
+  ownChat: boolean;
+};
+
+type CachedSession = { record: ExternalSessionDiscoveryRecord; ownChat: boolean };
+
+/**
+ * Reads one session per history file and keeps the result until the file, or
+ * one of the small files beside it that `describe` reads, changes. A history
+ * without a prompt, and one `describe` returns null for, is no session. Throws
+ * when the history cannot be read, so nothing keeps it as an empty session.
+ */
+export function createSessionReader<T extends SessionHistoryFile>(spec: {
+  provider: ExternalSessionProvider;
+  /** The records in a line, for a log that wraps several in one. */
+  unwrap?: (rows: Record<string, unknown>[]) => Record<string, unknown>[];
+  turns: (records: Record<string, unknown>[]) => NeutralSessionRecord[];
+  sidecars?: (file: T) => string[];
+  describe: (file: T, history: SessionHistory) => SessionDetails | null;
+}): (file: T, args: ExternalSessionDiscoveryArgs) => ExternalSessionDiscoveryRecord | null {
+  // `null` is a cached answer: this file holds no session to import.
+  const cache = createFileRecordCache<CachedSession | null>();
+  const unwrap = spec.unwrap ?? ((rows) => rows);
+
+  const readSession = (file: T): CachedSession | null => {
+    const window = readBoundedJsonlFile(file.filePath, file.size, (rows) => (
+      firstUserTextFromRecords(spec.turns(unwrap(rows))) != null
+    ));
+    if (!window) throw new Error("The session history could not be read.");
+    const complete = window.all != null;
+    const head = unwrap(window.head);
+    const tail = complete ? head : unwrap(window.tail);
+    const headTurns = spec.turns(head);
+    const summary = summarizeNeutralRecords(spec.provider, {
+      head: headTurns,
+      tail: complete ? headTurns : spec.turns(tail),
+      all: complete ? headTurns : null,
+    });
+    if (summary.messageCount === 0) return null;
+    const details = spec.describe(file, {
+      head,
+      tail,
+      records: complete ? head : [...head, ...tail],
+      complete,
+      openingPrompt: headTurns.find((turn) => turn.type === "user")?.message.content ?? null,
+    });
+    if (!details) return null;
+    return {
+      ownChat: details.ownChat,
+      record: recordWithFile({
+        provider: spec.provider,
+        id: details.id ?? file.id,
+        cwd: normalizeProviderCwd(details.cwd),
+        title: details.title,
+        preview: summary.preview,
+        messages: summary.messages,
+        createdAt: details.createdAt,
+        updatedAt: Math.max(details.updatedAt ?? 0, file.mtimeMs) || null,
+        messageCount: summary.messageCount ?? details.messageCount,
+        launch: details.launch,
+        filePath: file.filePath,
+        sourceMtimeMs: file.mtimeMs,
+        sizeBytes: file.size,
+      }),
+    };
+  };
+
+  return (file, args) => {
+    const beside = (spec.sidecars?.(file) ?? []).map(safeStat).filter((stat) => stat != null);
+    const size = beside.reduce((total, stat) => total + stat.size, file.size);
+    const mtimeMs = beside.reduce((latest, stat) => Math.max(latest, stat.mtimeMs), file.mtimeMs);
+    let session = cache.get(file.filePath, size, mtimeMs);
+    if (session === undefined) {
+      if (args.scanStats) args.scanStats.filesRead += 1;
+      session = readSession(file);
+      cache.set(file.filePath, size, mtimeMs, session);
+    }
+    if (!session || (session.ownChat && args.includeAdeOwned !== true)) return null;
+    const cwd = session.record.cwd ?? normalizeProviderCwd(file.fallbackCwd);
+    if (!cwdIsInScope(cwd, args.scopeRoots)) return null;
+    return { ...session.record, cwd, ...(file.configHome ? { configHome: file.configHome } : {}) };
+  };
 }
 
 /**
- * Read candidates newest-first until `limit` sessions survive.
+ * Read candidates newest-first (or in `compare` order) until `limit` sessions survive.
  *
- * These stores are dominated by sessions the importer drops — ADE's own ACP
- * chats, subagents, sessions opened and closed without a prompt — so a fixed
- * `limit × 2` read budget could be spent entirely on rejects. Reading stops as
- * soon as enough rows exist, and never opens more than the hard cap. An exact
- * lookup reads every candidate: the session asked for may be older than any
- * recent-session budget.
+ * Filters run before capping: these stores can have hundreds of rejects
+ * (ADE's own chats, subagents, headless/empty runs, out-of-scope folders)
+ * ahead of real sessions, so cutting before filtering hides real work. A row
+ * that can still prove empty (no prompt seen, not counted) is returned above
+ * the limit for the same reason: the caller counts it, then cuts the list.
+ * Yields cooperatively so large stores never block the event loop.
  */
-export function collectNewestSessions<T extends { mtimeMs: number }>(args: {
+export async function collectNewestSessions<T extends { mtimeMs: number }>(args: {
   candidates: T[];
   limit: number;
   lookupId: string | null;
   read: (candidate: T) => ExternalSessionDiscoveryRecord | null;
-}): ExternalSessionDiscoveryRecord[] {
-  const ordered = args.candidates.slice().sort((left, right) => right.mtimeMs - left.mtimeMs);
-  const readCap = args.lookupId
-    ? ordered.length
-    : Math.max(args.limit * EXTERNAL_SESSION_READ_BUDGET_MULTIPLIER, ACP_MIN_READ_CAP);
+  compare?: (left: T, right: T) => number;
+  scanStats?: ExternalSessionDiscoveryStats | null;
+}): Promise<ExternalSessionDiscoveryRecord[]> {
+  const ordered = args.candidates.slice().sort(args.compare ?? ((left, right) => right.mtimeMs - left.mtimeMs));
   const recordsById = new Map<string, ExternalSessionDiscoveryRecord>();
-  for (const candidate of ordered.slice(0, readCap)) {
-    const record = args.read(candidate);
-    if (!record || recordsById.has(record.id)) continue;
-    if (args.lookupId && record.id !== args.lookupId) continue;
-    recordsById.set(record.id, record);
-    if (!args.lookupId && recordsById.size >= args.limit) break;
+  let withPrompt = 0;
+  const yielder = createBatchYielder(args.scanStats);
+  try {
+    for (const candidate of ordered) {
+      const y = yielder.maybeYield();
+      if (y) await y;
+      let record: ExternalSessionDiscoveryRecord | null;
+      try {
+        record = args.read(candidate);
+      } catch {
+        if (args.scanStats) args.scanStats.unreadable += 1;
+        continue;
+      }
+      if (!record || recordsById.has(record.id)) continue;
+      if (args.lookupId ? record.id !== args.lookupId : isAdeProbeSession(record)) continue;
+      recordsById.set(record.id, record);
+      if (record.preview || record.messageCount != null) withPrompt += 1;
+      if (args.lookupId || withPrompt >= args.limit) break;
+    }
+  } finally {
+    yielder.finish();
   }
-  return sortDiscoveryRecords(Array.from(recordsById.values()), args.limit);
+  return sortDiscoveryRecords(Array.from(recordsById.values()), recordsById.size);
 }
-
-const ACP_MIN_READ_CAP = 200;
 
 /** Rejects ids that would escape the directory they are joined onto. */
 export function safeLookupId(sessionId: string | null | undefined): string | null | false {

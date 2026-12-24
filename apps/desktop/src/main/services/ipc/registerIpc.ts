@@ -1,3 +1,5 @@
+import { createProjectCopyService } from "../projects/projectCopyService";
+import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";
 import { showMacPasswordAutofillMenu } from "../passwords/macPasswordAutofill";
@@ -30,6 +32,7 @@ import type { TrackSwitchCheckResult, UpdateTrackSwitchResult } from "../../../s
 import type { ChatGoal } from "../../../shared/chatGoals";
 import { normalizeUpdateTrack, type UpdateTrack } from "../../../shared/updateTrack";
 import { checkTrackSwitch } from "../updates/trackSwitchGuard";
+import { effectiveAppVersion, shellAppVersion } from "../updates/effectiveAppVersion";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import type { BuiltInBrowserEventPayload } from "../../../shared/types";
 import type { ProjectTabDragService } from "../projects/projectTabDragService";
@@ -50,6 +53,18 @@ import {
   type AppOpenSystemSettingsPaneResult,
 } from "../../../shared/types/systemSettings";
 import { createBuiltInBrowserIpcArgParsers } from "./builtInBrowserIpcArgs";
+import { createDaexVoiceMainService } from "../voice/daexVoiceMainService";
+import type {
+  AgentChatGeminiVoiceStartArgs,
+  AgentChatGeminiVoiceStartResult,
+  AgentChatGeminiVoiceStopArgs,
+  AgentChatGeminiVoiceSyncArgs,
+  AgentChatGeminiVoiceSyncResult,
+  AgentChatGeminiVoiceToolArgs,
+  AgentChatGeminiVoiceToolResult,
+  DaexVoiceMintSessionArgs,
+  DaexVoiceUsageReportArgs,
+} from "../../../shared/types";
 import type {
   KeepAwakeFixResult,
   KeepAwakeSnapshot,
@@ -128,7 +143,7 @@ import {
   readImageFileAsDataUrl,
   ImageAttachmentConversionError,
 } from "../chat/imageAttachmentConverter";
-import type { AcpChatProvider, ConvertImageToJpegResult } from "../../../shared/types/chat";
+import type { AcpChatProvider, ConvertImageToJpegResult, VoiceHangUpReason } from "../../../shared/types/chat";
 import { appendEvent as perfAppend, isRunActive as isPerfRunActive } from "../perf/perfLog";
 import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../../shared/types";
 import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
@@ -924,7 +939,7 @@ import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import type { createLaneService } from "../lanes/laneService";
 import { parseResolveLaneBranchVarsArgs } from "../lanes/laneBranchVarResolver";
-import { normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
+import { normalizeAvoidLaneNames, normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
 import type { createLaneEnvironmentService } from "../lanes/laneEnvironmentService";
 import type { createLaneTemplateService } from "../lanes/laneTemplateService";
 import type { createPortAllocationService } from "../lanes/portAllocationService";
@@ -1079,13 +1094,15 @@ import {
   readBotRegistryChange,
 } from "../bots/botRegistryWrites";
 import { startBotEventStream, type BotEventStream } from "../bots/botEventStream";
+import { accountProjectStatePath, createAccountProjectMetadata } from "../projects/accountProjectMetadata";
+import { resolveMobileProjectIconDataUrl } from "../projects/projectIconThumbnail";
 import { createDesktopProjectRecords } from "../projects/desktopProjectRecords";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
 import { repositoryKeysOnThisComputer, withMainFolders } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -1097,7 +1114,7 @@ import {
   FAST_MODE_SETTING_SCOPE,
 } from "../../../shared/fastModePolicy";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { coerceAccountProjectListResult, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
+import { coerceAccountProjectListResult, type AccountProjectMetadata, type AccountProjectChangeResult, type AccountProjectListResult } from "../../../shared/accountProject";
 import { PROVIDER_LOGINS_CLOUD_SETTING } from "../../../shared/providerLoginsCloudSetting";
 import type { createPrService } from "../prs/prService";
 import type { createPrPollingService } from "../prs/prPollingService";
@@ -1144,7 +1161,9 @@ import {
 } from "../builtInBrowser/loginImport";
 import { ipcHandlerTimeoutMs, PROJECT_ACCOUNT_LIST_TIMEOUT_MS, readRuntimeActionRequest } from "./ipcTimeouts";
 import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, reorderRecentProjects, setRecentProjectPinned, recentProjectKey, addRecentProjectsWithoutEviction } from "../state/globalState";
-import { discoverOnboardingProjects, listOnboardingProjectChats } from "../onboarding/onboardingDiscoveryClient";
+import { createT3Import } from "../onboarding/t3Import";
+import type { T3Fork, T3ForkResult, T3Request } from "../../../shared/t3Import";
+import { discoverOnboardingProjects, listOnboardingProjectChats, readT3InChild } from "../onboarding/onboardingDiscoveryClient";
 import { resolveOnboardingFolder } from "../onboarding/onboardingProjectDiscovery";
 import type { RecentProject } from "../state/globalState";
 import type { createKeybindingsService } from "../keybindings/keybindingsService";
@@ -1159,6 +1178,8 @@ import {
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
+import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
+import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { connectAccountScreens } from "../shared/machineDesktopPhysicalConsent";
@@ -1199,6 +1220,7 @@ import type { LocalRuntimeConnectionPool } from "../localRuntime/localRuntimeCon
 import {
   LOCAL_RUNTIME_SYNC_STATUS_READ_TIMEOUT_MS,
   LOCAL_RUNTIME_SYNC_TIMEOUT_MS,
+  T3_HISTORY_CALL_TIMEOUT_MS,
   localRuntimeActionTimeoutMs,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { createProjectRecoveryService, ProjectRecoveryService, restartBrainForRepair } from "../runtime/projectRecoveryService";
@@ -1238,7 +1260,7 @@ import {
 } from "../lanes/laneListSnapshotService";
 import type { AdeProjectService } from "../projects/adeProjectService";
 import type { ConfigReloadService } from "../projects/configReloadService";
-import { projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
+import { validateProjectDestination, projectCloneFailureKind, type createProjectScaffoldService, type ProjectCloneFailureKind } from "../projects/projectScaffoldService";
 import type { createAdeCliService } from "../cli/adeCliService";
 import { getErrorMessage, isPathEscapeError, isRecord, nowIso, resolvePathWithinRoot } from "../shared/utils";
 import { withDeadline, withTimeout } from "../shared/withTimeout";
@@ -1276,6 +1298,8 @@ import {
   resolveRevealableDiagnosticReport,
 } from "../diagnostics/diagnosticReportService";
 import type { AutoDiagnosticsService } from "../diagnostics/autoDiagnosticsService";
+import type { DiagnosticsRemoteReaders } from "../diagnostics/diagnosticReportService";
+import { collectRemoteDiagnostics } from "../diagnostics/remoteDiagnosticsCollector";
 import {
   MAX_AUTO_DIAGNOSTICS_PER_WINDOW,
   MAX_MANUAL_DIAGNOSTICS_PER_WINDOW,
@@ -1292,6 +1316,8 @@ import { buildPublicIssueUrl, osFamilyOf } from "../../../shared/publicIssueLink
 import { listWebhookAutomations } from "../automations/webhookAutomationFactory";
 import { rendererCspHookCounts } from "../../rendererCsp";
 import { BRAND } from "../../../shared/brand";
+import type { PromoOffer } from "../../../shared/promoReward";
+import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ADE_DIR_NAME_PATTERN, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 const APP_RESOURCE_USAGE_CACHE_MS = 900;
@@ -1968,6 +1994,8 @@ function prChatLinkBoolean(raw: unknown, field: string): boolean | undefined {
 
 /** How long an Activity open waits on one account read before it goes on without it. */
 const ATTENTION_ACCOUNT_READ_MS = 6_000;
+/** How long a link waits for a computer to say which project holds a chat. */
+const CHAT_LOCATE_TIMEOUT_MS = 5_000;
 /** A live computer on a list read this recently wins over a missing saved-chat answer. */
 const SAVED_CHAT_LIVE_LIST_MS = 5 * 60_000;
 
@@ -2004,8 +2032,10 @@ export function registerIpc({
   globalStatePath,
   releaseRepository = DEFAULT_RELEASE_REPOSITORY,
   builtInBrowserService,
+  surveyService,
   productAnalyticsService,
   autoDiagnosticsService,
+  onDiagnosticsRemoteReadersReady,
   updateCaptureGestureSettings,
   getCaptureGestureHealth,
   retryCaptureGesture,
@@ -2061,7 +2091,7 @@ export function registerIpc({
   projectTabDrag?: ProjectTabDragService | null;
   switchProjectFromDialog: (
     selectedPath: string,
-    options?: { trustGitOwnership?: boolean; webContentsId?: number | null },
+    options?: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean },
   ) => Promise<ProjectInfo>;
   /**
    * Roots main has tried to open. Read-only here: main.ts is the single
@@ -2093,12 +2123,15 @@ export function registerIpc({
   globalStatePath: string;
   releaseRepository?: string;
   builtInBrowserService?: ReturnType<typeof createBuiltInBrowserService> | null;
+  surveyService?: import("../analytics/surveyService").SurveyService;
   productAnalyticsService?: ProductAnalyticsService;
   /**
    * Owns the auto-send setting, the budget and the send itself. Absent only in
    * tests and in runtime modes that never built one; every call site guards.
    */
   autoDiagnosticsService?: AutoDiagnosticsService;
+  /** Hands remote/cloud diagnostics readers back to main once `runtimeBridge` and `cloudMachines` exist. */
+  onDiagnosticsRemoteReadersReady?: (readers: DiagnosticsRemoteReaders) => void;
   /**
    * The global capture gesture supervisor, absent in runtime modes that never
    * built one (tests, the headless brain). Every handler below guards, and the
@@ -4282,7 +4315,7 @@ export function registerIpc({
       ? await localRuntimeConnectionPool.getFreshStatus()
       : null;
     return {
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       // main.ts's applyPackagedChannelDefaults() has already normalized this
       // env var (and pointed ADE_HOME at ~/.ade-<channel>) before any window
       // exists, so reading it here is the same value the preload sees in argv.
@@ -4497,7 +4530,7 @@ export function registerIpc({
         version,
         htmlUrl: buildGithubReleaseUrl(version, releaseRepository),
         publishedAt: null,
-        updateAvailable: compareUpdateVersions(version, app.getVersion()) > 0,
+        updateAvailable: compareUpdateVersions(version, effectiveAppVersion(app.getVersion())) > 0,
       };
     }
     let token: string | null = null;
@@ -4512,7 +4545,7 @@ export function registerIpc({
     const release = await fetchAdeLatestRelease({ token });
     if (!release) return null;
     const updateAvailable =
-      app.isPackaged && compareUpdateVersions(release.version, app.getVersion()) > 0;
+      app.isPackaged && compareUpdateVersions(release.version, effectiveAppVersion(app.getVersion())) > 0;
     return {
       version: release.version,
       htmlUrl: release.htmlUrl,
@@ -4665,7 +4698,17 @@ export function registerIpc({
 
   // A repository's icon is shared by every machine of the account (the
   // project record); this machine's own files are the fallback.
+  const metadata = createAccountProjectMetadata({
+    adeDir: resolveMachineAdeLayout().adeDir,
+    userId: resolveCurrentAttentionAccountOwnerId,
+    token: () => accountBridge.getAccessToken(),
+    baseUrl: () => accountBridge.directoryBaseUrl(),
+    warn: (event) => getCtx().logger.warn(event),
+  });
+  const linked = (root: string) => metadata.linked(new ProjectRegistry().findAtRootPath(root));
   const desktopProjectRecords = createDesktopProjectRecords({
+    metadata, linked,
+    thumbnail: (root) => resolveMobileProjectIconDataUrl(root, { nativeImage }),
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4678,6 +4721,7 @@ export function registerIpc({
   // Display names: the account's for a repository (through the addresses this
   // computer proved), this computer's project list for a folder with none.
   const desktopProjectNames = createDesktopProjectNames({
+    metadata, linked,
     accountSettings: {
       get: (scope, key) => accountSettingsSyncService.get(scope, key),
       set: (scope, key, value) => accountSettingsSyncService.set(scope, key, value),
@@ -4763,9 +4807,7 @@ export function registerIpc({
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Failed to set project icon: ${message}`);
       }
-      // The icon is set here either way; the shared copy is best effort.
-      await desktopProjectRecords.shareLocalIcon(validatedRoot);
-      return icon;
+      return await desktopProjectRecords.shareLocalIcon(validatedRoot) ?? icon;
     },
   );
 
@@ -4994,6 +5036,35 @@ export function registerIpc({
   // The account's project list as a machine last read it: this computer's
   // brain, or a connected machine (`targetId`) for a client with no brain of
   // its own. A read of a JSON file on that machine; no server call.
+  const copyOperation = async (method: string, args: Record<string, unknown>, targetId?: string | null) => {
+    if (!COPY_ACTIONS.some((name) => name === method)) throw new Error("Unknown project request.");
+    if (targetId) return runtimeBridge.callMachineMethod(targetId, method, args, { timeoutMs: 30_000 });
+    if (localRuntimeConnectionPool) return localRuntimeConnectionPool.callSync(method, args, { timeoutMs: 30_000 });
+    return createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: (input) => getCtx().projectScaffoldService.cloneRepository(input), analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).command(method, args);
+  };
+  handle(IPC.projectsCopyOperation, (_event, { method, args, targetId }) => copyOperation(method, args, targetId));
+  // Home can be open without a runtime event stream. Watch the parent
+  // directory because the brain replaces the snapshot atomically.
+  if (localRuntimeConnectionPool) {
+    const file = accountProjectStatePath(resolveMachineAdeLayout().adeDir);
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const watcher = fs.watch(path.dirname(file), { persistent: false }, (_event, name) => {
+        if (name !== path.basename(file) || timer) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          for (const win of BrowserWindow.getAllWindows()) {
+            if (!win.isDestroyed()) win.webContents.send(IPC.projectAccountListChanged);
+          }
+        }, 50);
+      });
+      watcher.on("error", () => watcher.close());
+      app.once("will-quit", () => { watcher.close(); clearTimeout(timer); });
+    } catch {
+      getCtx().logger.warn("project.account_list_watch_failed");
+    }
+  }
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
     const targetId = typeof arg?.targetId === "string" ? arg.targetId.trim() : "";
     if (targetId) {
@@ -5040,9 +5111,7 @@ export function registerIpc({
     },
   );
 
-  handle(
-    IPC.appAddOnboardingProjects,
-    async (_event, arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
+  const addOnboardingProjects = async (arg: { rootPaths?: unknown } = {}): Promise<RecentProjectSummary[]> => {
       const roots = (Array.isArray(arg?.rootPaths) ? arg.rootPaths : [])
         .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
         .map((value) => path.resolve(value.trim()))
@@ -5066,8 +5135,53 @@ export function registerIpc({
         clearRecentProjectSummaryCache();
       }
       return listRecentProjectSummaries({ force: true });
+  };
+  handle(IPC.appAddOnboardingProjects, (_event, arg) => addOnboardingProjects(arg));
+  /** Runs a T3 Code step in the brain that owns a local project, or in this process when it runs projects itself. */
+  const onLocalT3Project = async <T>(
+    root: string,
+    method: "desktop.importT3History" | "desktop.forkT3History",
+    args: Record<string, unknown>,
+    here: (chat: ReturnType<typeof createAgentChatService>) => Promise<T>,
+  ): Promise<T> => {
+    if (localRuntimeConnectionPool) {
+      return localRuntimeConnectionPool.callSyncForRoot<T>(root, method, args, { timeoutMs: T3_HISTORY_CALL_TIMEOUT_MS });
+    }
+    const chat = getProjectContext?.(root)?.agentChatService;
+    if (!chat) throw new Error("Project unavailable");
+    return here(chat);
+  };
+  const t3Import = createT3Import({
+    warn: (event, details) => getCtx().logger.warn(event, details),
+    ended: (outcome, copied) => captureT3ImportAnalytics({ analytics: productAnalyticsService, outcome, copied }),
+    knownRoots: localRecentRoots,
+    read: readT3InChild,
+    add: async (roots) => {
+      for (let i = 0; i < roots.length; i += 40) await addOnboardingProjects({ rootPaths: roots.slice(i, i + 40) });
     },
-  );
+    save: (root, histories) => onLocalT3Project(
+      root, "desktop.importT3History", { histories }, (chat) => chat.importT3History(histories),
+    ),
+  });
+  handle(IPC.appT3Import, (event, request: T3Request) => t3Import(event.sender.id, request, async save => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent) throw new Error("Window unavailable.");
+    const filters = [{ name: "T3 Code preferences", extensions: ["json"] }];
+    if (save) {
+      const result = await dialog.showSaveDialog(parent, { filters, defaultPath: "t3-preferences.json" });
+      return result.canceled ? undefined : result.filePath;
+    }
+    const result = await dialog.showOpenDialog(parent, { filters, properties: ["openFile"] });
+    return result.canceled ? undefined : result.filePaths[0];
+  }));
+  // Pin the new chat to the local project that displayed the copy, even
+  // when the foreground project changed while the person was composing.
+  handle(IPC.appT3Fork, async (event, root: string, fork: T3Fork): Promise<T3ForkResult> => {
+    // The same check that let this window read the copy.
+    const known = typeof root === "string" && root.trim() && runtimeBridge.authorizedLocalRoot(BrowserWindow.fromWebContents(event.sender)?.id ?? null, root);
+    if (!known) throw new Error("Reopen the local project to continue.");
+    return onLocalT3Project(known, "desktop.forkT3History", { fork }, (chat) => chat.forkT3History(fork));
+  });
 
   handle(
     IPC.projectFindForRepo,
@@ -5121,7 +5235,7 @@ export function registerIpc({
     // Pass the shell's version so remote runtime binary selection/verification
     // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
     // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
-    appVersion: app.getVersion(),
+    appVersion: shellAppVersion(app.getVersion()),
     authorizeLocalRuntimeRoot: (session, requestedRootPath) => {
       const binding = session?.binding;
       // A tab bound to another machine may hold no origin (restored from older
@@ -5197,7 +5311,8 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template });
+        if ("validateOnly" in arg && arg.validateOnly === true) return validateProjectDestination(arg);
+        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);
       }
@@ -5233,20 +5348,15 @@ export function registerIpc({
       const url = typeof arg?.url === "string" ? arg.url.trim() : "";
       const name = typeof arg?.name === "string" ? arg.name.trim() : undefined;
       if (!url) throw new Error("Repository URL is required.");
-      const ctx = getCtx();
-      // No folder: the default one, as a clone on another machine does.
-      const parentDir = (typeof arg?.parentDir === "string" ? arg.parentDir.trim() : "")
-        || ctx.projectScaffoldService.getDefaultParentDir(listLocalRecentProjectSummaries());
       let result: CloneProjectResult;
       try {
-        // A folder that already holds a complete checkout of this repository is
-        // the answer, as for a clone on another machine; any other folder there
-        // is still refused.
-        result = await ctx.projectScaffoldService.cloneRepository({
-          url,
-          parentDir,
-          ...(name ? { name } : {}),
-        }, { reuseExistingCheckout: true });
+        if (localRuntimeConnectionPool) {
+          result = await localRuntimeConnectionPool.callSync<CloneProjectResult>("projects.clone",
+            { url, name, parentDir: arg.parentDir, catalogVisibility: "recent", registrationSource: "desktop" }, { timeoutMs: 600_000 });
+        } else {
+          result = await createProjectCopyService({ registry: new ProjectRegistry(), user: () => accountBridge.status().userId ?? null,
+        clone: getCtx().projectScaffoldService.cloneRepository, analytics: productAnalyticsService, analyticsSurface: "desktop", logger: getCtx().logger }).legacy({ url, name, parentDir: arg.parentDir });
+        }
       } catch (error) {
         captureProjectClone("failed", projectCloneFailureKind(error));
         return surfaceCodedError(error);
@@ -5273,8 +5383,7 @@ export function registerIpc({
   );
 
   handle(IPC.projectGetDefaultParentDir, async (): Promise<string> => {
-    const ctx = getCtx();
-    return ctx.projectScaffoldService.getDefaultParentDir(listLocalRecentProjectSummaries());
+    return await copyOperation("projects.getDefaultFolder", {}) as string;
   });
 
   handle(IPC.projectCloseCurrent, async (): Promise<void> => {
@@ -5530,7 +5639,7 @@ export function registerIpc({
       if (!rootPath) return getCtx().project;
       const ctx = getCtx();
       if (ctx.hasUserSelectedProject && rootPath === ctx.project.rootPath) return ctx.project;
-      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id });
+      return await switchProjectFromDialog(rootPath, { webContentsId: event.sender.id, savedProject: true });
     } catch (error) {
       return surfaceCodedError(error);
     }
@@ -5759,7 +5868,7 @@ export function registerIpc({
       execFile(
         "/usr/bin/osascript",
         ["-l", "JavaScript", "-e", "ObjC.import('ServiceManagement'); $.SMAppService.openSystemSettingsLoginItems(); 'ok'"],
-        { timeout: 5_000 },
+        { timeout: 5_000, windowsHide: true },
         (error) => resolve(!error),
       );
     });
@@ -5775,7 +5884,7 @@ export function registerIpc({
   // The hard reset. The plan and the work both run in the CLI engine; this
   // process only shows the plan, hands off, and gets out of the way.
   handle(IPC.machineResetPlan, async (): Promise<MachineResetPlan> => {
-    return await planMachineResetFromDesktop(app.getVersion());
+    return await planMachineResetFromDesktop(effectiveAppVersion(app.getVersion()));
   });
 
   // One confirmation at a time: a second call while the dialog is up would
@@ -5807,7 +5916,7 @@ export function registerIpc({
       machineResetConfirmPending = false;
     }
     if (confirmed.response !== 1) return { started: false, cancelled: true };
-    const result = startMachineResetFromDesktop({ rescue, rescueDir }, app.getVersion());
+    const result = startMachineResetFromDesktop({ rescue, rescueDir }, effectiveAppVersion(app.getVersion()));
     if (!result.started) return { started: false, error: result.error };
     // Long enough for this reply to reach the window. `exit`, not `quit`: a
     // quit can be held open by "chats are still running" prompts, and the
@@ -5832,7 +5941,16 @@ export function registerIpc({
    * trust boundary, so every field is type-checked and length-capped, and the
    * project root is only ever one main itself recognises.
    */
-  const readDiagnosticReportContext = (arg: DiagnosticReportRequestPayload | undefined) => {
+  const boundedRemoteToken = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed.slice(0, 128) : null;
+  };
+
+  const readDiagnosticReportContext = (
+    arg: DiagnosticReportRequestPayload | undefined,
+    windowId: number | null,
+  ) => {
     const surface = typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown";
     const requestedRoot = typeof arg?.projectRoot === "string" ? arg.projectRoot.trim() : "";
     const resolvedRoot = requestedRoot ? resolveRequestedProjectRoot(requestedRoot) : null;
@@ -5842,12 +5960,27 @@ export function registerIpc({
     // report about this failure. Reporting stays possible either way — the
     // report degrades to machine-level state and says so.
     const rootWasRejected = Boolean(requestedRoot) && !resolvedRoot;
+    const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+    const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
+    const remoteMachineKey = boundedRemoteToken(arg?.remoteMachineKey);
+    const explicitLocalOnly = arg?.localOnly === true || (arg?.remoteTargetId === null && !remoteMachineKey);
+    const remoteTargetId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteTargetId) ?? (remoteMachineKey ? null : windowRemote?.targetId ?? null));
+    const remoteProjectId = explicitLocalOnly
+      ? null
+      : (boundedRemoteToken(arg?.remoteProjectId)
+        ?? (!remoteMachineKey && remoteTargetId === windowRemote?.targetId ? windowRemote?.projectId ?? null : null));
     return {
       surface,
       headline: typeof arg?.headline === "string" ? arg.headline.slice(0, 300) : null,
       code: typeof arg?.code === "string" ? arg.code.slice(0, 120) : null,
       technicalDetail: typeof arg?.technicalDetail === "string" ? arg.technicalDetail.slice(0, 16_000) : null,
       projectRoot: rootWasRejected ? null : resolvedRoot ?? openProjectRootOrNull(),
+      remoteTargetId,
+      remoteMachineKey,
+      remoteProjectId,
+      ...(explicitLocalOnly ? { localOnly: true } : {}),
       extraNotes: rootWasRejected
         ? ["requested project root was not recognised; machine-level state only"]
         : undefined,
@@ -5869,9 +6002,12 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsAutoReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<void> => {
       const code = typeof arg?.code === "string" ? arg.code : "";
       if (!autoDiagnosticsService || !code.trim()) return;
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const windowBinding = getWindowSession ? getWindowSession(windowId)?.binding ?? null : null;
+      const windowRemote = windowBinding?.kind === "remote" ? windowBinding : null;
       await autoDiagnosticsService.report({
         failureCode: code,
         surface: typeof arg?.surface === "string" && arg.surface.trim() ? arg.surface.trim() : "unknown",
@@ -5880,6 +6016,9 @@ export function registerIpc({
           ? arg.technicalDetail.slice(0, 16_000)
           : null,
         projectRoot: getCtx().project?.rootPath ?? null,
+        remoteTargetId: windowRemote?.targetId ?? null,
+        remoteProjectId: windowRemote?.projectId ?? null,
+        ...(!windowRemote ? { localOnly: true } : {}),
       });
     },
   );
@@ -5901,8 +6040,11 @@ export function registerIpc({
    */
   handle(
     IPC.diagnosticsPrepareReport,
-    async (_event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
-      const context = arg && typeof arg === "object" ? readDiagnosticReportContext(arg) : undefined;
+    async (event, arg: DiagnosticReportRequestPayload | undefined): Promise<DiagnosticsPrepareResult> => {
+      const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
+      const context = arg && typeof arg === "object"
+        ? readDiagnosticReportContext(arg, windowId)
+        : readDiagnosticReportContext({ surface: "settings_manual" }, windowId);
       return (await autoDiagnosticsService?.prepareManual(context)) ?? { ok: false, reason: "failed" };
     },
   );
@@ -5965,11 +6107,11 @@ export function registerIpc({
       if (result.ok) {
         const publicIssueUrl = buildPublicIssueUrl({
           reference: result.reference,
-          appVersion: app.getVersion(),
+          appVersion: effectiveAppVersion(app.getVersion()),
           channel: resolveReleaseChannel({
             env: process.env,
             packaged: reportsAsPackagedRelease(app.isPackaged),
-            version: app.getVersion(),
+            version: effectiveAppVersion(app.getVersion()),
           }),
           osFamily: osFamilyOf(process.platform),
         });
@@ -6340,7 +6482,7 @@ export function registerIpc({
       {
         projectRoot: ctx.project.rootPath,
         logger: ctx.logger,
-        clientVersion: process.env.ADE_CLI_VERSION?.trim() || app.getVersion(),
+        clientVersion: process.env.ADE_CLI_VERSION?.trim() || effectiveAppVersion(app.getVersion()),
       },
       parseMuseSettingsRunArgs(args),
     );
@@ -7737,6 +7879,7 @@ export function registerIpc({
   const normalizeExternalSessionImportArgs = (arg: unknown): ExternalSessionImportArgs => {
     if (!isRecord(arg)) throw new Error("external session import expects an object payload.");
     const record = arg as Record<string, unknown>;
+    if ("repairClippedMessages" in record) throw new Error("Message repair requires a local project terminal.");
     const { provider, target, mode } = record;
     if (!isExternalSessionProvider(provider)) {
       throw new Error("external session import provider is invalid.");
@@ -8307,6 +8450,15 @@ export function registerIpc({
     );
   });
 
+  const laneFinish = async () => {
+    const ctx = getCtx();
+    const { buildLaneFinishServiceForRuntime } = await import("../adeActions/registry");
+    if (!ctx.laneService) throw new Error("Open the project before merging.");
+    return buildLaneFinishServiceForRuntime({ projectRoot: ctx.project.rootPath, logger: ctx.logger,
+      laneService: ctx.laneService, agentChatService: ctx.agentChatService, automationService: ctx.automationService });
+  };
+  handle(IPC.lanesFinish, async (_event, args) => (await laneFinish()).finishLane(args));
+  handle(IPC.lanesUndoFinish, async (_event, args) => (await laneFinish()).undoLaneFinish(args));
   handle(IPC.lanesCreate, async (_event, arg: CreateLaneArgs): Promise<LaneSummary> => {
     const ctx = ensureLaneContext();
     const lane = await ctx.laneService.create({
@@ -9098,6 +9250,7 @@ export function registerIpc({
     return {
       sessionId: parseAgentChatRecoveryIdentifier(record.sessionId, "sessionId"),
       turnId: parseAgentChatRecoveryIdentifier(record.turnId, "turnId"),
+      ...(typeof record.provider === "string" && record.provider.trim() ? { provider: record.provider.trim() } : {}),
       action: record.action,
     };
   };
@@ -9180,6 +9333,7 @@ export function registerIpc({
           }
         : {}),
       ...(normalizeLaneBranchVarValues(record.branchVars) ? { branchVars: normalizeLaneBranchVarValues(record.branchVars) } : {}),
+      ...(normalizeAvoidLaneNames(record.avoidLaneNames) ? { avoidLaneNames: normalizeAvoidLaneNames(record.avoidLaneNames)! } : {}),
     };
   };
 
@@ -10110,7 +10264,8 @@ export function registerIpc({
       await ensureAgentChatContext().agentChatService.resolveCrossMachineBatchMoveApproval(arg),
   );
 
-  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void> => {
+  // A send that joined a full queue was dropped: the answer says so (`assertSendTaken`).
+  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void | AgentChatSteerResult> => {
     const ctx = ensureAgentChatContext();
     // Host-only metadata is stripped at the boundary. `scheduledWake` and
     // `usageLimitResume: "manual"` exempt a message from the auto-resume cancel
@@ -10122,7 +10277,7 @@ export function registerIpc({
     const metadata = stripHostOnlyChatMetadata(
       arg?.metadata as Record<string, unknown> | null | undefined,
     );
-    await ctx.agentChatService.sendMessage(
+    return await ctx.agentChatService.sendMessage(
       { ...arg, ...(metadata ? { metadata } : { metadata: undefined }) } as AgentChatSendArgs,
       { awaitDispatch: true },
     );
@@ -10508,6 +10663,9 @@ export function registerIpc({
     },
   );
 
+  handle(IPC.agentChatCreateEventWait, (_event, arg) => ensureAgentChatContext().agentChatService.createEventWait(arg));
+  handle(IPC.agentChatListEventWaits, (_event, arg) => ensureAgentChatContext().agentChatService.listEventWaits(arg));
+  handle(IPC.agentChatCancelEventWait, (_event, arg) => ensureAgentChatContext().agentChatService.cancelEventWait(arg));
   handle(
     IPC.agentChatCreateScheduledWork,
     async (_event, arg: AgentChatCreateScheduledWorkArgs): Promise<AgentChatCreateScheduledWorkResult> => {
@@ -10646,6 +10804,7 @@ export function registerIpc({
       sdp: arg.sdp,
       existingCall: arg.existingCall,
       preferences: arg.preferences ?? null,
+      fallbackFrom: arg.fallbackFrom ?? null,
     });
   });
 
@@ -10655,6 +10814,8 @@ export function registerIpc({
     await ctx.agentChatService.stopCodexRealtime({
       sessionId: arg.sessionId,
       ...(typeof arg.token === "string" ? { token: arg.token } : {}),
+      ...(arg.endReason ? { endReason: arg.endReason } : {}),
+      ...(arg.error ? { error: arg.error } : {}),
     });
   });
 
@@ -10664,6 +10825,48 @@ export function registerIpc({
       throw new Error("A chat session id and voice token are required.");
     }
     return ctx.agentChatService.getCodexRealtimeState({ sessionId: arg.sessionId, token: arg.token });
+  });
+
+  handle(IPC.agentChatGeminiVoiceStart, async (_event, arg: AgentChatGeminiVoiceStartArgs): Promise<AgentChatGeminiVoiceStartResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string") throw new Error("A chat session id is required.");
+    return ctx.agentChatService.startGeminiVoice({
+      sessionId: arg.sessionId,
+      preferences: arg.preferences ?? null,
+      fallbackFrom: arg.fallbackFrom ?? null,
+      openSurfaces: Array.isArray(arg.openSurfaces) ? arg.openSurfaces : undefined,
+      ...(typeof arg.timeZone === "string" ? { timeZone: arg.timeZone } : {}),
+    });
+  });
+
+  handle(IPC.agentChatGeminiVoiceTool, async (_event, arg: AgentChatGeminiVoiceToolArgs): Promise<AgentChatGeminiVoiceToolResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string" || typeof arg.token !== "string" || typeof arg.name !== "string") {
+      throw new Error("A chat session id, voice token, and tool name are required.");
+    }
+    return ctx.agentChatService.executeGeminiVoiceTool({
+      sessionId: arg.sessionId,
+      token: arg.token,
+      callId: typeof arg.callId === "string" ? arg.callId : "",
+      name: arg.name,
+      arguments: arg.arguments && typeof arg.arguments === "object" && !Array.isArray(arg.arguments)
+        ? arg.arguments
+        : undefined,
+    });
+  });
+
+  handle(IPC.agentChatGeminiVoiceSync, async (_event, arg: AgentChatGeminiVoiceSyncArgs): Promise<AgentChatGeminiVoiceSyncResult> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string" || typeof arg.token !== "string") {
+      throw new Error("A chat session id and voice token are required.");
+    }
+    return ctx.agentChatService.syncGeminiVoiceState(arg);
+  });
+
+  handle(IPC.agentChatGeminiVoiceStop, async (_event, arg: AgentChatGeminiVoiceStopArgs): Promise<void> => {
+    const ctx = ensureAgentChatContext();
+    if (!arg || typeof arg.sessionId !== "string") throw new Error("A chat session id is required.");
+    await ctx.agentChatService.stopGeminiVoice(arg);
   });
 
   handle(IPC.agentChatGoalControl, async (_event, arg: { op?: unknown; args?: AgentChatGoalArgs }): Promise<ChatGoal | null> => {
@@ -10837,7 +11040,7 @@ export function registerIpc({
 
   handle(IPC.agentChatGetEventHistory, async (
     _event,
-    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; afterOffset?: number; historyGeneration?: number },
+    arg: { sessionId?: string; maxEvents?: number; maxBytes?: number; includeLeadingMessage?: boolean; afterOffset?: number; historyGeneration?: number },
   ): Promise<AgentChatEventHistorySnapshot> => {
     const ctx = getCtx();
     const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
@@ -10866,6 +11069,7 @@ export function registerIpc({
     const historyGeneration = Number.isSafeInteger(arg?.historyGeneration) ? arg.historyGeneration : undefined;
     const options = maxEvents != null || maxBytes != null || afterOffset != null
       ? {
+          ...(arg?.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(maxEvents != null ? { maxEvents } : {}),
           ...(maxBytes != null ? { maxBytes } : {}),
           ...(afterOffset != null && historyGeneration != null ? { afterOffset, historyGeneration } : {}),
@@ -11274,7 +11478,7 @@ export function registerIpc({
           sceneStillFileLabel(title),
           "png",
         );
-        fs.writeFileSync(artifactPath, bytes);
+        await fs.promises.writeFile(artifactPath, bytes);
         const record: SceneStillRecord = {
           uri: toProjectArtifactUri(projectRoot, artifactPath),
           artifactId: null,
@@ -11330,7 +11534,7 @@ export function registerIpc({
     },
   );
 
-  handle(IPC.iosSimulatorGetStatus, async () => ensureIosSimulator().getStatus());
+  handle(IPC.iosSimulatorGetStatus, async (_event, arg = {}) => ensureIosSimulator().getStatus(arg ?? {}));
 
   handle(IPC.iosSimulatorListDevices, async () => ensureIosSimulator().listDevices());
 
@@ -11459,6 +11663,7 @@ export function registerIpc({
   handle(IPC.iosSimulatorTypeText, async (_event, arg) => ensureIosSimulator().typeText(arg));
 
   handle(IPC.iosSimulatorDrag, async (_event, arg) => ensureIosSimulator().drag(arg));
+  handle(IPC.iosSimulatorTouch, async (_event, arg) => ensureIosSimulator().touch(arg));
 
   handle(IPC.iosSimulatorSwipe, async (_event, arg) => ensureIosSimulator().swipe(arg));
 
@@ -13299,11 +13504,19 @@ export function registerIpc({
     return getOpenAccountContexts(getResourceUsageContexts?.() ?? [getCtx()]);
   };
 
+  /** Every window hangs up its voice call: the computer sleeps or locks, or the account signed out. */
+  const broadcastVoiceSuspend = (reason: Exclude<VoiceHangUpReason, "switched">) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IPC.voiceSystemSuspend, { reason });
+      }
+    }
+  };
+
   // Machine-owned ADE account (Clerk identity, #815). The bridge owns the auth
   // service in main and only ever exposes the token-free surface to the
   // renderer — getToken is deliberately never wired here.
   const accountBridge = createAccountBridge({
-    getProjectRoot: () => getCtx().project.rootPath ?? null,
     reconcileAccountOwnership: (currentOwnerUserId, reconcileOptions) => {
       const signedOut = !currentOwnerUserId && reconcileOptions?.signedOut === true;
       try {
@@ -13372,6 +13585,8 @@ export function registerIpc({
           error: error instanceof Error ? error.message : String(error ?? ""),
         });
       }
+      // A sign-out in the CLI or the brain, or another account signing in here.
+      broadcastVoiceSuspend("signed-out");
     },
     // Routed to the brain rather than performed here: the push revocation's
     // live gate is in that process, and this client initializes as `cto`
@@ -13409,6 +13624,17 @@ export function registerIpc({
       info: (message, meta) => getCtx().logger.info(message, meta),
       warn: (message, meta) => getCtx().logger.warn(message, meta),
     },
+  });
+  surveyService?.connectAccount(accountBridge);
+  handle(IPC.projectsReadHosted, async (_event, input) => {
+    const { readHostedProject } = await import("../../../shared/adeCloud/accountReader");
+    const list = await localRuntimeConnectionPool?.callSync<unknown>("projects.accountList", {});
+    return readHostedProject(input, coerceAccountProjectListResult(list), accountBridge.directoryBaseUrl(), await accountBridge.getAccessToken() ?? "");
+  });
+  handle(IPC.projectsCreateHosted, (_event, input) => accountBridge.projectRequest("/account/projects/hosted", hostedCreateInput(input)));
+  handle(IPC.projectsNameFromPrompt, async (_event, input: { prompt: string; modelId?: string | null }) => {
+    const { resolveProjectNameFromPrompt } = await import("../projects/projectNaming");
+    return resolveProjectNameFromPrompt({ prompt: input.prompt, sessionModelId: input.modelId });
   });
   try {
     const initialAccountStatus = accountBridge.status();
@@ -13820,6 +14046,7 @@ export function registerIpc({
   // through its machine route. The key goes in (`connect`), never out.
   const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set([
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "setAllowLocalAscLogin", "getLocalWebSessionStatus",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
     "appleIdWarmSession", "listApps", "appStatus", "activity",
   ]);
@@ -13906,6 +14133,7 @@ export function registerIpc({
     // This computer's brain, with no project: the actions are the account's
     // (`cloud.call`, ADE_ACTION_MACHINE_SCOPED), so a window with no project
     // here, or only one on another machine, reaches them too.
+    isBrainConnected: () => localRuntimeConnectionPool?.getStatus().connectionState === "connected",
     brainAction: async (action, actionArgs) => {
       const pool = localRuntimeConnectionPool;
       if (!pool) {
@@ -13945,9 +14173,9 @@ export function registerIpc({
       });
     },
     // Which box actions people take from ADE. One prefixed outcome per action
-    // and a six-hour dedupe each: at most 32 accepted events a day.
+    // and a six-hour dedupe each: at most 44 accepted events a day.
     recordMachineAction: (action) => {
-      const outcome = `box_${action}`;
+      const outcome = `box_${action.replace("-", "_")}`;
       productAnalyticsService?.capture({
         event: "ade_feature_used",
         surface: "desktop",
@@ -13972,6 +14200,32 @@ export function registerIpc({
     logger: { info: (event, meta) => getCtx().logger.info(event, meta), warn: (event, meta) => getCtx().logger.warn(event, meta) },
   });
   cloudWakeForPair = cloudWakeForPairFn;
+  onDiagnosticsRemoteReadersReady?.({
+    getSnapshot: () => runtimeBridge.snapshot(),
+    collectRemote: (hint) => collectRemoteDiagnostics(
+      {
+        getSnapshot: () => runtimeBridge.snapshot(),
+        getCachedCloudInstances: () => cloudMachines.recentInstances(30 * 60_000),
+        isKnownCloudMachineKey: (machineKey) => cloudMachines.isKnownCloudMachineKey(machineKey),
+        readCloudInstance: async (instanceId) => {
+          try {
+            const provider = await cloudClient();
+            return provider ? await provider.getInstance(instanceId) : null;
+          } catch (error) {
+            getCtx().logger.warn("diagnostics.remote_cloud_instance_read_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+          }
+        },
+        callConnectedMachine: (targetId, method, params, options) =>
+          runtimeBridge.callConnectedMachineMethod(targetId, method, params, options),
+        getLinkRoundTripMs: (targetId) => runtimeBridge.remoteLinkRoundTripMs(targetId),
+        logger: getCtx().logger,
+      },
+      hint,
+    ),
+  });
   // DAEX Scouts: a send to a scout whose cloud computer rests goes to the
   // account's queue; a cloud home this computer never saved is paired (and
   // woken) by its account key. Both go to that machine only.
@@ -14022,6 +14276,7 @@ export function registerIpc({
       runtimeBridge.removeTargetsForMachine({ machineKey: machine.machineKey, hostname: machine.instanceId });
     },
     pairMachine: (machineKey) => accountBridge.pairMachine(machineKey),
+    connectMachine: machineConnector.connect,
     remote: runtimeBridge.remoteForMain,
     analytics: productAnalyticsService ?? null,
     // C4: the account's GitHub sign-in, checked before a computer is made.
@@ -14238,6 +14493,65 @@ export function registerIpc({
     approval: await composioClient.resolveApproval(args.requestId, args.decision),
   }));
 
+  // DAEX Voice (`gemini-live-1`): ephemeral token minting via account-directory
+  // (paid plans) or BYO Gemini API key stored via `apiKeyStore`, plus usage
+  // settlement, sample preview, and OS sleep/screen-lock auto-hangup.
+  const daexVoiceMain = createDaexVoiceMainService({
+    getDirectoryBaseUrl: () => accountBridge.directoryBaseUrl(),
+    getAccountToken: async () => (accountBridge.status().signedIn ? await accountBridge.getAccessToken().catch(() => null) : null),
+    getAccountUserId: () => {
+      const status = accountBridge.status();
+      return status.signedIn ? status.userId ?? null : null;
+    },
+    isSignedIn: () => accountBridge.status().signedIn,
+    getMachineKey: () => {
+      try {
+        return getOrCreateLocalAccountMachineIdentity().machineKey;
+      } catch {
+        return null;
+      }
+    },
+    sampleCacheDir: path.join(app.getPath("userData"), "voice-samples-v2"),
+    logger: getCtx().logger,
+    analytics: productAnalyticsService ?? null,
+  });
+  handle(IPC.voiceStatus, async (_event, args?: { forceRefresh?: boolean }) =>
+    await daexVoiceMain.getStatus(args),
+  );
+  handle(IPC.voiceSaveByoKey, async (_event, args: { key: string }) =>
+    await daexVoiceMain.saveByoKey(typeof args?.key === "string" ? args.key : ""),
+  );
+  handle(IPC.voiceRemoveByoKey, async () => await daexVoiceMain.removeByoKey());
+  handle(IPC.voiceVerifyByoKey, async () => await daexVoiceMain.verifyByoKey());
+  handle(IPC.voiceMintSession, async (_event, args: DaexVoiceMintSessionArgs) =>
+    await daexVoiceMain.mintSession(args),
+  );
+  handle(IPC.voiceExchangeWebRtcSdp, async (_event, args: { interactionId: string; authToken: string; offerSdp: string }) =>
+    await daexVoiceMain.exchangeWebRtcSdp(args),
+  );
+  handle(IPC.voiceRevokeToken, async (_event, args: { interactionId: string; authToken: string; source: "daex" | "byo" }) => {
+    await daexVoiceMain.revokeToken(args);
+  });
+  handle(IPC.voiceReportUsage, async (_event, args: DaexVoiceUsageReportArgs) => {
+    await daexVoiceMain.reportUsage(args);
+  });
+  handle(IPC.voiceSample, async (_event, args: { voice: string }) =>
+    await daexVoiceMain.sampleVoice(typeof args?.voice === "string" ? args.voice : ""),
+  );
+
+  const endVoiceCallsBeforeSignOut = () =>
+    daexVoiceMain.endCallsBeforeSignOut(() => broadcastVoiceSuspend("signed-out"));
+
+  // Auto-hangup any live desktop voice call when the OS sleeps or locks screen (macOS & Windows).
+  const onVoiceSuspend = () => broadcastVoiceSuspend("suspend");
+  const onVoiceLockScreen = () => broadcastVoiceSuspend("lock-screen");
+  powerMonitor.on("suspend", onVoiceSuspend);
+  powerMonitor.on("lock-screen", onVoiceLockScreen);
+  app.once("will-quit", () => {
+    powerMonitor.removeListener("suspend", onVoiceSuspend);
+    powerMonitor.removeListener("lock-screen", onVoiceLockScreen);
+  });
+
   const accountMigrationRunner = createAccountMigrationRunner({
     accountBridge,
     getAccountMigrationGeneration: () => accountBridge.getMigrationGeneration(),
@@ -14437,7 +14751,15 @@ export function registerIpc({
     },
   );
 
+  // Main asks, not the renderer: the packaged page's policy (`rendererCsp.ts`) keeps it off the network.
+  handle(IPC.accountPromoOffer, async (_event, arg: { code?: unknown }): Promise<PromoOffer> => {
+    const code = parseCloudCode(arg?.code);
+    return code?.kind === "promo" ? await accountBridge.promoOffer(code.code) : { state: "closed" };
+  });
+
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
+    await accountBridge.waitUntilSignOutCanSave();
+    await endVoiceCallsBeforeSignOut();
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
@@ -14450,6 +14772,7 @@ export function registerIpc({
   // The person deletes their own account (Settings › Account). Account level:
   // no pin. The token stays in main; the account server removes the rest.
   handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
+    await endVoiceCallsBeforeSignOut();
     const status = await accountBridge.deleteAccount();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
@@ -14465,6 +14788,8 @@ export function registerIpc({
 
   // The account's project list (S13): account calls with this computer's own
   // token. No machine pin: the list belongs to the account, not to a machine.
+  handle(IPC.projectAccountMetadata, (_event, arg: { id: string; patch: AccountProjectMetadata }) =>
+    metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
   handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
@@ -14603,6 +14928,7 @@ export function registerIpc({
   handle(
     IPC.accountRemoveThisComputer,
     async (): Promise<AdeAccountThisComputerRemovalResult> => {
+      await endVoiceCallsBeforeSignOut();
       return await accountBridge.removeThisComputer();
     },
   );
@@ -15797,16 +16123,23 @@ export function registerIpc({
 
   handle(
     IPC.keepAwakeSetLevel,
-    async (_event, level: unknown): Promise<KeepAwakeSnapshot> => {
+    async (_event, level: unknown, options?: { allowOnBattery?: unknown }): Promise<KeepAwakeSnapshot> => {
       const ctx = getCtx();
       const action = ctx.keepAwakeAction;
       if (!action) throw new Error("Keep-awake settings aren't available until this machine's brain is running.");
+      const allowOnBattery = typeof options?.allowOnBattery === "boolean" ? options.allowOnBattery : undefined;
       try {
-        return await action("setLevel", { level }) as KeepAwakeSnapshot;
+        return await action(
+          "setLevel",
+          allowOnBattery !== undefined ? { level, allowOnBattery } : { level },
+        ) as KeepAwakeSnapshot;
       } catch (error) {
         if (!isUnsupportedAdeActionError(error) || !ctx.keepAwakeService) throw error;
         ctx.keepAwakeService.start();
-        return await ctx.keepAwakeService.setLevel(level);
+        return await ctx.keepAwakeService.setLevel(
+          level,
+          allowOnBattery !== undefined ? { allowOnBattery } : undefined,
+        );
       }
     },
   );
@@ -15866,7 +16199,7 @@ export function registerIpc({
     const accountCtx = await resolveAccountTrackContext();
     return await checkTrackSwitch({
       target: track,
-      runningVersion: app.getVersion(),
+      runningVersion: effectiveAppVersion(app.getVersion()),
       deps: accountCtx
         ? { trafficCopBaseUrl: accountCtx.baseUrl, trafficCopAuth: accountCtx.auth }
         : undefined,
@@ -15878,7 +16211,7 @@ export function registerIpc({
     const track = requireUpdateTrack(target);
     return await switchDesktopUpdateTrack({
       target: track,
-      runningVersion: app.getVersion(),
+      runningVersion: effectiveAppVersion(app.getVersion()),
       accountContext: await resolveAccountTrackContext(),
       autoUpdateService: getCtx().autoUpdateService ?? null,
       productAnalyticsService,
@@ -15969,6 +16302,8 @@ export function registerIpc({
       const lanes = await cloudLaneLife.lanesWithoutComputer().catch(() => []);
       return lanes.some((lane) => lane.laneId === laneId);
     },
+    /** The account's DAEX Upstream chats: a click on one opens it in that tab. */
+    upstream: () => cloudMachines.upstream(),
     /**
      * What a machine's saved chats say about a chat whose computer may be
      * gone (an account read, no wake): its saved copy and the server's own
@@ -16015,8 +16350,49 @@ export function registerIpc({
     },
     resolveTargetIdForMachineKey: runtimeBridge.resolveTargetIdForMachineKey,
     resolveTargetNameForMachineKey: runtimeBridge.resolveTargetNameForMachineKey,
+    // Main-only. Tab search reads an existing catalog and never pairs or
+    // explicitly connects a target to resolve a renderer-supplied pin.
+    searchConnections: () => runtimeBridge.snapshot().connections,
+    async refreshSearchProjects(targetId: string) {
+      if (runtimeBridge.isTargetConnected(targetId)) await runtimeBridge.remoteForMain.projects(targetId);
+    },
     readRemoteArtifactRange: runtimeBridge.readRemoteArtifactRange,
     remoteLinkRoundTripMs: runtimeBridge.remoteLinkRoundTripMs,
+    /**
+     * Which project holds a chat on one of the account's computers (`chats.locate`
+     * on that computer's brain), for a link that names the computer but not the
+     * project. Pairs as an Activity open does; never wakes a sleeping cloud
+     * computer. Null when it can't say (not there, offline, an older brain).
+     */
+    async locateChatOnMachine(machineKey: string, sessionId: string): Promise<ChatLocateAnswer | null> {
+      const key = machineKey.trim();
+      const id = sessionId.trim();
+      if (!key || !id) return null;
+      const readScope = (answer: unknown): ChatLocateAnswer | null => {
+        const value = unwrapChatLocateAnswer(answer);
+        if (chatLocateSaysMissing(value)) return { state: "missing" };
+        const scope = readChatLocateScope(value);
+        return scope?.kind === "project" ? { state: "found", projectId: scope.projectId } : null;
+      };
+      try {
+        if (sameMachineKey(key, runtimeBridge.getLocalMachineIdentity().machineKey)) {
+          const pool = localRuntimeConnectionPool;
+          return pool ? readScope(await pool.callSync<unknown>("chats.locate", { sessionId: id }, { timeoutMs: CHAT_LOCATE_TIMEOUT_MS })) : null;
+        }
+        const reached = await machineConnector.connect(key, { connect: false });
+        if (!reached.ok || reached.address.kind !== "remote") return null;
+        if (await cloudMachineAsleep(key) === true) return null;
+        return readScope(await runtimeBridge.callMachineMethod<unknown>(
+          reached.address.targetId,
+          "chats.locate",
+          { sessionId: id },
+          { timeoutMs: CHAT_LOCATE_TIMEOUT_MS },
+        ));
+      } catch (error) {
+        getCtx().logger.info("deeplink.chat_locate_failed", { error: getErrorMessage(error) });
+        return null;
+      }
+    },
     async openAttentionProject(args: {
       machineKey: string;
       projectId: string;

@@ -121,6 +121,13 @@ function canAnimateStartModeSwitch(): boolean {
 }
 
 let rehearsed = false;
+let rehearsalRetry: number | null = null;
+const REHEARSAL_RETRY_MS = 2_000;
+
+/** An open dialog (the share link, a confirm): a view transition would paint the page over it. */
+function modalDialogOpen(): boolean {
+  return document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]') != null;
+}
 
 /**
  * The first view transition on a computer freezes for about 250 ms while the
@@ -128,8 +135,20 @@ let rehearsed = false;
  * over an unchanged page, which nobody sees, so the first real switch is smooth.
  */
 export function rehearseStartModeSwitch(root: Element | null): void {
+  if (rehearsed) return;
+  // A view transition paints the whole page in the top layer, over any open
+  // dialog. Wait until none is open; the rehearsal stays owed until then.
+  if (modalDialogOpen()) {
+    if (rehearsalRetry == null && root?.isConnected) {
+      rehearsalRetry = window.setTimeout(() => {
+        rehearsalRetry = null;
+        if (root.isConnected && !isInParkedSurface(root)) rehearseStartModeSwitch(root);
+      }, REHEARSAL_RETRY_MS);
+    }
+    return;
+  }
   const box = visibleBox(findDraftComposerHandoffElement(root));
-  if (rehearsed || playing || !box || !canAnimateStartModeSwitch()) return;
+  if (playing || !box || !canAnimateStartModeSwitch()) return;
   rehearsed = true;
   const run = { parts: partsOf("draft", root, box) };
   playing = run;

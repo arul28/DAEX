@@ -9,10 +9,11 @@ import {
   type CloudComputerStatus,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
+import type { CloudComputerRestart } from "../../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
-import { CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacPricePerMinute, type CloudMacPhase } from "../../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacPricePerMinute, type CloudMacPhase } from "../../../../shared/cloudMac";
 import { cloudTierOfMachine, cloudTiers } from "../../../../shared/cloudTiers";
 import { BRAND } from "../../../../shared/brand";
 import { formatAgo } from "../../../lib/format";
@@ -82,15 +83,16 @@ export type CloudMachineFacts = {
   box: CloudLaneMachine | null;
   status: CloudComputerStatus | null;
   account: CloudAccountState | null;
-  updating?: boolean;
+  restart?: CloudComputerRestart | null;
   unavailable?: boolean;
+  signedOut?: boolean;
   /** Its deletion is under way: it reads "Deleting…" and is never read live. */
   deleting?: boolean;
 };
 
 /** The state word every part of the card shares. */
 function stateWordOf(facts: CloudMachineFacts): string {
-  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable, deleting: facts.deleting });
+  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, restart: facts.restart, unavailable: facts.unavailable, signedOut: facts.signedOut, deleting: facts.deleting });
 }
 
 /** "X-Large Linux" / "DAEX Cloud Mac", its specs, and the size icon's tier. */
@@ -243,11 +245,15 @@ function TickingRunCost({ status, awakeSince, rateMilliPerHour, words }: { statu
 /** The popover's handlers: every action the caller can take on this machine. Absent: not offered. */
 export type CloudMachineCardActions = {
   onWake?: () => void;
+  /** A computer that lost its DAEX sign-in: it signs in again (and wakes first). */
+  onSignIn?: () => void;
   onSleep?: () => void;
   onResize?: () => void;
   onKeep?: () => void;
   onDeleteAnyway?: () => void;
   onDeleteLane?: () => void;
+  /** Override for the footer delete button label (defaults to "Delete lane"; borrowed runners say "Delete runner"). */
+  deleteLabel?: string;
   onFree?: () => void;
   onCloudPage: () => void;
   onManageAds?: () => void;
@@ -268,6 +274,7 @@ export function CloudMachineCard({
   facts,
   model,
   idle,
+  idleDetail,
   now,
   statusFailed,
   loading,
@@ -281,6 +288,8 @@ export function CloudMachineCard({
   facts: CloudMachineFacts;
   model: CloudLaneStatusModel;
   idle: CloudIdleCleanupEntry | null;
+  /** Override for the idle-cleanup detail sentence (scouts and runners do not push a lane to GitHub). */
+  idleDetail?: string;
   now: number;
   statusFailed: boolean;
   loading: boolean;
@@ -412,7 +421,7 @@ export function CloudMachineCard({
             tone={held ? "crit" : "warn"}
             icon={<Clock size={13} weight="bold" />}
             title={held ? "Kept: its work couldn't be saved" : `Unused: ${idleCleanupWhen(idle.deletesAt, now)}`}
-            detail={held ? heldIdleSentences(held, now) : `${BRAND.NAME} pushes its work to GitHub first. Keep it to reset its unused days.`}
+            detail={held ? heldIdleSentences(held, now) : (idleDetail ?? `${BRAND.NAME} pushes its work to GitHub first. Keep it to reset its unused days.`)}
             actions={[
               ...(actions.onKeep ? [{ label: "Keep this computer", onClick: actions.onKeep, variant: "solid" as const }] : []),
               ...(held && actions.onDeleteAnyway ? [{ label: "Delete anyway", onClick: actions.onDeleteAnyway, variant: "secondary" as const }] : []),
@@ -423,6 +432,7 @@ export function CloudMachineCard({
           <StatusAlert
             key={line.key}
             line={line}
+            onSignIn={line.key === "signed-out" ? actions.onSignIn : undefined}
             onResize={line.key === "memory" ? actions.onResize : undefined}
             onClear={line.key === "disk" ? clearOffer : undefined}
             onGrowDisk={line.key === "disk" ? actions.onGrowDisk : undefined}
@@ -498,7 +508,7 @@ export function CloudMachineCard({
                 {facts.macPhase === "start_failed" ? "Couldn't start · Try again" : "Start Mac"}
               </CardButton>
             ) : waking ? (
-              <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.macPhase === "queued" ? "In line for a Mac…" : "Starting…"}</CardButton>
+              <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.macPhase === "queued" ? "In line for a Mac…" : facts.signedOut ? "Signing in…" : "Starting…"}</CardButton>
             ) : null
           ) : (
             <>
@@ -509,7 +519,7 @@ export function CloudMachineCard({
               ) : startable && actions.onWake ? (
                 <CardButton variant="primary" onClick={actions.onWake}><SunHorizon size={13} aria-hidden="true" />Wake now</CardButton>
               ) : waking ? (
-                <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.updating ? "Updating…" : "Waking…"}</CardButton>
+                <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{stateWordOf(facts)}</CardButton>
               ) : null}
             </>
           )}
@@ -522,7 +532,7 @@ export function CloudMachineCard({
           )}
           right={actions.onDeleteLane ? (
             <CardButton variant="quiet" tone="danger" onClick={actions.onDeleteLane}>
-              <Trash size={11} aria-hidden="true" />Delete lane
+              <Trash size={11} aria-hidden="true" />{actions.deleteLabel ?? "Delete lane"}
             </CardButton>
           ) : null}
         />
@@ -560,7 +570,7 @@ function StatusReadFailed({ onRetry }: { onRetry?: () => void }) {
 
 /** One of the model's alert lines, promoted to a banner with its action. */
 /** A warn or crit status line as a banner (the card shows only these as banners). */
-function StatusAlert({ line, onResize, onClear, onGrowDisk }: { line: CloudLaneStatusLine; onResize?: () => void; onClear?: () => void; onGrowDisk?: () => void }) {
+function StatusAlert({ line, onSignIn, onResize, onClear, onGrowDisk }: { line: CloudLaneStatusLine; onSignIn?: () => void; onResize?: () => void; onClear?: () => void; onGrowDisk?: () => void }) {
   const tone = line.tone === "crit" ? "crit" : "warn";
   // Memory is only ever an alert when it ran out (`cloudLaneStatusModel`).
   const memory = line.key === "memory";
@@ -574,6 +584,7 @@ function StatusAlert({ line, onResize, onClear, onGrowDisk }: { line: CloudLaneS
       title={title}
       detail={detail}
       actions={[
+        ...(onSignIn ? [{ label: CLOUD_COMPUTER_SIGN_IN_LABEL, onClick: onSignIn, variant: "solid" as const }] : []),
         ...(onResize ? [{ label: "Resize", onClick: onResize }] : []),
         ...(onClear ? [{ label: "Clear caches", onClick: onClear, icon: <Broom size={12} aria-hidden="true" /> }] : []),
         ...(onGrowDisk ? [{ label: "Grow disk", onClick: onGrowDisk, icon: <ArrowsOutLineVertical size={12} aria-hidden="true" /> }] : []),
@@ -675,8 +686,9 @@ export function CloudMachineHeroLive({
   box: boxHint = null,
   inspector = false,
   storage = true,
-  updating,
+  restart,
   unavailable,
+  signedOut,
   deleting = false,
 }: {
   instanceId: string;
@@ -688,8 +700,9 @@ export function CloudMachineHeroLive({
   inspector?: boolean;
   /** Off where the surface shows its own disk breakdown (Settings' look inside). */
   storage?: boolean;
-  updating?: boolean;
+  restart?: CloudComputerRestart | null;
   unavailable?: boolean;
+  signedOut?: boolean;
   deleting?: boolean;
 }) {
   const account = useCloudAccount();
@@ -699,7 +712,7 @@ export function CloudMachineHeroLive({
   const read = useCloudComputerStatus(instanceId);
   useOpenOnlyLivePoll(read.refresh, !deleting && (power === "awake" || power === "waking"));
   const now = useCardClock(30_000);
-  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, updating, unavailable, deleting };
+  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, restart, unavailable, signedOut, deleting };
   return (
     <div className="adecm-card adecm-embed" data-os={os}>
       <CloudMachineHero
