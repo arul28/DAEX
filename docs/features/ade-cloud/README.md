@@ -524,7 +524,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. An undo works until the computer has read the
+  Recently deleted for 30 days. A subagent that can be in another project of that
+  computer (another repository or lane) keeps a delete of its own, which that project
+  does when it next opens (`finishEdit`). An undo works until the computer has read the
   delete (`taken_at`). Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
@@ -2871,7 +2873,8 @@ special case it reads as "offline", and its update as one that did not start.
   can wait for it for ever), and restarts its brain, which ends
   the work that runs there. The brain joins with that code
   (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
-  `needs_approval` (with an approval link) or `done`; a client asks again every
+  `needs_approval` (with an approval link) or `done`, which needs a sign-in of the
+  computer's own account; a client asks again every
   4 s for at most 8 minutes. Only the first request wakes the computer. The
   later ones carry `started`, so one that the person put to sleep meanwhile
   stays asleep and the request answers `computer_asleep`. The code is never

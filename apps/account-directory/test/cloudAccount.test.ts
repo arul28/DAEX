@@ -4436,7 +4436,7 @@ describe("ADE Cloud server launcher", () => {
     seedComputer(harness, { machine_key: "mk-signed-out" }), provide(harness), seedDeviceSignIn();
     const handed: Array<{ launchId: string; join: string }> = [];
     harness.net.hooks.exec = (_id, command) => {
-      if (command.includes("auth status")) return { exit_code: 0, stdout: JSON.stringify({ signedIn: false, sessionState: "expired" }) };
+      if (!command.includes("launch-join.json")) return { exit_code: 0, stdout: JSON.stringify({ signedIn: false, sessionState: "expired" }) };
       handed.push(JSON.parse(atob(/printf %s '([^']+)'/.exec(command)![1]!)) as (typeof handed)[number]);
       return { exit_code: 0, stdout: "handed" };
     };
