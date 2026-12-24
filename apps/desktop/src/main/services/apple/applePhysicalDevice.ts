@@ -8,7 +8,7 @@ import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
-import { sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
+import { isAbortError, sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
 import { runCommandWithLimit } from "../ios/xcodebuildProcess";
 
 const execFileAsync = promisify(execFile);
@@ -1260,7 +1260,10 @@ export async function runOnPhysicalDevice(
         signal: options.signal,
       });
     } catch (error) {
-      const errObj = error as { stdout?: unknown; stderr?: unknown };
+      // The project closed: no build failure to explain.
+      if (options.signal?.aborted) throw error;
+      // Stopped at the time limit: that is the reason, not what half a build printed.
+      const errObj = (isAbortError(error) ? {} : error) as { stdout?: unknown; stderr?: unknown };
       const classified = classifyPhysicalDeviceError({
         stderr: typeof errObj?.stderr === "string" ? errObj.stderr : (error instanceof Error ? error.message : String(error)),
         stdout: typeof errObj?.stdout === "string" ? errObj.stdout : "",

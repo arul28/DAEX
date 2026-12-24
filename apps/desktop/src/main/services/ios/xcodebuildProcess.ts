@@ -7,6 +7,8 @@ import { abortErrorFromSignal, linkAbortSignal, makeAbortError } from "./xcodeBu
 /** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
 const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
 const STALL_CHECK_MS = 15_000;
+/** How much of the end of stderr `runCommandWithLimit` puts in its error message. */
+const LIMITED_ERROR_STDERR_CHARS = 4_000;
 /** From SIGTERM on abort/cancel to SIGKILL escalation on the detached process group. */
 export const ABORT_SIGKILL_GRACE_MS = 5_000;
 /** Bounded window after SIGKILL to confirm the process group actually exited before settling. */
@@ -248,6 +250,11 @@ export async function runCommandWithLimit(
       signal: limit.signal,
       onTeardownPending: (done) => { teardown = done; },
     });
+  } catch (error) {
+    // `execFile` puts what the command said in its message; a caller may show only that.
+    const { stderr } = error as { stderr?: string };
+    if (error instanceof Error && !limit.signal.aborted && stderr) error.message += `\n${stderr.slice(-LIMITED_ERROR_STDERR_CHARS)}`;
+    throw error;
   } finally {
     if (timer) clearTimeout(timer);
     unlink?.();
