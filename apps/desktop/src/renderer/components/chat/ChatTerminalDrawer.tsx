@@ -497,7 +497,8 @@ export const ChatTerminalDrawer = memo(function ChatTerminalDrawer({
     if (!open || creatingTab || !hadTabsRef.current) return;
     hadTabsRef.current = false;
     onToggle();
-  }, [creatingTab, onToggle, open, tabs.length]);
+    // `tabs`, not its length: a reset and a new tab in one batch keep the length.
+  }, [creatingTab, onToggle, open, tabs]);
 
   const disposeTabsOnUnmountRef = useRef(disposeTabsOnUnmount);
   disposeTabsOnUnmountRef.current = disposeTabsOnUnmount;
