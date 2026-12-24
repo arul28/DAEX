@@ -761,7 +761,7 @@ struct WorkToolsPickerGridView: View {
       case .macDesktop(_, let remote, _):
         return externalHost(remote)
       case .appControl:
-        return nil
+        return externalHost(stream.chip?.remote?.machineName)
       }
     }
     switch tab {

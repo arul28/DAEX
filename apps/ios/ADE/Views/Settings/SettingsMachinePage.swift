@@ -92,7 +92,8 @@ struct SettingsMachinePage: View {
                 service: syncService,
                 viewportSize: viewportSize,
                 viewportFold: viewportFold,
-                refreshToken: refreshToken
+                refreshToken: refreshToken,
+                returnToListOnClose: onRemoved == nil
               )
             } else {
               oldHostScreensRow(machine: machine)
@@ -411,6 +412,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
   @ViewBuilder var screens: () -> Screens
 
   @State private var showsAllProjects = false
+  @State private var showsMachineDetails = false
   @State private var stats: SettingsMachineStats? = nil
 
   private static var collapsedProjectCount: Int { 6 }
@@ -428,43 +430,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
         }
 
         if !machine.projects.isEmpty || machine.isLive {
-          VStack(alignment: .leading, spacing: 0) {
-            ADEFlatSectionHeader("Projects", detail: machine.projects.isEmpty ? nil : "\(machine.projects.count)")
-              .padding(.bottom, 4)
-            if machine.projects.isEmpty {
-              Text("No projects open on this computer.")
-                .font(.subheadline)
-                .foregroundStyle(ADEColor.textSecondary)
-                .padding(.vertical, 10)
-            } else {
-              ForEach(projects) { project in
-                if project.id != projects.first?.id { flatHairline }
-                HStack(spacing: 12) {
-                  ADESettingsIconTile(symbol: "folder", tint: .blue, size: 32)
-                  Text(project.displayName)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ADEColor.textPrimary)
-                    .lineLimit(1)
-                  Spacer(minLength: 8)
-                  Text(projectSummary(project))
-                    .font(.adeMono(11.5))
-                    .foregroundStyle(ADEColor.textMuted)
-                }
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-              }
-              if machine.projects.count > Self.collapsedProjectCount {
-                flatHairline
-                Button(showsAllProjects ? "Show fewer" : "Show all \(machine.projects.count)") {
-                  showsAllProjects.toggle()
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(ADEColor.accentText)
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-              }
-            }
-          }
+          projectsSection(projects)
         }
 
         if machine.isLive, let stats, !systemFacts(stats).isEmpty {
@@ -501,24 +467,13 @@ struct SettingsMachinePageContent<Screens: View>: View {
           }
         }
 
-        let details = detailFacts
-        if !details.isEmpty || offlineHelp != nil {
-          VStack(alignment: .leading, spacing: 0) {
-            ADEFlatSectionHeader("Details")
-              .padding(.bottom, 4)
-            if let offlineHelp {
-              Text(offlineHelp)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 8)
-            }
-            ForEach(Array(details.enumerated()), id: \.element.label) { index, fact in
-              if index > 0 { flatHairline }
-              flatFactRow(title: fact.label, value: fact.value)
-            }
-          }
+        if let offlineHelp {
+          Text(offlineHelp)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
+        machineDetails
       }
       .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
       .frame(maxWidth: .infinity)
@@ -536,6 +491,10 @@ struct SettingsMachinePageContent<Screens: View>: View {
     }
     .refreshable {
       if let onRefresh { await onRefresh() }
+    }
+    .onChange(of: machine.id) { _, _ in
+      showsMachineDetails = false
+      showsAllProjects = false
     }
     .task(id: "\(machine.id):\(machine.isLive)") {
       guard machine.isLive, let loadStats else {
@@ -611,11 +570,8 @@ struct SettingsMachinePageContent<Screens: View>: View {
             .fixedSize()
         }
       }
-      if machine.appVersion != nil || (machine.isLive && !machine.projects.isEmpty) {
-        ViewThatFits(in: .horizontal) {
-          HStack(spacing: 12) { statusMetadata }
-          VStack(alignment: .leading, spacing: 4) { statusMetadata }
-        }
+      if machine.needsYouCount > 0 {
+        SettingsMachineActivityLine(machine: machine)
       }
       primaryConnectionAction
       if let error {
@@ -623,17 +579,6 @@ struct SettingsMachinePageContent<Screens: View>: View {
           .padding(.top, 2)
       }
     }
-  }
-
-  @ViewBuilder
-  private var statusMetadata: some View {
-    if let version = machine.appVersion {
-      Text("\(Brand.name) \(adeVersionValue(version))")
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textMuted)
-        .fixedSize()
-    }
-    SettingsMachineActivityLine(machine: machine)
   }
 
   @ViewBuilder
@@ -776,6 +721,9 @@ struct SettingsMachinePageContent<Screens: View>: View {
     } else if machine.platform != .unknown {
       facts.append(Fact(label: "Platform", value: machine.platform.label))
     }
+    if let version = machine.appVersion {
+      facts.append(Fact(label: Brand.name, value: adeVersionValue(version)))
+    }
     // The status line already says "Live", "Online" or "Last seen 3h ago",
     // unless it shows an error or "Connecting…" in its place.
     if !machine.isLive, !machine.online {
@@ -818,10 +766,99 @@ struct SettingsMachinePageContent<Screens: View>: View {
     .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
   }
 
-  private func projectSummary(_ project: RemoteRosterProject) -> String {
-    let lanes = project.lanes.count == 1 ? "1 lane" : "\(project.lanes.count) lanes"
-    guard project.runningCount > 0 else { return lanes }
-    return "\(lanes) · \(project.runningCount) running"
+  private func projectsSection(_ projects: [RemoteRosterProject]) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .firstTextBaseline, spacing: 7) {
+        Text("Projects").font(.headline)
+        if !machine.projects.isEmpty {
+          Text("\(machine.projects.count)")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityAddTraits(.isHeader)
+
+      if projects.isEmpty {
+        Text("No open projects")
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+      } else {
+        VStack(spacing: 0) {
+          ForEach(projects) { project in
+            if project.id != projects.first?.id { flatHairline.padding(.leading, 50) }
+            projectRow(project)
+          }
+          if machine.projects.count > Self.collapsedProjectCount {
+            flatHairline
+            Button(showsAllProjects ? "Show fewer" : "Show all \(machine.projects.count)") {
+              showsAllProjects.toggle()
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(ADEColor.accentText)
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, minHeight: 44)
+          }
+        }
+        .padding(.horizontal, 16)
+        .background(ADEColor.surfaceBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+      }
+    }
+  }
+
+  private func projectRow(_ project: RemoteRosterProject) -> some View {
+    HStack(spacing: 12) {
+      HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: false, size: 38, name: project.displayName)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(project.displayName)
+          .font(.body.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(2)
+        Text(project.lanes.isEmpty ? "No lanes" : project.lanes.count == 1 ? "1 lane" : "\(project.lanes.count) lanes")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+      Spacer(minLength: 0)
+      if project.runningCount > 0 {
+        HStack(spacing: 6) {
+          Circle().fill(ADEColor.accent).frame(width: 6, height: 6)
+          Text("\(project.runningCount) running")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.accentText)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(.vertical, 14)
+    .accessibilityElement(children: .combine)
+  }
+
+  private var machineDetails: some View {
+    DisclosureGroup(isExpanded: $showsMachineDetails) {
+      VStack(spacing: 0) {
+        ForEach(detailFacts, id: \.label) { fact in
+          flatHairline
+          flatFactRow(title: fact.label, value: fact.value)
+        }
+      }
+      .padding(.bottom, 4)
+    } label: {
+      HStack(spacing: 12) {
+        Image(systemName: "info.circle")
+          .foregroundStyle(ADEColor.textSecondary)
+          .accessibilityHidden(true)
+        Text("Machine details")
+          .font(.body.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+        Spacer(minLength: 0)
+      }
+      .frame(minHeight: 54)
+      .contentShape(Rectangle())
+    }
+    .tint(ADEColor.textSecondary)
+    .padding(.horizontal, 16)
+    .background(ADEColor.surfaceBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
   }
 }
 

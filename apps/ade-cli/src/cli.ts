@@ -1696,6 +1696,7 @@ export type CliPlan =
   | { kind: "project-icon-worker"; rootPath: string; additionalRoots?: string[]; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
   | { kind: "init"; targetPath: string | null }
   | { kind: "share-screen"; action: ShareScreenAction; control: boolean; durationMs: number | null }
+  | { kind: "machines-capabilities"; includeProjects: boolean }
   | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
   | { kind: "skill"; rest: string[] }
@@ -2517,9 +2518,12 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   and explicit remote addresses continue to work while signed out.
 
     $ daex machines list --text
+    $ daex machines list --capabilities --text     Read-only per-machine screen viewing, input and streaming summary
     $ daex machines show <name|machine-key|device-id> [--projects] --text
                                                     One machine; --projects lists every project it holds, with folders
     $ daex machines list --projects --text         Agent-safe roster with each machine's projects
+    $ daex machines list --projects --capabilities --text
+                                                  Roster with projects and read-only desktop capabilities
     $ daex machines rename <machine-key> "Build workstation"
     $ daex machines rename <machine-key> --clear
     $ daex machines remove <machine-key> --confirm REMOVE
@@ -2529,12 +2533,13 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex machines reconnect
     $ daex machines connect <machine-key|device-id|unambiguous-name>
     $ daex machines share-screen                  Is this computer's own screen shared with your devices?
-    $ daex machines share-screen on               Let your paired phone or browser see it (--control to
+    $ daex machines share-screen on               Let your paired iPhone or iPad see it (--control to
                                                   also use it, --for 8h to end by itself)
     $ daex machines share-screen off              Turn it off and cut off anyone watching
 
   \`share-screen on\` works on a Mac, for the person at it: it asks for Touch ID
-  or the password, and agents cannot run it. A notice with a Stop button stays
+  or the password, and agents cannot run it. On Windows, open DAEX and press
+  Ctrl + Shift + F12 to enable sharing. A notice with a Stop button stays
   on the screen while a device is connected.
 
   Machine keys and device ids are stable selectors. An exact display name is
@@ -2542,6 +2547,14 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   stable machine keys to choose from. Directory presence is only a recent hint:
   a verified relay route remains connectable after its heartbeat expires.
   Machines without a verified route stay listed but cannot be connected.
+
+  \`list --capabilities\` is read-only: it queries each reachable machine's live
+  desktop status (never prompting, starting a screen, waking a sleeping machine,
+  or exposing personal contents) and summarizes screen viewing, input/control
+  and desktop streaming separately for agent lane screens vs personal screens.
+  Missing or local-only remote status (such as another Mac/Windows machine's
+  personal screen-sharing consent) is reported as \`unknown\`. Another cloud
+  lane's own computer is private to that lane, so it is listed with no summary.
 
   \`show\` is read-only and open to agents: it prints the machine's status and
   the projects, lanes and up to five recent chats (with their latest activity
@@ -31849,8 +31862,12 @@ function buildMachinesPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "list" || sub === "ls") {
     const includeProjects = readFlag(args, ["--projects", "--with-projects"]);
-    if (firstStandalonePositional(args)) {
+    const includeCapabilities = readFlag(args, ["--capabilities", "--with-capabilities"]);
+    if (readValue(args, ["--machine", "--target"]) != null || firstStandalonePositional(args)) {
       throw new CliUsageError("machines list does not accept a machine selector.");
+    }
+    if (includeCapabilities) {
+      return { kind: "machines-capabilities", includeProjects };
     }
     // An agent's shell reads the agent-safe roster: names, presence, platform
     // and projects, with no device ids, routes or tokens. The account
@@ -37850,6 +37867,10 @@ async function runServe(
   // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
   // Nothing starts (no helper, no display) until a device opens one.
   const machineDesktopHost = createMachineDesktopHostForMachine({
+    signedInUserId: () => {
+      const status = brainAccountAuthService.getStatus();
+      return status.signedIn ? status.userId ?? null : null;
+    },
     adeDir: layout.adeDir,
     logger: headlessProjectLogger,
     machineLabel: () => os.hostname().replace(/\.local$/i, "") || null,
@@ -52433,8 +52454,9 @@ async function runParsedCli(
       };
     }
     if (plan.kind === "share-screen") {
-      const { runShareScreen } = await import("./commands/shareScreen");
+      const { runShareScreen, localScreenOwner } = await import("./commands/shareScreen");
       const result = await runShareScreen(plan, {
+        signedInUserId: localScreenOwner,
         adeDir: resolveMachineAdeLayout().adeDir,
         fromChat: Boolean(process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim()),
       });
@@ -52442,6 +52464,12 @@ async function runParsedCli(
         output: parsed.options.text ? `${result.message}\n` : formatOutput(result, parsed.options, undefined),
         exitCode: result.ok ? 0 : 1,
       };
+    }
+    if (plan.kind === "machines-capabilities") {
+      const cliDevices = await loadCliDevices();
+      return await cliDevices.runMachinesCapabilitiesCommand(parsed.options, {
+        includeProjects: plan.includeProjects,
+      });
     }
     if (plan.kind === "account-login") {
       return await runAccountLogin(plan, parsed.options);

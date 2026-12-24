@@ -46,7 +46,17 @@ struct MacDesktopPressRelay {
     var held: Bool
   }
 
-  private(set) var support: Support = .unknown
+  private(set) var support: Support
+
+  private let physicalShare: Bool
+  var liveDrag = false
+
+  init(physicalShare: Bool = false) {
+    self.physicalShare = physicalShare
+    // Never probe a physical desktop. Only a negotiated, unmodified drag
+    // can hold a button. Other physical gestures always use a single call.
+    support = physicalShare ? .atomic : .unknown
+  }
   private var press: Press?
   private var nextSerial = 0
   /// Held downs enqueued and not yet sent, then sent and not yet answered.
@@ -71,10 +81,12 @@ struct MacDesktopPressRelay {
       outcome = end(at: current.last)
     }
     nextSerial += 1
-    let held = support != .atomic
+    let held = physicalShare ? liveDrag && modifiers.isEmpty && button == "left" : support != .atomic
     press = Press(serial: nextSerial, from: point, last: point, button: button, modifiers: modifiers, held: held)
     if held {
-      queuedDowns.append(nextSerial)
+      // Never replay a refused physical press as a new drag. By the
+      // time its reply arrives the screen or permission may have changed.
+      if !physicalShare { queuedDowns.append(nextSerial) }
       heldSinceRelease = true
       outcome.events.append(.buttonDown(point, button: button, modifiers: modifiers))
     }

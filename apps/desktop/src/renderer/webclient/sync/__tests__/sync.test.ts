@@ -2752,11 +2752,12 @@ describe("browser sync connection and client", () => {
     client.dispose();
   });
 
-  // Neither of these codes means the saved pairing is bad, so neither may end in
-  // the `auth_failed` status that makes the session manager invalidate the
-  // environment. Both must leave the environment on disk and show the host's
-  // own message.
+  // These host responses must preserve the saved pairing and show the host's message.
   for (const scenario of [
+    {
+      code: "clock_skew" as const,
+      message: "Check the date and time on both devices.",
+    },
     {
       code: "account_session_changed" as const,
       message: "Your DAEX account changed while connecting. Sign in again.",

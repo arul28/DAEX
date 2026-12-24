@@ -8,6 +8,36 @@ final class MacDesktopInputHoldTests: XCTestCase {
   private let a = MacDesktopPoint(x: 100, y: 100)
   private let b = MacDesktopPoint(x: 400, y: 260)
 
+  func testPhysicalShareSendsOneCompleteDragWithoutProbingHeldInput() {
+    var relay = MacDesktopPressRelay(physicalShare: true)
+    XCTAssertEqual(relay.begin(at: a).events, [])
+    XCTAssertFalse(relay.hostMayHoldButton)
+    relay.moved(to: b)
+    XCTAssertEqual(relay.end(at: b).events, [.drag(from: a, to: b)])
+    relay.reset()
+    XCTAssertEqual(relay.begin(at: b).events, [])
+    XCTAssertEqual(relay.cancel().events, [])
+  }
+
+  func testPhysicalDragHonorsNegotiationAndNeverReplaysARefusedPress() {
+    var relay = MacDesktopPressRelay(physicalShare: true)
+    relay.liveDrag = true
+    XCTAssertEqual(relay.begin(at: a).events, [.buttonDown(a, button: "left", modifiers: [])])
+    relay.downWentOut()
+    relay.moved(to: b)
+    XCTAssertTrue(relay.hostMayHoldButton)
+    XCTAssertEqual(relay.end(at: b).events, [.buttonUp(b, button: "left")])
+    XCTAssertTrue(relay.downAnswered(refused: true, unsupported: false).events.isEmpty)
+    XCTAssertFalse(relay.hostMayHoldButton)
+    XCTAssertTrue(relay.begin(at: a, modifiers: ["cmd"]).events.isEmpty)
+    XCTAssertFalse(relay.hostMayHoldButton)
+    _ = relay.cancel()
+    _ = relay.begin(at: a)
+    relay.liveDrag = false
+    XCTAssertEqual(relay.cancel().events, [.buttonUp(a, button: "left")])
+    XCTAssertTrue(relay.begin(at: b).events.isEmpty)
+  }
+
   func testAHostThatHoldsGetsDownMovesAndUpAndTheReleaseKnowsTheButtonIsDown() {
     var relay = MacDesktopPressRelay()
     XCTAssertEqual(relay.begin(at: a).events, [.buttonDown(a, button: "left", modifiers: [])])

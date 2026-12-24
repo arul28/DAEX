@@ -387,7 +387,7 @@ final class LiveSurfaceModel: ObservableObject {
     stop()
     self.service = service
     self.target = target
-    watch(service)
+    watch(service, laneId: target.laneId)
     guard service.supportsLiveSurface(target) else {
       // An older computer. `tick` starts once it is one with live video.
       needsFallback = true
@@ -398,7 +398,7 @@ final class LiveSurfaceModel: ObservableObject {
   }
 
   /// The clock and the connection, for as long as something is watched.
-  private func watch(_ service: SyncService) {
+  private func watch(_ service: SyncService, laneId: String) {
     clock = Task { [weak self] in
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
@@ -407,9 +407,19 @@ final class LiveSurfaceModel: ObservableObject {
       }
     }
     // Changes only: a view that draws again must not cut a wait short.
-    connectionWatch = service.$connectionState
-      .map { $0 == .connected }
-      .removeDuplicates()
+    let connected: AnyPublisher<Bool, Never>
+    if workParseRemoteLaneId(laneId) != nil, let fleet = service.machineFleet {
+      // A different machine can reconnect without any change to the focused socket.
+      connected = service.$connectionState.combineLatest(fleet.$machines)
+        .receive(on: DispatchQueue.main)
+        .map { [weak service] _ in
+          MainActor.assumeIsolated { service?.isLaneMachineConnected(laneId: laneId) == true }
+        }
+        .eraseToAnyPublisher()
+    } else {
+      connected = service.$connectionState.map { $0 == .connected }.eraseToAnyPublisher()
+    }
+    connectionWatch = connected.removeDuplicates()
       .dropFirst()
       .receive(on: DispatchQueue.main)
       .sink { [weak self] connected in

@@ -60,6 +60,7 @@ function harness(options: { freeBytes?: number; markDownloaded?: (file: string) 
     dispose: vi.fn(),
   };
   const physical = {
+    allowsPairing: () => true,
     listen: () => {},
     capability: async () => ({ supported: false }),
     stream: { releaseConnection: () => {}, unsubscribe: () => ({ ok: true }) },

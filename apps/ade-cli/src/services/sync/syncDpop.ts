@@ -198,6 +198,11 @@ export function evaluatePairedHelloDpop(input: {
   return input.requireDpop ? "dpop_required" : null;
 }
 
+/** A timestamp outside the accepted window does not invalidate the pairing. */
+export function syncDpopFailureCode(reason: string): "clock_skew" | "auth_failed" {
+  return reason === "stale_timestamp" ? "clock_skew" : "auth_failed";
+}
+
 /**
  * The next step a user can actually take for each DPoP rejection reason. These
  * are sent verbatim to the client, which used to render every one of them as

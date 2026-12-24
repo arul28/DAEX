@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { LaneSummary, OpenProjectBinding, RemoteRuntimeConnectionSnapshot } from "../../shared/types";
 import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../shared/runtimeErrors";
 import { isProjectHostTransportDrop } from "../../shared/syncHostRecoveryUi";
-import { isPersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
+import { isPersonFixConnectionFailure, type PersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { connectionPhaseKind, type RemoteConnectionPhase } from "../../shared/remoteConnectionPhase";
 import { connectionLinkSlow, machineReadTimeoutForConnection, type RemoteReadTier } from "./machineReadTimeout";
 import { FAR_RTT_ON_MS } from "../../shared/slowLinkMode";
@@ -358,12 +358,12 @@ export function useRemoteTargetReconnecting(targetId: string | null): boolean {
 
 /**
  * The target's last connect failed in a way only the person fixes (pair
- * again, sign in): that failure and its message, else null. The service then
+ * again, sign in, check the time): that failure and its message, else null. The service then
  * stops redialing it (`recovery` is not "reconnecting"). Same shared feed.
  */
 export function useRemoteTargetPersonFixFailure(
   targetId: string | null,
-): { failure: "pairing" | "authentication" | "identity"; message: string } | null {
+): { failure: PersonFixConnectionFailure; message: string } | null {
   const subscribe = useMemo(
     () => (targetId ? subscribeSharedSnapshot : () => () => undefined),
     [targetId],
@@ -384,7 +384,7 @@ export function useRemoteTargetPersonFixFailure(
     if (!key) return null;
     const split = key.indexOf("\u0000");
     return {
-      failure: key.slice(0, split) as "pairing" | "authentication" | "identity",
+      failure: key.slice(0, split) as PersonFixConnectionFailure,
       message: key.slice(split + 1),
     };
   }, [key]);

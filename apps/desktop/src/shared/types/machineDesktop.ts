@@ -71,6 +71,10 @@ export type MachineDesktopPhysicalTargets = {
 export type MachineDesktopPhysicalCapability = {
   supported: boolean;
   optInRequired: true;
+  /** Can temporarily fit the primary display while a viewer is connected. */
+  fitSupported?: true;
+  /** The primary display accepts live changes and rotated fit limits. */
+  liveFitSupported?: true;
   /** A person at the computer turned it on, and it has not lapsed. */
   enabled: boolean;
   /** That person also allowed input; false is view only. */
@@ -78,6 +82,10 @@ export type MachineDesktopPhysicalCapability = {
   /** When the permission lapses; null while it has no end (or is off). */
   expiresAt: string | null;
   targets: Array<MachineDesktopPhysicalTarget["type"]>;
+  /** Only the grants needed for the authorized mode. Missing Accessibility still allows watching. */
+  missingPermissions?: Array<"screenRecording" | "accessibility">;
+  /** A paired phone may ask the Mac to show its native controls. The Mac decides the grant. */
+  canRequestPermissions?: boolean;
   /** A macOS grant is missing at the computer. */
   setupRequired?: boolean;
   /** Why it cannot start now, for people. */
@@ -87,16 +95,14 @@ export type MachineDesktopPhysicalCapability = {
 export const MACHINE_DESKTOP_INPUT_KINDS = [
   "click", "move", "scroll", "type", "press", "drag", "releaseInput",
   // A held press (a phone's drag over many events, or a modifier click).
-  // Only a Mac's private desktop takes it; everywhere else it is refused with
-  // "input does not support '<kind>'" and the client sends one atomic `drag`
-  // or `click` instead. `capabilities.inputKinds` lists it only when this
-  // computer's private desktops take it.
+  // Physical Mac displays negotiate liveDrag per stream. Other physical
+  // targets use one atomic drag, as do older hosts.
   "mouseDown", "mouseUp",
 ] as const;
 
 export type MachineDesktopInputKind = (typeof MACHINE_DESKTOP_INPUT_KINDS)[number];
 
-/** The held-press kinds, which only a Mac's private desktop takes. */
+/** Held presses require support on the selected target. */
 export const MACHINE_DESKTOP_HELD_INPUT_KINDS = ["mouseDown", "mouseUp"] as const satisfies readonly MachineDesktopInputKind[];
 
 export type MachineDesktopResolution = "1080p" | "1440p";
@@ -107,7 +113,8 @@ export type MachineDesktopResolution = "1080p" | "1440p";
  * Linux desktop's pixels). Even whole numbers inside
  * {@link MACHINE_DESKTOP_FIT_LIMITS}, landscape or portrait. The size is fixed
  * when the desktop starts: turning the device never resizes a running one.
- * Send it only when `capabilities.private.fitSupported` is true.
+ * Each kind advertises fitSupported separately. On a physical display this
+ * is a best-effort request while streaming, subject to local control consent.
  */
 export type MachineDesktopFitSize = { width: number; height: number };
 
@@ -185,7 +192,7 @@ export type MachineDesktopCapabilities = {
   physical: MachineDesktopPhysicalCapability;
   maxSessions: number;
   idleTimeoutMs: number;
-  /** What a private desktop takes. A physical session never takes `mouseDown`/`mouseUp`. */
+  /** What a private desktop takes. A physical stream advertises liveDrag separately. */
   inputKinds: MachineDesktopInputKind[];
   sessions: MachineDesktopSession[];
 };

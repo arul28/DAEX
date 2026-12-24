@@ -169,12 +169,12 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
     setExpanded, paneMaximize, busy, checkingPermissions, captureError, setCaptureError,
     captureNotice, setCaptureNotice, receipt, setReceipt, screenshotPending, viewRect, selectedWindowId,
     lastObservation, videoHost, attachCanvasSlot, attachSurface, display, lease, windows,
-    supported, iHaveControl, parkedWindows, claimAppIcons, missingPermissions, takeoverBlocked, permissionCheck, confirmStop,
+    supported, iHaveControl, parkedWindows, claimAppIcons, missingPermissions, showPermissionHelp, takeoverBlocked, permissionCheck, confirmStop,
     setConfirmStop, restartingCapture, restartCapture, canRecheckPermissions, hostScreenIsLocal,
     connectSlow, videoDetailsOpen, setVideoDetailsOpen, laneHostIsLocal, laneNames, live,
     cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording, toggleRecording,
     saveScreenshot, openReceipt, nowTick, present, refreshClaimable, claimWindow, releaseWindowById, openApp, closeWindowById,
-    selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE, desktopTool, hostPlatform, seatKind, owner,
+    selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, desktopTool, hostPlatform, seatKind, owner,
     cloudMacEmbed,
   } = controller;
   // A scout's own screen is a lane's in every way but the word.
@@ -334,7 +334,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
         />
       );
     }
-    if (missingPermissions.length > 0) {
+    if (showPermissionHelp) {
       return idle(
         <MacDesktopPermissionCard
           variant="page"
@@ -345,7 +345,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
           machineName={machineFacts.machineName}
           checking={checkingPermissions}
           lastCheck={permissionCheck}
-          onOpenSettings={(kind) => openSettingsPane(SETTINGS_PANE[kind])}
+          onOpenSettings={openSettingsPane}
           onCheckAgain={() => void checkAgain()}
           onStartAnyway={missingPermissions.includes("screenRecording") ? null : () => void start()}
         />
@@ -933,7 +933,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
   };
 
   /** Missing grants while a display is live: the card, not a strip line. */
-  const renderPermissionNotice = () => (missingPermissions.length > 0 && status && !cloudMac ? (
+  const renderPermissionNotice = () => (showPermissionHelp && status && !cloudMac ? (
     <MacDesktopPermissionCard
       variant="inline"
       permissions={status.permissions}
@@ -943,7 +943,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
       machineName={machineFacts.machineName}
       checking={checkingPermissions}
       lastCheck={permissionCheck}
-      onOpenSettings={(kind) => openSettingsPane(SETTINGS_PANE[kind])}
+      onOpenSettings={openSettingsPane}
       onCheckAgain={() => void checkAgain()}
     />
   ) : null);

@@ -1,4 +1,5 @@
 import AVFoundation
+import OSLog
 import CoreMedia
 import Foundation
 
@@ -437,6 +438,15 @@ final class H264SampleBufferFeeder: @unchecked Sendable {
     guard self.layer !== layer else { return }
     self.layer = layer
     gate.requireKeyframe()
+  }
+
+  func reportPlayback() {
+    guard #available(iOS 17.4, *), let renderer = layer?.sampleBufferRenderer else { return }
+    renderer.loadVideoPerformanceMetrics { metrics in
+      guard let metrics else { return }
+      let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "DAEX", category: "DesktopTiming")
+      logger.info("renderer frames=\(metrics.totalNumberOfFrames) dropped=\(metrics.numberOfDroppedFrames) corrupted=\(metrics.numberOfCorruptedFrames)")
+    }
   }
 
   /// Stops feeding `layer` and empties it.
