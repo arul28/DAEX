@@ -185,10 +185,7 @@ enum HubSavedCardsStore {
 
   /// A launch that lands on the Hub reads its cards while the scene is built.
   static func preload(scope: String) {
-    #if DEBUG
-    // A fixture screen never opens on a real owner's cards.
-    if ADEPreviewScreen.requested != nil { return }
-    #endif
+    guard !HubCardsModel.isFixture else { return }
     launchRead.start(scope) { readFile(scope: scope) }
   }
 

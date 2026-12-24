@@ -622,15 +622,44 @@ actor ChatLogStore {
     }
   }
 
+  private struct SavedCopy {
+    let key: ChatLogKey
+    let generation: Int?
+    let oldest: Int?
+    let newest: Int?
+  }
+
+  /// The computer sends an open approval along from far before the messages it
+  /// sends, so a copy with an approval can miss what is between.
+  private func holdsApproval(_ key: ChatLogKey) -> Bool {
+    var holds = false
+    run(
+      """
+      select 1 from chat_log_events where machine_key = ? and session_id = ? and scope_key = ?
+        and cast(payload as text) like '%"type":"approval_request"%'
+      limit 1
+      """,
+      bind: { stmt in self.bindKey(stmt, key) },
+      row: { _ in
+        holds = true
+        return false
+      }
+    )
+    return holds
+  }
+
   /// Opens the store, and the first time for each chat, joins the copies older
-  /// builds saved per place into the one it has now: the newest stays.
+  /// builds saved per place into the one it has now: the newest stays, with the
+  /// older messages the others hold. What does not join is read from the
+  /// computer again.
   private func ensureOpen(for key: ChatLogKey) -> Bool {
     guard ensureOpen() else { return false }
     guard key.scopeKey == ChatLogKey.everyPlace, joinedKeys.insert(key).inserted else { return true }
-    var saved: [String] = []
+    var saved: [SavedCopy] = []
     run(
       """
-      select scope_key from chat_log_sessions where machine_key = ? and session_id = ?
+      select scope_key, generation, oldest_sequence, max_sequence from chat_log_sessions
+      where machine_key = ? and session_id = ?
       order by generation desc, max_sequence desc
       """,
       bind: { stmt in
@@ -638,29 +667,69 @@ actor ChatLogStore {
         self.bindText(stmt, 2, key.sessionId)
       },
       row: { stmt in
-        saved.append(self.columnText(stmt, 0))
+        saved.append(SavedCopy(
+          key: ChatLogKey(machineKey: key.machineKey, sessionId: key.sessionId, scopeKey: self.columnText(stmt, 0)),
+          generation: self.columnOptionalInt(stmt, 1),
+          oldest: self.columnOptionalInt(stmt, 2),
+          newest: self.columnOptionalInt(stmt, 3)
+        ))
         return true
       }
     )
-    guard let newest = saved.first, saved != [ChatLogKey.everyPlace] else { return true }
+    guard let kept = saved.first, saved.count > 1 || kept.key != key else { return true }
     transaction("joinCopies") {
-      for scope in saved.dropFirst() {
-        deleteChat(ChatLogKey(machineKey: key.machineKey, sessionId: key.sessionId, scopeKey: scope))
+      var oldest = kept.oldest
+      for copy in saved.dropFirst() {
+        // Only when no message is missing in it or between the two.
+        if copy.generation == kept.generation, let start = oldest, let from = copy.oldest, let to = copy.newest,
+           from < start, to >= start - 1, !holdsApproval(copy.key) {
+          moveOlderMessages(of: copy.key, to: kept.key, before: start)
+          oldest = from
+        }
+        deleteChat(copy.key)
       }
-      guard newest != ChatLogKey.everyPlace else { return }
-      for table in ["chat_log_events", "chat_log_sessions"] {
-        run(
-          "update \(table) set scope_key = ? where machine_key = ? and session_id = ? and scope_key = ?",
-          bind: { stmt in
-            self.bindText(stmt, 1, ChatLogKey.everyPlace)
-            self.bindText(stmt, 2, key.machineKey)
-            self.bindText(stmt, 3, key.sessionId)
-            self.bindText(stmt, 4, newest)
-          }
-        )
+      if kept.key != key {
+        for table in ["chat_log_events", "chat_log_sessions"] {
+          run(
+            "update \(table) set scope_key = ? where machine_key = ? and session_id = ? and scope_key = ?",
+            bind: { stmt in
+              self.bindText(stmt, 1, key.scopeKey)
+              self.bindKey(stmt, kept.key, from: 2)
+            }
+          )
+        }
       }
+      if oldest != kept.oldest { recomputeAndTrim(key) }
     }
     return db != nil
+  }
+
+  /// What comes before them is what `copy` knew.
+  private func moveOlderMessages(of copy: ChatLogKey, to kept: ChatLogKey, before start: Int) {
+    run(
+      """
+      update chat_log_events set scope_key = ?
+      where machine_key = ? and session_id = ? and scope_key = ? and sequence < ?
+      """,
+      bind: { stmt in
+        self.bindText(stmt, 1, kept.scopeKey)
+        self.bindKey(stmt, copy, from: 2)
+        sqlite3_bind_int64(stmt, 5, sqlite3_int64(start))
+      }
+    )
+    run(
+      """
+      update chat_log_sessions set (has_older, older_cursor) = (
+        select has_older, older_cursor from chat_log_sessions
+        where machine_key = ? and session_id = ? and scope_key = ?
+      )
+      where machine_key = ? and session_id = ? and scope_key = ?
+      """,
+      bind: { stmt in
+        self.bindKey(stmt, copy)
+        self.bindKey(stmt, kept, from: 4)
+      }
+    )
   }
 
   // MARK: - Row helpers (call inside a transaction)

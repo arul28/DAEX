@@ -71,8 +71,7 @@ struct PrsRootInputs: Equatable {
     focusedRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0
     liveMachineKeys = fleet.liveMachineKeys
     offlineMachineKeys = fleet.machines.filter(\.showsOffline).map(\.machineKey).sorted()
-    focusedMachineIsOffline = sync.focusedMachineKey != nil && !sync.isCloudFleetKey(sync.focusedMachineKey)
-      && !sync.focusedRowState.countsOnline
+    focusedMachineIsOffline = sync.focusedMachineShowsOffline
     // Not connected covers a computer the phone is still trying to reach: an
     // offline computer stays "connecting" while the phone retries. A link that
     // is only coming back after a pause in the background is not offline.
@@ -141,11 +140,7 @@ struct PRsTabShell: View {
   @ObservedObject private var laneLabels = CloudLaneComputerLabelsRevision.shared
   var isActive = true
 
-  @MainActor
-  private final class LastDrawn {
-    var inputs: PrsRootInputs?
-  }
-  @State private var lastDrawn = LastDrawn()
+  @State private var lastDrawn = LastDrawn<PrsRootInputs>()
   @State private var steady = SteadyViewHolder<PRsTabView>()
 
   private var inputs: PrsRootInputs {
@@ -154,9 +149,9 @@ struct PRsTabShell: View {
       fleet: machineFleet,
       isActive: isActive,
       rootActionKey: PRsTabView.rootActionKey,
-      lastDrawn: lastDrawn.inputs
+      lastDrawn: lastDrawn.value
     )
-    lastDrawn.inputs = next
+    lastDrawn.value = next
     return next
   }
 

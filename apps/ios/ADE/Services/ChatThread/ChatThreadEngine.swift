@@ -485,13 +485,16 @@ actor ChatThreadEngine {
     warmedEntityStructureRevision = current
     let entries = frame.presentation.renderEntries
     guard !entries.isEmpty else { return }
-    let shown: Range<Int>
-    if let readerRowId, let index = entries.firstIndex(where: { $0.id == readerRowId }) {
-      shown = max(0, index - 4)..<min(entries.count, index + 16)
-    } else {
-      shown = max(0, entries.count - 16)..<entries.count
+    chatThreadWarmMarkdownCaches(entries[Self.rowsNearReader(readerRowId, in: entries)])
+  }
+
+  /// The rows the first layout draws: around the row the reader is on, or the
+  /// newest ones.
+  private static func rowsNearReader(_ rowId: String?, in entries: [WorkTimelineRenderEntry]) -> Range<Int> {
+    if let rowId, let index = entries.firstIndex(where: { $0.id == rowId }) {
+      return max(0, index - 4)..<min(entries.count, index + 16)
     }
-    chatThreadWarmMarkdownCaches(entries[shown])
+    return max(0, entries.count - 16)..<entries.count
   }
 
   /// Fold anything pending now and return the newest frame.
@@ -915,13 +918,11 @@ actor ChatThreadEngine {
     // Older history landed above the window: grow the window by what was
     // prepended so the rows on screen stay the rows on screen.
     let timelineDelta = next.timelineCount - presentation.timelineCount
-    var prependedCount = 0
     if timelineDelta > 0,
        presentation.timelineFirstId != nil,
        presentation.timelineLastId != nil,
        presentation.timelineLastId == next.timelineLastId,
        presentation.timelineFirstId != next.timelineFirstId {
-      prependedCount = timelineDelta
       visibleTimelineCount = workTimelineVisibleCountAfterHistoryPrepend(
         currentVisibleCount: visibleTimelineCount,
         prependedCount: timelineDelta
@@ -970,12 +971,7 @@ actor ChatThreadEngine {
       // follow by themselves, so they do not hold up the opening of the chat.
       warmedEntityStructureRevision = WorkThreadEntityDirectory.current.structureRevision
       let entries = next.renderEntries
-      let shown: Range<Int>
-      if let openingRowId, let opening = entries.firstIndex(where: { $0.id == openingRowId }) {
-        shown = max(0, opening - 4)..<min(entries.count, opening + 16)
-      } else {
-        shown = max(0, entries.count - 16)..<entries.count
-      }
+      let shown = Self.rowsNearReader(openingRowId, in: entries)
       chatThreadWarmMarkdownCaches(entries[shown])
       let rest = Array(entries[..<shown.lowerBound]) + Array(entries[shown.upperBound...])
       Task.detached(priority: .userInitiated) { chatThreadWarmMarkdownCaches(rest.reversed()) }
@@ -1105,7 +1101,6 @@ actor ChatThreadEngine {
       cacheOrigin: origin,
       sessionDeleted: sessionDeleted,
       visibleTimelineCount: visibleTimelineCount,
-      prependedTimelineCount: prependedCount,
       didResetHistory: didReset,
       isUrgent: urgent,
       resumePoint: resumePoint,

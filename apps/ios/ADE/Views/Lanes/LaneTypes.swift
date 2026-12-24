@@ -72,22 +72,6 @@ enum LaneDetailPage: String, CaseIterable, Identifiable {
   var id: String { rawValue }
 }
 
-enum LaneDetailSection: String, CaseIterable, Identifiable {
-  case git
-
-  var id: String { rawValue }
-
-  var title: String {
-    rawValue.capitalized
-  }
-
-  var symbol: String {
-    switch self {
-    case .git: return "arrow.triangle.branch"
-    }
-  }
-}
-
 enum LaneGitConfirmation: Identifiable {
   case rebaseLane
   case forcePush
@@ -234,10 +218,9 @@ enum LaneDeleteMode: String, CaseIterable, Identifiable {
 // MARK: - Model structs
 
 struct LaneDetailSheetTarget: Identifiable {
-  var id: String { "\(laneId):\(initialSection.rawValue)" }
+  var id: String { laneId }
   let laneId: String
   let snapshot: LaneListSnapshot
-  let initialSection: LaneDetailSection
 }
 
 struct LaneDiffRequest: Identifiable, Hashable, Codable {

@@ -101,4 +101,28 @@ extension SyncService {
 
   /// `openProjectScope`, or one shared scope while none is open.
   var screenScope: String { openProjectScope ?? "no-project" }
+
+  /// The open project at one moment, for work that must not run in another.
+  struct OpenProject {
+    fileprivate let scope: String
+    fileprivate let id: String?
+    fileprivate let rootPath: String?
+    fileprivate let computer: String?
+  }
+
+  var openProject: OpenProject {
+    OpenProject(scope: screenScope, id: activeProjectId, rootPath: activeProjectRootPath, computer: openProjectComputer)
+  }
+
+  /// Also when it only got its computer's own id since.
+  func isStillOpen(_ project: OpenProject) -> Bool {
+    project.scope == screenScope || syncProjectChangeKeepsOpenPanes(
+      previousId: project.id,
+      nextId: activeProjectId,
+      previousRoot: project.rootPath,
+      nextRoot: activeProjectRootPath,
+      previousHost: project.computer,
+      nextHost: openProjectComputer
+    )
+  }
 }

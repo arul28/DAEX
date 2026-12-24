@@ -157,11 +157,8 @@ final class LinearPaneMemory {
   var groupCollapseOverrides: [String: Bool] = [:]
   /// The row the pane's list was left on.
   let place = ListPlace()
-  private var pages: [Filters: Page] = [:]
-  /// Oldest use first.
-  private var pageOrder: [Filters] = []
-  private var comments: [String: [LinearIssueComment]] = [:]
-  private var commentsOrder: [String] = []
+  private var pages = RecentValues<Filters, Page>(limit: 6)
+  private var comments = RecentValues<String, [LinearIssueComment]>(limit: 30)
 
   static func shared(scope: String?) -> LinearPaneMemory {
     guard let scope else { return LinearPaneMemory() }
@@ -176,19 +173,13 @@ final class LinearPaneMemory {
   /// Searches are not kept: the pane never opens on one.
   func remember(_ page: Page, for filters: Filters) {
     guard filters.query.isEmpty else { return }
-    pages[filters] = page
-    pageOrder.removeAll { $0 == filters }
-    pageOrder.append(filters)
-    while pageOrder.count > 6 { pages[pageOrder.removeFirst()] = nil }
+    pages.remember(page, for: filters)
   }
 
   func comments(issueId: String) -> [LinearIssueComment]? { comments[issueId] }
 
   func remember(comments read: [LinearIssueComment], issueId: String) {
-    comments[issueId] = read
-    commentsOrder.removeAll { $0 == issueId }
-    commentsOrder.append(issueId)
-    while commentsOrder.count > 30 { comments[commentsOrder.removeFirst()] = nil }
+    comments.remember(read, for: issueId)
   }
 
   /// Linear was disconnected, or another workspace answers now.
@@ -199,10 +190,8 @@ final class LinearPaneMemory {
     preferences = [:]
     paneFilters = nil
     groupCollapseOverrides = [:]
-    pages = [:]
-    pageOrder = []
-    comments = [:]
-    commentsOrder = []
+    pages.removeAll()
+    comments.removeAll()
   }
 }
 

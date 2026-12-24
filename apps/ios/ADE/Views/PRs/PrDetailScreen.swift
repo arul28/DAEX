@@ -43,6 +43,7 @@ struct PrDetailView: View {
     remoteLaneLink: PrRemoteLaneLink? = nil,
     machineContext: PrMachineContext = .single,
     onRemoteLinksChanged: (@MainActor () async -> Void)? = nil,
+    surface: PrDetailPlace.Surface = .page,
     embedded: Bool = false,
     embeddedHeaderAccessory: AnyView? = nil,
     onTabChange: ((PrDetailTab) -> Void)? = nil
@@ -64,7 +65,7 @@ struct PrDetailView: View {
     ))
     _place = StateObject(wrappedValue: PrDetailPlace.opening(
       prId: prId,
-      inPane: embedded,
+      surface: surface,
       tab: initialTab,
       scope: SyncMenuSafePublisher.shared.service.screenScope
     ))
@@ -1653,7 +1654,7 @@ private struct PrDetailPage: View, Equatable {
   /// The place that is current when a save ends: the page can have been closed
   /// and opened again since.
   private func giveBack(_ sheet: PrDetailEditorSheet, text: String, event: PrReviewEventOption = .comment, error: String) {
-    PrDetailPlace.opening(prId: prId, inPane: embedded, tab: place.tab, scope: syncService.screenScope)
+    PrDetailPlace.opening(prId: prId, surface: place.surface, tab: place.tab, scope: syncService.screenScope)
       .giveBack(sheet, text: text, event: event, error: error)
   }
 
@@ -1664,7 +1665,7 @@ private struct PrDetailPage: View, Equatable {
     to draft: ReferenceWritableKeyPath<PrPagePlace, String>,
     separator: String = "\n\n"
   ) {
-    let page = PrDetailPlace.opening(prId: prId, inPane: embedded, tab: place.tab, scope: syncService.screenScope).page
+    let page = PrDetailPlace.opening(prId: prId, surface: place.surface, tab: place.tab, scope: syncService.screenScope).page
     let typed = page[keyPath: draft]
     guard !typed.contains(text) else { return }
     page[keyPath: draft] = typed.isEmpty ? text : typed + separator + text
@@ -3165,7 +3166,11 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
               width: sideBySide ? filesListWidth(fold, size) : nil,
               height: sideBySide ? nil : filesListTop(fold, size)
             )
-          PrPaneSeam(axis: sideBySide ? .vertical : .horizontal, foldRect: sideBySide ? sideBySideRect(fold) : stackedRect(fold))
+          DuoPaneSeam(
+            sideBySide: sideBySide,
+            foldRect: sideBySide ? sideBySideRect(fold) : stackedRect(fold),
+            reachesEdges: false
+          )
           diffPane
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -3193,7 +3198,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
   }
 
   private func filesList(selecting: Bool) -> some View {
-    ListPlaceKeeper(place: place.files, rows: { model.files.map(\.filename) }) { _, onScreen in
+    ListPlaceKeeper(place: place.files, rows: { prFileFolderGroups(model.files).flatMap { $0.files.map(\.file.filename) } }) { _, onScreen in
       List {
         PrFilesSections(
           files: model.files,
@@ -3451,24 +3456,6 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       )
     case .assignees:
       PrDuoAssigneesCard(assignees: model.detail?.assignees ?? [])
-    }
-  }
-}
-
-/// The seam of a stack that turns: `DuoSeam` on a fold, else a hairline. A
-/// `Divider` cannot be used there, it does not learn the axis of an `AnyLayout`.
-private struct PrPaneSeam: View {
-  let axis: DuoSeam.Axis
-  let foldRect: CGRect?
-
-  var body: some View {
-    if let foldRect {
-      DuoSeam(axis: axis, foldRect: foldRect)
-    } else {
-      Color(uiColor: .separator)
-        .frame(width: axis == .vertical ? 0.5 : nil, height: axis == .horizontal ? 0.5 : nil)
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
     }
   }
 }

@@ -330,12 +330,8 @@ final class CloudPaneStore: ObservableObject {
   /// Whose answers they are; nil for a fixture, which keeps nothing.
   private var memoryScope: String?
 
-  private static func memoryScope(_ sync: SyncService) -> String {
-    "\(AccountService.shared.identity?.userId ?? "-")|\(sync.focusedMachineKey ?? "none")"
-  }
-
   private func remember() {
-    guard let memoryScope, memoryScope == Self.memoryScope(syncService) else { return }
+    guard let memoryScope, memoryScope == syncService.accountComputerScope else { return }
     ScreenMemory.shared.store(
       Known(limits: limits, signIns: signIns),
       "cloud-pane",
@@ -345,7 +341,7 @@ final class CloudPaneStore: ObservableObject {
 
   init(syncService: SyncService) {
     self.syncService = syncService
-    let scope = Self.memoryScope(syncService)
+    let scope = syncService.accountComputerScope
     memoryScope = scope
     isDirect = Self.readsDirect(syncService)
     if let known: Known = ScreenMemory.shared.value("cloud-pane", scope: scope) {

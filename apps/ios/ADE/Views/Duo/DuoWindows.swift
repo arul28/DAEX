@@ -313,7 +313,7 @@ struct DuoSettingsSplit<Sidebar: View, Page: View>: View {
         }
         .id(picks)
         .environment(\.settingsClose, onClose)
-        .modifier(SettingsBarOnTop(isOn: !duo.isWide))
+        .hubHeaderStaysOnTop(!duo.isWide)
       }
       // The page beside the list is the open one from here on, so a fold keeps it.
       .onChange(of: split, initial: true) { _, split in
@@ -344,25 +344,6 @@ struct DuoSettingsSplit<Sidebar: View, Page: View>: View {
       return max(0, min(rect.minX, size.width))
     }
     return min(340, size.width * 0.38)
-  }
-}
-
-/// On the Duo's outer display the bar stays across the top, as the Hub's does
-/// (`hubHeaderStaysOnTop`), instead of a rail that costs the list its width. A
-/// value, not a condition around the stack: that would build it again on a fold.
-private struct SettingsBarOnTop: ViewModifier {
-  let isOn: Bool
-
-  func body(content: Content) -> some View {
-    #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
-    if #available(iOS 27.1, *) {
-      content.toolbarVerticalBehavior(isOn ? .disabled : .automatic)
-    } else {
-      content
-    }
-    #else
-    content
-    #endif
   }
 }
 
@@ -473,7 +454,7 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
         if showsColumns {
           issuesColumn(sideBySide: sideBySide)
             .frame(width: sideBySide ? listWidth : nil, height: sideBySide ? nil : listHeight)
-          seam(sideBySide: sideBySide, foldRect: fold.frame)
+          DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
         }
         openStack
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -505,18 +486,6 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
       // A new stack shows the issue at once instead of sliding it over the last one.
       picks += 1
       path = [.issue(issue)]
-    }
-  }
-
-  // A divider lies along the stack it is in.
-  @ViewBuilder
-  private func seam(sideBySide: Bool, foldRect: CGRect?) -> some View {
-    if sideBySide {
-      HStack(spacing: 0) { DuoSeam(axis: .vertical, foldRect: foldRect) }
-        .ignoresSafeArea(.container, edges: .vertical)
-    } else {
-      VStack(spacing: 0) { DuoSeam(axis: .horizontal, foldRect: foldRect) }
-        .ignoresSafeArea(.container, edges: .horizontal)
     }
   }
 
@@ -822,7 +791,6 @@ private struct DuoGitHubDiagnosticsFixture: View {
 private struct DuoFilesFixture: View {
   var body: some View {
     FilesRootScreen(
-      isTabActive: true,
       selectedWorkspaceId: DuoWindowsFixtureData.workspace.id,
       navigationPath: [
         .editor(

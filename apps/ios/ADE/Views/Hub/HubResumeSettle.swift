@@ -8,8 +8,9 @@ import Foundation
 /// answers re-sorts the chats. The Hub's cards wait as one value until every
 /// computer it listed has answered or failed, then change once, in place.
 ///
-/// The end is each computer's own answer, never a time: `HubCardsModel` says
-/// which ones have one. A chat that newly needs the person (an approval, a
+/// The end is each computer's own answer (`HubCardsModel` says which ones have
+/// one), and at the latest the time the lists keep an absent computer's rows
+/// (`HubCardsModel.limitSettle`). A chat that newly needs the person (an approval, a
 /// question, a failed turn) is never held: it shows at once, with everything
 /// else that changed.
 struct HubResumeSettle: Equatable {

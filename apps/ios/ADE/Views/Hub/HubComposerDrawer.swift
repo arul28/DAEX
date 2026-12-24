@@ -651,7 +651,7 @@ struct HubInlineComposer: View {
     .onChange(of: syncService.rosterRevision) { _, _ in reconcileDestination() }
     .onChange(of: syncService.projects.map(\.id)) { _, _ in reconcileDestination() }
     .onChange(of: machineFleet.machines) { _, _ in reconcileDestination() }
-    .onChange(of: machineFleet.pairedMachineCount) { _, _ in reconcileDestination() }
+    .onChange(of: machineFleet.hasReadPairings) { _, _ in reconcileDestination() }
     .onChange(of: accountProjects.phase) { _, _ in reconcileDestination() }
     .onChange(of: syncService.presentedLink.showsLive) { _, live in if live { reconcileDestination() } }
     .onChange(of: accountProjects.removedProjects.map(\.id)) { _, _ in reconcileDestination() }
@@ -770,12 +770,7 @@ struct HubInlineComposer: View {
   func keepPick() {
     guard copyFirst == nil, !pickedProjectId.isEmpty else { return }
     liveSelection.movedToCloud = false
-    liveSelection.keptPick = HubComposerPick(
-      projectId: pickedProjectId,
-      laneId: selectedLaneId,
-      machineKey: pickedMachineKey,
-      projectName: pickedProject?.displayName
-    )
+    saveLastDestination(projectId: pickedProjectId, laneId: selectedLaneId)
   }
 
   private func pickLane(_ id: String) {
@@ -1673,7 +1668,7 @@ struct HubInlineComposer: View {
     guard pickedMachineKey != nil, copyFirst == nil, !startsNewProject else { return false }
     return pickedAccountCloud
       ? accountCloudProject == nil && accountProjects.phase == .loading
-      : pickedRemoteProject == nil && machineFleet.pairedMachineCount == 0
+      : pickedRemoteProject == nil && !machineFleet.hasReadPairings
   }
 
   /// The box left the person's pick, or its computer, only because that was

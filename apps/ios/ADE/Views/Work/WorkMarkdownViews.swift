@@ -96,9 +96,6 @@ struct WorkInlineMarkdownText: View {
   /// `@ObservedObject WorkThreadEntityDirectory.shared` on every leaf paragraph.
   @State private var entityVersion = 0
   @Environment(\.workMarkdownForeground) private var foregroundOverride
-  @Environment(\.workSkillInstructions) private var skillInstructions
-  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
-  @Environment(\.workTeamBoard) private var teamBoard
 
   var body: some View {
     let _ = entityVersion
@@ -127,26 +124,39 @@ struct WorkInlineMarkdownText: View {
           )
         }
       }
-      .environment(\.openURL, OpenURLAction { url in
-        if let raw = workThreadTimeRaw(from: url) {
-          if revealedTimes.contains(raw) {
-            revealedTimes.remove(raw)
-          } else {
-            revealedTimes.insert(raw)
-          }
-          return .handled
+      .modifier(WorkInlineLinks(revealedTimes: $revealedTimes))
+  }
+}
+
+/// What a tap on a link inside chat text does. One for a paragraph, and one for
+/// a whole table.
+private struct WorkInlineLinks: ViewModifier {
+  @Binding var revealedTimes: Set<String>
+  @Environment(\.workSkillInstructions) private var skillInstructions
+  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
+  @Environment(\.workTeamBoard) private var teamBoard
+
+  func body(content: Content) -> some View {
+    content.environment(\.openURL, OpenURLAction { url in
+      if let raw = workThreadTimeRaw(from: url) {
+        if revealedTimes.contains(raw) {
+          revealedTimes.remove(raw)
+        } else {
+          revealedTimes.insert(raw)
         }
-        if let name = workSkillName(from: url) {
-          skillInstructions?.present(name: name)
-          return .handled
-        }
-        // Antigravity's own Swarm UI link opens the chat's team board.
-        if workIsSwarmBoardLink(url) {
-          if let teamBoardSessionId { teamBoard?.present(sessionId: teamBoardSessionId) }
-          return .handled
-        }
-        return workOpenChipURL(url)
-      })
+        return .handled
+      }
+      if let name = workSkillName(from: url) {
+        skillInstructions?.present(name: name)
+        return .handled
+      }
+      // Antigravity's own Swarm UI link opens the chat's team board.
+      if workIsSwarmBoardLink(url) {
+        if let teamBoardSessionId { teamBoard?.present(sessionId: teamBoardSessionId) }
+        return .handled
+      }
+      return workOpenChipURL(url)
+    })
   }
 }
 
@@ -873,9 +883,6 @@ private struct WorkMarkdownTableGrid: View {
   private let maxColumnWidth: CGFloat = 260
   @State private var revealedTimes: Set<String> = []
   @Environment(\.pixelLength) private var pixel
-  @Environment(\.workSkillInstructions) private var skillInstructions
-  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
-  @Environment(\.workTeamBoard) private var teamBoard
 
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -892,25 +899,7 @@ private struct WorkMarkdownTableGrid: View {
     }
     // The table has its own opaque surface even inside a tinted user bubble.
     .environment(\.workMarkdownForeground, nil)
-    .environment(\.openURL, OpenURLAction { url in
-      if let raw = workThreadTimeRaw(from: url) {
-        if revealedTimes.contains(raw) {
-          revealedTimes.remove(raw)
-        } else {
-          revealedTimes.insert(raw)
-        }
-        return .handled
-      }
-      if let name = workSkillName(from: url) {
-        skillInstructions?.present(name: name)
-        return .handled
-      }
-      if workIsSwarmBoardLink(url) {
-        if let teamBoardSessionId { teamBoard?.present(sessionId: teamBoardSessionId) }
-        return .handled
-      }
-      return workOpenChipURL(url)
-    })
+    .modifier(WorkInlineLinks(revealedTimes: $revealedTimes))
     // Preserve intrinsic width for both the scroller and the PNG renderer.
     .background(ADEKit.surface)
     .clipShape(shape)

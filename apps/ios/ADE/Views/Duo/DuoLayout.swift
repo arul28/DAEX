@@ -171,6 +171,19 @@ func adeWithoutAnimation<Result>(_ body: () throws -> Result) rethrows -> Result
   return try withTransaction(transaction, body)
 }
 
+/// The next step of the main thread, with every change made before it applied.
+///
+/// SwiftUI applies all changes of one step together, the way the first of them
+/// asked for. An ordinary write before `adeWithoutAnimation` in the same step,
+/// from anywhere in the app, makes a page slide in after all. A page that must
+/// simply be there waits for this first. `Task.yield()` can stay in the step.
+@MainActor
+func adeNextStep() async {
+  await withCheckedContinuation { next in
+    DispatchQueue.main.async { next.resume() }
+  }
+}
+
 extension View {
   /// Publishes `\.duoLayout` to everything below. Apply once, at the root of a
   /// window, so the fold frame is in full-window coordinates.
@@ -512,6 +525,26 @@ extension DuoLayout {
   func family(landscape: Bool) -> DuoFamily {
     guard self.isWide else { return .compact }
     return landscape ? .wide : .tall
+  }
+}
+
+/// The seam between two parts that a turn or a fold puts beside or above each
+/// other. A `Divider` lies along the stack it is in and does not learn the
+/// axis of a `Layout`, so each direction gets a stack of its own.
+struct DuoPaneSeam: View {
+  let sideBySide: Bool
+  let foldRect: CGRect?
+  /// Under the bars and the home indicator too.
+  var reachesEdges = true
+
+  var body: some View {
+    if sideBySide {
+      HStack(spacing: 0) { DuoSeam(axis: .vertical, foldRect: foldRect) }
+        .ignoresSafeArea(.container, edges: reachesEdges ? .vertical : [])
+    } else {
+      VStack(spacing: 0) { DuoSeam(axis: .horizontal, foldRect: foldRect) }
+        .ignoresSafeArea(.container, edges: reachesEdges ? .horizontal : [])
+    }
   }
 }
 

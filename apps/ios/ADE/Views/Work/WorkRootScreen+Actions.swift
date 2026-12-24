@@ -1046,11 +1046,16 @@ extension WorkRootListScreen {
   /// its chat), so the list does not show in between.
   func openSession(_ row: TerminalSessionSummary, replacesPages: Bool = false) {
     let session = currentRow(row)
-    func push(_ route: WorkSessionRoute) {
-      openRoute = route
+    func push(_ route: WorkSessionRoute) async {
       if replacesPages {
-        adeWithoutAnimation { path = NavigationPath([route]) }
+        await adeNextStep()
+        adeWithoutAnimation {
+          openRoute = route
+          path = NavigationPath([route])
+        }
       } else {
+        await Task.yield()
+        openRoute = route
         path.append(route)
       }
     }
@@ -1081,8 +1086,7 @@ extension WorkRootListScreen {
       if let remote = remoteTerminalContextOrOpen(session: session, sessionId: session.id, laneId: session.laneId) {
         navigationMutationPending = true
         Task { @MainActor in
-          await Task.yield()
-          push(WorkSessionRoute(sessionId: session.id, remoteTerminal: remote))
+          await push(WorkSessionRoute(sessionId: session.id, remoteTerminal: remote))
           navigationMutationPending = false
         }
       }
@@ -1116,8 +1120,7 @@ extension WorkRootListScreen {
       return nil
     }()
     Task { @MainActor in
-      await Task.yield()
-      push(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
+      await push(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
       navigationMutationPending = false
     }
   }
@@ -1146,6 +1149,10 @@ extension WorkRootListScreen {
     if !restingCloud {
       guard await syncService.ensureAccountMachineForNavigation(for: request),
       syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    }
+    if request.origin == .external {
+      await adeNextStep()
+      guard syncService.requestedWorkSessionNavigation?.id == request.id else { return }
     }
     // Scoped links are machine-wide identities, not requests against whichever
     // project happens to own this mounted Work view. Leave the request intact

@@ -82,6 +82,13 @@ struct PrMachineContext: Equatable {
   }
 }
 
+extension SyncService {
+  /// `MachineFleet.Machine.showsOffline` for the computer the phone works on.
+  var focusedMachineShowsOffline: Bool {
+    focusedMachineKey != nil && !isCloudFleetKey(focusedMachineKey) && !focusedRowState.countsOnline
+  }
+}
+
 extension MachineFleet.Machine {
   /// Off, as the PRs and Files tabs say it: from the end of the first moments
   /// after a drop. A DAEX Cloud computer is never off there: its lanes stay

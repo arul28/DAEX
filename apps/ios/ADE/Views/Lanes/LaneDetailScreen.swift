@@ -74,8 +74,7 @@ struct LaneDetailInputs: Equatable {
 private func laneOfflineComputerName(_ laneId: String, sync: SyncService) -> String? {
   guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
         machineKey != sync.focusedMachineKey, !sync.isCloudFleetKey(machineKey),
-        // The machines load just after the first frame.
-        let fleet = sync.machineFleet, fleet.pairedMachineCount > 0 else { return nil }
+        let fleet = sync.machineFleet, fleet.hasReadPairings else { return nil }
   let machine = fleet.machine(for: machineKey)
   guard machine?.rowState.countsOnline != true else { return nil }
   return machine?.name ?? "This computer"
@@ -91,21 +90,16 @@ struct LaneDetailScreen: View {
     let inputs: LaneDetailInputs
   }
 
-  @MainActor
-  private final class LastDrawn {
-    var shown: Shown?
-  }
-
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @Environment(\.tabIsActive) private var tabIsActive
-  @State private var lastDrawn = LastDrawn()
+  @State private var lastDrawn = LastDrawn<Shown>()
   @State private var steady = SteadyViewHolder<LaneDetailContent>()
 
   let laneId: String
   let initialSnapshot: LaneListSnapshot
   let allLaneSnapshots: [LaneListSnapshot]
   let transitionNamespace: Namespace.ID?
-  let initialSection: LaneDetailSection?
+  let initialPage: LaneDetailPage
   /// False when the screen is a split column's detail: there is nothing to go
   /// back to in that column.
   let showsBackButton: Bool
@@ -129,7 +123,7 @@ struct LaneDetailScreen: View {
     initialSnapshot: LaneListSnapshot,
     allLaneSnapshots: [LaneListSnapshot],
     transitionNamespace: Namespace.ID? = nil,
-    initialSection: LaneDetailSection? = nil,
+    initialPage: LaneDetailPage = .overview,
     showsBackButton: Bool = true,
     embedded: Bool = false,
     machineName: String? = nil,
@@ -143,7 +137,7 @@ struct LaneDetailScreen: View {
     self.initialSnapshot = initialSnapshot
     self.allLaneSnapshots = allLaneSnapshots
     self.transitionNamespace = transitionNamespace
-    self.initialSection = initialSection
+    self.initialPage = initialPage
     self.showsBackButton = showsBackButton
     self.embedded = embedded
     self.machineName = machineName
@@ -155,14 +149,14 @@ struct LaneDetailScreen: View {
   }
 
   private var shown: Shown {
-    if !tabIsActive, let last = lastDrawn.shown, last.snapshot.lane.id == laneId { return last }
+    if !tabIsActive, let last = lastDrawn.value, last.snapshot.lane.id == laneId { return last }
     let snapshot = allLaneSnapshots.first { $0.lane.id == laneId } ?? initialSnapshot
     let next = Shown(
       snapshot: snapshot,
       siblings: allLaneSnapshots,
       inputs: LaneDetailInputs(lane: snapshot.lane, sync: syncPublishes.service)
     )
-    lastDrawn.shown = next
+    lastDrawn.value = next
     return next
   }
 
@@ -174,7 +168,7 @@ struct LaneDetailScreen: View {
       snapshot: shown.snapshot,
       allLaneSnapshots: shown.siblings,
       transitionNamespace: transitionNamespace,
-      startsOnGit: embedded || initialSection == .git,
+      startsOnGit: embedded || initialPage == .git,
       embedded: embedded,
       machineName: machineName,
       moveAfterWake: $moveAfterWake,
@@ -425,7 +419,7 @@ private struct LaneDetailContent: View, Equatable {
           onRenamed: { await refreshAll() },
           onChange: { change in
             LaneEdits.shared.perform(change) {
-              await refreshAll() && sync.laneComputerAnswers(laneId)
+              await refreshAll() && sync.canSendLiveCommand(targetProjectId: nil, laneId: laneId)
             } failed: { toast in
               model.toast = toast
             }
@@ -944,15 +938,5 @@ private struct LaneDetailContent: View, Equatable {
     } catch {
       model.report(error, as: "Couldn’t open Files")
     }
-  }
-}
-
-extension SyncService {
-  /// The lane's own computer can be asked something now.
-  func laneComputerAnswers(_ laneId: String) -> Bool {
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
-      return machineFleet?.hasLink(remote.machineKey) == true
-    }
-    return canSendLiveRequests()
   }
 }

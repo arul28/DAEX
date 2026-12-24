@@ -92,6 +92,8 @@ extension LaneDetailPayload {
 final class LaneDetailModel {
   struct Command {
     let id = UUID()
+    /// The project it was asked for in.
+    fileprivate(set) var project: SyncService.OpenProject?
     /// Names it in its row while it runs. Nil for one that is drawn at once.
     var label: String?
     var change: LaneGitChange?
@@ -318,16 +320,31 @@ final class LaneDetailModel {
       redraw()
     }
     if let label = command.label { busyAction = label }
+    var command = command
+    command.project = sync.openProject
     queue.append(command)
     guard worker == nil else { return }
     worker = Task { await runQueue() }
   }
 
+  /// A command goes to the project that is open when it is sent, and the queue
+  /// can outlive the page: a lane id alone does not say whose lane it is. The id
+  /// of another computer's lane does.
+  private func reachesLane(_ command: Command) -> Bool {
+    workParseRemoteLaneId(laneId) != nil || command.project.map(sync.isStillOpen) ?? true
+  }
+
   private func runQueue() async {
     var refreshRoot: (@MainActor () async -> Void)?
+    var projectIsOpen = true
     while !queue.isEmpty {
       let command = queue.removeFirst()
       do {
+        guard reachesLane(command) else {
+          throw NSError(domain: "ADE", code: 45, userInfo: [
+            NSLocalizedDescriptionKey: "You opened another project before this could run.",
+          ])
+        }
         try await command.send()
         commandEndedAt = tick()
         if let index = edits.firstIndex(where: { $0.id == command.id }) { edits[index].endedAt = commandEndedAt }
@@ -336,8 +353,11 @@ final class LaneDetailModel {
         commandEndedAt = tick()
         takeBack(command, after: error)
       }
+      projectIsOpen = reachesLane(command)
     }
-    if busyAction != nil {
+    if !projectIsOpen {
+      busyAction = nil
+    } else if busyAction != nil {
       // Its row keeps its progress until the page shows what came of it.
       await refresh()
       busyAction = nil

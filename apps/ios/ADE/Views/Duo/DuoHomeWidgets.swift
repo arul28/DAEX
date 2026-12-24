@@ -171,7 +171,7 @@ struct DuoTwoPages<First: View, Second: View>: View {
       let length = sideBySide ? size.width : size.height
       let edge = sideBySide ? fold.frame?.minX : fold.frame?.minY
       let firstHidden = collapseTop && !sideBySide
-      DuoTwoPagesLayout(
+      DuoPanesLayout(
         sideBySide: sideBySide,
         firstLength: edge.map { max(0, min($0, length)) } ?? floor(length * flatShare),
         firstHidden: firstHidden
@@ -181,30 +181,33 @@ struct DuoTwoPages<First: View, Second: View>: View {
           .opacity(firstHidden ? 0 : 1)
           .allowsHitTesting(!firstHidden)
           .accessibilityHidden(firstHidden)
-        // A divider lies along the stack it is in.
-        Group {
-          if sideBySide {
-            HStack(spacing: 0) { DuoSeam(axis: .vertical, foldRect: fold.frame) }
-              .ignoresSafeArea(.container, edges: .vertical)
-          } else {
-            VStack(spacing: 0) { DuoSeam(axis: .horizontal, foldRect: fold.frame) }
-              .ignoresSafeArea(.container, edges: .horizontal)
-              .opacity(firstHidden ? 0 : 1)
-          }
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .first)
+        if !firstHidden {
+          DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
+            .layoutValue(key: DuoPanesLayout.Slot.self, value: .seam)
         }
         ZStack { second() }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .second)
       }
     }
   }
 }
 
-/// The first part, the seam and the second part, in that order.
-private struct DuoTwoPagesLayout: Layout {
+/// Two parts beside each other, or one above the other, with a seam between
+/// them. A layout, not two stacks, so neither part is built again when the
+/// display changes shape. On a phone (`isWide` false) each part fills the page.
+struct DuoPanesLayout: Layout {
+  struct Slot: LayoutValueKey {
+    enum Value { case first, seam, second }
+    static let defaultValue = Value.first
+  }
+
+  var isWide = true
   let sideBySide: Bool
   /// The first part's width beside the second, or its height above it.
   let firstLength: CGFloat
-  /// It keeps its size (its rows and scroll with it), off the top.
+  /// Put away: it keeps its size (its rows and scroll with it), off to the side.
   let firstHidden: Bool
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -212,15 +215,9 @@ private struct DuoTwoPagesLayout: Layout {
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    guard subviews.count == 3 else { return }
-    let total = sideBySide ? bounds.width : bounds.height
-    let seam = subviews[1].sizeThatFits(ProposedViewSize(
-      width: sideBySide ? nil : bounds.width, height: sideBySide ? bounds.height : nil
-    ))
-    let seamLength = sideBySide ? seam.width : seam.height
-    let start = firstHidden ? -(firstLength + seamLength) : 0
-    func place(_ index: Int, at offset: CGFloat, length: CGFloat) {
-      subviews[index].place(
+    var used: CGFloat = 0
+    func place(_ subview: LayoutSubview, at offset: CGFloat, length: CGFloat?) {
+      subview.place(
         at: CGPoint(x: bounds.minX + (sideBySide ? offset : 0), y: bounds.minY + (sideBySide ? 0 : offset)),
         proposal: ProposedViewSize(
           width: sideBySide ? length : bounds.width,
@@ -228,10 +225,25 @@ private struct DuoTwoPagesLayout: Layout {
         )
       )
     }
-    place(0, at: start, length: firstLength)
-    place(1, at: start + firstLength, length: seamLength)
-    let used = start + firstLength + seamLength
-    place(2, at: used, length: max(0, total - used))
+    for subview in subviews {
+      guard isWide else {
+        subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+        continue
+      }
+      switch subview[Slot.self] {
+      case .first:
+        place(subview, at: firstHidden ? -firstLength : 0, length: firstLength)
+        if !firstHidden { used = firstLength }
+      case .seam:
+        let size = subview.sizeThatFits(ProposedViewSize(
+          width: sideBySide ? nil : bounds.width, height: sideBySide ? bounds.height : nil
+        ))
+        place(subview, at: used, length: nil)
+        used += sideBySide ? size.width : size.height
+      case .second:
+        place(subview, at: used, length: max(0, (sideBySide ? bounds.width : bounds.height) - used))
+      }
+    }
   }
 }
 

@@ -133,8 +133,10 @@ final class PrsListModel: ObservableObject {
     remember()
   }
 
+  /// The saved route first: it moves with the project when a computer's copy
+  /// of it opens, and the rows kept in memory do not.
   private static func keptRoute(scope: String, shown: Shown?) -> PrsTabRoute {
-    shown?.route ?? AppRestorationStore.shared.route(.prs, scope: scope) ?? PrsTabRoute()
+    AppRestorationStore.shared.route(.prs, scope: scope) ?? shown?.route ?? PrsTabRoute()
   }
 
   /// The tab opens on a PR, not on its list.
@@ -224,9 +226,9 @@ final class PrsListModel: ObservableObject {
 
   func open(prId: String, repo: PrDetailRouteScope?, tab: PrDetailTab) {
     if route.prId == prId {
-      PrDetailPlace.opening(prId: prId, inPane: false, tab: tab, scope: scope).tab = tab
+      PrDetailPlace.opening(prId: prId, surface: .page, tab: tab, scope: scope).tab = tab
     } else {
-      PrDetailPlace.startOver(prId: prId, tab: tab, scope: scope)
+      PrDetailPlace.startOver(prId: prId, surface: .page, tab: tab, scope: scope)
     }
     route = PrsTabRoute(prId: prId, repoOwner: repo?.repoOwner, repoName: repo?.repoName, tab: Self.saved(tab))
     selectionTaps &+= 1

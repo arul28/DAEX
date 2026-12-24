@@ -35,7 +35,8 @@ extension SyncService {
     }
     if isAway || connectionState != .connected {
       await reconnectIfPossible(replaceSuspendedSession: isAway && connectionState == .connected)
-      await waitForPush(upTo: .seconds(10)) { self.connectionState == .connected }
+      // Only a dial that something else started is still under way here.
+      await waitForPush(upTo: .seconds(10)) { self.connectionState != .connecting }
     }
     guard connectionState == .connected, !chatSubscriptionIsLive(sessionId: sessionId) else { return false }
     let request = WorkSessionNavigationRequest(sessionId: sessionId, origin: .external)
@@ -73,11 +74,18 @@ extension SyncService {
     if isAway { connection.start() }
     defer {
       connection.readsPushedChat = false
-      if isAway, UIApplication.shared.applicationState == .background { connection.stopForBackground() }
+      if isAway, UIApplication.shared.applicationState == .background {
+        connection.stopForBackground()
+      } else if isAway {
+        // The person is back: the link stays only if the app keeps it now.
+        machineFleet?.reconcile()
+      }
     }
     await waitForPush(upTo: .seconds(10)) { connection.isLive }
     guard connection.isLive else { return false }
     let request = WorkSessionNavigationRequest(sessionId: sessionId, accountMachineKey: owner, origin: .external)
+    if fleetChatTarget(for: request) == nil { await connection.findUnlistedChat(sessionId) }
+    // The fleet lists what its connection found a moment later.
     await waitForPush(upTo: .seconds(5)) { self.fleetChatTarget(for: request) != nil }
     guard let target = fleetChatTarget(for: request) else { return false }
     let key = ChatThreadKey(

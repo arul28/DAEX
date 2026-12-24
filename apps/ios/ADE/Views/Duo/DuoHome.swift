@@ -541,7 +541,7 @@ private extension FocusedValues {
 /// pushed over it; a wide display has Work's shape: the list on the left, the
 /// picked one on the right with its buttons on the rail.
 ///
-/// Both are one container (`ScoutsColumnsLayout`): the list is the same view
+/// Both are one container (`DuoPanesLayout`): the list is the same view
 /// at every width, so a fold or a turn moves it and keeps its search, filter
 /// and scroll, and what is open is one value that the phone pushes and the wide
 /// display puts beside the list.
@@ -630,8 +630,8 @@ struct ScoutsRoot: View {
     let listLength = sideBySide
       ? fold.frame.map { max(0, min($0.minX, size.width)) } ?? floor(size.width * share)
       : fold.frame.map { max(0, min($0.minY, size.height)) } ?? floor(size.height * share)
-    return ScoutsColumnsLayout(
-      isWide: wide, listHidden: listHidden, sideBySide: sideBySide, listLength: listLength
+    return DuoPanesLayout(
+      isWide: wide, sideBySide: sideBySide, firstLength: listLength, firstHidden: listHidden
     ) {
       NavigationStack(path: pushed) {
         list(isColumn: wide)
@@ -645,26 +645,17 @@ struct ScoutsRoot: View {
       .opacity(listHidden ? 0 : 1)
       .allowsHitTesting(!listHidden)
       .accessibilityHidden(listHidden)
-      .layoutValue(key: ScoutsColumnsLayout.Slot.self, value: .list)
+      .layoutValue(key: DuoPanesLayout.Slot.self, value: .first)
 
       if wide, !listHidden {
-        // A divider lies along the stack it is in.
-        Group {
-          if sideBySide {
-            HStack(spacing: 0) { DuoSeam(axis: .vertical, foldRect: fold.frame) }
-              .ignoresSafeArea(.container, edges: .vertical)
-          } else {
-            VStack(spacing: 0) { DuoSeam(axis: .horizontal, foldRect: fold.frame) }
-              .ignoresSafeArea(.container, edges: .horizontal)
-          }
-        }
-        .layoutValue(key: ScoutsColumnsLayout.Slot.self, value: .seam)
+        DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .seam)
       }
 
       if wide {
         detail
           .duoReplacesStack(detailStack)
-          .layoutValue(key: ScoutsColumnsLayout.Slot.self, value: .detail)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .second)
       }
     }
   }
@@ -765,59 +756,6 @@ struct ScoutsRoot: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ScoutsRailToolbar() }
-      }
-    }
-  }
-}
-
-/// The Scouts page's two areas. A phone is the list alone; a wide display puts
-/// what is open beside it (or under it, bent like a laptop). A layout, not two
-/// stacks, so neither area is built again when the display changes shape.
-private struct ScoutsColumnsLayout: Layout {
-  struct Slot: LayoutValueKey {
-    enum Value { case list, seam, detail }
-    static let defaultValue = Value.list
-  }
-
-  let isWide: Bool
-  /// Put away: it keeps its size (its rows and scroll with it), off to the side.
-  let listHidden: Bool
-  let sideBySide: Bool
-  /// The list's width beside the detail, or its height above it.
-  let listLength: CGFloat
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    proposal.replacingUnspecifiedDimensions()
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    var used: CGFloat = 0
-    func place(_ subview: LayoutSubview, at offset: CGFloat, length: CGFloat?) {
-      subview.place(
-        at: CGPoint(x: bounds.minX + (sideBySide ? offset : 0), y: bounds.minY + (sideBySide ? 0 : offset)),
-        proposal: ProposedViewSize(
-          width: sideBySide ? length : bounds.width,
-          height: sideBySide ? bounds.height : length
-        )
-      )
-    }
-    for subview in subviews {
-      guard isWide else {
-        subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-        continue
-      }
-      switch subview[Slot.self] {
-      case .list:
-        place(subview, at: listHidden ? -listLength : 0, length: listLength)
-        if !listHidden { used = listLength }
-      case .seam:
-        let size = subview.sizeThatFits(ProposedViewSize(
-          width: sideBySide ? nil : bounds.width, height: sideBySide ? bounds.height : nil
-        ))
-        place(subview, at: used, length: nil)
-        used += sideBySide ? size.width : size.height
-      case .detail:
-        place(subview, at: used, length: max(0, (sideBySide ? bounds.width : bounds.height) - used))
       }
     }
   }

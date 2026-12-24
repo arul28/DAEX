@@ -632,7 +632,7 @@ private struct DuoWorkPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }

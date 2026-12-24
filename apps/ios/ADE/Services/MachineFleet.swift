@@ -294,8 +294,9 @@ final class MachineFleet: ObservableObject {
 
   /// Every paired machine except the focused one, in display order.
   @Published private(set) var machines: [Machine] = []
-  /// Paired machines in total, the focused one included.
-  @Published private(set) var pairedMachineCount = 0
+  /// The phone's pairings were read, so a computer that is not listed is gone.
+  /// The machines load just after the first frame.
+  @Published private(set) var hasReadPairings = false
 
   /// The machines the screens show live, by key, sorted: a stable key for work
   /// that reruns when a machine comes or goes.
@@ -338,11 +339,8 @@ final class MachineFleet: ObservableObject {
   private var projectCancellables: Set<AnyCancellable> = []
   private var lastOrder: [String] = []
   private var lastPublishedPhase: [String: MachineConnection.Phase] = [:]
-  /// When each machine stopped being live (or the app came back to the
-  /// front): the start of its reconnect window.
-  private var notLiveSince: [String: Date] = [:]
-  /// When the link of each of those really dropped: earlier, by the time the
-  /// screens held it (`SyncLinkHold`).
+  /// When the link of each machine that is not live dropped, or the app came
+  /// back to the front: the start of its reconnect window.
   private var droppedAt: [String: Date] = [:]
   /// When a computer that was the focused one last sent anything over that link.
   private var lastFocusedUpdate: [String: Date] = [:]
@@ -599,11 +597,10 @@ final class MachineFleet: ObservableObject {
       // listed when the app left stay listed while it does. One that was
       // offline before that keeps its old time, so it is not counted again.
       let now = Date()
-      for key in notLiveSince.keys where listedWhenBackgrounded.contains(key) {
+      for key in droppedAt.keys where listedWhenBackgrounded.contains(key) {
         // Past both windows: its rows stay blocked, and its agents uncounted.
         let blocked = max(MachineRowState.holdingWindow, effectiveWorkListReconnectWindow)
         let start = blockedWhenBackgrounded.contains(key) ? now.addingTimeInterval(-blocked) : now
-        notLiveSince[key] = start
         droppedAt[key] = start
       }
       listedWhenBackgrounded = []
@@ -736,7 +733,7 @@ final class MachineFleet: ObservableObject {
     needsUpdateRetryTask = nil
     needsUpdateRetryDue = nil
     machines = []
-    pairedMachineCount = 0
+    hasReadPairings = false
     projectMachineKeys = []
     requestedKey = nil
     demandedKeys = []
@@ -1069,7 +1066,6 @@ final class MachineFleet: ObservableObject {
     }
     let blocked = syncService.fleetBlockedMachineKeys
     let profileKeys = Set(profiles.map(\.machineKey))
-    pairedMachineCount = profileKeys.union(focusedKey.map { [$0] } ?? []).count
 
     // Machines that are no longer paired: close and drop.
     for key in connections.keys where !profileKeys.contains(key) {
@@ -1141,11 +1137,15 @@ final class MachineFleet: ObservableObject {
       } else if !appActive, backgroundCloseTask != nil, connection.isLive, liveKeys.contains(key) {
         // A short app switch keeps this link (`setAppActive`).
         continue
+      } else if connection.readsPushedChat {
+        // Up for one read in the background, which also ends it.
+        continue
       } else if holdsLink(connection) {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }
     }
     publish(order: order, liveKeys: liveKeys)
+    if !hasReadPairings { hasReadPairings = true }
   }
 
   /// Running, live, or (with the app in front) shown live for a dial that a
@@ -1225,11 +1225,9 @@ final class MachineFleet: ObservableObject {
         }
       }
       if state == .live {
-        notLiveSince.removeValue(forKey: key)
         droppedAt.removeValue(forKey: key)
         liveThisRun.insert(key)
-      } else if notLiveSince[key] == nil {
-        notLiveSince[key] = now
+      } else if droppedAt[key] == nil {
         droppedAt[key] = connection.linkDroppedAt ?? now
       }
       let isParked = !liveKeys.contains(key) && wanted.contains(key)
@@ -1250,7 +1248,6 @@ final class MachineFleet: ObservableObject {
         wasLiveThisRun: liveThisRun.contains(key),
         redials: connection.redials,
         isUpdating: updating != nil,
-        notLiveSince: notLiveSince[key],
         droppedAt: droppedAt[key],
         firstDialWindow: effectiveWorkListReconnectWindow
       ), now: now)
@@ -1471,14 +1468,12 @@ final class MachineFleet: ObservableObject {
   /// The focus leaves a computer that is off: its rows go on from its real
   /// drop, not from this moment. `answered`: it was live as the focused one.
   /// One that never answered there keeps the older time it had here.
-  func adoptDrop(machineKey: String, droppedAt drop: Date, notLiveSince since: Date, answered: Bool) {
+  func adoptDrop(machineKey: String, droppedAt drop: Date, answered: Bool) {
     guard answered else {
       droppedAt[machineKey] = min(drop, droppedAt[machineKey] ?? drop)
-      notLiveSince[machineKey] = min(since, notLiveSince[machineKey] ?? since)
       return
     }
     droppedAt[machineKey] = drop
-    notLiveSince[machineKey] = since
     lastFocusedUpdate[machineKey] = drop
     liveThisRun.insert(machineKey)
   }
@@ -1501,7 +1496,6 @@ final class MachineFleet: ObservableObject {
   /// focus says nothing about it now.
   func forgetDrop(machineKey: String) {
     droppedAt[machineKey] = nil
-    notLiveSince[machineKey] = nil
     liveThisRun.remove(machineKey)
     connections[machineKey]?.forgetDrop()
     scheduleReconcile()
@@ -1517,9 +1511,7 @@ final class MachineFleet: ObservableObject {
       if machine.listsWork, !machine.isCloud, let drop = droppedAt[machine.machineKey] {
         ends.append(drop.addingTimeInterval(window))
       }
-      if let next = machine.rowState.nextChange(
-        notLiveSince: notLiveSince[machine.machineKey], droppedAt: droppedAt[machine.machineKey], now: now
-      ) { ends.append(next) }
+      if let next = machine.rowState.nextChange(droppedAt: droppedAt[machine.machineKey], now: now) { ends.append(next) }
       return ends.filter { $0 > now }.min()
     }.min()
     // Roster deltas publish often; the timer stays while its end stays.
@@ -1751,7 +1743,7 @@ enum MachineRowState: Equatable {
   var countsOnline: Bool { self == .connected || self == .holding }
 
   /// When this state can end by time alone.
-  func nextChange(notLiveSince: Date?, droppedAt: Date?, now: Date) -> Date? {
+  func nextChange(droppedAt: Date?, now: Date) -> Date? {
     switch self {
     case .connected, .off: return nil
     case .holding: return droppedAt?.addingTimeInterval(Self.holdingWindow)
@@ -1775,7 +1767,6 @@ struct MachineRowInput {
   /// False once dialing stopped: it gave up, or needs the person.
   var redials: Bool
   var isUpdating: Bool
-  var notLiveSince: Date?
   var droppedAt: Date?
   /// How long the saved rows of a computer that has not answered since the app
   /// started show while it is dialed.
@@ -1787,7 +1778,7 @@ func machineRowState(_ input: MachineRowInput, now: Date) -> MachineRowState {
   if input.isDisconnectedByUser { return .off }
   if input.isLive || input.cloud == .atRest { return .connected }
   let gone: MachineRowState = input.cloud == nil ? .off : .connected
-  guard input.isKeptLive, input.notLiveSince != nil, let droppedAt = input.droppedAt else { return gone }
+  guard input.isKeptLive, let droppedAt = input.droppedAt else { return gone }
   guard input.wasLiveThisRun else {
     return now.timeIntervalSince(droppedAt) < input.firstDialWindow ? .connected : gone
   }

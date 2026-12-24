@@ -878,7 +878,6 @@ func workPreviewThreadModel(
     cacheOrigin: .host,
     sessionDeleted: false,
     visibleTimelineCount: workTimelinePageSize,
-    prependedTimelineCount: 0,
     didResetHistory: false,
     isUrgent: true,
     resumePoint: nil,
@@ -1118,7 +1117,7 @@ private struct WorkReportBackMenuPreviewHost: View {
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1163,7 +1162,7 @@ private struct WorkPreviewSessionListScreen: View {
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1244,7 +1243,7 @@ private struct WorkRootPreviewHarness: View {
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
-                  selectedSessionId: $selectedSessionId,
+                  selectedSessionId: selectedSessionId,
                   isSelecting: false,
                   isChecked: false,
                   onLongPressSelect: { _ in },
@@ -1357,7 +1356,7 @@ private struct WorkStreamGroupsPreviewHost: View {
       isArchived: false,
       compact: compact,
       showsLaneIdentity: showsLaneIdentity,
-      selectedSessionId: $selectedSessionId,
+      selectedSessionId: selectedSessionId,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },
@@ -2777,7 +2776,7 @@ struct ADEPreviewScreenHost: View {
     case .hubComposer:
       HubComposerPreviewHost()
     case .personalNewChat:
-      NavigationStack { PersonalChatNewScreen() }
+      NavigationStack { PersonalChatNewScreen(draft: PersonalChatDraft()) }
     case .draftSchedule:
       WorkDraftSchedulePreviewHost()
     case .importSession:
@@ -3763,7 +3762,7 @@ struct WorkConnectivityBannerPreviewHost: View {
   @State private var seeded = false
 
   var body: some View {
-    WorkRootScreen(isTabActive: true)
+    WorkRootScreen()
       .environmentObject(drawer)
       .onAppear(perform: seed)
   }
@@ -3870,7 +3869,7 @@ struct WorkListPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -5141,7 +5140,7 @@ struct WorkPhoneLaunchPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }

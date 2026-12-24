@@ -2190,7 +2190,7 @@ struct WorkSessionDestinationContent: View {
     case .git:
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
-      FilesRootScreen(isTabActive: true, preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
+      FilesRootScreen(preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
     case .simulator:
       duoResolvedDevicePane(kind: .ios, tab: .ios, seed: seed, overrideLaneId: targetLaneId)
     case .cloudIphone:
@@ -2646,6 +2646,7 @@ struct WorkSessionDestinationContent: View {
       requestedRepoName: route.repoName,
       availableLanes: lanes,
       remoteLaneLink: remoteLink,
+      surface: .chat,
       embedded: embedded,
       embeddedHeaderAccessory: embedded ? AnyView(chatPullRequestAccessory) : nil
     )

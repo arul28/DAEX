@@ -653,9 +653,7 @@ final class ProviderLoginsModel: ObservableObject {
     self.host = host
     answersStatus = { [weak host] in host?.supportsRemoteAction("providerLogins.status") ?? false }
     writable = { [weak host] in host?.canInvokeRemoteAction("providerLogins.use") ?? false }
-    memoryScope = { [weak host] in
-      host.map { "\(AccountService.shared.identity?.userId ?? "-")|\($0.focusedMachineKey ?? "none")" }
-    }
+    memoryScope = { [weak host] in host?.accountComputerScope }
     if let scope = memoryScope() {
       status = ScreenMemory.shared.value("provider-logins", scope: scope)
     }

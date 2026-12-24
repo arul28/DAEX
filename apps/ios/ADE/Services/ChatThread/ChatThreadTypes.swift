@@ -293,8 +293,6 @@ struct ChatThreadFrame: @unchecked Sendable {
   let sessionDeleted: Bool
   /// The engine's paging window for this frame (grows on prepend).
   let visibleTimelineCount: Int
-  /// Timeline rows added above the previous first row by this frame.
-  let prependedTimelineCount: Int
   /// History was replaced wholesale (generation change, invalidation). The
   /// transcript keeps the reader's row, or the nearest one left; what this
   /// frame adds is not "new messages below".

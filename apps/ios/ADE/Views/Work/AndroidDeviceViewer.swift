@@ -427,13 +427,7 @@ struct AndroidDeviceViewer: View {
   }
 
   /// The last picture is up while a new dial is on its way.
-  private var waitsForNewPicture: Bool {
-    guard hasRenderedPicture else { return false }
-    switch model.health.phase {
-    case .requestingTicket, .connecting, .reconnecting: return true
-    case .idle, .streaming, .stalled, .failed, .unsupported: return false
-    }
-  }
+  private var waitsForNewPicture: Bool { hasRenderedPicture && model.health.isDialing }
 
   @ViewBuilder
   private var pictureContent: some View {

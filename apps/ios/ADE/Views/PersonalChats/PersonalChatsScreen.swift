@@ -938,8 +938,6 @@ struct PersonalChatNewScreen: View {
   @StateObject private var draft: PersonalChatDraft
   /// Its chat started: the page around this one shows it in this one's place.
   private let onCreated: (PersonalChatRowEntry, PersonalChatDraft) -> Void
-  /// Off where `ScoutsPageHost` has the page's sheet.
-  private let showsPanels: Bool
   @State private var attachments: [WorkChatInputAttachment] = []
   @State private var composerFocused = true
 
@@ -998,19 +996,11 @@ struct PersonalChatNewScreen: View {
   }
 
   init(
-    draft: PersonalChatDraft? = nil, showsPanels: Bool = true,
+    draft: PersonalChatDraft,
     onCreated: @escaping (PersonalChatRowEntry, PersonalChatDraft) -> Void = { _, _ in }
   ) {
     self.onCreated = onCreated
-    self.showsPanels = showsPanels
-    _draft = StateObject(wrappedValue: draft ?? PersonalChatDraft())
-  }
-
-  var body: some View {
-    composerScreen
-      .background {
-        if showsPanels { PersonalChatModelPicker(draft: draft) }
-      }
+    _draft = StateObject(wrappedValue: draft)
   }
 
   private func pickModel() {
@@ -1038,7 +1028,7 @@ struct PersonalChatNewScreen: View {
     .padding(.horizontal, 24)
   }
 
-  private var composerScreen: some View {
+  var body: some View {
     VStack(spacing: 0) {
       // Centered while it fits; at the largest text sizes it scrolls, so the
       // words above the prompt box are never cut.

@@ -409,7 +409,7 @@ private struct CloudWorkFixture: View {
       lane: lane,
       chatSummary: summary,
       isArchived: false,
-      selectedSessionId: .constant(nil),
+      selectedSessionId: nil,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },

@@ -106,7 +106,8 @@ final class CursorCloudPaneStore: ObservableObject {
 
   init(syncService: SyncService) {
     self.syncService = syncService
-    memoryScope = Self.scope(syncService)
+    // The agents are the ones the focused computer's Cursor connection sees.
+    memoryScope = syncService.settingsScope
     memory = CursorCloudPaneMemory.shared(scope: memoryScope)
     // The storage itself: these are put back, not changed.
     _statusPreset = Published(initialValue: memory.statusPreset)
@@ -118,17 +119,12 @@ final class CursorCloudPaneStore: ObservableObject {
     }
   }
 
-  /// The agents are the ones the focused computer's Cursor connection sees.
-  private static func scope(_ sync: SyncService) -> String {
-    "\(sync.focusedMachineKey ?? "none")|\(sync.screenScope)"
-  }
-
   func reload() async {
     if memory.fleet == nil && entries.isEmpty { phase = .loading }
     do {
       let result = try await syncService.fetchCursorCloudFleet()
       show(result)
-      if Self.scope(syncService) == memoryScope { memory.fleet = result }
+      if syncService.settingsScope == memoryScope { memory.fleet = result }
       keyMissing = false
       refreshError = nil
       phase = .loaded

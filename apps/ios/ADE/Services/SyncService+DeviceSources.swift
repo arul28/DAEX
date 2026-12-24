@@ -345,7 +345,7 @@ extension SyncService {
     let chatIsCloudMac = isCloudMac(chatAccountMachine)
     let chatKey = chatAccountMachine?.machineKey ?? chatMachineKeyRaw ?? "here"
     let chatPlatform = chatAccountMachine?.platform
-    let chatOnline = chatHostIsReachable(sessionId: sessionId) || presentedLink.showsLive
+    let chatOnline = chatHostShowsLive(sessionId: sessionId) || presentedLink.showsLive
 
     if kind.runsOnPlatform(chatPlatform) {
       let chatOption = WorkToolMachineOption(

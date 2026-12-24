@@ -468,31 +468,43 @@ final class PrDetailPlace: ObservableObject {
   private(set) var editorReviewEvent: PrReviewEventOption = .comment
 
   let page = PrPagePlace()
+  let surface: Surface
 
-  init(tab: PrDetailTab = .overview) {
+  /// Where a PR shows. Two of them can have the same PR open, each at its own
+  /// place.
+  enum Surface: String {
+    /// The PRs tab.
+    case page
+    /// A chat's own PR: its tools pane, or its sheet on a phone.
+    case chat
+    /// The sheet of a link in a chat.
+    case link
+  }
+
+  init(tab: PrDetailTab = .overview, surface: Surface = .page) {
     self.tab = tab
+    self.surface = surface
   }
 
-  private static func screen(_ prId: String, inPane: Bool) -> String {
-    "pr-place:\(inPane ? "pane" : "page"):\(prId)"
+  private static func screen(_ prId: String, _ surface: Surface) -> String {
+    "pr-place:\(surface.rawValue):\(prId)"
   }
 
-  /// The PR's place as it was left. A chat's pane and the PRs tab keep their
-  /// own.
-  static func opening(prId: String, inPane: Bool, tab: PrDetailTab, scope: String) -> PrDetailPlace {
-    let screen = screen(prId, inPane: inPane)
+  /// The PR's place as it was left.
+  static func opening(prId: String, surface: Surface, tab: PrDetailTab, scope: String) -> PrDetailPlace {
+    let screen = screen(prId, surface)
     if let place = ScreenMemory.shared.value(screen, scope: scope, as: PrDetailPlace.self) { return place }
-    let place = PrDetailPlace(tab: tab)
+    let place = PrDetailPlace(tab: tab, surface: surface)
     ScreenMemory.shared.store(place, screen, scope: scope)
     return place
   }
 
   /// The person opened the PR from a list or a link: it starts at `tab`, at
   /// the top. What they typed and did not send stays.
-  static func startOver(prId: String, tab: PrDetailTab, scope: String) {
-    let screen = screen(prId, inPane: false)
+  static func startOver(prId: String, surface: Surface, tab: PrDetailTab, scope: String) {
+    let screen = screen(prId, surface)
     guard let place = ScreenMemory.shared.value(screen, scope: scope, as: PrDetailPlace.self) else { return }
-    let fresh = PrDetailPlace(tab: tab)
+    let fresh = PrDetailPlace(tab: tab, surface: surface)
     fresh.editor = place.editor
     fresh.editorError = place.editorError
     fresh.editorDraft = place.editorDraft

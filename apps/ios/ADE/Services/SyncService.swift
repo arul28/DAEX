@@ -5254,7 +5254,7 @@ struct HostSlashCommand: Codable, Equatable {
 }
 
 @MainActor
-final class SyncService: ObservableObject {
+final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// What the screens show about the computer: `connectionState` is the socket,
   /// this is the person's view of it (`SyncPresentedLink`). A planned re-dial
   /// on return to the app is `.resuming`, which draws exactly like `.live`.
@@ -5281,15 +5281,6 @@ final class SyncService: ObservableObject {
     // is unknown, and unknown is hidden until the next read answers.
     if next == .offline, cloudAvailable { cloudAvailable = false }
     if next != .resuming { resumingWaiters.releaseAll() }
-  }
-
-  /// A connect hands back mostly what the phone already holds, and writing an
-  /// equal value still redraws every screen that watches this object.
-  private func publishIfChanged<Value: Equatable>(
-    _ field: ReferenceWritableKeyPath<SyncService, Value>,
-    _ value: Value
-  ) {
-    if self[keyPath: field] != value { self[keyPath: field] = value }
   }
 
   /// Runs while a link that dropped with the app open keeps its place on the
@@ -5447,7 +5438,6 @@ final class SyncService: ObservableObject {
           machineFleet?.adoptDrop(
             machineKey: left,
             droppedAt: min(since, focusedLinkDroppedAt ?? since),
-            notLiveSince: since,
             answered: focusedAnsweredKey == left
           )
         } else {
@@ -14522,13 +14512,8 @@ final class SyncService: ObservableObject {
   /// computers and projects.
   private func removeSavedListMarks() {
     WorkSeenStore.clear()
-    ScreenMemory.shared.removeAll()
-    HubCardsModel.purge()
-    WorkListSavedChats.removeAll()
-    WorkSignedOutAgents.removeAll()
+    removeSavedScreens()
     CloudAccessMemory.forget()
-    ChatReaderPlaceStore.removeAll()
-    WorkProofShapes.removeAll()
     AppRestorationStore.shared.removeAll()
     UserDefaults.standard.removeObject(forKey: Self.openProjectFactsKey)
     UserDefaults.standard.removeObject(forKey: Self.liveHostWhenLeftKey)
@@ -38151,15 +38136,6 @@ extension SyncService {
     return supportsChatLogV2
   }
 
-  /// Whether the machine that owns this chat is reachable, as the screens
-  /// present it.
-  func chatHostIsReachable(sessionId: String) -> Bool {
-    if isRemoteMachineChat(sessionId: sessionId) {
-      return remoteChatConnection(for: sessionId)?.presentedLink.showsLive == true
-    }
-    return presentedLink.showsLive
-  }
-
   /// The machine name to show under a chat's title.
   func chatMachineName(sessionId: String) -> String? {
     if let connection = remoteChatConnection(for: sessionId) {
@@ -39171,7 +39147,6 @@ extension SyncService {
       wasLiveThisRun: true,
       redials: lastPairingFailure == nil && relayAuthorizationRequirement == nil,
       isUpdating: updating != nil,
-      notLiveSince: focusedNotLiveSince,
       droppedAt: droppedAt,
       firstDialWindow: watch,
       redialingWindow: watch
@@ -39184,7 +39159,7 @@ extension SyncService {
     // Its text follows the update.
     if line != nil { return now.addingTimeInterval(5) }
     if state == .redialing { return droppedAt?.addingTimeInterval(watch) }
-    return state.nextChange(notLiveSince: focusedNotLiveSince, droppedAt: droppedAt, now: now)
+    return state.nextChange(droppedAt: droppedAt, now: now)
   }
 
   /// Automatically shifts focus to a live fleet machine holding the same

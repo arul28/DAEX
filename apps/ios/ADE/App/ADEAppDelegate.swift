@@ -273,17 +273,22 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
-        await MainActor.run { PushNotificationService.shared.notePushReceived() }
-        // A cold background push wake has no active scene, so the root view's
-        // bootstrap task may not have run yet. Bootstrap AccountService first
-        // (idempotent when already configured) so `refreshAttentionSnapshot`
-        // sees the signed-in session instead of returning early.
-        await AccountService.shared.bootstrap()
-        async let chat: Void = Self.readChat(of: userInfo)
+        let arrivedAt = ContinuousClock.now
         let previousRevision = await MainActor.run {
-            AccountService.shared.attentionSnapshotRevision
+            PushNotificationService.shared.notePushReceived()
+            return AccountService.shared.attentionSnapshotRevision
         }
-        await AccountService.shared.refreshAttentionSnapshot()
+        let reads = Task { @MainActor in
+            // A cold background push wake has no active scene, so the root view's
+            // bootstrap task may not have run yet. Bootstrap AccountService first
+            // (idempotent when already configured) so `refreshAttentionSnapshot`
+            // sees the signed-in session instead of returning early.
+            await AccountService.shared.bootstrap()
+            async let chat: Void = Self.readChat(of: userInfo)
+            await AccountService.shared.refreshAttentionSnapshot()
+            await chat
+        }
+        await Self.wait(for: reads, until: arrivedAt + .seconds(24))
         let refreshedRevision = await MainActor.run {
             AccountService.shared.attentionSnapshotRevision
         }
@@ -292,8 +297,26 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         if refreshedRevision == previousRevision {
             WidgetCenter.shared.reloadAllTimelines()
         }
-        await chat
         return refreshedRevision != previousRevision ? .newData : .noData
+    }
+
+    /// iOS ends an app that takes longer than 30 seconds over a push. A slow
+    /// network or a computer that does not answer can: the reads stop here,
+    /// unless a person has opened the app by now.
+    @MainActor
+    private static func wait(for read: Task<Void, Never>, until deadline: ContinuousClock.Instant) async {
+        let (ended, end) = AsyncStream<Void>.makeStream()
+        Task {
+            await read.value
+            end.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            end.finish()
+        }
+        for await _ in ended {}
+        timer.cancel()
+        if UIApplication.shared.applicationState == .background { read.cancel() }
     }
 
     @MainActor

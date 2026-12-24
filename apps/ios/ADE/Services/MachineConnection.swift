@@ -1509,6 +1509,33 @@ final class MachineConnection {
     return true
   }
 
+  /// A chat the roster leaves out, found as `SyncService.findUnlistedChat`
+  /// finds one on the focused computer: by id, then in the list as it is now.
+  func findUnlistedChat(_ sessionId: String) async {
+    if await loadUnlistedChat(sessionId) { return }
+    requestRosterSnapshot()
+    // A list that arrives cancels the reads by id before it, so the second one
+    // waits for it.
+    let clock = ContinuousClock()
+    let end = clock.now + .seconds(2)
+    let generation = rosterOlderChatsGeneration
+    while rosterOlderChatsGeneration == generation, clock.now < end, !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    guard !Task.isCancelled,
+          !rosterProjects.contains(where: { $0.chats.contains { $0.id == sessionId } })
+    else { return }
+    await loadUnlistedChat(sessionId)
+  }
+
+  @discardableResult
+  private func loadUnlistedChat(_ sessionId: String) async -> Bool {
+    for project in rosterProjects where project.unloadedChatCount > 0 {
+      if await loadRosterChats(projectId: project.projectId, ids: [sessionId]) { return true }
+    }
+    return false
+  }
+
   private func requestRosterChats(payload: [String: Any]) async -> RemoteRosterChatsPayload? {
     let generation = rosterOlderChatsGeneration
     let accountGeneration = syncService?.accountDataGeneration

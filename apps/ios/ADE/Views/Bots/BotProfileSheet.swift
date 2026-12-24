@@ -409,10 +409,7 @@ struct BotProfileSheet: View {
   /// The socket to its computer is up this instant (its page says "live" also
   /// while that link is dialed again after a return to the app).
   private var isScreenLinkUp: Bool {
-    guard let key = home.fleetKey else { return false }
-    return key == syncService.focusedMachineKey
-      ? syncService.canSendLiveRequests()
-      : syncService.machineFleet?.hasLink(key) == true
+    home.fleetKey.map { MachineDesktopHost(key: $0).connected(syncService) } ?? false
   }
 
   private var emptyComputer: some View {

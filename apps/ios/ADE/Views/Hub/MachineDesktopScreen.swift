@@ -8,7 +8,7 @@ struct MachineDesktopHost: Hashable {
   /// The socket is up this instant: what a stream starts and stops by.
   @MainActor
   func connected(_ service: SyncService) -> Bool {
-    if key == service.focusedMachineKey { return service.connectionState == .connected }
+    if key == service.focusedMachineKey { return service.canSendLiveRequests() }
     return service.machineFleet?.hasLink(key) == true
   }
 

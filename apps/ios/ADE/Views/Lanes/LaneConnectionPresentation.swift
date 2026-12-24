@@ -28,8 +28,7 @@ extension SyncService {
   func laneComputerLink(_ laneId: String?) -> LaneComputerLink {
     if let laneId, let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
       guard let machine = machineFleet?.machine(for: remote.machineKey) else {
-        // The machines load just after the first frame.
-        return (machineFleet?.pairedMachineCount ?? 0) == 0 ? .coming : .down
+        return machineFleet?.hasReadPairings == true ? .down : .coming
       }
       if machine.hasLink { return .up }
       switch machine.state {

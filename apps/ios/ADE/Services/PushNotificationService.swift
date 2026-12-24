@@ -76,7 +76,7 @@ final class PushPreferenceSyncRetrier {
 /// for notifications on first launch, so the permission ask lands in a moment
 /// the user already opted into (they just connected a Mac).
 @MainActor
-final class PushNotificationService: ObservableObject {
+final class PushNotificationService: ObservableObject, PublishesOnlyChanges {
     static let shared = PushNotificationService()
 
     // MARK: - Published state (settings panel mirrors)
@@ -183,15 +183,6 @@ final class PushNotificationService: ObservableObject {
         if migratedTransientFailure {
             persistDiagnostics()
         }
-    }
-
-    /// Every return to the app reads these again, and most answers are the ones
-    /// already here. An equal write would still redraw each screen that watches.
-    private func publishIfChanged<Value: Equatable>(
-        _ field: ReferenceWritableKeyPath<PushNotificationService, Value>,
-        _ value: Value
-    ) {
-        if self[keyPath: field] != value { self[keyPath: field] = value }
     }
 
     // MARK: - Enablement

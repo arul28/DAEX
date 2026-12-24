@@ -950,16 +950,13 @@ final class WorkChatTranscriptController: UIViewController {
   /// up into), and below it.
   let premeasureRadiusAbove = 150
   let premeasureRadiusBelow = 40
-  /// Tests compare a pre-measured transcript against one that measures only
-  /// on screen.
-  var premeasureEnabled = true
 
   var isReaderScrolling: Bool {
     collectionView.isTracking || collectionView.isDragging || collectionView.isDecelerating
   }
 
   func schedulePremeasure() {
-    guard premeasureEnabled, hasAppeared else { return }
+    guard hasAppeared else { return }
     premeasureTicker.start { [weak self] in self?.premeasureStep() ?? false }
   }
 

@@ -106,3 +106,15 @@ final class ScreenMemory {
     order.append(key)
   }
 }
+
+/// What the screens last showed and where they were left goes with the account
+/// it was read with. The one list of those stores.
+@MainActor
+func removeSavedScreens() {
+  ScreenMemory.shared.removeAll()
+  HubCardsModel.purge()
+  WorkListSavedChats.removeAll()
+  WorkSignedOutAgents.removeAll()
+  ChatReaderPlaceStore.removeAll()
+  WorkProofShapes.removeAll()
+}

@@ -829,9 +829,6 @@ struct WorkLaneContextMenuContent: View {
   }
 }
 
-/// Single-row renderer for the session list that carries the swipe + context-menu action set.
-/// Used inside the sidebar's grouped loop so the Work root screen can drive the section
-/// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
 /// A list row that is built again only when it shows or offers something else.
 /// The list is drawn again for much that is not in its rows (a page pushed over
 /// it, the way back, the Hub), and a row with its menu and swipes is its
@@ -883,6 +880,9 @@ struct WorkSteadySessionRow: View, Equatable {
   var body: some View { row }
 }
 
+/// Single-row renderer for the session list that carries the swipe + context-menu action set.
+/// Used inside the sidebar's grouped loop so the Work root screen can drive the section
+/// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
   let lane: LaneSummary?
@@ -906,7 +906,7 @@ struct WorkSessionListRow: View {
   /// A row in the Duo's sessions column (see `WorkSessionRow.duoRow`).
   var duoRow = false
   var isLaneDeleting = false
-  @Binding var selectedSessionId: String?
+  let selectedSessionId: String?
   let isSelecting: Bool
   let isChecked: Bool
   let onLongPressSelect: (TerminalSessionSummary) -> Void

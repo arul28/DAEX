@@ -71,8 +71,7 @@ struct FilesRootInputs: Equatable {
       uniquingKeysWith: { first, _ in first }
     )
     offlineMachineKeys = (sync.machineFleet?.machines ?? []).filter(\.showsOffline).map(\.machineKey).sorted()
-    focusedMachineIsOffline = sync.focusedMachineKey != nil && !sync.isCloudFleetKey(sync.focusedMachineKey)
-      && !sync.focusedRowState.countsOnline
+    focusedMachineIsOffline = sync.focusedMachineShowsOffline
     focusedMachineName = sync.focusedMachineDisplayName
     if focusedMachineIsOffline || connectionState != .connected || needsRelayAuthorization {
       // Kept from the drop on, so the notice has its reason when it comes.
@@ -122,7 +121,6 @@ struct FilesRootScreen: View {
   @StateObject private var fleetStates = FilesFleetStates()
   /// The tab this browser is in: its own, or Work's for a chat's pane.
   @Environment(\.tabIsActive) private var tabIsActive
-  private let isTabActive: Bool
   private let preferredLaneId: String?
   private let embeddedInPane: Bool
   // Where a fixture opens the browser; read once, when it first mounts.
@@ -130,22 +128,16 @@ struct FilesRootScreen: View {
   private let initialNavigationPath: [FilesRoute]
   private let initialTransitionPath: String?
 
-  @MainActor
-  private final class LastDrawn {
-    var inputs: FilesRootInputs?
-  }
-  @State private var lastDrawn = LastDrawn()
+  @State private var lastDrawn = LastDrawn<FilesRootInputs>()
   @State private var steady = SteadyViewHolder<FilesRootContent>()
 
   init(
-    isTabActive: Bool = true,
     preferredLaneId: String? = nil,
     embeddedInPane: Bool = false,
     selectedWorkspaceId: String? = nil,
     navigationPath: [FilesRoute] = [],
     selectedFileTransitionPath: String? = nil
   ) {
-    self.isTabActive = isTabActive
     self.preferredLaneId = preferredLaneId
     self.embeddedInPane = embeddedInPane
     initialWorkspaceId = selectedWorkspaceId
@@ -156,8 +148,8 @@ struct FilesRootScreen: View {
   private var inputs: FilesRootInputs {
     let service = syncPublishes.service
     fleetStates.follow(service.machineFleet)
-    let next = FilesRootInputs(service, isActive: isTabActive && tabIsActive, lastDrawn: lastDrawn.inputs)
-    lastDrawn.inputs = next
+    let next = FilesRootInputs(service, isActive: tabIsActive, lastDrawn: lastDrawn.value)
+    lastDrawn.value = next
     return next
   }
 

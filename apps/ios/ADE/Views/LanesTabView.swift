@@ -115,16 +115,12 @@ struct LanesTabShell: View {
   @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
   var isActive = true
 
-  @MainActor
-  private final class LastDrawn {
-    var inputs: LanesRootInputs?
-  }
-  @State private var lastDrawn = LastDrawn()
+  @State private var lastDrawn = LastDrawn<LanesRootInputs>()
   @State private var steady = SteadyViewHolder<LanesTabView>()
 
   private var inputs: LanesRootInputs {
-    let next = LanesRootInputs(syncService, fleet: machineFleet, isActive: isActive, lastDrawn: lastDrawn.inputs)
-    lastDrawn.inputs = next
+    let next = LanesRootInputs(syncService, fleet: machineFleet, isActive: isActive, lastDrawn: lastDrawn.value)
+    lastDrawn.value = next
     return next
   }
 
@@ -298,7 +294,7 @@ struct LanesTabView: View, Equatable {
   }
 
   var primaryBranchReloadKey: String {
-    "\(primaryLane?.id ?? "none")-\(canRunLiveActions)"
+    "\(primaryLane?.id ?? "none")-\(canRunLiveActions)-\(syncService.canSendLiveRequests())"
   }
 
   /// Reads the other machines while the tab is on screen, for the focused or
@@ -352,6 +348,12 @@ struct LanesTabView: View, Equatable {
     }
   }
 
+  /// A link still coming back is asked once it is up.
+  private func reloadPrimaryBranches(_ reloadKey: String) async {
+    guard !canRunLiveActions || syncService.canSendLiveRequests() else { return }
+    await refreshPrimaryBranches(force: false)
+  }
+
   private func reloadProjection(_ reloadKey: String) async {
     guard lastHandledLanesProjectionKey != reloadKey || laneSnapshots.isEmpty else { return }
     let now = Date()
@@ -366,6 +368,8 @@ struct LanesTabView: View, Equatable {
     let needsInitialRemoteHydration = laneSnapshots.isEmpty
       && syncService.presentedConnectionState == .connected
       && laneStatus.phase != .ready
+    // The phone's own rows, when the first frame had no time to read them.
+    if needsInitialRemoteHydration, !model.hasRead { await reload() }
     await reload(refreshRemote: needsInitialRemoteHydration)
     guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
     lastHandledLanesProjectionKey = reloadKey
@@ -383,9 +387,7 @@ struct LanesTabView: View, Equatable {
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.lanesBody)
     lanesOnCurrentLink
-    .activeTabTask(id: primaryBranchReloadKey) { _ in
-      await refreshPrimaryBranches(force: false)
-    }
+    .activeTabTask(synced: { primaryBranchReloadKey }, reloadPrimaryBranches)
     .activeTabTask(synced: { lanesProjectionReloadKey }, reloadProjection)
     // Their lanes are listed from what this phone holds, before any answer.
     .onActiveTabChange(of: remoteLanesShownKey) { _ in
@@ -501,7 +503,7 @@ struct LanesTabView: View, Equatable {
             laneId: target.laneId,
             initialSnapshot: target.snapshot,
             allLaneSnapshots: laneSnapshots,
-            initialSection: target.initialSection,
+            initialPage: .git,
             moveAfterWake: moveAfterWake(target.laneId),
             onRefreshRoot: { await reload(refreshRemote: true, includeDecorations: false) }
           )

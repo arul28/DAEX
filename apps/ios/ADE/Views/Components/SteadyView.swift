@@ -1,5 +1,16 @@
 import SwiftUI
 
+/// An object the screens watch, whose answers are mostly the ones it holds.
+protocol PublishesOnlyChanges: AnyObject {}
+
+extension PublishesOnlyChanges {
+  /// Writes a value only when it differs: an equal one would still redraw every
+  /// screen that watches this object.
+  func publishIfChanged<Value: Equatable>(_ field: ReferenceWritableKeyPath<Self, Value>, _ value: Value) {
+    if self[keyPath: field] != value { self[keyPath: field] = value }
+  }
+}
+
 /// A screen or a row that is drawn again only when it differs from the one that
 /// is on screen.
 ///
@@ -34,6 +45,12 @@ final class SteadyViewHolder<Content: View & Equatable> {
     last = box
     return SteadyView(held: box)
   }
+}
+
+/// What a screen's shell read last, for a tab that stays as it was while hidden.
+@MainActor
+final class LastDrawn<Value> {
+  var value: Value?
 }
 
 /// `SteadyViewHolder` for the rows of a list, by row id.

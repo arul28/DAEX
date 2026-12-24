@@ -108,8 +108,9 @@ extension LanesTabView {
       if !primaryBranches.isEmpty {
         primaryBranches = []
       }
-      if primaryBranchLaneId != primaryLane.id {
-        primaryBranchLaneId = primaryLane.id
+      // Not read yet: the link that comes up asks.
+      if primaryBranchLaneId != nil {
+        primaryBranchLaneId = nil
       }
       if primaryBranchError != nil {
         primaryBranchError = nil
@@ -128,13 +129,14 @@ extension LanesTabView {
         primaryBranchError = nil
       }
     } catch {
+      guard !Task.isCancelled else { return }
       if !primaryBranches.isEmpty {
         primaryBranches = []
       }
       if primaryBranchLaneId != primaryLane.id {
         primaryBranchLaneId = primaryLane.id
       }
-      ADEHaptics.error()
+      if force { ADEHaptics.error() }
       let message = error.localizedDescription
       if primaryBranchError != message {
         primaryBranchError = message

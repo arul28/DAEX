@@ -655,7 +655,6 @@ struct HubRootView: View, Equatable {
       }
       return
     }
-    requestedRosterLookupRequestId = nil
     // An outside tap lands on the chat, not on the Hub with the chat arriving
     // after it (see the fleet branch above). An in-app request keeps the
     // cover's slide: there the Hub IS the screen the user is leaving.
@@ -669,6 +668,7 @@ struct HubRootView: View, Equatable {
     } else {
       opensChat()
     }
+    requestedRosterLookupRequestId = nil
     if request.attentionItemId != nil {
       Task {
         await AccountService.shared.acknowledgeAttentionNavigation(

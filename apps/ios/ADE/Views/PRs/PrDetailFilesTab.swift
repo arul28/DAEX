@@ -87,39 +87,41 @@ struct PrFilesSections: View {
       ForEach(groups) { group in
         Section {
           ForEach(group.files) { entry in
-            Group {
-            if let selection {
-              Button {
-                selection.wrappedValue = entry.file.filename
-              } label: {
-                PrFileRow(file: entry.file)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .adeFlatRow(insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-              .listRowBackground(selection.wrappedValue == entry.file.filename ? ADEColor.accent.opacity(0.12) : Color.clear)
-              .adeContextMenu {
-                if canOpenFiles {
-                  Button { onOpenFile(entry.file) } label: { Label("Open in Files", systemImage: "folder") }
+            ListCell {
+              if let selection {
+                Button {
+                  selection.wrappedValue = entry.file.filename
+                } label: {
+                  PrFileRow(file: entry.file)
+                    .contentShape(Rectangle())
                 }
-                Button { onCopyPath(entry.file) } label: { Label("Copy path", systemImage: "doc.on.doc") }
+                .buttonStyle(.plain)
+                .adeContextMenu {
+                  if canOpenFiles {
+                    Button { onOpenFile(entry.file) } label: { Label("Open in Files", systemImage: "folder") }
+                  }
+                  Button { onCopyPath(entry.file) } label: { Label("Copy path", systemImage: "doc.on.doc") }
+                }
+              } else {
+                NavigationLink {
+                  PrFileDiffPage(
+                    files: files,
+                    initialIndex: entry.index,
+                    canOpenFiles: canOpenFiles,
+                    diffs: diffs,
+                    onOpenFile: onOpenFile,
+                    onCopyPath: onCopyPath
+                  )
+                } label: {
+                  PrFileRow(file: entry.file)
+                }
               }
-            } else {
-              NavigationLink {
-                PrFileDiffPage(
-                  files: files,
-                  initialIndex: entry.index,
-                  canOpenFiles: canOpenFiles,
-                  diffs: diffs,
-                  onOpenFile: onOpenFile,
-                  onCopyPath: onCopyPath
-                )
-              } label: {
-                PrFileRow(file: entry.file)
-              }
-              .adeFlatRow(insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }
-            }
+            // Before `adeFlatRow`: the innermost row background wins.
+            .listRowBackground(
+              selection?.wrappedValue == entry.file.filename ? ADEColor.accent.opacity(0.12) : Color.clear
+            )
+            .adeFlatRow(insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             .listPlaceRow(entry.file.filename, in: onScreen)
           }
         } header: {

@@ -705,7 +705,7 @@ struct WorkRootScreen: View {
 
   @EnvironmentObject private var machineFleet: MachineFleet
   @EnvironmentObject private var dictationController: DictationController
-  var isTabActive = true
+  @Environment(\.tabIsActive) private var tabIsActive
   @StateObject private var start = WorkListStart()
   @State private var steady = SteadyViewHolder<WorkRootListScreen>()
   @State private var path: NavigationPath
@@ -720,20 +720,19 @@ struct WorkRootScreen: View {
   /// binding, so the list was built again on each push and each Back.
   @State private var listIsOpen = true
 
-  init(isTabActive: Bool = true) {
-    self.isTabActive = isTabActive
+  init() {
     _path = State(initialValue: WorkLaunchChat.path())
   }
 
   var body: some View {
-    let _ = (start.tabIsActive = isTabActive)
+    let _ = (start.tabIsActive = tabIsActive)
     steady(WorkRootListScreen(
       syncService: syncService,
       dictationController: dictationController,
       inputs: start.inputs(
         syncService,
         fleet: machineFleet,
-        listVisible: isTabActive && listIsOpen
+        listVisible: tabIsActive && listIsOpen
       ),
       start: start,
       path: $path,
@@ -1878,7 +1877,7 @@ struct WorkRootListScreen: View, Equatable {
     let handsOver = scope.keepsOpenPage(from: previous) {
       syncService.accountProjectForActiveProject()?.id
     }
-    applyWorkViewStateScope(handsOver: handsOver)
+    adeWithoutAnimation { applyWorkViewStateScope(handsOver: handsOver) }
     // A new-chat page whose own picker changed the project stays, alone:
     // a chat under it belongs to the project just left.
     let compose = (duoLayout.isWide ? duoComposeRoute : pushedComposeRoute).flatMap {
@@ -4447,8 +4446,6 @@ struct WorkRootListScreen: View, Equatable {
     // free of conditional closure expressions.
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
-    // Only beside the chat it opens; on a phone the row is under that chat.
-    let selectedId: Binding<String?> = .constant(duoLayout.isWide ? openRoute?.sessionId : nil)
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
     let computer = workIsPendingChatCreationSession(session) ? WorkRowComputer() : workRowComputer(
       laneId: session.laneId,
@@ -4476,7 +4473,8 @@ struct WorkRootListScreen: View, Equatable {
       // keeps its own full-width row, and drawer shells their compact form.
       duoRow: duoLayout.isWide && !boardCard && !compact,
       isLaneDeleting: inputs.pendingLaneDeletionIds.contains(session.laneId),
-      selectedSessionId: selectedId,
+      // Only beside the chat it opens; on a phone the row is under that chat.
+      selectedSessionId: duoLayout.isWide ? openRoute?.sessionId : nil,
       isSelecting: isSelecting,
       isChecked: selectedSessionIds.contains(session.id),
       onLongPressSelect: startSelection,

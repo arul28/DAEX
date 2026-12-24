@@ -18,6 +18,30 @@ struct ScreenMemoryShortlist {
   }
 }
 
+/// The last few answers of one kind, by what was asked.
+struct RecentValues<Key: Hashable, Value> {
+  let limit: Int
+  private var values: [Key: Value] = [:]
+  /// Oldest first.
+  private var order: [Key] = []
+
+  init(limit: Int) { self.limit = limit }
+
+  subscript(key: Key) -> Value? { values[key] }
+
+  mutating func remember(_ value: Value, for key: Key) {
+    values[key] = value
+    order.removeAll { $0 == key }
+    order.append(key)
+    while order.count > limit { values[order.removeFirst()] = nil }
+  }
+
+  mutating func removeAll() {
+    values = [:]
+    order = []
+  }
+}
+
 /// The row a `List` was left on. Kept by whoever outlives the list.
 @MainActor
 final class ListPlace {

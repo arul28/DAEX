@@ -84,12 +84,13 @@ extension View {
   /// The Hub's single stack keeps its header across the top. The Duo's closed
   /// outer display would otherwise turn the bar into a vertical rail along its
   /// curved edge, which put the header's icons in a column of their own and
-  /// cost the grid, the filters and the composer that width.
+  /// cost the grid, the filters and the composer that width. `isOn` is a value,
+  /// not a condition around the stack: that would build it again on a fold.
   @ViewBuilder
-  func hubHeaderStaysOnTop() -> some View {
+  func hubHeaderStaysOnTop(_ isOn: Bool = true) -> some View {
     #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
     if #available(iOS 27.1, *) {
-      toolbarVerticalBehavior(.disabled)
+      toolbarVerticalBehavior(isOn ? .disabled : .automatic)
     } else {
       self
     }

@@ -38,7 +38,7 @@ final class HubScrollPlace {
 /// the cards are made of changed, and only while the Hub is in front.
 @MainActor
 @Observable
-final class HubCardsModel {
+final class HubCardsModel: PublishesOnlyChanges {
   static let shared = HubCardsModel()
 
   // MARK: What the Hub draws
@@ -246,7 +246,7 @@ final class HubCardsModel {
 
   /// An in-process screen fixture shows made-up projects: nothing of it is
   /// kept, and it never opens on a real owner's cards.
-  private static var isFixture: Bool {
+  nonisolated static var isFixture: Bool {
     #if DEBUG
     return ADEPreviewScreen.requested != nil
     #else
@@ -418,19 +418,19 @@ final class HubCardsModel {
     var owners = result.merge
     owners.mergedRosters = [:]
     owners.extraProjects = []
-    change(\.merge, to: owners)
-    change(\.join, to: nextJoin)
-    change(\.accountOnly, to: result.pass?.accountOnly ?? [:])
-    change(\.accountProjectById, to: byId)
-    change(\.identities, to: result.identities)
-    change(\.placeLines, to: result.placeLines)
-    change(\.folderWaits, to: result.folderWaits)
-    change(\.hiddenEntries, to: result.hidden)
-    change(\.duplicates, to: nextDuplicates)
-    change(\.presentations, to: nextCards)
-    change(\.filterCounts, to: Self.filterCounts(counted))
-    change(\.agentCounts, to: duoAgentCounts(from: counted))
-    change(\.isLoaded, to: true)
+    publishIfChanged(\.merge, owners)
+    publishIfChanged(\.join, nextJoin)
+    publishIfChanged(\.accountOnly, result.pass?.accountOnly ?? [:])
+    publishIfChanged(\.accountProjectById, byId)
+    publishIfChanged(\.identities, result.identities)
+    publishIfChanged(\.placeLines, result.placeLines)
+    publishIfChanged(\.folderWaits, result.folderWaits)
+    publishIfChanged(\.hiddenEntries, result.hidden)
+    publishIfChanged(\.duplicates, nextDuplicates)
+    publishIfChanged(\.presentations, nextCards)
+    publishIfChanged(\.filterCounts, Self.filterCounts(counted))
+    publishIfChanged(\.agentCounts, duoAgentCounts(from: counted))
+    publishIfChanged(\.isLoaded, true)
     cardsScope = scope
     placeNewProjects()
     publishActivityHidden(shown: counted, result: result, input: input)
@@ -453,11 +453,6 @@ final class HubCardsModel {
       }
       return card.showing(name: card.project.displayName, iconDataUrl: icon)
     }
-  }
-
-  /// Writing an equal value would still redraw the Hub.
-  private func change<Value: Equatable>(_ field: ReferenceWritableKeyPath<HubCardsModel, Value>, to value: Value) {
-    if self[keyPath: field] != value { self[keyPath: field] = value }
   }
 
   private static func filterCounts(_ presentations: [HubProjectPresentation]) -> [HubRosterFilter: Int] {
@@ -567,8 +562,7 @@ final class HubCardsModel {
       }
     }
     guard let machine = fleet.machine(for: key) else {
-      // The fleet lists nothing until its first look at the pairings.
-      return !settlesLaunch || !fleet.machines.isEmpty || fleet.pairedMachineCount > 0
+      return !settlesLaunch || fleet.hasReadPairings
     }
     guard machine.listsWork, !machine.isParked, !machine.gaveUp else { return true }
     switch machine.state {
@@ -828,7 +822,7 @@ final class HubCardsModel {
     HubSavedCardsStore.writeBeforeSuspension(saved, scope: scope)
   }
 
-  private func show(_ saved: HubSavedCards, scope: String, sync: SyncService, reopening route: Route?, now: Date = Date()) {
+  private func show(_ saved: HubSavedCards, scope: String, sync: SyncService, reopening route: Route?) {
     let accountProjects = AccountProjectStore.shared
     let live = accountProjects.governsHub
       ? Dictionary(accountProjects.liveProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -881,7 +875,7 @@ final class HubCardsModel {
     limitSettle()
 
     let place = saved.place
-    guard now.timeIntervalSince(saved.savedAt) <= AppRestorationStore.window else { return }
+    guard Date().timeIntervalSince(saved.savedAt) <= AppRestorationStore.window else { return }
     rosterFilter = HubRosterFilter(rawValue: place.rosterFilter) ?? .all
     agentFilter = place.agentFilter.flatMap(HubRosterFilter.init(rawValue:))
     search = place.search

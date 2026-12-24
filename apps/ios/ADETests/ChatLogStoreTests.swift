@@ -371,12 +371,12 @@ final class ChatLogStoreTests: XCTestCase {
   }
 
   /// Before a chat had one copy, each place it was opened from kept its own.
-  func testCopiesPerPlaceBecomeOneWithTheNewestMessages() async {
+  func testCopiesPerPlaceBecomeOneWithEveryMessage() async {
     let work = ChatLogKey(machineKey: "mac-1", sessionId: "chat-a", scopeKey: "project:p1")
     let hub = ChatLogKey(machineKey: "mac-1", sessionId: "chat-a", scopeKey: "cross:p1|/p1")
     let old = makeStore()
     await old.append(work, events: [event(1), event(2)], generation: 1)
-    await old.append(hub, events: [event(1), event(2), event(3)], generation: 1)
+    await old.append(hub, events: [event(2), event(3)], generation: 1)
     await old.append(chatB, events: [event(9)], generation: 1)
     await old.flush()
 

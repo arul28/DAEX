@@ -170,7 +170,7 @@ final class ScoutsPlace: ObservableObject {
   // MARK: Saved
 
   private func save() {
-    guard !Self.isPreview else { return }
+    guard !HubCardsModel.isFixture else { return }
     let scope = Self.scope
     var routes = AppRestorationStore.shared.route(.scouts, scope: scope, as: ScoutsRoutes.self) ?? ScoutsRoutes()
     routes[page] = selection.map(ScoutsRoute.init)
@@ -183,7 +183,7 @@ final class ScoutsPlace: ObservableObject {
 
   private static func restored(_ page: Page) -> ScoutsSelection? {
     // The Hub's page starts at its list, but for the one a launch reopens.
-    guard !isPreview, page == .tab || HubCardsModel.shared.reopensScouts,
+    guard !HubCardsModel.isFixture, page == .tab || HubCardsModel.shared.reopensScouts,
           let route = AppRestorationStore.shared.route(.scouts, scope: scope, as: ScoutsRoutes.self)?[page] else { return nil }
     switch route {
     case .scout(let id):
@@ -203,14 +203,6 @@ final class ScoutsPlace: ObservableObject {
       ?? UserDefaults.standard.string(forKey: AccountService.localDataOwnerKey)
       ?? "none")
   }
-
-  private static var isPreview: Bool {
-    #if DEBUG
-    return ADEPreviewScreen.requested != nil
-    #else
-    return false
-    #endif
-  }
 }
 
 /// One page pushed over the Scouts list.
@@ -227,7 +219,7 @@ struct ScoutsStepPage: View {
     case .open(.chat(let entry)):
       PersonalChatDestination(summary: entry.summary, machineKey: entry.machineKey)
     case .newChat:
-      PersonalChatNewScreen(draft: place.newChat, showsPanels: false) { place.showCreated($0, from: $1) }
+      PersonalChatNewScreen(draft: place.newChat) { place.showCreated($0, from: $1) }
         .id(ObjectIdentifier(place.newChat))
     case .legacyCto:
       CtoRootScreen()

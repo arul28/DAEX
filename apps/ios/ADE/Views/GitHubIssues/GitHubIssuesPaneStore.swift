@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let gitHubIssuesLog = Logger(subsystem: "com.ade.ios", category: "github-issues")
 
 // The GitHub Issues pane on the phone: this project's repository, its issues,
 // one issue with its comments, and the edits the desktop viewer makes (close,
@@ -307,8 +310,7 @@ final class GitHubIssuesPaneMemory {
   var writeAccessMachineKey: String?
   /// The row the pane's list was left on.
   let place = ListPlace()
-  private var comments: [Int: [GitHubIssueCommentDTO]] = [:]
-  private var commentsOrder: [Int] = []
+  private var comments = RecentValues<Int, [GitHubIssueCommentDTO]>(limit: 30)
 
   static func shared(scope: String, repo: GitHubRepoRefDTO? = nil) -> GitHubIssuesPaneMemory {
     // An issue link's repository can be another one than the project's.
@@ -322,10 +324,7 @@ final class GitHubIssuesPaneMemory {
   func comments(number: Int) -> [GitHubIssueCommentDTO]? { comments[number] }
 
   func remember(comments read: [GitHubIssueCommentDTO], number: Int) {
-    comments[number] = read
-    commentsOrder.removeAll { $0 == number }
-    commentsOrder.append(number)
-    while commentsOrder.count > 30 { comments[commentsOrder.removeFirst()] = nil }
+    comments.remember(read, for: number)
   }
 
   /// The project's origin is another repository now.
@@ -336,8 +335,7 @@ final class GitHubIssuesPaneMemory {
     canWrite = nil
     writeAccessMachineKey = nil
     place.topRow = nil
-    comments = [:]
-    commentsOrder = []
+    comments.removeAll()
   }
 }
 
@@ -450,7 +448,9 @@ final class GitHubIssuesPaneStore: ObservableObject {
       let found = try await sync.detectGitHubIssueRepo()
       stillThere = found == known
       other = found
-    } catch {}
+    } catch {
+      gitHubIssuesLog.notice("repository check failed: \(error.localizedDescription, privacy: .public)")
+    }
     await loaded
     guard !stillThere else { return }
     memory.forgetRepo()

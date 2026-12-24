@@ -1,5 +1,8 @@
 import Foundation
+import os
 import UIKit
+
+private let rosterCacheLog = Logger(subsystem: "com.ade.ios", category: "roster-cache")
 
 /// Each computer's last roster, kept for the next launch: one file per
 /// computer, decoded, encoded and written off the main thread.
@@ -144,6 +147,7 @@ final class RosterCacheStore: @unchecked Sendable {
       try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
       return true
     } catch {
+      rosterCacheLog.error("roster write failed: \(error.localizedDescription, privacy: .public)")
       return false
     }
   }

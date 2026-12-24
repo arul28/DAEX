@@ -523,7 +523,7 @@ extension LanesTabView {
       }
     } else {
       Button {
-        detailSheetTarget = LaneDetailSheetTarget(laneId: snapshot.lane.id, snapshot: snapshot, initialSection: .git)
+        detailSheetTarget = LaneDetailSheetTarget(laneId: snapshot.lane.id, snapshot: snapshot)
       } label: {
         Label("Manage lane", systemImage: "slider.horizontal.3")
       }

@@ -859,7 +859,7 @@ func retryAccountAttentionAcknowledgmentsOnce<Output>(
 /// directly. Owns configuration, session restore, the sign-in/out operations,
 /// and loading of account machines from the directory Worker.
 @MainActor
-final class AccountService: ObservableObject {
+final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// Set once a snapshot cursor was earned by a request that asked for agent messages.
   static let attentionCursorIncludesMessagesKey = "ade.attention.cursorIncludesMessages.v1"
   static let shared = AccountService()
@@ -987,16 +987,6 @@ final class AccountService: ObservableObject {
   /// A widget counts the age of its answer from its last reload and says so
   /// after ten minutes, so answers with nothing new reload it this seldom.
   private static let attentionWidgetFreshnessReloadInterval: TimeInterval = 120
-
-  /// The account is read every 20 seconds and on every return, mostly with the
-  /// answer the phone holds, and writing an equal value still redraws every
-  /// screen that watches this object.
-  private func publishIfChanged<Value: Equatable>(
-    _ field: ReferenceWritableKeyPath<AccountService, Value>,
-    _ value: Value
-  ) {
-    if self[keyPath: field] != value { self[keyPath: field] = value }
-  }
 
   private var didConfigure = false
   private var isClerkConfigured = false
@@ -1424,12 +1414,7 @@ final class AccountService: ObservableObject {
     attentionPendingAckStore.clear(for: ownerId)
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
     // What the screens last showed was read with this account's session.
-    ScreenMemory.shared.removeAll()
-    HubCardsModel.purge()
-    WorkListSavedChats.removeAll()
-    WorkSignedOutAgents.removeAll()
-    ChatReaderPlaceStore.removeAll()
-    WorkProofShapes.removeAll()
+    removeSavedScreens()
     SyncService.shared?.chatThreadRegistry.purgeAll()
     SyncService.shared?.machineFleet?.reset()
     // Reset account-owned caches directly even if `machineFleet` is not yet

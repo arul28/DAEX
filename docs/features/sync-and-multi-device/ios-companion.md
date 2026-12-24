@@ -88,6 +88,12 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
 Each tab is a root screen, a `+Actions` extension and helper modules.
 `-adePreviewScreen <name>` (DEBUG, `WorkPreviews.swift` and the `*Previews.swift`
 files) draws one fixture screen with no pairing, brain or network.
+`-adeLiveAccountFixture <state>` (DEBUG, `HubAccountPreviews.swift`) signs the
+whole app in to a made-up account instead. With `-adeFixtureMachine <device id>`
+a paired test computer is on that account under the key `mk-paired`, so a push
+sent with `simctl push` can name it. A launch from the Home Screen or from a
+notification has no arguments: the simulator's `ADE_LAUNCH_ARGUMENTS`
+(`simctl spawn <udid> launchctl setenv`) gives them there.
 
 **Main-thread stack.** A phone's main thread has 1008 KB of stack; the simulator's
 has 8 MB, so a screen that needs more crashes only on phones. The cost is in
@@ -518,6 +524,12 @@ frame, with nothing sliding, blanking or reloading.
   messages then, in the background too (never from a computer that rests). A chat
   that isn't in the phone's list, new or old, is looked up on its computer before
   a tap opens it (`findUnlistedChat`). A simulator never wakes an app for a push.
+  The read ends 24 s after the push arrived, because iOS ends an app that takes
+  30 s over one.
+- **A page that must simply be there** is set in `adeWithoutAnimation`, alone in
+  its step of the main thread (`adeNextStep`). SwiftUI applies all changes of one
+  step the way the first of them asked for, so an ordinary write before it, from
+  anywhere in the app, makes the page slide in after all.
 - **Where a list was** is kept by `ListPlaceKeeper` (a `List`),
   `WorkListPlaceKeeper`, or `ScrollViewFinder` for a page that needs its exact
   offset. New data changes what rows say at once; rows only change places while

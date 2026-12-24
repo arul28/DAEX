@@ -700,7 +700,7 @@ private struct RootContentView: View, Equatable {
   // same labels, same badges — and the CTO mark stays the same asset.
   private var workTab: some TabContent<RootTab> {
     Tab(value: RootTab.work) {
-      WorkTabView(isActive: isActive(.work))
+      WorkTab()
         .duoLayoutOfTab(isActive: isActive(.work), turn: 0)
         .environment(\.tabIsActive, isActive(.work))
         .modifier(rootTabChrome(.work))
@@ -736,7 +736,7 @@ private struct RootContentView: View, Equatable {
 
   private var filesTab: some TabContent<RootTab> {
     Tab(value: RootTab.files) {
-      FilesTabView(isActive: isActive(.files))
+      FilesRootScreen()
         .duoLayoutOfTab(isActive: isActive(.files), turn: 3)
         .environment(\.tabIsActive, isActive(.files))
         .modifier(rootTabChrome(.files))
@@ -1287,4 +1287,10 @@ private struct ActiveSceneTask<Key: Equatable>: ViewModifier {
       if isActive { await action() }
     }
   }
+}
+
+/// Makes Work when its tab first opens, not with the tab bar: Work's init takes
+/// the chat it reopens (`WorkLaunchChat`), and the app can start on another tab.
+private struct WorkTab: View {
+  var body: some View { WorkRootScreen() }
 }

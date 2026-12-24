@@ -109,8 +109,8 @@ private func compareByMode(
     return ai == bi ? 0 : (ai < bi ? -1 : 1)
   case .created:
     return compareDescNilsLast(
-      workLaneOrderParsedDate(a.createdAt),
-      workLaneOrderParsedDate(b.createdAt)
+      workParsedDate(a.createdAt),
+      workParsedDate(b.createdAt)
     )
   }
 }
@@ -142,8 +142,8 @@ func compareWorkLanes(
   if modeDelta != 0 { return modeDelta }
 
   let createdDelta = compareDescNilsLast(
-    workLaneOrderParsedDate(a.createdAt),
-    workLaneOrderParsedDate(b.createdAt)
+    workParsedDate(a.createdAt),
+    workParsedDate(b.createdAt)
   )
   if createdDelta != 0 { return createdDelta }
 
@@ -246,10 +246,4 @@ func workHeaderlessLaneIds(
     if lane.topLevelSessionCount == 1 { ids.insert(lane.laneId) }
   }
   return ids
-}
-
-// MARK: - Shared date parsing
-
-func workLaneOrderParsedDate(_ value: String?) -> Date? {
-  RemoteRosterTimestamp.parseDate(value)
 }
