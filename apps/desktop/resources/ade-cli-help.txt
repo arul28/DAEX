@@ -571,7 +571,7 @@ Pull requests
                                              Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
-    $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL
+    $ daex prs unwatch [<pr>] [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL; without it, all of the chat's watches stop
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a DAEX PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
@@ -592,6 +592,8 @@ Shell sessions
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
+                                                    Use it for a PowerShell cmdlet or shell syntax too: after
+                                                    -- every word is a plain argument.
     $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
     $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
                                                     On Windows use these for a command with double quotes or

@@ -20,6 +20,7 @@ import {
 import { GIT_CONFIG_OVERRIDE_ARGS, GIT_HEADLESS_PROMPT_ENV, GIT_READ_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
 import { copyGitIndex } from "../../desktop/src/main/services/git/privateIndex";
 import { CliUsageError, asString, isRecord, type JsonObject } from "./cli";
+import { shellStartLine } from "./cliShellScript";
 import { fileSha256 } from "./services/tools/download";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -59,9 +60,16 @@ const APPLE_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
  * means nothing there (the other machine knows this chat by the identity the
  * bridge carries), so it is dropped. A new shell that runs in the work copy
  * (`sync` set by `cliMachineTargeting`, no `--lane`) loses the lane the plan
- * defaulted to and carries the work source instead.
+ * defaulted to and carries the work source instead. `windowsArgv`: the words
+ * after `--` of a shell in a lane there, when that machine runs Windows (the
+ * plan quoted them before it knew). A work copy's shell sends its argv as is.
  */
-export function withRemoteShellArgs(params: JsonObject, cwd: string, workCopy: MachineWorkCopy | null): JsonObject {
+export function withRemoteShellArgs(
+  params: JsonObject,
+  cwd: string,
+  workCopy: MachineWorkCopy | null,
+  windowsArgv: readonly string[] | null = null,
+): JsonObject {
   const toolArgs = isRecord(params.arguments) ? params.arguments : {};
   const { chatSessionId: _chatSessionId, ...args } = isRecord(toolArgs.args) ? toolArgs.args : {};
   let nextArgs: JsonObject = args;
@@ -83,6 +91,12 @@ export function withRemoteShellArgs(params: JsonObject, cwd: string, workCopy: M
           ...(asString(args.startupCommand) ? { exitWhenDone: true } : {}),
         },
     };
+  } else if (
+    windowsArgv?.length && toolArgs.domain === "pty" && toolArgs.action === "create"
+    // Only the line made from these words, never another one that has a `--`.
+    && args.startupCommand === shellStartLine(windowsArgv, { windows: false })
+  ) {
+    nextArgs = { ...args, startupCommand: shellStartLine(windowsArgv, { windows: true }) };
   }
   return { ...params, arguments: { ...toolArgs, args: nextArgs } };
 }

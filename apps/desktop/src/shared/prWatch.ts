@@ -850,13 +850,13 @@ function closingLine(ctx: PrWatchWakeContext): string {
     case "closed":
       return "DAEX stopped watching this pull request.";
     case "unreadable":
-      return "DAEX stopped watching. Check GitHub access, then run `daex prs watch` to watch it again.";
+      return `DAEX stopped watching. Check GitHub access, then run \`daex prs watch ${ctx.pr.githubPrNumber}\` to watch it again.`;
     case "exhausted":
-      return `DAEX stopped watching after ${PR_WATCH_COMMENT_ONLY_WAKE_LIMIT} comment-only updates in a row. Run \`daex prs watch\` to watch it again.`;
+      return `DAEX stopped watching after ${PR_WATCH_COMMENT_ONLY_WAKE_LIMIT} comment-only updates in a row. Run \`daex prs watch ${ctx.pr.githubPrNumber}\` to watch it again.`;
     default:
       return ctx.mode === "ship"
         ? "Follow your shipping instructions. DAEX keeps watching and wakes you on the next change."
-        : `Look into each item and act on it as your task requires. ${ctx.changes.some((change) => change.kind === "remarks") ? `${PR_THREAD_CLOSEOUT_RULE} ` : ""}DAEX keeps watching and wakes you on the next change, so end your turn when you are done. Run \`daex prs unwatch\` when you no longer need updates.`;
+        : `Look into each item and act on it as your task requires. ${ctx.changes.some((change) => change.kind === "remarks") ? `${PR_THREAD_CLOSEOUT_RULE} ` : ""}DAEX keeps watching and wakes you on the next change, so end your turn when you are done. Run \`daex prs unwatch ${ctx.pr.githubPrNumber}\` when you no longer need updates.`;
   }
 }
 

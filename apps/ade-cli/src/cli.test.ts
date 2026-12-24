@@ -38,6 +38,8 @@ import { EncryptedFileCredentialStore } from "./services/credentials/credentialS
 import { readBrainHeartbeat } from "./services/runtime/brainHeartbeat";
 import { resolveTrustedWindowsTool } from "./lib/trustedWindowsTools";
 import { localIpcListenOptions } from "./services/runtime/localIpcListenOptions";
+import { restoreNamedPipePath } from "./lib/cliGlobalArgs";
+import { resolveCanonicalCommandLineLaunch } from "../../desktop/src/shared/shell";
 
 process.env.ADE_ENABLE_AUTOMATIONS = "1";
 process.env.ADE_ENABLE_MACOS_VM = "1";
@@ -2515,6 +2517,21 @@ describe("ADE CLI", () => {
     expect(shouldAttemptDesktopSocketConnection("//./pipe/ade-123")).toBe(true);
   });
 
+  it("restores a Windows named pipe whose backslashes Git Bash removed", () => {
+    const pipe = "\\\\.\\pipe\\ade-123";
+    // As typed, then as Git Bash hands on the double-quoted, unquoted and mixed forms.
+    for (const typed of [pipe, "\\.\\pipe\\ade-123", "\\.pipeade-123", "\\./pipe/ade-123"]) {
+      expect(parseCliArgs(["--socket", typed, "status"])).toMatchObject({ options: { socketPath: pipe }, command: ["status"] });
+      expect(parseCliArgs([`--socket=${typed}`, "status"]).options.socketPath).toBe(pipe);
+    }
+    // MSYS shortens `//./pipe/x` to a path that is a real one off Windows.
+    expect(restoreNamedPipePath("/./pipe/ade-123", "win32")).toBe(pipe);
+    expect(restoreNamedPipePath("/./pipe/ade-123", "linux")).toBe("/./pipe/ade-123");
+    for (const other of ["/tmp/ade.sock", "tcp://127.0.0.1:9", "C:\\pipe\\ade-123", "\\pipe\\ade-123", ".\\pipe\\ade-123"]) {
+      expect(restoreNamedPipePath(other, "win32")).toBe(other);
+    }
+  });
+
   it("shell-escapes argv tokens after -- when building shell start commands", () => {
     const plan = buildCliPlan([
       "shell",
@@ -2543,6 +2560,121 @@ describe("ADE CLI", () => {
         }),
       },
     });
+  });
+
+  it("writes the words after -- so a Windows brain can read them back, and only there", async () => {
+    const words = ["C:\\Program Files\\x.exe", "it's", "say \"hi\"", "$(calc)", "$env:X", "`calc`", "a;b", "a&b|c", "%PATH%", "@scope/pkg", "\\\\host\\dir\\", "a\nb", ""];
+    const startLine = (argv: string[]): string => {
+      const plan = buildCliPlan(["shell", "start", "--lane", "lane-1", "--", ...argv]);
+      if (plan.kind !== "execute") throw new Error("Expected an execute plan.");
+      return (plan.steps[0]!.params as { arguments: { args: { startupCommand: string } } }).arguments.args.startupCommand;
+    };
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const onPlatform = (name: NodeJS.Platform, argv: string[]): string => {
+      Object.defineProperty(process, "platform", { ...platform, value: name });
+      try {
+        return startLine(argv);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+    };
+    expect(resolveCanonicalCommandLineLaunch(onPlatform("win32", words))).toEqual({ command: words[0], args: words.slice(1) });
+    // A line it cannot read back is typed as it is: single quotes keep `$(…)` inert in PowerShell.
+    expect(onPlatform("win32", ["NAME=value", "$(calc)"])).toBe("NAME=value '$(calc)'");
+    const posix = onPlatform("linux", words);
+    expect(posix).toContain(` 'it'"'"'s' 'say "hi"' '$(calc)' `);
+    expect(resolveCanonicalCommandLineLaunch(posix)).toBeNull();
+
+    // Another machine's system is known only once its row is read.
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\ade-shell-quoting-${process.pid}-${Date.now()}`
+      : path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-quoting-")), "ade.sock");
+    const sent: string[] = [];
+    const stop = await startHeadlessRpcSocketServer({
+      socketPath,
+      createHandler: () => (async (request: any) => {
+        if (request.method === "ade/initialize") return { runtimeInfo: { defaultRole: "agent" } };
+        if (request.method === "machines.list") {
+          return {
+            state: "ok",
+            machines: [
+              { machineKey: "k-win", name: "PC", platform: "win32", online: true, isThisMachine: false },
+              { machineKey: "k-mac", name: "Mac", platform: "darwin", online: true, isThisMachine: false },
+            ],
+          };
+        }
+        if (request.method === "cloud.call") return { result: { machines: [] } };
+        if (request.method === "machines.call") {
+          const args = request.params?.request?.params?.arguments;
+          if (args?.action === "create") sent.push(args.args.startupCommand);
+          return { machine: { name: "PC" }, result: { ptyId: "pty-1", sessionId: "s-1" } };
+        }
+        return {};
+      }) as any,
+    });
+    try {
+      for (const machine of ["k-win", "k-mac"]) {
+        await runCli(["--socket", socketPath, "shell", "start", "--machine", machine, "--machine-project", "demo", "--lane", "lane-1", "--", ...words]);
+      }
+    } finally {
+      stop?.();
+    }
+    expect(sent).toEqual([onPlatform("win32", words), posix]);
+  });
+
+  it("prs unwatch without a PR stops every watch of the chat, and names what it could not stop", async () => {
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\ade-unwatch-${process.pid}-${Date.now()}`
+      : path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ade-unwatch-")), "ade.sock");
+    let watches = [
+      { prId: "pr-1", githubPrNumber: 11, status: "active" },
+      { prId: "gh:o/r#12", githubPrNumber: 12, status: "active" },
+      { prId: "pr-gone", githubPrNumber: 13, status: "active" },
+    ];
+    const calls: Array<{ action: string; args: unknown }> = [];
+    const stop = await startHeadlessRpcSocketServer({
+      socketPath,
+      createHandler: () => (async (request: any) => {
+        if (request.method === "ade/initialize") return { runtimeInfo: { defaultRole: "agent" } };
+        if (request.method === "projects.add") return { project: { projectId: "p-1" } };
+        if (request.method !== "ade/actions/call") return {};
+        const { domain, action, args } = request.params.arguments;
+        calls.push({ action, args });
+        const watch = watches.find((row) => row.prId === args.prId);
+        const result = action === "getChatWatches"
+          ? watches
+          : watch && watch.prId !== "pr-gone" ? { ...watch, status: "stopped" } : null;
+        return { structuredContent: { domain, action, result } };
+      }) as any,
+    });
+    const unwatch = (...rest: string[]) => runCli(["--socket", socketPath, "prs", "unwatch", "--chat", "chat-1", ...rest]);
+    try {
+      const mixed = await unwatch();
+      expect(calls).toEqual([
+        { action: "getChatWatches", args: { sessionId: "chat-1" } },
+        ...watches.map(({ prId }) => ({ action: "setChatWatch", args: { prId, sessionId: "chat-1", mode: null } })),
+      ]);
+      expect(mixed.exitCode).toBe(1);
+      expect(JSON.parse(mixed.output)).toMatchObject({
+        stopped: [{ githubPrNumber: 11 }, { githubPrNumber: 12 }],
+        failed: [{ prId: "pr-gone", githubPrNumber: 13 }],
+      });
+
+      watches = watches.slice(0, 2);
+      expect(await unwatch("--text")).toEqual({ output: "Stopped watching PR #11, PR #12.\n", exitCode: 0 });
+      watches = [];
+      await expect(unwatch()).rejects.toThrow("not watching any pull request");
+
+      // A named PR is the one call it always was, and a mistyped name never means "all".
+      calls.length = 0;
+      await unwatch("11");
+      expect(calls).toEqual([{ action: "setChatWatch", args: { prId: "11", sessionId: "chat-1", mode: null, armedBy: "user" } }]);
+      await expect(unwatch("")).rejects.toThrow("prId");
+      await expect(unwatch("--number=11")).rejects.toThrow("prId");
+      expect(calls).toHaveLength(1);
+    } finally {
+      stop?.();
+    }
   });
 
 });

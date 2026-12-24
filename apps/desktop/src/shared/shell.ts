@@ -218,7 +218,12 @@ export function commandArrayToWindowsShellLine(
 ): string {
   if (!command.length) return "";
   if (target.kind === "cmd") return commandArrayToCmdLine(command);
-  if (target.kind === "git-bash") return commandArrayToLine([...command], { platform: "linux" });
+  if (target.kind === "git-bash") {
+    // A typed line expands `!` inside double quotes (history); single quotes keep it.
+    return command.map((arg) => arg.includes("!") && !/[\n\r\t\v\f]/u.test(arg)
+      ? `'${arg.replace(/'/gu, "'\\''")}'`
+      : quoteShellArg(arg, { platform: "linux" })).join(" ");
+  }
   return commandArrayToPowerShellLine(command, target.shellPath);
 }
 

@@ -1,8 +1,34 @@
 import fs from "node:fs";
+import { commandArrayToLine, resolveCanonicalCommandLineLaunch } from "../../desktop/src/shared/shell";
 import { CliUsageError, readAllStdinSync, readFlag, readValue } from "./cli";
 import { resolveCliPathArg } from "./lib/cliRequest";
 
 const SHELL_SCRIPT_MAX_BYTES = 1_000_000;
+
+export function shellEscapeToken(value: string): string {
+  if (!value.length) return "''";
+  if (/^[a-zA-Z0-9_./:=@%+-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+/**
+ * The words after `shell start --` as the line the brain types in a terminal.
+ *
+ * PowerShell, cmd and Git Bash quote differently, and only the brain knows
+ * which one opened, so a Windows brain quotes the words again for that shell.
+ * It can do so only for a line it can read back, which is `commandArrayToLine`'s
+ * exact form: it typed any other line as it came, single quotes and all, which
+ * PowerShell and cmd misread. A line it could not read back (`NAME=value cmd`)
+ * keeps single quotes: `"\$(x)"` is inert in sh and runs `x` in PowerShell.
+ */
+export function shellStartLine(argv: readonly string[], options: { windows: boolean }): string {
+  if (options.windows) {
+    const line = commandArrayToLine([...argv], { platform: "linux" });
+    const launch = resolveCanonicalCommandLineLaunch(line);
+    if (launch && !launch.env) return line;
+  }
+  return argv.map(shellEscapeToken).join(" ");
+}
 
 /**
  * The script `shell start` runs: `-c "<text>"`, `--script-file <path>`, or
