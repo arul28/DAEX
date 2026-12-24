@@ -2599,6 +2599,10 @@ and cloud automations send it with no computer. Routes:
   server's record, so every screen says the same. The stored error stays as
   it was for the sweeps. A launch the server says is cancelled, from any
   screen, ends as a cancel on the desktop too, never a failure with a Retry.
+  On the computer itself, a refused stage report makes its brain read the
+  launch once; only a clear `cancelled` stops the start there. A finished lane
+  stays with its branch and files, and the chat goes unless a person's message
+  is in it. A saved chat to continue is not restored after a cancel.
 - **A Mac counts as used from its first report** (it is signed in then), in that
   report's own write: its screen and apps go past its brain, so nothing could
   say later that nobody used it. No sweep and no Retry deletes it. One that

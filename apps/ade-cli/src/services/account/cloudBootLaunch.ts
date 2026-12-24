@@ -143,6 +143,8 @@ export type CloudBootLaunchDeps = {
   launches: (projectId: string) => Promise<{
     start: (args: ChatLaunchArgs) => Promise<ChatLaunchSnapshot>;
     get: (launchId: string) => Promise<ChatLaunchSnapshot | null>;
+    /** Stops a launch the person cancelled on the server; its finished lane stays. */
+    cancelKeepingLane?: (launchId: string) => Promise<unknown>;
     subscribe: (listener: (event: ChatLaunchEvent) => void) => () => void;
   }>;
   /** Signed in: let ADE Cloud sleep this computer when idle (its brain keeps it awake while it works), and name this machine on the computer (`ade_machine_key`). */
@@ -1003,7 +1005,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
 }
 
 /** Sends one stage update; true when it landed, or the server refused it for good. */
-function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
+function stageReporter(deps: CloudBootLaunchDeps, onRefused?: () => Promise<void>): ReportStages {
   const { launchId, logger } = deps;
   return async (update) => {
     const api = deps.api();
@@ -1018,6 +1020,7 @@ function stageReporter(deps: CloudBootLaunchDeps): ReportStages {
       // The server's own no (a closed or finished launch) is final: sending it again changes nothing.
       const final = isFinalRefusal(error);
       logger.warn("cloud_boot_launch.report_failed", { launchId, final, error: errorText(error) });
+      if (final) await onRefused?.();
       return final;
     }
   };
@@ -1112,6 +1115,15 @@ async function follow(
   const { launchId, logger } = deps;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const launches = await deps.launches(projectId);
+  // Only the server's clear "cancelled" stops the start. A cancelled launch never runs again (a new try has
+  // a new launch id), so this can't stop a newer one. No answer, or any other state: the start goes on.
+  const cancelledOnServer = async (): Promise<boolean> =>
+    (await deps.api()?.launchStatus(launchId).catch(() => null))?.state === "cancelled";
+  const reportRunning = stageReporter(deps, async () => {
+    if (!await cancelledOnServer()) return;
+    await launches.cancelKeepingLane?.(launchId).catch((error: unknown) =>
+      logger.warn("cloud_boot_launch.cancel_failed", { launchId, error: errorText(error) }));
+  });
   let last = reported;
   // A failure's shape is saved so a restart doesn't report it twice; once a Retry reports a
   // new attempt it's cleared, or a restart that fails the same step again would match it
@@ -1222,6 +1234,12 @@ async function follow(
   const send = async (snapshot: ChatLaunchSnapshot): Promise<boolean> => {
     const stages = stagesOf(snapshot);
     if (snapshot.phase === "completed" && pendingContinue) {
+      if (await cancelledOnServer()) {
+        // The lane stays; no saved chat is restored, and the message isn't sent.
+        pendingContinue = laneChatsOwed = null;
+        save({ launchId, phase: "ended", projectId });
+        return true;
+      }
       const failure = await continueNow(snapshot, pendingContinue);
       if (failure) {
         // The lane is there, but the chat isn't: the launch failed, and the person sends again.
@@ -1262,7 +1280,7 @@ async function follow(
       ...(error ? { error } : {}),
     };
     if (!terminal) {
-      if (await report(update)) sendQueued(snapshot);
+      if (await reportRunning(update)) sendQueued(snapshot);
       if (savedFailure) {
         save({ launchId, phase: "handed_off", projectId });
         savedFailure = false;
@@ -1360,7 +1378,7 @@ export type CloudBootLaunchHost = {
   clerkIssuer: () => string;
   projectRegistry: ProjectRegistry;
   /** The launch pipeline of one project's runtime, once its scope is open. */
-  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "subscribe"> | null | undefined>;
+  chatLaunchService: (projectId: string) => Promise<Pick<ChatLaunchService, "start" | "get" | "cancel" | "subscribe"> | null | undefined>;
   /** This brain's ADE Cloud client (`cloudBrainAccess`). */
   cloudClient: () => Promise<CloudProvider | null>;
   holdCloudWork: HoldCloudWork | null;
@@ -1553,6 +1571,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
         return {
           start: (args) => service.start(args),
           get: async (launchId) => service.get({ launchId }),
+          cancelKeepingLane: (launchId) => service.cancel({ launchId }, { keepLane: true }),
           subscribe: (listener) => service.subscribe(listener),
         };
       },

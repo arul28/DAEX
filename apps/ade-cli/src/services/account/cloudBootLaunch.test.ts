@@ -998,6 +998,52 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
   });
+
+  it.each([
+    { read: "cancelled", stopped: [LAUNCH] },
+    { read: "running", stopped: [] },
+    { read: "no answer", stopped: [] },
+  ])("a refused report stops the start here only when the launch reads cancelled: $read", async ({ read, stopped }) => {
+    const cancels: string[] = [];
+    let refused = false;
+    const current = baseSnapshot({ agentStarted: false }) as never;
+    let tell!: (event: ChatLaunchEvent) => void;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgcancel1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          if (refused && read === "no answer") throw new Error("offline");
+          return { launchId: LAUNCH, kind: "chat", state: refused ? read : "joined", request: makeRequest(), stages: [] };
+        },
+        reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+          if (update.state === "joined") return {};
+          // The pipeline here goes on to its end, so the follow ends too.
+          if (update.state === "running") queueMicrotask(() => tell({ type: "launch-updated", launch: baseSnapshot({ phase: "completed" }) } as unknown as ChatLaunchEvent));
+          refused = true;
+          throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
+        },
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async () => current,
+        get: async () => current,
+        cancelKeepingLane: async (id) => { cancels.push(id); },
+        subscribe: (cb) => { tell = cb; return () => {}; },
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect(cancels).toEqual(stopped);
+  });
 });
 
 describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
