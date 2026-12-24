@@ -59,6 +59,8 @@ struct CloudMachineScreen: View {
     .navigationTitle(store.machine(shownId)?.displayName ?? "Computer")
     .navigationBarTitleDisplayMode(.inline)
     .onChange(of: instanceId) { _, _ in movedTo = nil }
+    // Which computers are a scout's: opened from a link, nothing read the scouts yet.
+    .task { await BotsStore.shared.loadOnce() }
     // A Mac on its way up or down (queued, starting, stopping) says when it
     // settles only to a new read: read again while the page is open, a few
     // seconds apart at first, then slower, never past the bound.
@@ -187,7 +189,9 @@ struct CloudMachineSizeCard: View {
   var body: some View {
     let allTiers = store.tiers
     if store.canManage, machine.allows("resize"), !machine.isMac, let current = cloudPhoneTier(of: machine, in: allTiers) {
+      // Until the scouts are read, a computer with no lane can be a scout's: its size keeps its kind.
       let isScout = botsStore.cloudScout(instanceId: machine.instanceId, machineKey: machine.machineKey) != nil
+        || (machine.noLane && !botsStore.loaded)
       let tiers = isScout ? allTiers.filter { $0.type == current.type } : allTiers
       let busy = store.busy.contains(machine.instanceId) || machine.isMoving || store.isMoving(machine.instanceId)
       let otherKind = (!isScout && store.movesUnsupported) ? tiers.first { $0.type != current.type } : nil
@@ -438,7 +442,7 @@ struct CloudMachineControls: View {
               .disabled(busy)
           }
           // A scout's computer goes with the scout, in its settings.
-          if machine.noLane, scout == nil {
+          if machine.noLane, scout == nil, botsStore.loaded {
             Button(role: .destructive) { confirmDelete = true } label: { Label("Delete computer", systemImage: "trash") }
               .buttonStyle(ADEKitButtonStyle(tone: .crit))
               .disabled(busy)
@@ -480,7 +484,7 @@ struct CloudMachineControls: View {
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
-      } else if machine.noLane || store.canManage {
+      } else if machine.noLane ? botsStore.loaded : store.canManage {
         Text(machine.noLane
           ? "Deleting it removes everything on its disk for good."
           : machine.isMac

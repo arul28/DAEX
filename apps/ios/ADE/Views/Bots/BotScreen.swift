@@ -479,8 +479,6 @@ struct BotScreen: View {
         switch await cloudStart.deliverHeldMessages(bot: bot, summary: summary, sync: syncService, store: store) {
         case .delivered:
           break
-        case .alreadyDelivering:
-          return
         case .failed:
           if !Task.isCancelled { phase = .firstMessage }
           return

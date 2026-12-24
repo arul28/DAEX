@@ -30,8 +30,8 @@ func botRowLine(_ bot: BotSummary, home: BotHomeView) -> String {
     // Only the person's own computer can be offline.
     return home.offlineSentence
   case .cloud where !home.live:
-    if let pending = BotsStore.shared.pendingFirstMessage(for: bot.id) {
-      if pending.failureMessage != nil { return "Couldn't start" }
+    if let stopped = BotsStore.shared.firstMessagesStopped(for: bot.id) {
+      if stopped { return "Couldn't start" }
       return botCloudStartingPhrase(botName: bot.name, hasComputer: home.fleetKey != nil, launchState: nil, isLive: false)
     }
     if SyncService.shared?.cloudServerInstance(fleetKey: home.fleetKey)?.isResting == true {

@@ -205,6 +205,8 @@ export class BotsScope implements BotsScopeHandle {
   private readonly sessionBots = new Map<string, BotId>();
   /** One host step per scout at a time (set, then its chat). */
   private readonly hosting = new Map<BotId, Promise<BotServiceSet>>();
+  /** The last home of a scout about to be hosted here (`expectMoveIn`), for whichever host step runs first. */
+  private readonly moveIns = new Map<BotId, { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null }>();
   /** Scouts whose initial hosting (including bounded adoption) has finished. */
   private readonly hosted = new Set<BotId>();
   private readonly detachers: Array<() => void> = [];
@@ -530,6 +532,15 @@ export class BotsScope implements BotsScopeHandle {
     if (this.disposed) throw new Error(`${BRAND.BOTS_NAME} have stopped on this computer.`);
   }
 
+  /**
+   * Call it before the registry write that makes this computer the scout's
+   * home: that write starts a host step by itself, which must also know where
+   * the scout lived.
+   */
+  expectMoveIn(botId: BotId, moveIn: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null }): void {
+    this.moveIns.set(botId, moveIn);
+  }
+
   /** Boots the scope when needed and hosts the scout: its services, then its chat. */
   async hostScout(
     botId: BotId,
@@ -540,7 +551,8 @@ export class BotsScope implements BotsScopeHandle {
     this.assertNotDisposed();
     let pending = this.hosting.get(botId);
     if (!pending) {
-      pending = this.host(botId, runtime, adopt);
+      pending = this.host(botId, runtime, adopt ?? this.moveIns.get(botId));
+      this.moveIns.delete(botId);
       this.hosting.set(botId, pending);
       pending.catch(() => this.hosting.delete(botId));
     }

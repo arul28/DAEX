@@ -1189,12 +1189,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         || Boolean(effectiveFromHome.cloudInstanceId)
         || Boolean(effectiveFromHome.machineKey)
       );
-      const alreadyFullForMove = Boolean(
-        currentHome
-        && readTakenRecord()?.forChosenAt === currentHome.chosenAt
-        && readTakenRecord()?.transcript === "full",
-      );
-      if (fromOtherDevice && args.importConversation && !alreadyFullForMove) {
+      // What this move brought here already: a second call (a cloud computer
+      // makes two) may still get the full conversation after a tail, but never
+      // holds the turns for it.
+      const taken = readTakenRecord();
+      const landedForMove = currentHome && taken?.forChosenAt === currentHome.chosenAt ? taken.transcript : null;
+      if (fromOtherDevice && args.importConversation && landedForMove !== "full") {
         // Never let a self-owned copy's `ownerDeviceId` or `sourceChat` shadow
         // the mover's `fromHome` hint (otherwise the transfer would pull from
         // this device instead of the scout's previous home).
@@ -1240,7 +1240,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
           && imported?.outcome === "none"
           && !imported.confirmedEmpty
           && Boolean(effectiveFromHome?.sessionId);
-        if (importFailed || unconfirmedNone) {
+        if ((importFailed || unconfirmedNone) && landedForMove !== "tail") {
           moveInPendingFor = currentChosenAt;
           recordPendingHint(effectiveFromHome);
           if (!input.fromRetryTimer) retryAdoptLater();

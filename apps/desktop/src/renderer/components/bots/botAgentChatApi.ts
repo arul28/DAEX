@@ -389,7 +389,9 @@ function ensureWebPendingAccountWatch(): void {
     webPendingPersistDeferred = false;
     if (!webPendingHydrated) {
       hydrateWebPendingStarts();
-      for (const botId of [...webPendingStarts.keys()]) {
+      for (const [botId, entries] of [...webPendingStarts]) {
+        // A page that opened before the account was known read no kept message: it reads again.
+        rereadResting(botId, entries[0]?.paneSessionId ?? "");
         void flushWebPendingStartsFor(botId);
       }
     }
@@ -564,6 +566,8 @@ const webFlushingBots = new Set<BotId>();
 const inFlightWebLaunchSends = new Map<BotId, number>();
 
 function clearDeadCloudHome(botId: BotId): Promise<void> {
+  // The launch that made it is over with it: the next start is a new one.
+  noteBotActiveLaunchId(botId, null);
   return writeBotPart({
     part: "home",
     botId,
@@ -600,7 +604,9 @@ async function startWebLaunchFor(botId: BotId, messageId: string): Promise<boole
     let answer = await startOne(launchId);
     if (cancelled()) return false;
     // A cached launch that already ended: a fresh one, never its old record.
-    if (answer.ok && cachedLaunchId && (answer.result.state === "failed" || answer.result.state === "cancelled")) {
+    // Its computer may be deleted by now; one that still exists is the answer
+    // to the fresh start too (one computer per scout).
+    if (answer.ok && cachedLaunchId && (answer.result.state === "failed" || answer.result.state === "cancelled" || answer.result.state === "done")) {
       launchId = makeLaunchId();
       noteBotActiveLaunchId(botId, launchId);
       answer = await startOne(launchId);
@@ -731,6 +737,16 @@ function emitResting(botId: BotId, envelope: AgentChatEventEnvelope): void {
   for (const listener of [...restingListeners.get(botId) ?? []]) {
     try { listener(envelope); } catch { /* a listener's failure is its own */ }
   }
+}
+
+/** Tells a resting scout's open page to read its history again. */
+function rereadResting(botId: BotId, sessionId: string, takenBackMessageIds?: string[]): void {
+  if (!sessionId) return;
+  emitResting(botId, {
+    sessionId,
+    timestamp: new Date().toISOString(),
+    event: { type: "session_meta_updated", historyInvalidated: true, ...(takenBackMessageIds ? { takenBackMessageIds } : {}) },
+  } as AgentChatEventEnvelope);
 }
 
 /** Drops one kept message from this window's lists (its start failed before anything kept it). */
@@ -1111,12 +1127,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
 
   /** The page's chat drops the kept messages the person took back, and reads its history again. */
   const dropTakenBack = (takenBackMessageIds: string[]) => {
-    if (!paneSessionId) return;
-    emitResting(botId, {
-      sessionId: paneSessionId,
-      timestamp: new Date().toISOString(),
-      event: { type: "session_meta_updated", historyInvalidated: true, takenBackMessageIds },
-    } as AgentChatEventEnvelope);
+    if (paneSessionId) rereadResting(botId, paneSessionId, takenBackMessageIds);
   };
 
   const cancelHeld = async (messageId: string): Promise<void> => {

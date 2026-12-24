@@ -3,7 +3,6 @@ import SwiftUI
 /// Outcome of delivering held first messages once a cloud scout's computer is live.
 enum BotHeldDeliveryOutcome {
   case delivered
-  case alreadyDelivering
   case failed
 }
 
@@ -31,7 +30,8 @@ final class BotCloudStartController: ObservableObject {
   /// A wake for a held first message is running (one at a time).
   private var heldWaking = false
   private var launchCancelGeneration = 0
-  private var deliveringHeldBotId: String?
+  /// The running delivery of a scout's held messages, by scout id.
+  private var heldDeliveries: [String: Task<BotHeldDeliveryOutcome, Never>] = [:]
   /// Cumulative foreground time spent polling the current start attempt (capped at 12 min).
   private var activePollSeconds: TimeInterval = 0
 
@@ -44,8 +44,8 @@ final class BotCloudStartController: ObservableObject {
 
   func statusPhrase(bot: BotSummary, view: BotHomeView, phase: BotScreenPhase, store: BotsStore) -> String? {
     guard view.kind == .cloud, !view.live else { return nil }
-    if let pending = store.pendingFirstMessage(for: bot.id) {
-      if pending.failureMessage != nil { return "Couldn't start" }
+    if let stopped = store.firstMessagesStopped(for: bot.id) {
+      if stopped { return "Couldn't start" }
       return botCloudStartingPhrase(botName: bot.name, hasComputer: view.fleetKey != nil, launchState: activeLaunchRecord?.state, isLive: false)
     }
     if phase == .starting || activeLaunchRecord?.inProgress == true || activeLaunchRecord?.reachedRunning == true {
@@ -71,19 +71,26 @@ final class BotCloudStartController: ObservableObject {
   }
 
   /// Delivers phone-held first messages in order one by one once the cloud
-  /// computer is live, stopping at the first message that is not taken.
+  /// computer is live, stopping at the first message that is not taken. The
+  /// delivery is a task of its own: the page's load starts again while it runs
+  /// (the scout's status changes with each message), and then joins it.
   func deliverHeldMessages(bot: BotSummary, summary: AgentChatSessionSummary, sync: SyncService, store: BotsStore) async -> BotHeldDeliveryOutcome {
-    guard store.hasHeldFirstMessage(for: bot.id) else { return .delivered }
-    guard deliveringHeldBotId != bot.id else { return .alreadyDelivering }
-    deliveringHeldBotId = bot.id
-    defer { if deliveringHeldBotId == bot.id { deliveringHeldBotId = nil } }
+    if let running = heldDeliveries[bot.id] { return await running.value }
+    let delivery = Task { @MainActor in
+      let outcome = await self.runHeldDelivery(bot: bot, summary: summary, sync: sync, store: store)
+      self.heldDeliveries[bot.id] = nil
+      return outcome
+    }
+    heldDeliveries[bot.id] = delivery
+    return await delivery.value
+  }
 
+  private func runHeldDelivery(bot: BotSummary, summary: AgentChatSessionSummary, sync: SyncService, store: BotsStore) async -> BotHeldDeliveryOutcome {
     var hasHistory = nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0
     var targetSessionId = summary.sessionId
 
     // Read again for each one: a message can be cancelled or added meanwhile.
     while let pending = store.heldFirstMessage(for: bot.id) {
-      guard !Task.isCancelled else { return .failed }
       let sendId = nonEmptyTrimmed(pending.clientSendId) ?? UUID().uuidString.lowercased()
       do {
         if hasHistory {
@@ -152,7 +159,8 @@ final class BotCloudStartController: ObservableObject {
         ADEHaptics.error()
         return
       }
-      if retryingFailed { store.noteFirstMessageFailure(nil, for: bot.id) }
+      // This wake sends every held message, also one that failed before.
+      store.noteFirstMessageFailure(nil, for: bot.id)
       if overrideText == nil { firstDraft = ""; firstDraftSendId = nil }
       onUnfocus()
       ADEHaptics.success()
@@ -166,19 +174,19 @@ final class BotCloudStartController: ObservableObject {
 
     let existingPending = store.pendingFirstMessages(for: bot.id)
     let existingLaunchId = activeLaunchRecord?.launchId ?? existingPending.compactMap(\.launchId).first
+    let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
+      activeLaunchRecord?.inProgress == true
+        || activeLaunchRecord?.reachedRunning == true
+        || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
+    )
 
     if view.fleetKey == nil && !sync.hasLiveBotsBrain {
-      let hasActiveLaunch = !retryingFailed && !launchHadFailed && (
-        activeLaunchRecord?.inProgress == true
-          || activeLaunchRecord?.reachedRunning == true
-          || (existingLaunchId != nil && existingPending.contains { $0.failureMessage == nil })
-      )
       guard store.holdFirstMessage(text, for: bot.id, launchId: hasActiveLaunch ? existingLaunchId : launchId, clientSendId: sendId) else {
         firstError = "At most \(BotsStore.maxHeldFirstMessagesPerBot) messages can wait while the computer starts."
         ADEHaptics.error()
         return
       }
-      if retryingFailed || launchHadFailed { store.noteFirstMessageFailure(nil, for: bot.id) }
+      if !hasActiveLaunch { store.noteFirstMessageFailure(nil, for: bot.id) }
       if overrideText == nil { firstDraft = ""; firstDraftSendId = nil }
       onUnfocus()
       ADEHaptics.success()
@@ -210,21 +218,40 @@ final class BotCloudStartController: ObservableObject {
     }
 
     // A connected brain queues each message and starts the scout's computer.
-    let effectiveLaunchId = (!retryingFailed && !launchHadFailed ? existingLaunchId : nil) ?? launchId
+    let effectiveLaunchId = (hasActiveLaunch ? existingLaunchId : nil) ?? launchId
+    // It keeps no message whose start failed: with a new start each of those
+    // goes again first, under its own id (it takes one id once).
+    let phoneHeldIds = Set(store.heldFirstMessages(for: bot.id).map(\.id))
+    let failedBefore = hasActiveLaunch ? [] : existingPending.filter {
+      $0.failureMessage != nil && $0.id != sendId && !phoneHeldIds.contains($0.id)
+    }
     guard store.noteFirstMessageSent(text, for: bot.id, launchId: effectiveLaunchId, clientSendId: sendId) else {
       firstError = "At most \(BotsStore.maxHeldFirstMessagesPerBot) messages can wait while the computer starts."
       ADEHaptics.error()
       return
     }
-    if retryingFailed || launchHadFailed { store.noteFirstMessageFailure(nil, for: bot.id) }
+    if !hasActiveLaunch { store.noteFirstMessageFailure(nil, for: bot.id) }
     if overrideText == nil { firstDraft = ""; firstDraftSendId = nil }
     onUnfocus()
     ADEHaptics.success()
     setPhase(.starting)
-    if existingPending.isEmpty || retryingFailed || launchHadFailed {
+    if !hasActiveLaunch {
       activePollSeconds = 0
       startPollEpoch += 1
     }
+    // Cancelled meanwhile: that message does not go, and the brain lets go of it.
+    func isWanted(_ id: String) -> Bool {
+      cancelGen == launchCancelGeneration && store.sentFirstMessages.contains { $0.botId == bot.id && $0.id == id }
+    }
+    for earlier in failedBefore where isWanted(earlier.id) {
+      do {
+        _ = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": earlier.text, "clientSendId": earlier.id, "launchId": effectiveLaunchId])
+        if !isWanted(earlier.id) { await cancelStartOnBrainQuietly(bot, clientSendId: earlier.id, sync: sync) }
+      } catch {
+        store.noteFirstMessageFailure(error.localizedDescription, for: bot.id, messageId: earlier.id)
+      }
+    }
+    guard isWanted(sendId) else { return }
     do {
       let raw = try await sync.botsCall(bot, method: "chat.startScout", args: ["text": text, "clientSendId": sendId, "launchId": effectiveLaunchId])
       let stillPresent = store.pendingFirstMessages(for: bot.id).contains { $0.clientSendId == sendId }
@@ -348,7 +375,8 @@ final class BotCloudStartController: ObservableObject {
       launchCancelError = nil
       defer { cancellingMessageIds.remove(pending.id) }
 
-      let isLast = store.pendingFirstMessages(for: bot.id).filter { $0.id != pending.id }.isEmpty
+      // One that failed waits for no computer.
+      let isLast = !store.pendingFirstMessages(for: bot.id).contains { $0.id != pending.id && $0.failureMessage == nil }
       if isLast {
         launchCancelGeneration += 1
         if let launchId = activeLaunchRecord?.launchId ?? pending.launchId,
@@ -361,7 +389,7 @@ final class BotCloudStartController: ObservableObject {
         await cancelStartOnBrainQuietly(bot, clientSendId: pending.clientSendId, sync: sync)
       }
       store.clearFirstMessage(for: bot.id, messageId: pending.id)
-      if store.pendingFirstMessages(for: bot.id).isEmpty {
+      if isLast {
         activeLaunchRecord = nil
         setPhase(.firstMessage)
       }
@@ -609,7 +637,7 @@ struct BotFirstMessageView: View {
                 firstMessageBubbleRow(
                   pending: pending,
                   failureReason: pending.failureMessage ?? launchError,
-                  isLast: pendingMessages.count == 1
+                  isLast: !pendingMessages.contains { $0.id != pending.id && ($0.failureMessage ?? launchError) == nil }
                 )
               }
               if isStarting {

@@ -1680,7 +1680,12 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           anyLive = true;
           continue;
         }
-        if (!api || typeof api.activeBotLaunches !== "function") continue;
+        if (api && typeof api.activeBotLaunches !== "function") continue;
+        // Not known now (no sign-in for a moment, a read that failed): asked again at the next pass.
+        if (!api) {
+          anyLive = true;
+          continue;
+        }
         const checkedAt = launchStatusCheckedAt.get(botId) ?? 0;
         if (now() - checkedAt < LAUNCH_STATUS_CHECK_INTERVAL_MS) continue;
         launchStatusCheckedAt.set(botId, now());
@@ -1688,12 +1693,17 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           logger.warn("bots.active_launches_read_failed", { botId, error: errorText(error) });
           return null;
         });
-        const active = listed?.launches?.find((launch) =>
+        if (!listed) {
+          launchStatusCheckedAt.delete(botId);
+          anyLive = true;
+          continue;
+        }
+        const active = listed.launches?.find((launch) =>
           launch.kind === "bot"
           && launch.bot?.botId === botId
           && launch.state !== "failed"
           && launch.state !== "cancelled"
-          && (launch.state !== "done" || now() - (launch.createdAt || 0) <= DONE_LAUNCH_LIVE_MS),
+          && (launch.state !== "done" || now() - (launch.updatedAt || launch.createdAt || 0) <= DONE_LAUNCH_LIVE_MS),
         ) ?? null;
         if (active) {
           launchesAsked.set(botId, { at: active.createdAt || now(), launchId: active.launchId });
@@ -1720,7 +1730,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         && (
           record.state === "failed"
           || record.state === "cancelled"
-          || (record.state === "done" && now() - asked.at > DONE_LAUNCH_LIVE_MS)
+          || (record.state === "done" && now() - (record.updatedAt || asked.at) > DONE_LAUNCH_LIVE_MS)
         )
       ) {
         if (launchesAsked.get(botId)?.launchId === asked.launchId) launchesAsked.delete(botId);
@@ -1841,12 +1851,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
             }
             return null;
           }
-          const started = await api.startLaunch({
-            launchId,
+          const startOne = (id: string) => api.startLaunch({
+            launchId: id,
             kind: "bot",
             bot: { botId: bot.id, name: bot.name, projectOrigin: bot.project?.origin ?? null },
-            ...(adProof ? { adProof } : {}),
+            ...(adProof ? { adProof: { ...adProof, chatId: id } } : {}),
           } as Parameters<CloudApiClient["startLaunch"]>[0]);
+          let started = await startOne(launchId);
+          // A window can name its scout's last launch, which is done and whose
+          // computer may be deleted: a fresh start makes one, or answers the
+          // computer that still exists.
+          if (options?.launchId && started?.state === "done" && started.launchId === launchId
+            && (launchCancelGeneration.get(bot.id) ?? 0) === startGen) started = await startOne(randomUUID());
           const state = isRecord(started) && typeof started.state === "string" ? started.state : null;
           if (state === "failed" || state === "cancelled") {
             launchesAsked.delete(bot.id);

@@ -59,10 +59,17 @@ function hasValidClaimMarker(markerPath: string, expectedBotId: BotId, logger: L
   }
 }
 
+const claimMarkerPath = (stateDir: string, botId: BotId): string => path.join(stateDir, `cloud-home-${botId}.json`);
+
+/** Did this computer take its scout in before? With no home since, the scout does not come back by itself. */
+export function cloudBotHomeClaimed(stateDir: string, botId: BotId, logger: Logger): boolean {
+  return hasValidClaimMarker(claimMarkerPath(stateDir, botId), botId, logger);
+}
+
 export function startCloudBotHome(deps: {
   botId: BotId;
   registry: BotRegistryStore;
-  botsScope: Pick<BotsScope, "hostScout">;
+  botsScope: Pick<BotsScope, "hostScout" | "expectMoveIn">;
   cloudInstanceId: string;
   localDeviceId: () => string | null;
   localMachineKey: () => string | null;
@@ -72,13 +79,15 @@ export function startCloudBotHome(deps: {
   waitReady?: () => Promise<void>;
   /** Bound for `waitReady` so a degraded directory never blocks hosting. */
   readyTimeoutMs?: number;
+  /** The scout's chat is ready here: messages that waited for it go now. */
+  onHosted?: () => void;
   /** `<ADE home>/bots`: the marker lives here. */
   stateDir: string;
   logger: Logger;
   now?: () => Date;
 }): () => void {
   const { botId, registry, logger } = deps;
-  const marker = path.join(deps.stateDir, `cloud-home-${botId}.json`);
+  const marker = claimMarkerPath(deps.stateDir, botId);
   let claimedBefore = hasValidClaimMarker(marker, botId, logger);
   let deleted = false;
   let running = false;
@@ -284,13 +293,14 @@ export function startCloudBotHome(deps: {
             name: BRAND.CLOUD_NAME,
             chosenAt: (deps.now?.() ?? new Date()).toISOString(),
           };
-      if (!homeIsThis(currentBot.home)) {
-        await registry.write([{ part: "home", botId, value: claimedHome }]);
-      }
       const adoptArgs = {
         home: claimedHome,
         ...(fromHome ? { fromHome } : {}),
       };
+      if (!homeIsThis(currentBot.home)) {
+        deps.botsScope.expectMoveIn(botId, adoptArgs);
+        await registry.write([{ part: "home", botId, value: claimedHome }]);
+      }
       const { set } = await deps.botsScope.hostScout(botId, adoptArgs);
       let adoptFailed = false;
       const adopted = await set.accountCopy?.adopt(adoptArgs).catch((error: unknown) => {
@@ -310,6 +320,7 @@ export function startCloudBotHome(deps: {
       } else {
         scheduleRetry();
       }
+      deps.onHosted?.();
       logger.info("bots.cloud_home_adopted", { botId, restored: adopted?.restored ?? false, adoptFailed, reclaim: isReclaim });
     } catch (error) {
       logger.warn("bots.cloud_home_failed", { botId, error: errorText(error) });

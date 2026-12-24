@@ -38980,6 +38980,7 @@ async function runServe(
         localMachineKey: thisMachineKey,
         stateDir: scouts.stateDir,
         cloudApi: accountCloudApi,
+        onHosted: () => cloudRest?.drain("scout_hosted"),
         waitReady: () => Promise.all([
           bootMachineKeyReady,
           ...(syncEnabled ? [firstRoutePublished] : []),
@@ -39595,7 +39596,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeId }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeClaimed, cloudBotHomeId }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -39733,16 +39734,21 @@ async function runServe(
           // (web, iPhone, older apps) may still name the scout's previous chat id.
           // Hand it to that scout's one chat here once hosted, or wait while it boots.
           // A scout that lives elsewhere now never boots here: the message fails, not waits.
+          // A message of a project's chat, or of another scout's, is never this scout's.
           const homeBotId = cloudBotHomeId();
-          if (homeBotId && message.targetKind !== "cli" && !scouts.registry.isDeleted(homeBotId)) {
+          const othersChat = (message.projectId != null && message.projectId !== scouts.projectId)
+            || scouts.syncHost.list().bots.some((bot) => bot.id !== homeBotId && bot.status?.sessionId === message.chatId);
+          if (homeBotId && message.targetKind !== "cli" && !othersChat && !scouts.registry.isDeleted(homeBotId)) {
             const scoutChatId = scouts.botsScope.hostedChatId(homeBotId);
             const hostedRuntime = runtime ?? await scouts.botsScope.bootedRuntime();
             if (scoutChatId && hostedRuntime?.sessionService.get(scoutChatId)) {
               return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot, chatId: scoutChatId };
             }
-            const home = scouts.registry.get(homeBotId)?.home ?? null;
-            const livesElsewhere = home != null
-              && (home.kind !== "cloud" || (home.instanceId != null && home.instanceId !== cloudInstanceId));
+            const scout = scouts.registry.get(homeBotId);
+            const home = scout?.home ?? null;
+            const livesElsewhere = home
+              ? home.kind !== "cloud" || (home.instanceId != null && home.instanceId !== cloudInstanceId)
+              : scout != null && cloudBotHomeClaimed(scouts.stateDir, homeBotId, headlessProjectLogger);
             if (!livesElsewhere) return { wait: true };
           }
         }

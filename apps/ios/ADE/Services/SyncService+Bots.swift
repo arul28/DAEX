@@ -2398,9 +2398,12 @@ final class BotsStore: ObservableObject {
     return combined.sorted { $0.heldAt < $1.heldAt }
   }
 
-  /// The first pending message for a new or relaunching cloud scout, if any.
-  func pendingFirstMessage(for botId: String) -> HeldFirstMessage? {
-    pendingFirstMessages(for: botId).first
+  /// Nil when no first message waits. True when none is on its way: all
+  /// failed, or the oldest one this phone holds did (it sends them in order).
+  func firstMessagesStopped(for botId: String) -> Bool? {
+    let pending = pendingFirstMessages(for: botId)
+    guard !pending.isEmpty else { return nil }
+    return heldFirstMessage(for: botId)?.failureMessage != nil || pending.allSatisfy { $0.failureMessage != nil }
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.
