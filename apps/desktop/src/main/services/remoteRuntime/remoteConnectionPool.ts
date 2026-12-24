@@ -63,6 +63,9 @@ import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequest
 import {
   LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS,
   IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS,
+  IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS,
+  PI_LOGIN_IPC_TIMEOUT_MS,
+  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS,
@@ -321,6 +324,18 @@ const REMOTE_RUNTIME_TRANSPORT_TIMEOUT_OVERRIDES: ReadonlyArray<readonly [string
   ["ios_simulator.derivedDataList", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.derivedDataDelete", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.xcodeRunFirstLaunch", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
+  // Keep transport expiry strictly below the matching IPC cap on actions whose
+  // remote IPC budget equals the local action timeout.
+  ["ios_simulator.deviceStart", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceStop", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceCreate", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceDelete", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceDetach", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.duoAppStoreScreenshots", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.addDuoSkill", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.attachRenderProof", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS - 30_000],
+  ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS - 30_000],
   // `foreground --wait` asks for up to 30s; the replay-safe 25s default ended it early.
   ["ios_simulator.getForegroundApp", 60_000],
   // A lease waits in line for up to nine minutes.
@@ -537,7 +552,11 @@ function remoteRuntimeActionCallOptions(
     };
   }
   return budgetMs !== undefined
-    ? { timeoutMs: budgetMs, waitWhileRunning: true }
+    ? {
+        timeoutMs: budgetMs,
+        waitWhileRunning: true,
+        timeoutWithoutCheckMs: Math.max(budgetMs, REMOTE_ACTION_WITHOUT_CHECK_RPC_TIMEOUT_MS),
+      }
     : {
         timeoutMs: REMOTE_ACTION_RPC_TIMEOUT_MS,
         waitWhileRunning: true,
@@ -1320,7 +1339,10 @@ export class RemoteConnectionPool {
     // How long a link that is down is waited out. A machine that keeps
     // answering "still running" is followed past it, to the same bound a
     // call that waits while it runs has (`shared/runningRequests.ts`).
-    const deadline = Date.now() + (LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS.get(key) ?? FOLLOW_DEFAULT_BUDGET_MS);
+    const deadline = Date.now() + Math.max(
+      LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS.get(key) ?? 0,
+      FOLLOW_DEFAULT_BUDGET_MS,
+    );
     const runningDeadline = deadline + RUNNING_REQUEST_MAX_EXTENSION_MS;
     // A person's Disconnect (or a removed machine) ends the follow: it must
     // not dial again behind their back. The connection's own redial after a

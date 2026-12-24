@@ -674,6 +674,13 @@ function githubTimeoutError(phase: "request" | "response body"): Error {
   );
 }
 
+const headlessGitHubResponseCleanup = new WeakMap<Response, () => void>();
+
+function releaseGitHubResponse(response: Response): void {
+  headlessGitHubResponseCleanup.get(response)?.();
+  void response.body?.cancel().catch(() => {});
+}
+
 /**
  * Bound the body read on the same controller that owns the stream.
  *
@@ -691,6 +698,12 @@ function boundGitHubResponseBody(
 ): Response {
   const readText = response.text.bind(response);
   let bodyTimedOut = false;
+  let released = false;
+  const finish = (): void => {
+    if (released) return;
+    released = true;
+    release();
+  };
   Object.defineProperty(response, "text", {
     configurable: true,
     value: async (): Promise<string> => {
@@ -707,10 +720,11 @@ function boundGitHubResponseBody(
         throw error;
       } finally {
         clearTimeout(timer);
-        release();
+        finish();
       }
     },
   });
+  headlessGitHubResponseCleanup.set(response, finish);
   return response;
 }
 
@@ -849,9 +863,6 @@ export function createHeadlessGitHubService(
     accounting?: GithubRequestAccountingContext,
     beforeRetry?: () => void,
   ): Promise<Response> => fetchGitHub(input, init, options.fetchImpl, accounting, beforeRetry);
-  const releaseGitHubResponse = (response: Response): void => {
-    void response.body?.cancel().catch(() => {});
-  };
   const credentialStore = new EncryptedFileCredentialStore();
   const appUserAuth = createGitHubAppUserAuthService({
     credentialStore,

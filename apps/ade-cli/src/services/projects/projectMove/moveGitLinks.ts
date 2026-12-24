@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -237,6 +237,33 @@ export async function rewriteAbsoluteGitConfig(args: {
   return changed;
 }
 
+function removeSymlinkPath(linkPath: string): void {
+  try {
+    fs.unlinkSync(linkPath);
+  } catch (error) {
+    // A Windows directory junction is removed with rmdir (it is empty to the OS).
+    if (process.platform !== "win32") throw error;
+    fs.rmdirSync(linkPath);
+  }
+}
+
+function windowsLinkType(linkPath: string, nextTarget: string): fs.symlink.Type | undefined {
+  if (process.platform !== "win32") return undefined;
+  for (const candidate of [nextTarget, linkPath]) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) return "junction";
+    } catch {
+      // Dangling or inaccessible target: fall through to check the other side or default to file.
+    }
+  }
+  return "file";
+}
+
+export type RelinkAbsoluteSymlinksResult = {
+  count: number;
+  failed: Array<{ link: string; error: string }>;
+};
+
 /**
  * Symlinks in the copy that point into the old root, pointed into the final
  * root instead. A link left alone would keep using the original's files, and
@@ -248,9 +275,10 @@ export async function relinkAbsoluteSymlinks(args: {
   oldSpellings: string[];
   /** Copied dependency folders can hold absolute links into the project too (e.g. a bundled runtime's `.bin`). */
   includeDependencies?: boolean;
-}): Promise<number> {
+}): Promise<RelinkAbsoluteSymlinksResult> {
   const links = await listSymlinks(args.copyRoot, { includeDependencies: args.includeDependencies });
   let count = 0;
+  const failed: Array<{ link: string; error: string }> = [];
   for (const link of links) {
     let target: string;
     try {
@@ -262,11 +290,44 @@ export async function relinkAbsoluteSymlinks(args: {
     const next = remapUnderRoot(target, args.oldSpellings, args.finalRoot);
     if (next === null) continue;
     const temp = `${link}.ade-move-${process.pid}`;
-    fs.symlinkSync(next, temp);
-    fs.renameSync(temp, link);
-    count += 1;
+    const linkType = windowsLinkType(link, next);
+    try {
+      try {
+        removeSymlinkPath(temp);
+      } catch {
+        // No leftover temp link from an interrupted run.
+      }
+      fs.symlinkSync(next, temp, linkType);
+      if (process.platform === "win32") {
+        // MoveFileEx rejects renaming over an existing directory/junction on Windows.
+        removeSymlinkPath(link);
+        try {
+          fs.renameSync(temp, link);
+        } catch (renameError) {
+          try {
+            fs.symlinkSync(target, link, linkType);
+          } catch {
+            // Best-effort restore of the previous link.
+          }
+          throw renameError;
+        }
+      } else {
+        fs.renameSync(temp, link);
+      }
+      count += 1;
+    } catch (error) {
+      try {
+        removeSymlinkPath(temp);
+      } catch {
+        // Temp link was never created or was already moved into place.
+      }
+      failed.push({
+        link,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
-  return count;
+  return { count, failed };
 }
 
 const SYMLINK_LIST_TIMEOUT = "SYMLINK_LIST_TIMEOUT";
@@ -277,115 +338,83 @@ export function isSymlinkListTimeout(error: unknown): boolean {
 }
 
 /**
- * Pure-Node async symlink walk used on Windows (where `/usr/bin/find` does not
- * exist) and when explicitly invoked by cross-platform tests. Matches the
- * Unix `find` contract: `pruneNames` skips matching directories (below `root`
- * only when `skipRootPrune` is true), returns every symlink path found, and
- * rejects with `SYMLINK_LIST_TIMEOUT` if `timeoutMs` expires before finishing.
- */
-export async function listSymlinksWithNodeWalk(
-  root: string,
-  options: { pruneNames?: readonly string[]; skipRootPrune?: boolean; timeoutMs?: number } = {},
-): Promise<string[]> {
-  const pruneSet = new Set(options.pruneNames ?? []);
-  const skipRootPrune = options.skipRootPrune === true;
-  const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : null;
-  const assertNotTimedOut = (): void => {
-    if (deadline !== null && Date.now() > deadline) {
-      throw Object.assign(
-        new Error(`Listing links stopped after ${options.timeoutMs} ms.`),
-        { code: SYMLINK_LIST_TIMEOUT },
-      );
-    }
-  };
-
-  const results: string[] = [];
-  const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
-  while (stack.length > 0) {
-    assertNotTimedOut();
-    const current = stack.pop()!;
-    if (current.depth === 0 && !skipRootPrune && pruneSet.has(path.basename(current.dir))) {
-      continue;
-    }
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (current.depth > 0 && (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR")) {
-        continue;
-      }
-      throw error;
-    }
-    assertNotTimedOut();
-    for (const entry of entries) {
-      const fullPath = path.join(current.dir, entry.name);
-      if (entry.isSymbolicLink()) {
-        results.push(fullPath);
-      } else if (entry.isDirectory()) {
-        if (!pruneSet.has(entry.name)) {
-          stack.push({ dir: fullPath, depth: current.depth + 1 });
-        }
-      }
-    }
-  }
-  return results;
-}
-
-/**
  * Every symlink under `root`. A move calls it with no options and walks
  * everything but dependency folders, however long that takes. A read-only
  * check passes `prune` (folder names never descended into, in place of the
- * default node_modules, matched below the root only) and `timeoutMs`, after which the walk is stopped and the call
- * rejects (`isSymlinkListTimeout`) rather than answering with part of the list.
+ * default node_modules, matched below the root only) and `timeoutMs`, after
+ * which the walk is stopped and the call rejects (`isSymlinkListTimeout`)
+ * rather than answering with part of the list.
  */
-export function listSymlinks(
+export async function listSymlinks(
   root: string,
   options: { includeDependencies?: boolean; prune?: readonly string[]; timeoutMs?: number } = {},
 ): Promise<string[]> {
   const pruneNames = options.prune?.length ? options.prune : options.includeDependencies ? [] : ["node_modules"];
-  if (process.platform === "win32") {
-    return listSymlinksWithNodeWalk(root, {
-      pruneNames,
-      skipRootPrune: Boolean(options.prune?.length),
-      timeoutMs: options.timeoutMs,
-    });
-  }
-  const prune = pruneNames.length
-    ? ["(", ...pruneNames.flatMap((name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name])), ")", "-type", "d", "-prune", "-o"]
-    : [];
+  const pruneSet = new Set(pruneNames);
   // Below the root only, so a project folder that is itself named `build` is still walked.
-  const depth = options.prune?.length ? ["-mindepth", "1"] : [];
-  return new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/find", [root, ...depth, ...prune, "-type", "l", "-print0"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let timedOut = false;
-    const timer = options.timeoutMs
-      ? setTimeout(() => {
-        timedOut = true;
-        child.kill("SIGKILL");
-      }, options.timeoutMs)
-      : null;
-    const chunks: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.on("error", (error) => {
-      if (timer) clearTimeout(timer);
-      reject(error);
-    });
-    child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      if (timedOut) {
-        reject(Object.assign(new Error(`Listing links stopped after ${options.timeoutMs} ms.`), { code: SYMLINK_LIST_TIMEOUT }));
-        return;
+  const skipRootPrune = Boolean(options.prune?.length);
+  let stopped = false;
+
+  const walk = async (): Promise<string[]> => {
+    const results: string[] = [];
+    const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+    while (stack.length > 0) {
+      if (stopped) return results;
+      const current = stack.pop()!;
+      if (current.depth === 0 && !skipRootPrune && pruneSet.has(path.basename(current.dir))) {
+        continue;
       }
-      if (code !== 0) {
-        reject(new Error(`Listing links in the copy failed (find exited ${code}).`));
-        return;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        // Skip only vanished/replaced nested entries; propagate EACCES/EPERM so
+        // an unreadable subtree never reads as a clean scan.
+        if (current.depth > 0 && (code === "ENOENT" || code === "ENOTDIR")) {
+          continue;
+        }
+        throw error;
       }
-      resolve(Buffer.concat(chunks).toString("utf8").split("\0").filter(Boolean));
-    });
+      if (stopped) return results;
+      for (const entry of entries) {
+        const fullPath = path.join(current.dir, entry.name);
+        if (entry.isSymbolicLink()) {
+          results.push(fullPath);
+        } else if (entry.isDirectory()) {
+          if (!pruneSet.has(entry.name)) {
+            stack.push({ dir: fullPath, depth: current.depth + 1 });
+          }
+        }
+      }
+    }
+    return results;
+  };
+
+  if (!options.timeoutMs) {
+    return walk();
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      stopped = true;
+      reject(Object.assign(
+        new Error(`Listing links stopped after ${options.timeoutMs} ms.`),
+        { code: SYMLINK_LIST_TIMEOUT },
+      ));
+    }, options.timeoutMs);
   });
+
+  const walkPromise = walk();
+  // Prevent unhandled rejection if the walk fails after the timeout already won the race.
+  walkPromise.catch(() => {});
+  try {
+    return await Promise.race([walkPromise, timeoutPromise]);
+  } finally {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**

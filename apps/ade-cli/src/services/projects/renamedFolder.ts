@@ -269,9 +269,17 @@ export async function repairRenamedProject(args: { db: PathRewriteDb; projectRoo
     problems,
   });
   // Reads the whole folder, so the project doesn't wait for it.
-  if (process.platform !== "win32") {
-    void relinkAbsoluteSymlinks({ copyRoot: own, finalRoot: own, oldSpellings }).catch((error: unknown) => {
+  void relinkAbsoluteSymlinks({ copyRoot: own, finalRoot: own, oldSpellings })
+    .then((result) => {
+      if (result.failed.length > 0) {
+        logger?.warn?.("project.renamed_folder_links_failed", {
+          projectRoot: own,
+          failedCount: result.failed.length,
+          error: result.failed[0]!.error,
+        });
+      }
+    })
+    .catch((error: unknown) => {
       logger?.warn?.("project.renamed_folder_links_failed", { projectRoot: own, error: errorText(error) });
     });
-  }
 }
