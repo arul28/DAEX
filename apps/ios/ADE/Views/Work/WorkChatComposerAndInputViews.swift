@@ -1830,7 +1830,7 @@ struct WorkStructuredQuestionCard: View {
   /// Allow or Deny and nothing to type: a tap on either answers, so Decline
   /// and Send would only repeat them.
   private var answersByTap: Bool {
-    !isPaged && !activeQuestion.multiSelect && !activeQuestion.allowsFreeform && onDismiss == nil
+    sendsOnTap(activeQuestion) && !activeQuestion.allowsFreeform && onDismiss == nil
       && activeQuestion.options.contains { $0.value == "deny" }
   }
 

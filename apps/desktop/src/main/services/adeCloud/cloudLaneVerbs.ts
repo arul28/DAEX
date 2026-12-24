@@ -373,9 +373,9 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
   /** The branch itself is the person's, pushed or not. */
   const branchLine = (branch: string | null | undefined): string | undefined => (branch ? "Its branch on GitHub stays." : undefined);
 
-  /** On the delete answer itself: what goes with the lane. */
+  /** On the delete answer itself: what goes with the lane. No chats counted can also mean they couldn't be read. */
   const goesLine = (lane: CloudLaneEntry): string =>
-    [`Its computer, ${lane.chats > 0 ? `files and ${plural(lane.chats, "saved chat")}` : "files and saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
+    [`Its computer, ${lane.chats > 0 ? `files and ${plural(lane.chats, "saved chat")}` : "files and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
 
   /** What a delete would lose, from the work check (no wake for an asleep computer saved at rest). */
   const workBody = (work: CloudLaneWorkState): string => {

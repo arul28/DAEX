@@ -767,6 +767,10 @@ struct WorkPromptCardsFixture: View {
           option("Allow once", value: "allow_once"), option("Always allow this action", value: "always_allow_action"),
           option("Deny", value: "deny", recommended: true),
         ], allowsFreeform: false, impact: "Account: sam@acme.com"),
+      ], source: "claude"), WorkPendingQuestionModel(id: "fixture-delete-or-deny", questions: [
+        WorkPendingQuestion(questionId: "q", question: "Delete the old backups?", options: [
+          option("Delete", value: "delete"), option("Deny", value: "deny"),
+        ], allowsFreeform: false),
       ], source: "claude")]
     case "agent-lane-delete", "lane-delete":
       return [("Checkout version check", "All its work is on GitHub."), ("Search experiment", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed")].map { lane, work in
