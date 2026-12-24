@@ -1306,8 +1306,8 @@ function LocalhostServersStrip({
 }) {
   const detectedUrls = useMemo(() => collectLocalhostUrls(entries), [entries]);
   // The chat's machine: `localhost` in its output is that machine's.
-  const runtimePin = useChatRuntimeScope().pin;
-  const urls = useLiveLocalhostUrls(detectedUrls, runtimePin);
+  const { homePin: runtimePin, scoutRests } = useChatRuntimeScope();
+  const urls = useLiveLocalhostUrls(scoutRests !== undefined && !runtimePin ? [] : detectedUrls, runtimePin);
   const [busy, setBusy] = useState(false);
   if (urls.length === 0) return null;
 

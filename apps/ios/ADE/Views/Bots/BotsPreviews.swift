@@ -229,7 +229,7 @@ enum BotsPreviewData {
       screen: BotComputerScreen(
         ownerId: id,
         ownerKind: "bot",
-        projectId: "daex-bots-scope",
+        projectId: SyncService.botsScopeProjectId,
         product: "Linux Desktop",
         width: 1600,
         height: 1000,
@@ -241,7 +241,7 @@ enum BotsPreviewData {
         streaming: false,
         recording: false
       ),
-      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: "daex-bots-scope")
+      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: SyncService.botsScopeProjectId)
     )
     model.outputs = BotOutputs(
       prs: [

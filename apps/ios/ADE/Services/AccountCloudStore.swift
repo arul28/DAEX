@@ -513,10 +513,14 @@ final class AccountCloudStore: ObservableObject {
       // Older servers return 404 `not_found` after manual deletion purged saved copies.
       if isBotChat {
         await sync.refreshCloudServerInstances()
-        let liveComputer = sync.cloudServerInstances.first {
-          $0.machineKey?.lowercased() == machineKey.lowercased() && !$0.isGone
-        }
-        if liveComputer == nil { return .botComputerGone }
+        guard generation == accountGeneration else { return .routeMissing }
+        return Self.botNoAccessSendOutcome(
+          machineKey: machineKey,
+          instances: sync.cloudServerInstances,
+          signedIn: AccountService.shared.isSignedIn,
+          listReadFinished: sync.cloudServerReadFinished,
+          lastReadFailed: sync.cloudServerLastReadFailed
+        )
       }
       return .routeMissing
     } catch CloudServerClient.Failure.refused(let code, let message, _) {
@@ -533,6 +537,24 @@ final class AccountCloudStore: ObservableObject {
     } catch {
       return .failed(cloudServerFailureMessage(error))
     }
+  }
+
+  /// Decides whether an HTTP 404 (`noAccess`) on a scout chat send means its
+  /// cloud computer is gone (`.botComputerGone`) or the queue route cannot be
+  /// used/verified (`.routeMissing`). Only returns `.botComputerGone` when
+  /// signed in and the computer list was really read without failure.
+  static func botNoAccessSendOutcome(
+    machineKey: String,
+    instances: [CloudServerInstance],
+    signedIn: Bool,
+    listReadFinished: Bool,
+    lastReadFailed: Bool
+  ) -> SendOutcome {
+    guard signedIn, listReadFinished, !lastReadFailed else { return .routeMissing }
+    let liveComputer = instances.first {
+      $0.machineKey?.lowercased() == machineKey.lowercased() && !$0.isGone
+    }
+    return liveComputer == nil ? .botComputerGone : .routeMissing
   }
 
   /// Picks (or, with nil, unpicks) the size of the computer that replaces this deleted one.

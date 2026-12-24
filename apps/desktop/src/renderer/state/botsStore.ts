@@ -108,6 +108,14 @@ function shouldClearQueuedSend(entry: QueuedSendEntry, bot: BotSummary | undefin
   return false;
 }
 
+function shouldClearFailedStart(bot: BotSummary | undefined): boolean {
+  if (!bot) return true;
+  if (bot.home?.kind !== "cloud") return true;
+  if (bot.status?.working === true) return true;
+  if (bot.home.machineKey && bot.status?.sessionId) return true;
+  return false;
+}
+
 function botsApi(): Window["ade"]["bots"] | null {
   return typeof window === "undefined" ? null : window.ade?.bots ?? null;
 }
@@ -215,6 +223,9 @@ async function read(): Promise<void> {
     for (const [id, entry] of queuedSends) {
       if (shouldClearQueuedSend(entry, byId.get(id), now)) queuedSends.delete(id);
     }
+    for (const id of [...failedStarts]) {
+      if (shouldClearFailedStart(byId.get(id))) failedStarts.delete(id);
+    }
     const read = result.value.pins ?? EMPTY_PINS;
     const pins = samePins(read, snapshot.pins) ? snapshot.pins : read;
     const readGroups = result.value.groups ?? EMPTY_GROUPS;
@@ -258,6 +269,9 @@ function patchStatus(botId: BotId, status: BotStatus): void {
   byId.set(botId, nextBot);
   const entry = queuedSends.get(botId);
   if (entry && shouldClearQueuedSend(entry, nextBot)) queuedSends.delete(botId);
+  if (failedStarts.has(botId) && (status.working === true || Boolean(status.sessionId) || shouldClearFailedStart(nextBot))) {
+    failedStarts.delete(botId);
+  }
   emit({ ...snapshot, byId, badges: countBadges(byId) });
 }
 
@@ -525,6 +539,7 @@ export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
   if (!api) throw new Error("This build can't change scouts yet.");
   if (write.part === "home" || write.part === "deleted" || (write.part === "bot" && Boolean(write.value.deletedAt))) {
     queuedSends.delete(write.botId);
+    failedStarts.delete(write.botId);
   }
   const held = snapshot.byId.get(write.botId) ?? null;
   if (held) {

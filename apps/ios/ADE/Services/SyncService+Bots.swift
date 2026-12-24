@@ -1220,7 +1220,7 @@ extension SyncService {
 
   /// Read-only or non-waking `bots.call` methods that must NEVER wake a resting
   /// DAEX Cloud scout computer (mirrors desktop `BOTS_CALL_NON_WAKING_METHODS`).
-  /// Intentional user actions (sending files, dismissing a pending card) are omitted so they wake.
+  /// Intentional user actions (Stop, sending files, dismissing a pending card) are omitted so they wake.
   private static let nonWakingBotCallMethods: Set<String> = [
     "getState", "getIdentity", "getMemory", "getSkill", "searchMemoryArchive",
     "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
@@ -1231,7 +1231,7 @@ extension SyncService {
     "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
     "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
     "chat.listProof", "chat.readProof",
-    "chat.interrupt", "chat.cancelStart",
+    "chat.cancelStart",
     "chat.heldStart", "chat.terminalResize",
     "chat.terminalDispose", "chat.warmupModel", "chat.prewarmDraft",
   ]
@@ -1245,12 +1245,13 @@ extension SyncService {
   /// - Its own computer, connected: runtime-scoped sync to that machine (the
   ///   focused one, or another machine's live link). Not connected: "<name>
   ///   is offline", never a call somewhere else.
-  /// - DAEX Cloud: a plain-text `chat.send` to a resting computer goes to the
-  ///   account's queue (it wakes the computer); read-only/non-waking methods
-  ///   never wake a resting computer unless `allowWake: true` is explicitly
+  /// - DAEX Cloud: a plain-text `chat.send` or `chat.steer` to a resting computer
+  ///   goes to the account's queue (it wakes the computer); read-only/non-waking
+  ///   methods never wake a resting computer unless `allowWake: true` is explicitly
   ///   passed; explicit writes wake it, wait for its link, then go there.
-  /// - A new cloud scout with no computer yet: only `chat.startScout`, which
-  ///   any live brain takes (it queues the message and starts the computer).
+  /// - A new cloud scout with no computer yet: `chat.startScout` and
+  ///   `chat.cancelStart`, which any live brain takes (it queues or cancels the
+  ///   message and starts the computer).
   func botsCall(
     _ bot: BotSummary,
     method: String,
@@ -1579,7 +1580,7 @@ extension SyncService {
 // MARK: - The store
 
 /// A new cloud scout's first message, held on this phone until its computer is up.
-struct HeldFirstMessage: Codable, Equatable {
+struct HeldFirstMessage: Codable, Equatable, Identifiable {
   var owner: String
   var botId: String
   var text: String
@@ -1587,6 +1588,8 @@ struct HeldFirstMessage: Codable, Equatable {
   var launchId: String? = nil
   var clientSendId: String? = nil
   var failureMessage: String? = nil
+
+  var id: String { nonEmptyTrimmed(clientSendId) ?? "\(botId)|\(heldAt)|\(text)" }
 }
 
 /// Normal cloud-chat progress phrases for a scout whose cloud computer is starting or waking.
@@ -1629,12 +1632,28 @@ final class BotsStore: ObservableObject {
   private var readTask: Task<Void, Never>?
   private var cacheSaveTask: Task<Void, Never>?
   private let client = BotRegistryClient()
+  /// When set (unit tests only), overrides the signed-in account id and keeps
+  /// held-message storage in memory without touching `UserDefaults`.
+  private let heldMessageOwnerOverride: String?
 
   init() {
+    heldMessageOwnerOverride = nil
     restoreCache()
     isMade = true
     // On the next turn, when the sync service exists too.
     Task { noteScoutChats() }
+  }
+
+  /// Isolated store for unit tests covering held-message ordering and limits.
+  init(testingOwner: String) {
+    heldMessageOwnerOverride = testingOwner
+    heldFirstMessages = []
+    sentFirstMessages = []
+    isMade = true
+  }
+
+  private var currentHeldOwner: String? {
+    heldMessageOwnerOverride ?? AccountService.shared.identity?.userId
   }
 
   /// Every list leaves out the scouts' own chats (`knownIdentitySessionIds`).
@@ -1647,6 +1666,24 @@ final class BotsStore: ObservableObject {
   func bot(_ id: String) -> BotSummary? {
     let own = registry.merged[id] ?? id
     return registry.bots.first { $0.id == own }
+  }
+
+  /// The scout that lives on the cloud computer named by `instanceId` or
+  /// `machineKey`, if any.
+  func cloudScout(instanceId: String?, machineKey: String?) -> BotSummary? {
+    let cleanInstance = nonEmptyTrimmed(instanceId)
+    let cleanKey = nonEmptyTrimmed(machineKey)?.lowercased()
+    guard cleanInstance != nil || cleanKey != nil else { return nil }
+    return registry.bots.first { bot in
+      guard case let .cloud(botInstance, _, botKey, _, _) = bot.home else { return false }
+      if let cleanInstance, let botInstance = nonEmptyTrimmed(botInstance), botInstance == cleanInstance {
+        return true
+      }
+      if let cleanKey, let botKey = nonEmptyTrimmed(botKey)?.lowercased(), botKey == cleanKey {
+        return true
+      }
+      return false
+    }
   }
 
   /// Short note when a person is about to remove a computer that hosts one or
@@ -2147,120 +2184,223 @@ final class BotsStore: ObservableObject {
     try? await write(BotRegistryWrite(part: .read, botId: bot.id, value: ["seq": seq]))
   }
 
-  /// Holds a new cloud scout's first message until its computer is up.
-  func holdFirstMessage(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) {
-    guard let owner = AccountService.shared.identity?.userId else { return }
-    let existing = heldFirstMessages.first { $0.botId == botId && $0.owner == owner }
-    let stableSendId = nonEmptyTrimmed(clientSendId)
-      ?? (existing?.text == text ? existing?.clientSendId : nil)
-      ?? UUID().uuidString.lowercased()
-    var next = heldFirstMessages.filter { $0.botId != botId }
-    next.append(HeldFirstMessage(
-      owner: owner,
-      botId: botId,
-      text: text,
-      heldAt: BotRegistry.nowISO(),
-      launchId: nonEmptyTrimmed(launchId) ?? existing?.launchId,
-      clientSendId: stableSendId,
-      failureMessage: nil
-    ))
+  /// Maximum queued first messages kept per scout while its cloud computer starts.
+  static let maxHeldFirstMessagesPerBot = 20
+
+  private static func matchesHeld(_ entry: HeldFirstMessage, botId: String, owner: String, messageId: String?) -> Bool {
+    guard entry.botId == botId, entry.owner == owner else { return false }
+    guard let target = nonEmptyTrimmed(messageId) else { return true }
+    return entry.id == target || nonEmptyTrimmed(entry.clientSendId) == target
+  }
+
+  private func persistHeld(_ held: [HeldFirstMessage], key: String = heldKey) {
+    guard heldMessageOwnerOverride == nil else { return }
+    Self.writeHeld(held, key: key)
+  }
+
+  /// Holds a new cloud scout's first (or follow-up) message until its computer is up.
+  /// Keeps up to `maxHeldFirstMessagesPerBot` messages in order per scout, deduplicating
+  /// by `clientSendId`. Returns `false` when signed out or already at the 20-message limit.
+  @discardableResult
+  func holdFirstMessage(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) -> Bool {
+    guard let owner = currentHeldOwner else { return false }
+    let stableSendId = nonEmptyTrimmed(clientSendId) ?? UUID().uuidString.lowercased()
+    var next = heldFirstMessages
+    if let index = next.firstIndex(where: { Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId) }) {
+      let existing = next[index]
+      next[index] = HeldFirstMessage(
+        owner: owner,
+        botId: botId,
+        text: text,
+        heldAt: BotRegistry.nowISO(),
+        launchId: nonEmptyTrimmed(launchId) ?? existing.launchId,
+        clientSendId: stableSendId,
+        failureMessage: nil
+      )
+    } else {
+      let currentCount = next.filter { $0.botId == botId && $0.owner == owner }.count
+        + sentFirstMessages.filter {
+          $0.botId == botId && $0.owner == owner && !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId)
+        }.count
+      guard currentCount < Self.maxHeldFirstMessagesPerBot else { return false }
+      let inheritedLaunchId = nonEmptyTrimmed(launchId)
+        ?? next.first(where: { $0.botId == botId && $0.owner == owner })?.launchId
+      next.append(HeldFirstMessage(
+        owner: owner,
+        botId: botId,
+        text: text,
+        heldAt: BotRegistry.nowISO(),
+        launchId: inheritedLaunchId,
+        clientSendId: stableSendId,
+        failureMessage: nil
+      ))
+    }
     heldFirstMessages = next
-    Self.writeHeld(next)
+    persistHeld(next)
+    // If this message moved from brain-sent to phone-held (e.g. retry after brain disconnect), drop the sent copy.
+    let cleanedSent = sentFirstMessages.filter { !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId) }
+    if cleanedSent != sentFirstMessages {
+      sentFirstMessages = cleanedSent
+      persistHeld(cleanedSent, key: Self.sentKey)
+    }
+    return true
+  }
+
+  /// All held first messages for this scout, oldest first.
+  func heldFirstMessages(for botId: String) -> [HeldFirstMessage] {
+    guard let owner = currentHeldOwner else { return [] }
+    return heldFirstMessages.filter { $0.botId == botId && $0.owner == owner }
   }
 
   func heldFirstMessage(for botId: String) -> HeldFirstMessage? {
-    guard let owner = AccountService.shared.identity?.userId else { return nil }
-    return heldFirstMessages.first { $0.botId == botId && $0.owner == owner }
+    heldFirstMessages(for: botId).first
   }
 
   func hasHeldFirstMessage(for botId: String) -> Bool {
-    heldFirstMessage(for: botId) != nil
+    !heldFirstMessages(for: botId).isEmpty
   }
 
-  /// Removes any held or brain-sent first message for this scout (called only
-  /// after the home accepted the send, or when the user cancels or dismisses).
-  func clearFirstMessage(for botId: String) {
-    guard let owner = AccountService.shared.identity?.userId else { return }
-    let nextHeld = heldFirstMessages.filter { !($0.botId == botId && $0.owner == owner) }
+  /// Removes one held/brain-sent first message (when `messageId` is set) or all
+  /// of them for this scout (called after the home accepts a send, or when the
+  /// user cancels or dismisses).
+  func clearFirstMessage(for botId: String, messageId: String? = nil) {
+    guard let owner = currentHeldOwner else { return }
+    let nextHeld = heldFirstMessages.filter { !Self.matchesHeld($0, botId: botId, owner: owner, messageId: messageId) }
     if nextHeld != heldFirstMessages {
       heldFirstMessages = nextHeld
-      Self.writeHeld(nextHeld)
+      persistHeld(nextHeld)
     }
-    let nextSent = sentFirstMessages.filter { !($0.botId == botId && $0.owner == owner) }
+    let nextSent = sentFirstMessages.filter { !Self.matchesHeld($0, botId: botId, owner: owner, messageId: messageId) }
     if nextSent != sentFirstMessages {
       sentFirstMessages = nextSent
-      Self.writeHeld(nextSent, key: Self.sentKey)
+      persistHeld(nextSent, key: Self.sentKey)
     }
   }
 
-  /// Notes a first message a connected brain took (display only: nothing here sends it).
-  func noteFirstMessageSent(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) {
-    guard let owner = AccountService.shared.identity?.userId else { return }
+  /// Notes a first (or follow-up) message a connected brain took (display only:
+  /// nothing here sends it). Keeps up to `maxHeldFirstMessagesPerBot` messages in order.
+  @discardableResult
+  func noteFirstMessageSent(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) -> Bool {
+    guard let owner = currentHeldOwner else { return false }
     let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
-    var next = sentFirstMessages.filter { entry in
-      entry.botId != botId && (Self.heldDate(entry.heldAt).map { $0 > dayAgo } ?? false)
+    var next = sentFirstMessages.filter { Self.heldDate($0.heldAt).map { $0 > dayAgo } ?? false }
+    let stableSendId = nonEmptyTrimmed(clientSendId) ?? UUID().uuidString.lowercased()
+    if let index = next.firstIndex(where: { Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId) }) {
+      let existing = next[index]
+      next[index] = HeldFirstMessage(
+        owner: owner,
+        botId: botId,
+        text: text,
+        heldAt: BotRegistry.nowISO(),
+        launchId: nonEmptyTrimmed(launchId) ?? existing.launchId,
+        clientSendId: stableSendId,
+        failureMessage: nil
+      )
+    } else {
+      let currentCount = next.filter { $0.botId == botId && $0.owner == owner }.count
+        + heldFirstMessages.filter {
+          $0.botId == botId && $0.owner == owner && !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId)
+        }.count
+      guard currentCount < Self.maxHeldFirstMessagesPerBot else { return false }
+      let inheritedLaunchId = nonEmptyTrimmed(launchId)
+        ?? next.first(where: { $0.botId == botId && $0.owner == owner })?.launchId
+      next.append(HeldFirstMessage(
+        owner: owner,
+        botId: botId,
+        text: text,
+        heldAt: BotRegistry.nowISO(),
+        launchId: inheritedLaunchId,
+        clientSendId: stableSendId,
+        failureMessage: nil
+      ))
     }
-    next.append(HeldFirstMessage(
-      owner: owner,
-      botId: botId,
-      text: text,
-      heldAt: BotRegistry.nowISO(),
-      launchId: nonEmptyTrimmed(launchId),
-      clientSendId: nonEmptyTrimmed(clientSendId),
-      failureMessage: nil
-    ))
     sentFirstMessages = next
-    Self.writeHeld(next, key: Self.sentKey)
+    persistHeld(next, key: Self.sentKey)
+    let cleanedHeld = heldFirstMessages.filter { !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId) }
+    if cleanedHeld != heldFirstMessages {
+      heldFirstMessages = cleanedHeld
+      persistHeld(cleanedHeld)
+    }
+    return true
   }
 
-  /// Updates the launch id stored on the scout's held or brain-sent first message.
+  /// Updates the launch id stored on every held or brain-sent first message for this scout.
   func updateFirstMessageLaunchId(_ launchId: String, for botId: String) {
-    guard let owner = AccountService.shared.identity?.userId, let clean = nonEmptyTrimmed(launchId) else { return }
-    if let index = heldFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
-      heldFirstMessages[index].launchId = clean
-      Self.writeHeld(heldFirstMessages)
+    guard let owner = currentHeldOwner, let clean = nonEmptyTrimmed(launchId) else { return }
+    var heldChanged = false
+    for index in heldFirstMessages.indices where heldFirstMessages[index].botId == botId && heldFirstMessages[index].owner == owner {
+      if heldFirstMessages[index].launchId != clean {
+        heldFirstMessages[index].launchId = clean
+        heldChanged = true
+      }
     }
-    if let index = sentFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
-      sentFirstMessages[index].launchId = clean
-      Self.writeHeld(sentFirstMessages, key: Self.sentKey)
+    if heldChanged { persistHeld(heldFirstMessages) }
+    var sentChanged = false
+    for index in sentFirstMessages.indices where sentFirstMessages[index].botId == botId && sentFirstMessages[index].owner == owner {
+      if sentFirstMessages[index].launchId != clean {
+        sentFirstMessages[index].launchId = clean
+        sentChanged = true
+      }
     }
+    if sentChanged { persistHeld(sentFirstMessages, key: Self.sentKey) }
   }
 
-  /// Records or clears the failure sentence on the scout's held or brain-sent first message.
-  func noteFirstMessageFailure(_ message: String?, for botId: String) {
-    guard let owner = AccountService.shared.identity?.userId else { return }
-    if let index = heldFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
-      heldFirstMessages[index].failureMessage = message
-      Self.writeHeld(heldFirstMessages)
+  /// Records or clears the failure sentence on one message (when `messageId` is set)
+  /// or all held/brain-sent first messages for this scout.
+  func noteFirstMessageFailure(_ message: String?, for botId: String, messageId: String? = nil) {
+    guard let owner = currentHeldOwner else { return }
+    var heldChanged = false
+    for index in heldFirstMessages.indices where Self.matchesHeld(heldFirstMessages[index], botId: botId, owner: owner, messageId: messageId) {
+      if heldFirstMessages[index].failureMessage != message {
+        heldFirstMessages[index].failureMessage = message
+        heldChanged = true
+      }
     }
-    if let index = sentFirstMessages.firstIndex(where: { $0.botId == botId && $0.owner == owner }) {
-      sentFirstMessages[index].failureMessage = message
-      Self.writeHeld(sentFirstMessages, key: Self.sentKey)
+    if heldChanged { persistHeld(heldFirstMessages) }
+    var sentChanged = false
+    for index in sentFirstMessages.indices where Self.matchesHeld(sentFirstMessages[index], botId: botId, owner: owner, messageId: messageId) {
+      if sentFirstMessages[index].failureMessage != message {
+        sentFirstMessages[index].failureMessage = message
+        sentChanged = true
+      }
     }
+    if sentChanged { persistHeld(sentFirstMessages, key: Self.sentKey) }
   }
 
-  /// The pending first message for a new or relaunching cloud scout: held on
-  /// this phone, or taken by a connected brain (until the scout's chat exists).
-  func pendingFirstMessage(for botId: String) -> HeldFirstMessage? {
-    guard let owner = AccountService.shared.identity?.userId else { return nil }
-    if let held = heldFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }) { return held }
-    guard let sent = sentFirstMessages.first(where: { $0.botId == botId && $0.owner == owner }),
-          let at = Self.heldDate(sent.heldAt), at > Date().addingTimeInterval(-24 * 60 * 60) else { return nil }
-    if let bot = bot(botId) {
+  /// All pending first messages for a new or relaunching cloud scout, oldest first:
+  /// held on this phone, or taken by a connected brain (until the scout's chat exists).
+  func pendingFirstMessages(for botId: String) -> [HeldFirstMessage] {
+    guard let owner = currentHeldOwner else { return [] }
+    let held = heldFirstMessages.filter { $0.botId == botId && $0.owner == owner }
+    let chatExists: Bool = {
+      guard let bot = bot(botId) else { return false }
       let hasAssignedComputer: Bool = {
         guard case let .cloud(instanceId, deviceId, machineKey, _, _) = bot.home else { return true }
         return nonEmptyTrimmed(instanceId) != nil || nonEmptyTrimmed(deviceId) != nil || nonEmptyTrimmed(machineKey) != nil
       }()
-      if hasAssignedComputer && (nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0) {
-        return nil
+      return hasAssignedComputer && (nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0)
+    }()
+    let sent: [HeldFirstMessage]
+    if chatExists {
+      sent = []
+    } else {
+      let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
+      sent = sentFirstMessages.filter { entry in
+        entry.botId == botId
+          && entry.owner == owner
+          && (Self.heldDate(entry.heldAt).map { $0 > dayAgo } ?? false)
       }
     }
-    return sent
+    if sent.isEmpty { return held }
+    if held.isEmpty { return sent }
+    let heldIds = Set(held.map(\.id))
+    let combined = held + sent.filter { !heldIds.contains($0.id) }
+    return combined.sorted { $0.heldAt < $1.heldAt }
   }
 
-  /// Text of the pending first message for a new or relaunching cloud scout.
-  func firstMessageOnItsWay(for botId: String) -> String? {
-    pendingFirstMessage(for: botId)?.text
+  /// The first pending message for a new or relaunching cloud scout, if any.
+  func pendingFirstMessage(for botId: String) -> HeldFirstMessage? {
+    pendingFirstMessages(for: botId).first
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.

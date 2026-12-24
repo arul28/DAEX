@@ -22,6 +22,7 @@
  */
 
 import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../shared/adeCloud/chatQueue";
 import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -171,9 +172,6 @@ export function readBotsCallRequest(raw: unknown): BotsCallRequest {
   return { botId, method: method as BotsCallRequest["method"], ...(args !== undefined ? { args } : {}) };
 }
 
-/** An id the account's queue takes for a message (`sendThroughAdeCloudQueue` checks the same). */
-const QUEUE_MESSAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
-
 /** A `chat.send` the account queue can carry: the scout's chat and plain text, nothing else. */
 function queueableSend(req: BotsCallRequest): { chatId: string; text: string; messageId: string | null } | null {
   if (req.method !== "chat.send") return null;
@@ -184,7 +182,7 @@ function queueableSend(req: BotsCallRequest): { chatId: string; text: string; me
   // Attachments, a model change or any other option needs the computer itself.
   if (Object.values(rest).some((value) => value !== undefined && value !== null)) return null;
   // The send's own id: the window's bubble and the queue's row are one message, and a retry never sends it twice.
-  const messageId = typeof clientSendId === "string" && QUEUE_MESSAGE_ID.test(clientSendId) ? clientSendId : null;
+  const messageId = typeof clientSendId === "string" && CLOUD_QUEUE_MESSAGE_ID_PATTERN.test(clientSendId) ? clientSendId : null;
   return { chatId: sessionId.trim(), text, messageId };
 }
 

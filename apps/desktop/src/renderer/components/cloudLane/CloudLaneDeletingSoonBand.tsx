@@ -3,7 +3,7 @@ import { Clock } from "@phosphor-icons/react";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { Banner } from "../ui/notice";
-import { keepLaneComputer } from "./CloudLaneHeaderButton";
+import { keepCloudComputer } from "./CloudLaneHeaderButton";
 import { CloudIdleHeldBanner, heldIdleEntry } from "./cloudIdleHeld";
 import { cloudQueueSizeLabel } from "./cloudLanesWithoutComputer";
 import { BRAND } from "../../../shared/brand";
@@ -60,7 +60,10 @@ export function CloudLaneDeletingSoonBand({ laneId, scout = null, style }: {
   const keep = () => {
     if (keeping) return;
     setKeeping(true);
-    void keepLaneComputer(computer.instanceId, computer.name).finally(() => setKeeping(false));
+    const otherWay = scout
+      ? `Send ${scout.name} a message to keep it.`
+      : "Send a message in the lane to keep it.";
+    void keepCloudComputer(computer.instanceId, `${computer.name}'s computer`, otherWay).finally(() => setKeeping(false));
   };
   const now = Date.now();
   const held = heldIdleEntry(due);

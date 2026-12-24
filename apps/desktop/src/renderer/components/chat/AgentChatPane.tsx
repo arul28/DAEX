@@ -13701,7 +13701,7 @@ function AgentChatPaneContent({
     visible: isTileVisible,
     // A scout has no pin, so no mark: its scope says whether it is connected.
     connectionMark: chatConnectionMark || (chatComputerConnected ? "scope" : ""),
-    onThisComputer: chatRuntimePin?.kind !== "remote",
+    onThisComputer: chatScope?.kind === "bot" ? chatScope.home?.kind === "local" : chatRuntimePin?.kind !== "remote",
     queued: cloudQueuedBubbles.open,
     sent: [...outgoing.sent, ...answeredSend],
     turnActive,
@@ -25774,13 +25774,13 @@ function AgentChatPaneContent({
     && !turnActive
     && !chatComputerGone
     && renderedSessionId === selectedSessionId
-    && (changeCutTurn || chatComputerChange.late || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
+    && (changeCutTurn || chatComputerChange.late || (!chatComputerConnected && chatLaneJob?.phase !== "running"))
     ? chatComputerChange
     : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
     const cutShortStrip = shownComputerChange
-      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={Boolean(chatConnectionMark)} />
+      ? <CloudComputerChangeStrip key="computer-change" change={shownComputerChange} turnCut={changeCutTurn} connected={chatComputerConnected} />
       : cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
@@ -25876,6 +25876,7 @@ function AgentChatPaneContent({
     adeCloudSignInNeed,
     changeCutTurn,
     changeSwitchBack,
+    chatComputerConnected,
     chatScope,
     cloudTurnCutShort,
     composerCloudInstanceId,
@@ -29259,7 +29260,18 @@ function AgentChatPaneContent({
   );
   return (
     <AgentChatApiProvider scope={chatScope}>
-    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting} computerGone={chatComputerGone} runtimeAlive={selectedSession?.runtimeAlive} home={chatScope?.kind === "bot" ? chatScope.home ?? null : undefined}>
+    <ChatRuntimeScopeProvider
+      pin={chatRuntimePin}
+      binding={chatEffectiveBinding}
+      laneId={chatScopeLaneId}
+      sessionId={renderedSessionId}
+      machineRests={chatComputerResting}
+      computerGone={chatComputerGone}
+      runtimeAlive={selectedSession?.runtimeAlive}
+      home={chatScope?.kind === "bot" ? chatScope.home ?? null : undefined}
+      cloudMachine={chatScope?.kind === "bot" ? chatScope.cloudMachine ?? null : undefined}
+      scoutRests={chatScope?.kind === "bot" ? scopeComputerResting : undefined}
+    >
     <ChatMachineWakeProvider>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>

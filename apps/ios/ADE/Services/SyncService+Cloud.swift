@@ -880,7 +880,7 @@ extension SyncService {
         ?? remoteChatMachineKey(sessionId: chatSessionId)
       // A scout with a project's CTO seat keeps its chat in that project; any other has no project,
       // so its home takes the answer as one of the scout's own commands.
-      let ownScope = seatProjectId == "daex-bots-scope"
+      let ownScope = seatProjectId == Self.botsScopeProjectId
       let projectId = ownScope ? "" : seatProjectId
       let targetProjectId: String?
       if let homeFleetKey, homeFleetKey != focusedMachineKey {
@@ -1461,7 +1461,11 @@ extension SyncService {
 
   private func readCloudServer(force: Bool) async {
     guard let client = await cloudServerClient(),
-          let owner = AccountService.shared.currentPairingAuthorization else { return }
+          let owner = AccountService.shared.currentPairingAuthorization else {
+      // Signed out there is nothing to read; signed in, the list was not read.
+      if AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
+      return
+    }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
     let instancesReadStartedAt = Date()

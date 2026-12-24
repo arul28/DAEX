@@ -8,7 +8,7 @@
       "no-splinter-test-file": 1
     },
     "apps/account-directory/test/cloudAccount.test.ts": {
-      "no-kitchen-sink-test": 33
+      "no-kitchen-sink-test": 32
     },
     "apps/account-directory/test/directory.test.ts": {
       "no-kitchen-sink-test": 1

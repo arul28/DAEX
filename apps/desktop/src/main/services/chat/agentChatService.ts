@@ -747,11 +747,10 @@ import {
   mcpRegistryLaunchNotices,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
-  waitForComposioAppsWarm,
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
 import { mcpShimLaunch } from "./mcpStdioShim";
-import { hasActiveComposioApps } from "../composio/composioAppsCache";
+import { hasActiveComposioApps, waitForComposioAppsWarm } from "../composio/composioAppsCache";
 import { readLocalMachineKey } from "../mcp/mcpRegistryCache";
 import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatContextPreview, type AdeChatMainText } from "./adeChatContextPreview";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";

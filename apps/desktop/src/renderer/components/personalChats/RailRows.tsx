@@ -41,9 +41,9 @@ type BotRowLine = { text: string; tone: "warn" | "live" | "muted" | "plain" };
 function botRowLine(bot: BotSummary, home: { label: string; offline: boolean; awake: boolean }, queued: boolean, startFailed: boolean): BotRowLine {
   if (bot.status?.needsYou) return { text: "Needs you", tone: "warn" };
   if (home.offline) return { text: home.awake ? "Not connected" : "Machine offline", tone: "muted" };
+  if (bot.status?.working) return { text: botActivityLine(bot.status) ?? "Working", tone: "live" };
   if (startFailed) return { text: "Didn't start", tone: "warn" };
   if (queued) return { text: bot.home?.kind === "cloud" && !bot.home.machineKey ? "Starting" : "Waking", tone: "live" };
-  if (bot.status?.working) return { text: botActivityLine(bot.status) ?? "Working", tone: "live" };
   return { text: home.label, tone: "plain" };
 }
 

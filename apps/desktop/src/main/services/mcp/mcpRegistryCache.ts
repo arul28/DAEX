@@ -97,7 +97,12 @@ export function readCachedMcpRegistry(adeHome: string, projectRoot: string | nul
 
 /**
  * The project side of a scout's MCP servers, from its account note: the scouts
- * space has no checkout to read it from. No project: "Personal chats & Scouts".
+ * space has no checkout to read it from. No project (or a local-only note with
+ * no proved repository key): "Personal chats & Scouts", still honoring any
+ * project off-list found under the note's addresses. Unproved `addresses` narrow
+ * access via off-lists only and never enter `projectKeys`. Who may write a
+ * scout's project note is intentionally not restricted because a scout may
+ * already work across other projects of its person.
  */
 export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
   isPersonalChat: boolean;
@@ -117,10 +122,9 @@ export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
     : [];
   const own = origin ? accountRepoScopeKey(origin) : null;
   const keys = own ? repositoryKeysOnThisComputer(own, cache?.accountUserId ?? null) : null;
-  const projectKeys = [...new Set([
-    ...(keys ? keys.read : own ? [own] : []),
-    ...addresses,
-  ].map((k) => k.trim().toLowerCase()).filter(Boolean))];
+  const projectKeys = [...new Set(
+    (keys ? keys.read : own ? [own] : []).map((k) => k.trim().toLowerCase()).filter(Boolean),
+  )];
   const offScopes = [...new Set([...(keys?.read ?? []), ...(keys?.unproven ?? []), ...(own ? [own] : []), ...addresses])];
   let projectOff: string[] = [];
   if (rows) {
@@ -131,6 +135,9 @@ export function readScoutProjectScope(adeHome: string, scoutBotId: BotId): {
         break;
       }
     }
+  }
+  if (projectKeys.length === 0) {
+    return { isPersonalChat: true, projectKeys: [], projectOff };
   }
   return { isPersonalChat: false, projectKeys, projectOff };
 }

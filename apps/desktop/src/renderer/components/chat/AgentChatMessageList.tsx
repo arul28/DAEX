@@ -159,7 +159,7 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { useChatPaneScope } from "./agentChatApi";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
 import { confirmRootFullAccess } from "./rootFullAccessPrompt";
@@ -411,7 +411,7 @@ import { useChatComposerOverlayInset } from "./chatComposerOverlayInset";
 import { ChatJumpToLatestPill } from "./ChatJumpToLatestPill";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
-import { withChatPin } from "./chatMachinePin";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { CtoFreshContextDivider, CtoToolChips } from "./cto/CtoToolChips";
 import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards } from "../bots/ScoutHandoffCard";
 import { CtoSentBadge, RemoteMachineName, useChatSender } from "../bots/ChatSender";
@@ -523,9 +523,9 @@ function ResetCreditNoticeRow({
   const [outcome, setOutcome] = useState<string | null>(null);
   // The credit belongs to the account on the chat's machine, which is not
   // always the machine the tab is bound to.
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const consume = window.ade?.usage?.consumeResetCredit;
-  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome;
+  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome && (scoutRests === undefined || pin != null);
   const spend = useLatestCallback(async () => {
     if (!accountId) return;
     const call = window.ade?.usage?.consumeResetCredit;
@@ -611,10 +611,10 @@ function RootFullAccessNoticeRow({
   icon: React.ReactNode;
   chipLabel: string;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const [allowed, setAllowed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed;
+  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed && (scoutRests === undefined || pin != null);
   const allow = useLatestCallback(async () => {
     setBusy(true);
     try {
@@ -663,17 +663,19 @@ function SubagentAnswerUnsentNoticeRow({
   alreadySent: boolean;
   sessionId: string | null | undefined;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { pin, homePin } = useChatRuntimeScope();
+  const api = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [sendState, setState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const state = alreadySent ? "sent" : sendState;
   const send = useLatestCallback(async () => {
-    const call = window.ade?.agentChat?.send;
+    const call = api?.send;
     if (!sessionId || !answerText || !isAdeAvailable(call)) return;
     setState("sending");
     try {
       const clientSendId = newClientSendId();
-      await withChatPin(pin, (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
-      noteCloudAdsSentInChat(pin, sessionId, clientSendId);
+      await withChatPin(chatApiPin(pin, bound), (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
+      noteCloudAdsSentInChat(homePin, sessionId, clientSendId);
       setState("sent");
     } catch {
       setState("failed");

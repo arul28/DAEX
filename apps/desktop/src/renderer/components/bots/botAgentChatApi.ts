@@ -40,6 +40,7 @@ import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, 
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountScope, onAccountScope } from "../../state/accountScopedStorage";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { parseCtoCopyTailEnvelopes } from "../../../shared/ctoTailParser";
 import type { AutomationWebhookListEntry, PersonalChatStreamEventsResult } from "../../../shared/types";
@@ -366,20 +367,64 @@ type WebPendingStartEntry = { text: string; at: string; clientSendId: string; pa
 const webPendingStarts = new Map<BotId, WebPendingStartEntry[]>();
 const WEB_PENDING_STORAGE_KEY = "daex.webPendingBotStarts.v1";
 const WEB_PENDING_MAX_AGE_MS = 60 * 60_000;
+const WEB_PENDING_MAX_PER_BOT = 20;
+
+let webPendingHydrated = false;
+let webPendingPersistDeferred = false;
+let webPendingAccountWatchAttached = false;
+
+function ensureWebPendingAccountWatch(): void {
+  if (webPendingAccountWatchAttached || !isWebClientMode()) return;
+  webPendingAccountWatchAttached = true;
+  onAccountScope((next) => {
+    if (typeof next !== "string") {
+      webPendingHydrated = false;
+      webPendingPersistDeferred = false;
+      if (next === null && typeof window !== "undefined") {
+        try { window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY); } catch { /* ignore */ }
+      }
+      return;
+    }
+    const shouldPersist = webPendingPersistDeferred;
+    webPendingPersistDeferred = false;
+    if (!webPendingHydrated) {
+      hydrateWebPendingStarts();
+      for (const botId of [...webPendingStarts.keys()]) {
+        void flushWebPendingStartsFor(botId);
+      }
+    }
+    if (shouldPersist) {
+      persistWebPendingStarts();
+    }
+  });
+}
 
 function persistWebPendingStarts(): void {
   if (!isWebClientMode() || typeof window === "undefined") return;
   try {
     if (webPendingStarts.size === 0) {
+      webPendingPersistDeferred = false;
       window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY);
       return;
     }
-    const payload: Record<string, Array<{ text: string; at: string; clientSendId: string; paneSessionId: string }>> = {};
+    const userId = accountScope();
+    if (userId === undefined) {
+      webPendingPersistDeferred = true;
+      ensureWebPendingAccountWatch();
+      return;
+    }
+    if (userId === null) {
+      webPendingPersistDeferred = false;
+      window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY);
+      return;
+    }
+    webPendingPersistDeferred = false;
+    const bots: Record<string, Array<{ text: string; at: string; clientSendId: string; paneSessionId: string }>> = {};
     for (const [botId, entries] of webPendingStarts.entries()) {
       if (!entries.length) continue;
-      payload[botId] = entries.map(({ text, at, clientSendId, paneSessionId }) => ({ text, at, clientSendId, paneSessionId }));
+      bots[botId] = entries.slice(0, WEB_PENDING_MAX_PER_BOT).map(({ text, at, clientSendId, paneSessionId }) => ({ text, at, clientSendId, paneSessionId }));
     }
-    window.sessionStorage.setItem(WEB_PENDING_STORAGE_KEY, JSON.stringify(payload));
+    window.sessionStorage.setItem(WEB_PENDING_STORAGE_KEY, JSON.stringify({ v: 2, userId, bots }));
   } catch {
     // Private browsing or quota full: keep in-memory map cleanly.
   }
@@ -387,17 +432,31 @@ function persistWebPendingStarts(): void {
 
 function hydrateWebPendingStarts(): void {
   if (!isWebClientMode() || typeof window === "undefined") return;
+  ensureWebPendingAccountWatch();
+  const userId = accountScope();
+  if (userId === undefined) return;
+  webPendingHydrated = true;
   try {
     const raw = window.sessionStorage.getItem(WEB_PENDING_STORAGE_KEY);
     if (!raw) return;
+    if (userId === null) {
+      window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY);
+      return;
+    }
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return;
+    if (!parsed || typeof parsed !== "object" || parsed.v !== 2 || parsed.userId !== userId || !parsed.bots || typeof parsed.bots !== "object") {
+      window.sessionStorage.removeItem(WEB_PENDING_STORAGE_KEY);
+      return;
+    }
     const cutoff = Date.now() - WEB_PENDING_MAX_AGE_MS;
     let hydratedAny = false;
-    for (const [botId, value] of Object.entries(parsed)) {
+    for (const [botId, value] of Object.entries(parsed.bots as Record<string, unknown>)) {
       if (!Array.isArray(value)) continue;
-      const entries: WebPendingStartEntry[] = [];
+      const existing = webPendingStarts.get(botId as BotId) ?? [];
+      const seenIds = new Set(existing.map((entry) => entry.clientSendId));
+      const restored: WebPendingStartEntry[] = [];
       for (const item of value) {
+        if (restored.length + existing.length >= WEB_PENDING_MAX_PER_BOT) break;
         if (!item || typeof item !== "object") continue;
         const rec = item as Record<string, unknown>;
         const text = typeof rec.text === "string" ? rec.text : "";
@@ -405,9 +464,11 @@ function hydrateWebPendingStarts(): void {
         const clientSendId = typeof rec.clientSendId === "string" ? rec.clientSendId : "";
         const paneSessionId = typeof rec.paneSessionId === "string" ? rec.paneSessionId : `bot-resting:${botId}`;
         const parsedAt = Date.parse(at);
-        if (!text || !clientSendId || !Number.isFinite(parsedAt) || parsedAt < cutoff) continue;
-        entries.push({ text, at, clientSendId, paneSessionId, envelope: heldEnvelope(paneSessionId, text, at, clientSendId) });
+        if (!text || !clientSendId || seenIds.has(clientSendId) || !Number.isFinite(parsedAt) || parsedAt < cutoff) continue;
+        seenIds.add(clientSendId);
+        restored.push({ text, at, clientSendId, paneSessionId, envelope: heldEnvelope(paneSessionId, text, at, clientSendId) });
       }
+      const entries = [...restored, ...existing];
       if (entries.length) {
         webPendingStarts.set(botId as BotId, entries);
         noteBotSendQueued(botId as BotId);
@@ -451,10 +512,8 @@ export function subscribeBotActiveLaunch(listener: (botId: BotId, cleared: boole
   return () => { launchListeners.delete(listener); };
 }
 
-let webPendingHydrated = false;
 function ensureWebPendingHydrated(): void {
   if (webPendingHydrated) return;
-  webPendingHydrated = true;
   hydrateWebPendingStarts();
 }
 
@@ -504,6 +563,63 @@ const webFlushingBots = new Set<BotId>();
 /** Count of in-flight web `botLaunchStart` sends per scout, so a history read meanwhile never says that nothing waits. */
 const inFlightWebLaunchSends = new Map<BotId, number>();
 
+function clearDeadCloudHome(botId: BotId): Promise<void> {
+  return writeBotPart({
+    part: "home",
+    botId,
+    value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, chosenAt: new Date().toISOString() },
+  });
+}
+
+/**
+ * Hosted web client (no local computer): starts the scout's DAEX Cloud
+ * computer through the account server. False: cancelled meanwhile.
+ */
+async function startWebLaunchFor(botId: BotId, messageId: string): Promise<boolean> {
+  const accountCall = window.ade?.adeCloud?.accountCall;
+  if (!accountCall) throw new Error(`This window can't start ${BRAND.CLOUD_NAME} computers yet.`);
+  const bot = botsSnapshot().byId.get(botId);
+  const failure = `Couldn't start ${bot?.name || `this ${BRAND.BOT_NOUN}`}'s ${BRAND.CLOUD_NAME} computer.`;
+  const startOne = async (launchId: string) => await accountCall({
+    call: "botLaunchStart",
+    launchId,
+    botId,
+    name: bot?.name || BRAND.BOT_NOUN,
+    projectOrigin: bot?.project?.origin ?? null,
+    messageId,
+  });
+  const cachedLaunchId = getBotActiveLaunchId(botId);
+  let launchId = cachedLaunchId ?? makeLaunchId();
+  const cancelGen = botLaunchCancelGeneration.get(botId) ?? 0;
+  const cancelled = () => (botLaunchCancelGeneration.get(botId) ?? 0) !== cancelGen;
+  // Published BEFORE the call (which blocks while the computer is made), so
+  // the chat's line follows its stages at once.
+  noteBotActiveLaunchId(botId, launchId);
+  inFlightWebLaunchSends.set(botId, (inFlightWebLaunchSends.get(botId) ?? 0) + 1);
+  try {
+    let answer = await startOne(launchId);
+    if (cancelled()) return false;
+    // A cached launch that already ended: a fresh one, never its old record.
+    if (answer.ok && cachedLaunchId && (answer.result.state === "failed" || answer.result.state === "cancelled")) {
+      launchId = makeLaunchId();
+      noteBotActiveLaunchId(botId, launchId);
+      answer = await startOne(launchId);
+      if (cancelled()) return false;
+    }
+    if (!answer.ok) throw new Error(answer.message || failure);
+    if (answer.result.state === "failed" || answer.result.state === "cancelled") throw new Error(answer.result.error || failure);
+    noteBotActiveLaunchId(botId, answer.result.launchId || launchId);
+    return true;
+  } catch (error) {
+    if (getBotActiveLaunchId(botId) === launchId) noteBotActiveLaunchId(botId, null);
+    throw error;
+  } finally {
+    const left = (inFlightWebLaunchSends.get(botId) ?? 1) - 1;
+    if (left > 0) inFlightWebLaunchSends.set(botId, left);
+    else inFlightWebLaunchSends.delete(botId);
+  }
+}
+
 async function flushWebPendingStartsFor(botId: BotId): Promise<void> {
   ensureWebPendingHydrated();
   if (webFlushingBots.has(botId)) return;
@@ -531,11 +647,31 @@ async function flushWebPendingStartsFor(botId: BotId): Promise<void> {
       const sessionId = bot.status?.sessionId ?? null;
       if (!machineKey || !sessionId) break;
       try {
-        await window.ade.bots.call(
+        const result = await window.ade.bots.call<unknown>(
           { botId, method: "chat.send", args: { sessionId, text: next.text, clientSendId: next.clientSendId } },
           // Named as a cloud home, so the account's queue takes it while the computer is not connected here.
           { machineId: machineKey, cloudInstanceId: home?.instanceId ?? null },
         );
+        if (isBotComputerGoneSend(result)) {
+          await clearDeadCloudHome(botId);
+          noteBotSendQueued(botId);
+          try {
+            await startWebLaunchFor(botId, next.clientSendId);
+          } catch (launchError) {
+            forgetBotSendQueued(botId);
+            console.warn("[bots] relaunching deleted cloud computer failed", { botId, error: launchError });
+          }
+          break;
+        }
+        assertSendTaken(result);
+        if (isBotQueuedSend(result)) {
+          noteBotSendQueued(botId);
+          noteAdeCloudQueuedSend(
+            { machineKey, chatId: sessionId },
+            { state: "sent", messageId: result.messageId, wake: result.wake },
+            { text: next.text, provider: null, modelId: null },
+          );
+        }
         const remaining = (webPendingStarts.get(botId) ?? []).filter((entry) => entry.clientSendId !== next.clientSendId);
         if (remaining.length) webPendingStarts.set(botId, remaining);
         else webPendingStarts.delete(botId);
@@ -562,14 +698,22 @@ function ensureWebPendingFlushListener(): void {
 
 // The person's words: a sign-out or another account drops them.
 registerAccountOwnedCache("botShownHeldStarts", () => {
-  for (const botId of [...activeBotLaunches.keys(), ...webPendingStarts.keys(), ...shownHeldStarts.keys()]) {
+  const clearedLaunchIds = [...activeBotLaunches.keys()];
+  for (const botId of [...clearedLaunchIds, ...webPendingStarts.keys(), ...shownHeldStarts.keys()]) {
     botLaunchCancelGeneration.set(botId, (botLaunchCancelGeneration.get(botId) ?? 0) + 1);
   }
   shownHeldStarts.clear();
   webPendingStarts.clear();
   inFlightWebLaunchSends.clear();
+  webPendingHydrated = false;
+  webPendingPersistDeferred = false;
   persistWebPendingStarts();
   activeBotLaunches.clear();
+  for (const botId of clearedLaunchIds) {
+    for (const listener of [...launchListeners]) {
+      try { listener(botId, true); } catch { /* ignore */ }
+    }
+  }
 });
 /** While a scout's home rests, its open pages hear what this window does with its kept messages (no computer sends events). */
 const restingListeners = new Map<BotId, Set<(event: AgentChatEventEnvelope) => void>>();
@@ -833,15 +977,50 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
    * waits nowhere had its turn before this page connected (no event says so
    * here), so the wait ends; a turn that starts later ends it on the page.
    */
+  let settleGeneration = 0;
+  let activeSettleGen: number | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let settleWake: (() => void) | null = null;
+  let liveEventListeners = 0;
+  const stopSettleQueued = () => {
+    settleGeneration += 1;
+    activeSettleGen = null;
+    if (settleTimer != null) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    const wake = settleWake;
+    settleWake = null;
+    wake?.();
+  };
   const settleQueuedOnLive = async (sessionId: string): Promise<void> => {
-    for (let read = 0; read < HELD_HAND_ON_READS && isBotSendQueued(botId); read += 1) {
-      if (read > 0) await new Promise((resolve) => setTimeout(resolve, HELD_HAND_ON_GAP_MS));
-      const { envelopes, waiting } = await readHeld(sessionId, true);
-      if (waiting) return;
-      if (!stillWaits(envelopes, waiting)) {
-        forgetBotSendQueued(botId);
-        return;
+    if (activeSettleGen !== null || home.resting || !isBotSendQueued(botId)) return;
+    const gen = ++settleGeneration;
+    activeSettleGen = gen;
+    try {
+      for (let read = 0; read < HELD_HAND_ON_READS; read += 1) {
+        if (gen !== settleGeneration || home.resting || sessionId !== paneSessionId || !isBotSendQueued(botId)) return;
+        if (read > 0) {
+          await new Promise<void>((resolve) => {
+            settleWake = resolve;
+            settleTimer = setTimeout(() => {
+              settleTimer = null;
+              settleWake = null;
+              resolve();
+            }, HELD_HAND_ON_GAP_MS);
+          });
+          if (gen !== settleGeneration || home.resting || sessionId !== paneSessionId || !isBotSendQueued(botId)) return;
+        }
+        const { envelopes, waiting } = await readHeld(sessionId, true);
+        if (gen !== settleGeneration || home.resting || sessionId !== paneSessionId) return;
+        if (waiting) return;
+        if (!stillWaits(envelopes, waiting)) {
+          forgetBotSendQueued(botId);
+          return;
+        }
       }
+    } finally {
+      if (activeSettleGen === gen) activeSettleGen = null;
     }
   };
 
@@ -849,54 +1028,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     (Array.isArray(args.attachments) && args.attachments.length > 0)
     || (Array.isArray(args.contextAttachments) && args.contextAttachments.length > 0);
 
-  /**
-   * Hosted web client (no local computer): starts the scout's DAEX Cloud
-   * computer through the account server. False: cancelled meanwhile.
-   */
-  const startWebLaunch = async (messageId: string): Promise<boolean> => {
-    const accountCall = window.ade?.adeCloud?.accountCall;
-    if (!accountCall) throw new Error(`This window can't start ${BRAND.CLOUD_NAME} computers yet.`);
-    const bot = botsSnapshot().byId.get(botId);
-    const failure = `Couldn't start ${bot?.name || `this ${BRAND.BOT_NOUN}`}'s ${BRAND.CLOUD_NAME} computer.`;
-    const startOne = async (launchId: string) => await accountCall({
-      call: "botLaunchStart",
-      launchId,
-      botId,
-      name: bot?.name || BRAND.BOT_NOUN,
-      projectOrigin: bot?.project?.origin ?? null,
-      messageId,
-    });
-    const cachedLaunchId = getBotActiveLaunchId(botId);
-    let launchId = cachedLaunchId ?? makeLaunchId();
-    const cancelGen = botLaunchCancelGeneration.get(botId) ?? 0;
-    const cancelled = () => (botLaunchCancelGeneration.get(botId) ?? 0) !== cancelGen;
-    // Published BEFORE the call (which blocks while the computer is made), so
-    // the chat's line follows its stages at once.
-    noteBotActiveLaunchId(botId, launchId);
-    inFlightWebLaunchSends.set(botId, (inFlightWebLaunchSends.get(botId) ?? 0) + 1);
-    try {
-      let answer = await startOne(launchId);
-      if (cancelled()) return false;
-      // A cached launch that already ended: a fresh one, never its old record.
-      if (answer.ok && cachedLaunchId && (answer.result.state === "failed" || answer.result.state === "cancelled")) {
-        launchId = makeLaunchId();
-        noteBotActiveLaunchId(botId, launchId);
-        answer = await startOne(launchId);
-        if (cancelled()) return false;
-      }
-      if (!answer.ok) throw new Error(answer.message || failure);
-      if (answer.result.state === "failed" || answer.result.state === "cancelled") throw new Error(answer.result.error || failure);
-      noteBotActiveLaunchId(botId, answer.result.launchId || launchId);
-      return true;
-    } catch (error) {
-      if (getBotActiveLaunchId(botId) === launchId) noteBotActiveLaunchId(botId, null);
-      throw error;
-    } finally {
-      const left = (inFlightWebLaunchSends.get(botId) ?? 1) - 1;
-      if (left > 0) inFlightWebLaunchSends.set(botId, left);
-      else inFlightWebLaunchSends.delete(botId);
-    }
-  };
+  const startWebLaunch = (messageId: string): Promise<boolean> => startWebLaunchFor(botId, messageId);
 
   /** This computer's brain keeps the words and starts the scout's computer; the same id is the same message. */
   const startOnBrain = async (text: string, clientSendId: string): Promise<void> => {
@@ -925,6 +1057,12 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
    */
   const sendFirst = async (args: Record<string, unknown>): Promise<void> => {
     if (hasFiles(args)) throw new Error(`Send the words first; files can go once its ${BRAND.CLOUD_NAME} computer is up.`);
+    if (isWebClientMode()) {
+      ensureWebPendingHydrated();
+      if ((webPendingStarts.get(botId)?.length ?? 0) >= WEB_PENDING_MAX_PER_BOT) {
+        throw new Error(`Too many messages are already waiting for this ${BRAND.BOT_NOUN} to start. Cancel one or wait for its ${BRAND.CLOUD_NAME} computer to come up.`);
+      }
+    }
     const sessionId = typeof args.sessionId === "string" ? args.sessionId : "";
     if (sessionId) paneSessionId = sessionId;
     // It waits from the moment it goes: the answer waits on the account's
@@ -990,7 +1128,15 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       heldNow.clear();
       forgetBotSendQueued(botId);
       // Nothing waits for the computer any more. One that is up already just goes to sleep.
-      if (launchId) await window.ade?.adeCloud?.accountCall?.({ call: "cancelLaunch", launchId }).catch(() => null);
+      if (launchId && window.ade?.adeCloud?.accountCall) {
+        const cancelAnswer = await window.ade.adeCloud.accountCall({ call: "cancelLaunch", launchId }).catch((error: unknown) => {
+          console.warn("[bots] cancelling cloud launch failed", { botId, launchId, error });
+          return null;
+        });
+        if (cancelAnswer && !cancelAnswer.ok) {
+          console.warn("[bots] cancelling cloud launch refused", { botId, launchId, status: cancelAnswer.status, message: cancelAnswer.message });
+        }
+      }
     }
     dropTakenBack(takenBack);
   };
@@ -1037,7 +1183,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
         // Its computer was deleted: a new one starts for this message. On the
         // desktop this computer's brain writes the home; the web has no brain.
         if (isWebClientMode()) {
-          await writeBotPart({ part: "home", botId, value: { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, chosenAt: new Date().toISOString() } });
+          await clearDeadCloudHome(botId);
         }
         await sendFirst(args);
       }
@@ -1234,9 +1380,12 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       // A project's CTO scout: its project runtime on the home pushes its chat's events.
       const stop = home.projectPin ? subscribePushed(home.projectPin, listener) : chatPush.subscribe(listener);
       if (options?.onResync) resyncs.set(listener, options.onResync);
+      liveEventListeners += 1;
       return () => {
         resyncs.delete(listener);
         stop();
+        liveEventListeners = Math.max(0, liveEventListeners - 1);
+        if (liveEventListeners === 0) stopSettleQueued();
       };
     },
   } satisfies PartialAgentChatApi;

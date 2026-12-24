@@ -42,7 +42,7 @@ import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
 import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
-import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
+import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
 import { routeCloudLimits } from "./limits";
@@ -814,17 +814,26 @@ async function wakeRestingComputer(
 
 /**
  * Fallback wake for a text to a scout whose cloud computer rests without an
- * event-wake subscription yet (e.g. texting turned on while asleep). Uses the
- * normal event-wake path and limits; skips when already subscribed so the relay
- * does not wake it twice.
+ * event-wake listener for this hook (e.g. texting turned on while asleep, or
+ * only other webhook rules registered). Uses the same wake slot, cooldown,
+ * and normal event-wake checks as the relay path.
  */
-async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, now: number): Promise<void> {
+async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, hookId: string, now: number): Promise<void> {
   const computer = await liveBotComputer(env, userId, botId);
   if (!computer || !isRestingStatus(computer.status)) return;
-  const subscribed = await env.DB.prepare("select 1 as one from cloud_event_wakes where instance_id = ? and topic = ? limit 1")
-    .bind(computer.instance_id, `hooks-account:${userId}`).first<{ one: number }>();
-  if (subscribed) return;
-  await wakeRestingComputer(env, userId, computer.instance_id, now, "event_wake");
+  const listener = await env.DB.prepare("select filter_json from cloud_event_wakes where instance_id = ? and user_id = ? and topic = ? limit 1")
+    .bind(computer.instance_id, userId, `hooks-account:${userId}`).first<{ filter_json: string | null }>();
+  if (listener && webhookListenerWantsHook(listener.filter_json, hookId)) return;
+  const claimed = await claimEventWakeSlot(env, computer, now, { newSleep: true });
+  if (!claimed) return;
+  let outcome: EventWakeOutcome = "failed";
+  try {
+    const raw = await wakeRestingComputer(env, userId, computer.instance_id, claimed.claimAt, "event_wake");
+    outcome = raw === "gone" ? "awake" : raw;
+  } catch (error) {
+    reportCloudFailure("cloud.event_wake_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.name : "unknown" });
+  }
+  await settleWake(env, claimed, "hooks-account", outcome);
 }
 
 /** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
@@ -2109,45 +2118,83 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
   if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
 }
 
-async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
-  const body = await readJson(request);
-  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+/**
+ * Wakes one owned computer under the standard wake policy: optional account
+ * block and signed-out checks, `wakeBlocker` (+ Pricing v3 `proveWakeMessage`
+ * when a person provides `adProof`), `awakeRoom` (with wait), `idleUseRefusal`,
+ * and `wakeOrUpdateComputer`. Returns `{ status }` on success or a refusal `Response`.
+ */
+async function wakeOwnedComputer(
+  request: Request,
+  env: CloudEnv,
+  computer: ComputerRow,
+  provider: CloudProvider,
+  { now, waitUntil }: CloudRequestContext,
+  options: {
+    reason: string;
+    adProof?: { chatId?: unknown; messageId?: unknown } | null;
+    /** Who is waking it: `"mcp"` refuses on free plans; `"bot"` skips person ad-proof and tracks refusals as `"agent"`. */
+    caller?: "person" | "mcp" | "bot";
+    /** Check account block and signed-out status here (used when the route has not checked them already). */
+    checkAccountAndSignIn?: boolean;
+  },
+): Promise<{ status: string } | Response> {
+  if (options.checkAccountAndSignIn) {
+    const accountBlock = await blockedNow(env, computer.user_id);
+    if (accountBlock) return accountBlock;
+    if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
+  }
+  const caller = options.caller ?? "person";
   let { account, blocked } = await wakeBlocker(env, computer, now);
-  // `origin: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
-  const outside = outsideAgentRefusal(account, body.origin === "mcp");
+  // `caller: "mcp"`: an outside agent waking the computer for work, refused on the free plan.
+  const outside = outsideAgentRefusal(account, caller === "mcp");
   // Pricing v3: a person's message wakes it (`adProof`): at 0 credits that message is its proof first,
   // so a Small on Free with ads on wakes at the price with ads (`adProof.ts`).
-  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
-  if (blocked && !outside && body.origin !== "mcp" && adProof) {
-    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, adProof.chatId, adProof.messageId, now, waitUntil);
+  if (blocked && !outside && caller === "person" && options.adProof) {
+    const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, options.adProof.chatId, options.adProof.messageId, now, waitUntil);
     ({ account, blocked } = await wakeAfterProof(env, computer, now, proof));
   }
-  if (outside || blocked) {
-    // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: outside ? "agent" : "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse((outside ?? blocked)!);
-  }
+  const { refuse } = cloudActionTracker({
+    env,
+    waitUntil,
+    userId: computer.user_id,
+    plan: planIdOf(account),
+    comp: isCompAccount(account),
+    origin: outside || caller === "bot" ? "agent" : "person",
+    key: computer.instance_id,
+    refusedAction: "wake",
+    now,
+  });
+  // Every wake is use, so none goes through at 0 hours (a Small computer's does). The lanes' work reads from their backups with no wake.
+  if (outside || blocked) return refuse((outside ?? blocked)!);
   // At the awake cap, a wake waits a few seconds for another computer to sleep before it says so.
   const capped = await awakeRoom(env, computer, now, AWAKE_CAP_WAIT_MS);
-  if (capped) {
-    const { refuse } = cloudActionTracker({ env, waitUntil, userId: computer.user_id, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: computer.instance_id, refusedAction: "wake", now });
-    return refuse(capped);
-  }
+  if (capped) return refuse(capped);
   // Before the provider is asked: an idle cleanup in flight sees this start before its delete.
   const refused = await idleUseRefusal(env, computer, now);
   if (refused) return refused;
-  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
-  // the power log says so. It changes nothing else about the start.
-  const reason = body.cause === "machine_call" ? "machine_call" : "user";
-  let status: string;
   try {
-    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason, waitUntil));
+    const { status } = await wakeOrUpdateComputer(env, provider, computer, now, options.reason, waitUntil);
+    return { status };
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
     throw error;
   }
-  return json({ status });
+}
+
+async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
+  // the power log says so. It changes nothing else about the start.
+  const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+    reason: body.cause === "machine_call" ? "machine_call" : "user",
+    adProof,
+    caller: body.origin === "mcp" ? "mcp" : "person",
+  });
+  return result instanceof Response ? result : json(result);
 }
 
 /**
@@ -2372,7 +2419,7 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
 
 /** A delete that didn't happen gives its claim back, so the computer takes work again. */
-const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
+export const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
   env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
     .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
@@ -3254,52 +3301,13 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     wakeComputer: provider
       ? async (computer, options) => {
-        const accountBlock = await blockedNow(env, computer.user_id);
-        if (accountBlock) return accountBlock;
-        if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
-        let { account, blocked } = await wakeBlocker(env, computer, ctx.now);
-        if (blocked && options?.origin !== "bot" && options?.adProof) {
-          const proof = await proveWakeMessage(env as GravityEnv, request, account, computer, options.adProof.chatId, options.adProof.messageId, ctx.now, ctx.waitUntil);
-          ({ account, blocked } = await wakeAfterProof(env, computer, ctx.now, proof));
-        }
-        if (blocked) {
-          const { refuse } = cloudActionTracker({
-            env,
-            waitUntil: ctx.waitUntil,
-            userId: computer.user_id,
-            plan: planIdOf(account),
-            comp: isCompAccount(account),
-            origin: options?.origin === "bot" ? "agent" : "person",
-            key: computer.instance_id,
-            refusedAction: "wake",
-            now: ctx.now,
-          });
-          return refuse(blocked);
-        }
-        const capped = await awakeRoom(env, computer, ctx.now, AWAKE_CAP_WAIT_MS);
-        if (capped) {
-          const { refuse } = cloudActionTracker({
-            env,
-            waitUntil: ctx.waitUntil,
-            userId: computer.user_id,
-            plan: planIdOf(account),
-            comp: isCompAccount(account),
-            origin: options?.origin === "bot" ? "agent" : "person",
-            key: computer.instance_id,
-            refusedAction: "wake",
-            now: ctx.now,
-          });
-          return refuse(capped);
-        }
-        const refused = await idleUseRefusal(env, computer, ctx.now);
-        if (refused) return refused;
-        try {
-          await wakeOrUpdateComputer(env, provider, computer, ctx.now, "bot_launch", ctx.waitUntil);
-        } catch (error) {
-          if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
-          throw error;
-        }
-        return null;
+        const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
+          reason: "bot_launch",
+          adProof: options?.adProof,
+          caller: options?.origin === "bot" ? "bot" : "person",
+          checkAccountAndSignIn: true,
+        });
+        return result instanceof Response ? result : null;
       }
       : undefined,
   };
@@ -3500,7 +3508,7 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
   if (isScoutTextsWebhookRequest(path, request.method)) {
     return handleScoutTextsWebhook(request, env, Date.now(), waitUntil, {
-      wakeBotComputer: (userId, botId, at) => wakeScoutForText(env, userId, botId, at),
+      wakeBotComputer: (userId, botId, hookId, at) => wakeScoutForText(env, userId, botId, hookId, at),
     });
   }
   // The new computer's join has no account token yet: its one-time code is the proof.

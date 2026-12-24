@@ -26,7 +26,7 @@ afterEach(() => {
 type ChatFake = Record<string, (...args: never[]) => unknown>;
 
 function setup(
-  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; texts?: true } }[],
+  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; homeDeviceId?: string; texts?: true } }[],
   chat: ChatFake | null = null,
   options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"] } = {},
 ) {
@@ -349,7 +349,7 @@ describe("asks kept for a resting cloud home", () => {
       if (!queueUp) throw refusedWith ?? new Error("queue unavailable");
       sent.push(message.messageId);
     });
-    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat" } }];
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
     const { router, stateDir } = setup(rows, null, { cloudApi: { sendChatMessage } });
     const kept = (): string[] => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8"))
       .map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
@@ -513,7 +513,7 @@ describe("asks kept for a resting cloud home", () => {
     });
     const launchStatus = vi.fn(async (id: string) => ({ launchId: id, state: launchState }));
     const { router, registry, bots } = setup(
-      [{ id: SCOUT, home: deadHome, status: { sessionId: "old-chat" } }],
+      [{ id: SCOUT, home: deadHome, status: { sessionId: "old-chat", homeDeviceId: "device-dead" } }],
       null,
       { cloudApi: { sendChatMessage, startLaunch, launchStatus } },
     );
@@ -609,5 +609,75 @@ describe("asks kept for a resting cloud home", () => {
     const written = (registry.write.mock.calls.at(-1)?.[0] as Array<{ part: string; value: { lastReplySeq?: number } }>)
       .find((w) => w.part === "status");
     expect(written?.value.lastReplySeq).toBeGreaterThan(5);
+  });
+
+  it("holds a first message while bots.status still names the old computer, then sends it to the new chat", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: Array<{ machineKey: string; sessionId: string; text: string }> = [];
+    const sendChatMessage = vi.fn(async (machineKey: string, sessionId: string, body: { text: string }) => {
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    const startLaunch = vi.fn(async (args: { launchId: string }) => ({ launchId: args.launchId, state: "starting" }));
+    const { router, bots } = setup(
+      [{
+        id: SCOUT,
+        home: cloudHome({ instanceId: null, deviceId: null, machineKey: null }),
+        status: { sessionId: "old-chat", homeDeviceId: "device-old" },
+      }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch } },
+    );
+
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Hello new home", clientSendId: "send-1", launchId: "launch-new" } },
+      person,
+    );
+
+    // New cloud home writes `bots.home` before its own `bots.status` lands: must NOT send to the stale chat id.
+    bots.get(SCOUT)!.home = cloudHome({ instanceId: "i-new", deviceId: "device-new", machineKey: "machine-new" });
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Hello new home", clientSendId: "send-1" }],
+    });
+
+    // Once the new computer publishes its status row, the held message goes to the new chat.
+    bots.get(SCOUT)!.status = { sessionId: "new-chat", homeDeviceId: "device-new" };
+    await router.flushDeferred();
+    expect(sent).toEqual([{ machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" }]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+  });
+
+  it("dedupes startScout by stored clientSendId after a restart while still steering a second message", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const storedEvents: Array<{ event: { type: string; clientSendId?: string } }> = [
+      { event: { type: "user_message", clientSendId: "send-1" } },
+    ];
+    const sendMessage = vi.fn(async (args: { clientSendId?: string }) => {
+      storedEvents.push({ event: { type: "user_message", clientSendId: args.clientSendId } });
+    });
+    const chat: ChatFake = {
+      listBotSessions: vi.fn(async () => [{ sessionId: "chat-1" }]),
+      ensureIdentitySession: vi.fn(async () => ({ id: "chat-1" })),
+      getChatEventHistory: vi.fn(async () => ({ events: storedEvents })),
+      sendMessage,
+    };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+
+    // Retry of the already-persisted clientSendId returns started without re-sending.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // A different clientSendId typed while starting still goes through as a steer.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "chat-1", text: "Second msg", clientSendId: "send-2" }),
+      expect.objectContaining({ routeActiveToSteer: true }),
+    );
   });
 });

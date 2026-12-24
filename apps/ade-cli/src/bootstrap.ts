@@ -574,21 +574,8 @@ function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: stri
   let providerReady: import("./services/account/cloudLaunchSignInWait").ProviderReady | null = null;
   return async (provider, modelId) => {
     if (!providerReady) {
-      const { createProviderReady } = await import("./services/account/cloudLaunchSignInWait");
-      providerReady = createProviderReady(
-        async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
-        process.env,
-        async ({ force }) => {
-          const { detectCliAuthStatuses } = await import("../../desktop/src/main/services/ai/authDetector");
-          const { inspectMuseCredentials } = await import("../../desktop/src/main/services/ai/museAuth");
-          const statuses = await detectCliAuthStatuses({ force, skipAuthProbe: true });
-          const muse = inspectMuseCredentials();
-          return [
-            ...statuses.map((status) => ({ cli: status.cli, authenticated: status.authenticated, verified: status.verified })),
-            { cli: "muse", authenticated: muse.source != null, verified: false },
-          ];
-        },
-      );
+      const { createBrainProviderReady } = await import("./services/account/cloudLaunchSignInWait");
+      providerReady = createBrainProviderReady(process.env);
     }
     if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
     const pull = (async () => {

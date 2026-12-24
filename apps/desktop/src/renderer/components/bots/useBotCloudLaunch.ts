@@ -3,6 +3,7 @@ import type { CloudLaunchRecord } from "../../../../../account-directory/src/clo
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { BotId, BotSummary } from "../../../shared/types/bots";
 import { plainErrorText } from "../../lib/plainError";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { forgetBotSendQueued, noteBotStartFailed, useBotSendQueued } from "../../state/botsStore";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import type { ScoutStart } from "../chat/cto/scoutStart";
@@ -11,6 +12,7 @@ import { getBotActiveLaunchId, hasHeldStarts, noteBotActiveLaunchId, subscribeBo
 import type { BotHomeView } from "./botHome";
 
 const LAUNCH_POLL_MS = 2_500;
+const LAUNCH_POLL_MAX_MS = 30_000;
 /** A launch the account does not know after this many reads was never made (its start call failed on the way). */
 const LAUNCH_UNKNOWN_READS_MAX = 72;
 
@@ -50,10 +52,13 @@ export function useBotCloudLaunch({
   signedOut: boolean;
 }): { start: ScoutStart | null; instanceId: string | null } {
   const botId: BotId = bot.id;
+  const visible = useDocumentVisible();
   const queued = useBotSendQueued(botId);
   const [launchId, setLaunchId] = useState<string | null>(() => getBotActiveLaunchId(botId));
   const [record, setRecord] = useState<CloudLaunchRecord | null>(null);
   const startedAtRef = useRef<number | null>(null);
+  const unknownReadsRef = useRef<{ launchId: string; count: number } | null>(null);
+  const loggedFailureLaunchRef = useRef<string | null>(null);
 
   // Follow launch starts made in this window (desktop or web).
   useEffect(() => {
@@ -99,8 +104,9 @@ export function useBotCloudLaunch({
         setRecord(detail.result);
         return;
       }
-    })().catch(() => {
+    })().catch((error) => {
       // Best effort: a launch started in this window is followed anyway.
+      console.warn("[bots] checking active cloud launches failed", { botId, error });
     });
     return () => { cancelled = true; };
   }, [botId, hasChat, home.kind, home.live, launchId]);
@@ -112,18 +118,29 @@ export function useBotCloudLaunch({
     setRecord(null);
   }, [botId, launchId, settled]);
 
-  // Read the launch only while it is in progress.
+  // Read the launch only while it is in progress and the window is visible.
   useEffect(() => {
-    if (!launchId || home.kind !== "cloud" || settled) return undefined;
+    if (!launchId || home.kind !== "cloud" || settled || !visible) return undefined;
     const accountCall = window.ade?.adeCloud?.accountCall;
     if (!accountCall) return undefined;
     let cancelled = false;
-    let unknownReads = 0;
+    let retryMs = LAUNCH_POLL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const logFailureOnce = (detail: unknown) => {
+      if (loggedFailureLaunchRef.current === launchId) return;
+      loggedFailureLaunchRef.current = launchId;
+      console.warn("[bots] reading cloud launch status failed", { botId, launchId, detail });
+    };
     const poll = async () => {
-      const answer = await accountCall({ call: "botLaunchStatus", launchId }).catch(() => null);
+      let thrown: unknown = null;
+      const answer = await accountCall({ call: "botLaunchStatus", launchId }).catch((error: unknown) => {
+        thrown = error;
+        return null;
+      });
       if (cancelled) return;
       if (answer?.ok && answer.result) {
+        retryMs = LAUNCH_POLL_MS;
+        unknownReadsRef.current = { launchId, count: 0 };
         setRecord(answer.result);
         if (launchEnded(answer.result.state)) {
           noteBotActiveLaunchId(botId, null);
@@ -131,21 +148,35 @@ export function useBotCloudLaunch({
           return;
         }
         if (answer.result.state === "done") return;
-      } else if (answer && (answer.ok || answer.status === 404)) {
-        unknownReads += 1;
-        if (unknownReads >= LAUNCH_UNKNOWN_READS_MAX) {
+        timer = setTimeout(() => void poll(), LAUNCH_POLL_MS);
+        return;
+      }
+      if (answer && (answer.ok || answer.status === 404)) {
+        retryMs = LAUNCH_POLL_MS;
+        const count = (unknownReadsRef.current?.launchId === launchId ? unknownReadsRef.current.count : 0) + 1;
+        unknownReadsRef.current = { launchId, count };
+        if (count >= LAUNCH_UNKNOWN_READS_MAX) {
           noteBotActiveLaunchId(botId, null);
           return;
         }
+        timer = setTimeout(() => void poll(), LAUNCH_POLL_MS);
+        return;
       }
-      timer = setTimeout(() => void poll(), LAUNCH_POLL_MS);
+      if (answer && (answer.status === 401 || answer.status === 403)) {
+        logFailureOnce({ status: answer.status, message: answer.message });
+        return;
+      }
+      logFailureOnce(thrown ?? (answer ? { status: answer.status, message: answer.message } : "no response"));
+      const wait = retryMs;
+      retryMs = Math.min(retryMs * 2, LAUNCH_POLL_MAX_MS);
+      timer = setTimeout(() => void poll(), wait);
     };
     void poll();
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [botId, home.kind, launchId, settled]);
+  }, [botId, home.kind, launchId, settled, visible]);
 
   // The account's computer list feeds the header's pill and the chat's wait words.
   const instanceId = record?.instanceId ?? null;

@@ -1096,6 +1096,32 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     }
   };
 
+  const START_HISTORY_DEDUPE_MAX_EVENTS = 128;
+
+  /**
+   * True when the chat's recent stored history already has a `user_message`
+   * with this exact `clientSendId`, so a retry after a brain restart (when
+   * `sendMessage`'s in-memory cache was lost) does not send the same message twice.
+   */
+  const hasStoredClientSendId = async (
+    botId: BotId,
+    host: LocalHost,
+    sessionId: string,
+    clientSendId: string,
+  ): Promise<boolean> => {
+    const trimmed = clientSendId.trim();
+    if (!trimmed || typeof host.chat.getChatEventHistory !== "function") return false;
+    const history = await host.chat.getChatEventHistory(sessionId, { maxEvents: START_HISTORY_DEDUPE_MAX_EVENTS }).catch((error) => {
+      deps.logger.warn("bots.start_history_read_failed", { botId, error: errorText(error) });
+      return null;
+    });
+    return Boolean(history?.events?.some(({ event }) =>
+      event.type === "user_message"
+      && typeof event.clientSendId === "string"
+      && event.clientSendId.trim() === trimmed,
+    ));
+  };
+
   /** A new scout's first message on its home: its chat is made, and the message lands once. */
   const startScoutHere = async (
     botId: BotId,
@@ -1104,7 +1130,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     clientSendId?: string | null,
   ): Promise<{ started: boolean; sessionId: string }> => {
     const sessionId = await scoutSessionId(botId, host, { create: true }) as string;
-    if (!clientSendId) {
+    if (clientSendId) {
+      if (await hasStoredClientSendId(botId, host, sessionId, clientSendId)) {
+        return { started: true, sessionId };
+      }
+    } else {
       // An unreadable transcript still sends: `clientSendId` keeps a resend from landing twice.
       const transcript = await host.chat.readTranscript(sessionId, 5).catch((error) => {
         deps.logger.warn("bots.start_transcript_read_failed", { botId, error: errorText(error) });
@@ -1521,8 +1551,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     return await queueCloudAsk(input, resolution.bot, resolution.home, retry);
   };
 
+  /** The scout's chat id on its current cloud home, or null when `bots.status` was written by another computer. */
+  const cloudStatusSessionId = (bot: BotSummary, home: Extract<BotHome, { kind: "cloud" }>): string | null => {
+    const sessionId = bot.status?.sessionId ?? null;
+    if (!sessionId) return null;
+    if (home.deviceId && bot.status?.homeDeviceId !== home.deviceId) return null;
+    return sessionId;
+  };
+
   /** Resets a gone cloud computer's home to a pending cloud home so deferred sends stop looping on the dead address. */
   const clearGoneCloudHome = async (botId: BotId, goneHome: Extract<BotHome, { kind: "cloud" }>): Promise<void> => {
+    launchesAsked.delete(botId);
+    launchStatusCheckedAt.delete(botId);
     const current = registry.get(botId)?.home ?? null;
     if (!current || current.kind !== "cloud") return;
     if (current.instanceId == null && current.machineKey == null) return;
@@ -1553,7 +1593,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     home: Extract<BotHome, { kind: "cloud" }>,
     retry: DeferredAsk | null,
   ): Promise<Delivery> => {
-    const sessionId = bot.status?.sessionId ?? null;
+    const sessionId = cloudStatusSessionId(bot, home);
     const machineKey = home.machineKey;
     if (!machineKey || !sessionId) return await relaunchAndDefer(retry ?? input, bot, retry !== null);
     const api = await deps.cloudApi();
@@ -1600,7 +1640,17 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const DEFERRED_FAST_SYNC_MAX_MS = 3 * 60_000;
   const DEFERRED_START_FAST_SYNC_MAX_MS = 15 * 60_000;
   const LAUNCH_STATUS_CHECK_INTERVAL_MS = 15_000;
+  const DONE_LAUNCH_LIVE_MS = 5 * 60_000;
   const AD_PROOF_ID_PATTERN = /^[A-Za-z0-9:_-]{1,64}$/;
+  const PERSON_START_REFUSAL_CODES = new Set([
+    "no_credits",
+    "too_many_awake",
+    "computer_unavailable",
+    "plan_past_due",
+    "account_blocked",
+    "over_plan_limits",
+  ]);
+  const PERSON_START_TRANSIENT_STATUSES = new Set([408, 425, 429]);
   let deferredSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let deferredSyncRunning = false;
   let deferredSyncStartedAt = 0;
@@ -1618,12 +1668,37 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const hasLiveStartLaunch = async (entries: readonly DeferredAsk[]): Promise<boolean> => {
     const startBots = [...new Set(entries.filter((entry) => entry.personStart).map((entry) => entry.ask.botId))];
     if (!startBots.length) return false;
-    const api = await deps.cloudApi().catch(() => null);
+    const api = await deps.cloudApi().catch((error: unknown) => {
+      logger.warn("bots.launch_status_api_failed", { error: errorText(error) });
+      return null;
+    });
     let anyLive = false;
     for (const botId of startBots) {
       const asked = launchesAsked.get(botId);
       if (!asked) {
-        if (launchesInFlight.has(botId)) anyLive = true;
+        if (launchesInFlight.has(botId)) {
+          anyLive = true;
+          continue;
+        }
+        if (!api || typeof api.activeBotLaunches !== "function") continue;
+        const checkedAt = launchStatusCheckedAt.get(botId) ?? 0;
+        if (now() - checkedAt < LAUNCH_STATUS_CHECK_INTERVAL_MS) continue;
+        launchStatusCheckedAt.set(botId, now());
+        const listed = await api.activeBotLaunches(botId).catch((error: unknown) => {
+          logger.warn("bots.active_launches_read_failed", { botId, error: errorText(error) });
+          return null;
+        });
+        const active = listed?.launches?.find((launch) =>
+          launch.kind === "bot"
+          && launch.bot?.botId === botId
+          && launch.state !== "failed"
+          && launch.state !== "cancelled"
+          && (launch.state !== "done" || now() - (launch.createdAt || 0) <= DONE_LAUNCH_LIVE_MS),
+        ) ?? null;
+        if (active) {
+          launchesAsked.set(botId, { at: active.createdAt || now(), launchId: active.launchId });
+          anyLive = true;
+        }
         continue;
       }
       if (!api || typeof api.launchStatus !== "function") {
@@ -1636,8 +1711,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         continue;
       }
       launchStatusCheckedAt.set(botId, now());
-      const record = await api.launchStatus(asked.launchId).catch(() => null);
-      if (record && (record.state === "failed" || record.state === "cancelled")) {
+      const record = await api.launchStatus(asked.launchId).catch((error: unknown) => {
+        logger.warn("bots.launch_status_read_failed", { botId, launchId: asked.launchId, error: errorText(error) });
+        return null;
+      });
+      if (
+        record
+        && (
+          record.state === "failed"
+          || record.state === "cancelled"
+          || (record.state === "done" && now() - asked.at > DONE_LAUNCH_LIVE_MS)
+        )
+      ) {
         if (launchesAsked.get(botId)?.launchId === asked.launchId) launchesAsked.delete(botId);
         continue;
       }
@@ -1717,10 +1802,16 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const proposedNewId = Boolean(options?.launchId && last && options.launchId !== last.launchId);
     let activeLaunchId: string | null = !proposedNewId && last && now() - last.at <= 5 * 60_000 ? last.launchId : null;
     if (activeLaunchId) {
-      const api = await deps.cloudApi().catch(() => null);
+      const api = await deps.cloudApi().catch((error: unknown) => {
+        logger.warn("bots.launch_status_api_failed", { botId: bot.id, error: errorText(error) });
+        return null;
+      });
       if (api && typeof api.launchStatus === "function") {
-        const record = await api.launchStatus(activeLaunchId).catch(() => null);
-        if (record && (record.state === "failed" || record.state === "cancelled")) {
+        const record = await api.launchStatus(activeLaunchId).catch((error: unknown) => {
+          logger.warn("bots.launch_status_read_failed", { botId: bot.id, launchId: activeLaunchId, error: errorText(error) });
+          return null;
+        });
+        if (record && (record.state === "failed" || record.state === "cancelled" || record.state === "done")) {
           if (launchesAsked.get(bot.id)?.launchId === activeLaunchId) launchesAsked.delete(bot.id);
           activeLaunchId = null;
         }
@@ -1820,7 +1911,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (kept || (!result.accepted && result.code === "home_offline")) return "kept";
       return result.accepted ? "taken" : "dropped";
     }
-    const ready = resolution.kind === "cloud" && resolution.home.machineKey && resolution.bot.status?.sessionId;
+    const ready = resolution.kind === "cloud" && Boolean(resolution.home.machineKey && cloudStatusSessionId(resolution.bot, resolution.home));
     if (!ready && resolution.kind !== "local") return "kept";
     if (entry.personStart) {
       // Readied for the person's queued message(s): a local home takes each
@@ -1828,8 +1919,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       if (resolution.kind === "local") {
         const sent = await localHost(entry.ask.botId, resolution).then(async (host) => {
           const sessionId = await scoutSessionId(entry.ask.botId, host, { create: true }) as string;
+          const sendId = entry.clientSendId || entry.ask.requestId;
+          if (await hasStoredClientSendId(entry.ask.botId, host, sessionId, sendId)) return true;
           await host.chat.sendMessage(
-            { sessionId, text: entry.ask.text.slice(0, BOT_ASK_MAX_TEXT_CHARS), clientSendId: entry.clientSendId || entry.ask.requestId } as never,
+            { sessionId, text: entry.ask.text.slice(0, BOT_ASK_MAX_TEXT_CHARS), clientSendId: sendId } as never,
             { routeActiveToSteer: true, awaitDispatch: false } as never,
           );
           return true;
@@ -1837,9 +1930,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return sent ? "taken" : "kept";
       }
       if (resolution.kind === "cloud") {
-        const outcome = await sendPersonStart(resolution.bot, resolution.home, entry.ask.text, entry.ask.requestId);
-        if (outcome === "sent") return "taken";
-        if (outcome === "gone") {
+        const sent = await sendPersonStart(resolution.bot, resolution.home, entry.ask.text, entry.ask.requestId);
+        if (sent.outcome === "sent") return "taken";
+        if (sent.outcome === "gone") {
           await clearGoneCloudHome(resolution.bot.id, resolution.home);
           await relaunchAndDefer(entry, resolution.bot, true);
         }
@@ -1900,7 +1993,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const resolution = resolve(botId);
     if (resolution.kind !== "cloud") throw new BotCallError(`That ${BRAND.BOT_NOUN} doesn't live on ${BRAND.CLOUD_NAME}.`, "bot_not_hosted_here");
     const bot = resolution.bot;
-    const sessionId = bot.status?.sessionId ?? null;
+    const sessionId = cloudStatusSessionId(bot, resolution.home);
     const machineKey = resolution.home.machineKey;
     const trimmedText = text.trim().slice(0, BOT_ASK_MAX_TEXT_CHARS);
     const requestId = clientSendId
@@ -1921,20 +2014,29 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
     }
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
-    const outcome = await sendPersonStart(bot, resolution.home, text, requestId);
-    if (outcome === "gone") {
+    const sent = await sendPersonStart(bot, resolution.home, text, requestId);
+    if (sent.outcome === "gone") {
       await clearGoneCloudHome(bot.id, resolution.home);
       const stored = await relaunchAndDefer(entry, bot, false, { surfaceLaunchError: true, launchId: requestedLaunchId, adProofMessageId });
       if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
       return { delivery: "queued_cloud", launchId: stored.launchId ?? null };
     }
+    if (sent.outcome === "refused") {
+      throw new BotCallError(sent.message, sent.code);
+    }
     // Not taken now: kept here and sent when the scout's home or status changes.
-    if (outcome === "failed") {
+    if (sent.outcome === "failed") {
       const stored = keptForLater(entry, false);
       if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");
     }
     return { delivery: "queued_cloud", launchId: null };
   };
+
+  type PersonStartSendOutcome =
+    | { outcome: "sent" }
+    | { outcome: "gone" }
+    | { outcome: "failed" }
+    | { outcome: "refused"; code: string; message: string };
 
   /**
    * The person's queued message (no `origin`, no `botAsk`: theirs) into the
@@ -1948,24 +2050,36 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     home: Extract<BotHome, { kind: "cloud" }>,
     text: string,
     requestId?: string | null,
-  ): Promise<"sent" | "gone" | "failed"> => {
-    const sessionId = bot.status?.sessionId ?? null;
-    if (!home.machineKey || !sessionId) return "failed";
+  ): Promise<PersonStartSendOutcome> => {
+    const sessionId = cloudStatusSessionId(bot, home);
+    if (!home.machineKey || !sessionId) return { outcome: "failed" };
     const messageId = personStartMessageId(bot.id, requestId);
     const trimmed = text.slice(0, BOT_ASK_MAX_TEXT_CHARS);
     const api = await deps.cloudApi();
-    if (!api) return "failed";
+    if (!api) return { outcome: "failed" };
     try {
       await api.sendChatMessage(home.machineKey, sessionId, {
         messageId,
         text: trimmed,
       });
-      return "sent";
+      return { outcome: "sent" };
     } catch (error) {
       const code = isRecord(error) && typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : "";
-      if (code === CLOUD_BOT_COMPUTER_GONE_CODE) return "gone";
-      logger.warn("bots.person_start_queue_failed", { botId: bot.id, code, error: errorText(error) });
-      return "failed";
+      if (code === CLOUD_BOT_COMPUTER_GONE_CODE) return { outcome: "gone" };
+      const status = isRecord(error) && typeof (error as { status?: unknown }).status === "number" ? (error as { status: number }).status : null;
+      const message = error instanceof Error && error.message.trim() ? error.message.trim() : "";
+      const permanentRefusal = PERSON_START_REFUSAL_CODES.has(code)
+        || (status !== null && status >= 400 && status < 500 && !PERSON_START_TRANSIENT_STATUSES.has(status) && Boolean(message));
+      if (permanentRefusal) {
+        logger.warn("bots.person_start_refused", { botId: bot.id, code, status, error: message || errorText(error) });
+        return {
+          outcome: "refused",
+          code: code || "launch_failed",
+          message: message || `Couldn't send that message to ${bot.name} on ${BRAND.CLOUD_NAME}.`,
+        };
+      }
+      logger.warn("bots.person_start_queue_failed", { botId: bot.id, code, status, error: errorText(error) });
+      return { outcome: "failed" };
     }
   };
 

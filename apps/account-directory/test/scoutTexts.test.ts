@@ -340,10 +340,32 @@ describe("texting a scout", () => {
     await w.text("wake up", { now: NOW + MINUTE });
     expect(started).toHaveLength(1);
 
-    // Once subscribed to `hooks-account:<user>`, the fallback wake skips to avoid double-waking.
-    w.db.exec("update cloud_computers set status = 'sleeping' where instance_id = 'inst-scout-1'");
+    // Once subscribed to `hooks-account:<user>` without a filter, the fallback wake skips to avoid double-waking.
+    w.db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = 'inst-scout-1'", NOW + 2 * MINUTE);
     w.db.exec("insert into cloud_event_wakes (instance_id, topic, user_id, updated_at) values ('inst-scout-1', 'hooks-account:user_a', 'user_a', ?)", NOW + 2 * MINUTE);
     await w.text("already subscribed", { now: NOW + 3 * MINUTE });
     expect(started).toHaveLength(1);
+
+    // Another webhook rule on the computer does not stop the fallback wake for this texting hook.
+    const otherRule = JSON.stringify([{ type: "webhook", webhook: { hookId: "wh-other-rule" } }]);
+    w.db.exec("update cloud_event_wakes set filter_json = ? where instance_id = 'inst-scout-1' and topic = 'hooks-account:user_a'", otherRule);
+    w.db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = 'inst-scout-1'", NOW + 4 * MINUTE);
+    await w.text("past unrelated rule", { now: NOW + 5 * MINUTE });
+    expect(started).toHaveLength(2);
+
+    // A second text during the same sleep respects the wake slot cooldown; a new sleep wakes again.
+    w.db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = 'inst-scout-1'", NOW + 4 * MINUTE);
+    await w.text("same sleep", { now: NOW + 6 * MINUTE });
+    expect(started).toHaveLength(2);
+    w.db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = 'inst-scout-1'", NOW + 6 * MINUTE);
+    await w.text("new sleep", { now: NOW + 7 * MINUTE });
+    expect(started).toHaveLength(3);
+
+    // Once the computer's stored filter matches this texting hook, the fallback wake skips.
+    const textRule = JSON.stringify([{ type: "webhook", webhook: { hookId: w.relay.registered[0]!.hookId } }]);
+    w.db.exec("update cloud_event_wakes set filter_json = ? where instance_id = 'inst-scout-1' and topic = 'hooks-account:user_a'", textRule);
+    w.db.exec("update cloud_computers set status = 'sleeping', status_changed_at = ? where instance_id = 'inst-scout-1'", NOW + 8 * MINUTE);
+    await w.text("matched by filter", { now: NOW + 9 * MINUTE });
+    expect(started).toHaveLength(3);
   });
 });

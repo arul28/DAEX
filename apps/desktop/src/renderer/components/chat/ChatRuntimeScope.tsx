@@ -3,7 +3,7 @@ import React, { createContext, useContext, useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
-import { machineLabelForBinding, useAdeCloudLaneComputers, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { machineLabelForBinding, useAdeCloudLaneComputers, useMachineLabelForBinding, type AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 import {
   useForeignSessionLaneId,
   useLanesForPin,
@@ -92,6 +92,10 @@ export type ChatRuntimeScope = ChatMachineScope & {
   homePin: OpenProjectBinding | null;
   /** The computer a fact in this chat is about (its size, its link): `binding`, or a scout's home. */
   homeBinding: OpenProjectBinding | null;
+  /** A scout's cloud machine ref (`ChatPaneScope.cloudMachine`); null for every other chat. */
+  cloudMachine: AdeCloudMachineRef | null;
+  /** Whether a scout's cloud computer rests (`chatScope.resting === true`). Undefined for non-scout chats. */
+  scoutRests: boolean | undefined;
 };
 
 const FALLBACK_SCOPE: ChatRuntimeScope = {
@@ -105,6 +109,8 @@ const FALLBACK_SCOPE: ChatRuntimeScope = {
   runtimeAlive: undefined,
   homePin: null,
   homeBinding: null,
+  cloudMachine: null,
+  scoutRests: undefined,
   lane: null,
   laneWorktreePath: null,
   rootPath: null,
@@ -351,6 +357,10 @@ export type ChatRuntimeScopeProviderProps = {
   runtimeAlive?: boolean;
   /** A scout's home (null: not connected). Absent for every chat that has a pin of its own. */
   home?: OpenProjectBinding | null;
+  /** A scout's cloud machine ref (`ChatPaneScope.cloudMachine`). Absent for every other chat. */
+  cloudMachine?: AdeCloudMachineRef | null;
+  /** Whether a scout's cloud computer rests (`chatScope.resting === true`). Absent for every other chat. */
+  scoutRests?: boolean;
   children: React.ReactNode;
 };
 
@@ -363,6 +373,8 @@ export function ChatRuntimeScopeProvider({
   computerGone = false,
   runtimeAlive,
   home,
+  cloudMachine = null,
+  scoutRests,
   children,
 }: ChatRuntimeScopeProviderProps) {
   const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding);
@@ -375,8 +387,10 @@ export function ChatRuntimeScopeProvider({
       runtimeAlive,
       homePin: home === undefined ? machineScope.pin : home,
       homeBinding: home === undefined ? machineScope.binding : home,
+      cloudMachine,
+      scoutRests,
     }),
-    [computerGone, home, machineRests, machineScope, runtimeAlive, sessionId],
+    [cloudMachine, computerGone, home, machineRests, machineScope, runtimeAlive, scoutRests, sessionId],
   );
   return (
     <ChatRuntimeScopeContext.Provider value={scope}>

@@ -6,7 +6,6 @@
  * launched offline still gets the servers this machine already knows about.
  */
 
-import fs from "node:fs";
 import path from "node:path";
 
 import { DAEX_APPS_MCP_SERVER_NAME, registryMcpSupport, type CallerMcpServers } from "../../../shared/callerMcpServers";
@@ -381,6 +380,27 @@ export type McpRegistryLaunch = {
 
 const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], withheld: [], ownKeyed: [] };
 
+function readScopedMcpRegistry(args: {
+  adeHome: string;
+  projectRoot: string;
+  isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
+}) {
+  const scoutScope = args.scoutBotId ? readScoutProjectScope(args.adeHome, args.scoutBotId) : null;
+  const context = readCachedMcpRegistry(args.adeHome, scoutScope ? null : args.projectRoot);
+  const { cached } = context;
+  const launchScope: McpLaunchScope = {
+    machineKey: context.machineKey ?? null,
+    isCloud: context.isCloud === true,
+    projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
+    isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,
+  };
+  const off = cached
+    ? (scoutScope ? { machine: cached.off.machine, project: scoutScope.projectOff } : cached.off)
+    : null;
+  return { cached, launchScope, off };
+}
+
 export function resolveMcpRegistryForLaunch(args: {
   adeHome: string;
   projectRoot: string;
@@ -398,15 +418,7 @@ export function resolveMcpRegistryForLaunch(args: {
   // A provider with no MCP surface gets nothing, silently: the registry is
   // "every agent that can", not a reason to refuse a chat.
   if (!support) return NONE;
-  const scoutScope = args.scoutBotId ? readScoutProjectScope(args.adeHome, args.scoutBotId) : null;
-  const context = readCachedMcpRegistry(args.adeHome, scoutScope ? null : args.projectRoot);
-  const { cached } = context;
-  const launchScope: McpLaunchScope = {
-    machineKey: context.machineKey ?? null,
-    isCloud: context.isCloud === true,
-    projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
-    isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,
-  };
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
   const includeDaexApps =
     hasActiveComposioApps(args.adeHome, launchScope) && !support.unsupportedTransports.includes("stdio");
   const bridgeScope = {
@@ -414,7 +426,7 @@ export function resolveMcpRegistryForLaunch(args: {
     isPersonalChat: launchScope.isPersonalChat,
     adeHome: args.adeHome,
   };
-  if (!cached?.servers.length) {
+  if (!cached?.servers.length || !off) {
     if (!includeDaexApps) return NONE;
     return {
       servers: { [DAEX_APPS_MCP_SERVER_NAME]: daexAppsBridgeServer(args.cliCommand, bridgeScope) },
@@ -425,7 +437,6 @@ export function resolveMcpRegistryForLaunch(args: {
     };
   }
   const { servers: all } = cached;
-  const off = scoutScope ? { machine: cached.off.machine, project: scoutScope.projectOff } : cached.off;
   const blockedTransports: readonly string[] = support.unsupportedTransports;
   const unsupported = all.filter((server) => blockedTransports.includes(server.transport)).map((server) => server.name);
   const deliverable = all.filter((server) => !blockedTransports.includes(server.transport));
@@ -470,17 +481,8 @@ export function findRenewableExpiredMcpServers(args: {
 }): Array<{ name: string; url: string }> {
   const support = registryMcpSupport(args.provider);
   if (!support) return [];
-  const scoutScope = args.scoutBotId ? readScoutProjectScope(args.adeHome, args.scoutBotId) : null;
-  const context = readCachedMcpRegistry(args.adeHome, scoutScope ? null : args.projectRoot);
-  const { cached } = context;
-  if (!cached?.servers.length) return [];
-  const launchScope: McpLaunchScope = {
-    machineKey: context.machineKey ?? null,
-    isCloud: context.isCloud === true,
-    projectKeys: scoutScope ? scoutScope.projectKeys : (context.projectKeys ?? []),
-    isPersonalChat: scoutScope ? scoutScope.isPersonalChat : args.isPersonalChat === true,
-  };
-  const off = scoutScope ? { machine: cached.off.machine, project: scoutScope.projectOff } : cached.off;
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
+  if (!cached?.servers.length || !off) return [];
   const now = args.now ?? Date.now();
   const out: Array<{ name: string; url: string }> = [];
   for (const server of cached.servers) {
@@ -494,43 +496,4 @@ export function findRenewableExpiredMcpServers(args: {
     }
   }
   return out;
-}
-
-type ComposioWarmRunner = (options?: { force?: boolean }) => Promise<void> | null;
-const composioWarmRunners = new Map<string, ComposioWarmRunner>();
-const COMPOSIO_ACTIVE_CACHE_FILE = "composio-active.json";
-
-export function registerComposioAppsWarm(adeHome: string, runner: ComposioWarmRunner): void {
-  const key = adeHome.trim();
-  if (key) composioWarmRunners.set(key, runner);
-}
-
-export function triggerComposioAppsWarm(adeHome: string, options?: { force?: boolean }): Promise<void> | null {
-  const runner = composioWarmRunners.get(adeHome.trim());
-  return runner ? runner(options) : null;
-}
-
-/**
- * Wait briefly (at most `timeoutMs`) for the connected-apps cache to warm,
- * ONLY when `composio-active.json` does not exist yet on this computer.
- * Returns null synchronously when the file already exists or no warm runner is active.
- */
-export function waitForComposioAppsWarm(adeHome: string, timeoutMs = 3_000): Promise<void> | null {
-  const key = adeHome.trim();
-  if (!key) return null;
-  if (fs.existsSync(path.join(key, COMPOSIO_ACTIVE_CACHE_FILE))) return null;
-  const runner = composioWarmRunners.get(key);
-  if (!runner) return null;
-  const pending = runner();
-  if (!pending) return null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  return Promise.race([
-    pending.catch(() => undefined),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
 }

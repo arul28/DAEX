@@ -934,7 +934,7 @@ import {
 } from "./services/account/machineWipe";
 import { createRemoteProviderSignIn, type ClaudePassRunner } from "./services/account/remoteProviderSignIn";
 import { startCloudBootLaunch, takeCloudLaunch } from "./services/account/cloudBootLaunch";
-import { createProviderReady } from "./services/account/cloudLaunchSignInWait";
+import { createBrainProviderReady } from "./services/account/cloudLaunchSignInWait";
 import {
   SIGN_IN_LEGAL_LINE,
   deviceSignInInstructions,
@@ -35953,6 +35953,21 @@ async function runServe(
     });
     const brainCredentialStore = new EncryptedFileCredentialStore({ secretsDir: layout.secretsDir });
     brainAccountAuthService.onSignedOut?.((event) => {
+      if (syncEnabled) {
+        const stores = machineAccountStoresForRecords();
+        try {
+          stores.vault.purge();
+        } catch (error: unknown) {
+          headlessProjectLogger.warn("account.vault_purge_failed", {
+            error: error instanceof Error ? error.name : "unknown",
+          });
+        }
+        void stores.passwords.purge().catch((error: unknown) => {
+          headlessProjectLogger.warn("passwords.purge_failed", {
+            error: error instanceof Error ? error.name : "unknown",
+          });
+        });
+      }
       const reason = event?.reason ?? brainAccountAuthService.getStatus().signedOutNotice?.reason ?? null;
       if (reason !== "removed_from_account" && reason !== "removed_here") return;
       const stores = machineAccountStoresForRecords();
@@ -36025,13 +36040,15 @@ async function runServe(
   });
   // Warm connected apps cache as soon as account sign-in is ready (without waiting for an action call).
   if (!embedded) {
-    void Promise.all([
-      import("../../desktop/src/main/services/adeActions/registry"),
-      import("../../desktop/src/main/services/chat/mcpRegistryLaunch"),
-    ]).then(([{ scheduleComposioStartupWarm }, { registerComposioAppsWarm }]) => {
-      const warm = scheduleComposioStartupWarm({ accountAuthService: brainAccountAuthService, logger: headlessProjectLogger });
-      registerComposioAppsWarm(layout.adeDir, warm);
-    }).catch(() => undefined);
+    void import("../../desktop/src/main/services/adeActions/registry")
+      .then(({ scheduleComposioStartupWarm }) => {
+        scheduleComposioStartupWarm({ accountAuthService: brainAccountAuthService, logger: headlessProjectLogger });
+      })
+      .catch((error: unknown) => {
+        headlessProjectLogger.warn("composio.startup_warm_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
   // Both profiles get it. An embedded runtime is exactly the case that needs
   // it most: the embedder's first screen asks "which CLIs do you have", and
@@ -36945,13 +36962,31 @@ async function runServe(
           if (syncEnabled) {
             const stores = machineAccountStoresForRecords();
             void Promise.all([
-              stores.vault.sync().catch(() => undefined),
-              stores.settings.sync().catch(() => undefined),
-            ]).then(() => import("../../desktop/src/main/services/mcp/mcpOAuthRenewal").then(({ triggerHeadlessMcpOAuthRenewal }) => triggerHeadlessMcpOAuthRenewal())).catch(() => undefined);
+              stores.vault.sync().catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_vault_sync_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }),
+              stores.settings.sync().catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_settings_sync_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }),
+            ])
+              .then(() => import("../../desktop/src/main/services/mcp/mcpOAuthRenewal").then(({ triggerHeadlessMcpOAuthRenewal }) => triggerHeadlessMcpOAuthRenewal()))
+              .catch((error: unknown) => {
+                headlessProjectLogger.warn("cloud.woke_mcp_oauth_renewal_failed", {
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
           }
-          void import("../../desktop/src/main/services/chat/mcpRegistryLaunch")
+          void import("../../desktop/src/main/services/composio/composioAppsCache")
             .then(({ triggerComposioAppsWarm }) => triggerComposioAppsWarm(layout.adeDir, { force: true }))
-            .catch(() => undefined);
+            .catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.woke_composio_warm_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
           // Flush any cross-scope / cross-machine child or scout completions
           // queued before sleep without waiting for the 30 s pump tick.
           void crossScopeChatsForPower?.pump();
@@ -39271,21 +39306,7 @@ async function runServe(
   cloudBootLaunchId = bootLaunchEnv?.launchId ?? null;
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
-  const cloudProviderReady = createProviderReady(
-    async (options) => (await import("../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
-    process.env,
-    // Each agent CLI's sign-in on disk, also before its first download, and Muse's own read.
-    async ({ force }) => {
-      const { detectCliAuthStatuses } = await import("../../desktop/src/main/services/ai/authDetector");
-      const { inspectMuseCredentials } = await import("../../desktop/src/main/services/ai/museAuth");
-      const statuses = await detectCliAuthStatuses({ force, skipAuthProbe: true });
-      const muse = inspectMuseCredentials();
-      return [
-        ...statuses.map((status) => ({ cli: status.cli, authenticated: status.authenticated, verified: status.verified })),
-        { cli: "muse", authenticated: muse.source != null, verified: false },
-      ];
-    },
-  );
+  const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
   const cloudRemoteSignIn = remoteProviderSignIn
     ? {
       start: (provider: string, options?: { timeoutMs?: number }) => remoteProviderSignIn.start(provider, options),
@@ -39557,13 +39578,14 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { applySavedCloudChanges, uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }, { cloudBotHomeId }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
       import("./services/cloudChats/cloudLaneBackup"),
       import("../../desktop/src/shared/crossMachineHandoff"),
       import("../../desktop/src/main/services/projects/recentProjectSummary"),
+      import("./services/bots/cloudBootBot"),
     ]);
     const projectKeyOf = (root: string): string | null => {
       try {
@@ -39690,6 +39712,22 @@ async function runServe(
           const ownsChat = scouts.syncHost.list().bots.some((bot) => bot.status?.sessionId === message.chatId);
           const runtime = booted ?? (ownsChat ? await scouts.botsScope.runtimeForDelivery().catch(() => null) : null);
           if (runtime?.sessionService.get(message.chatId)) return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot };
+          // A cloud computer made for one scout (`cloudBotHomeId()`): other clients
+          // (web, iPhone, older apps) may still name the scout's previous chat id.
+          // Hand it to that scout's one chat here once hosted, or wait while it boots.
+          // A scout that lives elsewhere now never boots here: the message fails, not waits.
+          const homeBotId = cloudBotHomeId();
+          if (homeBotId && message.targetKind !== "cli" && !scouts.registry.isDeleted(homeBotId)) {
+            const scoutChatId = scouts.botsScope.hostedChatId(homeBotId);
+            const hostedRuntime = runtime ?? await scouts.botsScope.bootedRuntime();
+            if (scoutChatId && hostedRuntime?.sessionService.get(scoutChatId)) {
+              return { projectId: scouts.projectId, rootPath: scouts.botsStateRoot, chatId: scoutChatId };
+            }
+            const home = scouts.registry.get(homeBotId)?.home ?? null;
+            const livesElsewhere = home != null
+              && (home.kind !== "cloud" || (home.instanceId != null && home.instanceId !== cloudInstanceId));
+            if (!livesElsewhere) return { wait: true };
+          }
         }
         return null;
       },

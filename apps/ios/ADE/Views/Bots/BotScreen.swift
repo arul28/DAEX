@@ -81,12 +81,11 @@ struct BotScreen: View {
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var live = CtoLiveModel()
   @StateObject private var model: BotPageModel
+  @StateObject private var cloudStart = BotCloudStartController()
   @State private var phase: BotScreenPhase = .loading
   @State private var attempt = 0
   /// The home that answered for the chat on screen (its fleet key).
   @State private var openedHome: String?
-  /// A wake for a held first message is running (one at a time).
-  @State private var heldWaking = false
   /// The scout's own computer this page is dialing (`MachineFleet.ensureLive`):
   /// "Connecting…" until it is live, "offline" once the wait is over.
   @State private var connectingHome: String?
@@ -101,23 +100,6 @@ struct BotScreen: View {
   @State private var textingAskError: String?
   @State private var headerClip: BotAvatarState = .signature
   @State private var headerPlayKey = 0
-  @State private var firstDraft = ""
-  /// One stable `clientSendId` per draft so retries and double taps never send twice.
-  @State private var firstDraftSendId: String?
-  @State private var firstFocused = false
-  @State private var firstAttachments: [WorkChatInputAttachment] = []
-  @State private var firstSending = false
-  @State private var firstError: String?
-  @State private var firstMessagePosition = ScrollPosition()
-  @State private var carriedTailTurns: [BotCopyTailTurn] = []
-  @State private var carriedFromName: String?
-  /// Latest server record for an active or recently failed `kind: "bot"` launch.
-  @State private var activeLaunchRecord: CloudLaunchRecord?
-  @State private var launchCancelling = false
-  @State private var launchCancelError: String?
-  @State private var launchCancelGeneration = 0
-  @State private var deliveringHeldBotId: String?
-  @State private var startPollEpoch = 0
 
   init(botId: String, fixture: BotScreenFixture? = nil, onCloseColumn: (() -> Void)? = nil) {
     self.botId = botId
@@ -201,8 +183,18 @@ struct BotScreen: View {
         wireLive(bot)
         await load(bot, view: view)
       }
-      .task(id: startPollKey(bot, view: view)) {
-        await followBotStart(bot, view: view)
+      .task(id: cloudStart.startPollKey(bot: bot, view: view, phase: phase, isActive: scenePhase == .active, store: store)) {
+        guard fixture == nil else { return }
+        await cloudStart.followBotStart(
+          bot,
+          view: view,
+          phase: phase,
+          isActive: scenePhase == .active,
+          sync: syncService,
+          store: store,
+          machineFleet: machineFleet,
+          setPhase: { phase = $0 }
+        )
       }
       .task(id: bot.status?.lastReplySeq ?? -1) {
         // Opening a scout marks its replies read (`bots.read.<id>`).
@@ -326,7 +318,19 @@ struct BotScreen: View {
             .id("\(view.fleetKey ?? "none")|\(summary.sessionId)")
         }
       case .firstMessage, .starting:
-        firstMessagePage(bot, view: view)
+        BotFirstMessageView(
+          bot: bot,
+          view: view,
+          phase: phase,
+          isFixture: fixture != nil,
+          start: cloudStart,
+          store: store,
+          syncService: syncService,
+          setPhase: { phase = $0 },
+          onEnsureLive: { fresh, fleetKey in
+            await ensure(fresh, fleetKey: fleetKey)
+          }
+        )
       case .failed(let message):
         CtoStateCard(
           look: legacy,
@@ -342,308 +346,10 @@ struct BotScreen: View {
     }
   }
 
-  /// A cloud scout with no live chat yet: normal chat screen with carried
-  /// conversation (if moved or replacing a deleted computer), the person's
-  /// bubble, one normal waiting line or failed row, and the composer at the bottom.
-  private func firstMessagePage(_ bot: BotSummary, view: BotHomeView) -> some View {
-    let pending = store.pendingFirstMessage(for: bot.id)
-    let launchError = activeLaunchRecord?.state == "failed"
-      ? (nonEmptyTrimmed(activeLaunchRecord?.error) ?? "\(Brand.cloudName) couldn't start the computer.")
-      : nil
-    let failureReason = pending?.failureMessage ?? launchError
-    let hasPendingOrLaunch = pending != nil || activeLaunchRecord != nil || phase == .starting
-    let isStarting = failureReason == nil && hasPendingOrLaunch
-    return VStack(spacing: 0) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          if !carriedTailTurns.isEmpty {
-            carriedConversation(bot)
-          } else if !hasPendingOrLaunch {
-            VStack(spacing: 20) {
-              BotAvatarView(look: bot.look, size: 112, state: .signature, label: bot.name)
-                .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 244) }
-              ADEEmptyStateView(
-                symbol: "bubble.left.and.text.bubble.right",
-                title: "What should \(bot.name) do?",
-                message: "Tell it its job. Its \(Brand.cloudName) computer starts with this first message.",
-                tint: bot.look.tintColor
-              ) {
-                if !firstFocused && firstError == nil {
-                  Button { firstFocused = true } label: {
-                    Label("Write a message", systemImage: "square.and.pencil")
-                      .frame(minHeight: 44)
-                  }
-                  .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
-                }
-              }
-              .frame(maxWidth: 500)
-            }
-            .frame(maxWidth: .infinity)
-          }
-          if let pending {
-            firstMessageThreadRow(bot: bot, view: view, pending: pending, failureReason: failureReason)
-          } else if let failureReason {
-            failedLaunchNoticeRow(bot: bot, view: view, reason: failureReason)
-          } else if isStarting {
-            startingWaitLine(bot: bot, view: view, pending: nil)
-          }
-          if let firstError, pending == nil {
-            ADENoticeCard(
-              title: "Couldn't send your message", message: firstError,
-              icon: "exclamationmark.triangle", tint: ADEColor.danger,
-              actionTitle: firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Try again",
-              action: { Task { await sendFirstMessage(bot, view: view) } },
-              onDismiss: { self.firstError = nil }
-            )
-          }
-        }
-        .frame(maxWidth: ADESettingsPageLayout.readingWidth)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 20)
-      }
-      .defaultScrollAnchor(carriedTailTurns.isEmpty && !hasPendingOrLaunch ? .center : .bottom, for: .alignment)
-      .scrollBounceBehavior(.basedOnSize)
-      .scrollDismissesKeyboard(.interactively)
-      .scrollPosition($firstMessagePosition)
-      .onChange(of: firstError) { _, error in
-        if error != nil { firstMessagePosition.scrollTo(edge: .bottom) }
-      }
-      .onChange(of: failureReason) { _, reason in
-        if reason != nil { firstMessagePosition.scrollTo(edge: .bottom) }
-      }
-      .task(id: "\(bot.id)|\(bot.home?.chosenAt ?? "")") {
-        guard fixture == nil else { return }
-        guard let client = await syncService.cloudServerClient() else { return }
-        let origin = bot.kind == .cto ? bot.project?.origin : nil
-        if let summary = try? await client.botCopyToolUse(botId: bot.id, origin: origin), summary.available {
-          carriedTailTurns = parseBotCopyTailTurns(summary.copy?.tail)
-          carriedFromName = nonEmptyTrimmed(summary.copy?.ownerName)
-        } else {
-          carriedTailTurns = []
-          carriedFromName = nil
-        }
-      }
-      ADEPlainGlassComposer(
-        text: $firstDraft,
-        isFocused: $firstFocused,
-        attachments: $firstAttachments,
-        placeholder: "Message \(bot.name)…",
-        acceptsPastedImages: false,
-        sendEnabled: !firstSending && !isStarting && !firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-        sending: firstSending,
-        sendAccessibilityLabel: "Send to \(bot.name)",
-        dictationTargetId: "bot-first-\(bot.id)",
-        onSend: { Task { await sendFirstMessage(bot, view: view) } },
-        menu: { startDictation in
-          ADEMenu {
-            if SpeechDictationService.isAvailable {
-              Button(action: startDictation) { Label("Dictate", systemImage: "mic") }
-            }
-          } label: {
-            Image(systemName: "ellipsis")
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary)
-              .frame(width: 36, height: 36)
-              .contentShape(Circle())
-              .frame(minWidth: 44, minHeight: 44)
-          }
-          .accessibilityLabel("Composer options")
-        },
-        controls: { EmptyView() }
-      )
-      .frame(maxWidth: ADESettingsPageLayout.readingWidth)
-      .padding(.horizontal, 16)
-      .padding(.bottom, 12)
-    }
-  }
-
-  /// The person's sent bubble and either one normal waiting line with Cancel,
-  /// or a normal failed row with the reason, Try again, Put back, and Dismiss.
-  private func firstMessageThreadRow(
-    bot: BotSummary,
-    view: BotHomeView,
-    pending: HeldFirstMessage,
-    failureReason: String?
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      VStack(alignment: .trailing, spacing: 2) {
-        WorkChatMessageBubble(
-          message: WorkChatMessage(
-            id: "bot-first-\(pending.clientSendId ?? pending.botId)",
-            role: "user",
-            markdown: pending.text,
-            timestamp: pending.heldAt,
-            turnId: nil,
-            itemId: nil,
-            deliveryState: failureReason != nil ? "failed" : nil
-          ),
-          maxUserBubbleWidth: 320,
-          onOpenFullOutput: {}
-        )
-        if let failureReason {
-          VStack(alignment: .trailing, spacing: 2) {
-            Text(failureReason)
-              .font(.caption2)
-              .foregroundStyle(ADEColor.danger)
-              .multilineTextAlignment(.trailing)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.horizontal, 2)
-              .padding(.top, 2)
-            HStack(spacing: 4) {
-              Button {
-                Task { await retryFirstMessage(bot, view: view, pending: pending) }
-              } label: {
-                Text("Try again")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(ADEColor.accent)
-                  .padding(.horizontal, 6)
-                  .frame(minWidth: 44, minHeight: 44)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .disabled(firstSending)
-              Button {
-                firstDraft = pending.text
-                firstDraftSendId = pending.clientSendId
-                firstFocused = true
-                activeLaunchRecord = nil
-                store.clearFirstMessage(for: bot.id)
-                phase = .firstMessage
-              } label: {
-                Text("Put back")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(ADEColor.accent)
-                  .padding(.horizontal, 6)
-                  .frame(minWidth: 44, minHeight: 44)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              Button {
-                activeLaunchRecord = nil
-                store.clearFirstMessage(for: bot.id)
-                phase = .firstMessage
-              } label: {
-                Text("Dismiss")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(ADEColor.textSecondary)
-                  .padding(.horizontal, 6)
-                  .frame(minWidth: 44, minHeight: 44)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-            }
-          }
-          .frame(maxWidth: 320, alignment: .trailing)
-          .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-      }
-      if failureReason == nil {
-        startingWaitLine(bot: bot, view: view, pending: pending)
-      }
-    }
-  }
-
-  /// One normal waiting line matching a regular cloud chat, with Cancel while
-  /// the launch can still be cancelled.
-  private func startingWaitLine(bot: BotSummary, view: BotHomeView, pending: HeldFirstMessage?) -> some View {
-    let phrase = botCloudStartingPhrase(
-      botName: bot.name,
-      hasComputer: view.fleetKey != nil,
-      launchState: activeLaunchRecord?.state,
-      isLive: view.live
-    )
-    let canCancel = activeLaunchRecord?.state != "done" && (activeLaunchRecord != nil || pending != nil)
-    return VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 8) {
-        ProgressView()
-          .controlSize(.small)
-        Text(phrase)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 8)
-        if canCancel {
-          Button {
-            Task { await cancelFirstMessageLaunch(bot, pending: pending) }
-          } label: {
-            Text(launchCancelling ? "Cancelling…" : "Cancel")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textMuted)
-              .padding(.horizontal, 6)
-              .frame(minWidth: 44, minHeight: 44)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .disabled(launchCancelling)
-          .accessibilityLabel("Cancel starting \(bot.name)")
-        }
-      }
-      if let launchCancelError {
-        Text(launchCancelError)
-          .font(.caption2)
-          .foregroundStyle(ADEColor.danger)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-  }
-
-  /// Shown when a launch rediscovered after reopen failed without a local held bubble.
-  private func failedLaunchNoticeRow(bot: BotSummary, view: BotHomeView, reason: String) -> some View {
-    ADENoticeCard(
-      title: "Couldn't start \(bot.name)'s computer",
-      message: reason,
-      icon: "exclamationmark.triangle",
-      tint: ADEColor.danger,
-      actionTitle: firstDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Try again",
-      action: { Task { await sendFirstMessage(bot, view: view) } },
-      onDismiss: {
-        activeLaunchRecord = nil
-        phase = .firstMessage
-      }
-    )
-  }
-
-  private func carriedConversation(_ bot: BotSummary) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 10) {
-        BotAvatarView(look: bot.look, size: 36, state: .still, label: bot.name)
-          .background { CtoAvatarHalo(color: bot.look.tintColor, diameter: 66) }
-        Text(carriedFromName.map { "Moved from \($0) · Send a message to wake \(bot.name) on \(Brand.cloudName)." }
-          ?? "Send a message to wake \(bot.name) on \(Brand.cloudName).")
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .adeKitCard(padding: 12)
-      ForEach(carriedTailTurns) { turn in
-        HStack {
-          if turn.isUser { Spacer(minLength: 40) }
-          Text(turn.text)
-            .font(.body)
-            .foregroundStyle(turn.isUser ? Color.white : ADEColor.textPrimary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-              turn.isUser ? ADEColor.accentDeep : ADEKit.surface,
-              in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-          if !turn.isUser { Spacer(minLength: 40) }
-        }
-      }
-    }
-  }
-
   // MARK: Loading
 
   private func loadKey(_ bot: BotSummary, view: BotHomeView) -> String {
     "\(view.kind)|\(view.fleetKey ?? "")|\(view.live)|\(bot.status?.sessionId ?? "")|\(store.hasHeldFirstMessage(for: bot.id))|\(attempt)"
-  }
-
-  private func startPollKey(_ bot: BotSummary, view: BotHomeView) -> String {
-    let pending = store.pendingFirstMessage(for: bot.id)
-    let hasActivePending = pending != nil && pending?.failureMessage == nil
-    return "\(bot.id)|\(view.kind)|\(view.live)|\(view.fleetKey ?? "")|\(hasActivePending)|\(phase == .firstMessage || phase == .starting)|\(startPollEpoch)"
   }
 
   private func wireLive(_ bot: BotSummary) {
@@ -679,23 +385,25 @@ struct BotScreen: View {
         await ensure(bot, fleetKey: fleetKey)
         return
       }
-      if let pending = store.heldFirstMessage(for: bot.id) {
-        if pending.failureMessage != nil {
+      let heldList = store.heldFirstMessages(for: bot.id)
+      if !heldList.isEmpty {
+        if heldList.first?.failureMessage != nil {
           phase = .firstMessage
           return
         }
         // Its computer exists: wake it (again, after a failed wake or a
         // reopen). One still being made starts on its own.
         if view.fleetKey != nil {
-          await wakeForHeldMessage(bot)
+          await cloudStart.wakeForHeldMessage(bot: bot, sync: syncService, store: store, setPhase: { phase = $0 })
         } else {
           phase = .starting
         }
         return
       }
-      if let pending = store.pendingFirstMessage(for: bot.id) {
-        // A connected brain took its first message and starts its computer.
-        phase = pending.failureMessage == nil ? .starting : .firstMessage
+      let pendingList = store.pendingFirstMessages(for: bot.id)
+      if !pendingList.isEmpty {
+        // A connected brain took its first message(s) and starts its computer.
+        phase = pendingList.contains(where: { $0.failureMessage == nil }) ? .starting : .firstMessage
         return
       }
       if let sessionId = nonEmptyTrimmed(bot.status?.sessionId), let chatKey = syncService.botChatFleetKey(view) {
@@ -767,42 +475,14 @@ struct BotScreen: View {
     do {
       let summary = try await store.openChat(bot, fleetKey: fleetKey, sync: syncService)
       guard !Task.isCancelled else { return }
-      if let pending = store.heldFirstMessage(for: bot.id) {
-        guard deliveringHeldBotId != bot.id else { return }
-        deliveringHeldBotId = bot.id
-        defer { if deliveringHeldBotId == bot.id { deliveringHeldBotId = nil } }
-        let sendId = nonEmptyTrimmed(pending.clientSendId) ?? UUID().uuidString.lowercased()
-        let hasHistory = nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0
-        do {
-          if hasHistory {
-            _ = try await syncService.botsCall(
-              bot,
-              method: "chat.send",
-              args: ["sessionId": summary.sessionId, "text": pending.text, "clientSendId": sendId]
-            )
-          } else {
-            let raw = try await syncService.botsCall(
-              bot,
-              method: "chat.startScout",
-              args: ["text": pending.text, "clientSendId": sendId]
-            )
-            // A scout moved from another home already has history once its transcript
-            // imports, so `chat.startScout` answers `{ started: false }` without sending.
-            if let dict = raw as? [String: Any], dict["started"] as? Bool == false {
-              let targetSessionId = (dict["sessionId"] as? String).flatMap(nonEmptyTrimmed) ?? summary.sessionId
-              _ = try await syncService.botsCall(
-                bot,
-                method: "chat.send",
-                args: ["sessionId": targetSessionId, "text": pending.text, "clientSendId": sendId]
-              )
-            }
-          }
-          store.clearFirstMessage(for: bot.id)
-          activeLaunchRecord = nil
-        } catch {
-          // Keep the held message on disk with its stable clientSendId so Retry never drops or doubles it.
-          store.noteFirstMessageFailure(error.localizedDescription, for: bot.id)
-          phase = .firstMessage
+      if store.hasHeldFirstMessage(for: bot.id) {
+        switch await cloudStart.deliverHeldMessages(bot: bot, summary: summary, sync: syncService, store: store) {
+        case .delivered:
+          break
+        case .alreadyDelivering:
+          return
+        case .failed:
+          if !Task.isCancelled { phase = .firstMessage }
           return
         }
       }
@@ -829,277 +509,6 @@ struct BotScreen: View {
     if phase != .chat(summary) { phase = .chat(summary) }
   }
 
-  /// A new cloud scout's first message. A connected brain takes it (it
-  /// queues the message and starts the computer); with none, the phone
-  /// starts the computer itself and holds the message until it is up.
-  @MainActor
-  private func sendFirstMessage(
-    _ bot: BotSummary,
-    view: BotHomeView,
-    overrideText: String? = nil,
-    overrideSendId: String? = nil
-  ) async {
-    let text = (overrideText ?? firstDraft).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !firstSending else { return }
-    let sendId = nonEmptyTrimmed(overrideSendId) ?? firstDraftSendId ?? UUID().uuidString.lowercased()
-    firstDraftSendId = sendId
-    firstSending = true
-    firstError = nil
-    launchCancelError = nil
-    if activeLaunchRecord?.state == "failed" || activeLaunchRecord?.state == "cancelled" {
-      activeLaunchRecord = nil
-    }
-    let cancelGen = launchCancelGeneration
-    let launchId = UUID().uuidString.lowercased()
-    defer { firstSending = false }
-    if view.kind == .cloud, view.fleetKey != nil, !view.live {
-      // Its computer exists but is not up yet: hold on disk first, then wake.
-      store.holdFirstMessage(text, for: bot.id, launchId: nil, clientSendId: sendId)
-      if overrideText == nil { firstDraft = "" }
-      firstDraftSendId = nil
-      firstFocused = false
-      ADEHaptics.success()
-      phase = .starting
-      startPollEpoch += 1
-      await store.reload()
-      await wakeForHeldMessage(bot)
-      return
-    }
-    if view.fleetKey == nil && !syncService.hasLiveBotsBrain {
-      store.holdFirstMessage(text, for: bot.id, launchId: launchId, clientSendId: sendId)
-      if overrideText == nil { firstDraft = "" }
-      firstDraftSendId = nil
-      firstFocused = false
-      ADEHaptics.success()
-      phase = .starting
-      startPollEpoch += 1
-      do {
-        let record = try await syncService.startBotCloudComputer(bot, launchId: launchId, clientSendId: sendId)
-        if cancelGen != launchCancelGeneration {
-          if let client = await syncService.cloudServerClient() {
-            _ = try? await client.cancelLaunch(record.launchId)
-          }
-          return
-        }
-        activeLaunchRecord = record
-        store.updateFirstMessageLaunchId(record.launchId, for: bot.id)
-        if record.state == "failed" {
-          store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
-        }
-        await store.reload()
-      } catch {
-        guard cancelGen == launchCancelGeneration else { return }
-        if case .computerLimit(let limit)? = error as? CloudServerClient.Failure {
-          CloudLaneActions.shared.showComputerLimit(limit)
-        }
-        ADEHaptics.error()
-        store.noteFirstMessageFailure(cloudServerFailureMessage(error), for: bot.id)
-      }
-      return
-    }
-    // A connected brain queues the message and starts the scout's computer.
-    // Show the bubble and waiting line immediately while the Mac creates the VM.
-    store.noteFirstMessageSent(text, for: bot.id, launchId: launchId, clientSendId: sendId)
-    if overrideText == nil { firstDraft = "" }
-    firstDraftSendId = nil
-    firstFocused = false
-    ADEHaptics.success()
-    phase = .starting
-    startPollEpoch += 1
-    do {
-      let raw = try await syncService.botsCall(
-        bot,
-        method: "chat.startScout",
-        args: ["text": text, "clientSendId": sendId, "launchId": launchId]
-      )
-      if cancelGen != launchCancelGeneration {
-        if let dict = raw as? [String: Any], let id = (dict["launchId"] as? String).flatMap(nonEmptyTrimmed),
-           let client = await syncService.cloudServerClient() {
-          _ = try? await client.cancelLaunch(id)
-        }
-        _ = try? await syncService.botsCall(bot, method: "chat.cancelStart")
-        return
-      }
-      if let dict = raw as? [String: Any], let returnedLaunchId = (dict["launchId"] as? String).flatMap(nonEmptyTrimmed) {
-        store.updateFirstMessageLaunchId(returnedLaunchId, for: bot.id)
-      }
-      await store.reload()
-    } catch {
-      // The link to that computer can drop (a phone that slept) while it still starts the scout: ask the server.
-      let client = await syncService.cloudServerClient()
-      let started = (try? await client?.activeBotLaunches(botId: bot.id))?.first
-      guard cancelGen == launchCancelGeneration else { return }
-      if let started, started.inProgress || started.reachedRunning {
-        activeLaunchRecord = started
-        store.updateFirstMessageLaunchId(started.launchId, for: bot.id)
-        return
-      }
-      ADEHaptics.error()
-      store.noteFirstMessageFailure(error.localizedDescription, for: bot.id)
-    }
-  }
-
-  /// Retries a failed first message or failed delivery without losing the text
-  /// or minting a second `clientSendId`.
-  @MainActor
-  private func retryFirstMessage(_ bot: BotSummary, view: BotHomeView, pending: HeldFirstMessage) async {
-    let fresh = store.bot(bot.id) ?? bot
-    let freshView = syncService.botHomeView(fresh)
-    if freshView.live, let fleetKey = freshView.fleetKey {
-      store.noteFirstMessageFailure(nil, for: fresh.id)
-      await ensure(fresh, fleetKey: fleetKey)
-      return
-    }
-    await sendFirstMessage(fresh, view: freshView, overrideText: pending.text, overrideSendId: pending.clientSendId)
-  }
-
-  /// Cancels an active `kind: "bot"` launch and clears any held/queued first message.
-  @MainActor
-  private func cancelFirstMessageLaunch(_ bot: BotSummary, pending: HeldFirstMessage?) async {
-    guard !launchCancelling else { return }
-    launchCancelling = true
-    launchCancelError = nil
-    launchCancelGeneration += 1
-    defer { launchCancelling = false }
-    let launchId = activeLaunchRecord?.launchId ?? pending?.launchId
-    if let launchId, let client = await syncService.cloudServerClient() {
-      do {
-        _ = try await client.cancelLaunch(launchId)
-      } catch CloudServerClient.Failure.noAccess {
-        // Not created on the server yet: safe to clear locally.
-      } catch {
-        launchCancelError = cloudServerFailureMessage(error)
-        ADEHaptics.error()
-        return
-      }
-    }
-    if syncService.hasLiveBotsBrain {
-      _ = try? await syncService.botsCall(bot, method: "chat.cancelStart")
-    }
-    activeLaunchRecord = nil
-    store.clearFirstMessage(for: bot.id)
-    phase = .firstMessage
-    ADEHaptics.light()
-  }
-
-  /// Rediscovers an active or recently failed `kind: "bot"` launch (C2) and
-  /// polls its record + the scouts list (bounded) while the screen is open.
-  @MainActor
-  private func followBotStart(_ bot: BotSummary, view: BotHomeView) async {
-    guard fixture == nil, view.kind == .cloud, !view.live else { return }
-    guard phase == .firstMessage || phase == .starting || store.pendingFirstMessage(for: bot.id) != nil else { return }
-
-    // Rediscover a launch after reopening the app or starting on another device.
-    var currentLaunchId = store.pendingFirstMessage(for: bot.id)?.launchId ?? activeLaunchRecord?.launchId
-    if currentLaunchId == nil, let client = await syncService.cloudServerClient() {
-      if let discovered = (try? await client.activeBotLaunches(botId: bot.id))?.first {
-        guard !Task.isCancelled else { return }
-        activeLaunchRecord = discovered
-        currentLaunchId = discovered.launchId
-        if store.pendingFirstMessage(for: bot.id) != nil {
-          store.updateFirstMessageLaunchId(discovered.launchId, for: bot.id)
-        }
-        if discovered.state == "failed" {
-          store.noteFirstMessageFailure(nonEmptyTrimmed(discovered.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
-          phase = .firstMessage
-          return
-        }
-        if discovered.inProgress || discovered.reachedRunning {
-          phase = .starting
-        }
-      }
-    }
-
-    let startedAt = Date()
-    let maxPollWindow: TimeInterval = 12 * 60
-    while !Task.isCancelled, Date().timeIntervalSince(startedAt) < maxPollWindow {
-      let pending = store.pendingFirstMessage(for: bot.id)
-      let stillActive = (pending != nil && pending?.failureMessage == nil)
-        || (activeLaunchRecord?.inProgress == true || activeLaunchRecord?.reachedRunning == true)
-      guard stillActive else { return }
-      if scenePhase != .active {
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-        continue
-      }
-      currentLaunchId = pending?.launchId ?? activeLaunchRecord?.launchId
-      if let client = await syncService.cloudServerClient() {
-        if let id = currentLaunchId {
-          do {
-            let record = try await client.launch(id)
-            guard !Task.isCancelled else { return }
-            activeLaunchRecord = record
-            if record.state == "failed" {
-              store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
-              phase = .firstMessage
-              return
-            }
-            if record.state == "cancelled" {
-              store.clearFirstMessage(for: bot.id)
-              activeLaunchRecord = nil
-              phase = .firstMessage
-              return
-            }
-          } catch CloudServerClient.Failure.noAccess {
-            // An older Mac brain may have minted its own launch id, or not created it yet.
-            if let discovered = (try? await client.activeBotLaunches(botId: bot.id))?.first {
-              activeLaunchRecord = discovered
-              store.updateFirstMessageLaunchId(discovered.launchId, for: bot.id)
-            }
-          } catch {
-            // Transient poll error: keep waiting until the bounded window expires.
-          }
-        } else if let discovered = (try? await client.activeBotLaunches(botId: bot.id))?.first {
-          activeLaunchRecord = discovered
-          store.updateFirstMessageLaunchId(discovered.launchId, for: bot.id)
-        }
-      }
-      guard !Task.isCancelled else { return }
-      await store.reload()
-      await syncService.refreshCloudServerInstances()
-      guard !Task.isCancelled else { return }
-      let freshBot = store.bot(bot.id) ?? bot
-      let freshView = syncService.botHomeView(freshBot)
-      if freshView.live { return }
-      if let fleetKey = freshView.fleetKey {
-        if activeLaunchRecord?.reachedRunning == true || syncService.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true {
-          _ = await syncService.pairBotHomeIfNew(fleetKey: fleetKey)
-          machineFleet.ensureLive(machineKey: fleetKey)
-        } else if nonEmptyTrimmed(freshBot.status?.sessionId) != nil, !store.hasHeldFirstMessage(for: bot.id) {
-          return
-        }
-      }
-      let delaySeconds: UInt64 = Date().timeIntervalSince(startedAt) < 60 ? 3 : 5
-      try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
-    }
-  }
-
-  /// Wakes a cloud scout's computer for its held first message and waits (a
-  /// resting computer never wakes on its own). Once it is up, `load` sees the
-  /// live home and `ensure` delivers the message. A refused wake surfaces as a
-  /// normal failed row with Try again; the message stays held on the phone.
-  @MainActor
-  private func wakeForHeldMessage(_ bot: BotSummary) async {
-    guard !heldWaking else { return }
-    heldWaking = true
-    defer { heldWaking = false }
-    phase = .starting
-    let view = syncService.botHomeView(bot)
-    let woke: Bool
-    if let fleetKey = view.fleetKey {
-      woke = await syncService.wakeCloudComputer(fleetKey: fleetKey, reason: .userMessage)
-    } else {
-      woke = false
-    }
-    if !woke {
-      let current = store.bot(bot.id) ?? bot
-      guard store.hasHeldFirstMessage(for: bot.id), !syncService.botHomeView(current).live else { return }
-      let failure = view.fleetKey.flatMap { syncService.cloudWakeFailure(fleetKey: $0) }
-        ?? "Try again in a minute."
-      store.noteFirstMessageFailure("\(bot.name)'s \(Brand.cloudName) computer didn't start: \(failure)", for: bot.id)
-      phase = .firstMessage
-    }
-  }
-
   // MARK: Header
 
   private func statusPhrase(_ bot: BotSummary, view: BotHomeView) -> String? {
@@ -1107,16 +516,7 @@ struct BotScreen: View {
     if view.kind == .none { return "No home yet" }
     if live.awaitingInput || bot.status?.needsYou == true { return "Needs you" }
     if live.turnActive { return live.liveStep ?? "Working" }
-    if view.kind == .cloud, !view.live {
-      if let pending = store.pendingFirstMessage(for: bot.id) {
-        if pending.failureMessage != nil { return "Couldn't start" }
-        return botCloudStartingPhrase(botName: bot.name, hasComputer: view.fleetKey != nil, launchState: activeLaunchRecord?.state, isLive: false)
-      }
-      if phase == .starting || activeLaunchRecord?.inProgress == true || activeLaunchRecord?.reachedRunning == true {
-        return botCloudStartingPhrase(botName: bot.name, hasComputer: view.fleetKey != nil, launchState: activeLaunchRecord?.state, isLive: false)
-      }
-    }
-    return nil
+    return cloudStart.statusPhrase(bot: bot, view: view, phase: phase, store: store)
   }
 
   private func headerClip(_ bot: BotSummary, view: BotHomeView) -> BotAvatarState {
@@ -1200,7 +600,7 @@ struct BotPageChrome: ViewModifier {
             if !pillHasRow { pillItem }
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
             ToolbarItemGroup(placement: .topBarTrailing) {
-              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive)
+              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
               settingsItem
             }
           }
@@ -1220,7 +620,7 @@ struct BotPageChrome: ViewModifier {
         .toolbar {
           if displayHasSideRail {
             ToolbarItemGroup(placement: .topBarTrailing) {
-              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive)
+              CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
               Button(action: onProfile) {
                 Label("\(bot.name) info", systemImage: "info.circle")
               }
@@ -1284,7 +684,7 @@ struct BotPageChrome: ViewModifier {
         .layoutPriority(1)
 
       if !displayHasSideRail {
-        CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive)
+        CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive, displayName: bot.name)
         Button(action: onSettings) {
           WorkChatGlassCircleLabel(systemName: "gearshape", glyphSize: 17)
         }

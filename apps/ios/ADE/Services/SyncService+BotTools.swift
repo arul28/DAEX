@@ -77,13 +77,16 @@ extension SyncService {
     botToolSeats[botId] = (seat, nonEmptyTrimmed(snapshot.sessionId))
   }
 
-  /// The project id on the scout's home that owns its chat cards (`daex-bots-scope`,
+  /// Project id on a scout's home that owns its chat cards (mirrors desktop `BOTS_SCOPE_PROJECT_ID`).
+  static let botsScopeProjectId = "daex-bots-scope"
+
+  /// The project id on the scout's home that owns its chat cards (`botsScopeProjectId`,
   /// or its project's id for a project CTO whose seat is known).
   func botTierRequestScopeProjectId(for botId: String) -> String {
     if let seat = botToolSeats[botId]?.seat, !seat.isOwn, let projectId = nonEmptyTrimmed(seat.projectId) {
       return projectId
     }
-    return "daex-bots-scope"
+    return Self.botsScopeProjectId
   }
 
   /// The id the lane tool views and commands take for this scout's tools: its

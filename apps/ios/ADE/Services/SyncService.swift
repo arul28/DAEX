@@ -21969,16 +21969,8 @@ final class SyncService: ObservableObject {
       case .queued:
         return .heldByServer
       case .botComputerGone:
-        if let botId, let bot = BotsStore.shared.bot(botId) {
-          guard cloudFiles.isEmpty else {
-            throw NSError(domain: "ADE", code: 46, userInfo: [
-              NSLocalizedDescriptionKey: "\(bot.name)'s \(Brand.cloudName) computer is gone. Send a text message first to start a new computer, then attach your files.",
-            ])
-          }
-          try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
-          return .heldByServer
-        }
-        throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
+        try await handleBotComputerGone(botId: botId, text: text, messageId: messageId, hasFiles: !cloudFiles.isEmpty)
+        return .heldByServer
       case .refused(let message), .failed(let message):
         throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
       case .routeMissing:
@@ -22159,11 +22151,8 @@ final class SyncService: ObservableObject {
     case .queued:
       return .heldByServer
     case .botComputerGone:
-      if let botId, let bot = BotsStore.shared.bot(botId) {
-        try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
-        return .heldByServer
-      }
-      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
+      try await handleBotComputerGone(botId: botId, text: text, messageId: messageId)
+      return .heldByServer
     case .refused(let message), .failed(let message):
       // The queue refused it (hours, a block) or could not be asked. A direct
       // send still out may yet be answered, and then its answer stands.
@@ -22208,16 +22197,34 @@ final class SyncService: ObservableObject {
     case .queued:
       return .heldByServer
     case .botComputerGone:
-      if let botId, let bot = BotsStore.shared.bot(botId) {
-        try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
-        return .heldByServer
-      }
-      throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again."])
+      try await handleBotComputerGone(botId: botId, text: text, messageId: messageId)
+      return .heldByServer
     case .refused(let message), .failed(let message):
       throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
     case .routeMissing:
       throw refusal
     }
+  }
+
+  /// Relaunches a scout's deleted cloud computer after the account queue reports
+  /// `.botComputerGone`, rejecting file batches before starting a replacement.
+  private func handleBotComputerGone(
+    botId: String?,
+    text: String,
+    messageId: String,
+    hasFiles: Bool = false
+  ) async throws {
+    guard let botId, let bot = BotsStore.shared.bot(botId) else {
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "This \(Brand.botNoun)'s \(Brand.cloudName) computer isn't there. Start it, then send again.",
+      ])
+    }
+    guard !hasFiles else {
+      throw NSError(domain: "ADE", code: 46, userInfo: [
+        NSLocalizedDescriptionKey: "\(bot.name)'s \(Brand.cloudName) computer is gone. Send a text message first to start a new computer, then attach your files.",
+      ])
+    }
+    try await relaunchDeletedCloudBot(bot, text: text, clientSendId: messageId)
   }
 
   func interruptChatSession(

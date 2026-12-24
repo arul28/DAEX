@@ -482,11 +482,15 @@ function CloudLaneStatusMenu({
     onResize: !deletingRunner && (life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? run(onSize) : undefined,
     onGrowDisk: !deletingRunner && cloudLaneGrowDiskOffered({ machine: box, mac, ready: power !== "trouble" && box?.state !== "deleting", changing: model.changing }) ? run(onGrowDisk) : undefined,
     onKeep: idle && window.ade.cloud?.keepIdleComputer
-      ? run(() => void (subject.kind === "lane"
-        ? keepLaneComputer(computer.instanceId, subject.displayName)
-        : keepChatComputer(computer.instanceId, targetPhrase, isRunner
-          ? "Run a tool or send a message in this chat to keep its runner."
-          : `Send ${subject.displayName} a message to keep it.`)))
+      ? run(() => void keepCloudComputer(
+        computer.instanceId,
+        targetPhrase,
+        subject.kind === "lane"
+          ? "Send a message in the lane to keep it."
+          : isRunner
+            ? "Run a tool or send a message in this chat to keep its runner."
+            : `Send ${subject.displayName} a message to keep it.`,
+      ))
       : undefined,
     onDeleteAnyway: held && canDeleteIdleComputerAnyway() ? run(() => void deleteIdleComputerAnyway(held)) : undefined,
     onDeleteLane: deletingRunner
@@ -549,6 +553,11 @@ function CloudLaneStatusMenu({
             }}
             model={model}
             idle={idle}
+            idleDetail={subject.kind === "scout"
+              ? `Its memory, skills and routines stay in your ${BRAND.NAME} account. Keep it to reset its unused days.`
+              : isRunner
+                ? "Your local chat and code stay untouched. Keep it to reset its unused days."
+                : undefined}
             now={now}
             statusFailed={read.failed}
             loading={read.loading}
@@ -585,18 +594,8 @@ export async function clearLaneComputerCaches(input: { instanceId: string; box: 
   refreshCloudMachines();
 }
 
-export async function keepLaneComputer(instanceId: string, name: string): Promise<void> {
-  const result = await window.ade.cloud?.keepIdleComputer?.(instanceId).catch((error: unknown) => {
-    console.warn("[cloud] keeping a lane's computer failed", error);
-    return { ok: false, message: error instanceof Error ? error.message : undefined };
-  });
-  if (result?.ok) showToast({ tone: "success", title: `Kept ${name}'s computer`, message: `${BRAND.CLOUD_NAME} won't delete it. Its unused days count again from now.` });
-  else showToast({ tone: "warning", title: `Couldn't keep ${name}'s computer`, message: result?.message || "Send a message in the lane to keep it." });
-  refreshCloudMachines();
-}
-
-/** Keeps a computer that has no lane: a chat's borrowed runner, or a scout's. */
-async function keepChatComputer(instanceId: string, targetPhrase: string, otherWay: string): Promise<void> {
+/** Keeps an idle DAEX Cloud computer (a lane's, a scout's, or a chat's borrowed runner). */
+export async function keepCloudComputer(instanceId: string, targetPhrase: string, otherWay: string): Promise<void> {
   const result = await window.ade.cloud?.keepIdleComputer?.(instanceId).catch((error: unknown) => {
     console.warn("[cloud] keeping a computer failed", error);
     return { ok: false, message: error instanceof Error ? error.message : undefined };
@@ -604,6 +603,10 @@ async function keepChatComputer(instanceId: string, targetPhrase: string, otherW
   if (result?.ok) showToast({ tone: "success", title: `Kept ${targetPhrase}`, message: `${BRAND.CLOUD_NAME} won't delete it. Its unused days count again from now.` });
   else showToast({ tone: "warning", title: `Couldn't keep ${targetPhrase}`, message: result?.message || otherWay });
   refreshCloudMachines();
+}
+
+export function keepLaneComputer(instanceId: string, name: string): Promise<void> {
+  return keepCloudComputer(instanceId, `${name}'s computer`, "Send a message in the lane to keep it.");
 }
 
 async function sleepRunnerComputer(instanceId: string, targetPhrase: string, running: number, what: CloudSleepRunning = "chats", mac = false): Promise<void> {

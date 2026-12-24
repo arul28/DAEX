@@ -129,11 +129,13 @@ for that scout (`cloud_bot_computers.launched`; never a CTO home computer made
 before scouts, which is a person's general computer); the push relay holds
 the scout's `bots.deleted.<id>` tombstone and no live scout's `bots.home.<id>`
 names that computer (`POST /directory/scouts/release-facts`, read-only,
-directory secret); and it rests with every lane's work saved, not in a move,
-an update or a server job. The delete is the person's own
-(`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`) with
-`onlyIfRestedAt` from that rest, reason `bot_deleted`, so billing, backups and
-the lists close as for a person's delete, and a wake since refuses it with
+directory secret); and it rests with every lane's work saved, or it never
+joined the account, and it is not in a move, an update or a server job. One that
+joined and has no current save is kept. The delete is the person's own
+(`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`), reason
+`bot_deleted`, with `onlyIfRestedAt` from that rest, or under a claim
+(`idle_deleting_at`) for one that never joined. So billing, backups and the
+lists close as for a person's delete, and a wake or a join since refuses it with
 nothing deleted. An awake computer is checked again once it rests; each
 resting scout computer is asked about at most every 5 minutes. A scout that
 moved off DAEX Cloud frees its old computer through its new home instead
@@ -165,7 +167,10 @@ composer stays open for follow-up messages. A page opened again finds the start
 by `GET /cloud/launches?active=1&botId=`. The scout's header has the same cloud
 pill and card as a cloud lane's chat (`ScoutCloudHeaderButton`). When its
 computer was deleted, a send answers `409 bot_computer_gone`: the home loses that
-computer, a new one starts and the message goes once. A Standard computer of a
+computer, a new one starts and the message goes once. A new computer makes a new
+chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
+message that names the old chat goes to the scout's chat there (`locateChat` in
+`cli.ts`). A Standard computer of a
 scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
 resize within its kind works. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in

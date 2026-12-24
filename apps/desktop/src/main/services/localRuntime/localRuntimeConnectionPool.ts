@@ -1768,7 +1768,7 @@ export class LocalRuntimeConnectionPool {
     // connect, before the pool's pending connection settles.
     const active = this.activeClient;
     const client = active && !active.isClosed() ? active : (await this.connect()).client;
-    return await subscribeToMachineRuntimeEvents(client, request, onEvent, onEnded);
+    return await subscribeMachineEvents(client, request, onEvent, onEnded);
   }
 
   private notifyConnected(): void {
@@ -5037,20 +5037,6 @@ async function subscribeToRuntimeEvents(
       void client.call("runtimeEvents.unsubscribe", { subscriptionId: id }).catch(() => {});
     }
   };
-}
-
-/**
- * `subscribeToRuntimeEvents` for a stream with no project: notifications with
- * `projectId: null` and this stream's id. A notification that lands before the
- * subscribe answers is held until the id is known, then delivered.
- */
-async function subscribeToMachineRuntimeEvents(
-  client: RuntimeRpcClient,
-  request: { subscribeMethod: string; unsubscribeMethod: string; params?: Record<string, unknown> },
-  onEvent: (payload: Record<string, unknown>) => void,
-  onEnded: () => void,
-): Promise<() => void> {
-  return await subscribeMachineEvents(client, request, onEvent, onEnded);
 }
 
 function normalizeRuntimeEventsSubscribeResult(

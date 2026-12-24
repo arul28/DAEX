@@ -15,7 +15,8 @@
  *    the copy its last home wrote, so a relaunched computer carries on.
  *
  * A marker file keeps a restart from moving the home back after the person
- * moved the scout elsewhere: the adoption happens once.
+ * moved the scout elsewhere; if the scout later returns to pending DAEX Cloud,
+ * this computer re-claims and re-adopts it.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -23,6 +24,7 @@ import { CLOUD_BOT_HOME_ENV } from "../../../../account-directory/src/cloud/cont
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
+import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isBotId, type BotHome, type BotId, type BotSummary } from "../../../../desktop/src/shared/types/bots";
 import type { BotRegistryStore } from "./botRegistryStore";
 import type { BotsScope } from "./botScope";
@@ -39,6 +41,22 @@ const DEFAULT_READY_TIMEOUT_MS = 20_000;
 export function cloudBotHomeId(env: NodeJS.ProcessEnv = process.env): BotId | null {
   const value = env[CLOUD_BOT_HOME_ENV]?.trim() ?? "";
   return isBotId(value) ? value : null;
+}
+
+function hasValidClaimMarker(markerPath: string, expectedBotId: BotId, logger: Logger): boolean {
+  try {
+    const raw = JSON.parse(fs.readFileSync(markerPath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const record = raw as { botId?: unknown; instanceId?: unknown };
+    return record.botId === expectedBotId
+      && typeof record.instanceId === "string"
+      && record.instanceId.trim().length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      logger.warn("bots.cloud_home_marker_read_failed", { botId: expectedBotId, error: errorText(error) });
+    }
+    return false;
+  }
 }
 
 export function startCloudBotHome(deps: {
@@ -61,7 +79,7 @@ export function startCloudBotHome(deps: {
 }): () => void {
   const { botId, registry, logger } = deps;
   const marker = path.join(deps.stateDir, `cloud-home-${botId}.json`);
-  let claimedBefore = fs.existsSync(marker);
+  let claimedBefore = hasValidClaimMarker(marker, botId, logger);
   let deleted = false;
   let running = false;
   let disposed = false;
@@ -154,7 +172,7 @@ export function startCloudBotHome(deps: {
   const writeMovedMarkerIfFirst = (homeKind: string | null): void => {
     if (claimedBefore) return;
     fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
+    writeFileAtomic(
       marker,
       JSON.stringify({ botId, instanceId: deps.cloudInstanceId, skipped: "moved_away", at: new Date().toISOString() }),
       { mode: 0o600 },
@@ -162,6 +180,22 @@ export function startCloudBotHome(deps: {
     claimedBefore = true;
     stopRetry();
     logger.info("bots.cloud_home_skipped_moved", { botId, currentHomeKind: homeKind });
+  };
+
+  const resolveOtherCloudHome = async (home: BotHome | null): Promise<"proceed" | "stop"> => {
+    if (home?.kind !== "cloud" || home.instanceId == null || home.instanceId === deps.cloudInstanceId) return "proceed";
+    const state = await otherCloudComputerState(home.instanceId);
+    if (disposed || registry.isDeleted(botId)) return "stop";
+    if (state === "unknown") {
+      // A failed read is never treated as gone; retry instead of stealing or skipping permanently.
+      scheduleRetry();
+      return "stop";
+    }
+    if (state === "exists") {
+      writeMovedMarkerIfFirst(home.kind);
+      return "stop";
+    }
+    return "proceed";
   };
 
   const fromHomeHintOf = (bot: BotSummary, deviceId: string): CtoAdoptFromHomeHint | null => {
@@ -221,19 +255,7 @@ export function startCloudBotHome(deps: {
     running = true;
     try {
       const isReclaim = claimedBefore;
-      if (bot.home?.kind === "cloud" && bot.home.instanceId != null && bot.home.instanceId !== deps.cloudInstanceId) {
-        const state = await otherCloudComputerState(bot.home.instanceId);
-        if (disposed || registry.isDeleted(botId)) return;
-        if (state === "unknown") {
-          // A failed read is never treated as gone; retry instead of stealing or skipping permanently.
-          scheduleRetry();
-          return;
-        }
-        if (state === "exists") {
-          writeMovedMarkerIfFirst(bot.home.kind);
-          return;
-        }
-      }
+      if ((await resolveOtherCloudHome(bot.home)) === "stop") return;
 
       if (isReclaim) retryCount = 0;
       const fromHome = fromHomeHintOf(bot, deviceId);
@@ -248,42 +270,41 @@ export function startCloudBotHome(deps: {
           if (latest?.home?.kind === "machine") writeMovedMarkerIfFirst(latest.home.kind);
           return;
         }
-        if (latest.home?.kind === "cloud" && latest.home.instanceId != null && latest.home.instanceId !== deps.cloudInstanceId) {
-          const state = await otherCloudComputerState(latest.home.instanceId);
-          if (state !== "gone") {
-            if (state === "unknown") scheduleRetry();
-            else writeMovedMarkerIfFirst(latest.home.kind);
-            return;
-          }
-        }
+        if ((await resolveOtherCloudHome(latest.home)) === "stop") return;
       }
 
       const currentBot = registry.get(botId) ?? bot;
-      let claimedHome: BotHome = currentBot.home!;
+      const claimedHome: BotHome = currentBot.home && homeIsThis(currentBot.home)
+        ? currentBot.home
+        : {
+            kind: "cloud",
+            instanceId: deps.cloudInstanceId,
+            deviceId,
+            machineKey,
+            name: BRAND.CLOUD_NAME,
+            chosenAt: (deps.now?.() ?? new Date()).toISOString(),
+          };
       if (!homeIsThis(currentBot.home)) {
-        claimedHome = {
-          kind: "cloud",
-          instanceId: deps.cloudInstanceId,
-          deviceId,
-          machineKey,
-          name: BRAND.CLOUD_NAME,
-          chosenAt: (deps.now?.() ?? new Date()).toISOString(),
-        };
         await registry.write([{ part: "home", botId, value: claimedHome }]);
       }
-      const { set } = await deps.botsScope.hostScout(botId);
-      let adoptFailed = false;
-      const adopted = await set.accountCopy?.adopt({
+      const adoptArgs = {
         home: claimedHome,
         ...(fromHome ? { fromHome } : {}),
-      }).catch((error: unknown) => {
+      };
+      const { set } = await deps.botsScope.hostScout(botId, adoptArgs);
+      let adoptFailed = false;
+      const adopted = await set.accountCopy?.adopt(adoptArgs).catch((error: unknown) => {
         adoptFailed = true;
         logger.warn("bots.cloud_home_adopt_failed", { botId, error: errorText(error) });
         return null;
       });
       if (!adoptFailed) {
         fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(marker, JSON.stringify({ botId, instanceId: deps.cloudInstanceId, at: new Date().toISOString() }), { mode: 0o600 });
+        writeFileAtomic(
+          marker,
+          JSON.stringify({ botId, instanceId: deps.cloudInstanceId, at: new Date().toISOString() }),
+          { mode: 0o600 },
+        );
         claimedBefore = true;
         stopRetry();
       } else {

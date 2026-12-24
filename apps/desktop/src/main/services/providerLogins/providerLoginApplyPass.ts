@@ -998,8 +998,7 @@ export function createApplyPass(s: SyncShared) {
     if (signedOutSince()) return;
     const envProviders = takeover ? null : providers;
     const savedKeyMatchesEnvPass = (spec: (typeof SAVED_KEYS)[number]): boolean =>
-      !envProviders
-      || (spec.provider ? envProviders.has(spec.provider) : spec.providers.some((reader) => envProviders.has(reader)));
+      !envProviders || spec.providers.some((reader) => envProviders.has(reader));
     if (policy.savedKeysAndEnv && SAVED_KEYS.some(savedKeyMatchesEnvPass)) {
       for (const spec of SAVED_KEYS) {
         if (!savedKeyMatchesEnvPass(spec)) continue;

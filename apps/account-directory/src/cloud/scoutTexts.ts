@@ -529,7 +529,7 @@ const retryHelps = (error: unknown, eventAt: string, now: number): boolean =>
   && now - Date.parse(eventAt) < RETRY_FOR_MS;
 
 type ScoutTextsWebhookDeps = {
-  wakeBotComputer?: (userId: string, botId: string, now: number) => Promise<void>;
+  wakeBotComputer?: (userId: string, botId: string, hookId: string, now: number) => Promise<void>;
 };
 
 /** Hands one event to the scout's home through the relay hook. Throws when the relay did not keep it. */
@@ -552,7 +552,7 @@ async function deliver(
   });
   if (response.ok) {
     await response.body?.cancel().catch(() => {});
-    if (row.bot_id && deps?.wakeBotComputer) hold(waitUntil, deps.wakeBotComputer(row.user_id, row.bot_id, now));
+    if (row.bot_id && deps?.wakeBotComputer) hold(waitUntil, deps.wakeBotComputer(row.user_id, row.bot_id, row.hook_id, now));
     return;
   }
   // `inbox_full`: this account's computer has been off for a day's texts.

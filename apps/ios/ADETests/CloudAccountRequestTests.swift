@@ -980,4 +980,86 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(active.map(\.launchId), ["bot-mine"])
     XCTAssertTrue(CloudAccountStubProtocol.request?.url?.query?.contains("botId=bot_aaaaaaaaaaaaaaaaaaaaaaaaaa") == true)
   }
+
+  /// Contract: multiple held first messages for one scout stay in send order,
+  /// clear individually by id, and stop at the 20-message cap.
+  @MainActor
+  func testHeldFirstMessagesPreserveOrderAndCap() {
+    let store = BotsStore(testingOwner: "user-test")
+    let botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    XCTAssertTrue(store.holdFirstMessage("First", for: botId, launchId: "launch-1", clientSendId: "send-1"))
+    XCTAssertTrue(store.holdFirstMessage("Second", for: botId, launchId: "launch-1", clientSendId: "send-2"))
+    XCTAssertEqual(store.heldFirstMessages(for: botId).map(\.text), ["First", "Second"])
+    XCTAssertEqual(store.heldFirstMessages(for: botId).map(\.clientSendId), ["send-1", "send-2"])
+
+    // Cancelling or delivering one message leaves the other in place.
+    store.clearFirstMessage(for: botId, messageId: "send-1")
+    XCTAssertEqual(store.heldFirstMessages(for: botId).map(\.text), ["Second"])
+
+    for index in 3...21 {
+      XCTAssertTrue(store.holdFirstMessage("Msg \(index)", for: botId, clientSendId: "send-\(index)"))
+    }
+    XCTAssertEqual(store.heldFirstMessages(for: botId).count, BotsStore.maxHeldFirstMessagesPerBot)
+    XCTAssertFalse(store.holdFirstMessage("Overflow", for: botId, clientSendId: "send-22"))
+  }
+
+  /// Contract: an HTTP 404 on a scout chat queue send only means `.botComputerGone`
+  /// when signed in and the computer list was really read without failure.
+  @MainActor
+  func testBotNoAccessRequiresVerifiedInstanceListRead() throws {
+    let live = try JSONDecoder().decode(
+      CloudServerInstance.self,
+      from: Data(#"{"id":"inst-1","status":"sleeping","metadata":{"ade_machine_key":"mk-scout-1"}}"#.utf8)
+    )
+    XCTAssertEqual(
+      AccountCloudStore.botNoAccessSendOutcome(
+        machineKey: "mk-scout-1",
+        instances: [],
+        signedIn: true,
+        listReadFinished: true,
+        lastReadFailed: true
+      ),
+      .routeMissing
+    )
+    XCTAssertEqual(
+      AccountCloudStore.botNoAccessSendOutcome(
+        machineKey: "mk-scout-1",
+        instances: [],
+        signedIn: true,
+        listReadFinished: false,
+        lastReadFailed: false
+      ),
+      .routeMissing
+    )
+    XCTAssertEqual(
+      AccountCloudStore.botNoAccessSendOutcome(
+        machineKey: "mk-scout-1",
+        instances: [],
+        signedIn: false,
+        listReadFinished: true,
+        lastReadFailed: false
+      ),
+      .routeMissing
+    )
+    XCTAssertEqual(
+      AccountCloudStore.botNoAccessSendOutcome(
+        machineKey: "mk-scout-1",
+        instances: [live],
+        signedIn: true,
+        listReadFinished: true,
+        lastReadFailed: false
+      ),
+      .routeMissing
+    )
+    XCTAssertEqual(
+      AccountCloudStore.botNoAccessSendOutcome(
+        machineKey: "mk-scout-1",
+        instances: [],
+        signedIn: true,
+        listReadFinished: true,
+        lastReadFailed: false
+      ),
+      .botComputerGone
+    )
+  }
 }

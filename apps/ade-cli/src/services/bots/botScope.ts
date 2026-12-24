@@ -32,6 +32,8 @@ import {
 } from "../../../../desktop/src/shared/botRegistry";
 import { laneScreenDataFolders } from "../../../../desktop/src/main/services/macDesktop/laneScreenData";
 import { isBotId, type BotId, type BotSummary } from "../../../../desktop/src/shared/types/bots";
+import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
+import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import type { RuntimeActivityCounts } from "../../../../desktop/src/shared/types";
 import {
   botMemoryRoot,
@@ -81,11 +83,10 @@ type PurgedStateCache = {
   records: Record<string, PersistedPurgeRecord>;
 };
 
-// Machine-local cache of already-purged tombstones so restarts do not re-purge
-// them while other computers keep their own state.
-const purgedStateByScope = new WeakMap<BotsScope, PurgedStateCache>();
-
-function readPurgedState(filePath: string): Record<string, PersistedPurgeRecord> {
+function readPurgedState(
+  filePath: string,
+  logger?: Pick<Logger, "warn"> | null,
+): Record<string, PersistedPurgeRecord> {
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
     const source = raw && typeof raw === "object" && !Array.isArray(raw)
@@ -103,7 +104,10 @@ function readPurgedState(filePath: string): Record<string, PersistedPurgeRecord>
       if (clean.folders || clean.chats || clean.vault) out[id] = clean;
     }
     return out;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      logger?.warn("bots.scope_purge_state_read_failed", { error: errorText(error) });
+    }
     return {};
   }
 }
@@ -113,13 +117,10 @@ function writePurgedState(
   records: Record<string, PersistedPurgeRecord>,
   logger?: Pick<Logger, "warn"> | null,
 ): void {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmpPath, `${JSON.stringify({ v: 1, bots: records }, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmpPath, filePath);
+    writeFileAtomic(filePath, `${JSON.stringify({ v: 1, bots: records }, null, 2)}\n`, { mode: 0o600 });
   } catch (error) {
-    try { fs.rmSync(tmpPath, { force: true }); } catch {}
     logger?.warn("bots.scope_purge_state_save_failed", { error: errorText(error) });
   }
 }
@@ -204,6 +205,8 @@ export class BotsScope implements BotsScopeHandle {
   private readonly sessionBots = new Map<string, BotId>();
   /** One host step per scout at a time (set, then its chat). */
   private readonly hosting = new Map<BotId, Promise<BotServiceSet>>();
+  /** Scouts whose initial hosting (including bounded adoption) has finished. */
+  private readonly hosted = new Set<BotId>();
   private readonly detachers: Array<() => void> = [];
   /** Each hosted scout's model mirror (`ScoutsLink.attachBrain`). */
   private readonly brains = new Map<BotId, { noteIdentityChanged: () => void; stop: () => void }>();
@@ -216,6 +219,8 @@ export class BotsScope implements BotsScopeHandle {
   private readonly foldersPurged = new Set<BotId>();
   /** Deleted scouts whose synced account vault copy has been purged. */
   private readonly vaultPurged = new Set<BotId>();
+  /** Machine-local cache of already-purged tombstones so restarts do not re-purge them. */
+  private purgedStateCache: PurgedStateCache | null = null;
   /** The scope booted once to purge a deleted scout's chat (`purgeDeleted`); never again if it failed. */
   private purgeBootTried = false;
   private disposed = false;
@@ -286,6 +291,7 @@ export class BotsScope implements BotsScopeHandle {
       // than getting this released set back from `hosting`.
       this.services.remove(set.botId);
       this.hosting.delete(set.botId);
+      this.hosted.delete(set.botId);
       this.brains.get(set.botId)?.stop();
       this.brains.delete(set.botId);
       for (const [sessionId, botId] of this.sessionBots) if (botId === set.botId) this.sessionBots.delete(sessionId);
@@ -341,10 +347,10 @@ export class BotsScope implements BotsScopeHandle {
     const stateRoot = resolveBotsStateRoot(layout);
     const workspacesRoot = resolveBotsWorkspacesRoot(layout);
     const purgedFile = path.join(path.dirname(stateRoot), "purged.json");
-    let cache = purgedStateByScope.get(this);
+    let cache = this.purgedStateCache;
     if (!cache || cache.filePath !== purgedFile) {
-      cache = { filePath: purgedFile, records: readPurgedState(purgedFile) };
-      purgedStateByScope.set(this, cache);
+      cache = { filePath: purgedFile, records: readPurgedState(purgedFile, this.options.logger) };
+      this.purgedStateCache = cache;
     }
     // Every path is built from an id `isBotId` checked: nothing outside these
     // roots can be named. The last ones hold its own browser's sign-ins.
@@ -357,7 +363,12 @@ export class BotsScope implements BotsScopeHandle {
     const vault = this.options.accountStores()?.vault ?? null;
     const cachedVaultItems = vault
       ? (() => {
-        try { return vault.list("all"); } catch { return null; }
+        try {
+          return vault.list("all");
+        } catch (error) {
+          this.options.logger.warn("bots.scope_purge_vault_read_failed", { error: errorText(error) });
+          return null;
+        }
       })()
       : null;
 
@@ -520,20 +531,27 @@ export class BotsScope implements BotsScopeHandle {
   }
 
   /** Boots the scope when needed and hosts the scout: its services, then its chat. */
-  async hostScout(botId: BotId): Promise<{ runtime: AdeRuntime; set: BotServiceSet }> {
+  async hostScout(
+    botId: BotId,
+    adopt?: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null },
+  ): Promise<{ runtime: AdeRuntime; set: BotServiceSet }> {
     const runtime = await this.getRuntime();
     // Disposal may have started while the scope booted: host nothing it won't see.
     this.assertNotDisposed();
     let pending = this.hosting.get(botId);
     if (!pending) {
-      pending = this.host(botId, runtime);
+      pending = this.host(botId, runtime, adopt);
       this.hosting.set(botId, pending);
       pending.catch(() => this.hosting.delete(botId));
     }
     return { runtime, set: await pending };
   }
 
-  private async host(botId: BotId, runtime: AdeRuntime): Promise<BotServiceSet> {
+  private async host(
+    botId: BotId,
+    runtime: AdeRuntime,
+    adopt?: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null },
+  ): Promise<BotServiceSet> {
     this.assertNotDisposed();
     const bot = this.options.registry.get(botId);
     if (!bot) throw new Error(`No ${BRAND.BOT_NOUN} ${botId} is on this account.`);
@@ -553,7 +571,7 @@ export class BotsScope implements BotsScopeHandle {
     fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
     const laneId = await this.laneId(runtime);
     this.assertNotDisposed();
-    const needsAdopt = Boolean(set.accountCopy && !set.accountCopy.isTakenForCurrentHome());
+    const needsAdopt = Boolean(set.accountCopy && (adopt?.fromHome || !set.accountCopy.isTakenForCurrentHome()));
     const ensureArgs = {
       identityKey: "cto" as const,
       botId,
@@ -572,7 +590,7 @@ export class BotsScope implements BotsScopeHandle {
     if (needsAdopt && set.accountCopy) {
       let adoptTimer: ReturnType<typeof setTimeout> | null = null;
       await Promise.race([
-        set.accountCopy.adopt({}).catch((error: unknown) => {
+        set.accountCopy.adopt(adopt ?? {}).catch((error: unknown) => {
           this.options.logger.warn("bots.scope_auto_adopt_failed", { botId, error: errorText(error) });
         }),
         new Promise<void>((resolve) => {
@@ -586,6 +604,7 @@ export class BotsScope implements BotsScopeHandle {
       await chat.ensureIdentitySession(ensureArgs, { skipIntro: true });
       this.assertNotDisposed();
     }
+    this.hosted.add(botId);
     reportScoutHosted(runtime.productAnalyticsService);
     return set;
   }
@@ -716,6 +735,15 @@ export class BotsScope implements BotsScopeHandle {
   /** True for a scout this scope hosts now. */
   hostsScoutNow(botId: string): boolean {
     return isBotId(botId) && Boolean(this.services.get(botId));
+  }
+
+  /** The chat session id of a scout this scope has finished hosting (after initial adoption), or null. */
+  hostedChatId(botId: BotId): string | null {
+    if (!this.hosted.has(botId) || !this.services.get(botId) || !this.bootedRuntimeNow) return null;
+    for (const [sessionId, owner] of this.sessionBots) {
+      if (owner === botId) return sessionId;
+    }
+    return null;
   }
 
   /** The sync viewers' fan-out of the scouts' screens, made on first watch, one per runtime. */
@@ -914,6 +942,7 @@ export class BotsScope implements BotsScopeHandle {
     for (const detach of this.detachers.splice(0)) detach();
     for (const brain of this.brains.values()) brain.stop();
     this.brains.clear();
+    this.hosted.clear();
     const sets = this.services.list();
     for (const set of sets) this.services.remove(set.botId);
     await Promise.all(sets.map((set) => disposeBotServices(set)));
