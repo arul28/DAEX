@@ -2670,7 +2670,7 @@ function AgentChatComposerImpl({
   pendingInput,
   pendingInputQueue,
   onSelectPendingInput,
-  pendingInputLoading = false,
+  pendingInputLoading = null,
   approvalResponding,
   pendingInputError,
   pendingInputRestoredDraft,
@@ -3011,8 +3011,12 @@ function AgentChatComposerImpl({
    */
   pendingInputQueue?: readonly PendingInputStackEntry[];
   onSelectPendingInput?: (itemId: string) => void;
-  /** This chat is still loading, so a card may be open that `pendingInput` does not show yet. */
-  pendingInputLoading?: boolean;
+  /**
+   * This chat is still loading, so a card may be open that `pendingInput` does
+   * not show yet: nothing of it is read ("unread"), or only what arrived before
+   * its history ("partial").
+   */
+  pendingInputLoading?: "unread" | "partial" | null;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -8435,7 +8439,9 @@ function AgentChatComposerImpl({
     if (saved === undefined) return;
     // Back in a chat whose question may still be open: the text in the editor is
     // the answer left there. Letting go now would set that aside as a message.
-    if (pendingInputLoading && !questionSeenOpenRef.current) return;
+    // A card seen open on this visit and gone from a partial read did close.
+    if (pendingInputLoading === "unread") return;
+    if (pendingInputLoading === "partial" && !questionSeenOpenRef.current) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
