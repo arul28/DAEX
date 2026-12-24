@@ -31,6 +31,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runGit, type GitRunResult } from "../git/git";
+import { copyGitIndex } from "../git/privateIndex";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
@@ -602,7 +603,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     const pathspecFile = leaveOut.length ? path.join(os.tmpdir(), `ade-remote-work-paths-${randomUUID()}`) : null;
     try {
       try {
-        fs.copyFileSync(indexPath, tempIndex);
+        copyGitIndex(indexPath, tempIndex);
       } catch {
         // No index yet: git builds one from scratch.
       }

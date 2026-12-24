@@ -9,6 +9,8 @@ import type {
 import { gitStdoutOrThrow, runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
+import { hasLocalBranch } from "../git/branchSafety";
+import { copyGitIndex } from "../git/privateIndex";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { foldsCase } from "../../../shared/pathCase";
@@ -335,7 +337,7 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string; in
   try {
     const indexPath = path.join(tempDir, "index");
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
+    if (fs.existsSync(realIndex)) copyGitIndex(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", head], env);
     await refuseChangedSecrets(topLevel, [head], env);
     await stageOutsideDataFolders(topLevel, env);
@@ -402,13 +404,17 @@ export async function readStagedVersionCommit(args: { worktreePath: string; head
   const realIndex = path.resolve(topLevel, await gitOut(topLevel, ["rev-parse", "--git-path", "index"]));
   if (!fs.existsSync(realIndex)) return null;
   const head = await resolveCommit(topLevel, args.head ?? "HEAD");
-  // Nothing committed yet: there is no commit to put it on, and the caller names one when it can.
-  if (!head) return null;
+  if (!head) {
+    const branch = args.head ? "" : (await gitOut(topLevel, ["symbolic-ref", "HEAD"])).replace(/^refs\/heads\//, "");
+    if (!branch || await hasLocalBranch(topLevel, branch)) throw new Error(`${BRAND.NAME} couldn't read the last commit.`);
+    // Nothing committed yet: there is no commit to put it on, and the caller names one when it can.
+    return null;
+  }
   const tempDir = makeTempDir();
   try {
     const indexPath = path.join(tempDir, "index");
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
-    fs.copyFileSync(realIndex, indexPath);
+    copyGitIndex(realIndex, indexPath);
     if (await gitOut(topLevel, ["ls-files", "--unmerged"], env)) return null;
     const notOnDisk = new Set(await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--ignore-submodules=dirty", "-z"], env));
     if (notOnDisk.size === 0) return null;

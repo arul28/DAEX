@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { gitStdoutOrThrow, GitTimeoutError, runGit, runGitOrThrow } from "../git/git";
 import { GIT_TREE_WRITE_TIMEOUT_MS } from "../git/gitTimeouts";
+import { copyGitIndex } from "../git/privateIndex";
 import { describeUnsavedNestedRepoWork, describeWorkInOtherRepos } from "../git/worktreeState";
 import { readStagedVersionCommit, stagedBranchName } from "../chat/handoffGitBundle";
 import type { Logger } from "../logging/logger";
@@ -161,7 +162,7 @@ async function writeWorkingTree(worktreePath: string): Promise<string> {
       const absolute = path.isAbsolute(indexPath) ? indexPath : path.join(worktreePath, indexPath);
       // A copy keeps git's stat cache, so only changed files are hashed again.
       try {
-        await fs.promises.copyFile(absolute, tempIndex);
+        copyGitIndex(absolute, tempIndex);
       } catch {
         // No index yet (a fresh checkout): `add -A` builds one from scratch.
       }
