@@ -382,7 +382,7 @@ struct SendToMacCard: View {
 
   private var machineRow: some View {
     HStack(spacing: 10) {
-      LaneSharePresenceDot(live: syncService.connectionState == .connected, tone: machineTone, size: 7)
+      LaneSharePresenceDot(live: syncService.presentedLink.showsLive, tone: machineTone, size: 7)
       Image(systemName: "desktopcomputer")
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textSecondary)
@@ -406,7 +406,7 @@ struct SendToMacCard: View {
 
   /// The computer can't take it now: the send waits, muted, until it connects.
   private var machineOffline: Bool {
-    switch syncService.connectionState {
+    switch syncService.presentedConnectionState {
     case .connected, .connecting: return false
     case .error, .disconnected: return true
     }
@@ -433,7 +433,7 @@ struct SendToMacCard: View {
   }
 
   private var machineSecondaryLabel: String? {
-    switch syncService.connectionState {
+    switch syncService.presentedConnectionState {
     case .connected:
       return "Connected"
     case .connecting:
@@ -446,7 +446,7 @@ struct SendToMacCard: View {
   }
 
   private var machineTone: ADEKitTone {
-    switch syncService.connectionState {
+    switch syncService.presentedConnectionState {
     case .connected: return .ok
     case .connecting: return .warn
     case .error: return .crit

@@ -86,11 +86,57 @@ extension WorkRootListScreen {
     }
   }
 
+  /// Rebuilds the list off the main thread. The first build of a project, one
+  /// after the list was covered, and one for the person's own choice start at
+  /// once; new data waits a moment for more of it. A build that runs for the
+  /// same list is let finish and then runs again: cancelled on every change, a
+  /// streaming chat could keep one from ever landing.
   @MainActor
   func scheduleSessionPresentationRebuild() {
+    // A copy's chats are in the database. Before they are read, a build would
+    // say that there are none.
+    if let projectId = syncService.activeProjectId, loadedProjectionProjectId != projectId { return }
+    let scope = syncService.screenScope
+    let choices = listChoices
+    let choicesChanged = bookkeeping.builtChoices.map { $0 != choices } ?? false
+    let listReturned = bookkeeping.listReturned
+    if sessionPresentationRebuildTask != nil, bookkeeping.builtScope == scope, !choicesChanged, !listReturned {
+      bookkeeping.rebuildsAgain = true
+      return
+    }
+    let startsNow = presented.scope != scope || listReturned || choicesChanged
     sessionPresentationRebuildTask?.cancel()
     sessionPresentationRebuildGeneration += 1
+    bookkeeping.listReturned = false
+    bookkeeping.builtScope = scope
+    bookkeeping.builtChoices = choices
     let generation = sessionPresentationRebuildGeneration
+    let priority: TaskPriority = startsNow ? .userInitiated : .utility
+
+    sessionPresentationRebuildTask = Task(priority: priority) { @MainActor in
+      if !startsNow {
+        try? await Task.sleep(for: .milliseconds(40))
+        guard !Task.isCancelled else { return }
+      }
+      bookkeeping.rebuildsAgain = false
+      let input = sessionPresentationBuildInput()
+      let built = await Task.detached(priority: priority) {
+        workPrepareAndBuildRootSessionPresentation(input: input)
+      }.value
+      guard !Task.isCancelled, generation == sessionPresentationRebuildGeneration else { return }
+      sessionPresentationRebuildTask = nil
+      guard syncService.screenScope == scope else { return }
+      installSessionPresentation(built, scope: scope, choicesChanged: choicesChanged)
+      if bookkeeping.rebuildsAgain {
+        bookkeeping.rebuildsAgain = false
+        scheduleSessionPresentationRebuild()
+      }
+    }
+  }
+
+  @MainActor
+  private func sessionPresentationBuildInput() -> WorkRootPresentationBuildInput {
+    let inputs = bookkeeping.inputs ?? self.inputs
     let activeProjectId = syncService.activeProjectId
     let localProjectionIsCurrent = activeProjectId != nil
       && loadedProjectionProjectId == activeProjectId
@@ -99,7 +145,7 @@ extension WorkRootListScreen {
     let remoteRowsAreCurrent = (localProjectionIsCurrent || syncService.isAccountProjectScope)
       && inputs.remoteMachineReposProjectId == syncService.activeProject?.id
     let searchTextSnapshot = searchText
-    let input = WorkRootPresentationBuildInput(
+    return WorkRootPresentationBuildInput(
       localSessions: localProjectionIsCurrent ? sessions : [],
       localLanes: localProjectionIsCurrent ? lanes : [],
       localArchivedLanes: localProjectionIsCurrent ? archivedLanes : [],
@@ -113,8 +159,7 @@ extension WorkRootListScreen {
       knownSideChatSessionIds: syncService.knownSideChatSessionIds,
       knownIdentitySessionIds: syncService.knownIdentitySessionIds,
       deletingLaneIds: syncService.pendingLaneDeletionIds,
-      focusedRosterLive: localProjectionIsCurrent && focusedListed && activeRoster != nil
-        && syncService.connectionState == .connected && syncService.rosterLiveOnConnection,
+      focusedRosterLive: focusedRosterShowsLive() && localProjectionIsCurrent && focusedListed && activeRoster != nil,
       pullRequests: localProjectionIsCurrent ? pullRequests : [],
       githubPrs: localProjectionIsCurrent ? syncService.laneGithubPrItems : [],
       optimisticSessions: optimisticSessions,
@@ -133,40 +178,94 @@ extension WorkRootListScreen {
       laneReturnState: bookkeeping.laneReturnState,
       hiddenSessionIds: syncService.cloudDeletesToHide()
     )
+  }
 
-    sessionPresentationRebuildTask = Task.detached(priority: .utility) {
-      try? await Task.sleep(for: .milliseconds(40))
-      guard !Task.isCancelled else { return }
-      let built = workPrepareAndBuildRootSessionPresentation(input: input)
-      guard !Task.isCancelled else { return }
-      await MainActor.run {
-        guard generation == sessionPresentationRebuildGeneration,
-              !Task.isCancelled,
-              syncService.activeProjectId == activeProjectId else { return }
-        syncService.setWorkListRemoteChats(built.remoteChats)
-        if !built.startedElsewhereIds.isEmpty {
-          for sessionId in built.startedElsewhereIds {
-            optimisticSessions[sessionId] = nil
-            chatSummaries[sessionId] = nil
-          }
-        }
-        bookkeeping.laneReturnState = built.presentation.laneReturnState
-        if sessionPresentation != built.presentation {
-          sessionPresentation = built.presentation
-        }
-        pruneSelection(toVisible: built.presentation.mergedSessions)
-        prefetchChatThreads(for: built.presentation.displaySessions)
-        pruneStaleQuietOpenMarkers(sessions: built.presentation.mergedSessions)
-        sessionPresentationRebuildTask = nil
-        // Re-arm unconditionally, even when the presentation was unchanged: the
-        // deadline this rebuild just crossed is gone, and the next one has to be
-        // scheduled off the rows that are actually on screen.
-        armSnoozeRegroupRefresh(
-          sessions: built.presentation.mergedSessions,
-          chatSummaries: built.effectiveChatSummaries
-        )
-      }
+  @MainActor
+  private func installSessionPresentation(
+    _ built: WorkRootPreparedPresentationResult,
+    scope: String,
+    choicesChanged: Bool
+  ) {
+    let next = built.presentation
+    let isFirst = presented.scope != scope
+    let foundNone = next.mergedSessions.isEmpty
+    let readIsComplete = workReadIsComplete(bookkeeping.inputs ?? inputs)
+    // The rows of the project's other copy stay until this copy's arrive, or a
+    // finished read says that it has none.
+    if isFirst, foundNone, !readIsComplete, !sessionPresentation.mergedSessions.isEmpty { return }
+
+    syncService.setWorkListRemoteChats(built.remoteChats)
+    for sessionId in built.startedElsewhereIds {
+      optimisticSessions[sessionId] = nil
+      chatSummaries[sessionId] = nil
     }
+    bookkeeping.laneReturnState = next.laneReturnState
+    show(next, movesRows: !isFirst && !choicesChanged)
+    let nowPresented = WorkListPresented(
+      scope: scope,
+      isEmpty: foundNone && (readIsComplete || (!isFirst && presented.isEmpty))
+    )
+    if presented != nowPresented { presented = nowPresented }
+    // Under a chat the list goes on reading until it has rows, or knows that
+    // there are none.
+    if firstReadPending, !foundNone || readIsComplete { firstReadPending = false }
+    rememberList(next)
+    pruneSelection(toVisible: next.mergedSessions)
+    prefetchChatThreads(for: next.displaySessions)
+    pruneStaleQuietOpenMarkers(sessions: next.mergedSessions)
+    // Re-arm unconditionally, even when the presentation was unchanged: the
+    // deadline this rebuild just crossed is gone, and the next one has to be
+    // scheduled off the rows that are actually on screen.
+    armSnoozeRegroupRefresh(
+      sessions: next.mergedSessions,
+      chatSummaries: built.effectiveChatSummaries
+    )
+  }
+
+  /// `movesRows`: new data for the list on screen. What the rows say changes at
+  /// once, a chat that now needs the person included. Rows only change places
+  /// while the list rests, so none moves away under a finger.
+  @MainActor
+  private func show(_ next: WorkRootSessionPresentation, movesRows: Bool) {
+    bookkeeping.heldPresentation = nil
+    guard movesRows, !next.hasSamePlaces(as: sessionPresentation) else {
+      if sessionPresentation != next { sessionPresentation = next }
+      return
+    }
+    guard !bookkeeping.listIsMoving else {
+      bookkeeping.heldPresentation = next
+      let kept = next.keepingPlaces(of: sessionPresentation)
+      if sessionPresentation != kept { sessionPresentation = kept }
+      return
+    }
+    bookkeeping.places.moveRows(reduceMotion: reduceMotion) { sessionPresentation = next }
+  }
+
+  /// The list came to rest: the newest order, once.
+  @MainActor
+  func showHeldPresentation() {
+    guard !bookkeeping.listIsMoving, let held = bookkeeping.heldPresentation else { return }
+    show(held, movesRows: true)
+  }
+
+  /// Keeps the list for the next time this project is opened
+  /// (`WorkListMemory`). A lane link's own framing is not how it was left.
+  @MainActor
+  private func rememberList(_ presentation: WorkRootSessionPresentation) {
+    guard !workViewStateDeeplinkActive else { return }
+    #if DEBUG
+    if WorkRootPreviewFixture.active != nil { return }
+    #endif
+    WorkListMemory(
+      projectId: loadedProjectionProjectId,
+      sessions: sessions,
+      lanes: lanes,
+      archivedLanes: archivedLanes,
+      chatSummaries: chatSummaries,
+      pullRequests: pullRequests,
+      presentation: presentation,
+      presented: presented
+    ).store(syncService)
   }
 
   /// Drops selected rows that are no longer in the list. Runs where the
@@ -227,20 +326,54 @@ extension WorkRootListScreen {
     snoozeRegroupTask = nil
   }
 
+  /// Another project is open, or another copy of the same one. `keepingShown`:
+  /// the same project handed over to a computer's copy. Its rows stay on screen
+  /// until that copy's first build replaces them in one update; cleared here,
+  /// the list went blank and came back.
   @MainActor
-  /// `keepOpenPage`: the project id changed under the same account project,
-  /// so the open chat or launch page stays; the list data still reloads.
-  func resetWorkProjectionForProjectChange(_ projectId: String?, keepOpenPage: Bool = false) {
-    guard loadedProjectionProjectId != projectId
+  func showProjectRows(keepingShown: Bool) {
+    sessionPresentationRebuildTask?.cancel()
+    sessionPresentationRebuildTask = nil
+    sessionPresentationRebuildGeneration += 1
+    cancelSnoozeRegroupRefresh()
+    bookkeeping.rebuildsAgain = false
+    bookkeeping.heldPresentation = nil
+    bookkeeping.builtChoices = nil
+    let memory = WorkListMemory.recall(syncService)
+    loadedProjectionProjectId = memory?.projectId
+    sessions = memory?.sessions ?? []
+    lanes = memory?.lanes ?? []
+    archivedLanes = memory?.archivedLanes ?? []
+    chatSummaries = memory?.chatSummaries ?? [:]
+    pullRequests = memory?.pullRequests ?? []
+    optimisticSessions = [:]
+    if !keepingShown {
+      sessionPresentation = memory?.presentation ?? .empty
+      presented = memory?.presented ?? WorkListPresented()
+      selectedSessionIds = []
+      isSelecting = false
+      errorMessage = nil
+      cloudReadFailed = false
+    }
+    firstReadPending = true
+    lastWorkProjectionReloadRevision = nil
+    lastWorkLocalProjectionReload = .distantPast
+    lastCoalescedChatSummaryRefresh = .distantPast
+    bookkeeping.summaryLaneSignatures = [:]
+    bookkeeping.readSummaryLaneIds = []
+    bookkeeping.lastFullChatSummarySweep = .distantPast
+  }
+
+  /// No computer's copy is open: there is no database to read rows from. What
+  /// the list shows comes from the rosters and stays.
+  @MainActor
+  private func dropDatabaseRows() {
+    guard loadedProjectionProjectId != nil
       || !sessions.isEmpty
       || !lanes.isEmpty
       || !chatSummaries.isEmpty
       || !pullRequests.isEmpty
     else { return }
-    sessionPresentationRebuildTask?.cancel()
-    sessionPresentationRebuildTask = nil
-    sessionPresentationRebuildGeneration += 1
-    cancelSnoozeRegroupRefresh()
     loadedProjectionProjectId = nil
     sessions = []
     lanes = []
@@ -248,19 +381,25 @@ extension WorkRootListScreen {
     chatSummaries = [:]
     pullRequests = []
     optimisticSessions = [:]
-    sessionPresentation = .empty
-    selectedSessionIds = []
-    isSelecting = false
-    if !keepOpenPage {
-      selectedSessionTransitionId = nil
-      path = NavigationPath()
-      cloudLaunchPageOpen = false
-    }
     lastWorkProjectionReloadRevision = nil
-    lastWorkLocalProjectionReload = .distantPast
-    lastCoalescedChatSummaryRefresh = .distantPast
-    bookkeeping.summaryLaneSignatures = [:]
-    bookkeeping.lastFullChatSummarySweep = .distantPast
+  }
+
+  /// Whether the open computer's roster counts as live for the list. It starts
+  /// over with every connection, and a return to the app makes a new one: the
+  /// roster from before stands until the new one is here.
+  @MainActor
+  private func focusedRosterShowsLive() -> Bool {
+    guard syncService.presentedLink.showsLive else {
+      bookkeeping.rosterLiveMachineKey = nil
+      return false
+    }
+    let machineKey = syncService.focusedMachineKey
+    if syncService.rosterLiveOnConnection {
+      bookkeeping.rosterLiveMachineKey = machineKey
+      return true
+    }
+    return syncService.presentedLink == .resuming
+      || (machineKey != nil && bookkeeping.rosterLiveMachineKey == machineKey)
   }
 
   @MainActor
@@ -285,20 +424,28 @@ extension WorkRootListScreen {
     scheduleSessionPresentationRebuild()
   }
 
+  /// Ends when the rows were read and are on screen. The rest goes on after it
+  /// and only changes what rows say: held open for the slowest computer, the
+  /// list hung pulled down while its rows changed in waves.
   @MainActor
   func refreshFromPullGesture() async {
     // A computer made since the last look (from the web, another phone or a
     // New computer) lists its chats once the account's machines and ADE Cloud
     // computers are read again.
-    async let cloud = syncService.readCloudForPull()
-    await reload(refreshRemote: true, clearRetainedWorkSessions: true)
-    let cloudRead = await cloud
-    if cloudReadFailed == cloudRead { cloudReadFailed = !cloudRead }
-    if errorMessage == nil {
-      withAnimation(ADEMotion.emphasis(reduceMotion: reduceMotion)) {
-        refreshFeedbackToken += 1
-      }
+    let cloud = Task { @MainActor in
+      let read = await syncService.readCloudForPull()
+      if cloudReadFailed == read { cloudReadFailed = !read }
     }
+    // With no computer's copy open that read is the whole refresh.
+    guard syncService.activeProjectId != nil else {
+      await cloud.value
+      if !cloudReadFailed { refreshFeedbackToken += 1 }
+      return
+    }
+    await reload(refreshRemote: true, clearRetainedWorkSessions: true, awaitsSummaries: false)
+    scheduleSessionPresentationRebuild()
+    await sessionPresentationRebuildTask?.value
+    if errorMessage == nil { refreshFeedbackToken += 1 }
   }
 
   #if DEBUG
@@ -317,27 +464,35 @@ extension WorkRootListScreen {
       fixture.pushChatSessionId = nil
       Task { @MainActor in
         try? await Task.sleep(for: .seconds(delay))
-        path.append(WorkSessionRoute(sessionId: sessionId))
+        let route = WorkSessionRoute(sessionId: sessionId)
+        openRoute = route
+        path.append(route)
       }
     }
     return true
   }
   #endif
 
+  /// `awaitsSummaries`: also wait for every lane's chat list from the computer.
   @MainActor
-  func reload(refreshRemote: Bool = false, clearRetainedWorkSessions: Bool = false) async {
+  func reload(
+    refreshRemote: Bool = false,
+    clearRetainedWorkSessions: Bool = false,
+    awaitsSummaries: Bool = true
+  ) async {
     #if DEBUG
     if installPreviewFixtureIfActive() { return }
     #endif
     guard let requestedProjectId = syncService.activeProjectId else {
-      resetWorkProjectionForProjectChange(nil)
+      dropDatabaseRows()
       return
     }
-    // A remote refresh needs a live link. Without one it would only write a
-    // "requires a live connection" failure over the cached rows; the person
-    // asking (Retry, pull to refresh) gets the links recovering instead, and
-    // the attach that follows re-hydrates the list.
-    let linkLive = syncService.canSendLiveRequests()
+    // A remote refresh needs a link, and waits for one that is being dialed
+    // after a return to the app. With none it would only write a "requires a
+    // live connection" failure over the cached rows; the person asking (Retry,
+    // pull to refresh) gets the links recovering instead, and the attach that
+    // follows re-hydrates the list.
+    let linkLive = syncService.canAskForLiveRequests()
     if refreshRemote, !linkLive {
       syncService.recoverConnectionsIfStale(reason: "work_reload")
     }
@@ -364,8 +519,13 @@ extension WorkRootListScreen {
       if isLive {
         lastCoalescedChatSummaryRefresh = Date()
         bookkeeping.lastFullChatSummarySweep = Date()
+        let previous = bookkeeping.summaryLaneSignatures
         bookkeeping.summaryLaneSignatures = workLaneSessionSignatures(projection.sessions)
-        await refreshChatSummaries(for: projection.lanes, projectId: requestedProjectId)
+        let lanes = projection.lanes
+        let summaries = Task { @MainActor in
+          await refreshChatSummaries(for: lanes, projectId: requestedProjectId, previousSignatures: previous)
+        }
+        if awaitsSummaries { await summaries.value }
       }
       if errorMessage != nil {
         errorMessage = nil
@@ -426,6 +586,9 @@ extension WorkRootListScreen {
     if optimisticSessions != nextOptimisticSessions {
       optimisticSessions = nextOptimisticSessions
     }
+    // The first rows of a project go up now, not after what the callers ask
+    // its computer next.
+    if presented.scope != syncService.screenScope { scheduleSessionPresentationRebuild() }
     return true
   }
 
@@ -436,7 +599,7 @@ extension WorkRootListScreen {
     if installPreviewFixtureIfActive() { return }
     #endif
     guard let requestedProjectId = syncService.activeProjectId else {
-      resetWorkProjectionForProjectChange(nil)
+      dropDatabaseRows()
       return
     }
     do {
@@ -466,6 +629,7 @@ extension WorkRootListScreen {
           )
           if fullSweep || !changed.isEmpty {
             if fullSweep { bookkeeping.lastFullChatSummarySweep = now }
+            let previous = bookkeeping.summaryLaneSignatures
             bookkeeping.summaryLaneSignatures = signatures
             ScrollDiagnostics.shared.event("work.summaryRefresh", [
               "lanes": fullSweep ? projection.lanes.count : changed.count,
@@ -473,7 +637,8 @@ extension WorkRootListScreen {
             ])
             await refreshChatSummaries(
               for: fullSweep ? projection.lanes : projection.lanes.filter { changed.contains($0.id) },
-              projectId: requestedProjectId
+              projectId: requestedProjectId,
+              previousSignatures: previous
             )
           }
         }
@@ -491,7 +656,11 @@ extension WorkRootListScreen {
   }
 
   @MainActor
-  func refreshChatSummaries(for lanes: [LaneSummary], projectId: String) async {
+  func refreshChatSummaries(
+    for lanes: [LaneSummary],
+    projectId: String,
+    previousSignatures: [String: Int]
+  ) async {
     let lanesToRefresh: [LaneSummary] = {
       let activeLanes = lanes.filter { $0.archivedAt == nil }
       guard syncService.prefersReducedSyncLoad else { return activeLanes }
@@ -511,6 +680,12 @@ extension WorkRootListScreen {
         let lhsRank = laneRefreshPriorityRank(laneId: lhs.id, selectedLaneId: selected, priorityLaneIds: priorityLaneIds)
         let rhsRank = laneRefreshPriorityRank(laneId: rhs.id, selectedLaneId: selected, priorityLaneIds: priorityLaneIds)
         return lhsRank < rhsRank
+      }
+      // A lane left out here is asked for on a later tick, if it was never read
+      // or has changed since it was.
+      for lane in prioritized.dropFirst(6) {
+        bookkeeping.summaryLaneSignatures[lane.id] = bookkeeping.readSummaryLaneIds.contains(lane.id)
+          ? previousSignatures[lane.id] : nil
       }
       return Array(prioritized.prefix(6))
     }()
@@ -563,19 +738,13 @@ extension WorkRootListScreen {
               return bk.inFlightSummaryLaneIds.insert(laneId).inserted
             }
             guard acquired else { return [] }
-            let pairs: [(String, AgentChatSessionSummary)]
-            do {
-              let summaries = try await service.listChatSessions(laneId: laneId)
-              pairs = summaries.map { ($0.sessionId, $0) }
-            } catch {
-              pairs = []
-            }
+            let summaries = try? await service.listChatSessions(laneId: laneId)
             await MainActor.run {
-              if bk.chatSummaryRefreshGeneration == generation {
-                bk.inFlightSummaryLaneIds.remove(laneId)
-              }
+              guard bk.chatSummaryRefreshGeneration == generation else { return }
+              bk.inFlightSummaryLaneIds.remove(laneId)
+              if summaries != nil { bk.readSummaryLaneIds.insert(laneId) }
             }
-            return pairs
+            return (summaries ?? []).map { ($0.sessionId, $0) }
           }
 
           guard !Task.isCancelled,
@@ -638,6 +807,15 @@ extension WorkRootListScreen {
   }
 
   func togglePin(_ session: TerminalSessionSummary) {
+    // Another computer keeps its chats' pins, and one that does not reach it
+    // fails without a word.
+    if let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey,
+       let machine = syncService.machineFleet?.machine(for: machineKey),
+       let away = WorkAwayMachine(machine), away.blockedLine != nil {
+      ADEHaptics.error()
+      actionErrorMessage = away.hint
+      return
+    }
     Task {
       do {
         try await syncService.setSessionPinned(sessionId: session.id, pinned: !session.pinned)
@@ -846,7 +1024,41 @@ extension WorkRootListScreen {
     }
   }
 
-  func openSession(_ session: TerminalSessionSummary) {
+  /// A row carried over from the project's other copy names its lane the way
+  /// that copy did. Until this copy's own rows are up, a tap opens the chat
+  /// this copy lists under that id.
+  @MainActor
+  private func currentRow(_ session: TerminalSessionSummary) -> TerminalSessionSummary {
+    guard presented.scope != syncService.screenScope else { return session }
+    if let found = syncService.workShownRemoteChat(sessionId: session.id) {
+      syncService.setRemoteMachineChatScope(
+        sessionId: session.id,
+        machineKey: found.repo.machineKey,
+        projectId: found.repo.projectId,
+        projectRootPath: found.repo.rootPath
+      )
+      return workRemoteChatRow(found.chat, in: found.repo)
+    }
+    return syncService.localSession(id: session.id) ?? session
+  }
+
+  /// `replacesPages`: in place of what is pushed (a launch page that becomes
+  /// its chat), so the list does not show in between.
+  func openSession(_ row: TerminalSessionSummary, replacesPages: Bool = false) {
+    let session = currentRow(row)
+    func push(_ route: WorkSessionRoute) async {
+      if replacesPages {
+        await adeNextStep()
+        adeWithoutAnimation {
+          openRoute = route
+          path = NavigationPath([route])
+        }
+      } else {
+        await Task.yield()
+        openRoute = route
+        path.append(route)
+      }
+    }
     // A chat replaces a pushed launch page: the list pauses again under it.
     cloudLaunchPageOpen = false
     // A pending-sync row has no synced session yet: open the prompt recovery
@@ -862,9 +1074,9 @@ extension WorkRootListScreen {
     }
     guard !navigationMutationPending else { return }
     // Wide display: the chat opens in the column beside the list instead of
-    // over it. Selecting twice is harmless — the route id only changes when it
-    // is a different chat. Another machine's terminal row is decided there.
+    // over it. Another machine's terminal row is decided there.
     if duoLayout.isWide {
+      if replacesPages, !path.isEmpty { path = NavigationPath() }
       duoSelectSession(session)
       return
     }
@@ -873,11 +1085,8 @@ extension WorkRootListScreen {
     if workIsRemoteMachineTerminalRow(session) {
       if let remote = remoteTerminalContextOrOpen(session: session, sessionId: session.id, laneId: session.laneId) {
         navigationMutationPending = true
-        selectedSessionTransitionId = session.id
         Task { @MainActor in
-          await Task.yield()
-          // Not restored at launch: the restore path opens focused-machine sessions.
-          path.append(WorkSessionRoute(sessionId: session.id, remoteTerminal: remote))
+          await push(WorkSessionRoute(sessionId: session.id, remoteTerminal: remote))
           navigationMutationPending = false
         }
       }
@@ -886,9 +1095,7 @@ extension WorkRootListScreen {
     navigationMutationPending = true
     clearWokeMarkerOnVisit(session)
     ChatOpenCloseTiming.openTapped(sessionId: session.id)
-    selectedSessionTransitionId = session.id
-    // A row from another machine opens through that machine; it is not
-    // restored at launch (the restore path opens focused-machine chats).
+    // A row from another machine opens through that machine.
     let remoteChat: WorkChatCrossProjectContext? = {
       guard let parsed = workParseRemoteLaneId(session.laneId) else { return nil }
       if let remote = syncService.remoteMachineChat(sessionId: session.id) {
@@ -913,11 +1120,7 @@ extension WorkRootListScreen {
       return nil
     }()
     Task { @MainActor in
-      await Task.yield()
-      path.append(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
-      if remoteChat == nil {
-        syncService.persistOpenWorkSessionRoute(sessionId: session.id)
-      }
+      await push(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
       navigationMutationPending = false
     }
   }
@@ -946,6 +1149,10 @@ extension WorkRootListScreen {
     if !restingCloud {
       guard await syncService.ensureAccountMachineForNavigation(for: request),
       syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    }
+    if request.origin == .external {
+      await adeNextStep()
+      guard syncService.requestedWorkSessionNavigation?.id == request.id else { return }
     }
     // Scoped links are machine-wide identities, not requests against whichever
     // project happens to own this mounted Work view. Leave the request intact
@@ -976,27 +1183,11 @@ extension WorkRootListScreen {
           sessionId: request.sessionId,
           laneId: laneId
         ) else { return }
-        selectedSessionTransitionId = request.sessionId
-        let route = WorkSessionRoute(sessionId: request.sessionId, remoteTerminal: remote)
-        // One non-animated update, as below: a link lands ON its destination.
-        adeWithoutAnimation {
-          if duoLayout.isWide {
-            duoComposeRoute = nil
-            duoSelectedRoute = route
-            path = NavigationPath()
-          } else {
-            var fresh = NavigationPath()
-            fresh.append(route)
-            path = fresh
-          }
-          cloudLaunchPageOpen = false
-        }
+        showLinkedPage(WorkSessionRoute(sessionId: request.sessionId, remoteTerminal: remote))
         return
       }
     }
     navigationMutationPending = false
-    selectedSessionTransitionId = request.sessionId
-    var fresh = NavigationPath()
     // A lane on another machine (the Lanes dashboard's chat rows, or a child or
     // parent on another machine / resting cloud computer) opens through that
     // machine, falling back to `machineFleet` when the chat isn't in the open
@@ -1024,23 +1215,19 @@ extension WorkRootListScreen {
       }
       return nil
     }()
-    let route = WorkSessionRoute(sessionId: request.sessionId, remoteChat: remoteChat)
-    // A deep link is not a push the user made from the list: it IS the arrival,
-    // and there is no screen behind it to slide off. Animated, a notification
-    // tap showed the Work list and then slid the chat over it a frame or two
-    // later, which is the hop that read as "flashing through screens". The
-    // selection, the stack and the launch flag all go in one update.
-    adeWithoutAnimation {
-      if duoLayout.isWide {
-        duoComposeRoute = nil
-        duoSelectedRoute = route
-      } else {
-        fresh.append(route)
-      }
-      path = fresh
-      cloudLaunchPageOpen = false
-    }
-    if remoteChat == nil {
+    // A link to the chat already on screen is where the person is: opened
+    // again, it would load again. One whose row this phone does not have is
+    // opened, since its page may be saying that it can't be found.
+    let isOnScreen = openRoute?.sessionId == request.sessionId
+      && openRoute?.remoteChat == remoteChat
+      && openRoute?.remoteTerminal == nil
+      && duoComposeRoute == nil
+      && path.count == (duoLayout.isWide ? 0 : 1)
+      && (remoteChat != nil || syncService.localSession(id: request.sessionId) != nil)
+    if !isOnScreen {
+      showLinkedPage(WorkSessionRoute(sessionId: request.sessionId, remoteChat: remoteChat))
+    } else if remoteChat == nil {
+      // Work can be made with it (`WorkLaunchChat`), which saves nothing.
       syncService.persistOpenWorkSessionRoute(sessionId: request.sessionId)
     }
     // The chat is open: clear the request now, which also stops the outside-tap
@@ -1053,6 +1240,25 @@ extension WorkRootListScreen {
     await AccountService.shared.acknowledgeAttentionNavigation(
       request.attentionItemId
     )
+  }
+
+  /// A deep link is not a push the user made from the list: it IS the arrival,
+  /// and there is no screen behind it to slide off. Animated, a notification
+  /// tap showed the Work list and then slid the chat over it a frame or two
+  /// later, which is the hop that read as "flashing through screens". The
+  /// open chat, the stack and the launch flag all go in one update.
+  @MainActor
+  func showLinkedPage(_ route: WorkSessionRoute) {
+    adeWithoutAnimation {
+      openRoute = route
+      if duoLayout.isWide {
+        duoComposeRoute = nil
+        path = NavigationPath()
+      } else {
+        path = NavigationPath([route])
+      }
+      cloudLaunchPageOpen = false
+    }
   }
 
   /// The light-link context of another machine's CLI or shell row, or nil
@@ -1221,7 +1427,6 @@ extension WorkRootListScreen {
     let sectionId = "lane:\(request.laneId)"
 
     navigationMutationPending = false
-    selectedSessionTransitionId = nil
     path = NavigationPath()
     cloudLaunchPageOpen = false
     // Framing for this one navigation, not a new preference: marking it keeps
@@ -1241,7 +1446,7 @@ extension WorkRootListScreen {
     )
 
     if lanes.isEmpty || !lanes.contains(where: { $0.id == request.laneId }) {
-      await reload(refreshRemote: isLive)
+      await reload(refreshRemote: syncService.canAskForLiveRequests() && syncService.projectHostIsLive)
     }
     scheduleSessionPresentationRebuild()
 
@@ -1256,8 +1461,9 @@ extension WorkRootListScreen {
     // Every row of the lane may sit on the Snoozed or Settled shelf, which
     // leaves no `lane:` section to scroll to. Open the shelves and land on the
     // first one holding the lane's rows instead.
-    var scrollTarget = sectionId
-    if !sessionPresentation.sessionGroups.contains(where: { $0.id == sectionId }),
+    let laneSection = sessionPresentation.sessionGroups.first { $0.id == sectionId || $0.listId == sectionId }
+    var scrollTarget = laneSection?.listId ?? sectionId
+    if laneSection == nil,
        let shelf = workQuietShelfHoldingLane(sessionPresentation.sessionGroups, laneId: request.laneId)
     {
       collapsedSectionIdsStorage = workSerializeCollapsedSectionIds(
@@ -1268,7 +1474,7 @@ extension WorkRootListScreen {
       try? await Task.sleep(for: .milliseconds(100))
       guard !Task.isCancelled else { return }
       guard syncService.requestedWorkLaneNavigation?.id == request.id else { return }
-    } else if !sessionPresentation.sessionGroups.contains(where: { $0.id == sectionId }),
+    } else if laneSection == nil,
               let bucket = sessionPresentation.workStreamGroups.first(where: { bucket in
                 bucket.members.contains { $0.laneId == request.laneId }
               })
@@ -1894,6 +2100,58 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var hiddenSessionIds: Set<String> = []
 }
 
+extension WorkRootPresentationBuildInput {
+  /// The list before its screen exists (`WorkListMemory.readForFirstFrame`):
+  /// the phone's rows under the saved filters. The screen's own build, with
+  /// what only it holds, follows.
+  @MainActor
+  init(
+    firstFrameOf rows: SyncService.WorkListProjection,
+    chats: [String: AgentChatSessionSummary],
+    sync: SyncService,
+    view: WorkProjectViewState
+  ) {
+    let inputs = WorkRootSyncInputs(sync, fleet: sync.machineFleet, listVisible: true)
+    let project = sync.activeProject
+    let roster = project.flatMap { sync.rosterProject(for: $0) }
+    let defaults = UserDefaults.standard
+    self.init(
+      localSessions: rows.sessions,
+      localLanes: rows.lanes,
+      localArchivedLanes: rows.archivedLanes,
+      localChatSummaries: chats,
+      syncChatSummaryCache: sync.chatSummaryCache,
+      activeRoster: roster,
+      focusedListed: inputs.primaryListsWork,
+      remoteMachineRepos: inputs.remoteMachineReposProjectId == project?.id ? inputs.remoteMachineRepos : [],
+      activeLaunches: inputs.primaryListsWork ? sync.activeProjectChatLaunches() : [],
+      sideChatPointerOverrides: sync.sideChatPointerOverrides,
+      knownSideChatSessionIds: sync.knownSideChatSessionIds,
+      knownIdentitySessionIds: sync.knownIdentitySessionIds,
+      deletingLaneIds: sync.pendingLaneDeletionIds,
+      focusedRosterLive: roster != nil && inputs.primaryListsWork && sync.presentedLink.showsLive
+        && (sync.rosterLiveOnConnection || sync.presentedLink == .resuming),
+      pullRequests: rows.pullRequests,
+      githubPrs: sync.laneGithubPrItems,
+      optimisticSessions: [:],
+      includeFocusedOptimistic: false,
+      pendingCreationOptimisticSessions: [:],
+      archivedSessionIdsStorage: defaults.string(forKey: "ade.work.archivedSessionIds") ?? "",
+      selectedStatus: WorkSessionStatusFilter(rawValue: view.statusFilter) ?? .all,
+      selectedLaneId: view.laneFilter,
+      machineFilterStorage: view.machineFilter,
+      machineFilterOptions: inputs.machineFilterOptions,
+      searchText: view.searchText,
+      terminalBuffers: [:],
+      organization: WorkSessionOrganization(rawValue: view.organization) ?? .byLane,
+      pinnedLaneIds: Set((defaults.string(forKey: "ade.lanes.pinnedIds") ?? "").split(separator: ",").map(String.init)),
+      foldBusyLanes: view.foldBusyLanes,
+      laneReturnState: .empty,
+      hiddenSessionIds: sync.cloudDeletesToHide()
+    )
+  }
+}
+
 struct WorkRootPreparedPresentationResult: @unchecked Sendable {
   let presentation: WorkRootSessionPresentation
   let remoteChats: [String: SyncRemoteMachineChat]
@@ -1989,7 +2247,7 @@ func workPrepareAndBuildRootSessionPresentation(
   )
   let seenAtSnapshot = input.seenAtBySessionIdOverride ?? WorkSeenStore.load()
 
-  let presentation = buildWorkRootSessionPresentation(
+  var presentation = buildWorkRootSessionPresentation(
     sessions: sessionsSnapshot,
     optimisticSessions: optimisticSessionsSnapshot,
     chatSummaries: chatSummariesSnapshot,
@@ -2010,6 +2268,9 @@ func workPrepareAndBuildRootSessionPresentation(
     seenAtBySessionId: seenAtSnapshot,
     laneReturnState: input.laneReturnState
   )
+  for chat in input.activeRoster?.chats ?? [] where chatSummariesSnapshot[chat.id] == nil {
+    presentation.savedModelById[chat.id] = chat.model
+  }
   return WorkRootPreparedPresentationResult(
     presentation: presentation,
     remoteChats: remoteMerge.remoteChats,

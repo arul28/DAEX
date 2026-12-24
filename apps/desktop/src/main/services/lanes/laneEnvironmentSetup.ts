@@ -31,9 +31,12 @@ export async function runLaneEnvironmentSetup(
     includeArchived?: boolean;
     /** `detach`: settle once blocking steps ran; background steps go on (`LaneEnvInitOptions.background`). */
     background?: "await" | "detach";
+    /** A cancel while the lane is still looked up: no init runs yet that `abortLaneEnvironment` could stop. */
+    signal?: AbortSignal;
   },
 ): Promise<LaneEnvInitProgress> {
   const context = await resolveLaneOverlayContext(deps, args.laneId, { includeArchived: args.includeArchived ?? true });
+  args.signal?.throwIfAborted();
   const templateId = args.templateId?.trim() || null;
   if (!templateId) {
     if (!context.envInitConfig) {

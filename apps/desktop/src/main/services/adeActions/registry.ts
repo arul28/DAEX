@@ -337,6 +337,7 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { createAccountProjectMetadata } from "../projects/accountProjectMetadata";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
+import { inspectLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "../../../shared/botRegistry";
 import { isBotId, type BotRegistryChange, type BotRegistryParse } from "../../../shared/types/bots";
@@ -6333,6 +6334,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),
+    inspectProjectOrigin: async () => (runtime.projectRoot ? await inspectLocalProjectOrigin(runtime.projectRoot) : null),
     // The size the person picked for new lanes (Settings, the composer's size
     // button), synced through the account settings. No store: can't read it.
     savedDefaultTier: runtime.accountSettingsStore

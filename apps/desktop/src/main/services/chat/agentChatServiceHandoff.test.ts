@@ -1,3 +1,4 @@
+import type { LaneEnvInitProgress } from "../../../shared/types";
 import {
   AgentChatCrossMachineHandoffCapsule,
   AgentChatEventEnvelope,
@@ -4796,7 +4797,7 @@ describe("createAgentChatService", () => {
       const firstSetup = vi.fn(async () => {
         announceFirstSetup();
         // Model the owner brain exiting after it claimed setup but before it finished.
-        await new Promise<void>(() => {});
+        return await new Promise<LaneEnvInitProgress>(() => {});
       });
       const payload = {
         importId: "setup-crash-import",
@@ -4818,7 +4819,8 @@ describe("createAgentChatService", () => {
       const importedLane = await first.laneService.getSummary(initial.laneId);
       expect(importedLane?.laneType).toBe("feature");
       installCleanCrossMachineGitFixture("feature/imported");
-      const retrySetup = vi.fn(async () => {});
+      const retrySetup = vi.fn(async (laneId: string): Promise<LaneEnvInitProgress> =>
+        ({ laneId, steps: [], startedAt: "2026-01-01T00:00:00.000Z", overallStatus: "completed" }));
       const secondService = createService({
         db,
         getLocalMachineKey: () => "machine-b",

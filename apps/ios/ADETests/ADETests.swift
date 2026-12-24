@@ -515,16 +515,18 @@ final class ADETests: XCTestCase {
   }
 
   func testMachineConnectionBackoffStopsAfterSlowRetry() {
-    let retryDelays = (1...4).map {
+    let retryDelays = (1...6).map {
       machineConnectionBackoffNanoseconds(failures: $0, jitter: 1)
     }
     XCTAssertEqual(retryDelays, [
       5_000_000_000,
       15_000_000_000,
       60_000_000_000,
-      300_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
     ])
-    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 5, jitter: 1))
+    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 7, jitter: 1))
     XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 9, jitter: 1))
     XCTAssertEqual(machineConnectionBackoffNanoseconds(failures: 0, jitter: 1), 5_000_000_000)
   }
@@ -1849,6 +1851,41 @@ final class ADETests: XCTestCase {
     var cachedSignedInLaunch = MobileLaunchAccessPolicy()
     cachedSignedInLaunch.observeInitialAccountPhase(.signedIn)
     XCTAssertTrue(cachedSignedInLaunch.hasAccess)
+
+    // The phone holds an account: in at once, out when it settles signed out.
+    var storedOwnerLaunch = MobileLaunchAccessPolicy(storedOwner: true)
+    storedOwnerLaunch.observeInitialAccountPhase(.loading)
+    XCTAssertTrue(storedOwnerLaunch.hasAccess)
+    storedOwnerLaunch.observeInitialAccountPhase(.signedOut)
+    XCTAssertFalse(storedOwnerLaunch.hasAccess)
+  }
+
+  func testOpenPanesSurviveANewProjectIdOnlyForTheSameFolderOnTheSameComputer() {
+    func keeps(_ next: String?, root: String?, host: String?) -> Bool {
+      syncProjectChangeKeepsOpenPanes(
+        previousId: "p1", nextId: next,
+        previousRoot: "/code/app", nextRoot: root,
+        previousHost: "mac-1", nextHost: host
+      )
+    }
+    XCTAssertTrue(keeps("p2", root: "/code/app", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: "mac-2"))
+    XCTAssertFalse(keeps("p2", root: "/code/other", host: "mac-1"))
+    XCTAssertFalse(keeps("p2", root: "/code/app", host: nil))
+    XCTAssertFalse(keeps(nil, root: nil, host: "mac-1"))
+  }
+
+  func testLaunchOpensAsStoredOwnerOnlyWithoutASignOutAndOverItsOwnData() {
+    func owner(_ ownerId: String?, data: String?, pending: Bool = false, suppressed: Bool = false) -> String? {
+      accountLaunchOwner(ownerId: ownerId, dataOwnerId: data, signOutPending: pending, signOutSuppressed: suppressed)
+    }
+    XCTAssertEqual(owner("user_a", data: "user_a"), "user_a")
+    XCTAssertNil(owner("user_a", data: "user_a", pending: true))
+    XCTAssertNil(owner("user_a", data: "user_a", suppressed: true))
+    XCTAssertNil(owner("user_a", data: "user_b"))
+    XCTAssertNil(owner("user_a", data: nil))
+    XCTAssertNil(owner(nil, data: "user_a"))
+    XCTAssertNil(owner(" ", data: " "))
   }
 
   func testOnlySuccessfulInteractiveSignInClearsLocalSignOutBoundary() {
@@ -10038,19 +10075,19 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connecting,
-        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .ready, lastError: nil)
       )
     )
     XCTAssertFalse(
       laneAllowsLiveActions(
         connectionState: .connected,
-        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil, lastHydratedAt: nil)
+        laneStatus: SyncDomainStatus(phase: .hydrating, lastError: nil)
       )
     )
   }

@@ -168,6 +168,19 @@ final class AppleStreamSession {
     await redial(keepPicture: false)
   }
 
+  /// The app came back to a stream that it left: a new dial, with the last
+  /// picture up and marked as not live until a new frame.
+  func resume() async {
+    cancelAutoRetry()
+    retryPolicy.reset()
+    let keepPicture = retainedPicture || health.sawFrame
+    if keepPicture {
+      retainedPicture = true
+      health.reconnecting()
+    }
+    await redial(keepPicture: keepPicture)
+  }
+
   /// A fresh ticket, not a redial of the old one: tickets are short-lived and
   /// single-use by design, so reusing one would fail in a way that reads like
   /// a broken computer.

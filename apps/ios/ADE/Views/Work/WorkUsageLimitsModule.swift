@@ -220,7 +220,7 @@ struct ADEUsagePaceTone: Equatable {
 /// Usage page: logo + name + source + link, a hairline, then each account's
 /// email with its windows stacked as headroom meters.
 struct ADEUsageLimitsProviderSection: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.adeUsageTextScale) private var usageScale
   enum Density { case compact, regular }
 
@@ -385,7 +385,7 @@ struct ADEUsageLimitsProviderSection: View {
 
 /// One account: its email, then its windows as stacked full-width meters.
 private struct ADEUsageAccountLimitRowView: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.adeUsageTextScale) private var usageScale
   let provider: String
   let row: ADEUsageAccountLimitRow

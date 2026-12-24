@@ -463,6 +463,9 @@ export function daexCloudClone(originUrl: string | null | undefined) {
   return match ? { identity, cloneUrl: `https://${identity}.git`, repoName: match[1]! } : null;
 }
 
+/** A start that has no Git address because nothing could read it now; not a project without one. */
+export const PROJECT_ADDRESS_UNREADABLE = `${BRAND.NAME} couldn't read this project's Git address. Try again.`;
+
 /** A start refusal: the sentence, and a short form for a narrow prompt box. */
 export type CloudLaneLaunchRefusal = { message: string; short: string; /** `no_github`: Publish to GitHub lifts it. */ code?: "no_github" };
 

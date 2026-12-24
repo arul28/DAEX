@@ -40,7 +40,7 @@ func cloudSignInTimeLine(expiresAt: Double?, now: Date = Date()) -> String? {
 /// waits on (`CloudLaunchSignIn`). The same step on every client. A code or
 /// a link is never logged or kept: the field clears once the code is sent.
 struct CloudSignInStepDetail: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let signIn: CloudLaunchSignIn
   let instanceId: String?
   /// The launch this step belongs to: it enables "Start with … instead".

@@ -989,7 +989,7 @@ final class CloudSponsoredStore: ObservableObject {
     if appActive != active { appActive = active }
     if active {
       lastActiveAt = Date()
-      attachActivityMonitors()
+      LastTouch.watch()
       refreshTracking()
     }
   }
@@ -1010,27 +1010,11 @@ final class CloudSponsoredStore: ObservableObject {
   /// Notes user activity (chat open, touch/scroll, message send, foregrounding) for `activeMinutes` checks.
   func noteUserActive() {
     lastActiveAt = Date()
-    attachActivityMonitors()
-  }
-
-  /// Attaches a passive touch recognizer to each active window so scrolling and tapping refresh `lastActiveAt`
-  /// without ever intercepting or delaying any gesture.
-  private func attachActivityMonitors() {
-    for scene in UIApplication.shared.connectedScenes {
-      guard let windowScene = scene as? UIWindowScene else { continue }
-      for window in windowScene.windows {
-        let alreadyAttached = window.gestureRecognizers?.contains { $0 is CloudSponsoredActivityRecognizer } == true
-        guard !alreadyAttached else { continue }
-        let recognizer = CloudSponsoredActivityRecognizer { [weak self] in
-          self?.lastActiveAt = Date()
-        }
-        window.addGestureRecognizer(recognizer)
-      }
-    }
+    LastTouch.watch()
   }
 
   func personActiveWithin(seconds: TimeInterval) -> Bool {
-    appActive && Date().timeIntervalSince(lastActiveAt) <= seconds
+    appActive && Date().timeIntervalSince(max(lastActiveAt, LastTouch.at)) <= seconds
   }
 
   func noteRecentPhone(chatId: String, phoneId: String) {
@@ -1519,41 +1503,5 @@ private final class CloudSponsoredNoRedirects: NSObject, URLSessionTaskDelegate,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
     completionHandler(nil)
-  }
-}
-
-/// Passive window-level touch observer so scrolling and tapping refresh `CloudSponsoredStore.lastActiveAt`
-/// for `activeMinutes` checks without ever blocking or delaying UIKit/SwiftUI gestures.
-private final class CloudSponsoredActivityRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
-  private let onTouch: @MainActor () -> Void
-
-  init(onTouch: @escaping @MainActor () -> Void) {
-    self.onTouch = onTouch
-    super.init(target: nil, action: nil)
-    cancelsTouchesInView = false
-    delaysTouchesBegan = false
-    delaysTouchesEnded = false
-    delegate = self
-  }
-
-  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-    MainActor.assumeIsolated { onTouch() }
-    state = .failed
-  }
-
-  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-    MainActor.assumeIsolated { onTouch() }
-    state = .failed
-  }
-
-  func gestureRecognizer(
-    _ gestureRecognizer: UIGestureRecognizer,
-    shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-  ) -> Bool {
-    true
-  }
-
-  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-    true
   }
 }

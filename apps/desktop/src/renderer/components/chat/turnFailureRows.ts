@@ -252,8 +252,13 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       open = null;
       continue;
     }
-    // Anything but bookkeeping ends the run a repeat can fold into.
-    if (open && !isRetryNoise(event) && event.type !== "done" && !isErrorNotice(event)) open = null;
+    // Anything but bookkeeping ends the run a repeat can fold into. Unless it
+    // is only a notice, it also answers the prompt before it: folded away
+    // later, that prompt would leave its answer alone.
+    if (!isRetryNoise(event) && event.type !== "done" && !isErrorNotice(event)) {
+      open = null;
+      if (row.event.type !== "system_notice") lastPrompt = null;
+    }
   }
 
   const folded: GroupedRow[] = [];

@@ -2,22 +2,53 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// What a scout's page last read, kept in `ScreenMemory` per account, so its
+/// profile and settings open on their rows. The computer is left out: it shows
+/// what is open now. A class: sign-out drops it, and a page still open then
+/// writes only to its own copy.
+@MainActor
+private final class BotPageMemory {
+  var identity: CtoIdentity?
+  var memory: CtoMemory?
+  var children: [AgentChatSessionSummary] = []
+  var needs: [CtoNeed] = []
+  var outputs: BotOutputs?
+  var savedToolUse: [SessionToolUse]?
+  var routines: [AgentChatScheduledWorkItem] = []
+  var eventTriggers: [BotEventTrigger] = []
+  /// The parts read at least once: an empty list there is an answer.
+  var parts: Set<String> = []
+
+  static func shared(botId: String) -> BotPageMemory {
+    let scope = AccountService.shared.identity?.userId ?? "-"
+    if let known: BotPageMemory = ScreenMemory.shared.value("scout-page:\(botId)", scope: scope) { return known }
+    let created = BotPageMemory()
+    ScreenMemory.shared.store(created, "scout-page:\(botId)", scope: scope)
+    return created
+  }
+}
+
 /// The page's reads of the scout's home: identity, memory, activity, its
 /// computer. Each one runs only while the home is live (a read never wakes a
 /// resting cloud computer); a write wakes it, as on desktop.
 @MainActor
 final class BotPageModel: ObservableObject {
   let botId: String
-  @Published var identity: CtoIdentity?
-  @Published var memory: CtoMemory?
-  @Published var children: [AgentChatSessionSummary] = []
-  @Published var needs: [CtoNeed] = []
+  @Published var identity: CtoIdentity? { didSet { kept?.identity = identity } }
+  @Published var memory: CtoMemory? { didSet { kept?.memory = memory } }
+  @Published var children: [AgentChatSessionSummary] { didSet { kept?.children = children } }
+  @Published var needs: [CtoNeed] { didSet { kept?.needs = needs } }
   /// Its PRs and proof (`chat.listOutputs`); nil until read.
-  @Published var outputs: BotOutputs?
+  @Published var outputs: BotOutputs? { didSet { kept?.outputs = outputs } }
   @Published var computer: BotComputerSnapshot?
   /// A resting cloud scout's last saved tools (the account copy); nil until read.
-  @Published var savedToolUse: [SessionToolUse]?
-  @Published var routines: [AgentChatScheduledWorkItem] = []
+  @Published var savedToolUse: [SessionToolUse]? { didSet { kept?.savedToolUse = savedToolUse } }
+  @Published var routines: [AgentChatScheduledWorkItem] { didSet { kept?.routines = routines } }
+  /// Webhook and email automations that ring its chat.
+  @Published var eventTriggers: [BotEventTrigger] { didSet { kept?.eventTriggers = eventTriggers } }
+  private let kept: BotPageMemory?
+  /// The parts this page read itself. A remembered part is read again.
+  private(set) var readParts: Set<String> = []
   /// Texting from Messages. Its changes are this model's too.
   let texting = ScoutTextsModel()
   @Published var loading: Set<String> = []
@@ -28,9 +59,26 @@ final class BotPageModel: ObservableObject {
   var isFixture = false { didSet { texting.isFixture = isFixture } }
   private var textingChanges: AnyCancellable?
 
-  init(botId: String) {
+  /// `remembers` is off for a fixture.
+  init(botId: String, remembers: Bool = false) {
     self.botId = botId
+    let kept = remembers ? BotPageMemory.shared(botId: botId) : nil
+    self.kept = kept
+    _identity = Published(initialValue: kept?.identity)
+    _memory = Published(initialValue: kept?.memory)
+    _children = Published(initialValue: kept?.children ?? [])
+    _needs = Published(initialValue: kept?.needs ?? [])
+    _outputs = Published(initialValue: kept?.outputs)
+    _savedToolUse = Published(initialValue: kept?.savedToolUse)
+    _routines = Published(initialValue: kept?.routines ?? [])
+    _eventTriggers = Published(initialValue: kept?.eventTriggers ?? [])
     textingChanges = texting.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+  }
+
+  /// Whether `key`'s rows are an answer, from this page or an earlier one.
+  /// Without one, an empty list says nothing.
+  func knows(_ key: String) -> Bool {
+    isFixture || readParts.contains(key) || kept?.parts.contains(key) == true
   }
 
   private func read<T>(_ key: String, _ body: () async throws -> T, apply: (T) -> Void) async {
@@ -39,8 +87,13 @@ final class BotPageModel: ObservableObject {
     defer { loading.remove(key) }
     do {
       apply(try await body())
+      readParts.insert(key)
+      kept?.parts.insert(key)
       errors.removeValue(forKey: key)
     } catch {
+      // The page went away or its computer changed state: nothing failed, and
+      // the next visit must not open on an error.
+      guard !Task.isCancelled else { return }
       errors[key] = error.localizedDescription
     }
   }

@@ -61,7 +61,7 @@ extension SyncService {
       try requireInvokableRemoteAction(chatActionName(projectAction, sessionId: sessionId))
       return
     }
-    guard connection.isLive, connection.supportsAction(projectAction) else {
+    guard connection.presentedLink.showsLive, connection.supportsAction(projectAction) else {
       throw NSError(
         domain: "ADE",
         code: 15,
@@ -384,7 +384,7 @@ extension SyncService {
     if let projectId = activeProjectId, !isCloudFleetKey(focusedMachineKey) {
       let route = LaneMoveRoute(machineKey: focusedMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
       let name = focusedMachineDisplayName
-      let why = reason(online: connectionState == .connected, name: name, route: route)
+      let why = reason(online: presentedLink.showsLive, name: name, route: route)
       focused = LaneMoveTarget(
         id: focusedMachineKey ?? "focused",
         machineKey: focusedMachineKey ?? "",

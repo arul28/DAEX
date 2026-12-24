@@ -2756,12 +2756,12 @@ export type ProjectConfigAccountNotice =
     /**
      * A value that stays on this computer instead of the account: it holds
      * a credential-shaped key (`names`), names a folder on this computer, or
-     * is over the size cap.
+     * is over the size cap. `list_full`: its list (lane templates) shares one cap.
      */
     kind: "kept_here";
     key: string;
     label: string;
-    reason: "secret" | "machine_path" | "too_large";
+    reason: "secret" | "machine_path" | "too_large" | "list_full";
     /** For `secret`: the key names, never their values. */
     names?: string[];
   };

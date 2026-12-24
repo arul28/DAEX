@@ -520,7 +520,8 @@ final class LaneShareStatusStore {
         guard storeCount[key, default: 0] == countAtStart else { return }
         store(result, forKey: key)
       } catch {
-        failedAt[key] = Date()
+        // Not an answer: the next connect asks again.
+        if sync.canSendLiveRequests() { failedAt[key] = Date() }
         laneShareLog.warning("laneShare.statusRefresh failed: \(error.localizedDescription, privacy: .public)")
       }
     }

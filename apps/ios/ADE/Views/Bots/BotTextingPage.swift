@@ -437,7 +437,7 @@ struct BotTextingNote: View {
   let texts: ScoutTexts?
   @Environment(\.scoutTextingAsk) private var ask
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage(Self.dismissedKey) private var dismissed = false
+  @SavedSetting(Self.dismissedKey) private var dismissed = false
   @State private var arrived = false
 
   var body: some View {

@@ -9,6 +9,10 @@ struct LaneManageSheet: View {
   let allLaneSnapshots: [LaneListSnapshot]
   let onDeleted: (@MainActor () async -> Void)?
   let onRenamed: (@MainActor () async -> Void)?
+  /// Takes a change of the lane that shows at once: the sheet closes with the
+  /// tap and the presenter says if the computer refuses. Nil: the sheet waits
+  /// for the computer itself.
+  let onChange: (@MainActor (LaneChange) -> Void)?
   let onComplete: @MainActor () async -> Void
 
   @State private var activeTab: ManageLaneTab = .delete
@@ -28,12 +32,14 @@ struct LaneManageSheet: View {
     allLaneSnapshots: [LaneListSnapshot],
     onDeleted: (@MainActor () async -> Void)? = nil,
     onRenamed: (@MainActor () async -> Void)? = nil,
+    onChange: (@MainActor (LaneChange) -> Void)? = nil,
     onComplete: @escaping @MainActor () async -> Void
   ) {
     self.snapshot = snapshot
     self.allLaneSnapshots = allLaneSnapshots
     self.onDeleted = onDeleted
     self.onRenamed = onRenamed
+    self.onChange = onChange
     self.onComplete = onComplete
     _displayedName = State(initialValue: snapshot.lane.name)
     _renameText = State(initialValue: snapshot.lane.name)
@@ -78,7 +84,7 @@ struct LaneManageSheet: View {
   private var canRunLiveActions: Bool {
     laneAllowsLiveActions(
       laneId: snapshot.lane.id,
-      focusedConnectionState: syncService.connectionState,
+      focusedConnectionState: syncService.presentedConnectionState,
       focusedLaneStatus: syncService.status(for: .lanes),
       focusedMachineKey: syncService.focusedMachineKey,
       isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
@@ -97,7 +103,7 @@ struct LaneManageSheet: View {
 
   private var liveActionNoticePresentation: LaneEmptyStatePresentation? {
     laneLiveActionNotice(
-      connectionState: syncService.connectionState,
+      connectionState: syncService.presentedConnectionState,
       laneStatus: syncService.status(for: .lanes),
       hasHostProfile: syncService.activeHostProfile != nil,
       hasLiveFleetMachines: isLiveRemoteFleetLane
@@ -112,7 +118,7 @@ struct LaneManageSheet: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
-          if !syncService.connectionState.isHostUnreachable,
+          if !syncService.presentedConnectionState.isHostUnreachable,
             !restsOnCloud,
             let liveActionNoticePresentation
           {
@@ -533,12 +539,18 @@ struct LaneManageSheet: View {
       LaneTextField("Tags (comma separated)", text: $tagsText)
 
       ADEKitActionButton(title: "Save appearance", symbol: "paintpalette") {
-        Task {
-          let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-          await performAction("save appearance") {
-            try await syncService.updateLaneAppearance(snapshot.lane.id, color: colorText, icon: iconText, tags: tags)
-          }
-        }
+        let (sync, laneId, color, icon) = (syncService, snapshot.lane.id, colorText, iconText)
+        let tags = tagsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        perform("save appearance", LaneChange(
+          laneId: laneId,
+          failure: "Couldn’t save the appearance",
+          draw: { lane in
+            lane.color = color.isEmpty ? nil : color
+            lane.icon = LaneIcon(rawValue: icon)
+            lane.tags = tags
+          },
+          send: { try await sync.updateLaneAppearance(laneId, color: color, icon: icon, tags: tags) }
+        ))
       }
       .disabled(!canRunLiveActions)
     }
@@ -563,12 +575,12 @@ struct LaneManageSheet: View {
 
       if snapshot.lane.archivedAt == nil {
         ADEKitActionButton(title: "Archive lane", symbol: "archivebox", tint: ADEColor.warning) {
-          Task { await performAction("archive lane") { try await syncService.archiveLane(snapshot.lane.id) } }
+          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
         }
         .disabled(!canRunLiveActions || !canArchive)
       } else {
         ADEKitActionButton(title: "Restore lane", symbol: "tray.and.arrow.up") {
-          Task { await performAction("restore lane") { try await syncService.unarchiveLane(snapshot.lane.id) } }
+          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
         }
         .disabled(!canRunLiveActions)
       }
@@ -656,11 +668,17 @@ struct LaneManageSheet: View {
     }
   }
 
-  @MainActor
-  private func performAction(_ label: String, operation: () async throws -> Void) async {
-    guard await runLiveAction(label, operation: operation) else { return }
-    dismiss()
-    await onComplete()
+  private func perform(_ label: String, _ change: LaneChange) {
+    if let onChange {
+      dismiss()
+      onChange(change)
+      return
+    }
+    Task {
+      guard await runLiveAction(label, operation: change.send) else { return }
+      dismiss()
+      await onComplete()
+    }
   }
 
   @MainActor

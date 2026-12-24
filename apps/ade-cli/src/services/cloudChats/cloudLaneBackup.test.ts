@@ -12,6 +12,7 @@ import { removeDeletedLaneSnapshot, saveDeletedLaneSnapshot } from "../../../../
 import { unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
+import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
 
 /**
  * A lane's unpushed work lives only in its backup once its computer is
@@ -341,6 +342,22 @@ describe("lane backups", () => {
     // A retry finds the branch it made: still not published.
     expect(await prepareLaneBranchFromBackup({ api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "ade/never-on-github", projectRoot: project, logger })).toEqual(made);
     expect(git(origin, "for-each-ref")).toBe(originBefore);
+  }, TEST_TIMEOUT_MS);
+
+  it("an empty lane of a project with nothing online starts empty again, but not when the remote gives no answer", async () => {
+    const server = fakeServer();
+    const origin = path.join(root, "empty.git");
+    git(root, "init", "-q", "--bare", "-b", "main", origin);
+    const project = path.join(root, "project");
+    git(root, "clone", "-q", origin, project);
+    const args = { api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "ade/empty-lane", projectRoot: project, logger };
+
+    fs.renameSync(origin, `${origin}.gone`);
+    expect(await prepareLaneBranchFromBackup(args)).toEqual({ created: false });
+    fs.renameSync(`${origin}.gone`, origin);
+    expect(await prepareLaneBranchFromBackup(args)).toEqual({ created: true, branch: "ade/empty-lane" });
+    expect(git(project, "rev-parse", "refs/heads/ade/empty-lane")).toBe(FIRST_COMMIT.oid);
+    expect(git(origin, "for-each-ref")).toBe("");
   }, TEST_TIMEOUT_MS);
 
   it("a branch GitHub deleted after its push (a squash merge) is saved again with its pushed commits, and a new computer gets them all back", async () => {

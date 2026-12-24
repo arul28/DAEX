@@ -5,6 +5,7 @@ import { startBranchAtFirstCommit, writeFirstCommit } from "../git/firstCommit";
 import { runGit } from "../git/git";
 import { GIT_REMOTE_FETCH_TIMEOUT_MS } from "../git/gitTimeouts";
 import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
+import { GIT_ORIGIN_READ_ENV, gitSaysNoOrigin } from "../github/gitConfigOrigin";
 import type { Logger } from "../logging/logger";
 
 const LOCAL_TIMEOUT_MS = 10_000;
@@ -22,8 +23,8 @@ export type EmptyRepositoryStart =
 type Remote = "none" | "empty" | "has_work" | "not_reached";
 
 async function lookAtRemote(cwd: string): Promise<Remote> {
-  const origin = await runGit(["config", "--get", "remote.origin.url"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-  if (origin.exitCode !== 0 || !origin.stdout.trim()) return "none";
+  const origin = await runGit(["remote", "get-url", "origin"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS, env: GIT_ORIGIN_READ_ENV });
+  if (origin.exitCode !== 0 || !origin.stdout.trim()) return gitSaysNoOrigin(origin, cwd) ? "none" : "not_reached";
   // Branches and tags only: DAEX's own saves of a lane (`refs/daex/save`) are nothing to start from.
   const refs = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "--tags", "origin"], { cwd, timeoutMs: REMOTE_LOOK_TIMEOUT_MS });
   if (refs.exitCode !== 0) return "not_reached";

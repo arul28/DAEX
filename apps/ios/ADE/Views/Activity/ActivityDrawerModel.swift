@@ -81,6 +81,11 @@ public final class ActivityDrawerModel: ObservableObject {
     @Published public private(set) var source: ActivitySource = .none
     /// Which single column the reader has narrowed to, or nil for All.
     @Published public var stateFilter: ActivityBoardColumn?
+    /// Which list is open. Here with the filter, not in the view: Activity is a
+    /// sheet, a column or a page of the Hub, and a fold changes which.
+    @Published public var bucket: ActivityBucket = .sessions
+    /// The account answered since the app started, so no rows means none.
+    @Published public var hasRefreshed = false
     /// Whether the Done section is open. Collapsed by default: on a real
     /// account Done is most of the list, and showing it inline buried the rows
     /// that want a human.
@@ -355,6 +360,7 @@ public final class ActivityDrawerModel: ObservableObject {
     public func forgetSeenAndDismissed() {
         dismissedItemIDs = []
         seenItemIDs = []
+        hasRefreshed = false
         // The last account's "all seen" time must not mark the next account's rows as read.
         lastSeenAt = .distantPast
         for key in [Self.lastSeenAtKey, Self.dismissedItemIDsKey, Self.seenItemIDsKey] {
@@ -792,7 +798,7 @@ extension ActivityDrawerModel {
                     agents: syncService.activeSessions,
                     prs: [],
                     connection: {
-                        switch syncService.connectionState {
+                        switch syncService.presentedConnectionState {
                         case .connected: return "connected"
                         case .connecting: return "syncing"
                         case .disconnected, .error: return "disconnected"

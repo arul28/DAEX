@@ -368,7 +368,6 @@ struct WorkCloudLaunchPendingScreen: View {
                 itemId: nil,
                 attachments: workCloudLaunchBubbleFiles(entry)
               ),
-              maxUserBubbleWidth: 320,
               onOpenFullOutput: {}
             )
           }
@@ -414,7 +413,7 @@ struct WorkCloudLaunchPendingScreen: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 16)
-        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: laterMessages)
+        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: laterMessages.map(\.id))
       }
       // Open at the newest content, as a chat does, and keep it in view while the card grows.
       .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -790,7 +789,6 @@ struct WorkCloudLaunchSetupCard: View {
           .allowsHitTesting(false)
       }
     }
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: record)
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, openedGitHubInstallURL else { return }
       openedGitHubInstallURL = false
@@ -878,6 +876,7 @@ struct WorkCloudLaunchSetupCard: View {
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
             .contentTransition(.opacity)
+            .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: title)
           Spacer(minLength: 8)
           // Only while it runs: ADE Cloud keeps no end time to measure a finished one to.
           if !entry.failed && !running {

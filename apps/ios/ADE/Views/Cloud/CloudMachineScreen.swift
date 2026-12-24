@@ -1235,13 +1235,14 @@ struct CloudLaneDeleteSheet: View {
 
 struct CloudMachineChips: View {
   @ObservedObject var store: CloudPaneStore
+  let onOpenComputer: (String) -> Void
 
   var body: some View {
     CloudFlowRow {
       ForEach(store.machines) { machine in
         Button {
           ADEHaptics.light()
-          store.selectedId = machine.instanceId
+          onOpenComputer(machine.instanceId)
         } label: {
           HStack(spacing: 6) {
             ADEKitDot(tone: cloudStateTone(machine))

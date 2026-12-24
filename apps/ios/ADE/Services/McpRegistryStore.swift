@@ -179,7 +179,7 @@ final class McpRegistryStore: ObservableObject {
       vaultKeys = []
       return
     }
-    if servers.isEmpty { phase = .loading }
+    if servers.isEmpty, phase != .ready { phase = .loading }
     errorMessage = nil
     do {
       let existingKeys = vaultKeys

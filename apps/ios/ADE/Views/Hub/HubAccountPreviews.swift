@@ -154,7 +154,7 @@ enum HubAccountPreviewData {
       store.seedPreview(projects: projects, display: display, phase: .offline, lastSuccessAt: Date().addingTimeInterval(-3_600))
     default:
       if state == "cloud" { seedCloud() }
-      AccountService.shared.seedPreviewMachines([])
+      AccountService.shared.seedPreviewMachines(pairedTestMachine)
       store.seedPreview(
         projects: projects.map { project in
           AccountProject(
@@ -230,9 +230,26 @@ enum HubAccountPreviewData {
     return (machines, projects)
   }
 
+  /// `-adeFixtureMachine <device id>`: the paired dev test machine is on the
+  /// account too, under the key `mk-paired`.
+  private static var pairedTestMachine: [AccountMachine] {
+    let arguments = launchArguments
+    guard let index = arguments.firstIndex(of: "-adeFixtureMachine"), arguments.indices.contains(index + 1) else { return [] }
+    let row = #"{"machineKey":"mk-paired","deviceId":"\#(arguments[index + 1])","name":"Mac Studio","platform":"darwin","deviceType":"desktop","online":true,"lastSeenAt":\#(Date().timeIntervalSince1970 * 1000)}"#
+    return [try! JSONDecoder().decode(AccountMachine.self, from: Data(row.utf8))]
+  }
+
+  /// The launch arguments, and the ones a launch from the Home Screen or a
+  /// notification gets from the simulator's environment
+  /// (`simctl spawn <udid> launchctl setenv ADE_LAUNCH_ARGUMENTS "-a b"`).
+  private static var launchArguments: [String] {
+    let process = ProcessInfo.processInfo
+    return process.arguments + (process.environment["ADE_LAUNCH_ARGUMENTS"] ?? "").split(separator: " ").map(String.init)
+  }
+
   /// `-adeLiveAccountFixture <state>`: seed this account in the normal app.
   static var liveFixtureState: String? {
-    let arguments = ProcessInfo.processInfo.arguments
+    let arguments = launchArguments
     guard let index = arguments.firstIndex(of: "-adeLiveAccountFixture"),
           arguments.index(after: index) < arguments.endIndex else { return nil }
     return arguments[arguments.index(after: index)]
@@ -297,11 +314,10 @@ struct HubAccountStatesPreviewHost: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   private let notices: [(String, HubAccountNotice)] = [
     ("List read failed", .savedProjects),
-    ("Connecting", .connecting(machineName: "Mac Studio")),
+    ("Computer updating", .updating(line: "Updating Mac Studio…")),
     ("Computer offline", .noComputerOnline(machineName: "Mac Studio", lastSeen: "2 hours ago", failed: false, byUser: false)),
     ("Connection failed", .noComputerOnline(machineName: "Mac Studio", lastSeen: nil, failed: true, byUser: false)),
     ("Disconnected by you", .noComputerOnline(machineName: "Mac Studio", lastSeen: nil, failed: false, byUser: true)),
-    ("Computers on the account", .noComputer),
   ]
   private let empties: [(String, HubAccountEmptyKind)] = [
     ("Loading", .loading),
@@ -315,7 +331,7 @@ struct HubAccountStatesPreviewHost: View {
       VStack(alignment: .leading, spacing: 14) {
         ForEach(notices, id: \.0) { label, notice in
           caption(label)
-          HubAccountStatusCard(notice: notice)
+          HubAccountNoticeMenu(notice: notice)
         }
         ForEach(empties, id: \.0) { label, kind in
           caption(label)
@@ -711,7 +727,7 @@ private struct AccountDirectPrsPreviewHost: View {
   var body: some View {
     Group {
       if let inputs {
-        PRsTabView(syncService: syncService, machineFleet: fleet, isActive: true, inputs: inputs)
+        PRsTabView(syncService: syncService, machineFleet: fleet, inputs: inputs)
       } else {
         ADEColor.pageBackground.ignoresSafeArea()
       }

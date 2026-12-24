@@ -896,14 +896,14 @@ extension SyncService {
   /// when the phone can't share it now: archived, its computer not live, or a
   /// computer that takes no shares from the phone.
   func laneShareMenuTarget(for lane: LaneSummary) -> LaneShareTarget? {
-    guard canShareLane(lane, focusedLive: connectionState == .connected) else { return nil }
+    guard canShareLane(lane, focusedLive: presentedConnectionState == .connected) else { return nil }
     return laneShareTarget(for: lane)
   }
 
   /// The same for a lane known only by id and name (a chat opened outside Work).
   func laneShareMenuTarget(laneId: String, laneName: String, isPrimary: Bool) -> LaneShareTarget? {
     guard let target = laneShareTarget(laneId: laneId, laneName: laneName, isPrimary: isPrimary),
-          laneShareMachineIsLive(target.machine, focusedLive: connectionState == .connected),
+          laneShareMachineIsLive(target.machine, focusedLive: presentedConnectionState == .connected),
           supportsLaneSharing(on: target.machine) else { return nil }
     return target
   }

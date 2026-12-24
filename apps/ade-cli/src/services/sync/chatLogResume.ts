@@ -6,7 +6,7 @@ import {
   readTranscriptHistoryPage,
   SEQUENCE_PROBE_MAX_ROW_BYTES,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
-import { readHistoryFileSize } from "../../../../desktop/src/main/services/storage/historyCompression";
+import { readHistoryFileSize, resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { turnAlignedSnapshotStart } from "../../../../desktop/src/shared/chatSnapshotBoundary";
 import { unresolvedApprovalRequestEnvelopes } from "../../../../desktop/src/shared/chatPendingInputRetention";
 
@@ -50,6 +50,11 @@ function envelopeSequence(envelope: AgentChatEventEnvelope): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
 }
 
+/** The caller names the plain file; an old chat's log is kept as `.gz` beside it. */
+function storedTranscriptPath(transcriptPath: string): string {
+  return resolveReadableHistoryPath(transcriptPath) ?? transcriptPath;
+}
+
 async function readLogicalSizeOrZero(transcriptPath: string): Promise<number> {
   try {
     return await readHistoryFileSize(transcriptPath);
@@ -81,7 +86,8 @@ export async function readChatEventsAfterSequence(args: {
 }): Promise<ChatSequenceResumeRead> {
   const sinceSequence = Math.max(0, Math.floor(args.sinceSequence));
   const maxBytes = Math.max(64 * 1024, Math.floor(args.maxBytes ?? CHAT_SEQUENCE_RESUME_MAX_BYTES));
-  const size = await readLogicalSizeOrZero(args.transcriptPath);
+  const transcriptPath = storedTranscriptPath(args.transcriptPath);
+  const size = await readLogicalSizeOrZero(transcriptPath);
   if (size <= 0) {
     return sinceSequence === 0
       ? { status: "ok", events: [], maxSequence: 0 }
@@ -113,7 +119,7 @@ export async function readChatEventsAfterSequence(args: {
     const remaining = maxBytes - bytesScanned;
     if (remaining <= 0) return { status: "gap", reason: "resume_too_large" };
     const page = await readTranscriptHistoryPage({
-      transcriptPath: args.transcriptPath,
+      transcriptPath,
       sessionId: args.sessionId,
       beforeOffset,
       maxBytes: Math.min(RESUME_PAGE_BYTES, remaining),
@@ -205,7 +211,8 @@ export async function readTurnAlignedTranscriptTail(args: {
   signal?: AbortSignal;
 }): Promise<TurnAlignedTranscriptTail> {
   const maxBytes = Math.max(1_024, Math.floor(args.maxBytes));
-  const size = await readLogicalSizeOrZero(args.transcriptPath);
+  const transcriptPath = storedTranscriptPath(args.transcriptPath);
+  const size = await readLogicalSizeOrZero(transcriptPath);
   if (size <= 0) {
     return { events: [], pinnedEvents: [], transcriptSize: 0, tailStartOffset: 0, truncated: false };
   }
@@ -216,7 +223,7 @@ export async function readTurnAlignedTranscriptTail(args: {
   while (beforeOffset > 0 && size - beforeOffset < readBudget) {
     args.signal?.throwIfAborted();
     const page = await readParentTranscriptPage({
-      transcriptPath: args.transcriptPath,
+      transcriptPath,
       sessionId: args.sessionId,
       beforeOffset,
       maxBytes: Math.min(2_000_000, readBudget - (size - beforeOffset)),

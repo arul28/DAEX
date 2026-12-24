@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - The split frame
 
@@ -15,7 +16,16 @@ final class DuoSplitModel {
   /// The user has brought back the collapsed list.
   var listShown = false
   /// The detail asked for every column the screen has.
-  var detailWantsFullWidth = false
+  private(set) var detailWantsFullWidth = false
+  /// The split has been on screen: what changes from here on may move. A split
+  /// that opens on a wide detail just is wide.
+  @ObservationIgnored fileprivate var hasOpened = false
+
+  /// Only what the person does moves, and only the columns do: the posture's
+  /// own writes, and rows that change at the same moment, do not.
+  static var motion: Animation? {
+    UIAccessibility.isReduceMotionEnabled ? nil : .spring(response: 0.35, dampingFraction: 0.86)
+  }
 
   func toggleList() {
     listShown.toggle()
@@ -23,7 +33,7 @@ final class DuoSplitModel {
 
   func setDetailWantsFullWidth(_ wants: Bool) {
     guard detailWantsFullWidth != wants else { return }
-    detailWantsFullWidth = wants
+    withAnimation(hasOpened ? Self.motion : nil) { detailWantsFullWidth = wants }
   }
 }
 
@@ -37,7 +47,6 @@ extension EnvironmentValues {
 struct DuoSplitListToggle: ToolbarContent {
   let split: DuoSplitModel?
   @Environment(\.duoLayout) private var duo
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some ToolbarContent {
     if let split, split.listCollapsible {
@@ -48,9 +57,7 @@ struct DuoSplitListToggle: ToolbarContent {
           duo.isWide ? (split.listShown ? "Hide list" : "Show list") : "Back",
           systemImage: duo.isWide ? "sidebar.left" : "chevron.backward"
         ) {
-          withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) {
-            split.toggleList()
-          }
+          withAnimation(DuoSplitModel.motion) { split.toggleList() }
         }
       }
     }
@@ -65,8 +72,9 @@ struct DuoSplitListToggle: ToolbarContent {
 /// pane, and the hinge is the only divider.
 ///
 /// On adaptive screens (PRs, Lanes) the sidebar slides over the full-width
-/// detail in portrait. Wide details can also request both pages. The detail
-/// keeps its identity so the open tab and scroll position survive a fold.
+/// detail in portrait. Wide details can also request both pages. Both columns
+/// keep their identity, the list while it is folded away too, so the open tab
+/// and both scroll positions survive a fold, a turn and the sidebar button.
 struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
   /// The sidebar's width when the screen is not book-folded.
   var preferredListWidth: CGFloat = 320
@@ -88,7 +96,6 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
   @ViewBuilder var detail: () -> DetailColumn
 
   @Environment(\.duoLayout) private var duo
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var model = DuoSplitModel()
 
   private struct Arrangement: Equatable {
@@ -119,27 +126,29 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
         collapsible: collapsible,
         hidesShellSidebar: adaptive && wantsWholeDisplay && family == .wide
       )
-      let overlayShown = family == .tall && model.listShown
+      let isBeside = family == .wide && (!collapsible || model.listShown)
+      let isOver = family != .wide && model.listShown
+      let listWidth: CGFloat = switch family {
+      case .wide: metrics.listWidth
+      case .tall: min(preferredListWidth, size.width * 0.6)
+      case .compact: size.width
+      }
 
       ZStack(alignment: .leading) {
-        // Keep the detail in the same slot across folds, rotation and taps.
+        // The detail beside the room the list takes, when it takes any.
         HStack(spacing: 0) {
-          if family != .tall && (!collapsible || model.listShown) {
-            let width = family == .compact ? size.width : metrics.listWidth
-            list(width)
-              .frame(width: width)
-              .frame(maxHeight: .infinity, alignment: .top)
-              .transition(.move(edge: .leading))
+          if isBeside {
+            Color.clear.frame(width: listWidth)
             DuoSeam(axis: .vertical, foldRect: metrics.showsDividerRule ? nil : fold.frame)
               .ignoresSafeArea(.container, edges: .bottom)
           }
           detail()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .allowsHitTesting(!overlayShown)
-        .accessibilityHidden(overlayShown)
+        .allowsHitTesting(!isOver)
+        .accessibilityHidden(isOver)
 
-        if overlayShown {
+        if isOver {
           Button(action: hideList) {
             Color.black.opacity(0.18).ignoresSafeArea()
           }
@@ -147,19 +156,25 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
           .accessibilityLabel("Hide list")
           .transition(.opacity)
           .zIndex(1)
-
-          let width = min(preferredListWidth, size.width * 0.6)
-          list(width)
-            .frame(width: width)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .background(ADEColor.pageBackground.ignoresSafeArea())
-            .overlay(alignment: .trailing) {
-              Rectangle().fill(ADEKit.edge).frame(width: 1).ignoresSafeArea()
-            }
-            .accessibilityAction(.escape, hideList)
-            .transition(reduceMotion ? .opacity : .move(edge: .leading))
-            .zIndex(2)
         }
+
+        list(listWidth)
+          .frame(width: listWidth)
+          .frame(maxHeight: .infinity, alignment: .top)
+          .background {
+            if family != .wide { ADEColor.pageBackground.ignoresSafeArea() }
+          }
+          .overlay(alignment: .trailing) {
+            if family != .wide { Rectangle().fill(ADEKit.edge).frame(width: 1).ignoresSafeArea() }
+          }
+          .offset(x: isBeside || isOver ? 0 : -listWidth)
+          // The app's own sidebar can be where it goes.
+          .opacity(isBeside || isOver ? 1 : 0)
+          // Out of reach, and a search field on it gives up the keyboard.
+          .disabled(!isBeside && !isOver)
+          .accessibilityHidden(!isBeside && !isOver)
+          .accessibilityAction(.escape, hideList)
+          .zIndex(2)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background(ADEColor.pageBackground)
@@ -181,10 +196,9 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
       }
     }
     .environment(\.duoSplit, model)
-    // No `.animation(_:value: model.listShown)`: it animated every write,
-    // including the posture's. The two writes that are the user's — `toggleList`
-    // from the toolbar button, and `hideList` below — carry their own.
-    .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86), value: model.detailWantsFullWidth)
+    // No `.animation(_:value:)`: it would animate every write, including the
+    // posture's. The writes that are the person's carry their own.
+    .task { model.hasOpened = true }
     .onChange(of: selection) { _, _ in hideList() }
     .onChange(of: selectionRevision) { _, _ in hideList() }
     .onDisappear {
@@ -194,9 +208,7 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
 
   private func hideList() {
     guard model.listShown else { return }
-    withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) {
-      model.listShown = false
-    }
+    withAnimation(DuoSplitModel.motion) { model.listShown = false }
   }
 }
 

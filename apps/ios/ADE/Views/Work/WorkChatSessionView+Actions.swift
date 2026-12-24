@@ -12,9 +12,10 @@ extension WorkChatSessionView {
   @MainActor
   func resetScrollStateForCurrentSession(reason: String) {
     scrollStateSessionId = session.id
-    isNearBottom = true
+    isNearBottom = thread.readerPlace == nil
     unreadBelowCount = 0
-    lastTimelineTailId = nil
+    // Of the rows already here, so an older page is not taken for new messages.
+    lastTimelineTailId = timelinePresentation.timelineLastId
     // The rows on screen now are not new: only rows drawn after this count.
     lastCtoDrawnRowIds = ctoLive != nil ? Set(visibleTimelineRenderEntries.map(\.id)) : []
     olderHistoryLoadTask?.cancel()
@@ -23,9 +24,8 @@ extension WorkChatSessionView {
     olderHistoryLoadError = nil
     olderHistoryTriggerArmed = true
     olderHistoryAutomaticContinuationPending = false
-    olderRevealRequestedCount = nil
+    olderRevealRequested = nil
     olderHistoryEmptyPageChain = 0
-    transcriptScroller.resetForNewSession()
   }
 
   /// True while this timeline row belongs to the turn that is streaming right
@@ -110,7 +110,7 @@ extension WorkChatSessionView {
       // view's anchor keeps the reader's row still.
       let nextVisibleCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + workTimelinePageSize
       // Re-armed in `handleFrameApplied` once the revealed rows are on screen.
-      olderRevealRequestedCount = nextVisibleCount
+      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, before: timelinePresentation)
       thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
     }
     // Once the locally-buffered timeline is nearly exhausted, pull the next

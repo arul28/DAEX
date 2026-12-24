@@ -1286,10 +1286,13 @@ export function createPushRelayClient(args: {
     /**
      * Upload a batch. Returns `null` when there was no token to ask with, so an
      * offline machine keeps its queue instead of believing it flushed.
+     * `relayTimes`: each `writtenAt` is a stamp the relay gave, so it must not
+     * be corrected for this machine's clock.
      */
     async putAccountSettings(
       settings: AccountSettingWrite[],
       deviceId: string | null,
+      options?: { relayTimes?: boolean },
     ): Promise<{ updatedAt: string | null; results?: AccountWriteResult<AccountSettingRecord>[] } | null> {
       if (!args.getAccountAccessToken) return null;
       if (!(args.getAccountUserId?.() ?? undefined)) return null;
@@ -1298,7 +1301,7 @@ export function createPushRelayClient(args: {
         // `itemResults`: answer per item and refuse a write older than the
         // stored row (`writtenAt`, corrected by `sentAt`). An older relay
         // ignores both and answers the whole batch.
-        body: { settings, ...(deviceId ? { deviceId } : {}), itemResults: true, sentAt: new Date().toISOString() },
+        body: { settings, ...(deviceId ? { deviceId } : {}), itemResults: true, ...(options?.relayTimes ? {} : { sentAt: new Date().toISOString() }) },
       });
       if (!result.asked) return null;
       const results = decodeAccountWriteResults(result.body.results, settings.length, decodeAccountSettingRecord);

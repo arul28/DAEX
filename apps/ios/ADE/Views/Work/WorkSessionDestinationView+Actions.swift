@@ -201,6 +201,7 @@ extension WorkSessionDestinationContent {
     // with the held message (the computer has no live link to upload to).
     var cloudFiles: [CloudQueuedFile] = []
     let sendsThroughCloudAccount = !useSteer && syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    let computerWasLive = showsHostLive
     do {
       if sendsThroughCloudAccount {
         attachmentRefs = []
@@ -217,7 +218,9 @@ extension WorkSessionDestinationContent {
       WorkPendingUploadPreviewStore.shared.release(pendingUploadRefs)
       localEchoMessages.removeAll { $0.id == echoId }
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
     // Swap placeholders for host paths before the send: the echo's dedupe key
@@ -426,9 +429,23 @@ extension WorkSessionDestinationContent {
       localEchoMessages.removeAll { echo in
         echo.id == echoId
       }
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
+  }
+
+  /// A computer out of reach is said by name, as the desktop does. Any other
+  /// failure keeps its own words, a link lost in the middle of the send too:
+  /// the computer may have the message.
+  private func unsentMessageText(_ error: Error, computerWasLive: Bool) -> String {
+    let neverSent = (error as NSError).userInfo["ADEErrorCode"] as? String == "not_connected"
+    guard neverSent || !computerWasLive else { return error.localizedDescription }
+    let name = syncService.isCloudFleetKey(sessionCloudMachineKey)
+      ? ADECloudMachine.name
+      : syncService.chatMachineName(sessionId: sessionId) ?? "this computer"
+    return "Can’t reach \(name), so the message was not sent. It is back in the composer."
   }
 
   /// The chat's deleted ADE Cloud computer was replaced, and the new one
@@ -1480,11 +1497,10 @@ extension WorkSessionDestinationContent {
       setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
-    let cacheKey = "work-artifact::\(artifact.id)::\(artifact.uri)"
+    let cacheKey = workProofImageCacheKey(artifact)
     let isVideo = workArtifactIsVideo(artifact)
 
-    if !isVideo, let cached = ADEImageCache.shared.cachedData(for: cacheKey),
-       let cachedImage = workDecodedProofImage(cached) {
+    if !isVideo, let cachedImage = await workSavedProofImage(cacheKey) {
       publish(.image(cachedImage))
       return
     }
@@ -1500,7 +1516,8 @@ extension WorkSessionDestinationContent {
       } else {
         do {
           let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
-          publish(.image(image))
+          // Decoded here, off the main thread, not at its first draw.
+          publish(.image(await workSavedProofImage(cacheKey) ?? image))
         } catch is CancellationError {
           // Scrolling a LazyVStack tile off screen cancels its preview task;
           // leave content unset so scrolling back starts a fresh load cleanly.
@@ -1570,12 +1587,10 @@ extension WorkSessionDestinationContent {
 
     do {
       let blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      let data: Data?
-      if blob.isBinary {
-        data = Data(base64Encoded: blob.content)
-      } else {
-        data = blob.content.data(using: .utf8)
-      }
+      // Up to 8 MiB of base64: not on the main thread.
+      let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+        blob.isBinary ? Data(base64Encoded: blob.content) : blob.content.data(using: .utf8)
+      }.value
 
       guard let data else {
         publish(.error("The machine returned an artifact payload that could not be decoded."))
@@ -1585,8 +1600,7 @@ extension WorkSessionDestinationContent {
       if isVideo {
         try data.write(to: videoURL, options: .atomic)
         publish(.video(cachedVideo(videoURL)))
-      } else if let image = workDecodedProofImage(data) {
-        ADEImageCache.shared.store(data, for: cacheKey)
+      } else if let image = await workStoredProofImage(data, cacheKey: cacheKey) {
         publish(.image(image))
       } else {
         publish(.text(blob.content))
@@ -1624,11 +1638,10 @@ extension WorkSessionDestinationContent {
       to: file,
       shouldContinue: { scope.isActive }
     )
-    let data = try Data(contentsOf: file)
-    guard let image = workDecodedProofImage(data) else {
+    let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file) }.value
+    guard let image = await workStoredProofImage(data, cacheKey: cacheKey) else {
       throw NSError(domain: "ADE", code: 8, userInfo: [NSLocalizedDescriptionKey: "The machine returned an unreadable image preview."])
     }
-    ADEImageCache.shared.store(data, for: cacheKey)
     return image
   }
 
@@ -2158,18 +2171,21 @@ extension WorkSessionDestinationContent {
       }
     }
 
-    let canQueryLanePr = hostReachable
+    // Asked by hand while the app returns, the question waits for the dial.
+    let canQueryLanePr = (forceGithubRefresh ? showsHostLive : hostReachable)
       && syncService.supportsChatRemoteAction("prs.getForLane", sessionId: sessionId)
-    let shouldRefreshGithub = sameRepoAsActive && syncService.connectionState == .connected
+    let shouldRefreshGithub = sameRepoAsActive
+      && (forceGithubRefresh ? syncService.canAskForLiveRequests() : syncService.connectionState == .connected)
 
-    async let remoteSummaryTask: PrSummary? = canQueryLanePr
-      ? (try? await syncService.fetchPullRequestForLane(laneId: trimmed, sessionId: sessionId))
-      : nil
+    async let remoteAnswerTask: (summary: PrSummary?, failed: Bool) = canQueryLanePr
+      ? askMachineForLanePr(laneId: trimmed)
+      : (nil, !hostReachable)
     async let githubRefreshTask: Void = shouldRefreshGithub
       ? syncService.refreshLaneGithubPrItems(force: forceGithubRefresh)
       : ()
 
-    let (remoteSummary, _) = await (remoteSummaryTask, githubRefreshTask)
+    let (remoteAnswer, _) = await (remoteAnswerTask, githubRefreshTask)
+    let remoteSummary = remoteAnswer.summary
 
     let latestGithubItems = sameRepoAsActive ? syncService.laneGithubPrItems : []
     let resolution = workChatResolveLanePr(
@@ -2187,9 +2203,15 @@ extension WorkSessionDestinationContent {
     let ownsWrites = ownershipToken == nil || ownershipToken == prDetailsRequestToken
     guard !Task.isCancelled, stillCurrent, ownsWrites else { return }
     lastResolvedPrLaneId = trimmed
-    if lanePrSummary != resolution.summary { lanePrSummary = resolution.summary }
-    if lanePrTag != resolution.tag { lanePrTag = resolution.tag }
-    if laneOpenPr != resolution.mappedPr { laneOpenPr = resolution.mappedPr }
+    // No answer from the machine is not "no pull request": what this lane
+    // already shows stays until there is one.
+    let keepsShownPr = remoteAnswer.failed && !laneChanged && lanePrTag != nil
+      && (lanePrSummary != nil || resolution.tag == nil)
+    if !keepsShownPr {
+      if lanePrSummary != resolution.summary { lanePrSummary = resolution.summary }
+      if lanePrTag != resolution.tag { lanePrTag = resolution.tag }
+      if laneOpenPr != resolution.mappedPr { laneOpenPr = resolution.mappedPr }
+    }
 
     // Every PR this chat is linked to, not just the one the badge shows.
     let chatPrs = workChatPullRequests(
@@ -2204,6 +2226,32 @@ extension WorkSessionDestinationContent {
     if let picked = selectedChatPrId, !chatPrs.contains(where: { $0.id == picked }) {
       selectedChatPrId = nil
     }
+    rememberLanePr()
+  }
+
+  private func askMachineForLanePr(laneId: String) async -> (summary: PrSummary?, failed: Bool) {
+    do {
+      return (try await syncService.fetchPullRequestForLane(laneId: laneId, sessionId: sessionId), false)
+    } catch {
+      return (nil, true)
+    }
+  }
+
+  /// The pull request on screen, for the first frame of the next open.
+  @MainActor
+  func rememberLanePr() {
+    guard resolvesLanePr, let laneId = lastResolvedPrLaneId, !laneId.isEmpty else { return }
+    ScreenMemory.shared.store(
+      WorkChatLanePrMemory(
+        laneId: laneId,
+        tag: lanePrTag,
+        openPr: laneOpenPr,
+        summary: lanePrSummary,
+        chatPrs: laneChatPrs
+      ),
+      WorkChatLanePrMemory.screen(sessionId: sessionId),
+      scope: syncService.screenScope
+    )
   }
 
   /// The pull request every chat PR surface is currently showing: the user's
@@ -2289,10 +2337,10 @@ extension WorkSessionDestinationContent {
     return pr
   }
 
-  /// Reload key: the chat, the PR on screen, and the PR projection revision, so
-  /// a PR update (when Watch / Ship tells the agent something) refreshes it.
+  /// Reload key: the chat, the PR on screen, the socket, and the PR revisions,
+  /// so a PR update (when Watch / Ship tells the agent something) refreshes it.
   var prChatWatchTaskKey: String {
-    "\(sessionId)|\(chatPrWatchTarget?.id ?? "")|\(syncService.prsProjectionRevision)"
+    "\(sessionId)|\(chatPrWatchTarget?.id ?? "")|\(hostReachable)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)"
   }
 
   var chatPrWatchModel: WorkChatPrWatchModel? {
@@ -2320,6 +2368,9 @@ extension WorkSessionDestinationContent {
       prChatWatchUnknown = false
       return
     }
+    // The dial after a return to the app: what is shown stays, and this runs
+    // again once the link is back.
+    guard hostReachable || !showsHostLive else { return }
     let session = sessionId
     let watches: [PrChatWatchSummary]
     do {
@@ -2533,7 +2584,7 @@ extension WorkSessionDestinationContent {
       && !isWorkRemoteLaneId(headerMenuLaneId)
     guard isLocalProjectRow else { return }
 
-    if hostReachable {
+    if force ? showsHostLive : hostReachable {
       do {
         try await syncService.refreshPullRequestSnapshots(prId: prId)
         let items = (try? await syncService.fetchPullRequestListItems(laneId: headerMenuLaneId)) ?? []
@@ -2609,18 +2660,24 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func loadPrCreateCapabilitiesIfNeeded() async {
-    guard hostReachable else {
+    guard showsHostLive else {
       prCreateCapabilities = nil
       return
     }
     do {
       let snapshot = try await syncService.fetchPrMobileSnapshot()
       guard !Task.isCancelled else { return }
+      ScreenMemory.shared.store(
+        snapshot.createCapabilities,
+        WorkSessionDestinationOpening.prCreateScreen,
+        scope: syncService.screenScope
+      )
       if prCreateCapabilities != snapshot.createCapabilities {
         prCreateCapabilities = snapshot.createCapabilities
       }
     } catch {
-      guard !Task.isCancelled else { return }
+      // Not an answer when the app left in the middle of it.
+      guard !Task.isCancelled, hostReachable || !showsHostLive else { return }
       prCreateCapabilities = nil
     }
   }
@@ -2637,7 +2694,7 @@ extension WorkSessionDestinationContent {
     strategy: String?
   ) async -> Bool {
     let presentationToken = createPrPresentationToken
-    guard hostReachable else {
+    guard showsHostLive else {
       errorMessage = "Connect to your desktop to create a pull request."
       return false
     }

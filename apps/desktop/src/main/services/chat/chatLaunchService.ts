@@ -245,7 +245,7 @@ export type ChatLaunchServiceDeps = {
    * `background: "detach"` settles once the blocking steps ran; background
    * steps go on and report through `onEnvironmentEvent`.
    */
-  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach" }) => Promise<LaneEnvInitProgress>;
+  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach"; signal?: AbortSignal }) => Promise<LaneEnvInitProgress>;
   onEnvironmentEvent: (listener: (event: LaneEnvInitEvent) => void) => () => void;
   /** Stop a lane's in-flight environment setup and kill its running commands (Cancel). */
   abortEnvironment?: (args: { laneId: string; worktreePath: string | null }) => void;
@@ -1041,7 +1041,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     try {
       // A lane launch starts no agent, so nothing could go on early.
       const detach = record.snapshot.kind !== "lane";
-      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, ...(detach ? { background: "detach" as const } : {}) });
+      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, signal: runtime.abort.signal, ...(detach ? { background: "detach" as const } : {}) });
       if (record.snapshot.phase === "cancelled") return "failed";
       if (progress.overallStatus === "running" && progress.backgroundStatus === "running") {
         progress = await runBackgroundSetup(record, progress, ended);

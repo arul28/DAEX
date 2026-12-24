@@ -1,5 +1,6 @@
 import AuthenticationServices
 import ClerkKit
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -114,6 +115,22 @@ struct AccountSignOutProgress {
   func finish() {
     defaults.removeObject(forKey: Self.key)
   }
+}
+
+/// The account a launch opens as before Clerk answers: the phone's stored
+/// owner, when the data on disk is that account's. Nil while a sign-out is
+/// unfinished, after a sign-out here, and when the data is not known to be the
+/// owner's: those launches wait for the account.
+func accountLaunchOwner(
+  ownerId: String?,
+  dataOwnerId: String?,
+  signOutPending: Bool,
+  signOutSuppressed: Bool
+) -> String? {
+  guard !signOutPending, !signOutSuppressed else { return nil }
+  let owner = ownerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard !owner.isEmpty, owner == dataOwnerId else { return nil }
+  return owner
 }
 
 struct AccountDeviceOwnershipState: Codable, Equatable {
@@ -842,7 +859,7 @@ func retryAccountAttentionAcknowledgmentsOnce<Output>(
 /// directly. Owns configuration, session restore, the sign-in/out operations,
 /// and loading of account machines from the directory Worker.
 @MainActor
-final class AccountService: ObservableObject {
+final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// Set once a snapshot cursor was earned by a request that asked for agent messages.
   static let attentionCursorIncludesMessagesKey = "ade.attention.cursorIncludesMessages.v1"
   static let shared = AccountService()
@@ -878,6 +895,9 @@ final class AccountService: ObservableObject {
   /// Computers removed from the account (`sign_out = 1`), newest first. Used to
   /// drop stale saved pairings on this phone when another client removes them.
   @Published private(set) var removedMachines: [AccountRemovedMachine] = []
+  /// The list of each good read, also one equal to the list before it: the
+  /// fleet acts on every read, the screens only on a change.
+  let machinesRead = PassthroughSubject<[AccountMachine], Never>()
 
 #if DEBUG
   /// `loaded`: the list reads as loaded, as after a good read (the cloud
@@ -917,6 +937,22 @@ final class AccountService: ObservableObject {
     return rememberedFleetKeys(ownerId: ownerId)[fleetKey]
   }
 
+  /// The fleet key of an account machine key, which is how a notification or
+  /// a link names a computer: from the loaded list, else from the last list
+  /// this account loaded. A tap that starts the app knows the computer at
+  /// once, before the account answers.
+  func fleetKey(forAccountMachineKey machineKey: String?) -> String? {
+    guard let machineKey = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines), !machineKey.isEmpty else { return nil }
+    if let machine = machines.first(where: { $0.machineKey == machineKey }) {
+      guard let deviceId = machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else { return nil }
+      return HiddenMachineStore.fleetKey(deviceId: deviceId)
+    }
+    guard machinesState != .loaded,
+          let ownerId = identity?.userId ?? (phase == .loading ? Self.storedLaunchOwner() : nil)
+    else { return nil }
+    return rememberedFleetKeys(ownerId: ownerId).first { $0.value == machineKey }?.key
+  }
+
   private static func fleetKeyMapDefaultsKey(ownerId: String) -> String {
     "ade.account.fleetKeyMap.v1.\(ownerId)"
   }
@@ -947,6 +983,10 @@ final class AccountService: ObservableObject {
   @Published private(set) var attentionRefreshFailure: String?
   /// Transient, user-facing error from the last sign-in attempt.
   @Published var lastError: String?
+  private var attentionWidgetsReloadedAt = Date.distantPast
+  /// A widget counts the age of its answer from its last reload and says so
+  /// after ten minutes, so answers with nothing new reload it this seldom.
+  private static let attentionWidgetFreshnessReloadInterval: TimeInterval = 120
 
   private var didConfigure = false
   private var isClerkConfigured = false
@@ -985,6 +1025,11 @@ final class AccountService: ObservableObject {
 
   var isConfigured: Bool { phase != .unconfigured }
   var isSignedIn: Bool { phase == .signedIn }
+  /// This launch opened as the phone's stored owner, before Clerk answered.
+  private(set) var openedAsStoredOwner = false
+  /// What a screen draws: signed in, also while the session of the account the
+  /// launch opened as is still being restored. Never says a request can be sent.
+  var showsSignedIn: Bool { isSignedIn || (phase == .loading && openedAsStoredOwner) }
   var hasPendingAttentionDeviceRevocation: Bool {
     deviceRevocationStore.pending != nil
   }
@@ -1043,13 +1088,57 @@ final class AccountService: ObservableObject {
     }
   }
 
+  /// The account a launch opens as (`accountLaunchOwner`), from preferences only.
+  private static func storedLaunchOwner() -> String? {
+    // Unit tests make many services in one process; none of them is a launch.
+    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+          AccountConfig.clerkPublishableKey != nil
+    else { return nil }
+    return accountLaunchOwner(
+      ownerId: ADESharedContainer.readAccountDeviceOwnershipState()?.ownerId,
+      dataOwnerId: UserDefaults.standard.string(forKey: localDataOwnerKey),
+      signOutPending: AccountSignOutProgress().pendingOwnerId != nil,
+      signOutSuppressed: AccountLocalSignOutState().isSuppressed
+    )
+  }
+
+  /// One of the first steps of a launch: the lists that `openStoredOwnerAtLaunch`
+  /// and the first screen need are read off the main thread, while SyncService's
+  /// init opens the database. Writes nothing. A sign-out, finished or not, has
+  /// no launch owner, so it starts no read.
+  static func preloadStoredOwnerAtLaunch() {
+#if DEBUG
+    if HubAccountPreviewData.liveFixtureState != nil { return }
+#endif
+    guard let ownerId = storedLaunchOwner() else { return }
+    AccountProjectStore.shared.preloadCache(userId: ownerId)
+    BotsStore.preloadCache(owner: ownerId)
+  }
+
+  /// Decides, before the first screen, whether this launch opens as the
+  /// account the phone already holds, and loads that account's saved project
+  /// list. Called by SyncService's init after an interrupted sign-out finished.
+  /// Reads preferences only: the keychain is too slow for the launch.
+  func openStoredOwnerAtLaunch() {
+#if DEBUG
+    if let state = HubAccountPreviewData.liveFixtureState {
+      openedAsStoredOwner = true
+      // As early as a stored account's list, so a launch looks like a real one.
+      HubAccountPreviewData.seed(state: state)
+      return
+    }
+#endif
+    guard phase == .loading, let ownerId = Self.storedLaunchOwner() else { return }
+    openedAsStoredOwner = true
+    AccountProjectStore.shared.activate(userId: ownerId, beforeSession: true)
+  }
+
   private func performBootstrap() async {
 #if DEBUG
     // `-adeLiveAccountFixture <state>`: the full app (live pairing and sync)
     // over a fixture account, so a paired dev test machine can be checked
     // against an account list with no Clerk and no account directory.
-    if let state = HubAccountPreviewData.liveFixtureState {
-      HubAccountPreviewData.seed(state: state)
+    if HubAccountPreviewData.liveFixtureState != nil {
       // The access gate never shows over a seeded account, so a launch
       // `-adePairingLink` goes to Settings, which opens it like a scanned code.
       if let raw = UserDefaults.standard.string(forKey: "adePairingLink"), !raw.isEmpty {
@@ -1324,6 +1413,8 @@ final class AccountService: ObservableObject {
     AccountConditionalETagCache.shared.removeAll()
     attentionPendingAckStore.clear(for: ownerId)
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
+    // What the screens last showed was read with this account's session.
+    removeSavedScreens()
     SyncService.shared?.chatThreadRegistry.purgeAll()
     SyncService.shared?.machineFleet?.reset()
     // Reset account-owned caches directly even if `machineFleet` is not yet
@@ -1340,7 +1431,7 @@ final class AccountService: ObservableObject {
     HubPhoneHiddenList.shared.clear(scope: ownerId)
     UserDefaults.standard.removeObject(forKey: CloudLaneComputerLabels.defaultsKey)
     UserDefaults.standard.removeObject(forKey: StartOnMemory.defaultsKey)
-    ADESharedContainer.defaults.removeObject(forKey: HubInlineComposer.lastDestinationKey)
+    HubComposerLiveSelection.shared.keptPick = nil
     HubLayoutStore.removeAccountLayout(userId: ownerId)
   }
 
@@ -2212,10 +2303,10 @@ final class AccountService: ObservableObject {
       snapshot: existing
     )
     if let failureMessage = pendingAckOutcome.failureMessage {
-      attentionAckFailure = failureMessage
+      publishIfChanged(\.attentionAckFailure, failureMessage)
     } else if !pendingAckOutcome.attemptedItemIds.isEmpty,
               pendingAckOutcome.staleItemIds.isEmpty {
-      attentionAckFailure = nil
+      publishIfChanged(\.attentionAckFailure, nil)
     }
     // A cursor saved by a build that did not ask for agent messages has
     // already moved past the ones the relay held back, so the first fetch
@@ -2251,13 +2342,26 @@ final class AccountService: ObservableObject {
         current: current,
         incoming: delta
       )
-      guard ADESharedContainer.writeAttentionSnapshot(complete) else { return }
+      guard await ADESharedContainer.storeAttentionSnapshot(complete),
+            isPairingCommitAuthorized(initialSession.authorization),
+            identity?.userId == requestedOwnerId else {
+        return
+      }
       if !cursorIncludesMessages {
         ADESharedContainer.defaults.set(true, forKey: Self.attentionCursorIncludesMessagesKey)
       }
-      attentionRefreshFailure = nil
-      attentionSnapshotRevision &+= 1
-      WidgetReloadBridge.reloadAllTimelines()
+      publishIfChanged(\.attentionRefreshFailure, nil)
+      let now = Date()
+      // A snapshot older than a day is not drawn (`ActivityDrawerModel`), so the
+      // same content with a new time shows again.
+      let changed = current.map {
+        now.timeIntervalSince($0.generatedAt) > 86_400 || accountAttentionContentChanged(from: $0, to: complete)
+      } ?? true
+      if changed { attentionSnapshotRevision &+= 1 }
+      if changed || now.timeIntervalSince(attentionWidgetsReloadedAt) > Self.attentionWidgetFreshnessReloadInterval {
+        attentionWidgetsReloadedAt = now
+        WidgetReloadBridge.reloadAllTimelines()
+      }
       // An alert for something already looked at on another device (or gone)
       // should not sit in Notification Center waiting to be looked at again.
       let settledIds = accountAttentionSettledItemIds(
@@ -2284,19 +2388,19 @@ final class AccountService: ObservableObject {
           limitingTo: retryItemIds
         )
         if let failureMessage = retryOutcome.failureMessage {
-          attentionAckFailure = failureMessage
+          publishIfChanged(\.attentionAckFailure, failureMessage)
         } else if !retryOutcome.staleItemIds.isEmpty {
-          attentionAckFailure = "Activity changed again before the update was applied. Try again."
+          publishIfChanged(\.attentionAckFailure, "Activity changed again before the update was applied. Try again.")
         } else {
-          attentionAckFailure = nil
+          publishIfChanged(\.attentionAckFailure, nil)
         }
       } else if pendingAckOutcome.failureMessage == nil {
-        attentionAckFailure = nil
+        publishIfChanged(\.attentionAckFailure, nil)
       }
     } catch {
       // Keep the last-known account snapshot and machine-local fallback, but
       // say so: an unreachable relay must not read as "nothing is happening".
-      attentionRefreshFailure = "Couldn't reach your computers. Showing the last known activity."
+      publishIfChanged(\.attentionRefreshFailure, "Couldn't reach your computers. Showing the last known activity.")
     }
   }
 
@@ -2878,12 +2982,12 @@ final class AccountService: ObservableObject {
   }
 
   private func clearAttentionSnapshot() {
-    guard ADESharedContainer.defaults.data(
+    let hadSnapshot = ADESharedContainer.defaults.data(
       forKey: ADESharedContainer.attentionSnapshotKey
-    ) != nil else {
-      return
-    }
+    ) != nil
+    // Also with nothing saved: a write still on its way is dropped.
     ADESharedContainer.clearAttentionSnapshot()
+    guard hadSnapshot else { return }
     attentionSnapshotRevision &+= 1
     WidgetReloadBridge.reloadAllTimelines()
   }
@@ -2933,19 +3037,20 @@ final class AccountService: ObservableObject {
   private func performLoadMachines() async {
     guard isSignedIn, let requestedOwnerId = identity?.userId else { return }
     guard let baseURL = AccountConfig.directoryBaseURL else {
-      machinesState = .unconfigured
+      publishIfChanged(\.machinesState, .unconfigured)
       return
     }
     guard let initialSession = await pairingSession() else {
       guard identity?.userId == requestedOwnerId, phase == .signedIn else { return }
-      machinesState = .unreachable("Sign in again to load your computers.")
+      publishIfChanged(\.machinesState, .unreachable("Sign in again to load your computers."))
       return
     }
     guard initialSession.authorization.ownerId == requestedOwnerId,
           isPairingCommitAuthorized(initialSession.authorization) else { return }
 
-    if machines.isEmpty {
-      machinesState = .loading
+    // An account known to have no computers is read again behind that answer.
+    if machines.isEmpty, machinesState != .loaded {
+      publishIfChanged(\.machinesState, .loading)
     }
     machinesReadsStarted += 1
     let readOrder = machinesReadsStarted
@@ -3015,10 +3120,10 @@ final class AccountService: ObservableObject {
             readOrder > machinesReadApplied else { return }
       machinesReadApplied = readOrder
       let fetched = list.machines
-      machines = fetched
-      forgottenMachines = list.forgotten
-      removedMachines = list.removed
-      machineWipes = list.wipes
+      publishIfChanged(\.machines, fetched)
+      publishIfChanged(\.forgottenMachines, list.forgotten)
+      publishIfChanged(\.removedMachines, list.removed)
+      publishIfChanged(\.machineWipes, list.wipes)
       rememberFleetKeys(of: fetched, ownerId: requestedOwnerId)
       SyncService.shared?.adoptVerifiedAccountRelayMetadata(
         from: fetched,
@@ -3030,13 +3135,14 @@ final class AccountService: ObservableObject {
         activeMachines: fetched
       )
       lastMachinesReadCompletedAt = Date()
-      machinesState = .loaded
+      publishIfChanged(\.machinesState, .loaded)
+      machinesRead.send(fetched)
     } catch let error as AccountDirectoryClient.DirectoryError {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
-      machinesState = .unreachable(error.localizedDescription)
+      publishIfChanged(\.machinesState, .unreachable(error.localizedDescription))
     } catch {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
-      machinesState = .unreachable("Couldn't load your computers.")
+      publishIfChanged(\.machinesState, .unreachable("Couldn't load your computers."))
     }
   }
 
@@ -3414,6 +3520,44 @@ func accountAttentionSettledItemIds(
     settled.insert(id)
   }
   return settled
+}
+
+/// Whether Activity and the widgets draw anything new. Every answer carries a
+/// new time, and a new "last seen" for each computer that is online, which is
+/// drawn only for one that is not.
+func accountAttentionContentChanged(
+  from previous: AccountAttentionSnapshot,
+  to next: AccountAttentionSnapshot
+) -> Bool {
+  func drawn(_ machines: [AccountAttentionMachine]?) -> [String: AccountAttentionMachine] {
+    Dictionary((machines ?? []).map { machine in
+      (machine.machineKey, AccountAttentionMachine(
+        machineKey: machine.machineKey,
+        accountMachineKey: machine.accountMachineKey,
+        name: machine.name,
+        online: machine.online,
+        lastSeenAt: machine.online ? nil : machine.lastSeenAt
+      ))
+    }, uniquingKeysWith: { _, latest in latest })
+  }
+  func byId(_ snapshot: AccountAttentionSnapshot) -> [String: AccountAttentionItem] {
+    Dictionary(snapshot.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  }
+  guard previous.streamId == next.streamId,
+        previous.itemsTruncated == next.itemsTruncated,
+        drawn(previous.machines) == drawn(next.machines)
+  else { return true }
+  // Each item carries its computer's presence too: the earlier items are
+  // compared with the presence of now.
+  let previousItems = previous.merging(AccountAttentionSnapshot(
+    contractVersion: previous.contractVersion,
+    streamId: previous.streamId,
+    revision: previous.revision,
+    generatedAt: next.generatedAt,
+    machines: next.machines,
+    items: []
+  ))
+  return byId(previousItems) != byId(next)
 }
 
 @MainActor

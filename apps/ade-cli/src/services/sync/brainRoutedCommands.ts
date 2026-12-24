@@ -101,6 +101,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
   send: SendEnvelope;
   /** A successful command added or removed a roster-visible row. */
   onRosterDirty: () => void;
+  /** A command saved a file, as `syncHostService` tells it for a project it hosts. */
+  onRemoteFileWrite?: () => void;
   /** Where kept answers live across a restart; none keeps them in memory only. */
   ledgerPath?: string | null;
   logger?: Pick<Logger, "warn">;
@@ -322,6 +324,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
           },
         );
         result = { commandId, ok: true, result: created };
+        if (action === "files.writeTextAtomic") args.onRemoteFileWrite?.();
         if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(action)) {
           if (action.startsWith("lanes.")) invalidateLaneExistsCache();
           args.onRosterDirty();
