@@ -94,7 +94,7 @@ colab run --gpu T4 infer.py --input data.json
 Always pass a unique `-s <name>` and register cleanup so an error never leaks a billable VM:
 
 ```bash
-SESS="job-$(date +%H%M%S)"
+SESS="job-$(date +%H%M%S)-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 trap 'colab stop -s "$SESS" >/dev/null 2>&1 || true' EXIT
 colab new -s "$SESS" --high-mem
 ```
@@ -129,22 +129,34 @@ ssh -S "$CTL" -O exit root@colab 2>/dev/null || true
 - If a crashed SSH client leaves the single slot stuck (`HTTP 429`), reclaim it with `colab ssh --force -s "$SESS" -- true`.
 - `colab exec -s "$SESS"` uses the separate Jupyter WebSocket (works concurrently with SSH, and persists Python variables/imports across calls until `colab restart-kernel` or `colab stop`).
 
-### D. Syncing Files & Directories (macOS-Safe)
+### D. Syncing Files & Directories (macOS-Safe, Secret-Safe)
 
-`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, stream `tar` or use `rsync` over `ProxyCommand`:
+`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, **never upload `.env*`, `*.key`, `*.pem`, or `.ade/` local state** — either stream tracked files via `git archive`, or exclude secrets explicitly.
+
+When a `ControlMaster` socket (`$CTL`) is already open, route `rsync` and `ssh` through `-S "$CTL"` instead of opening a second `ProxyCommand` (which hits `HTTP 429`):
 
 ```bash
-# Fast tar upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings):
-COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' -C ./my-dir -cf - . \
+# Cleanest way to upload tracked repo source (respects .gitignore, skips .env/keys):
+git archive --format=tar HEAD \
+  | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+
+# Directory tar upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
+# requires no active ControlMaster if using bare `colab ssh`, or pipe to `ssh -S "$CTL" root@colab`):
+COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
+  --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
+  -C ./my-dir -cf - . \
   | colab ssh -s "$SESS" -- 'mkdir -p /content/work && tar -C /content/work -xf -'
 
-# Incremental rsync (use -rlz, NOT -az, to avoid stamping macOS 501:staff ownership):
-rsync -rlz --exclude='.git' --exclude='node_modules' \
-  -e "ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ProxyCommand='colab ssh --proxy-mode -s $SESS'" \
+# Incremental rsync over an active ControlMaster socket (-rlz avoids macOS 501:staff ownership,
+# --filter=':- .gitignore' + explicit excludes keep local secrets off Colab):
+rsync -rlz --filter=':- .gitignore' --exclude='.git' --exclude='node_modules' --exclude='.ade' \
+  --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
+  -e "ssh -S $CTL" \
   ./my-dir/ root@colab:/content/work/
 
-# Pull artifacts back:
-COPYFILE_DISABLE=1 colab ssh -s "$SESS" -- 'tar -C /content/out -cf - .' | tar -C ./local-out -xf -
+# Pull artifacts back (always create the local directory first so extraction never fails):
+mkdir -p ./local-out
+ssh -S "$CTL" root@colab 'tar -C /content/out -cf - .' | tar -C ./local-out -xf -
 ```
 
 ### E. Long Background Jobs & Local Port Forwarding
@@ -154,10 +166,13 @@ COPYFILE_DISABLE=1 colab ssh -s "$SESS" -- 'tar -C /content/out -cf - .' | tar -
   colab ssh -s "$SESS" -- 'tmux new-session -d -s run "bash /content/work/run.sh > /content/run.log 2>&1"'
   colab ssh -s "$SESS" -- 'tmux ls; tail -n 40 /content/run.log'
   ```
-- **Forward a remote port to localhost:**
+- **Forward a remote port to localhost (over the existing `ControlMaster` socket):**
   ```bash
-  ssh "${SSH_OPTS[@]}" -o "ProxyCommand=colab ssh --proxy-mode -s $SESS" -f -N -L 18000:127.0.0.1:8000 root@colab
+  ssh -S "$CTL" -O forward -L 18000:127.0.0.1:8000 root@colab
+  # Cancel just the forward later (or close the whole master with -O exit):
+  ssh -S "$CTL" -O cancel -L 18000:127.0.0.1:8000 root@colab
   ```
+  (If no `ControlMaster` is running, a standalone `ssh "${SSH_OPTS[@]}" -o "ProxyCommand=colab ssh --proxy-mode -s $SESS" -f -N -L 18000:127.0.0.1:8000 root@colab` occupies the runtime's single SSH slot until killed.)
 
 ## 5. Strict Rules (Never Do These)
 
