@@ -172,6 +172,7 @@ registerAccountOwnedCache("cloud: chat queue state", () => {
   states.clear();
   delivered.clear();
   queuedAddresses.clear();
+  typedTimes.clear();
   pickedNewComputerSizes.clear();
   dismissedCache = null;
   dismissedCacheStorageKey = null;
@@ -253,12 +254,17 @@ export function adeCloudQueueGaveUpOn(messageId: string): boolean {
  * A send the queue took (`state: "sent"`): the row shows it at once, then
  * reads the server's copy once.
  */
+/** When a message that waited in this tab was typed: its bubble keeps that time, so the chat shows the order it was sent in. */
+const typedTimes = new Map<string, string>();
+export const adeCloudQueuedTypedAt = (messageId: string): string | undefined => typedTimes.get(messageId);
+
 export function noteAdeCloudQueuedSend(
   address: { machineKey: string; chatId: string },
   answer: Extract<CloudChatSendAnswer, { state: "sent" }>,
-  message: { text: string; provider?: string | null; modelId?: string | null },
+  message: { text: string; provider?: string | null; modelId?: string | null; typedAt?: string },
 ): void {
   const key = keyOf(address.machineKey, address.chatId);
+  if (message.typedAt) typedTimes.set(answer.messageId, message.typedAt);
   const current = states.get(key) ?? EMPTY;
   queuedAddresses.set(address.chatId, address.machineKey);
   const now = Date.now();

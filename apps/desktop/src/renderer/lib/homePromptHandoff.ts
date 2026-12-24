@@ -3,7 +3,9 @@ import type { AgentChatFileRef } from "../../shared/types";
 import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
 import type { NativeControlState } from "./draftLaunchJobs";
+import { askBeforeLeaving } from "./askBeforeLeaving";
 import { arePathsEqual } from "./pathUtils";
+import { isWebClientMode } from "./webClientMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 import { accountProjectListUserId } from "../state/accountProjectListClient";
 
@@ -221,6 +223,8 @@ export function clearPendingHomeOperation(accountUserId: string | null | undefin
 }
 
 let pendingHandoff: HomePromptHandoff | null = null;
+/** Words or files that only this tab has, until the project's box takes them. */
+const holdsPrompt = () => Boolean(pendingHandoff && (pendingHandoff.text.trim() || pendingHandoff.attachments.length));
 let handoffSeq = 0;
 
 const expiredListeners = new Set<(handoff: HomePromptHandoff) => void>();
@@ -282,6 +286,7 @@ export function queueHomePromptHandoff(input: {
     ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
   };
   pendingHandoff = entry;
+  if (isWebClientMode()) askBeforeLeaving(holdsPrompt);
   persistPendingHandoff(entry);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);

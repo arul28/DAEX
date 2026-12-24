@@ -14,7 +14,7 @@ import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../ac
 import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
-import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
+import { adeCloudQueuedTypedAt, QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
 
 const EMPTY_MESSAGES: CloudChatQueuedMessage[] = [];
 const EMPTY_ENVELOPES: AgentChatEventEnvelope[] = [];
@@ -65,7 +65,7 @@ export function useCloudQueuedBubbles(args: {
       ? open.map((message, index) => cloudQueuedMessageEnvelope(
         message,
         sessionId,
-        bubbleTimesRef.current.get(message.messageId) ?? new Date(message.createdAt).toISOString(),
+        bubbleTimesRef.current.get(message.messageId) ?? adeCloudQueuedTypedAt(message.messageId) ?? new Date(message.createdAt).toISOString(),
         heldBySignIn(open, index),
       ))
       : EMPTY_ENVELOPES

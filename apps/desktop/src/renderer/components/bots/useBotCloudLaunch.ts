@@ -4,7 +4,8 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { BotId, BotSummary } from "../../../shared/types/bots";
 import { plainErrorText } from "../../lib/plainError";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
-import { forgetBotSendQueued, noteBotStartFailed, useBotSendQueued } from "../../state/botsStore";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { forgetBotSendQueued, noteBotStartFailed, refreshBots, useBotSendQueued } from "../../state/botsStore";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import type { ScoutStart } from "../chat/cto/scoutStart";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
@@ -13,6 +14,8 @@ import type { BotHomeView } from "./botHome";
 
 const LAUNCH_POLL_MS = 2_500;
 const LAUNCH_POLL_MAX_MS = 30_000;
+/** How long DAEX Web answers from the settings it read last (`SETTINGS_CACHE_TTL_MS`). */
+const LIST_KEPT_MS = 15_000;
 /** A launch the account does not know after this many reads was never made (its start call failed on the way). */
 const LAUNCH_UNKNOWN_READS_MAX = 72;
 
@@ -184,6 +187,16 @@ export function useBotCloudLaunch({
   useEffect(() => {
     if (instanceId) refreshCloudMachines();
   }, [instanceId, recordState]);
+
+  // Nothing may tell DAEX Web that the new computer has its chat: read the scouts list when the start is done.
+  // The first answer can be one this page got shortly before, so it reads once more.
+  const chatIsNews = isWebClientMode() && recordState === "done" && !hasChat;
+  useEffect(() => {
+    if (!chatIsNews) return undefined;
+    void refreshBots();
+    const again = setTimeout(() => void refreshBots(), LIST_KEPT_MS);
+    return () => clearTimeout(again);
+  }, [chatIsNews]);
 
   const ended = home.kind === "cloud" && !hasChat && launchEnded(recordState);
   // The list says it too, and keeps it when this page closes: a new start, a Cancel or a chat ends it.

@@ -36,7 +36,7 @@ import { cloudQueuedBubbleMessageId, cloudQueuedBubbleMetadata } from "../chat/C
 import { createEventCursor, personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
 import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
-import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, subscribeBots, writeBotPart } from "../../state/botsStore";
+import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, refreshBots, subscribeBots, writeBotPart } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { FINAL_QUEUE_REFUSAL_CODES, newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -453,13 +453,15 @@ function ensureWebPendingAccountWatch(): void {
 
 let webRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** While this tab keeps a message it is tried once a minute: a server that comes back changes nothing in the scouts list. Ends the hour too. */
+/** While this tab keeps a message it is tried once a minute, with a fresh scouts list: nothing else may tell this tab that the computer is up. Ends the hour too. */
 function ensureWebRetry(): void {
   if (webRetryTimer !== null || webPendingStarts.size === 0) return;
   webRetryTimer = setTimeout(() => {
-    webRetryTimer = null;
-    for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
-    ensureWebRetry();
+    void refreshBots().finally(() => {
+      webRetryTimer = null;
+      for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
+      ensureWebRetry();
+    });
   }, WEB_RETRY_MS);
 }
 
@@ -760,7 +762,7 @@ async function sendWebPendingStarts(botId: BotId): Promise<void> {
         noteAdeCloudQueuedSend(
           { machineKey, chatId: sessionId },
           { state: "sent", messageId: result.messageId, wake: result.wake },
-          { text: next.text, provider: null, modelId: null },
+          { text: next.text, provider: null, modelId: null, typedAt: next.at },
         );
       }
       dropWebPending(botId, next.clientSendId);
