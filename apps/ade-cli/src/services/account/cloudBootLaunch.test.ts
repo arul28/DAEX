@@ -1062,7 +1062,9 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
   ])("the first message, with a cancel in the middle of the lane's setup: $cancelled", async ({ cancelled, sent, phase }) => {
     let state = "joined";
     const network = () => new Promise((resolve) => setImmediate(resolve));
-    const sendMessage = vi.fn(async () => {});
+    let settingUp: boolean | null = null;
+    const seen: Record<string, boolean | null> = {};
+    const sendMessage = vi.fn(async () => { seen.message = settingUp; });
     const removed = vi.fn(async () => {});
     // The real launch pipeline: only its lane, its setup and its chat are stand-ins.
     const service = createChatLaunchService({
@@ -1075,6 +1077,7 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
       // The server hears the cancel inside the stage, which reports nothing until it ends.
       runEnvironment: async () => {
         await network();
+        seen.setup = settingUp;
         if (cancelled) state = "cancelled";
         return { laneId: "lane-cloud-1", steps: [], startedAt: "", completedAt: "", overallStatus: "completed" } as never;
       },
@@ -1112,11 +1115,14 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
         holdFirstMessage: service.holdFirstMessage,
         subscribe: service.subscribe,
       }),
+      onSettingUp: (now) => { settingUp = now; },
       sleep: async () => {},
     } satisfies CloudBootLaunchDeps);
     expect(service.get({ launchId: LAUNCH })?.phase).toBe(phase);
     expect(sendMessage).toHaveBeenCalledTimes(sent);
     expect(removed).not.toHaveBeenCalled();
+    // Another chat of the lane waits while the setup runs, not for the first chat.
+    expect([seen, settingUp]).toEqual([cancelled ? { setup: true } : { setup: true, message: false }, false]);
     service.dispose();
   });
 });

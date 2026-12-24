@@ -218,10 +218,13 @@ describe("restoreLaneChats", () => {
  */
 describe("a queued message for a chat that is not here", () => {
   it.each([
-    ["is restored into its lane once, then each message is sent once", false, false],
-    ["whose restore already runs gets the messages only after its history", false, true],
-    ["whose restore fails gets no message: both can be sent again", true, false],
-  ])("%s", async (_label, restoreFails, alreadyRuns) => {
+    ["is restored into its lane once, then each message is sent once", "restores"],
+    ["whose restore already runs gets the messages only after its history", "already runs"],
+    ["whose lane a launch here still makes waits, and fails nothing", "lane not made"],
+    ["whose restore fails gets no message: both can be sent again", "fails"],
+  ])("%s", async (_label, how) => {
+    const restoreFails = how === "fails";
+    let laneMade = how !== "lane not made";
     const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-queue-restore-"));
     const steps: string[] = [];
     const here = new Set(["other-chat"]);
@@ -258,6 +261,7 @@ describe("a queued message for a chat that is not here", () => {
       instanceId: "newbox1234", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api,
       locateChat: async ({ chatId }) => (here.has(chatId) ? { projectId: "p1", rootPath: adeHome } : null),
       restoreChat: async ({ chatId, machineKey, laneId }) => {
+        if (!laneMade) return { wait: true };
         await restoreCloudChat(restore, { fromMachineKey: machineKey, chatId, laneId: laneId!, modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
         return { projectId: "p1", rootPath: adeHome };
       },
@@ -266,7 +270,11 @@ describe("a queued message for a chat that is not here", () => {
       sendChatMessage: async (_project, sessionId, { text }) => { steps.push(`send ${text} to ${sessionId}`); },
     });
     try {
-      if (alreadyRuns) {
+      if (!laneMade) {
+        expect([await queue.drain("test"), steps]).toEqual([{ listed: 2, done: false }, []]);
+        laneMade = true;
+      }
+      if (how === "already runs") {
         void restoreCloudChat(restore, { fromMachineKey: "key-old", chatId: "c1", laneId: "lane-1", modelId: null, prompt: "", clientMessageId: "lane", kind: "chat" });
         while (!here.has("c1")) await new Promise((resolve) => setImmediate(resolve));
       }

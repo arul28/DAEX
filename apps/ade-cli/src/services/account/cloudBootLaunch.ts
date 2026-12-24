@@ -231,6 +231,8 @@ export type CloudBootLaunchDeps = {
    * repository clones and the lane sets up. Never awaited.
    */
   prefetchAgentTools?: (agent: LaunchAgent) => void;
+  /** Whether the launch still makes or sets up its lane, told on each of its changes: a Retry sets up again. */
+  onSettingUp?: (settingUp: boolean) => void;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -310,6 +312,9 @@ const REGISTRATION_RETRY_MS = 1_500;
 /** For this long the fetch of a clone (or of a saved copy's update) also counts as the new lane's own. */
 const START_FETCH_STANDS_MS = 60_000;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
+/** Whether the launch still makes its lane or runs the lane's setup: not once its agent works (background setup), nor while that waits for a sign-in. */
+const setsUpLane = (snapshot: ChatLaunchSnapshot): boolean => !TERMINAL.has(snapshot.phase) && !snapshot.agentStarted
+  && snapshot.stages.some((stage) => (stage.id === "checkout" || stage.id === "environment") && (stage.status === "pending" || stage.status === "running"));
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
   completed: "done",
@@ -673,6 +678,8 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const state = readState(deps.stateFile, logger);
   const known = state?.launchId === launchId ? state : null;
+  // An automation's run can go on for long after its launch.
+  if (known?.phase === "ended") deps.onSettingUp?.(false);
   // Messages a chat was still owed when the last boot stopped go first.
   if (known?.messagesOwed && known.projectId) await deliverOwedMessages(deps, known.projectId, known.messagesOwed, sleep);
   if (known?.phase === "ended") {
@@ -1324,6 +1331,7 @@ async function follow(
       if (ended) return;
       ended = true;
       unsubscribe?.();
+      deps.onSettingUp?.(false);
       // Queued messages on their way finish first (the state file still names any left).
       void Promise.resolve(delivery).then(() => resolve());
     };
@@ -1340,6 +1348,7 @@ async function follow(
     };
     // A failed launch waits for a retry on this computer; it is reported once and followed on.
     const onSnapshot = (snapshot: ChatLaunchSnapshot) => {
+      deps.onSettingUp?.(setsUpLane(snapshot));
       queue = queue.then(() => send(snapshot)).then(
         (terminal) => {
           if (terminal && snapshot.phase !== "failed") {
@@ -1414,6 +1423,7 @@ export type CloudBootLaunchHost = {
   continueChat?: CloudBootLaunchDeps["continueChat"];
   /** A lane that came back: its other saved chats come back here (`restoreLaneChats`). */
   restoreLaneChats?: CloudBootLaunchDeps["restoreLaneChats"];
+  onSettingUp?: CloudBootLaunchDeps["onSettingUp"];
   /**
    * The project-root paths its lane setups may read (`laneSetupPrimaryPaths`
    * of the project's templates and lane env config), for `preparePrimary`.
@@ -1469,10 +1479,14 @@ export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLau
   };
   const bootHost: CloudBootLaunchHost = { ...host, onMachineKeyRecorded };
   void (async () => {
-    if (taken.signInOf) await bootCloudLaunch(taken, bootHost, SIGN_IN_STATE_FILE);
+    // It sets up no lane: only the computer's own launch does.
+    if (taken.signInOf) await bootCloudLaunch(taken, { ...bootHost, onSettingUp: undefined }, SIGN_IN_STATE_FILE);
     const launch = taken.signInOf ? taken.ownLaunch : taken;
     if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
-  })().finally(onMachineKeyRecorded);
+  })().finally(() => {
+    onMachineKeyRecorded();
+    host.onSettingUp?.(false);
+  });
 }
 
 async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
@@ -1568,6 +1582,7 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
       typeIntoCli: host.typeIntoCli,
       continueChat: host.continueChat,
       restoreLaneChats: host.restoreLaneChats,
+      onSettingUp: host.onSettingUp,
       prefetchAgentTools: (agent) => {
         const tools = startPinnedToolsForLaunch(agent.kind, agent.provider);
         logger.info("cloud_boot_launch.tools_prefetch", {

@@ -654,7 +654,8 @@ async function queueComputerOf(
  * second computer for the lane would split its work. The message goes there,
  * and that computer restores the chat first. Only one that says it can
  * (`chat_restore`) and that has the lane: its own lane index names it, or its
- * launch reported the checkout done moments ago (`LANE_INDEX_LAG_MS`). Later
+ * launch still makes it (the message waits there for it), or reported the
+ * checkout done moments ago (`LANE_INDEX_LAG_MS`). Later
  * only the index counts: a lane deleted there leaves it, but never the
  * computer's row or its launch's stages. Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
  * Never while a launch continues this chat (it takes the message), never a
@@ -672,9 +673,14 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
       and (
         exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
         or exists (
-          select 1 from cloud_launches l, json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end) s
-          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id and l.updated_at > ?
-            and json_extract(s.value, '$.id') = 'checkout' and json_extract(s.value, '$.status') in ('done', 'warning')
+          select 1 from cloud_launches l
+          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id and (
+            l.state not in ('failed', 'cancelled', 'done')
+            or (l.updated_at > ? and exists (
+              select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end) s
+              where json_extract(s.value, '$.id') = 'checkout' and json_extract(s.value, '$.status') in ('done', 'warning')
+            ))
+          )
         )
       )
     order by c.created_at desc
@@ -689,7 +695,9 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
  * Whether the chat's saved copy is filed under a computer that could not
  * restore the chat (its restore moves the copy first): the chat is not there,
  * so for a message its computer is gone. Its newest settled message says so,
- * unless that computer saved the chat since: then it came back after all.
+ * unless the chat's saved copy changed there since: then it came back after
+ * all (a restore can move the copy and save nothing new). Settling the chat
+ * changes the copy too: at most one more send fails there then.
  */
 async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
   const last = await env.DB.prepare(`
@@ -1052,8 +1060,9 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     if (input.botAsk && !await takeRequest(env, userId, "bot_queue_asks", now)) {
       return fail("rate_limited", `Your ${BRAND.BOTS_NOUN} asked each other too many times today. Try again tomorrow.`, 429);
     }
-    // A failed launch's computer is the person's from here: no sweep deletes it under the message.
-    if (onLane) await noteLaunchComputerUse(env, computer.instance_id, now);
+    // A failed launch's computer is the person's from here: no sweep deletes it under the message. Not a running
+    // one's: should that launch fail or be cancelled, its computer goes as before, and the message can be sent again.
+    if (onLane) await noteLaunchComputerUse(env, computer.instance_id, now, ["failed"]);
     const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false };
     // A chat with no saved copy has none for the insert to find.
     const inserted = chat.bare
