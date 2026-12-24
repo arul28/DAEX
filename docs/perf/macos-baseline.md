@@ -576,6 +576,9 @@ What moved it, in order of size:
   a peer's queue, and `changeset_ack` is handled outside it. Before, the
   2.3 s lane refresh held the chat page, the PR list and every ack behind it
   (cold LAN chat 2.7 → 1.59 s).
+  Older chat pages, tool results, `chat.openBundle`, the model lists, the
+  roster feed and terminal scrollback run as reads too: a slow one no longer
+  holds other reads back. A write still waits for every request before it.
 - The first batch is not held by a reseed build (several polls on a big
   project, over the cap anyway); a too-large result is reused for 30 min; the
   first batch goes right after `hello_ok` (cold LAN project row 1.42 →

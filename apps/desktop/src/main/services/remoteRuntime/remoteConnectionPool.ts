@@ -2284,9 +2284,14 @@ export class RemoteConnectionPool {
    * The 30 s maintenance's check of a machine's link joins one already out
    * (a call waiting on it, a call that timed out) instead of pinging again.
    * `started`: the maintenance's own check runs, and it acts on the verdict.
+   * `current`: the link it checks is still the machine's link, not a newer one.
    */
-  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean } {
-    return this.linkChecks.run(targetId, this.clientByTargetId.get(targetId) ?? null, start);
+  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean; current: () => boolean } {
+    const link = this.clientByTargetId.get(targetId) ?? null;
+    return {
+      ...this.linkChecks.run(targetId, link, start),
+      current: () => (this.clientByTargetId.get(targetId) ?? null) === link,
+    };
   }
 
   /**

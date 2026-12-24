@@ -94,7 +94,7 @@ function poolConnectStateStubs() {
     forgetResults: () => {},
     lastInboundAt: () => null,
     // The pool runs one link check at a time; a fake runs each one it is given.
-    shareLinkCheck: (_targetId: string, start: () => Promise<unknown>) => ({ check: start(), started: true }),
+    shareLinkCheck: (_targetId: string, start: () => Promise<unknown>) => ({ check: start(), started: true, current: () => true }),
     pingOpenLink: async () => ({ pong: true }),
     needsUserAction: () => false,
     isLastConnectFailure: () => false,
@@ -1956,22 +1956,29 @@ describe("RemoteConnectionService", () => {
     }
   });
 
-  it("drops a stale startup asleepForUse reply when an explicit connect succeeds while the check is in flight", async () => {
+  it("drops a stale asleepForUse reply when the machine connects while the check is in flight", async () => {
     const computer = target("cloud-startup-race", 1_700_000_000);
     const registry = {
       list: () => [computer],
       get: (id: string) => (id === computer.id ? computer : null),
       markConnected: vi.fn(),
     } as unknown as RemoteTargetRegistry;
+    let entryConnected!: (targetId: string, result: RemoteRuntimeConnectResult) => void;
+    let link = "old";
     const pool = {
       connect: vi.fn(async (target: RemoteRuntimeTarget) => connectResult(target)),
       disconnect: vi.fn(),
       onHostStorageWait: vi.fn(() => () => {}),
       onHostUpdatingChange: vi.fn(() => () => {}),
-      onEntryConnected: vi.fn(() => () => {}),
+      onEntryConnected: vi.fn((listener: typeof entryConnected) => {
+        entryConnected = listener;
+        return () => {};
+      }),
       onDialFailed: vi.fn(() => () => {}),
       onEntryEvicted: vi.fn(() => () => {}),
       ...poolConnectStateStubs(),
+      pingOpenLink: async () => { throw pingTimeout(); },
+      shareLinkCheck: (_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true, current: () => link === "old" }),
     } as unknown as RemoteConnectionPool;
     let resolveAsleep!: (value: boolean | null) => void;
     const asleepForUse = vi.fn(() => new Promise<boolean | null>((resolve) => { resolveAsleep = resolve; }));
@@ -1986,6 +1993,16 @@ describe("RemoteConnectionService", () => {
       resolveAsleep(true);
       await Promise.resolve();
       await Promise.resolve();
+      expect(service.snapshot().connections[0]?.state).toBe("connected");
+      expect(pool.disconnect).not.toHaveBeenCalled();
+
+      // A check of a silent link asks again; meanwhile a waiting read opens a new link by itself.
+      service.probeSavedConnections();
+      await vi.waitFor(() => expect(asleepForUse).toHaveBeenCalledTimes(2));
+      link = "new";
+      entryConnected(computer.id, connectResult(computer));
+      resolveAsleep(true);
+      await new Promise((resolve) => setImmediate(resolve));
       expect(service.snapshot().connections[0]?.state).toBe("connected");
       expect(pool.disconnect).not.toHaveBeenCalled();
     } finally {
@@ -2007,7 +2024,9 @@ describe("RemoteConnectionService", () => {
     { name: "two timed-out pings on a link still receiving other bytes", replies: ["timeout", "timeout"], traffic: true, down: false, joined: false },
     { name: "two timed-out pings on a silent link", replies: ["timeout", "timeout"], traffic: false, down: true, joined: false },
     { name: "a waiting call's check already out on a silent link", replies: [], traffic: false, down: false, joined: true },
-  ])("maintenance ping: $name", async ({ replies, traffic, down, joined }) => {
+    { name: "a silent link that a click on Connect found open", replies: ["timeout", "timeout"], traffic: false, down: true, joined: false, during: "click" },
+    { name: "a silent link that a redial replaced", replies: ["timeout", "timeout"], traffic: false, down: false, joined: false, during: "redial" },
+  ])("maintenance ping: $name", async ({ replies, traffic, down, joined, during }) => {
     const previouslyConnected = target("previously-connected", 1_700_000_000);
     const registry = {
       list: vi.fn(() => [previouslyConnected]),
@@ -2016,6 +2035,7 @@ describe("RemoteConnectionService", () => {
       ),
     } as unknown as RemoteTargetRegistry;
     let calls = 0;
+    let link = "old";
     const pool = {
       ...poolConnectStateStubs(),
       connect: vi.fn(async (target: RemoteRuntimeTarget) =>
@@ -2025,6 +2045,9 @@ describe("RemoteConnectionService", () => {
       pingOpenLink: vi.fn(async () => {
         const reply = replies[calls] ?? "timeout";
         calls += 1;
+        // The pool gives a click the link that is open; it dials only without one.
+        if (calls === 2 && during === "click") await service.connect(previouslyConnected.id, { explicit: true });
+        if (calls === 2 && during === "redial") link = "new";
         if (reply === "timeout") throw pingTimeout();
         return { pong: true };
       }),
@@ -2033,7 +2056,7 @@ describe("RemoteConnectionService", () => {
       // The pool's one check per link: the maintenance's own runs, or one already out.
       shareLinkCheck: vi.fn((_targetId: string, start: () => Promise<unknown>) => (joined
         ? { check: Promise.resolve({ alive: false, error: new RemoteLinkSilentError(14_000), pings: 2 }), started: false }
-        : { check: start(), started: true })),
+        : { check: start(), started: true, current: () => link === "old" })),
       onHostStorageWait: vi.fn(() => () => {}),
       onHostUpdatingChange: vi.fn(() => () => {}),
       onEntryConnected: vi.fn(() => () => {}),
@@ -2328,7 +2351,7 @@ describe("uploadChatAttachment", () => {
           return { ok: true };
         }),
         lastInboundAt: vi.fn(() => null),
-        shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true })),
+        shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true, current: () => true })),
       } as unknown as RemoteConnectionPool;
       const service = new RemoteConnectionService(registry, pool, { explicitConnectOnly: false }, pairedStoreStub());
       await service.connect(machine.id, { explicit: true });
@@ -2379,7 +2402,7 @@ describe("uploadChatAttachment", () => {
         return { ok: true };
       }),
       lastInboundAt: vi.fn(() => null),
-      shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true })),
+      shareLinkCheck: vi.fn((_id: string, start: () => Promise<unknown>) => ({ check: start(), started: true, current: () => true })),
     } as unknown as RemoteConnectionPool;
     const service = new RemoteConnectionService(registry, pool, { explicitConnectOnly: false }, pairedStoreStub());
     await service.connect(t1.id, { explicit: true });

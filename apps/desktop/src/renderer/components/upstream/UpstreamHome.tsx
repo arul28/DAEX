@@ -14,7 +14,7 @@ import ContributionSkyline, { ContributionSkylineToggle, type ContributionDay } 
 import { Dialog } from "../ui/dialog";
 import { IssueTitleText } from "../issues/IssueTitleText";
 import { UpstreamHero } from "./UpstreamHero";
-import { UpstreamCard, UpstreamProjectAvatar } from "./upstreamParts";
+import { UpstreamAddLink, UpstreamCard, UpstreamProjectAvatar } from "./upstreamParts";
 import { UpstreamTaskRow } from "./UpstreamTaskRow";
 import { UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute } from "../../../shared/upstreamRoutes";
 import {
@@ -53,6 +53,7 @@ export function UpstreamHome({ home, onTasksMoved }: { home: CloudUpstreamHome; 
 
   return (
     <div className="up-home">
+      <UpstreamAddLink />
       <UpstreamHero home={home} tasks={tasks} issues={issues} />
       <UpstreamCard className="ade-home-card up-working" label="Working now">
         <WelcomeCardHead icon={Pulse} title="Working now" count={active.length || null} />

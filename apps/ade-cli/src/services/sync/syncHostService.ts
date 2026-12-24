@@ -996,6 +996,14 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
   "appStoreConnect.appStatus",
   "appStoreConnect.activity",
+  // Opening a chat reads its history and the lists its first screen needs.
+  "chat.openBundle",
+  // A provider can take many seconds to answer. The catalog can also start the
+  // download of an agent's missing tool; a repeat joins it, so it is safe to retry.
+  "chat.models",
+  "chat.modelCatalog",
+  "personalChats.models",
+  "personalChats.modelCatalog",
 ]);
 
 /**
@@ -1026,10 +1034,34 @@ const DETACHED_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "machineDesktop.setup",
 ]);
 
+/**
+ * Envelopes that change nothing but this peer's own subscription, so they run
+ * as reads. A chat_unsubscribe, a roster_unsubscribe or any write after one
+ * still waits for it. {@link readChainKey} keeps those that share state in order.
+ */
+const CONCURRENT_READ_ENVELOPE_TYPES: ReadonlySet<string> = new Set<SyncEnvelope["type"]>([
+  "chat_subscribe",
+  "chat_history",
+  "chat_tool_result",
+  "roster_subscribe",
+  "roster_chats_request",
+  "terminal_history",
+]);
+
+/**
+ * Reads with the same key still run one after the other. A page or a tool
+ * result of a chat needs the subscription that the open before it makes, and
+ * two opens of one chat save and restore it. The roster feed has one position.
+ */
+function readChainKey(envelope: ParsedSyncEnvelope): string | null {
+  if (envelope.type === "roster_subscribe" || envelope.type === "roster_chats_request") return "roster";
+  if (envelope.type !== "chat_subscribe" && envelope.type !== "chat_history" && envelope.type !== "chat_tool_result") return null;
+  const sessionId = toOptionalString((envelope.payload as { sessionId?: unknown } | null)?.sessionId);
+  return sessionId ? `chat:${sessionId}` : null;
+}
+
 export function isConcurrentReadEnvelope(envelope: ParsedSyncEnvelope): boolean {
-  // Opening a chat reads its transcript and records the subscription on this
-  // peer only. A chat_unsubscribe or any command after it still waits for it.
-  if (envelope.type === "chat_subscribe") return true;
+  if (CONCURRENT_READ_ENVELOPE_TYPES.has(envelope.type)) return true;
   if (envelope.type === "file_request") {
     const action = toOptionalString((envelope.payload as Partial<SyncFileRequest> | null)?.action);
     return action !== null && CONCURRENT_READ_FILE_ACTIONS.has(action);
@@ -1186,8 +1218,8 @@ type PeerState = {
   changesetBatchesInFlight: PendingChangesetBatch[];
   /** Request id of the hello this socket sent with its upgrade request. */
   upgradeHelloRequestId: string | null;
-  /** The last chat_subscribe scheduled per chat, so opens of one chat stay in order. */
-  chatSubscribeChains: Map<string, Promise<void>>;
+  /** The last read scheduled per {@link readChainKey}, so reads that share state stay in order. */
+  readChains: Map<string, Promise<void>>;
   /** When this peer was last sent a chat_subscribe snapshot (a first page). */
   lastChatSnapshotSentAtMs: number | null;
   /** Changeset batches sent to this socket. */
@@ -3923,18 +3955,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const previousWork = peer.messageQueue.catch(() => {});
     let scheduled: Promise<void>;
     if (isConcurrentReadEnvelope(envelope)) {
-      // Two opens of the same chat save and restore that chat's subscription
-      // state, so they still run one after the other.
-      const chatSessionId = envelope.type === "chat_subscribe"
-        ? toOptionalString((envelope.payload as SyncChatSubscribePayload | null)?.sessionId)
-        : null;
-      const previousSameChat = chatSessionId
-        ? peer.chatSubscribeChains.get(chatSessionId)?.catch(() => {}) ?? Promise.resolve()
+      const chainKey = readChainKey(envelope);
+      const previousInChain = chainKey
+        ? peer.readChains.get(chainKey)?.catch(() => {}) ?? Promise.resolve()
         : Promise.resolve();
       // Wait for the preceding write barrier BEFORE taking a read slot: a
       // read that held a slot while waiting on a write could starve an
       // earlier read the write is itself waiting on.
-      scheduled = Promise.all([peer.writeQueue.catch(() => {}), previousSameChat]).then(async () => {
+      scheduled = Promise.all([peer.writeQueue.catch(() => {}), previousInChain]).then(async () => {
         await acquirePeerReadSlot(peer);
         try {
           await runEnvelope();
@@ -3942,10 +3970,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           releasePeerReadSlot(peer);
         }
       });
-      if (chatSessionId) {
-        peer.chatSubscribeChains.set(chatSessionId, scheduled);
+      if (chainKey) {
+        peer.readChains.set(chainKey, scheduled);
         void scheduled.finally(() => {
-          if (peer.chatSubscribeChains.get(chatSessionId) === scheduled) peer.chatSubscribeChains.delete(chatSessionId);
+          if (peer.readChains.get(chainKey) === scheduled) peer.readChains.delete(chainKey);
         });
       }
     } else {
@@ -4423,7 +4451,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       pendingChangesetBatch: null,
       changesetBatchesInFlight: [],
       upgradeHelloRequestId: null,
-      chatSubscribeChains: new Map(),
+      readChains: new Map(),
       lastChatSnapshotSentAtMs: null,
       changesetBatchesSent: 0,
       helloAcceptedAtMs: 0,

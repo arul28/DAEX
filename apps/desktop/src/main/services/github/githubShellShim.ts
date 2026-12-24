@@ -80,7 +80,7 @@ export const GITHUB_SHIM_MARKER_FILE = ".ade-github-shim";
 export const GH_TOKEN_ENDPOINT_ENV = "ADE_GH_TOKEN_ENDPOINT";
 export const GH_SHIM_OWNER_ENV = "ADE_GH_SHIM_OWNER";
 export const GH_SHIM_CODE_HOST_ENV = "ADE_GH_SHIM_CODE_HOST";
-const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
+export const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
 const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
 const NON_GITHUB_GH_REFUSAL = "gh: this project has no pull requests or GitHub repository. Stop here, run `daex lanes finish <lane>` if asked to merge, or run `daex projects publish-github --reason \"...\"` to move to GitHub (or pass --repo owner/name to target another GitHub repo).";
 /**

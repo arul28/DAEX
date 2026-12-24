@@ -68,7 +68,7 @@ export function parseReturnTo(raw: unknown, allowedOrigins: readonly string[]): 
 
 export async function buildAuthorizeUrl(
   rt: GithubAppRuntime,
-  args: { connectMode: GithubAppConnectMode; state: string; verifier: string; redirectUri: string },
+  args: { connectMode: GithubAppConnectMode; pickAccount?: boolean; state: string; verifier: string; redirectUri: string },
 ): Promise<URL> {
   if (args.connectMode === "install_and_auth") {
     // One GitHub screen: pick repositories, install and authorize. GitHub
@@ -84,6 +84,8 @@ export async function buildAuthorizeUrl(
   authorize.searchParams.set("state", args.state);
   authorize.searchParams.set("code_challenge", await sha256Base64Url(args.verifier));
   authorize.searchParams.set("code_challenge_method", "S256");
+  if (args.pickAccount) authorize.searchParams.set("prompt", "select_account");
+  if (rt.app.scope) authorize.searchParams.set("scope", rt.app.scope);
   return authorize;
 }
 
@@ -169,7 +171,7 @@ export async function finishSignIn(
   // Keep `redeem_secret_hash` (a non-secret SHA-256 hash swept by cron) so
   // `handleAccountAuthRedeem` can still verify the caller and return `failed`/`expired`.
   await rt.db.prepare(`
-    update github_app_sign_ins set status = ?, result_code = ?, tokens_sealed = null, confirm_hash = null
+    update ${rt.app.signIns} set status = ?, result_code = ?, tokens_sealed = null, confirm_hash = null
     where id = ? and status in ('pending', 'exchanging', 'confirming')
   `).bind(status, resultCode, row.id).run();
 }

@@ -94,6 +94,8 @@ export type LaneEnvInitStep = {
   durationMs?: number;
   /** The running command's last output line: read with the progress, never an event of its own, never written to disk. */
   detail?: string;
+  /** What a completed step left out (a template file the project folder doesn't have). Its label says it too. */
+  note?: string;
   /** Each command of the step with its own time. */
   commands?: LaneEnvInitCommandTiming[];
 };

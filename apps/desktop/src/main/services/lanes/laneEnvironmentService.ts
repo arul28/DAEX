@@ -187,22 +187,23 @@ async function secureCopyPath(
 }
 
 /**
- * A copy step's label once it ends: what it skipped, then what it was. File
- * names come first because the iPhone's launch card cuts a label to one line.
+ * Says on a copy step what it skipped: as its note, and before what its label
+ * said. File names come first because the iPhone cuts a label to one line.
  */
-function copiedStepLabel(label: string, missingSources: string[]): string {
+function noteSkippedFiles(step: LaneEnvInitStep, missingSources: string[]): void {
   const sources = [...new Set(missingSources)];
-  if (sources.length === 0) return label;
+  if (sources.length === 0) return;
   const baseNames = sources.map((source) => path.basename(source));
   // Two files with the same name are told apart by their paths.
-  const names = sources.map((source, index) =>
-    baseNames.filter((name) => name === baseNames[index]).length > 1 ? source : baseNames[index]!);
-  const shown = names.slice(0, 3);
-  const rest = names.length - shown.length;
-  const last = rest > 0 ? `${rest} more` : shown.length > 1 ? shown.pop()! : null;
-  const list = last ? `${shown.join(", ")} and ${last}` : shown[0]!;
-  const one = names.length === 1;
-  return `${list} ${one ? "isn't" : "aren't"} in this project folder, so ${BRAND.NAME} skipped ${one ? "it" : "them"}. ${label}`;
+  const names = sources.map((source) => {
+    const baseName = path.basename(source);
+    return baseNames.filter((name) => name === baseName).length > 1 ? source : baseName;
+  });
+  const parts = names.length > 3 ? [...names.slice(0, 3), `${names.length - 3} more`] : names;
+  step.note = names.length === 1
+    ? `${names[0]} isn't in this project folder, so ${BRAND.NAME} skipped it`
+    : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)} aren't in this project folder, so ${BRAND.NAME} skipped them`;
+  step.label = `${step.note}. ${step.label}`;
 }
 
 function escapeRegExp(value: string): string {
@@ -1376,7 +1377,7 @@ export function createLaneEnvironmentService({
           kind: "env-files",
           label: `Copy ${envFiles.length} env file(s)`,
           run: async (_progress, step) => {
-            step.label = copiedStepLabel(step.label, await copyEnvFiles(lane.worktreePath, envFiles, laneVars));
+            noteSkippedFiles(step, await copyEnvFiles(lane.worktreePath, envFiles, laneVars));
             return null;
           },
         });
@@ -1427,7 +1428,7 @@ export function createLaneEnvironmentService({
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
           run: async (_progress, step) => {
-            step.label = copiedStepLabel(step.label, await setupCopyPaths(lane.worktreePath, copyPaths, lane.id));
+            noteSkippedFiles(step, await setupCopyPaths(lane.worktreePath, copyPaths, lane.id));
             return null;
           },
         });

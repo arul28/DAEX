@@ -972,6 +972,7 @@ import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders"
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { onUpstreamGithubConnected } from "../../desktop/src/main/services/github/githubUpstreamCredential";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
@@ -36315,7 +36316,8 @@ async function runServe(
         accountAccessToken: brainAccountAccessToken,
         readGithubToken: async () => {
           const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
-          return await createHeadlessGitHubService(process.cwd(), quiet, brainGithubAccountOptions())
+          // The Upstream sign-in has its own place in the order, and it waits for this check.
+          return await createHeadlessGitHubService(process.cwd(), quiet, { ...brainGithubAccountOptions(), withoutUpstream: true })
             .getGitTransportTokenOrThrowAsync()
             .catch(() => null);
         },
@@ -36332,6 +36334,7 @@ async function runServe(
     const identityTimer = setTimeout(ensureIdentity, 20_000);
     identityTimer.unref?.();
     brainAccountAuthService.onSignedIn(ensureIdentity);
+    onUpstreamGithubConnected(cloudGitIdentity.noteUpstreamConnected);
     // Global git credential helper + stale local helper repair (covers scouts,
     // manual clones, moved computers, and pre-update clones). Never overwrites
     // a helper a person configured.

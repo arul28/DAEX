@@ -452,12 +452,11 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
   function requestUnnamedChange(slotId: string): void {
     const last = unnamedChangeBySlotId.get(slotId);
     if (last?.timer) return;
-    const waitMs = last ? last.readAtMs + UNNAMED_CHANGE_READ_GAP_MS - Date.now() : 0;
     const read = () => {
       unnamedChangeBySlotId.set(slotId, { readAtMs: Date.now(), timer: null });
       requestSlotRead(slotId);
     };
-    if (!last || waitMs <= 0) {
+    if (!last) {
       read();
       return;
     }
@@ -466,7 +465,9 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       if (deps.callInFlight(slotId)) last.timer = setTimeout(readOrWait, UNNAMED_CHANGE_READ_GAP_MS);
       else read();
     };
-    last.timer = setTimeout(readOrWait, waitMs);
+    const waitMs = last.readAtMs + UNNAMED_CHANGE_READ_GAP_MS - Date.now();
+    if (waitMs > 0) last.timer = setTimeout(readOrWait, waitMs);
+    else readOrWait();
   }
 
   /** Reads one machine's sessions (and its lanes, when its cadence says so) after an event there. */
