@@ -6829,6 +6829,32 @@ final class ADETests: XCTestCase {
     reopened.close()
   }
 
+  /// A second id in one run makes one phone sync as two phones.
+  func testDatabaseKeepsOneSiteIdWhileItsFileFails() throws {
+    let baseURL = makeTemporaryDirectory()
+    let secretsURL = baseURL.appendingPathComponent("ADE/secrets")
+    try FileManager.default.createDirectory(at: secretsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // A plain file where the folder must be: the id cannot be written.
+    try Data().write(to: secretsURL)
+    let database = makeDatabase(baseURL: baseURL)
+    XCTAssertNil(database.initializationError)
+    let siteId = database.localSiteId()
+    XCTAssertEqual(database.localSiteId(), siteId)
+
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(database.localSiteId(), siteId)
+    database.close()
+
+    let reopened = makeDatabase(baseURL: baseURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    // The file is gone after a good read.
+    try FileManager.default.removeItem(at: secretsURL)
+    XCTAssertEqual(reopened.localSiteId(), siteId)
+    try reopened.resetReplica()
+    XCTAssertNotEqual(reopened.localSiteId(), siteId)
+    reopened.close()
+  }
+
   @MainActor
   func testSyncServicePersistsOutboundCursorAcrossRestart() throws {
     let outboundCursorKey = "ade.sync.outboundSyncCursors"

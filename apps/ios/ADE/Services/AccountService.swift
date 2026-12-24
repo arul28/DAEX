@@ -722,6 +722,10 @@ struct AccountRelayTokenPolicy: Equatable {
   let skipCache: Bool
 }
 
+/// Clerk completes only email links through `Clerk.handle`. It returns `false`
+/// for any other callback, and the sign-in then does not finish.
+struct ClerkIgnoredCallbackError: Error {}
+
 enum AccountRelayTokenError: Error, LocalizedError {
   case authorizationChanged
   case tokenUnavailable
@@ -1691,8 +1695,9 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
 
   /// Forwards Clerk OAuth callbacks delivered via `.onOpenURL` (e.g., when
   /// GitHub auth hands off through Safari or GitHub Mobile 2FA) to ClerkKit.
-  /// Queues callbacks that arrive before `Clerk.configure(...)` completes so
-  /// cold-launch OAuth redirects are never dropped.
+  /// Queues callbacks that arrive before `Clerk.configure(...)` completes, so a
+  /// cold launch still forwards them. ClerkKit 1.7 finishes only email links
+  /// here (`ClerkIgnoredCallbackError`).
   func handleOAuthCallbackURL(_ url: URL) -> Bool {
     guard let scheme = url.scheme,
           scheme.caseInsensitiveCompare(Self.clerkOAuthCallbackScheme) == .orderedSame else {
@@ -1711,9 +1716,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// holds a token, and Clerk's message can hold an email.
   private func completeOAuthCallback(_ url: URL) async {
     do {
-      guard try await !Clerk.shared.handle(url) else { return }
-      accountLog.notice("Clerk did not recognize a sign-in callback")
-      CrashReporting.breadcrumb("account.oauth_callback", message: "not recognized")
+      guard try await Clerk.shared.handle(url) else { throw ClerkIgnoredCallbackError() }
     } catch {
       let code = (error as? ClerkAPIError)?.code ?? "none"
       accountLog.error("Sign-in callback failed: \(CrashReporting.errorTypeName(error), privacy: .public) \(code, privacy: .public)")

@@ -378,9 +378,15 @@ final class DatabaseService {
   /// Readable without the access queue, like `publishedDbVersion`.
   private let replicaEpochState = OSAllocatedUnfairLock(initialState: 0)
   var replicaEpoch: Int { replicaEpochState.withLock { $0 } }
-  /// The site id while its file cannot be written, so that one run of the app
-  /// never sends its changes under several ids.
-  private let unsavedSiteIdState = OSAllocatedUnfairLock<String?>(initialState: nil)
+  private enum SiteId {
+    case unset
+    /// Its file cannot be written yet. A file that turns readable replaces it.
+    case unsaved(String)
+    case saved(String)
+  }
+  /// Held for the life of the replica: one run of the app must not send its
+  /// changes under several ids when the file fails later.
+  private let siteIdState = OSAllocatedUnfairLock(initialState: SiteId.unset)
   private var cachedSiteIdHex = ""
   private var cachedSiteIdBlob = Data()
   private var shouldCaptureLocalChanges = true
@@ -555,7 +561,7 @@ final class DatabaseService {
       if fileManager.fileExists(atPath: siteIdURL.path) {
         try fileManager.removeItem(at: siteIdURL)
       }
-      unsavedSiteIdState.withLock { $0 = nil }
+      siteIdState.withLock { $0 = .unset }
       syncTableInfoCache = [:]
       activeProjectIdOverride = nil
       shouldCaptureLocalChanges = true
@@ -575,24 +581,39 @@ final class DatabaseService {
   }
 
   func localSiteId() -> String {
-    if let cached = try? String(contentsOf: siteIdURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-       cached.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil {
-      return cached
+    let (siteId, firstFailure): (String, Error?) = siteIdState.withLockUnchecked { state in
+      if case .saved(let siteId) = state { return (siteId, nil) }
+      if let siteId = readSavedSiteId() {
+        state = .saved(siteId)
+        return (siteId, nil)
+      }
+      let siteId: String
+      let isFirstTry: Bool
+      if case .unsaved(let held) = state {
+        (siteId, isFirstTry) = (held, false)
+      } else {
+        siteId = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+        isFirstTry = true
+      }
+      do {
+        try fileManager.createDirectory(at: siteIdURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try siteId.write(to: siteIdURL, atomically: true, encoding: .utf8)
+        state = .saved(siteId)
+        return (siteId, nil)
+      } catch {
+        state = .unsaved(siteId)
+        return (siteId, isFirstTry ? error : nil)
+      }
     }
-    let (siteId, isFirstTry) = unsavedSiteIdState.withLock { held -> (String, Bool) in
-      if let held { return (held, false) }
-      let fresh = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
-      held = fresh
-      return (fresh, true)
-    }
-    do {
-      try fileManager.createDirectory(at: siteIdURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try siteId.write(to: siteIdURL, atomically: true, encoding: .utf8)
-      unsavedSiteIdState.withLock { $0 = nil }
-    } catch {
-      if isFirstTry { Self.report(error, area: "site_id_write") }
-    }
+    if let firstFailure { Self.report(firstFailure, area: "site_id_write") }
     return siteId
+  }
+
+  private func readSavedSiteId() -> String? {
+    guard let saved = try? String(contentsOf: siteIdURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+          saved.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil
+    else { return nil }
+    return saved
   }
 
   /// Reports a failure the caller goes on from. Sentry can wait for the main
