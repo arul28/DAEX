@@ -168,19 +168,30 @@ export function sweepLaneDeletingTrash(parentDir: string, logger: Pick<Logger, "
  * them. Returns what cancels it.
  */
 export function sweepLaneTrashLeftBefore(parentDirs: readonly string[], delayMs: number, logger: Pick<Logger, "info" | "warn">): () => void {
-  const before = new Map<string, ReadonlySet<string>>();
-  void (async () => {
-    for (const dir of new Set(parentDirs.map((parentDir) => path.resolve(parentDir)))) {
-      before.set(dir, new Set(await nonAsarFs.promises.readdir(dir).catch(() => [])));
-    }
-  })();
+  let cancelled = false;
+  let lastRead: Promise<unknown> = Promise.resolve();
+  const left = [...new Set(parentDirs.map((parentDir) => path.resolve(parentDir)))].map((dir) => {
+    const names: Promise<ReadonlySet<string>> = lastRead
+      .then(() => nonAsarFs.promises.readdir(dir))
+      .then((found) => new Set(found), () => new Set<string>());
+    lastRead = names;
+    return { dir, names };
+  });
   const timer = setTimeout(() => void (async () => {
-    for (const [dir, names] of [...before]) await sweepLaneDeletingTrash(dir, logger, (name) => names.has(name));
+    for (const { dir, names } of left) {
+      // A slow drive can still be reading.
+      const before = await names;
+      if (cancelled) return;
+      await sweepLaneDeletingTrash(dir, logger, (name) => before.has(name));
+    }
   })().catch((error: unknown) => {
     logger.warn("lane.delete.trash_sweep_failed", { error: error instanceof Error ? error.message : String(error) });
   }), delayMs);
   timer.unref?.();
-  return () => clearTimeout(timer);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
 }
 
 export async function gitAdminDirStillExists(checkoutPath: string): Promise<boolean> {
