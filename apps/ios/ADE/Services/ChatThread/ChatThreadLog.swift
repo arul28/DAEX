@@ -427,11 +427,16 @@ extension ChatThreadEngine {
     omittedRowNoticeKeys.removeAll()
   }
 
+  func hasSequencedRow(at sequence: Int) -> Bool {
+    let index = lowerBound(sequence)
+    return index < sequenced.count && sequenced[index].sequence == sequence
+  }
+
   func prunePinnedCoveredBySequenced() {
-    guard !pinned.isEmpty, let floor = sequenced.first?.sequence else { return }
+    guard !pinned.isEmpty, !sequenced.isEmpty else { return }
     pinned.removeAll { entry in
       guard let seq = entry.sequence else { return false }
-      return seq >= floor
+      return hasSequencedRow(at: seq)
     }
   }
 

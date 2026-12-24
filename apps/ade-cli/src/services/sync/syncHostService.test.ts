@@ -11557,7 +11557,7 @@ describe("chatLogV2 durable chat log", () => {
         .join(""),
     );
     try {
-      const client = await harness.connect("phone-resume-pinned", ["mobileChatSlimV1"]);
+      const client = await harness.connect("phone-resume-pinned", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
       client.send("chat_subscribe", "resume-pinned-1", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
       const ack = await waitForEnvelope(client.envelopes, "chat_subscribe", "resume-pinned-1");
       const payload = ack.payload as {

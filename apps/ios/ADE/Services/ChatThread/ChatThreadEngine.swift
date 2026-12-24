@@ -816,8 +816,8 @@ actor ChatThreadEngine {
   func rebuildTranscript() {
     subagentFilter.reset()
     let pinnedOutsideWindow = pinned.filter { entry in
-      guard let seq = entry.sequence, let floor = sequenced.first?.sequence else { return true }
-      return seq < floor
+      guard let seq = entry.sequence else { return true }
+      return !hasSequencedRow(at: seq)
     }
     let entries = pinnedOutsideWindow.map(\.envelope)
       + sequenced.map(\.envelope)

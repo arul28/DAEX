@@ -1048,6 +1048,7 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
   let lastCompleteOffset = scanStart;
   let carry: Buffer = Buffer.alloc(0);
   let skipOversizedLine = false;
+  let truncatedRead = false;
 
   const processLine = (line: Buffer): void => {
     if (line.length > PENDING_INPUT_SCAN_MAX_LINE_BYTES) {
@@ -1057,7 +1058,12 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
     if (line.length === 0) return;
     if (!bufferContainsPendingInputNeedle(line)) return;
     const raw = line.toString("utf8");
-    for (const envelope of parseAgentChatTranscript(raw, { sessionIdFilter: args.sessionId })) {
+    for (const envelope of parseAgentChatTranscript(raw, {
+      sessionIdFilter: args.sessionId,
+      onMalformedLine: () => {
+        complete = false;
+      },
+    })) {
       if (envelope.sessionId !== args.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) continue;
       const event = envelope.event;
       if (event.type === "approval_request" || event.type === "structured_question") {
@@ -1088,7 +1094,11 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
     args.signal?.throwIfAborted();
     const length = Math.min(PENDING_INPUT_SCAN_CHUNK_BYTES, scanEnd - readOffset);
     const chunk = await readHistoryFileRange(args.transcriptPath, readOffset, length, args.signal);
-    if (chunk.length === 0) break;
+    if (chunk.length === 0) {
+      complete = false;
+      truncatedRead = true;
+      break;
+    }
     readOffset += chunk.length;
 
     let buffer = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
@@ -1153,7 +1163,7 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
   // `complete: true`.
   const scannedUpToComplete = complete;
   let scannedUpTo = scanEnd;
-  if (skipOversizedLine) {
+  if (truncatedRead || skipOversizedLine) {
     complete = false;
     scannedUpTo = lastCompleteOffset;
   } else if (carry.length > 0) {

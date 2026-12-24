@@ -21192,7 +21192,7 @@ export function createAgentChatService(args: {
 
   const readRawTranscriptEnvelopesChecked = (
     managed: ManagedChatSession,
-  ): { ok: true; envelopes: AgentChatEventEnvelope[] } | { ok: false; envelopes: [] } => {
+  ): { ok: boolean; envelopes: AgentChatEventEnvelope[] } => {
     try {
       const transcriptPath = resolveBestTranscriptPathForSessionId(managed.session.id, managed, {
         throwOnAuthoritativeError: true,
@@ -21210,10 +21210,25 @@ export function createAgentChatService(args: {
         if (!anyCandidateExists) clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
         return anyCandidateExists ? { ok: false, envelopes: [] } : { ok: true, envelopes: [] };
       }
+      let hasMalformedLine = false;
       const envelopes = parseAgentChatTranscript(readHistoryFileSync(transcriptPath).toString("utf8"), {
         sessionIdFilter: managed.session.id,
+        onMalformedLine: () => {
+          hasMalformedLine = true;
+        },
       });
       clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
+      if (hasMalformedLine) {
+        // Keep the parsed envelopes available to callers, but report `ok: false`
+        // so a crash-truncated approval row never clears a saved wait.
+        warnTranscriptReadErrorOnce(
+          managed.session.id,
+          "agent_chat.transcript_malformed_line",
+          "Transcript contains a malformed JSONL line.",
+        );
+        return { ok: false, envelopes };
+      }
+      clearTranscriptReadError(managed.session.id, "agent_chat.transcript_malformed_line");
       return {
         ok: true,
         envelopes,
@@ -21221,6 +21236,7 @@ export function createAgentChatService(args: {
     } catch (error) {
       if (isEnoentError(error)) {
         clearTranscriptReadError(managed.session.id, "agent_chat.transcript_read_failed");
+        clearTranscriptReadError(managed.session.id, "agent_chat.transcript_malformed_line");
         return { ok: true, envelopes: [] };
       }
       warnTranscriptReadErrorOnce(managed.session.id, "agent_chat.transcript_read_failed", error);
@@ -22815,42 +22831,6 @@ export function createAgentChatService(args: {
         || Boolean(row.pendingInputItemId?.trim())
         || row.attentionSource === "provider_structured";
       if (!mightHavePendingInput) return [];
-      // Fast path: when we know every expected pending itemId for a loaded
-      // session and every one is already unresolved in the tail + ring buffer,
-      // skip scanning older bytes on disk.
-      const knownIds = new Set<string>();
-      if (managed) {
-        for (const req of collectPendingInputRequests(managed)) {
-          const id = (req.itemId ?? req.requestId ?? "").trim();
-          if (id.length) knownIds.add(id);
-        }
-        if (managed.awaitingInputAtLoad === true && managed.awaitingInputAtLoadItemIds) {
-          for (const id of managed.awaitingInputAtLoadItemIds) {
-            if (id.trim().length) knownIds.add(id.trim());
-          }
-        }
-        for (const id of managed.asyncQuestions.keys()) {
-          if (id.trim().length) knownIds.add(id.trim());
-        }
-      }
-      if (knownIds.size > 0 && options?.includeOlderPendingInputs !== true) {
-        const bufferExisting = eventHistoryBySession.get(trimmedId) ?? [];
-        const tailUnresolvedIds = new Set<string>();
-        for (const env of unresolvedApprovalRequestEnvelopes(mergeEnvelopeStreams(historySlice.envelopes, bufferExisting))) {
-          if (env.event.type === "approval_request" || env.event.type === "structured_question") {
-            const id = typeof env.event.itemId === "string" ? env.event.itemId.trim() : "";
-            if (id.length) tailUnresolvedIds.add(id);
-          }
-        }
-        let allPresent = true;
-        for (const id of knownIds) {
-          if (!tailUnresolvedIds.has(id)) {
-            allPresent = false;
-            break;
-          }
-        }
-        if (allPresent) return [];
-      }
       const transcriptPath = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
       if (!transcriptPath) return [];
       try {
@@ -41057,6 +41037,9 @@ export function createAgentChatService(args: {
           && !liveForeignChatRuntimeOwner(sessionId, persisted)
         ) {
           clearWaitingOnYouAttention(managed);
+          if (row.attentionSource === "provider_structured") {
+            sessionService.clearAttentionRequest(sessionId, "provider_structured");
+          }
           persistChatState(managed);
         }
       } else {

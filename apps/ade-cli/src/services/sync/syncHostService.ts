@@ -10369,7 +10369,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             // resume so reopening from cached rows never drops the card.
             let resumePinnedEvents: AgentChatEventEnvelope[] = [];
             let resumePinnedAuthoritative = false;
-            if (chatLogV2Requested && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
+            const peerSupportsResumePinnedEvents = Array.isArray(peer.metadata?.capabilities)
+              && peer.metadata.capabilities.includes("chatLogV2PinnedEventsV1");
+            if (chatLogV2Requested && peerSupportsResumePinnedEvents && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
               try {
                 const unresolvedResult = await runWithAbortSignal(
                   () => args.agentChatService!.listUnresolvedPendingInputEnvelopes(sessionId, { signal }),

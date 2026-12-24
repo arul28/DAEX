@@ -11860,7 +11860,6 @@ function AgentChatPaneContent({
       historyResumeBySessionRef.current.set(sessionId, cached.resumeMeta);
     }
     loadedHistoryRef.current.add(sessionId);
-    markHistoryCompleted(sessionId);
     applyOlderHistoryCursor(
       sessionId,
       typeof cached.historyCursor === "number" ? cached.historyCursor : null,
@@ -11877,7 +11876,7 @@ function AgentChatPaneContent({
       sessionSummary,
     );
     return true;
-  }, [applyOlderHistoryCursor, commitSessionViewState, initialSessionSummary, markHistoryCompleted]);
+  }, [applyOlderHistoryCursor, commitSessionViewState, initialSessionSummary]);
 
   /** Takes the bubbles of kept messages out of the view, and out of the view this window keeps for the next open. */
   const dropTakenBackMessages = useCallback((sessionId: string, messageIds: readonly string[]) => {
@@ -12203,7 +12202,15 @@ function AgentChatPaneContent({
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
       markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
-      markHistoryCompleted(sessionId);
+      // Only treat a full, readable host snapshot as complete proof that no
+      // buried card exists before the window; cached restores, raw tail
+      // fallbacks, truncated windows, and empty/unreadable reads preserve a
+      // brain-reported `awaitingInput` wait.
+      if (usedSnapshotPath && historyCursor === 0 && !trimmedHead && merged.length > 0) {
+        markHistoryCompleted(sessionId);
+      } else {
+        clearHistoryCompleted(sessionId);
+      }
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -12267,7 +12274,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markHistoryCompleted, markLiveHistorySettled]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearHistoryCompleted, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markHistoryCompleted, markLiveHistorySettled]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -12481,6 +12488,9 @@ function AgentChatPaneContent({
               : { ...prev, [sessionId]: derived.pendingInputs }
           ));
         }
+        if (!isDetached && nextCursor === 0 && merged.length > 0) {
+          markHistoryCompleted(sessionId);
+        }
         // `hitResidentCap` above may have just detached this view; the cache
         // write is skipped in that case (see writeAgentChatSessionViewCache).
         writeAgentChatSessionViewCache(
@@ -12551,7 +12561,7 @@ function AgentChatPaneContent({
         setOlderHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: false }));
       }
     }
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, residentCapsFor, waitBeforeOlderHistoryRetry]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, detachHistoryView, historyRouteKey, loadHistory, lockSessionId, markHistoryCompleted, residentCapsFor, waitBeforeOlderHistoryRetry]);
 
   /**
    * A detached window rejoined the live tail (`rejoin`): it is the chat's
