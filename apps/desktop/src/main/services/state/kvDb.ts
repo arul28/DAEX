@@ -24,6 +24,7 @@ import {
   type ExportChangesOptions,
   type ExportedChangeRow,
   type ExportHelper,
+  type VersionGroupPage,
 } from "./crsqlExport";
 import { stripCrrUnsupportedTableConstraints } from "./sqliteDdl";
 import { getKvDbSchemaFingerprint } from "./kvDbSchemaFingerprint";
@@ -259,13 +260,15 @@ export type AdeDbSyncApi = {
    * additionally truncates the result at a complete db_version boundary so a
    * consumer's cursor watermark never lands inside a version group. Callers
    * building a bounded snapshot can exclude irrelevant tables in SQL and ask
-   * the export to reject a single version group that exceeds `maxRows`.
+   * the export to reject a single version group that exceeds `maxRows`, and
+   * read such a group in pages (`versionGroupPage`).
    */
   exportChangesSince: (version: number, options?: {
     maxRows?: number;
     throughDbVersion?: number;
     excludeTables?: readonly string[];
     rejectOversizedVersionGroup?: boolean;
+    versionGroupPage?: VersionGroupPage;
   }) => CrsqlChangeRow[];
   /**
    * `exportChangesSince`, read on a second connection in a worker thread so a
@@ -280,6 +283,7 @@ export type AdeDbSyncApi = {
     throughDbVersion?: number;
     excludeTables?: readonly string[];
     rejectOversizedVersionGroup?: boolean;
+    versionGroupPage?: VersionGroupPage;
   }) => Promise<CrsqlChangeRow[]>;
   applyChanges: (changes: CrsqlChangeRow[]) => ApplyRemoteChangesResult;
   /**

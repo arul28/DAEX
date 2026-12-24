@@ -1074,7 +1074,7 @@ callers must keep the path inside the project.
 
 | Sub-protocol | Notes |
 |---|---|
-| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. |
+| Changesets | 250-row / 256 KB batches; compact reseed for far-behind phones. A step (one `db_version`) over 1 MB goes out in 1 MB parts of whole rows, one at a time; only the last part moves the receiver's cursor (`LargeChangesetStep`). |
 | Files | On-demand reads, listings, writes. Desktop-local `external` workspaces are never exposed to phones. |
 | Terminals | Offset-stamped snapshot plus live output behind a snapshot barrier; `sinceOffset` resume; acked, deduped input (`inputId`); the desktop size returns after the last phone leaves. |
 | Chat stream | Per-session `seq` with a 500-event / 2 MB replay buffer; `sinceSeq` replay or snapshot; byte-capped tail snapshot clamped to the client's `maxBytes`; `turnActive` in the ack; `chat_history` paging only for a subscribed session. |

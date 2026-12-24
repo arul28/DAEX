@@ -171,6 +171,7 @@ import type {
   SyncTerminalHistoryResponsePayload,
 } from "../../../../desktop/src/shared/types";
 import {
+  CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE,
   SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES,
   SYNC_COMPACT_INVALIDATION_V1_CAPABILITY,
   SYNC_INVALIDATION_BATCH_MAX_ENVELOPE_BYTES,
@@ -418,6 +419,10 @@ import {
   buildChangesetBatchPayload,
   DEFAULT_MAX_CHANGESET_BATCH_BYTES,
   DEFAULT_MAX_CHANGESET_BATCH_ROWS,
+  makeChangesetBatchId,
+  MAX_CHANGESET_STEP_BYTES,
+  selectLargeStepPart,
+  startsWithLargeChangesetStep,
 } from "./changesetPump";
 import {
   MOBILE_REPLICA_RESEED_MAX_BYTES,
@@ -460,6 +465,7 @@ import {
   type AttachmentUploadRegistry,
 } from "./attachmentUploadService";
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
+import { isCodedError } from "../../../../desktop/src/shared/codedError";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import { readInstalledDesktopAppVersion } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
 import { hostUpdateFacts, readMachineUpdateBlock } from "../../lib/hostUpdateFacts";
@@ -818,6 +824,10 @@ const SYNC_HOST_FIRST_CHAT_PAGE_HOLD_MAX_MS = 8_000;
 // window grows by one second per 256 KiB of change JSON, so the batch is not
 // resent while it is still arriving.
 const CHANGESET_ACK_TIMEOUT_BYTES_PER_EXTRA_SECOND = 256 * 1024;
+/** How much of a large step is read, and held, at once (about 2.5 MB of chat rows). */
+const LARGE_CHANGESET_STEP_PAGE_ROWS = 10_000;
+/** The smallest part of a large step after failed deliveries. */
+const MIN_LARGE_CHANGESET_STEP_PART_BYTES = 64 * 1024;
 const SYNC_HOST_AUTH_TIMEOUT_MS = 15_000;
 const MAX_CHANGESET_SEND_ATTEMPTS = 6;
 const MIN_RECOVERY_CHANGESET_BATCH_ROWS = 16;
@@ -1216,6 +1226,8 @@ type PeerState = {
    * declared the ack window. Never non-empty without a pending batch.
    */
   changesetBatchesInFlight: PendingChangesetBatch[];
+  /** The step too large for one batch that this peer is receiving in parts. */
+  largeChangesetStep: LargeChangesetStep | null;
   /** Request id of the hello this socket sent with its upgrade request. */
   upgradeHelloRequestId: string | null;
   /** The last read scheduled per {@link readChainKey}, so reads that share state stay in order. */
@@ -1266,6 +1278,30 @@ type PendingChangesetBatch = {
   retryNotBeforeMs: number;
   /** How long to wait for this batch's ack before a resend. */
   ackTimeoutMs: number;
+  /** For a part of a large step: how many of the step's changes it carries. */
+  largeStepRows?: number;
+};
+
+/**
+ * One sync step (db_version) that goes to a peer in parts, because it is too
+ * large for one envelope. Every part but the last names the peer's old cursor
+ * as its end, so the cursor moves with the last part only: a connection lost
+ * in between starts the step again, and a change applied twice changes
+ * nothing. One part is in flight at a time, so the last one goes out only
+ * after the peer applied all the others.
+ */
+type LargeChangesetStep = {
+  /** The peer's cursor while the step is on its way. */
+  fromDbVersion: number;
+  /** The step's version; null until its first page is read. */
+  dbVersion: number | null;
+  /** Changes read and not yet acknowledged, whole rows only. The rest stays in the database. */
+  changes: CrsqlChangeRow[];
+  /** The last row read. */
+  readThrough: { dbVersion: number; table: string; pk: CrsqlChangeRow["pk"] } | null;
+  readAll: boolean;
+  partsSent: number;
+  startedAtMs: number;
 };
 
 type CachedMobileCommandWaiter = {
@@ -4450,6 +4486,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       projectChatTranscriptPaths: new Map(),
       pendingChangesetBatch: null,
       changesetBatchesInFlight: [],
+      largeChangesetStep: null,
       upgradeHelloRequestId: null,
       readChains: new Map(),
       lastChatSnapshotSentAtMs: null,
@@ -6017,6 +6054,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     return isRuntimeOnlySyncPeer(peer);
   }
 
+  /** A compact browser gets the names of the changed tables only, so no step is too large for it. */
+  function peerReceivesChangesetRows(peer: PeerState): boolean {
+    return !isCompactInvalidationBrowserPeer(peer.metadata);
+  }
+
   /** Every outbound `changeset_batch` names the database its versions count in. */
   function sendChangesetEnvelope(peer: PeerState, payload: SyncChangesetBatchPayload): boolean {
     return send(peer, "changeset_batch", {
@@ -6073,6 +6115,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       changes,
       maxRows: options.maxRows ?? maxChangesetBatchRows,
       maxBytes: options.maxBytes ?? maxChangesetBatchBytes,
+      maxStepBytes: peerReceivesChangesetRows(peer) ? MAX_CHANGESET_STEP_BYTES : undefined,
     });
     return payload ? sendChangesetBatchPayload(peer, payload) : null;
   }
@@ -7347,13 +7390,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     fromDbVersion: number,
     throughDbVersion: number,
     maxRows: number,
+    rejectOversizedVersionGroup: boolean,
   ): Promise<CrsqlChangeRow[]> {
-    const cacheKey = `${currentDbVersion}:${fromDbVersion}:${throughDbVersion}:${maxRows}`;
+    const cacheKey = `${currentDbVersion}:${fromDbVersion}:${throughDbVersion}:${maxRows}:${rejectOversizedVersionGroup}`;
     const existing = inFlightExportCache.get(cacheKey);
     if (existing) return existing;
     const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
     const promise = Promise.resolve()
-      .then(() => exportFn(fromDbVersion, { maxRows, throughDbVersion }))
+      .then(() => exportFn(fromDbVersion, { maxRows, throughDbVersion, rejectOversizedVersionGroup }))
       .finally(() => {
         if (inFlightExportCache.get(cacheKey) === promise) {
           inFlightExportCache.delete(cacheKey);
@@ -7361,6 +7405,137 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       });
     inFlightExportCache.set(cacheKey, promise);
     return promise;
+  }
+
+  /** What of an export goes to this peer. */
+  function changesForPeer(peer: PeerState, exported: CrsqlChangeRow[]): CrsqlChangeRow[] {
+    const mobilePeer = isMobileChangesetPeer(peer);
+    return exported
+      .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
+      .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
+      .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+  }
+
+  /** Whether a peer's pump must stop after an awaited read: the peer moved on, or is gone. */
+  function changesetPumpIsStale(peer: PeerState, fromDbVersion: number): boolean {
+    return disposed
+      || peer.ws.readyState !== WebSocket.OPEN
+      || !peer.authenticated
+      || peer.pendingChangesetBatch != null
+      || peer.lastKnownServerDbVersion !== fromDbVersion;
+  }
+
+  /** Nothing up to `throughDbVersion` is for this peer: move its cursor without a batch. */
+  function advancePeerWithoutBatch(peer: PeerState, throughDbVersion: number, nowMs: number): void {
+    const previousDbVersion = peer.lastKnownServerDbVersion;
+    peer.lastKnownServerDbVersion = throughDbVersion;
+    notePeerDeliveredWatermark(peer);
+    args.logger.debug("sync_host.changeset_advanced_without_send", {
+      peerDeviceId: peer.metadata?.deviceId ?? null,
+      fromDbVersion: previousDbVersion,
+      toDbVersion: throughDbVersion,
+      reason: "peer_owned_changes_only",
+    });
+    finishChangesetPriorityDeferral(peer, "no_changes", nowMs);
+  }
+
+  /** Send the next part of the step after the peer's cursor (see {@link LargeChangesetStep}). */
+  async function pumpLargeChangesetStep(
+    peer: PeerState,
+    scanThroughDbVersion: number,
+    chatFirst: boolean,
+    nowMs: number,
+  ): Promise<void> {
+    const fromDbVersion = peer.lastKnownServerDbVersion;
+    const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
+    const step: LargeChangesetStep = peer.largeChangesetStep ??= {
+      fromDbVersion,
+      dbVersion: null,
+      changes: [],
+      readThrough: null,
+      readAll: false,
+      partsSent: 0,
+      startedAtMs: nowMs,
+    };
+    const maxPartBytes = Math.max(
+      MIN_LARGE_CHANGESET_STEP_PART_BYTES,
+      Math.floor((chatFirst ? DEFAULT_MAX_CHANGESET_BATCH_BYTES : MAX_CHANGESET_STEP_BYTES) / 2 ** peer.changesetRecoveryLevel),
+    );
+    let part = selectLargeStepPart(step.changes, maxPartBytes);
+    // Read on until more is there than this part takes, or the step ends: only
+    // then is it known whether this part is the last.
+    while (!step.readAll && part.rows === step.changes.length) {
+      const page = await exportFn(fromDbVersion, {
+        throughDbVersion: scanThroughDbVersion,
+        versionGroupPage: { maxRows: LARGE_CHANGESET_STEP_PAGE_ROWS, after: step.readThrough ?? undefined },
+      });
+      if (peer.largeChangesetStep !== step || changesetPumpIsStale(peer, fromDbVersion)) return;
+      const last = page.at(-1);
+      if (last) {
+        step.dbVersion = Number(last.db_version);
+        step.readThrough = { dbVersion: step.dbVersion, table: last.table, pk: last.pk };
+        step.changes = step.changes.concat(changesForPeer(peer, page));
+      } else {
+        step.readAll = true;
+      }
+      part = selectLargeStepPart(step.changes, maxPartBytes);
+    }
+    const stepDbVersion = step.dbVersion ?? scanThroughDbVersion;
+    if (part.rows === 0) {
+      peer.largeChangesetStep = null;
+      advancePeerWithoutBatch(peer, stepDbVersion, nowMs);
+      return;
+    }
+    const toDbVersion = part.rows === step.changes.length ? stepDbVersion : fromDbVersion;
+    const pending = sendChangesetBatchPayload(peer, {
+      batchId: makeChangesetBatchId({
+        deviceId: peer.metadata?.deviceId ?? peer.pairedDeviceId ?? "peer",
+        fromDbVersion,
+        toDbVersion,
+      }),
+      reason: "broadcast",
+      fromDbVersion,
+      toDbVersion,
+      changes: step.changes.slice(0, part.rows),
+    }, part.bytes);
+    if (!pending) return;
+    peer.changesetRecoveryNotBeforeMs = 0;
+    pending.largeStepRows = part.rows;
+    if (step.partsSent === 0 && toDbVersion === fromDbVersion) {
+      args.logger.info("sync_host.large_changeset_step_started", {
+        peerDeviceId: peer.metadata?.deviceId ?? null,
+        fromDbVersion,
+        toDbVersion: stepDbVersion,
+      });
+    }
+    if (peerSupportsChangesetAck(peer)) {
+      peer.pendingChangesetBatch = pending;
+      peer.changesetBatchesInFlight = [];
+    } else {
+      finishLargeChangesetStepPart(peer, pending);
+      peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, toDbVersion);
+      notePeerDeliveredWatermark(peer);
+    }
+    finishChangesetPriorityDeferral(peer, "batch_admitted", nowMs);
+    lastBroadcastAt = nowIso();
+  }
+
+  /** The peer has this part: drop its changes, and the step with the last one. */
+  function finishLargeChangesetStepPart(peer: PeerState, batch: PendingChangesetBatch): void {
+    const step = peer.largeChangesetStep;
+    if (!step || !batch.largeStepRows) return;
+    step.changes = step.changes.slice(batch.largeStepRows);
+    step.partsSent += 1;
+    if (batch.toDbVersion === batch.fromDbVersion) return;
+    peer.largeChangesetStep = null;
+    if (step.partsSent === 1) return;
+    args.logger.info("sync_host.large_changeset_step_delivered", {
+      peerDeviceId: peer.metadata?.deviceId ?? null,
+      fromDbVersion: batch.fromDbVersion,
+      toDbVersion: batch.toDbVersion,
+      parts: step.partsSent,
+      durationMs: Date.now() - step.startedAtMs,
+    });
   }
 
   async function pumpChanges(peer: PeerState, pollGeneration: number): Promise<void> {
@@ -7546,6 +7721,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         peer.lastKnownServerDbVersion + SYNC_EXPORT_VERSION_WINDOW,
         currentDbVersion,
       );
+      if (peer.largeChangesetStep?.fromDbVersion !== peer.lastKnownServerDbVersion) {
+        peer.largeChangesetStep = null;
+      }
+      if (peer.largeChangesetStep) {
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
+        return;
+      }
       // Read off the event loop: a recovery batch is up to 4x maxRows rows, and
       // reading one on this thread held it for 75-150 ms on a real project.
       // Deduplicate identical windows across replica peers in the same poll generation.
@@ -7555,40 +7737,31 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportFromDbVersion,
         scanThroughDbVersion,
         batchLimits.maxRows * 4,
-      );
+        peerReceivesChangesetRows(peer),
+      ).catch((error: unknown) => {
+        if (isCodedError(error, CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE)) return null;
+        throw error;
+      });
       // The peer may have moved on while the read ran (a batch admitted, its
       // cursor reset by a reconnect, the socket gone). The next poll exports
       // again from wherever it is now.
-      if (
-        disposed
-        || peer.ws.readyState !== WebSocket.OPEN
-        || !peer.authenticated
-        || peer.pendingChangesetBatch
-        || peer.lastKnownServerDbVersion !== exportFromDbVersion
-      ) {
+      if (changesetPumpIsStale(peer, exportFromDbVersion)) return;
+      if (!exported) {
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
         return;
       }
       const exportedThroughDbVersion = exported.length > 0
         ? Number(exported[exported.length - 1].db_version)
         : scanThroughDbVersion;
-      const mobilePeer = isMobileChangesetPeer(peer);
-      const changes = exported
-        .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
-        .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
-        .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+      const changes = changesForPeer(peer, exported);
       if (changes.length === 0) {
-        const previousDbVersion = peer.lastKnownServerDbVersion;
         // Only advance through what was actually scanned — with a bounded
         // export, versions past the truncation point have not been seen.
-        peer.lastKnownServerDbVersion = exportedThroughDbVersion;
-        notePeerDeliveredWatermark(peer);
-        args.logger.debug("sync_host.changeset_advanced_without_send", {
-          peerDeviceId: peer.metadata?.deviceId ?? null,
-          fromDbVersion: previousDbVersion,
-          toDbVersion: exportedThroughDbVersion,
-          reason: "peer_owned_changes_only",
-        });
-        finishChangesetPriorityDeferral(peer, "no_changes", nowMs);
+        advancePeerWithoutBatch(peer, exportedThroughDbVersion, nowMs);
+        return;
+      }
+      if (peerReceivesChangesetRows(peer) && startsWithLargeChangesetStep(changes)) {
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
         return;
       }
       const pending = sendNextChangesetBatch(
@@ -7632,8 +7805,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     nowMs: number,
     pollGeneration = pollPumpGeneration,
   ): Promise<void> {
-    if (!peerAcceptsChangesetAckWindow(peer)) return;
-    const mobilePeer = isMobileChangesetPeer(peer);
+    if (!peerAcceptsChangesetAckWindow(peer) || peer.largeChangesetStep) return;
     // One export reads up to four batches' rows; what a batch leaves over is
     // the start of the next one, so the window does not re-read it.
     let leftover: { changes: CrsqlChangeRow[]; throughDbVersion: number } | null = null;
@@ -7668,7 +7840,13 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           sendFrom,
           scanThroughDbVersion,
           limits.maxRows * 4,
-        );
+          peerReceivesChangesetRows(peer),
+        ).catch((error: unknown) => {
+          if (isCodedError(error, CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE)) return null;
+          throw error;
+        });
+        // A large step goes out in parts, one at a time, once the window has drained.
+        if (!exported) return;
         // The window may have moved while the read ran (an ack, a resend, a
         // reconnect, the socket gone): stop, and the next pump fills again.
         const windowTail = peer.changesetBatchesInFlight.at(-1) ?? peer.pendingChangesetBatch;
@@ -7684,10 +7862,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         exportedThroughDbVersion = exported.length > 0
           ? Number(exported[exported.length - 1].db_version)
           : scanThroughDbVersion;
-        changes = exported
-          .filter((change: CrsqlChangeRow) => change.site_id !== peer.metadata?.siteId)
-          .filter((change: CrsqlChangeRow) => !isHostAuthoritativeTable(change))
-          .filter((change: CrsqlChangeRow) => !mobilePeer || !MOBILE_CHANGESET_EXCLUDED_TABLES.has(change.table));
+        changes = changesForPeer(peer, exported);
       }
       if (changes.length === 0) return;
       const pending = sendNextChangesetBatch(peer, "broadcast", sendFrom, exportedThroughDbVersion, changes, limits);
@@ -7918,6 +8093,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
     if (payload.toDbVersion < pending.toDbVersion) return;
     const recoveryLevel = peer.changesetRecoveryLevel;
+    finishLargeChangesetStepPart(peer, pending);
     peer.lastKnownServerDbVersion = Math.max(peer.lastKnownServerDbVersion, pending.toDbVersion);
     notePeerDeliveredWatermark(peer);
     // The next batch in the window becomes the pending one; its ack window
@@ -9563,6 +9739,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       const ownSiteId = args.db.sync.getSiteId();
       const serverDbVersion = args.db.sync.getDbVersion();
       const rosterPeer = !isReplicaSyncPeer(hello.peer);
+      // A replica that was reset can come back with the same cursor: a step it has a part of starts again.
+      peer.largeChangesetStep = null;
       // A roster socket neither reads nor seeds the device's delivered-cursor
       // row: that row is the device's full replica's, and the phone's
       // replica for this machine may connect here later on its own socket.
