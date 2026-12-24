@@ -57,6 +57,8 @@ struct BotCloudSizeRow: View {
       ADESettingsRows {
         if let computer {
           madeRow(computer)
+        } else if !syncPublishes.service.cloudComputersKnown {
+          BotCloudComputersUnread()
         } else if bot.home?.isUnmadeCloud == true {
           BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
             .disabled(saving)
@@ -80,7 +82,7 @@ struct BotCloudSizeRow: View {
     return Button { managing = computer.id } label: {
       HStack(spacing: 12) {
         if let tier {
-          BotCloudSizeFacts(tier: tier, title: "\(tier.label) computer", later: nil, refusal: nil)
+          BotCloudSizeFacts(tier: tier, title: "\(tier.label) computer", later: nil, refusal: nil, computer: computer)
         } else {
           CloudKindLogo(mac: false, size: 20)
           Text("Its computer").foregroundStyle(ADEColor.textPrimary)
@@ -134,7 +136,7 @@ struct BotCloudSizeKept: View {
   var body: some View {
     HStack(spacing: 12) {
       if let tier = computer.cloudTier(cloudStore.account?.catalog) {
-        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.label) computer", later: nil, refusal: nil)
+        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.label) computer", later: nil, refusal: nil, computer: computer)
       } else {
         CloudKindLogo(mac: false, size: 20)
         Text("Goes back to its computer").foregroundStyle(ADEColor.textPrimary)
@@ -143,6 +145,38 @@ struct BotCloudSizeKept: View {
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
+  }
+}
+
+/// In place of the size while the phone hasn't read the account's computers:
+/// one of them may already be the scout's, and it would keep its own size.
+struct BotCloudComputersUnread: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @State private var reading = false
+
+  var body: some View {
+    let failed = syncPublishes.service.cloudServerLastReadFailed && !reading
+    HStack(spacing: 12) {
+      Text(failed ? "Couldn't read your \(Brand.cloudName) computers." : "Reading your \(Brand.cloudName) computers…")
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textSecondary)
+      Spacer(minLength: 8)
+      if failed {
+        Button("Retry") { Task { await read() } }
+          .buttonStyle(ADEKitButtonStyle())
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 13)
+    .task { if !syncPublishes.service.cloudServerLastReadFailed { await read() } }
+  }
+
+  @MainActor
+  private func read() async {
+    guard !reading else { return }
+    reading = true
+    defer { reading = false }
+    await syncPublishes.service.refreshCloudServerInstances()
   }
 }
 
@@ -174,12 +208,19 @@ private struct BotCloudSizeFacts: View {
   let title: String?
   let later: String?
   let refusal: String?
+  /// The computer itself once it exists: on, it shows the server's price for it.
+  var computer: CloudServerInstance?
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   var body: some View {
     let account = cloudStore.account
     let shape = "Linux · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
-    let price = CloudStartWords.linuxPrice(tier, words: CloudBalanceWords(account), ad: CloudAdPriceWords(account))
+    let ad = CloudAdPriceWords(account)
+    // On, it can pay the full price while ads are on, and says why. Else its size's price.
+    let listed = computer?.isAwake == true ? ad?.pricing.computer(computer?.id).map { CloudShownPrice(computer: $0, mac: false) } : nil
+    let reason = listed.flatMap { ad?.reasonLine($0) }
+    let price = listed.flatMap { reason == nil ? ad?.priceNow($0) : ad?.rateNow($0) }
+      ?? CloudStartWords.linuxPrice(tier, words: CloudBalanceWords(account), ad: ad)
     HStack(spacing: 12) {
       CloudKindLogo(mac: false, size: 20)
         .foregroundStyle(ADEColor.textPrimary)
@@ -192,6 +233,7 @@ private struct BotCloudSizeFacts: View {
             Text(refusal).foregroundStyle(ADEColor.warning).fixedSize(horizontal: false, vertical: true)
           } else if title != nil {
             Text("\(shape) · \(price)")
+            if let reason { Text(reason) }
           } else {
             // The later size only where it fits on the price's line.
             ViewThatFits(in: .horizontal) {

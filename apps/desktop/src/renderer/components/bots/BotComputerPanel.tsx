@@ -502,15 +502,17 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
   const cloudOn = useAdeCloudEnabled(cloudPicked);
   const cloudReadFailed = useCloudAccountReadFailed(cloudPicked);
   // Moved off DAEX Cloud before, and its computer is still there: it goes back to that one.
-  const kept = useScoutCloudComputer(bot, cloudPicked);
+  const { machine: kept, list: computersList } = useScoutCloudComputer(bot, cloudPicked);
   const cloudLine = cloudPicked ? botCloudComputersLine(cloudAccountComputers(cloudAccount)) : null;
   const cloudState: "off" | "reading" | "failed" | "known" = !cloudPicked
     ? "known"
     : !cloudOn
       ? "off"
-      : cloudLine && kept !== undefined
-        ? "known"
-        : cloudReadFailed ? "failed" : "reading";
+      : computersList === "failed"
+        ? "failed"
+        : cloudLine && computersList === "read"
+          ? "known"
+          : cloudReadFailed ? "failed" : "reading";
   const cloudFull = !kept && (cloudLine?.full ?? false);
   const [cloudSizeId, setCloudSizeId] = useState<CloudTierId>(SCOUT_CLOUD_SIZE_DEFAULT);
   const moveDisabled = !picked || busy || cloudFull || cloudState !== "known" || (cloudPicked && !kept && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null);
@@ -629,7 +631,7 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
             ) : cloudState === "failed" || cloudState === "off" ? (
               <div className="ade-bot-cloud-note ade-bot-cloud-note--crit" role="status">
                 <span className="min-w-0 flex-1">
-                  {cloudState === "off" ? `${BRAND.CLOUD_NAME} isn't available in this window.` : `Couldn't read your ${BRAND.CLOUD_NAME} plan.`}
+                  {cloudState === "off" ? `${BRAND.CLOUD_NAME} isn't available in this window.` : `Couldn't read your ${BRAND.CLOUD_NAME} ${computersList === "failed" ? "computers" : "plan"}.`}
                 </span>
                 {cloudState === "failed" ? (
                   <button type="button" className="ade-bot-inline-btn" onClick={retryCloudAccountRead}>Retry</button>

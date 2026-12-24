@@ -2372,6 +2372,9 @@ extension SyncService {
   }
 
   /// The account server's row for the computer behind a fleet key.
+  /// The last read of the account's computers answered: one missing from `cloudServerInstances` doesn't exist.
+  var cloudComputersKnown: Bool { cloudServerReadFinished && !cloudServerLastReadFailed }
+
   func cloudServerInstance(fleetKey: String?) -> CloudServerInstance? {
     guard let fleetKey, let accountKey = cloudAccountMachineKey(fleetKey: fleetKey) else { return nil }
     return cloudServerInstances.first { $0.machineKey?.lowercased() == accountKey.lowercased() }

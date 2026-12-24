@@ -139,7 +139,7 @@ function ComputerSection({
   const signedOutId = useBotSignedOutComputer(home);
   const launchId = useSyncExternalStore(subscribeBotActiveLaunch, () => getBotActiveLaunchId(bot.id));
   // No computer yet: nothing rests, it is made by the first message.
-  const computer = useScoutCloudComputer(bot, bot.home?.kind === "cloud");
+  const { machine: computer } = useScoutCloudComputer(bot, bot.home?.kind === "cloud");
   const unmade = isUnmadeCloudHome(bot.home) && !computer;
   const starting = unmade && launchId != null;
   const statusLine = home.kind === "none"
