@@ -8408,6 +8408,7 @@ function AgentChatComposerImpl({
   const stableOnAddAttachment = useLatestCallback(onAddAttachment);
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
+  const questionSeenOpenRef = useRef(false);
   useLayoutEffect(() => {
     if (!questionOwnerId) return;
     // The first pass for a chat that just came into this composer: the pane
@@ -8416,7 +8417,9 @@ function AgentChatComposerImpl({
     // old behaviour for that one visit.
     const cameIntoView = questionOwnerSeenRef.current !== questionOwnerId;
     questionOwnerSeenRef.current = questionOwnerId;
+    if (cameIntoView) questionSeenOpenRef.current = false;
     if (askQuestionActive) {
+      questionSeenOpenRef.current = true;
       // Several questions in a row keep the first set-aside text.
       if (draftsSetAsideForQuestion.has(questionOwnerId)) return;
       if (cameIntoView) {
@@ -8432,7 +8435,7 @@ function AgentChatComposerImpl({
     if (saved === undefined) return;
     // Back in a chat whose question may still be open: the text in the editor is
     // the answer left there. Letting go now would set that aside as a message.
-    if (pendingInputLoading) return;
+    if (pendingInputLoading && !questionSeenOpenRef.current) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
