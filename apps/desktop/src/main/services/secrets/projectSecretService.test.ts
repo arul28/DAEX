@@ -724,6 +724,23 @@ describe("runWithSecrets", () => {
     expect(result.injected).toEqual(["DEPLOY_TOKEN"]);
   });
 
+  it.skipIf(process.platform === "win32")("masks the cut end of an output like the rest, and leaves a finished output alone", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-"));
+    tempRoots.push(root);
+    const result = await runWithSecrets({
+      // What it leaves running holds only stderr open.
+      command: ["sh", "-c", 'sleep 30 >/dev/null & printf "%s %.12s" $! "$DEPLOY_TOKEN"; printf "token=%.12s" "$DEPLOY_TOKEN" >&2'],
+      cwd: root,
+      allowedRoots: [root],
+      secrets: { DEPLOY_TOKEN: "dtk_9f8e7d6c5b4a3210" }, // gitleaks:allow (a made-up test value)
+    });
+    const [pid, finished] = result.stdout.split(" ");
+    process.kill(Number(pid));
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("token=[secret]");
+    expect(finished).toBe("dtk_9f8e7d6c");
+  });
+
   // Symlinks need elevation on Windows; the `..` case is the same check there.
   it.skipIf(process.platform === "win32")("refuses a --cwd that leaves the project through a symlink or `..`", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-"));
