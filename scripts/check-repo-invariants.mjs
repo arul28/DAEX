@@ -1493,7 +1493,8 @@ function gitGrep(root, args) {
 
 /**
  * Looks for the name as a word anywhere in the code, so a callback or a string
- * lookup counts and honest code never fails. A comment line does not count.
+ * lookup counts and honest code never fails. A comment line or a one-line
+ * import does not count.
  */
 export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const declared = new Map();
@@ -1506,7 +1507,7 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const names = [...declared.keys()].flatMap((name) => ["-e", name]);
   const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].flatMap((ext) => [`apps/*.${ext}`, `packages/*.${ext}`, `scripts/*.${ext}`]);
   for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
-    if (/^\s*(?:\/\/|\/?\*)/.test(line)) continue;
+    if (/^\s*(?:\/\/|\/?\*|import\s)/.test(line)) continue;
     for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
   }
   return [...declared]
