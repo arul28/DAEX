@@ -9,6 +9,7 @@ import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../..
 import type { createLinearCredentialService } from "../../../../desktop/src/main/services/cto/linearCredentialService";
 import { createCredentialProvenanceStore } from "../../../../desktop/src/shared/credentialProvenanceStore";
 import { deviceCredentialProvenance, type CredentialProvenance } from "../../../../desktop/src/shared/types/credentialProvenance";
+import { linearTokenNeedsRefresh } from "../../../../desktop/src/main/services/cto/linearTokenRefresh";
 import { createLinearTokenRefresher } from "../../../../desktop/src/main/services/cto/linearTokenRefresher";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 
@@ -128,18 +129,32 @@ export function createHeadlessLinearCredentialService(args: {
     };
   };
 
-  const writeStoredCredential = (record: LinearAccountCredential | null): void => {
-    tokenOverride = record ? record.token : "";
-    // First: without the renewed one, the next refresh sends a spent token.
-    writeCredential(refreshTokenKey, record?.authMode === "oauth" ? record.refreshToken : null);
-    writeCredential(tokenKey, record?.token ?? null);
-    writeCredential(authModeKey, record?.authMode ?? null);
-    writeCredential(tokenExpiresAtKey, record?.authMode === "oauth" ? record.expiresAt : null);
-    writeCredential(tokenClientIdKey, record?.authMode === "oauth" ? record.clientId?.trim() || null : null);
+  /** One write: Linear has spent the old refresh token, so a half-saved renewal would lose the connection. */
+  const writeStoredCredential = (record: LinearAccountCredential): void => {
+    const oauth = record.authMode === "oauth" ? record : null;
+    const next: Record<string, string | null | undefined> = {
+      [tokenKey]: record.token,
+      [authModeKey]: record.authMode,
+      [refreshTokenKey]: oauth?.refreshToken,
+      [tokenExpiresAtKey]: oauth?.expiresAt,
+      [tokenClientIdKey]: oauth?.clientId,
+    };
+    tokenOverride = record.token;
+    credentialStore.updateSync((values) => {
+      for (const [key, value] of Object.entries(next)) {
+        if (value?.trim()) values[key] = value.trim();
+        else delete values[key];
+      }
+    });
+    tokenDecryptionFailed = false;
   };
 
   const clearStoredCredential = (): void => {
-    writeStoredCredential(null);
+    tokenOverride = "";
+    // The access token goes first: after a stop halfway, no connection is left.
+    for (const key of [tokenKey, authModeKey, refreshTokenKey, tokenClientIdKey, tokenExpiresAtKey]) {
+      writeCredential(key, null);
+    }
     deleteCredentialProvenance(tokenKey);
     deleteCredentialProvenance(refreshTokenKey);
   };
@@ -221,11 +236,15 @@ export function createHeadlessLinearCredentialService(args: {
 
   /**
    * The connection in the store now. A sibling process can have renewed it, so
-   * a token in memory follows it. With none in memory, every read opens the store.
+   * a token in memory follows it. With none in memory, every read opens the
+   * store. An expired one is not followed: the one in memory can be a renewal
+   * that this process could not save.
    */
   const syncStoredCredential = (): LinearAccountCredential | null => {
     const stored = readStoredCredential();
-    if (stored && tokenOverride !== null) tokenOverride = stored.token;
+    if (stored && tokenOverride !== null && !linearTokenNeedsRefresh(stored.expiresAt, Date.now())) {
+      tokenOverride = stored.token;
+    }
     return stored;
   };
 

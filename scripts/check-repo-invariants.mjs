@@ -865,8 +865,8 @@ const BRAIN_CREDENTIAL_SERVICE_RELS = [
   "apps/ade-cli/src/headlessLinearServices.ts",
   "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
 ];
-// A static import, or an `import("…")` call. `typeof import("…")` and `import("…").Name` are types.
-const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!then\b)\w)/gm;
+// A static import, or an `import("…")` or `require("…")` call. `typeof import("…")` and `import("…").Name` are types.
+const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']|(?<!\btypeof\s+)\bimport\(\s*["']([^"']+)["']\s*\)(?!\s*\.\s*(?!then\b)\w)/gm;
 
 /**
  * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
@@ -883,16 +883,17 @@ export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
     const [file, importer] = queue.pop();
     if (importedBy.has(file)) continue;
     importedBy.set(file, importer);
-    for (const [, fixed, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
-      const specifier = fixed ?? called;
-      if (specifier === "electron") {
+    for (const [, fixed, required, called] of withoutComments(fs.readFileSync(file, "utf8")).matchAll(RUNTIME_IMPORT_RE)) {
+      const specifier = fixed ?? required ?? called;
+      if (/^electron(?:\/|$)/.test(specifier)) {
         const chain = [];
         for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
         errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
       }
       if (!specifier.startsWith(".")) continue;
       const base = path.resolve(path.dirname(file), specifier);
-      const target = [`${base}.ts`, path.join(base, "index.ts")].find((candidate) => fs.existsSync(candidate));
+      const target = [`${base}.ts`, path.join(base, "index.ts"), base, base.replace(/\.js$/, ".ts")]
+        .find((candidate) => /\.[cm]?[jt]s$/.test(candidate) && fs.existsSync(candidate));
       if (target) queue.push([target, file]);
     }
   }
