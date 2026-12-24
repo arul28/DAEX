@@ -524,9 +524,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. A subagent in another project of that computer
-  keeps a delete of its own, which that project does when it next opens
-  (`finishEdit`). An undo works until the computer has read the
+  Recently deleted for 30 days. A subagent that can be in another project of that
+  computer (another repository or lane) keeps a delete of its own, which that project
+  does when it next opens (`finishEdit`). An undo works until the computer has read the
   delete (`taken_at`). Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends

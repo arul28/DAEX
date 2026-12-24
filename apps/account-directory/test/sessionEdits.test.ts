@@ -111,12 +111,14 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
   it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
     const box = await sleepingComputer();
-    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", projectKey: "github.com/acme/other" });
+    // Another folder of the same repository is a project too, with lanes of its own. The second one is open, so the computer deletes it with the chat.
+    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", laneId: "lane-other-folder" });
+    await box.save("open", { parentChatId: "main", spawnKind: "subagent", projectKey: "github.com/acme/other", laneId: "lane-other" });
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
     const [main, ...others] = await box.pending();
     expect(others).toEqual([]);
-    // As a computer does it: the copies of the ones it deleted go first, then it answers.
-    for (const id of ["grandchild", "child", "main"]) {
+    // The computer removes the copies of what it deleted. The chat's own subagent can still have one when it answers.
+    for (const id of ["open", "main"]) {
       const url = new URL(`https://dir.test/cloud/chats/mk-1/${id}`);
       expect((await routeSavedChats(new Request(url, { method: "DELETE" }), url, url.pathname, box.env, "user-1", NOW + 1500)).status).toBe(200);
     }
@@ -126,7 +128,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(rest).toEqual([]);
     expect([...box.r2.store.keys()].some((key) => key.includes("elsewhere"))).toBe(false);
     // Saved once more before its project did the delete: still in no list.
-    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", projectKey: "github.com/acme/other" });
+    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", laneId: "lane-other-folder" });
     expect(await box.ids()).toEqual(["peer", "stray"]);
     await box.call("POST", "/applied", { applied: [{ sessionId: "elsewhere", updatedAt: waiting!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
