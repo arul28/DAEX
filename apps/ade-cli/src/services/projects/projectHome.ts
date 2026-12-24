@@ -58,7 +58,8 @@ const ABOUT_FILE = "project.json";
 /** In a project's data folder. */
 const PROJECT_KEYS_DIR = "project-keys";
 const KEY_PATTERN = /^[0-9a-f]{32}$/;
-const LOCK_WAIT_MS = 2_000;
+/** Only the first open of a project takes the lock. The wait blocks the thread, so it stays far below the 30 s after which the brain counts as frozen. */
+const LOCK_WAIT_MS = 10_000;
 
 type About = {
   /** Where the project was when it was last opened. */
@@ -287,6 +288,16 @@ function createHome(machineDir: string, root: string, files: ReadonlyMap<string,
   for (const [name, content] of files) {
     fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true, mode: 0o700 });
     writeFileAtomic(path.join(dir, name), content, { mode: 0o600 });
+  }
+  // This took longer than another process waits for the lock, and that one made the project's folder meanwhile.
+  const first = homeOfFolder(machineDir, root);
+  if (first) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (error) {
+      logger?.warn("project_home.unused_not_removed", { root, code: (error as NodeJS.ErrnoException).code ?? null });
+    }
+    return first;
   }
   // Last: a folder without it was never finished, and nothing reads it.
   const about: About = { root, folder: folderIdentity(root) };

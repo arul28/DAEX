@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { TIMER_NOTES_COMPLETE_FILE } from "../../../../desktop/src/main/services/chat/timersStartedHere";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
@@ -21,7 +21,10 @@ beforeEach(() => {
   root = path.join(scratch, "app");
   fs.mkdirSync(machineDir);
 });
-afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
@@ -212,6 +215,30 @@ describe("a project's settings in DAEX's home", () => {
     write(about, "\0\0");
     expect(open(root, false)).toBe(home);
     expect(fs.readFileSync(about, "utf8")).toBe(said);
+  });
+
+  it("are in one folder when a second process stops its wait for a slow first one", () => {
+    usedProject();
+    const makeDir = fs.mkdirSync;
+    let second: string | null = null;
+    vi.spyOn(fs, "mkdirSync").mockImplementation(((dir: string, options: fs.MakeDirectoryOptions) => {
+      const made = makeDir(dir, options);
+      if (second === null && /[0-9a-f]{32}$/.test(dir)) {
+        second = "";
+        // The first one has the lock and is slow: for the second one the time of the wait is over.
+        let time = 0;
+        const clock = vi.spyOn(performance, "now").mockImplementation(() => (time += 60_000));
+        second = open();
+        clock.mockRestore();
+        fs.appendFileSync(path.join(second, "local.yaml"), "  displayName: saved\n");
+      }
+      return made;
+    }) as typeof fs.mkdirSync);
+
+    const first = open();
+    expect(first).toBe(second);
+    expect(settings(first)).toContain("saved");
+    expect(fs.readdirSync(path.dirname(first)).filter((name) => /^[0-9a-f]{32}$/.test(name))).toHaveLength(1);
   });
 
   it("are separate for two DAEX homes that open one folder", () => {
