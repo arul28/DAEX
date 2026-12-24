@@ -33,6 +33,7 @@ import {
   type ScopeContext,
   type WhereScope,
 } from "./whereScope";
+import { isRecord } from "./guards";
 
 /** Account-scoped: the server list. */
 export const MCP_SERVERS_SETTING_KEY = "mcp.servers";
@@ -90,10 +91,6 @@ export type McpLaunchScope = ScopeContext;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** Env variable and header names: what a shell and an HTTP header line accept. */
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function boundedString(value: unknown): string | null {
   if (typeof value !== "string") return null;

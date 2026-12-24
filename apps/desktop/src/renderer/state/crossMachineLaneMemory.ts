@@ -1,12 +1,14 @@
 import { create } from "zustand";
-import type { LaneSummary, OpenProjectBinding } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, PrSummary } from "../../shared/types";
 import type { CrossMachineMachineLanes } from "./appStore";
 import { accountScope, accountScopedCopy, onAccountScope } from "./accountScopedStorage";
 import { isWebClientMode } from "../lib/webClientMode";
 import { formatUpdatedAgo } from "../lib/format";
 import { setBounded } from "../../shared/boundedMap";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
+import { reconcileRowsByKey } from "../lib/stableIdentity";
 import type { CrossMachineLaneScope } from "./crossMachineLanes";
+import { decodeDiskPr, diskPrFacts, diskPrs, prRowKey } from "./savedPullRequests";
 
 /**
  * What the cross-machine union (`crossMachineLanes.ts`) remembers of other
@@ -20,8 +22,11 @@ import type { CrossMachineLaneScope } from "./crossMachineLanes";
  *   this window has shown. A project switch back fills the union from them.
  * - **Saved** for the next launch, per account (`accountScopedCopy`: the copy
  *   names its account and is read back only for that account; ADE Web keeps
- *   none). Lane lists only: no PRs, no sessions, no issue descriptions or
- *   bodies, presence dropped. Written only when a machine's lane list changed.
+ *   none). Lane lists, and the lanes' pull requests as bookmarks (number,
+ *   title, state and branches: no checks, no reviews, no row ids;
+ *   `savedPullRequests.ts`), so a chat's PR badge shows at once after a
+ *   restart. No sessions, no issue descriptions or bodies, presence dropped.
+ *   Written only when one of those changed.
  *
  * Neither copy carries reachability. A slice filled from them starts offline,
  * and only the live connection snapshot brings it back (`applyReachability`).
@@ -37,7 +42,7 @@ const STORAGE_KEY = "ade.crossMachineLanes.v1";
 const MAX_SAVED_REPOS = 12;
 /** Lanes kept per machine in the saved copy. */
 const MAX_SAVED_LANES_PER_MACHINE = 200;
-/** The saved copy's whole JSON, at most (about 1 MB of UTF-16 in localStorage). */
+/** The saved repositories' JSON, at most (about 1 MB of UTF-16 in localStorage). */
 const MAX_SAVED_CHARS = 500_000;
 /** A saved machine list older than this is not shown. */
 const SAVED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -54,6 +59,8 @@ type SavedMachine = {
   binding: OpenProjectBinding | null;
   computerGone?: boolean;
   lanes: LaneSummary[];
+  /** Bookmarks (`savedPullRequests.ts`); the disk holds only their facts (`diskPrFacts`). */
+  prs: PrSummary[];
   lanesSyncedAtMs: number | null;
 };
 
@@ -75,8 +82,8 @@ const useCrossMachineFreshnessStore = create<FreshnessState>(() => ({
 
 const memoryByRepo = new Map<string, Map<string, CrossMachineMachineLanes>>();
 let savedByRepo = new Map<string, SavedRepo>();
-/** The lane list of each machine as last saved, by repo then machine: a save runs only when one changed. */
-const savedLaneRefs = new Map<string, Map<string, LaneSummary[]>>();
+/** The lists of each machine as last looked at, by repo then machine: nothing is worked out for a save until one changed. */
+const savedListRefs = new Map<string, Map<string, Pick<CrossMachineMachineLanes, "lanes" | "prs">>>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 const restoreListeners = new Set<() => void>();
 const forgetListeners = new Set<() => void>();
@@ -129,6 +136,8 @@ function decodeSaved(value: unknown): Map<string, SavedRepo> {
         binding: decodeSavedBinding(machine.binding),
         ...(machine.computerGone === true ? { computerGone: true } : {}),
         lanes,
+        // An older build's copy has none.
+        prs: Array.isArray(machine.prs) ? machine.prs.map(decodeDiskPr).filter((pr): pr is PrSummary => pr != null) : [],
         lanesSyncedAtMs: typeof machine.lanesSyncedAtMs === "number" ? machine.lanesSyncedAtMs : null,
       });
     }
@@ -158,7 +167,7 @@ export function forgetKeptSlices(): void {
   savedSeedPending = false;
   memoryByRepo.clear();
   savedByRepo = new Map();
-  savedLaneRefs.clear();
+  savedListRefs.clear();
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -209,6 +218,12 @@ onAccountScope((_next, previous) => {
   writeSaved();
 });
 
+/** A repository as the disk copy holds it, and its share of the copy's length (its key and the marks around it included). */
+function diskRepo(repoKey: string, repo: SavedRepo, withPrs: boolean): { repoKey: string; value: unknown; chars: number } {
+  const value = { ...repo, machines: repo.machines.map((machine) => ({ ...machine, prs: withPrs ? machine.prs.map(diskPrFacts) : [] })) };
+  return { repoKey, value, chars: JSON.stringify(value).length + repoKey.length + 4 };
+}
+
 function writeSaved(): void {
   saveTimer = null;
   // Until the account is known, a save would stand in for that account's
@@ -217,28 +232,32 @@ function writeSaved(): void {
     saveWaitsForAccount = true;
     return;
   }
-  const repos = [...savedByRepo.entries()].sort((a, b) => b[1].savedAt - a[1].savedAt).slice(0, MAX_SAVED_REPOS);
-  let payload = { v: 1, repos: Object.fromEntries(repos) };
-  let json = JSON.stringify(payload);
-  // Over the bound: the oldest repositories go first.
-  while (json.length > MAX_SAVED_CHARS && repos.length > 1) {
-    repos.pop();
-    payload = { v: 1, repos: Object.fromEntries(repos) };
-    json = JSON.stringify(payload);
+  const repos = [...savedByRepo.entries()]
+    .sort((a, b) => b[1].savedAt - a[1].savedAt)
+    .slice(0, MAX_SAVED_REPOS)
+    .map(([repoKey, repo]) => diskRepo(repoKey, repo, true));
+  let chars = repos.reduce((sum, repo) => sum + repo.chars, 0);
+  // Over the bound, from the oldest repository on: first the pull requests of
+  // each, then whole repositories. A lane list is worth more than a badge.
+  for (let index = repos.length - 1; chars > MAX_SAVED_CHARS && index >= 0; index -= 1) {
+    const { repoKey, chars: before } = repos[index]!;
+    repos[index] = diskRepo(repoKey, savedByRepo.get(repoKey)!, false);
+    chars += repos[index]!.chars - before;
   }
-  if (json.length > MAX_SAVED_CHARS) {
+  while (chars > MAX_SAVED_CHARS && repos.length > 0) chars -= repos.pop()!.chars;
+  if (repos.length === 0) {
     saved.clear();
     return;
   }
   // A full or blocked storage costs only the copy (`accountScopedCopy` swallows it).
-  saved.save(payload);
+  saved.save({ v: 1, repos: Object.fromEntries(repos.map(({ repoKey, value }) => [repoKey, value])) });
 }
 
 /**
  * Notes the union's slices for a repository. Called on every change of the
  * union's slices while it shows that repository; the saved copy is rewritten
- * only when some machine's lane list changed (lanes keep their object while
- * they are equal, `reconcileRowsById`).
+ * only when some machine's lane list, or what is saved of its pull requests,
+ * changed (rows keep their object while they are equal, `reconcileRowsById`).
  *
  * `savable` says which slices are other machines' (this computer's own
  * checkouts are not saved: the tab reads them from this disk).
@@ -255,30 +274,39 @@ export function rememberRepoSlices(
   // ADE Web keeps no saved copy.
   if (isWebClientMode()) return;
   const toSave = slices.filter((slice) => slice.lanes.length > 0 && savable(slice));
-  const refs = savedLaneRefs.get(repoKey);
+  const refs = savedListRefs.get(repoKey);
   // Nothing to save and nothing saved this session: an empty union (a scope
   // that has not read yet) must not overwrite the saved copy.
   if (!refs && toSave.length === 0) return;
-  const changed = !refs
+  const lanesChanged = !refs
     || refs.size !== toSave.length
-    || toSave.some((slice) => refs.get(slice.machineId) !== slice.lanes);
-  if (!changed) return;
-  savedLaneRefs.set(repoKey, new Map(toSave.map((slice) => [slice.machineId, slice.lanes] as const)));
+    || toSave.some((slice) => refs.get(slice.machineId)?.lanes !== slice.lanes);
+  if (!lanesChanged && !toSave.some((slice) => refs.get(slice.machineId)?.prs !== slice.prs)) return;
+  savedListRefs.set(repoKey, new Map(toSave.map((slice) => [slice.machineId, { lanes: slice.lanes, prs: slice.prs }] as const)));
   if (toSave.length === 0) savedByRepo.delete(repoKey);
   else {
-    savedByRepo.set(repoKey, {
-      savedAt: Date.now(),
-      machines: toSave.map((slice) => ({
+    const savedPrs = new Map((savedByRepo.get(repoKey)?.machines ?? []).map((machine) => [machine.machineId, machine.prs] as const));
+    let prsChanged = false;
+    const machines = toSave.map((slice): SavedMachine => {
+      const lanes = slice.lanes.slice(0, MAX_SAVED_LANES_PER_MACHINE).map(savedLane);
+      const before = savedPrs.get(slice.machineId) ?? [];
+      const prs = reconcileRowsByKey(before, diskPrs(slice.prs, new Set(lanes.map((lane) => lane.id))), prRowKey);
+      if (prs !== before) prsChanged = true;
+      return {
         machineId: slice.machineId,
         machineName: slice.machineName,
         targetId: slice.targetId,
         projectId: slice.projectId,
         binding: slice.binding ?? null,
         ...(slice.computerGone ? { computerGone: true } : {}),
-        lanes: slice.lanes.slice(0, MAX_SAVED_LANES_PER_MACHINE).map(savedLane),
+        lanes,
+        prs,
         lanesSyncedAtMs: sliceUpdatedAtMs(slice),
-      })),
+      };
     });
+    // A pull request's checks or sync time moved, and neither is saved.
+    if (!lanesChanged && !prsChanged) return;
+    savedByRepo.set(repoKey, { savedAt: Date.now(), machines });
   }
   // One write per settled change: a refill merges each machine in turn.
   if (saveTimer) clearTimeout(saveTimer);
@@ -287,8 +315,8 @@ export function rememberRepoSlices(
 
 /**
  * The last-known slices of a repository: this window's own (whole) when it
- * has shown the repository, else the saved lane lists (lanes only). Empty for
- * an unknown repository.
+ * has shown the repository, else the saved lists (lanes and pull requests).
+ * Empty for an unknown repository.
  */
 function keptRepoSlices(
   repoKey: string | null,
@@ -309,7 +337,7 @@ function keptRepoSlices(
     ...(machine.computerGone ? { computerGone: true } : {}),
     lanes: machine.lanes,
     sessions: [],
-    prs: [],
+    prs: machine.prs,
     lastSyncedAtMs: machine.lanesSyncedAtMs,
     lanesSyncedAtMs: machine.lanesSyncedAtMs,
     error: null,

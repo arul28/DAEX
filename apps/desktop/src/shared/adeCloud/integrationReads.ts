@@ -45,6 +45,7 @@ import type { JiraConnectionStatus, JiraIssueDetail, JiraIssuePage, JiraListIssu
 import type { CloudLinearOp } from "../../../../account-directory/src/cloud/contract";
 import type { AdeCloudAccountCallFn } from "./accountCalls";
 import { BRAND } from "../brand";
+import { isRecord } from "../guards";
 
 type Request = { domain: string; action: string; args?: unknown; arg?: unknown };
 
@@ -82,10 +83,6 @@ const JIRA_NOT_CONNECTED = new Set(["jira_not_connected", "jira_site_unsupported
 
 /** The server has no integration routes (an older server): keep today's behavior. */
 class NoRoute extends Error {}
-
-function isRecord(value: unknown): value is Data {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;

@@ -262,6 +262,61 @@ describe("the server's answer for a saved chat's computer", () => {
   });
 });
 
+describe("the pull requests the account knows of a resting lane", () => {
+  it("shows them on resting lanes only, writes nothing when nothing changed, and never takes a merge back", async () => {
+    const pull = { number: 7, title: "Fix it", state: "open", repoOwner: "up", repoName: "stream", headBranch: "daex/fix", baseBranch: "main", headRepoFullName: "me/stream", updatedAt: 1_000, chatSessionIds: ["chat-deleted"] };
+    const lane = (machineKey: string, prs?: unknown[]) => ({
+      laneId: "lane-1", laneName: "Lane One", branch: "daex/fix", machineKey, computer: null, withoutComputer: null, prState: null, ...(prs ? { prs } : {}),
+    });
+    const bridge = window.ade as unknown as Record<string, unknown>;
+    const savedChats = (bridge.cloud as { savedChats: { list: () => Promise<{ chats: unknown[] }> } }).savedChats;
+    const { chats } = await savedChats.list();
+    const read = async (lanes: unknown[]) => {
+      window.ade = {
+        ...bridge,
+        adeCloud: { projectOverview: async () => ({ origin: "repo-key", lanes, truncated: false, chats, nextChatCursor: null, sessions: [], git: [], deletingSoon: [], checkedAt: 2 }) },
+      } as unknown as typeof window.ade;
+      await refreshCloudSavedChats({
+        projectKey: "repo-key",
+        isActive: () => true,
+        connections: [{
+          target: { id: "target-connected", name: "Connected", hostname: null, pairedMachine: { machineKey: "key-connected" } },
+          state: "connected",
+          projects: [],
+        }] as never,
+      });
+      return useAppStore.getState().crossMachineLanesByMachineId;
+    };
+
+    const first = await read([lane("key-deleted", [pull]), lane("key-connected", [pull])]);
+    expect(first[DELETED_MACHINE_ID]!.lanes[0]!.branchRef).toBe("refs/heads/daex/fix");
+    expect(first[DELETED_MACHINE_ID]!.prs).toMatchObject([{
+      unmapped: true, laneId: "lane-1", githubPrNumber: 7, githubUrl: "https://github.com/up/stream/pull/7",
+      state: "open", checksStatus: "none", reviewStatus: "none", chatSessionIds: ["chat-deleted"],
+    }]);
+    expect(first["target-connected"]!.prs, "a live computer has its own rows").toEqual([]);
+
+    const again = await read([lane("key-deleted", [pull])]);
+    expect(again[DELETED_MACHINE_ID]!.prs).toBe(first[DELETED_MACHINE_ID]!.prs);
+
+    // The account heard of the merge; a computer's older save and an older server (no list) follow.
+    await read([lane("key-deleted", [{ ...pull, state: "merged" }])]);
+    await read([lane("key-deleted", [pull])]);
+    const last = await read([lane("key-deleted")]);
+    expect(last[DELETED_MACHINE_ID]!.prs.map((pr) => pr.state)).toEqual(["merged"]);
+
+    // A row read live before the sleep. The lane index knows only its number, so the chat links stay and no old check result does.
+    const live = { ...last[DELETED_MACHINE_ID]!.prs[0]!, id: "row-7", unmapped: undefined, state: "open" as const, checksStatus: "passing" as const, dismissedChatSessionIds: ["chat-unlinked"] };
+    useAppStore.getState().mergeCrossMachineLanes({ machineId: DELETED_MACHINE_ID, machineName: "DAEX Cloud", prs: [live] });
+    const bare = await read([lane("key-deleted", [{ number: 7, title: null, state: "draft", repoOwner: "up", repoName: "stream", headBranch: null, baseBranch: null, headRepoFullName: null, updatedAt: null }])]);
+    expect(bare[DELETED_MACHINE_ID]!.prs).toMatchObject([{ id: "row-7", state: "open", checksStatus: "none", chatSessionIds: ["chat-deleted"], dismissedChatSessionIds: ["chat-unlinked"] }]);
+    // The computer's own save names no unlink any more: the chat was linked again.
+    const relinked = await read([lane("key-deleted", [pull])]);
+    expect(relinked[DELETED_MACHINE_ID]!.prs).toMatchObject([{ id: "row-7", chatSessionIds: ["chat-deleted"] }]);
+    expect(relinked[DELETED_MACHINE_ID]!.prs[0]!.dismissedChatSessionIds).toBeUndefined();
+  });
+});
+
 describe("a lane deleted while a saved chats read is out", () => {
   const MACHINE_ID = `${SAVED_CHATS_MACHINE_PREFIX}key-gone`;
   const chat = (chatId: string, laneId: string) => ({

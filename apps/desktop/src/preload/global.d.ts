@@ -915,6 +915,7 @@ import type {
   SearchGitHubPrsResult,
   RequestPrReviewersArgs,
   SubmitPrReviewArgs,
+  SubmitPrReviewResult,
   ClosePrArgs,
   ReopenPrArgs,
   SetPrAutoMergeArgs,

@@ -430,7 +430,7 @@ export async function upstreamLaneStatements(env: Pick<CloudEnv, "DB">, userId: 
 
 /**
  * This account's tasks as they are now: the pull request of each lane, and how
- * that one stands on GitHub. A lane's computer does not name a pull request
+ * that one stands on GitHub. A lane's computer may not name a pull request
  * from a fork (a person who cannot push to the project has only that way), so
  * it is found by the lane's branch. A task with no work and no pull request
  * goes, but one that could not start stays: its person can try it again.

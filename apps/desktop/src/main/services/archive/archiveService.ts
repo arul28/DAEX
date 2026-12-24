@@ -31,6 +31,7 @@ import { emptyArchiveCounts, isArchiveStale } from "../../../shared/archive";
 import { archiveStaleDays, laneFreeUpStatus, resolveLaneCleanupPolicy } from "../../../shared/laneCleanup";
 import type { LaneCleanupConfig } from "../../../shared/types/config";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type LaneRuntimeDependencies = Parameters<typeof restoreUnarchivedLaneRuntime>[0];
 
@@ -68,10 +69,6 @@ type ArchivedSessionRow = {
 };
 
 
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isArchiveKind(value: unknown): value is ArchiveItemKind {
   return typeof value === "string" && (ARCHIVE_ITEM_KINDS as readonly string[]).includes(value);

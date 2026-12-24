@@ -35,6 +35,7 @@ import type {
   CursorSdkLoginResult,
 } from "../../../shared/types/config";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type { CursorSdkAuthEvent, CursorSdkAuthStatus, CursorSdkLoginResult };
 
@@ -71,10 +72,6 @@ type CursorSdkAuthHooks = {
   loadSdkStoredCredentials(sdk: CursorSdkModule): Promise<StoredSdkCredentialsLike | undefined>;
   readStoredCredentials(): Promise<StoredSdkCredentialsLike | undefined>;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function isAbortError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;

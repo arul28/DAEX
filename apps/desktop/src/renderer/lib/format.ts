@@ -64,6 +64,12 @@ export function formatTime(iso: string): string {
   return cachedFormatter(timeFormatter).format(d);
 }
 
+/** When something was last known: "3:12 PM", or "Dec 23, 3:12 PM" on another day. */
+export function formatClockTime(ms: number): string {
+  const at = new Date(ms);
+  return cachedFormatter(at.toDateString() === new Date().toDateString() ? clockFormatter : dayClockFormatter).format(at);
+}
+
 // `toLocaleTimeString(locales, options)` is defined as formatting with a new
 // `Intl.DateTimeFormat(locales, options)`, and building one is the expensive
 // part. One cached formatter per option set gives the same strings, and every
@@ -76,6 +82,8 @@ type CachedFormatter = {
 };
 const FORMATTER_REBUILD_MS = 60_000;
 const timeFormatter: CachedFormatter = { options: { hour: "2-digit", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
+const clockFormatter: CachedFormatter = { options: { hour: "numeric", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
+const dayClockFormatter: CachedFormatter = { options: { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
 const dayShortFormatter: CachedFormatter = { options: { month: "short", day: "numeric" }, formatter: null, builtAtMs: 0 };
 
 function cachedFormatter(cache: CachedFormatter): Intl.DateTimeFormat {

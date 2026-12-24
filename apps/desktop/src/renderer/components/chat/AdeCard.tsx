@@ -1,5 +1,6 @@
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { useStreamerMode } from "../../lib/streamerMode";
-import { useTicker } from "../../lib/ticker";
+import { subscribeToTicker, useTicker } from "../../lib/ticker";
 import {
   ArrowSquareOut,
   CaretRight,
@@ -17,10 +18,14 @@ import {
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
-import { formatSubagentDurationMs } from "../../lib/format";
+import { formatClockTime, formatSubagentDurationMs } from "../../lib/format";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import type { OpenProjectBinding } from "../../../shared/types/core";
 import { AdeQrCode } from "../ui/AdeQrCode";
+import { useTabCopyPin } from "../../state/repositoryScope";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { InfoTip } from "./ApplePlanCard";
 import "./applePlanCard.css";
 import { CHAT_TRANSCRIPT_GLASS_CARD_CLASS } from "./chatTranscriptChrome";
@@ -358,12 +363,122 @@ function trackedSpanText(card: AdeCardPayload): string | null {
   return text ? `tracked ${text}` : null;
 }
 
-export function AdeCard({
+/** A CI card with no update for this long is not live, whatever its last state says. */
+const CI_CARD_STALE_MS = 6 * 60 * 60 * 1_000;
+
+/** The card's box; a card with a target opens it from anywhere on the card. */
+function CardFrame({ card, skin, tone, children }: {
+  card: AdeCardPayload;
+  skin: ComponentProps<typeof ChatCard>["skin"];
+  tone: ChatCardTone;
+  children: ReactNode;
+}) {
+  const target = card.navTarget;
+  if (!target) return <ChatCard skin={skin} tone={tone}>{children}</ChatCard>;
+  const open = () => navigateToAppTarget(target);
+  // `div role="button"` rather than a real `<button>`: the actions row nests
+  // buttons, and a button inside a button is invalid markup that React and
+  // the browser both mishandle.
+  return (
+    <ChatCard
+      skin={skin}
+      tone={tone}
+      role="button"
+      tabIndex={0}
+      onClick={open}
+      onKeyDown={(keyEvent) => {
+        // Nested action buttons handle their own keyboard activation. Letting
+        // their Enter/Space keydown bubble here would also navigate the whole
+        // card after firing the action.
+        if (keyEvent.target !== keyEvent.currentTarget) return;
+        if (keyEvent.key === "Enter" || keyEvent.key === " ") {
+          keyEvent.preventDefault();
+          open();
+        }
+      }}
+      title={adeCardDeeplink(target) ?? "Open"}
+      className="cursor-pointer text-left transition-colors hover:bg-fg/[0.045]"
+    >
+      {children}
+    </ChatCard>
+  );
+}
+
+/**
+ * The `ade_card` renderer. A running CI card first asks whether its computer
+ * can still update it (`LiveCiCard`); every other card draws as it is.
+ */
+export function AdeCard({ card, onAction, runtimePin = null }: {
+  card: AdeCardPayload;
+  /** Host-specific dispatcher. The reserved `open` action is handled locally. */
+  onAction?: (actionId: string) => void;
+  /** The machine the chat is on; a CI card with no computer behind it stops its clock. */
+  runtimePin?: OpenProjectBinding | null;
+}) {
+  return card.variant === "pr_ci" && card.state === "live"
+    ? <LiveCiCard card={card} onAction={onAction} runtimePin={runtimePin} />
+    : <AdeCardBody card={card} onAction={onAction} />;
+}
+
+/**
+ * "CI is running" is true only while the chat's computer reads the checks. A
+ * computer that is asleep, away, gone, or silent for 6 hours leaves the card
+ * live for good: its clock then counted up to "20h 15m". Such a card shows what was
+ * last known. It runs no clock and reads nothing; the transcript keeps the live
+ * card, so the computer's next read after a wake updates it as usual.
+ */
+function LiveCiCard({ card, onAction, runtimePin }: {
+  card: AdeCardPayload;
+  onAction?: (actionId: string) => void;
+  runtimePin: OpenProjectBinding | null;
+}) {
+  const scope = useChatRuntimeScope();
+  // `scope.online` says nothing of the tab's own computer: a remote one that is
+  // off (a person's own, not a cloud one) has no address left in the tab.
+  const tabCopyPin = useTabCopyPin();
+  const computerAway = isAccountAnsweredPin(runtimePin)
+    || !scope.online
+    || (scope.isActiveBinding && scope.isRemote && tabCopyPin == null)
+    || scope.machineRests
+    || scope.computerGone
+    || scope.scoutRests === true;
+  const updatedAtMs = Date.parse(card.updatedAt ?? card.createdAt ?? "");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const stale = nowMs - updatedAtMs >= CI_CARD_STALE_MS;
+  // Once a minute, only to notice that the 6 hours passed. At rest it stops too.
+  const watching = !computerAway && !stale;
+  useEffect(() => {
+    if (!watching) return undefined;
+    setNowMs(Date.now());
+    return subscribeToTicker(60_000, () => setNowMs(Date.now()));
+  }, [watching]);
+  return computerAway || stale
+    ? <CiCardAtRest card={card} updatedAtMs={Number.isFinite(updatedAtMs) ? updatedAtMs : null} />
+    : <AdeCardBody card={card} onAction={onAction} />;
+}
+
+function CiCardAtRest({ card, updatedAtMs }: { card: AdeCardPayload; updatedAtMs: number | null }) {
+  const subtitle = card.subtitle?.trim() || null;
+  return (
+    <CardFrame card={card} skin="line" tone="neutral">
+      <ChatCardRow
+        tone="neutral"
+        icon={Checks}
+        align={subtitle ? "top" : "center"}
+        meta={updatedAtMs != null ? `last update ${formatClockTime(updatedAtMs)}` : null}
+      >
+        <ChatCardTitle>CI was running</ChatCardTitle>
+        {subtitle ? <ChatCardSub className="mt-0.5">{subtitle}</ChatCardSub> : null}
+      </ChatCardRow>
+    </CardFrame>
+  );
+}
+
+function AdeCardBody({
   card,
   onAction,
 }: {
   card: AdeCardPayload;
-  /** Host-specific dispatcher. The reserved `open` action is handled locally. */
   onAction?: (actionId: string) => void;
 }) {
   const isLive = card.state === "live";
@@ -556,36 +671,7 @@ export function AdeCard({
     </>
   );
 
-  if (navigable) {
-    // `div role="button"` rather than a real `<button>`: the actions row nests
-    // buttons, and a button inside a button is invalid markup that React and
-    // the browser both mishandle.
-    return (
-      <ChatCard
-        skin={skin}
-        tone={headTone}
-        role="button"
-        tabIndex={0}
-        onClick={openCard}
-        onKeyDown={(keyEvent) => {
-          // Nested action buttons handle their own keyboard activation. Letting
-          // their Enter/Space keydown bubble here would also navigate the whole
-          // card after firing the action.
-          if (keyEvent.target !== keyEvent.currentTarget) return;
-          if (keyEvent.key === "Enter" || keyEvent.key === " ") {
-            keyEvent.preventDefault();
-            openCard();
-          }
-        }}
-        title={deeplink ?? "Open"}
-        className="cursor-pointer text-left transition-colors hover:bg-fg/[0.045]"
-      >
-        {inner}
-      </ChatCard>
-    );
-  }
-
-  return <ChatCard skin={skin} tone={headTone}>{inner}</ChatCard>;
+  return <CardFrame card={card} skin={skin} tone={headTone}>{inner}</CardFrame>;
 }
 
 /** What a first install on an iPhone takes, behind the card's "?". One line each. */
