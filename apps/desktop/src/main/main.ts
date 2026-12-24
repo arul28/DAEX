@@ -14262,8 +14262,9 @@ app.whenReady().then(async () => {
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
   const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
-  // Answers false when an update outlasted the wait and nothing was opened.
-  const openLaunchProjects = async (): Promise<boolean> => {
+  // The project this launch was asked for, once it is open.
+  let startupProjectOpenedRoot: string | null = null;
+  const openLaunchProjects = async (): Promise<void> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
     // and does not open at all. That costs the tab it was restoring and leaves the
@@ -14292,7 +14293,7 @@ app.whenReady().then(async () => {
     if (transactionFinished && shouldOpenStartupProject && startupProject.rootPath) {
       try {
         showStartupStep({ kind: "project" });
-        await switchProjectFromDialog(startupProject.rootPath);
+        startupProjectOpenedRoot = normalizeProjectRoot((await switchProjectFromDialog(startupProject.rootPath)).rootPath);
       } catch (error) {
         // The window asks for this once it loads and shows the recovery
         // screen, instead of a bare welcome screen with no word of why.
@@ -14314,7 +14315,7 @@ app.whenReady().then(async () => {
         try {
           await switchProjectFromDialog(root);
         } catch {
-          // A checkout that is gone stays off the restored tab strip.
+          // Its window opens the one in front itself, and says why it can't.
         }
       }
     }
@@ -14334,7 +14335,6 @@ app.whenReady().then(async () => {
           });
         });
     }
-    return transactionFinished;
   };
   // Handled at once: the window is created while this runs, and a failure here
   // must be a log line, not an unhandled rejection.
@@ -14343,7 +14343,6 @@ app.whenReady().then(async () => {
       getActiveContext().logger.warn("startup.project_open_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return true;
     })
     : null;
   // Released only once the first window is bound, so no window session can
@@ -14421,14 +14420,12 @@ app.whenReady().then(async () => {
       requestShutdown: () => requestAppShutdown({ reason: "update_installed_on_quit", exitCode: 0 }),
     });
   }
-  // False when the splash ended before the launch's opens did, or an update kept
-  // them from running (its wait can end first when the page loads slowly). What
-  // is not open yet then belongs to the windows: each opens its own front tab, joins
-  // an open already on its way, and waits out an update with a notice. No other
-  // project stands in for it.
-  let launchOpensSettled = true;
   // Binds the first window to what the launch opened, as it was bound when it
-  // was created after the opens.
+  // was created after the opens. No other project stands in for the one in
+  // front: when that one is not open (the splash ended first, an update kept it
+  // waiting, its drive is gone), each window opens its own front tab. It joins an
+  // open already on its way, waits out an update with a notice, and says why a
+  // project can't open.
   const bindLaunchWindow = (): void => {
     const primaryLocalCandidates = primaryRestoredWindow?.localRoots ?? [];
     const restoredLocalRoots = primaryLocalCandidates.filter((root) => projectForRoot(root) != null);
@@ -14437,13 +14434,9 @@ app.whenReady().then(async () => {
     // Leaving `restoredActiveRoot` null for an active cloud tab or Home lets
     // TopBar activate the cloud tab (or stay on Home) from `repositoryTabs`.
     const primaryActiveLocal = primaryRestoredWindow?.activeLocalRoot ?? null;
-    const restoredActiveRoot = primaryActiveRemote
+    const restoredActiveRoot = primaryActiveRemote || !primaryActiveLocal
       ? null
-      : (
-          primaryActiveLocal
-            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? (launchOpensSettled ? restoredLocalRoots[0] : null) ?? null)
-            : null
-        );
+      : restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? null;
     const remoteBinding = shouldOpenStartupProject
       ? null
       : restoresUpdateWorkspace
@@ -14451,7 +14444,7 @@ app.whenReady().then(async () => {
         : (restoredLocalRoots.length > 0 ? null : savedRemoteProjectBinding);
     const windowProjectRoot = remoteBinding
       ? null
-      : shouldOpenStartupProject ? activeProjectRoot : restoredActiveRoot;
+      : shouldOpenStartupProject ? startupProjectOpenedRoot : restoredActiveRoot;
     if (initialWindow.isDestroyed()) return;
     assignWindowSession(initialWindow.id, windowProjectRoot, remoteBinding);
     if (restoredLocalRoots.length > 0) {
@@ -14464,7 +14457,7 @@ app.whenReady().then(async () => {
     // time. An older build's saved state has only folders and no strip, so its
     // other folders get their tabs here too.
     const frontRoot = shouldOpenStartupProject ? startupProject.rootPath : primaryActiveLocal;
-    if (!launchOpensSettled && frontRoot) {
+    if (!windowProjectRoot && frontRoot) {
       let strip = windowRestoreRepositoryTabs.get(initialWindow.id) ?? null;
       for (const root of [...primaryLocalCandidates, frontRoot]) {
         strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
@@ -14482,9 +14475,8 @@ app.whenReady().then(async () => {
       // Bounded: a project open that hangs (an unreachable mount, a brain that
       // stopped answering) must not hold the window on its splash. Past the
       // wait the window binds what has opened and opens its front tab itself.
-      const opened = await settledWithin<boolean | null>(startupProjectOpenTask, STARTUP_PROJECT_WINDOW_WAIT_MS, null);
-      launchOpensSettled = opened === true;
-      if (opened === null) {
+      const settled = await settledWithin(startupProjectOpenTask.then(() => true), STARTUP_PROJECT_WINDOW_WAIT_MS, false);
+      if (!settled) {
         getActiveContext().logger.warn("startup.project_open_wait_exceeded", { waitMs: STARTUP_PROJECT_WINDOW_WAIT_MS });
       }
       bindLaunchWindow();
@@ -14504,13 +14496,9 @@ app.whenReady().then(async () => {
         const secondaryLocalRoots = secondary.localRoots.filter((root) => projectForRoot(root) != null);
         // Only bind a local project when the saved active tab was itself local,
         // leaving active cloud tabs or Home to `repositoryTabs`.
-        const secondaryActiveLocal = secondary.activeRemoteBinding
+        const secondaryActiveLocal = secondary.activeRemoteBinding || !secondary.activeLocalRoot
           ? null
-          : (
-              secondary.activeLocalRoot
-                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? (launchOpensSettled ? secondaryLocalRoots[0] : null) ?? null)
-                : null
-            );
+          : secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? null;
         await openAdeWindow({
           projectRoot: secondaryActiveLocal,
           remoteBinding: secondary.activeRemoteBinding,
