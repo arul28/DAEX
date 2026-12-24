@@ -28,10 +28,13 @@ protocol CaptureConsuming: Sendable {
     // jam up the entire pipeline.
     // ADE patch: returns true when the consumer was still busy and a frame was dropped.
     func handleFrame(_ frame: Frame) -> Bool
+    // ADE patch: explicitly terminate the consumer stream/task on removal or engine stop.
+    func finish()
 }
 
 actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
     nonisolated let continuation: AsyncStream<Frame>.Continuation
+    private let task: Task<Void, Never>
 
     init(
         encoder: E,
@@ -43,11 +46,15 @@ actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
             bufferingPolicy: .bufferingNewest(1)
         )
         self.continuation = continuation
-        Task {
+        // Detached so the worker task never implicitly retains `self` (an actor)
+        // across `for await`, which would otherwise prevent `deinit` from running.
+        self.task = Task.detached {
             _ = onFrame.isolation
             for await frame in stream {
+                if Task.isCancelled { break }
                 do {
                     let encoded = try await encoder.encode(frame)
+                    if Task.isCancelled { break }
                     await onFrame(encoded)
                 } catch {
                     print("error encoding frame: \(error)")
@@ -62,7 +69,15 @@ actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
         return false
     }
 
-    deinit { continuation.finish() }
+    nonisolated func finish() {
+        continuation.finish()
+        task.cancel()
+    }
+
+    deinit {
+        continuation.finish()
+        task.cancel()
+    }
 }
 
 actor CaptureEngine {
@@ -91,6 +106,8 @@ actor CaptureEngine {
     private var catchUp: Task<Void, Never>?
     private var catchUpDue: ContinuousClock.Instant?
     private var catchUpFramesSeen: UInt64 = 0
+    private var frameContinuation: AsyncStream<Frame>.Continuation?
+    private var frameTask: Task<Void, Never>?
 
     init(deviceUDID: String) {
         self.deviceUDID = deviceUDID
@@ -110,19 +127,38 @@ actor CaptureEngine {
     func start() async throws {
         guard phase == .unstarted else { return }
         phase = .starting
-        // Latch `started` only after capture actually begins: if start() throws
+        // Latch `running` only after capture actually begins: if start() throws
         // (e.g. device not booted), a later retry should still be allowed.
         let (frames, frameContinuation) = AsyncStream.makeStream(
             of: Frame.self,
             // drop old frames if there's backpressure
             bufferingPolicy: .bufferingNewest(1)
         )
-        try await frameCapture.start(deviceUDID: deviceUDID) { pixelBuffer, _, screenID in
-            frameContinuation.yield(Frame(pixelBuffer: pixelBuffer, screenID: screenID))
+        self.frameContinuation = frameContinuation
+        do {
+            try await frameCapture.start(deviceUDID: deviceUDID) { pixelBuffer, _, screenID in
+                frameContinuation.yield(Frame(pixelBuffer: pixelBuffer, screenID: screenID))
+            }
+        } catch {
+            frameContinuation.finish()
+            self.frameContinuation = nil
+            if phase == .starting {
+                phase = .unstarted
+            }
+            await frameCapture.stop()
+            throw error
         }
-        Task {
+        guard phase == .starting else {
+            frameContinuation.finish()
+            self.frameContinuation = nil
+            await frameCapture.stop()
+            return
+        }
+        frameTask = Task { [weak self] in
             for await frame in frames {
-                handleFrame(frame)
+                if Task.isCancelled { break }
+                guard let self else { break }
+                await self.handleFrame(frame)
             }
         }
         phase = .running
@@ -138,13 +174,13 @@ actor CaptureEngine {
         }
         let id = UUID()
         consumers[id] = consumer
-        return { await self.removeConsumer(id) }
+        return { [weak self] in await self?.removeConsumer(id) }
     }
 
     private func removeConsumer(
         _ id: UUID
     ) {
-        consumers.removeValue(forKey: id)
+        consumers.removeValue(forKey: id)?.finish()
     }
 
     private func handleFrame(_ frame: Frame) {
@@ -280,8 +316,27 @@ actor CaptureEngine {
         if phase == .stopped { return }
         phase = .stopped
         catchUp?.cancel()
-        Task { [frameCapture] in await frameCapture.stop() }
+        catchUp = nil
+        catchUpDue = nil
+        frameContinuation?.finish()
+        frameContinuation = nil
+        frameTask?.cancel()
+        frameTask = nil
+        let activeConsumers = consumers.values
         consumers.removeAll()
+        for consumer in activeConsumers {
+            consumer.finish()
+        }
+        Task { [frameCapture] in await frameCapture.stop() }
+    }
+
+    deinit {
+        catchUp?.cancel()
+        frameContinuation?.finish()
+        frameTask?.cancel()
+        for consumer in consumers.values {
+            consumer.finish()
+        }
     }
 }
 

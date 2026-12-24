@@ -7,6 +7,7 @@ import type { Logger } from "../logging/logger";
 import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "../shared/commandEnd";
 import { signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
+import { abortErrorFromSignal } from "./xcodeBuildGate";
 
 /**
  * `xcodebuild test` on one lane's device: the argument list, the run, and the
@@ -29,6 +30,8 @@ const LEFT_OUTPUT_QUIET_MS = 2_000;
 const LEFT_OUTPUT_MAX_MS = 60_000;
 /** From the polite stop at the limit to the kill: xcodebuild closes its result bundle meanwhile. */
 const STOP_GRACE_MS = 30_000;
+/** From SIGTERM on abort/cancel to SIGKILL escalation on the detached process group. */
+const ABORT_SIGKILL_GRACE_MS = 5_000;
 /** A lane keeps its newest three result bundles (hundreds of megabytes each) and ten logs. */
 const KEEP_RESULT_BUNDLES = 3;
 const KEEP_LOGS = 10;
@@ -750,7 +753,11 @@ export async function runXcodebuildTests(input: {
   spawnProcess: typeof spawn;
   logger?: Pick<Logger, "warn">;
   platform?: NodeJS.Platform;
+  signal?: AbortSignal;
 }): Promise<AppleTestRunOutcome> {
+  if (input.signal?.aborted) {
+    throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+  }
   const cacheRoot = path.dirname(input.derivedDataPath);
   const resultsDir = path.join(cacheRoot, "test-results");
   const logsDir = path.join(cacheRoot, "test-logs");
@@ -774,10 +781,18 @@ export async function runXcodebuildTests(input: {
     APPLE_TEST_RUN_MAX_TIMEOUT_MS,
   );
   const startedAt = Date.now();
+  const ownGroup = (input.platform ?? process.platform) !== "win32";
   const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
+    if (input.signal?.aborted) {
+      throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+    }
     let timedOut = false;
     const log = fs.createWriteStream(logPath);
-    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const child = input.spawnProcess("xcodebuild", argv, {
+      cwd: input.projectRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: ownGroup,
+    });
     const readOn = (): void => {
       child.stdout?.resume();
       child.stderr?.resume();
@@ -785,6 +800,9 @@ export async function runXcodebuildTests(input: {
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
     log.on("error", readOn).on("drain", readOn);
+    // Avoid unhandled stream errors if pipes are destroyed during abort teardown.
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
     // Once xcodebuild has exited, a pause would read as "no more output" and cut the end of the log off.
     let exited = false;
     child.once("exit", () => {
@@ -797,10 +815,19 @@ export async function runXcodebuildTests(input: {
       child.stdout?.pause();
       child.stderr?.pause();
     };
-    // xcodebuild leads its own group. The whole group, also when xcodebuild itself has already exited.
-    const signalRun = (signal: NodeJS.Signals): void => {
+    // xcodebuild leads its own group on POSIX. Signal the whole group even when
+    // xcodebuild itself has already exited; on Windows fall back to tree kill.
+    const signalRun = (sig: NodeJS.Signals): void => {
+      if (ownGroup && typeof child.pid === "number" && child.pid > 0) {
+        try {
+          signalProcessGroup(child.pid, sig);
+          return;
+        } catch {
+          // Group is already gone or unavailable; fall back to child tree kill.
+        }
+      }
       try {
-        signalProcessGroup(child.pid ?? 0, signal);
+        signalChildProcessTree(child, sig);
       } catch {
         // Nothing of it is left.
       }
@@ -809,9 +836,25 @@ export async function runXcodebuildTests(input: {
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
         let killTimer: NodeJS.Timeout | undefined;
+        let aborted = false;
+        const onAbort = (): void => {
+          if (aborted) return;
+          aborted = true;
+          stopTimers();
+          signalRun("SIGTERM");
+          const abortKillTimer = setTimeout(() => {
+            signalRun("SIGKILL");
+          }, ABORT_SIGKILL_GRACE_MS);
+          abortKillTimer.unref?.();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          watch.endNow();
+          reject(abortErrorFromSignal(input.signal, "xcodebuild test was aborted."));
+        };
         const stopTimers = (): void => {
           clearTimeout(limitTimer);
           clearTimeout(killTimer);
+          input.signal?.removeEventListener("abort", onAbort);
         };
         const watch = watchCommandEnd(child, {
           quietMs: LEFT_OUTPUT_QUIET_MS,
@@ -820,10 +863,12 @@ export async function runXcodebuildTests(input: {
           onStderr: keep,
           onError: (error) => {
             stopTimers();
+            if (aborted) return;
             reject(error);
           },
           onEnd: ({ code }) => {
             stopTimers();
+            if (aborted) return;
             // What ignored the polite stop goes now. A run that ended by itself kills nothing.
             if (timedOut) signalRun("SIGKILL");
             resolve(code);
@@ -831,7 +876,7 @@ export async function runXcodebuildTests(input: {
         });
         const limitTimer = setTimeout(() => {
           // xcodebuild itself is done: its own result counts.
-          if (watch.stopWaiting()) return;
+          if (aborted || watch.stopWaiting()) return;
           timedOut = true;
           signalRun("SIGTERM");
           killTimer = setTimeout(() => {
@@ -839,6 +884,7 @@ export async function runXcodebuildTests(input: {
             killTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
           }, STOP_GRACE_MS);
         }, timeoutMs);
+        input.signal?.addEventListener("abort", onAbort, { once: true });
       });
     } finally {
       // Closed or failed, either ends the wait: a stream that errored never closes cleanly.
@@ -855,6 +901,9 @@ export async function runXcodebuildTests(input: {
   };
 
   let attempt = await executeAttempt();
+  if (input.signal?.aborted) {
+    throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+  }
   if (!attempt.timedOut && attempt.exitCode !== 0 && isCodesignDetritusError(attempt.output)) {
     const stripped = await stripSimulatorDerivedDataDetritus(input.derivedDataPath, {
       platform: input.platform,
@@ -875,6 +924,9 @@ export async function runXcodebuildTests(input: {
         });
       }),
     });
+    if (input.signal?.aborted) {
+      throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
+    }
     if (stripped) {
       await fs.promises.rm(resultBundlePath, { recursive: true, force: true }).catch(() => undefined);
       attempt = await executeAttempt();

@@ -1,0 +1,330 @@
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess, spawn } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  __testRunStreamedCommand,
+  __testSetIosSimulatorProcessHooks,
+  createIosSimulatorService,
+} from "./iosSimulatorService";
+import { __testResetSharedSimHelperClients } from "./simHelperClient";
+import { __testResetXcodeBuildGate } from "./xcodeBuildGate";
+import { APPLE_TEST_RUN_BUSY_CODE } from "../../../shared/types/iosSimulator";
+import type { IosSimulatorEventPayload } from "../../../shared/types";
+import type { Logger } from "../logging/logger";
+
+vi.mock("../shared/pathCompare", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../shared/pathCompare")>();
+  const host = process.platform;
+  return {
+    ...real,
+    isPathInside: (...[file, root, platform = host]: Parameters<typeof real.isPathInside>) =>
+      real.isPathInside(file, root, platform),
+  };
+});
+
+const noopLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+const simulatorDevicesJson = JSON.stringify({
+  devices: {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-3": [
+      {
+        name: "iPhone 17 Pro",
+        udid: "device-1",
+        state: "Booted",
+        isAvailable: true,
+        deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      },
+    ],
+  },
+});
+
+const simulatorRuntimesJson = JSON.stringify({
+  runtimes: [
+    {
+      identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-3",
+      name: "iOS 26.3",
+      version: "26.3",
+      isAvailable: true,
+      supportedDeviceTypes: [
+        {
+          identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          name: "iPhone 17 Pro",
+          productFamily: "iPhone",
+        },
+      ],
+    },
+  ],
+});
+
+function writeMinimalXcodeProject(projectRoot: string, projectName = "Prox"): void {
+  const targetId = "PROXTARGET00000000000001";
+  const projectPath = path.join(projectRoot, `${projectName}.xcodeproj`);
+  fs.mkdirSync(projectPath, { recursive: true });
+  fs.writeFileSync(path.join(projectPath, "project.pbxproj"), `// !$*UTF8*$!
+{
+	objects = {
+		${targetId} /* ${projectName} */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = PROXCONFIG00000000000001;
+			buildPhases = ();
+			buildRules = ();
+			dependencies = ();
+			name = ${projectName};
+			productName = ${projectName};
+			productReference = PROXPRODUCT0000000000001;
+			productType = "com.apple.product-type.application";
+		};
+	};
+}
+`);
+  const schemeDir = path.join(projectPath, "xcshareddata", "xcschemes");
+  fs.mkdirSync(schemeDir, { recursive: true });
+  fs.writeFileSync(path.join(schemeDir, `${projectName}.xcscheme`), `<?xml version="1.0" encoding="UTF-8"?>
+<Scheme version="1.7">
+  <BuildAction>
+    <BuildActionEntries>
+      <BuildActionEntry buildForTesting="YES" buildForRunning="YES">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="${targetId}" BuildableName="${projectName}.app" BlueprintName="${projectName}" ReferencedContainer="container:${projectName}.xcodeproj" />
+      </BuildActionEntry>
+    </BuildActionEntries>
+  </BuildAction>
+</Scheme>
+`);
+}
+
+function makeSimulatorRunMock(
+  onBuild?: (commandArgs: string[], runOptions?: { cwd?: string; signal?: AbortSignal }) => Promise<void> | void,
+) {
+  return vi.fn(async (command: string, commandArgs: string[], runOptions?: { cwd?: string; signal?: AbortSignal }) => {
+    if (command === "ps" || command === "sh") return { stdout: "", stderr: "" };
+    if (command === "xcodebuild" && commandArgs[0] === "-version") {
+      return { stdout: "Xcode 26.3\nBuild version 17C52\n", stderr: "" };
+    }
+    if (command === "xcodebuild") {
+      await onBuild?.(commandArgs, runOptions);
+      const derivedDataPath = commandArgs[commandArgs.indexOf("-derivedDataPath") + 1]!;
+      const appPath = path.join(derivedDataPath, "Build", "Products", "Debug-iphonesimulator", "Prox.app");
+      fs.mkdirSync(appPath, { recursive: true });
+      fs.writeFileSync(path.join(appPath, "Info.plist"), "<plist />");
+      return { stdout: "", stderr: "" };
+    }
+    if (command === "xcrun" && commandArgs.join(" ") === "simctl list devices available --json") {
+      return { stdout: simulatorDevicesJson, stderr: "" };
+    }
+    if (command === "xcrun" && commandArgs.join(" ") === "simctl list runtimes available --json") {
+      return { stdout: simulatorRuntimesJson, stderr: "" };
+    }
+    if (command === "xcrun" && commandArgs[0] === "simctl" && commandArgs[1] === "create") {
+      return { stdout: "device-1\n", stderr: "" };
+    }
+    if (command === "/usr/libexec/PlistBuddy" && commandArgs[1]?.includes("CFBundleIdentifier")) {
+      return { stdout: "com.prox.app\n", stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  });
+}
+
+describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
+  afterEach(() => {
+    __testResetXcodeBuildGate();
+    __testResetSharedSimHelperClients();
+  });
+
+  it("serializes xcodebuild builds FIFO across projects, emits waiting progress, and removes aborted waiters from the queue", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-gate-a-"));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-gate-b-"));
+    const rootC = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-gate-c-"));
+    writeMinimalXcodeProject(rootA);
+    writeMinimalXcodeProject(rootB);
+    writeMinimalXcodeProject(rootC);
+
+    let activeBuilds = 0;
+    let maxConcurrentBuilds = 0;
+    const buildOrder: string[] = [];
+    let markAStarted!: () => void;
+    const aStarted = new Promise<void>((resolve) => { markAStarted = resolve; });
+    let releaseA!: () => void;
+    const aRelease = new Promise<void>((resolve) => { releaseA = resolve; });
+
+    const run = makeSimulatorRunMock(async (_args, runOptions) => {
+      activeBuilds += 1;
+      maxConcurrentBuilds = Math.max(maxConcurrentBuilds, activeBuilds);
+      const cwd = runOptions?.cwd ?? "";
+      buildOrder.push(cwd);
+      try {
+        if (cwd === rootA) {
+          markAStarted();
+          await aRelease;
+        }
+      } finally {
+        activeBuilds -= 1;
+      }
+    });
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    const eventsB: IosSimulatorEventPayload[] = [];
+    const serviceA = createIosSimulatorService({ projectRoot: rootA, logger: noopLogger });
+    const serviceB = createIosSimulatorService({
+      projectRoot: rootB,
+      logger: noopLogger,
+      onEvent: (event) => eventsB.push(event),
+    });
+    const serviceC = createIosSimulatorService({ projectRoot: rootC, logger: noopLogger });
+
+    try {
+      const launchA = serviceA.launch({ projectRoot: rootA, build: true });
+      await aStarted;
+
+      const launchB = serviceB.launch({ projectRoot: rootB, build: true });
+      await vi.waitFor(() => {
+        expect(
+          eventsB.some((e) => e.type === "launch-progress" && e.progress.message === "Waiting for another Xcode build to finish..."),
+        ).toBe(true);
+      });
+
+      const launchC = serviceC.launch({ projectRoot: rootC, build: true });
+      await vi.waitFor(() => expect(buildOrder).toEqual([rootA]));
+      serviceC.dispose();
+      await expect(launchC).rejects.toThrow(/disposed/i);
+
+      releaseA();
+      await expect(launchA).resolves.toMatchObject({ bundleId: "com.prox.app" });
+      await expect(launchB).resolves.toMatchObject({ bundleId: "com.prox.app" });
+      expect(maxConcurrentBuilds).toBe(1);
+      expect(buildOrder).toEqual([rootA, rootB]);
+    } finally {
+      releaseA();
+      serviceA.dispose();
+      serviceB.dispose();
+      serviceC.dispose();
+      restoreHooks();
+      platformSpy.mockRestore();
+      fs.rmSync(rootA, { recursive: true, force: true });
+      fs.rmSync(rootB, { recursive: true, force: true });
+      fs.rmSync(rootC, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes runTests behind active builds, enforces process-wide APPLE_TEST_RUN_BUSY across projects, and aborts tests on dispose", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-testgate-a-"));
+    const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-testgate-b-"));
+    writeMinimalXcodeProject(rootA);
+    writeMinimalXcodeProject(rootB);
+
+    let markBuildStarted!: () => void;
+    const buildStarted = new Promise<void>((resolve) => { markBuildStarted = resolve; });
+    let releaseBuild!: () => void;
+    const buildRelease = new Promise<void>((resolve) => { releaseBuild = resolve; });
+    const timeline: string[] = [];
+
+    const run = makeSimulatorRunMock(async () => {
+      timeline.push("build:start");
+      markBuildStarted();
+      await buildRelease;
+      timeline.push("build:end");
+    });
+    const fakeTestChild = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      pid: undefined as number | undefined,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(() => true),
+    }) as unknown as ChildProcess;
+    const spawnSpy = vi.fn(() => {
+      timeline.push("test:spawn");
+      return fakeTestChild;
+    }) as unknown as typeof spawn;
+
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, spawn: spawnSpy, commandExists: () => true });
+    const serviceA = createIosSimulatorService({ projectRoot: rootA, logger: noopLogger, resolveLaneWorktreePath: () => rootA });
+    const serviceB = createIosSimulatorService({ projectRoot: rootB, logger: noopLogger, resolveLaneWorktreePath: () => rootB });
+    try {
+      const launchA = serviceA.launch({ projectRoot: rootA, build: true });
+      await buildStarted;
+
+      const testsB = serviceB.runTests({ laneId: "lane-b", scheme: "Prox" });
+      await vi.waitFor(async () => {
+        await expect(serviceA.runTests({ laneId: "lane-a", scheme: "Prox" })).rejects.toThrow(APPLE_TEST_RUN_BUSY_CODE);
+      });
+      expect(spawnSpy).not.toHaveBeenCalled();
+
+      releaseBuild();
+      await expect(launchA).resolves.toMatchObject({ bundleId: "com.prox.app" });
+      await vi.waitFor(() => expect(spawnSpy).toHaveBeenCalledTimes(1));
+      expect(timeline).toEqual(["build:start", "build:end", "test:spawn"]);
+
+      serviceB.dispose();
+      await expect(testsB).rejects.toMatchObject({ name: "AbortError" });
+      expect(fakeTestChild.kill).toHaveBeenCalledWith("SIGTERM");
+    } finally {
+      releaseBuild();
+      serviceA.dispose();
+      serviceB.dispose();
+      restoreHooks();
+      platformSpy.mockRestore();
+      fs.rmSync(rootA, { recursive: true, force: true });
+      fs.rmSync(rootB, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts in-flight streamed xcodebuild process groups (SIGTERM -> SIGKILL), destroys pipes, and skips pre-aborted commands", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort("already cancelled");
+    const neverSpawn = vi.fn();
+    const restoreNever = __testSetIosSimulatorProcessHooks({ spawn: neverSpawn as unknown as typeof spawn });
+    try {
+      await expect(__testRunStreamedCommand("xcodebuild", ["build"], { signal: preAborted.signal }))
+        .rejects.toMatchObject({ name: "AbortError", message: "already cancelled" });
+      expect(neverSpawn).not.toHaveBeenCalled();
+    } finally {
+      restoreNever();
+    }
+
+    vi.useFakeTimers();
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true as const);
+    let child!: ChildProcess;
+    const spawnSpy = vi.fn(() => {
+      const c = new EventEmitter() as ChildProcess;
+      c.stdout = new PassThrough();
+      c.stderr = new PassThrough();
+      Object.assign(c, { pid: 535353, exitCode: null, signalCode: null });
+      c.kill = vi.fn(() => true) as unknown as ChildProcess["kill"];
+      child = c;
+      return c;
+    }) as unknown as typeof spawn;
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ spawn: spawnSpy });
+    try {
+      const controller = new AbortController();
+      const promise = __testRunStreamedCommand("xcodebuild", ["build"], { signal: controller.signal });
+      expect(spawnSpy).toHaveBeenCalledTimes(1);
+
+      controller.abort("superseded launch");
+      await expect(promise).rejects.toMatchObject({ name: "AbortError", message: "superseded launch" });
+      if (process.platform !== "win32") {
+        expect(killSpy).toHaveBeenCalledWith(-535353, "SIGTERM");
+      }
+      expect(child.stdout?.destroyed).toBe(true);
+      expect(child.stderr?.destroyed).toBe(true);
+
+      vi.advanceTimersByTime(5_000);
+      if (process.platform !== "win32") {
+        expect(killSpy).toHaveBeenCalledWith(-535353, "SIGKILL");
+      }
+    } finally {
+      restoreHooks();
+      killSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});

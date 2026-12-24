@@ -547,9 +547,11 @@ export function createH264StreamPlayer(options: H264StreamPlayerOptions): H264St
     failures = failures.filter((at) => now - at < DECODE_FAILURE_WINDOW_MS);
     failures.push(now);
     if (failures.length >= DECODE_FAILURE_LIMIT) {
-      // Not one bad frame: something is actually wrong. Say the sentence the
-      // caller maps to its decoding error with a Reconnect, never the generic
-      // "something went wrong".
+      // Not one bad frame: something is actually wrong. Release the errored
+      // decoder and any pending keyframe redial immediately, then report the
+      // terminal error so the caller maps it to its decoding error with Reconnect.
+      clearKeyframeRedial();
+      closeDecoder();
       const code = options.streamGoneCode;
       report("error", code ? `${code}: ${decodeError.message}` : decodeError.message);
       return;

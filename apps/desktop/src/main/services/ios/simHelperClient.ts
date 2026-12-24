@@ -750,3 +750,97 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     dispose,
   };
 }
+
+export type SharedSimHelperClientLease = {
+  client: SimHelperClient;
+  /** Release this caller's claim; disposes the shared helper only when the last holder releases. */
+  release: () => void;
+};
+
+type SharedSimHelperEntry = {
+  key: string;
+  client: SimHelperClient;
+  refCount: number;
+};
+
+const sharedSimHelperClients = new Map<string, SharedSimHelperEntry>();
+let sharedSimHelperFactory: (options: SimHelperClientOptions) => SimHelperClient = createSimHelperClient;
+
+function sharedSimHelperKey(options: SimHelperClientOptions): string {
+  const platform = options.platform ?? process.platform;
+  const raw = options.binaryPath.trim();
+  const normalized = raw ? path.resolve(raw) : "";
+  return `${platform}:${normalized}`;
+}
+
+/**
+ * Acquire a refcounted process-wide `SimHelperClient` keyed by normalized
+ * `binaryPath` (and platform). ONE `ade-sim-helper` process drives every
+ * simulator on this Mac across all open projects; callers attach their own
+ * `onEvent` listeners, unsubscribe them on dispose, and call `release()`
+ * instead of `client.dispose()`.
+ *
+ * When `options.spawnHelper` is injected (tests), returns an isolated unpooled
+ * lease so tests remain completely independent.
+ */
+export function acquireSharedSimHelperClient(options: SimHelperClientOptions): SharedSimHelperClientLease {
+  if (options.spawnHelper) {
+    const isolated = createSimHelperClient(options);
+    let released = false;
+    return {
+      client: isolated,
+      release: () => {
+        if (released) return;
+        released = true;
+        isolated.dispose();
+      },
+    };
+  }
+  const key = sharedSimHelperKey(options);
+  let entry = sharedSimHelperClients.get(key);
+  if (entry) {
+    entry.refCount += 1;
+  } else {
+    entry = {
+      key,
+      client: sharedSimHelperFactory(options),
+      refCount: 1,
+    };
+    sharedSimHelperClients.set(key, entry);
+  }
+  const acquired = entry;
+  let released = false;
+  return {
+    client: acquired.client,
+    release: () => {
+      if (released) return;
+      released = true;
+      if (sharedSimHelperClients.get(acquired.key) !== acquired) return;
+      acquired.refCount -= 1;
+      if (acquired.refCount <= 0) {
+        sharedSimHelperClients.delete(acquired.key);
+        acquired.client.dispose();
+      }
+    },
+  };
+}
+
+/** Dispose and clear every pooled `SimHelperClient` (tests only). */
+export function __testResetSharedSimHelperClients(): void {
+  for (const entry of sharedSimHelperClients.values()) {
+    entry.client.dispose();
+  }
+  sharedSimHelperClients.clear();
+}
+
+/** Swap the factory used by `acquireSharedSimHelperClient` (tests only). */
+export function __testSetSharedSimHelperFactory(
+  factory: (options: SimHelperClientOptions) => SimHelperClient,
+): () => void {
+  const previous = sharedSimHelperFactory;
+  sharedSimHelperFactory = factory;
+  return () => {
+    sharedSimHelperFactory = previous;
+    __testResetSharedSimHelperClients();
+  };
+}

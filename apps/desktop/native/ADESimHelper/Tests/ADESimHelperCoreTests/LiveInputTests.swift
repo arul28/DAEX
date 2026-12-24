@@ -394,4 +394,61 @@ final class KeyframeRequestTests: XCTestCase {
         let forced = await held.forced
         XCTAssertEqual(forced, [true, true, true, false])
     }
+
+    /// Teardown contract: removing/stopping a consumer must break all task and
+    /// continuation references so `CaptureConsumer`, `AVCCEncoder`, and
+    /// `CaptureEngine` deallocate and invoke `stop()` on the hardware encoder,
+    /// and `Photocopier` must survive dimension changes and `reset()`.
+    func testCaptureTeardownReleasesConsumerEngineAndEncoder() async throws {
+        final class StopSignal: VideoFrameEncoding {
+            private let onStop: @Sendable () -> Void
+            init(onStop: @escaping @Sendable () -> Void) { self.onStop = onStop }
+            func encode(_ source: CVPixelBuffer, forceKeyframe: Bool) async throws -> H264Encoder.Encoded? { nil }
+            func setBitrate(_ bitrate: Int) async {}
+            func stop() async { onStop() }
+        }
+
+        let encoderStopped = expectation(description: "AVCCEncoder.deinit invokes VideoFrameEncoding.stop()")
+        weak var weakConsumer: CaptureConsumer<AVCCEncoder>?
+        weak var weakEncoder: AVCCEncoder?
+        do {
+            let avcc = AVCCEncoder(encoder: StopSignal { encoderStopped.fulfill() })
+            let consumer = CaptureConsumer(encoder: avcc) { _ in }
+            weakEncoder = avcc
+            weakConsumer = consumer
+            consumer.finish()
+        }
+        await fulfillment(of: [encoderStopped], timeout: 2.0)
+        XCTAssertNil(weakConsumer, "CaptureConsumer must not retain itself through its stream task")
+        XCTAssertNil(weakEncoder, "AVCCEncoder must deallocate once its consumer finishes")
+
+        weak var weakEngine: CaptureEngine?
+        do {
+            let engine = CaptureEngine(deviceUDID: "00000000-0000-0000-0000-000000000000")
+            weakEngine = engine
+            let video = await engine.addVideoConsumer { _, _, _ in }
+            let stopMJPEG = await engine.addMJPEGConsumer { _, _ in }
+            await video.stop()
+            await stopMJPEG()
+            await engine.stop()
+        }
+        XCTAssertNil(weakEngine, "CaptureEngine must deallocate cleanly after stop()")
+
+        var photocopier = Photocopier()
+        func makeBuffer(width: Int, height: Int) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            XCTAssertEqual(
+                CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb),
+                kCVReturnSuccess
+            )
+            return try XCTUnwrap(pb)
+        }
+        let first = try XCTUnwrap(photocopier.copy(try makeBuffer(width: 16, height: 16)))
+        XCTAssertEqual(first.dimensions, Dimensions(width: 16, height: 16))
+        let resized = try XCTUnwrap(photocopier.copy(try makeBuffer(width: 32, height: 24)))
+        XCTAssertEqual(resized.dimensions, Dimensions(width: 32, height: 24))
+        photocopier.reset()
+        let recreated = try XCTUnwrap(photocopier.copy(try makeBuffer(width: 16, height: 16)))
+        XCTAssertEqual(recreated.dimensions, Dimensions(width: 16, height: 16))
+    }
 }

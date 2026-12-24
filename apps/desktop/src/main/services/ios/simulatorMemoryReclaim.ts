@@ -37,8 +37,12 @@ export const SIMULATOR_RECLAIM_KEEP_SHARE = 0.07;
 export const SIMULATOR_RECLAIM_AFTER_WARN_MS = 10 * 60_000;
 /** After a shutdown pass that shut at least one device down, the next one waits this long. */
 export const SIMULATOR_RECLAIM_COOLDOWN_MS = 60 * 60_000;
+/** Under critical pressure, a second shutdown pass waits this long instead. */
+export const SIMULATOR_RECLAIM_CRITICAL_COOLDOWN_MS = 15 * 60_000;
 /** ADE used the device (input, build, install, launch, screenshot, record, proof) this recently: in use. */
 export const SIMULATOR_RECLAIM_RECENT_USE_MS = 15 * 60_000;
+/** Under critical pressure, an ADE-owned device is idle after this long without use. */
+export const SIMULATOR_RECLAIM_CRITICAL_RECENT_USE_MS = 5 * 60_000;
 /**
  * A device ADE did not boot must have been booted at least this long before
  * ADE shuts it down. With Simulator.app open, every device must also have
@@ -114,9 +118,11 @@ export function simulatorReclaimStepPossible(state: SimulatorReclaimState, tick:
 
 function reclaimDue(state: SimulatorReclaimState, tick: SimulatorReclaimTick): boolean {
   if (state.warnedAtMs === null || tick.nowMs <= state.warnedAtMs) return false;
-  if (state.reclaimedAtMs !== null && tick.nowMs - state.reclaimedAtMs < SIMULATOR_RECLAIM_COOLDOWN_MS) return false;
+  const critical = tick.breach?.severity === "critical";
+  const cooldownMs = critical ? SIMULATOR_RECLAIM_CRITICAL_COOLDOWN_MS : SIMULATOR_RECLAIM_COOLDOWN_MS;
+  if (state.reclaimedAtMs !== null && tick.nowMs - state.reclaimedAtMs < cooldownMs) return false;
   // Critical on a later sample than the warning, or still short after the delay.
-  return tick.breach?.severity === "critical" || tick.nowMs - state.warnedAtMs >= SIMULATOR_RECLAIM_AFTER_WARN_MS;
+  return critical || tick.nowMs - state.warnedAtMs >= SIMULATOR_RECLAIM_AFTER_WARN_MS;
 }
 
 /** The simulators hold a meaningful share of memory. `keep`: the lower marks of a step already taken. */
@@ -220,6 +226,8 @@ export type SimulatorReclaimContext = {
    * may be looking at that one.
    */
   simulatorAppDeviceUdid?: string | null;
+  /** Pressure severity for this pass; defaults to `"warn"`. */
+  severity?: "warn" | "critical";
 };
 
 export type SimulatorReclaimVerdict =
@@ -284,22 +292,36 @@ export function externalToolUsesDevice(psOutput: string, device: { udid: string;
 }
 
 const UDID_PATTERN = /\b[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\b/iu;
+const SIMULATOR_XCTEST = /(?:iPhone|iPad|AppleTV|Watch|XR)Simulator\.platform|\/CoreSimulator\//iu;
+const MACOS_HOST_XCTEST = /MacOSX\.platform/iu;
 
 /**
- * An `xcodebuild` test run (or an `xctest` runner) whose device the command
- * line does not name: it may run on any simulator, so every device counts as
- * in use. Pure.
+ * An `xcodebuild` test run (or a simulator `xctest` runner) whose device the
+ * command line does not name: it may run on any simulator, so every device
+ * counts as in use. Simulator-internal processes, macOS host tests, and
+ * `xctest` helpers beside a targeted `xcodebuild test` do not trigger this.
+ * Pure.
  */
 export function testRunWithUnknownDevice(psOutput: string): boolean {
+  let hasTargetedXcodebuildTest = false;
+  let hasUntargetedSimulatorXctest = false;
   for (const line of psOutput.split("\n")) {
+    if (!line.trim() || SIMULATOR_OWN_EXECUTABLE.test(executablePath(line))) continue;
     const isXcodebuildTest = /\bxcodebuild\b/u.test(line) && /\s(test|test-without-building)(\s|$)/u.test(line);
+    if (isXcodebuildTest) {
+      if (UDID_PATTERN.test(line) || /name=/u.test(line)) {
+        hasTargetedXcodebuildTest = true;
+        continue;
+      }
+      return true;
+    }
     const isXctest = /\bxctest\b/u.test(line) && !/\bxcodebuild\b/u.test(line);
-    if (!isXcodebuildTest && !isXctest) continue;
-    if (UDID_PATTERN.test(line)) continue;
-    if (/name=/u.test(line)) continue;
-    return true;
+    if (!isXctest) continue;
+    if (UDID_PATTERN.test(line) || /name=/u.test(line)) continue;
+    if (MACOS_HOST_XCTEST.test(line) || !SIMULATOR_XCTEST.test(line)) continue;
+    hasUntargetedSimulatorXctest = true;
   }
-  return false;
+  return hasUntargetedSimulatorXctest && !hasTargetedXcodebuildTest;
 }
 
 /** A `simctl` command for the `booted` device: it uses every booted simulator. Pure. */
@@ -337,7 +359,10 @@ export function classifySimulatorForMemoryReclaim(
   if (externalToolUsesDevice(ps, device)) return { idle: false, reason: "tool_uses_device" };
   if (device.busyHere) return { idle: false, reason: "busy_here" };
   const lastUse = Math.max(device.lastAdeActivityMs, device.lastInstallChangeMs, device.lastBootedAtMs ?? 0);
-  if (context.nowMs - lastUse < SIMULATOR_RECLAIM_RECENT_USE_MS) return { idle: false, reason: "recent_use" };
+  const recentUseMs = context.severity === "critical" && device.adeOwned
+    ? SIMULATOR_RECLAIM_CRITICAL_RECENT_USE_MS
+    : SIMULATOR_RECLAIM_RECENT_USE_MS;
+  if (context.nowMs - lastUse < recentUseMs) return { idle: false, reason: "recent_use" };
   // Without a boot time, a boot a moment ago cannot be ruled out.
   if (device.lastBootedAtMs === null) return { idle: false, reason: "boot_time_unknown" };
   if (simulatorAppRunning(ps)) {
