@@ -2194,6 +2194,14 @@ const normalizeExistingAbsoluteOpenFileArg = (arg: unknown): string | null => {
   }
 };
 
+const isExistingFile = (filePath: string): boolean => {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
 const enqueueProjectOpenFile = (filePath: string): void => {
   if (handleProjectOpenFile) {
     handleProjectOpenFile(filePath);
@@ -2792,13 +2800,22 @@ app.whenReady().then(async () => {
   const packagedChannel = normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL);
 
   const envRoot = process.env.ADE_PROJECT_ROOT;
+  // The first window opens the project of what this launch was asked for. A
+  // folder is done with that; a file, or a folder inside a project, still has
+  // to show there, once that window is up.
+  const isProjectFolderRequest = (filePath: string): boolean =>
+    !isExistingFile(filePath) && isLikelyRepoRoot(normalizeProjectPath(filePath));
+  const projectRootAround = (filePath: string): string | null => {
+    for (let folder = normalizeProjectPath(filePath); ; folder = path.dirname(folder)) {
+      if (isLikelyRepoRoot(folder)) return normalizeProjectPath(folder);
+      if (path.dirname(folder) === folder) return null;
+    }
+  };
   const pendingStartupProjectRoot =
-    pendingProjectOpenFiles
-      .map((filePath) => normalizeProjectPath(filePath))
-      .find((filePath) => isLikelyRepoRoot(filePath)) ?? null;
+    pendingProjectOpenFiles.map(projectRootAround).find((root) => root != null) ?? null;
   if (pendingStartupProjectRoot) {
     pendingProjectOpenFiles = pendingProjectOpenFiles.filter(
-      (filePath) => normalizeProjectPath(filePath) !== pendingStartupProjectRoot,
+      (filePath) => !(isProjectFolderRequest(filePath) && normalizeProjectPath(filePath) === pendingStartupProjectRoot),
     );
   }
   const startupProject = resolveStartupProject({
@@ -3355,6 +3372,8 @@ app.whenReady().then(async () => {
     windowKnownLocalProjectRoots.set(windowId, roots);
   };
   const windowPendingProjectRoots = new Map<number, Map<string, number>>();
+  /** The folder a window was opened for, until it binds or can't open: asked for again, it belongs to that window. */
+  const windowAwaitedProjectRoot = new Map<number, string>();
   const windowProjectBindings = new Map<number, RemoteOpenProjectBinding>();
   /**
    * The window session of the quick prompt pop-up, and of each popped-out chat
@@ -4268,6 +4287,7 @@ app.whenReady().then(async () => {
     const previousRemoteBinding =
       windowId != null ? (windowProjectBindings.get(windowId) ?? null) : null;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, normalizedRoot);
       windowProjectBindings.delete(windowId);
       if (normalizedRoot) {
@@ -11107,6 +11127,7 @@ app.whenReady().then(async () => {
         projectOpenLogger.info("project.open.refused_during_update", { selectedPath, repoRoot, durationMs: Date.now() - startedAt });
         throw error;
       }
+      if (windowId != null) windowAwaitedProjectRoot.delete(windowId);
       const failedRoot = repoRoot ?? normalizeProjectRoot(selectedPath);
       startupRecovery?.noteProjectOpenFailure({ projectRoot: failedRoot, label: path.basename(failedRoot), error });
       projectOpenLogger.error("project.open.failed", {
@@ -12485,6 +12506,7 @@ app.whenReady().then(async () => {
       windowProjectTabRoots.delete(win.id);
       windowKnownLocalProjectRoots.delete(win.id);
       windowPendingProjectRoots.delete(win.id);
+      windowAwaitedProjectRoot.delete(win.id);
       windowProjectBindings.delete(win.id);
       // The saved strip stays: closing the last window is how a person quits.
       windowRepositoryTabs.delete(win.id);
@@ -12607,6 +12629,7 @@ app.whenReady().then(async () => {
       onCreated: (createdWindow) => {
         attachWheelZoom(createdWindow);
         registerWindowSession(createdWindow, prewarmedLocalRoot, restoredRemoteBinding);
+        if (normalizedRequestedLocal && !prewarmedLocalRoot) windowAwaitedProjectRoot.set(createdWindow.id, normalizedRequestedLocal);
         if (args.localTabRoots && args.localTabRoots.length > 0) {
           const authorizedRoots = new Set<string>(prewarmedLocalRoot ? [prewarmedLocalRoot] : []);
           for (const root of args.localTabRoots) {
@@ -12661,13 +12684,16 @@ app.whenReady().then(async () => {
   // An update still replacing the background service refuses every open, and
   // nothing asks again for a folder, file or link that arrived meanwhile. It
   // waits until the update is done or the pool stops refusing; each restart
-  // attempt makes the pool refuse for longer. False when DAEX quits first.
+  // attempt makes the pool refuse for longer. An update of the service alone
+  // (another computer pressed "Update & restart") has no promise to wait for:
+  // it ends when the service answers. False when DAEX quits first.
   const untilUpdateLetsOpen = async (): Promise<boolean> => {
-    while (postUpdateTransactionDone && !shutdownRequested) {
+    while (!shutdownRequested) {
       const refusedForMs = localRuntimePool.updateWindowRemainingMs();
       if (refusedForMs <= 0) break;
+      if (!postUpdateTransactionDone && !(await localRuntimePool.refusesForUpdate())) break;
       // The refusal can end early (a brain update's status file): ask again.
-      await settledWithin(postUpdateTransactionDone, Math.min(refusedForMs, 2_000), undefined);
+      await settledWithin(postUpdateTransactionDone ?? new Promise<void>(() => {}), Math.min(refusedForMs, 2_000), undefined);
     }
     return !shutdownRequested;
   };
@@ -12676,10 +12702,10 @@ app.whenReady().then(async () => {
     targetProjectRoot: string,
     request: AppNavigationRequest,
   ): Promise<{ ok: true; windowId: number } | { ok: false; message: string }> => {
-    if (postUpdateTransactionDone && !(await untilUpdateLetsOpen())) {
+    const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
+    if (!projectContexts.has(normalizedRoot) && !(await untilUpdateLetsOpen())) {
       return { ok: false, message: `${BRAND.NAME} is quitting.` };
     }
-    const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
     const candidateWindows = adeWindows().filter(
       (win) => !win.isDestroyed(),
     );
@@ -12688,7 +12714,9 @@ app.whenReady().then(async () => {
       candidateWindows.map((win) => ({
         id: win.id,
         activeProjectRoot: windowProjectRoots.get(win.id) ?? null,
-        openProjectRoots: windowProjectTabRoots.get(win.id) ?? new Set<string>(),
+        openProjectRoots: windowAwaitedProjectRoot.get(win.id) === normalizedRoot
+          ? new Set([normalizedRoot])
+          : windowProjectTabRoots.get(win.id) ?? new Set<string>(),
       })),
     );
 
@@ -12971,38 +12999,31 @@ app.whenReady().then(async () => {
 
   const openProjectRootFromFileRequest = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
-    const existing = BrowserWindow.getAllWindows()
-      .find((win) => !win.isDestroyed() && windowProjectRoots.get(win.id) === normalizedRoot) ?? null;
-    if (existing) {
+    const showExisting = (): boolean => {
+      const existing = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed()
+        && (windowProjectRoots.get(win.id) === normalizedRoot || windowAwaitedProjectRoot.get(win.id) === normalizedRoot));
+      if (!existing) return false;
       if (existing.isMinimized()) existing.restore();
       existing.show();
       existing.focus();
-      return;
-    }
+      return true;
+    };
+    if (showExisting() || !(await untilUpdateLetsOpen()) || showExisting()) return;
     await openAdeWindow({ projectRoot: normalizedRoot });
   };
 
-  const repoRootSearchPathForOpenFileRequest = (filePath: string): string => {
-    try {
-      return fs.statSync(filePath).isFile() ? path.dirname(filePath) : filePath;
-    } catch {
-      return filePath;
-    }
-  };
-
   const openProjectFileRequest = async (filePath: string): Promise<void> => {
-    if (!(await untilUpdateLetsOpen())) return;
-    const projectRoot = normalizeProjectPath(filePath);
-    if (isLikelyRepoRoot(projectRoot)) {
-      await openProjectRootFromFileRequest(projectRoot);
+    if (isProjectFolderRequest(filePath)) {
+      await openProjectRootFromFileRequest(normalizeProjectPath(filePath));
       return;
     }
 
     try {
-      const repoRoot = normalizeProjectRoot(await resolveRepoRoot(repoRootSearchPathForOpenFileRequest(filePath)));
+      // A lane's folder counts as its project's.
+      const repoRoot = normalizeProjectPath(await resolveRepoRoot(isExistingFile(filePath) ? path.dirname(filePath) : filePath));
       if (isLikelyRepoRoot(repoRoot)) {
         await deliverAppNavigationToProject(repoRoot, {
-          target: { kind: "files-external", path: filePath },
+          target: { kind: "files-external", path: filePath, inProject: true },
           source: "desktop",
         });
         return;
@@ -13021,21 +13042,8 @@ app.whenReady().then(async () => {
   // Windows: wait for the DPAPI decrypt started at the top of `whenReady()`
   // (already overlapped with service setup) so the account read below finds the
   // key cached instead of falling back to a blocking synchronous PowerShell
-  // child. Open-file requests that arrive while this waits queue in
-  // `pendingProjectOpenFiles`, because `handleProjectOpenFile` is set after it.
+  // child.
   if (accountKeyPrewarm) await accountKeyPrewarm;
-  handleProjectOpenFile = (filePath) => {
-    void openProjectFileRequest(filePath).catch((error) => {
-      getActiveContext().logger.warn("project.open_file_request_failed", {
-        filePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  };
-
-  for (const filePath of pendingProjectOpenFiles.splice(0)) {
-    handleProjectOpenFile(filePath);
-  }
 
   const projectTabDrag = createProjectTabDragService({
     sanitizeBinding: sanitizeRendererProjectBinding,
@@ -14463,6 +14471,7 @@ app.whenReady().then(async () => {
         strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
       }
       if (strip) windowRestoreRepositoryTabs.set(initialWindow.id, strip);
+      windowAwaitedProjectRoot.set(initialWindow.id, normalizeProjectRoot(frontRoot));
     }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
@@ -14537,6 +14546,19 @@ app.whenReady().then(async () => {
   builtInBrowserService.attachToWindow(initialWindow);
   initialWindowNavigationReady = true;
   drainPendingAppNavigationRequests();
+  // Folders and files opened until now waited in `pendingProjectOpenFiles`: with
+  // no window up yet, each would have opened one beside the launch's own.
+  handleProjectOpenFile = (filePath) => {
+    void openProjectFileRequest(filePath).catch((error) => {
+      getActiveContext().logger.warn("project.open_file_request_failed", {
+        filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  for (const filePath of pendingProjectOpenFiles.splice(0)) {
+    handleProjectOpenFile(filePath);
+  }
   // Compile caches of earlier builds go once the first window is up. An explicit
   // ADE_COMPILE_CACHE_DIR or NODE_COMPILE_CACHE is the caller's directory, so it is left alone.
   if (!process.env.ADE_COMPILE_CACHE_DIR?.trim() && !process.env.NODE_COMPILE_CACHE?.trim()) {

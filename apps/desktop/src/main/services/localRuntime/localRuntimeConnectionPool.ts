@@ -101,6 +101,7 @@ import {
   LOCAL_RUNTIME_UPDATE_IN_PROGRESS_MESSAGE,
   isRemoteServiceConnectionDropped,
   isRemoteServiceMethodFailure,
+  isRuntimeUpdateInProgressError,
 } from "../../../shared/runtimeErrors";
 import type { RuntimeHealthSnapshot } from "../../../shared/types/storage";
 import { isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
@@ -3777,6 +3778,12 @@ export class LocalRuntimeConnectionPool {
     const now = Date.now();
     const brainUpdate = readInFlightBrainUpdate(resolveMachineAdeLayout().runtimeDir, now);
     return Math.max(0, this.updateWindowUntilMs - now, brainUpdate?.remainingMs ?? 0);
+  }
+
+  /** Whether an update makes connects fail right now. An ended one can leave its status file behind, so a connect that works says no. */
+  async refusesForUpdate(): Promise<boolean> {
+    if (this.updateWindowRemainingMs() <= 0) return false;
+    return await this.connect().then(() => false, (error: unknown) => isRuntimeUpdateInProgressError(error));
   }
 
   private isUpdateWindowActive(): boolean {

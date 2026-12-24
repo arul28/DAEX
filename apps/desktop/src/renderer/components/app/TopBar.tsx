@@ -1532,6 +1532,7 @@ export function TopBar({
     noTabInFront: !waitingFrontRoot && (showWelcome === true || isNewTabOpen === true),
     recordNameFor,
     ownTabKeys: ownTabKeysNow,
+    waitingFrontRoot,
   });
 
   /**
@@ -1661,7 +1662,11 @@ export function TopBar({
         // The tab that was in front comes back in front, unless the launch
         // already opened a project (a startup project, an update restore).
         const active = launchStrip?.active ?? null;
-        if (active && !session.binding && !session.project) {
+        if (strip?.waitingFrontRoot && !session.binding && !session.project) {
+          // Reloaded while an update kept it waiting: ask again, or Home would stay.
+          void useAppStore.getState().switchProjectToPath(strip.waitingFrontRoot, { skipWorktreeGate: true, showCachedView: true })
+            .catch(reportStripRestoreFailure);
+        } else if (active && !session.binding && !session.project) {
           const store = useAppStore.getState();
           if (!active.copy) {
             void store.openAdeCloudProject(adeCloudProjectForTabId(active.id, active.displayName)).catch(reportStripRestoreFailure);
@@ -3239,7 +3244,8 @@ export function TopBar({
                 else if (isMissing) projectTabState = "missing";
                 // While the Chats machine tab or a New Tab is in front, the
                 // bound project tab stays rendered but must not also read active.
-                else if (isCurrent && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
+                // A tab an update keeps waiting is the one in front too.
+                else if ((isCurrent || waitingFrontRoot === rp.rootPath) && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
                 const indicator = terminalAttention?.indicator;
                 const localTabPress = pressActivation(() => {
                   if (projectTabDrag.isDragClick()) return;
