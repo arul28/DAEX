@@ -176,7 +176,7 @@ export function cloudGithubAccessNotice(block: CloudGithubAccessBlock): AdeCloud
  */
 export function adeCloudAccountBlock(
   account: CloudAccountState | null,
-  options: { newLane: boolean; sizeId?: string | null; personMessage?: boolean; os?: CloudComputerOs | null },
+  options: { newLane: boolean; sizeId?: string | null; personMessage?: boolean; os?: CloudComputerOs | null; upstream?: boolean },
 ): AdeCloudTrayNotice | null {
   // One wording with `cloud.status` and the launch's early refusal.
   const block = cloudLaneStartBlock(account, options);

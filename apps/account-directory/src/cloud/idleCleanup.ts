@@ -24,6 +24,7 @@ import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   deleteComputer,
   groupByUser,
+  hydrateUpstreamCredits,
   isCompAccount,
   isOutOfHoursFor,
   isPendingId,
@@ -608,12 +609,18 @@ export async function runIdleCleanup(env: CloudEnv, provider: CloudProvider, now
       .bind(userIds).all<AccountRow>(),
     env.DB.prepare("select * from cloud_computers where deleted_at is null and user_id in (select value from json_each(?))").bind(userIds).all<ComputerRow>(),
   ]);
-  const ownedBy = groupByUser(owned.results ?? []);
+  const accountRows = accounts.results ?? [];
+  const ownedRows = owned.results ?? [];
+  await Promise.all([
+    hydrateUpstreamCredits(env, accountRows),
+    withBotLinks(env, ownedRows),
+  ]);
+  const ownedBy = groupByUser(ownedRows);
   // A server move waiting on its old computer (`timing: "idle"`) hasn't made the new one yet, so no row says `moving_from`.
   const inJobs = await computersInJobs(env);
   let budget = SAVES_PER_TICK;
   const runs: Promise<void>[] = [];
-  for (const account of accounts.results ?? []) {
+  for (const account of accountRows) {
     try {
       const all = ownedBy.get(account.user_id) ?? [];
       const liveUsed = liveUsedMilli(account, all, now);
@@ -670,8 +677,13 @@ async function freshDue(env: CloudEnv, instanceId: string, now: number): Promise
     hasBookedWake(env, computer, now),
   ]);
   if (!account) return null;
-  if (inMoveOrUpdate(computer, movingSourcesOf(owned.results ?? []))) return null;
-  const state = idleStateOf(computer, account, liveUsedMilli(account, owned.results ?? [], now), now, scheduled);
+  const ownedRows = owned.results ?? [];
+  await Promise.all([
+    hydrateUpstreamCredits(env, [account]),
+    withBotLinks(env, ownedRows),
+  ]);
+  if (inMoveOrUpdate(computer, movingSourcesOf(ownedRows))) return null;
+  const state = idleStateOf(computer, account, liveUsedMilli(account, ownedRows, now), now, scheduled);
   if (!state?.saveDue) return null;
   return { computer, account, state };
 }

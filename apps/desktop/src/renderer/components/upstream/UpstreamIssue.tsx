@@ -19,7 +19,7 @@ import { upstreamIssueKey } from "../../../shared/upstreamRoutes";
 import { launchUpstreamTask } from "./launchUpstreamTask";
 import { defaultUpstreamMessage, editedUpstreamMessages } from "./upstreamMessages";
 import { ConnectGithubButton, GithubAccountMenu, useUpstreamGithub } from "./upstreamGithub";
-import { upstreamTakenText } from "./upstreamParts";
+import { UpstreamCreditsPill, upstreamTakenText } from "./upstreamParts";
 import { upstreamTaskRoute, useUpstreamTasks } from "./upstreamTaskState";
 import { useUpstreamLaunchSetup } from "./useUpstreamLaunchSetup";
 
@@ -138,7 +138,11 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   const [error, setError] = useState<string | null>(null);
   const standard = defaultUpstreamMessage(detail.issue);
   const text = message ?? standard;
-  const notice = taken ? null : adeCloudAccountBlock(cloud.account, { newLane: true, personMessage: true, sizeId: cloud.tierId, os: cloud.os });
+  const upstreamCredits = cloud.account?.upstream?.credits ?? null;
+  const notice = taken ? null : adeCloudAccountBlock(cloud.account, { newLane: true, personMessage: true, sizeId: cloud.tierId, os: cloud.os, upstream: true });
+  const totalHoursLeftMilli = cloud.hoursLeftMilli != null
+    ? cloud.hoursLeftMilli + (upstreamCredits?.leftMilli ?? 0)
+    : null;
   // What stops the launch, in the person's words. The account's own reasons show in the tray.
   const blocked = taken ? `${upstreamTakenText(taken)}.` : cloud.doBlock ?? null;
   const problem: BannerModel | null = error ? { id: "upstream-launch", tone: "error", title: `Couldn't start ${name}`, detail: error }
@@ -201,13 +205,14 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
         tierId={cloud.tierId}
         onChoose={cloud.chooseTier}
         disabled={launching}
-        hoursLeftMilli={cloud.hoursLeftMilli}
+        hoursLeftMilli={totalHoursLeftMilli}
         words={cloud.words}
         priced={cloud.priced}
         macOffer={cloud.macOffer}
         os={cloud.os}
         onChooseOs={cloud.chooseOs}
       />
+      <UpstreamCreditsPill variant="dock" />
       {github.needed ? (
         <p className="up-dock-github" role="status">
           {github.waiting ? "Finish in your browser. This page goes on by itself."

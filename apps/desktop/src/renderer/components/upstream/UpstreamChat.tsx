@@ -1,6 +1,6 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { CircleNotch } from "@phosphor-icons/react";
+import { CaretRight, CircleNotch } from "@phosphor-icons/react";
 import type { CloudUpstreamHome, CloudUpstreamTask } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
@@ -30,7 +30,7 @@ import { ConnectGithubButton, useUpstreamGithub } from "./upstreamGithub";
 import { UPSTREAM_OTTER, UpstreamBack } from "./upstreamParts";
 import { upstreamBinding, useUpstreamStore } from "./upstreamStore";
 import { UpstreamTaskCard } from "./UpstreamTaskCard";
-import { isUpstreamTaskOpen, upstreamTaskRoute, useReadWhenTasksMove, useUpstreamTasks, type UpstreamTaskView } from "./upstreamTaskState";
+import { isUpstreamTaskOpen, upstreamTaskRoute, upstreamTaskWaitsForMerge, useReadWhenTasksMove, useUpstreamTasks, type UpstreamTaskView } from "./upstreamTaskState";
 
 /** A chat nothing lists by then is not on its way: its computer is gone, or can't be read. */
 const CHAT_WAIT_MS = 20_000;
@@ -179,7 +179,8 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
   const tasks = useUpstreamTasks(home?.tasks ?? NO_TASKS);
   useReadWhenTasksMove(tasks, onTasksMoved);
   const projects = useMemo(() => new Map((home?.projects ?? []).map((project) => [project.repo, project])), [home]);
-  const open = tasks.filter((view) => isUpstreamTaskOpen(view.state));
+  const waiting = tasks.filter((view) => upstreamTaskWaitsForMerge(view.state));
+  const open = tasks.filter((view) => isUpstreamTaskOpen(view.state) && !upstreamTaskWaitsForMerge(view.state));
   const finished = tasks.filter((view) => !isUpstreamTaskOpen(view.state));
   const shown = tasks.find((view) => view.task.laneId === laneId) ?? null;
   const chatItemId = shown?.chat?.id ?? null;
@@ -208,8 +209,8 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
       </div>
       <div className="up-chat-tasks" role="list">
         {open.map(card)}
-        {finished.length ? <p className="up-chat-shelf">Finished</p> : null}
-        {finished.map(card)}
+        <Shelf name="Waiting for merge" tasks={waiting} laneId={laneId}>{card}</Shelf>
+        <Shelf name="Finished" tasks={finished} laneId={laneId}>{card}</Shelf>
       </div>
       <div className="up-chat-valley">
         <img src={UPSTREAM_SCENE.copies?.[0]?.src ?? UPSTREAM_SCENE.src} alt="" draggable={false} decoding="async" />
@@ -219,6 +220,31 @@ const TaskList = memo(function TaskList({ home, laneId, onTasksMoved }: {
     </nav>
   );
 });
+
+/** The shelves the person opened, for as long as the window lives. */
+const openShelves = new Set<string>();
+
+/** Tasks that ask nothing of the person, folded as Work folds its settled chats. The one whose chat is in front stays out. */
+function Shelf({ name, tasks, laneId, children }: { name: string; tasks: UpstreamTaskView[]; laneId: string; children: (view: UpstreamTaskView) => ReactNode }) {
+  const [open, setOpen] = useState(() => openShelves.has(name));
+  if (!tasks.length) return null;
+  const toggle = () => {
+    if (open) openShelves.delete(name);
+    else openShelves.add(name);
+    setOpen(!open);
+  };
+  return (
+    <>
+      <button type="button" className="up-chat-shelf" aria-expanded={open} onClick={toggle}>
+        <CaretRight size={10} weight="bold" className="up-chat-shelf-caret" aria-hidden />
+        <span className="up-chat-shelf-name">{name}</span>
+        <span className="up-chat-shelf-rule" aria-hidden />
+        <span className="up-chat-shelf-count kit-num">{tasks.length}</span>
+      </button>
+      {(open ? tasks : tasks.filter((view) => view.task.laneId === laneId)).map(children)}
+    </>
+  );
+}
 
 /** No list names the chat yet. After a while, or at once when the chat was deleted, it says so, with the ways that still work. */
 function ChatOnItsWay({ target, task }: { target: UpstreamChatRef; task: CloudUpstreamTask | null }) {
