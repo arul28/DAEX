@@ -843,6 +843,7 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
     turnId: payload.turnId
   )
   model.toolHold = WorkToolHoldFacts(payload.toolHold)
+  if variant == WorkDevicePickFacts.variant { model.devicePick = WorkDevicePickFacts(payload.devicePick) }
   if variant == WorkApplePhoneLink.variant, let link = payload.phoneLink {
     model.phoneLink = WorkApplePhoneLink(
       kind: link.kind,

@@ -45,7 +45,7 @@ import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../acco
 import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
-import { routeCloudLimits } from "./limits";
+import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
 import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
@@ -3689,7 +3689,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) return routeAccountSignIns(request, path, env, now);
   // Account data and integrations with no computer; no provider needed.
-  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudLimits(request, env);
+  if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);
   if (path === CLOUD_EDGE_PATHS.accountSecrets) return routeAccountSecrets(request, url, env, caller.userId);
   if (path === CLOUD_EDGE_PATHS.cto) return routeCtoCopy(request, url, env, caller.userId);
   // DAEX Scouts: a bot's memory copy and the shared shelf, from the account vault with the caller's bearer; nothing wakes.

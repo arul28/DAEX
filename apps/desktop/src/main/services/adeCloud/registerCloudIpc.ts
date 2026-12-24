@@ -5,10 +5,11 @@ import path from "node:path";
 import { app, BrowserWindow, ipcMain, Notification, powerMonitor } from "electron";
 import {
   type CloudAccountState,
-  type CloudAgentLimits,
+  type CloudAlwaysAllow,
   type CloudComputerStatus,
   isCloudInstanceId,
   isPaidPlanId,
+  parseCloudAlwaysAllowRulesStrict,
   cloudMachineState,
   type CloudMachineActionArgs,
   type CloudMachineActionKind,
@@ -73,9 +74,8 @@ import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
+import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
 import {
-  CLOUD_AGENT_LIMITS_VAULT_KEY,
-  createCloudAgentLimitsStore,
   cloudInstanceForMachine,
   wakeCloudMachineForUse,
 } from "./cloudSleep";
@@ -581,8 +581,8 @@ export function registerCloudIpc(args: {
     logger,
   };
 
-  const agentLimits = createCloudAgentLimitsStore({
-    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_AGENT_LIMITS_VAULT_KEY) : null),
+  const alwaysAllow = createCloudAlwaysAllowStore({
+    vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
     machineStore: getMachineStore,
     accountApi: () => (credentials.signedIn() && directoryBaseUrl() ? accountApi() : null),
     logger,
@@ -783,28 +783,27 @@ export function registerCloudIpc(args: {
     return result;
   });
 
-  // Agent limits are the account's (`GET/PUT /cloud/limits`), so every
-  // computer and ADE Cloud read the same ones with no computer awake. This
-  // computer's vault copy stays: an older server (404) or no network reads it,
-  // and every write also goes there. Account level: no pin.
-  ipcMain.handle(IPC.cloudGetAgentLimits, async (event): Promise<CloudAgentLimits | null> => {
+  // The always-allow rules are the account's (`GET/PUT /cloud/limits`), so
+  // every computer and ADE Cloud read the same ones with no computer awake.
+  // This computer keeps a copy for when the account can't answer. Account
+  // level: no pin. The channel names date from when agent limits sat beside them.
+  ipcMain.handle(IPC.cloudGetAgentLimits, async (event): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudGetAgentLimits)) return null;
-    return await agentLimits.read();
+    return await alwaysAllow.read();
   });
 
-  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAgentLimits> }): Promise<CloudAgentLimits | null> => {
+  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSetAgentLimits)) return null;
-    const changes = { ...(arg?.limits ?? {}) };
-    const onServer = await agentLimits.save(changes).catch((error: unknown) => {
+    const rules = parseCloudAlwaysAllowRulesStrict(arg?.limits?.alwaysAllow);
+    if (!rules) throw new Error(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
+    const answer = await alwaysAllow.update(() => rules).catch((error: unknown) => {
       // IPC keeps only the message: a refusal carries a code, so the card shows it with no Report.
       if (error instanceof AdeExpectedError && error.adeExpected === "user") {
         throw new AdeExpectedError(encodeCodedErrorMessage("limits_refused", error.message), "user");
       }
       throw error;
     });
-    // Signed out or an older server: this computer's copy and the account vault item, as before.
-    const answer = onServer ?? await agentLimits.write({ ...(await agentLimits.read()), ...changes });
-    logger.info("cloud.agent_limits_set", { unattendedSpend: answer.unattendedSpend, machinesPerDay: answer.machinesPerDay, onServer: Boolean(onServer) });
+    logger.info("cloud.always_allow_set", { rules: answer.alwaysAllow.length });
     sendToAllWindows(IPC.cloudStatusChanged);
     return answer;
   });

@@ -3,7 +3,7 @@ import UIKit
 
 // The ADE Cloud page's cards (`CloudDashboardScreen`), top to bottom: the
 // hero (your plan) with the ads switch and the notices, lanes and computers,
-// sizes and prices, invite friends, sign-ins and what agents may do. No other
+// sizes and prices, invite friends, sign-ins and the always-allowed list. No other
 // plan is shown: one can't be bought or changed here (App Store 3.1.1). A wide
 // page puts the money (credits, invites) left and the computers right. The
 // switches are `CloudAdsCards.swift`, the sign-ins card
@@ -63,7 +63,7 @@ struct CloudDashboardScreen: View {
     }
   }
 
-  /// The rest that is about the computers: sign-ins, what agents may do, the testers' iPhone pick.
+  /// The rest that is about the computers: sign-ins, what agents may always start, the testers' iPhone pick.
   @ViewBuilder private var machinesRest: some View {
     if store.isDirect {
       // No computer answers for the account: show GitHub and the account's ADE Cloud provider sign-ins directly.
@@ -147,8 +147,8 @@ struct CloudDashboardScreen: View {
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
-    guard let target = store.syncService.settingsRequestedAnchor, target == "cloud-sign-ins" else { return }
-    // Keep the scroll request until the sign-ins card actually renders (not while
+    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
+    // Keep the scroll request until its card actually renders (not while
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }
     if case .failed = store.phase { return }
@@ -1478,7 +1478,6 @@ struct CloudAccountCode: View {
 
 struct CloudReadingRow: View {
   let title: String
-  var showsChevron = false
 
   var body: some View {
     HStack(spacing: 9) {
@@ -1488,7 +1487,6 @@ struct CloudReadingRow: View {
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
-      if showsChevron { ADESettingsChevron() }
     }
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 10)
@@ -1497,27 +1495,22 @@ struct CloudReadingRow: View {
   }
 }
 
+/// What agents may start without asking, listed in place: no page behind it.
 struct CloudAgentsCard: View {
   @ObservedObject var store: CloudPaneStore
 
   var body: some View {
-    ADEKitCard(title: "What agents may do", symbol: "shield.lefthalf.filled", flush: true) {
-      NavigationLink {
-        CloudLimitsScreen(store: store)
-      } label: {
-        if let limits = store.limits {
-          ADESettingsRow(
-            title: cloudLimitsPresetName(limits),
-            hint: cloudLimitsSummary(limits, words: CloudBalanceWords(store.account))
-          ) { ADESettingsChevron() }
-        } else if let error = store.limitsError {
-          ADESettingsRow(title: "Agent limits", hint: error) { ADESettingsChevron() }
-        } else {
-          CloudReadingRow(title: "Reading agent limits…", showsChevron: true)
-        }
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
+    let count = store.alwaysAllow?.count ?? 0
+    ADEKitCard(
+      title: "Always allowed",
+      symbol: "shield.lefthalf.filled",
+      count: count > 0 ? "\(count)" : nil,
+      hint: count > 0 ? "These start without asking you." : nil,
+      flush: true
+    ) {
+      CloudAlwaysAllowedRows(store: store, folds: true)
     }
+    .id(CloudAlwaysAllowedRows.anchor)
   }
 }
 

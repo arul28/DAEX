@@ -322,6 +322,10 @@ func workAdeCardModel(
   if variant == WorkApplePhoneLink.variant {
     model.phoneLink = WorkApplePhoneLink(eventDict["phoneLink"] as? [String: Any])
   }
+  if variant == WorkDevicePickFacts.variant, let raw = eventDict["devicePick"] as? [String: Any],
+     let data = try? JSONSerialization.data(withJSONObject: raw) {
+    model.devicePick = WorkDevicePickFacts(try? JSONDecoder().decode(AgentChatAdeCardDevicePick.self, from: data))
+  }
   return model
 }
 

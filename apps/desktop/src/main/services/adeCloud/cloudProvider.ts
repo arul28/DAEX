@@ -184,7 +184,7 @@ export type CloudProvider = {
    * `origin: "auto"`: the computer's own grow or move, not a person's. With
    * `launchId` it is that server launch's setup moving its own computer up a
    * size (`CLOUD_AUTO_SIZE`); the server refuses it with 409 `size_kept` when
-   * the launch's size was picked, the agent limits keep it, or it moved once.
+   * the launch's size was picked, or it moved once.
    * `origin: "mcp"`: an outside agent asked, refused on the free plan
    * (`outside_agent_free_plan`).
    */

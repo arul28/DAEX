@@ -477,7 +477,7 @@ const REQUESTS_PER_MINUTE = {
    * never a real save.
    */
   uploads: 1_200,
-  /** Agent limits, event-wake topics, the account lane index and model favorites changes. */
+  /** Always-allow rules, event-wake topics, the account lane index and model favorites changes. */
   settings: 120,
   /** The spend cap (`spendCap/`): a machine's turn reports (one per finished pay-per-use turn, batched) and totals reads. */
   spend: 120,

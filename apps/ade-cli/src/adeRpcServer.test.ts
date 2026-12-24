@@ -480,6 +480,10 @@ function createRuntime() {
       addComment: vi.fn(async ({ body }: { body: string }) => ({ id: "comment-new", body })),
     },
     agentChatService: {
+      // Nobody picked where device work runs.
+      setDevicePickHost: vi.fn(),
+      getSessionOrchestrationParentId: vi.fn(() => null),
+      getChatDevicePick: vi.fn(() => null),
       // null: no balanced account is picked, so the CLI runs on the machine's own login.
       pickNewCliSessionAccount: vi.fn(() => null),
       listSessions: vi.fn(async () => [

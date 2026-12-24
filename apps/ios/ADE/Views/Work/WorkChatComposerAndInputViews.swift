@@ -1351,16 +1351,18 @@ struct WorkStructuredQuestionCard: View {
   /// sits *inside* the transcript, so `workInlinePendingInputMaxHeight` budgets
   /// it from the viewport with no such feedback path.
   var maxCardHeight: CGFloat = 0
-  /// Optional override for opening "What agents may do" (used by previews);
-  /// defaults to presenting `CloudLimitsSheet` backed by `SyncService.shared`.
-  var onOpenCloudLimits: (() -> Void)? = nil
+  /// Optional override for opening the always-allowed list (used by previews);
+  /// defaults to presenting `CloudAlwaysAllowedSheet` backed by `SyncService.shared`.
+  var onOpenAlwaysAllowed: (() -> Void)? = nil
   /// The chat's last error, for the Apple plan card's expired-options state.
   var answerError: String? = nil
   /// The Apple plan card's Refresh options: closes the card, then asks the
   /// chat for that card's fresh choices.
   var onRefreshApplePlan: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
+  /// Closes a "where should it run" card with no answer, which is not a No.
+  var onCloseApplePlan: (@MainActor () async -> Bool)? = nil
 
-  @State private var showingCloudLimits = false
+  @State private var showingAlwaysAllowed = false
 
   /// In a scout's chat the card is the scout's: its face and its name.
   @Environment(\.ctoBotAvatar) private var scoutAvatar
@@ -1448,11 +1450,11 @@ struct WorkStructuredQuestionCard: View {
     return words + tabs + Self.cardFixedInsets + WorkPromptCard.sceneHeight <= budget
   }
 
-  private func openCloudLimits() {
-    if let onOpenCloudLimits {
-      onOpenCloudLimits()
+  private func openAlwaysAllowed() {
+    if let onOpenAlwaysAllowed {
+      onOpenAlwaysAllowed()
     } else {
-      showingCloudLimits = true
+      showingAlwaysAllowed = true
     }
   }
 
@@ -1472,7 +1474,7 @@ struct WorkStructuredQuestionCard: View {
           onDecline: {
             _ = await onDecline()
           },
-          onOpenLimits: openCloudLimits,
+          onOpenAlwaysAllowed: openAlwaysAllowed,
           maxCardHeight: maxCardHeight
         )
       } else if let planCard = question.applePlanCard {
@@ -1482,6 +1484,7 @@ struct WorkStructuredQuestionCard: View {
           maxCardHeight: maxCardHeight,
           onAnswer: { answers in await onSubmitAll(answers, nil) },
           onDecline: { await onDecline() },
+          onClose: onCloseApplePlan,
           answerError: answerError,
           onRefresh: onRefreshApplePlan,
           requestId: question.id,
@@ -1493,8 +1496,8 @@ struct WorkStructuredQuestionCard: View {
         standardQuestionBody
       }
     }
-    .sheet(isPresented: $showingCloudLimits) {
-      CloudLimitsSheet(syncService: SyncService.shared ?? SyncService())
+    .sheet(isPresented: $showingAlwaysAllowed) {
+      CloudAlwaysAllowedSheet(syncService: SyncService.shared ?? SyncService())
     }
   }
 
@@ -1537,12 +1540,12 @@ struct WorkStructuredQuestionCard: View {
       if question.isCloudApproval {
         Button {
           ADEHaptics.light()
-          openCloudLimits()
+          openAlwaysAllowed()
         } label: {
           HStack(spacing: 4) {
             Image(systemName: "gearshape")
               .font(.caption2)
-            Text("What agents may do")
+            Text("Always allowed")
               .font(.caption.weight(.medium))
           }
           .foregroundStyle(ADEColor.textSecondary)
@@ -2607,7 +2610,7 @@ struct WorkPermissionCard: View {
 ///
 /// The three always-allow choices sit inside a native SwiftUI `Menu` (which
 /// repositions around iPhone Duo's fold and reserved regions), beside a link
-/// that opens `CloudLimitsScreen` ("What agents may do").
+/// that opens the always-allowed list in a small sheet (`CloudAlwaysAllowedSheet`).
 struct WorkCloudLaneApprovalCard: View {
   let card: WorkCloudLaneApprovalCardModel
   let askerLine: String
@@ -2615,7 +2618,7 @@ struct WorkCloudLaneApprovalCard: View {
   let busy: Bool
   let onPick: @MainActor (String) async -> Void
   let onDecline: @MainActor () async -> Void
-  let onOpenLimits: () -> Void
+  let onOpenAlwaysAllowed: () -> Void
   /// The room the card has, as on `WorkStructuredQuestionCard`. 0 until measured.
   var maxCardHeight: CGFloat = 0
 
@@ -2775,9 +2778,9 @@ struct WorkCloudLaneApprovalCard: View {
             Section {
               Button {
                 ADEHaptics.light()
-                onOpenLimits()
+                onOpenAlwaysAllowed()
               } label: {
-                Label("What agents may do", systemImage: "gearshape")
+                Label("Always allowed", systemImage: "gearshape")
               }
             }
           } label: {
@@ -2799,10 +2802,10 @@ struct WorkCloudLaneApprovalCard: View {
 
         Button {
           ADEHaptics.light()
-          onOpenLimits()
+          onOpenAlwaysAllowed()
         } label: {
           HStack(spacing: 3) {
-            Text("What agents may do")
+            Text("Always allowed")
               .font(.caption)
             Image(systemName: "chevron.right")
               .font(.caption2.weight(.semibold))

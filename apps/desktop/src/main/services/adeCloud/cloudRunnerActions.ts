@@ -9,7 +9,7 @@
  * borrow or stop another chat's runner.
  *
  * Every spend (create or wake) and permanent delete goes through the same
- * `approve()` gate, account limits, and saved always-allow rules as
+ * `approve()` gate and saved always-allow rules as
  * `lane_launch`, `wake`, and `delete`.
  */
 
@@ -40,12 +40,14 @@ import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTiers, isCloudTierI
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { BRAND } from "../../../shared/brand";
+import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, isDevicePickKind } from "../../../shared/devicePicks";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
-import type { CloudApproval } from "./cloudAgentActions";
+import type { CloudApproval, CloudDeviceWork } from "./cloudAgentActions";
 import { readApproval, record, text } from "./cloudActionArgs";
 import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
+import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
 
 const LINUX_READY_TIMEOUT_MS = 3 * 60_000;
 // Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (30 min: 5m approval + 6m startLaunch POST + 12m Mac launch poll + 6m connect + 1m headroom);
@@ -84,7 +86,6 @@ export type CloudRunnerApproveFn = (
     confirmDetail?: string;
     madeByThisChat?: boolean;
     newMachine?: boolean;
-    shape?: CloudShapeId | null;
     personPlace?: string;
     usesHours?: false;
     macStart?: boolean;
@@ -96,11 +97,10 @@ export type CloudRunnerApproveFn = (
       macOffered?: boolean;
     };
     launchId?: string | null;
+    deviceWork?: CloudDeviceWork | null;
+    running?: boolean;
   },
 ) => Promise<{
-  counted: () => void;
-  release: () => void;
-  unattended: boolean;
   maker: CloudAgentMaker | null;
   choice: "confirm" | "alternative";
 }>;
@@ -172,6 +172,22 @@ function summarizeRunner(box: CloudMachine, all: CloudMachinesResult): CloudRunn
     state: box.state,
     status: box.status,
     projectOrigin: box.runnerProjectOrigin ?? null,
+  };
+}
+
+/**
+ * The kind of device work the runner is for, when the command said it. A
+ * Linux size above the one Android's card names costs more than the person
+ * agreed to there, so it asks on its own card.
+ */
+function deviceWorkOf(args: Record<string, unknown>, os: CloudComputerOs, size: CloudTierId | null): CloudDeviceWork | null {
+  const kind = text(args, "deviceKind");
+  if (!isDevicePickKind(kind) || (kind === "android") !== (os === "linux")) return null;
+  return {
+    kind,
+    place: os === "mac" ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX,
+    why: text(args, "why"),
+    ...(os === "linux" && size && TIER_RANK[size] > TIER_RANK[ANDROID_CLOUD_SIZE] ? { asksItself: true } : {}),
   };
 }
 
@@ -272,6 +288,24 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
       if (existing.box.state === "running" && existing.box.machineKey) {
         await assertNotPlanMode(approval, `Use ${existing.summary.name} runner`);
+        const deviceWork = deviceWorkOf(args, os, existing.summary.size);
+        if (deviceWork) {
+          // Started for something else: where this kind of work runs is still the person's pick.
+          await deps.approve(approval, {
+            action: "spend",
+            title: `Use this chat's ${existing.summary.name} runner`,
+            question: `Use this chat's ${existing.summary.name} runner?`,
+            body: `${BRAND.NAME} uses the ${existing.summary.name} runner this chat already runs.`,
+            confirm: "Use it",
+            running: true,
+            deviceWork,
+            laneStart: {
+              os,
+              projectOrigin: normalizeOrigin(text(args, "projectOrigin") ?? existing.summary.projectOrigin ?? deps.projectOriginUrl?.() ?? null),
+              specsLine: "",
+            },
+          });
+        }
         return { ...existing.summary, created: false, woke: false };
       }
 
@@ -311,9 +345,10 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
           ? `${BRAND.NAME} wakes this chat's ${CLOUD_MAC_NAME} runner. It uses ${macRate} while it runs.`
           : `${BRAND.NAME} wakes this chat's ${BRAND.CLOUD_NAME} runner (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`,
         confirm: isMac ? "Wake the Mac" : "Wake it",
-        ...(isMac ? { macStart: true } : { shape: box.shapeId ?? null }),
+        ...(isMac ? { macStart: true } : {}),
         ...(free ? { usesHours: false as const } : {}),
         personPlace: RUNNER_PERSON_PLACE,
+        deviceWork: deviceWorkOf(args, os, existing.summary.size),
         laneStart: {
           os: isMac ? "mac" : "linux",
           projectOrigin,
@@ -367,6 +402,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         macStart: true,
         launchId,
         personPlace: RUNNER_PERSON_PLACE,
+        deviceWork: deviceWorkOf(args, os, null),
         laneStart: {
           os: "mac",
           projectOrigin,
@@ -392,9 +428,9 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         body: `${BRAND.NAME} starts a private ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this chat to run tools on while the agent stays local.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`,
         confirm: "Start it",
         newMachine: true,
-        shape: shape?.id ?? null,
         launchId,
         personPlace: RUNNER_PERSON_PLACE,
+        deviceWork: deviceWorkOf(args, os, effectiveSize ?? null),
         laneStart: {
           os: "linux",
           projectOrigin,
@@ -407,85 +443,80 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     }
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));
-    try {
-      const payload: CloudRunnerLaunchRequest = {
-        launchId,
-        kind: "runner",
-        chatSessionId,
-        os,
-        ...(effectiveSize ? { sizeId: effectiveSize } : {}),
-        ...(projectOrigin ? { projectOrigin } : {}),
-        name,
-        madeBy: yes.maker
-          ? { kind: "agent", agent: yes.maker, chatSessionId: approval.by === "agent" ? approval.chatSessionId : null }
-          : { kind: "person" },
-      };
-      logger.info?.("cloud.runner_launch_start", { launchId, chatSessionId, os, sizeId: effectiveSize ?? null, hasOrigin: Boolean(projectOrigin) });
-      let recordNow: CloudLaunchRecord = await api.startLaunch(payload);
-      const deadline = now() + (os === "mac" ? MAC_READY_TIMEOUT_MS : LINUX_READY_TIMEOUT_MS);
+    const payload: CloudRunnerLaunchRequest = {
+      launchId,
+      kind: "runner",
+      chatSessionId,
+      os,
+      ...(effectiveSize ? { sizeId: effectiveSize } : {}),
+      ...(projectOrigin ? { projectOrigin } : {}),
+      name,
+      madeBy: yes.maker
+        ? { kind: "agent", agent: yes.maker, chatSessionId: approval.by === "agent" ? approval.chatSessionId : null }
+        : { kind: "person" },
+    };
+    logger.info?.("cloud.runner_launch_start", { launchId, chatSessionId, os, sizeId: effectiveSize ?? null, hasOrigin: Boolean(projectOrigin) });
+    let recordNow: CloudLaunchRecord = await api.startLaunch(payload);
+    const deadline = now() + (os === "mac" ? MAC_READY_TIMEOUT_MS : LINUX_READY_TIMEOUT_MS);
 
-      while (recordNow.state !== "done") {
-        if (recordNow.state === "failed" || recordNow.state === "cancelled") {
-          throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
-        }
-        if (recordNow.state === "needs_approval" && recordNow.approval?.url) {
-          throw new AdeExpectedError(
-            `${BRAND.CLOUD_NAME} needs approval to finish starting this runner: open ${recordNow.approval.url} (code ${recordNow.approval.userCode}).`,
-            "user",
-          );
-        }
-        if (now() >= deadline) {
-          if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function") {
-            let cancelled = false;
-            let keptComputerId: string | null = null;
-            try {
-              const cancelResult = await api.cancelLaunch(recordNow.launchId);
-              cancelled = true;
-              keptComputerId = cancelResult?.keptComputerId ?? null;
-            } catch (error: unknown) {
-              logger.warn?.("cloud.runner_launch_timeout_cancel_failed", {
-                launchId: recordNow.launchId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-            const note = keptComputerId
-              ? `cancelled the launch, but kept computer ${keptComputerId} because it was already in use — stop or delete it in Settings › ${BRAND.CLOUD_NAME}`
-              : cancelled
-                ? "cancelled the unfinished launch so it won't bill"
-                : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
-            throw new AdeExpectedError(
-              os === "mac"
-                ? `Timed out waiting for a free ${CLOUD_MAC_NAME} runner (${note}). Try again in a moment.`
-                : `Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting (${note}). Try again in a moment.`,
-              "user",
-            );
-          }
-          throw new Error(`Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting. ${WOKEN_MACHINE_STILL_STARTING}`);
-        }
-        await sleep(POLL_MS);
-        recordNow = await api.launchStatus(recordNow.launchId);
+    while (recordNow.state !== "done") {
+      if (recordNow.state === "failed" || recordNow.state === "cancelled") {
+        throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
       }
-      if (!recordNow.instanceId) {
-        throw new Error(`${BRAND.CLOUD_NAME} runner finished without an instance id.`);
-      }
-      const created = !existedBefore.has(recordNow.instanceId) && recordNow.launchId === launchId;
-      if (created) yes.counted();
-      const ready = await waitForMachineKey(
-        recordNow.instanceId,
-        Math.max(deadline, now() + wokenMachineConnectWaitMs(os === "mac")),
-      );
-      const summary = summarizeRunner(ready.box, ready.all);
-      if (os === "linux" && requestedSize && summary.size && TIER_RANK[summary.size] < TIER_RANK[requestedSize]) {
+      if (recordNow.state === "needs_approval" && recordNow.approval?.url) {
         throw new AdeExpectedError(
-          `This chat already has a ${summary.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
+          `${BRAND.CLOUD_NAME} needs approval to finish starting this runner: open ${recordNow.approval.url} (code ${recordNow.approval.userCode}).`,
           "user",
         );
       }
-      logger.info?.("cloud.runner_launch_ready", { launchId: recordNow.launchId, instanceId: ready.box.instanceId, machineKey: ready.box.machineKey, created });
-      return { ...summary, created, woke: false };
-    } finally {
-      yes.release();
+      if (now() >= deadline) {
+        if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function") {
+          let cancelled = false;
+          let keptComputerId: string | null = null;
+          try {
+            const cancelResult = await api.cancelLaunch(recordNow.launchId);
+            cancelled = true;
+            keptComputerId = cancelResult?.keptComputerId ?? null;
+          } catch (error: unknown) {
+            logger.warn?.("cloud.runner_launch_timeout_cancel_failed", {
+              launchId: recordNow.launchId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          const note = keptComputerId
+            ? `cancelled the launch, but kept computer ${keptComputerId} because it was already in use — stop or delete it in Settings › ${BRAND.CLOUD_NAME}`
+            : cancelled
+              ? "cancelled the unfinished launch so it won't bill"
+              : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
+          throw new AdeExpectedError(
+            os === "mac"
+              ? `Timed out waiting for a free ${CLOUD_MAC_NAME} runner (${note}). Try again in a moment.`
+              : `Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting (${note}). Try again in a moment.`,
+            "user",
+          );
+        }
+        throw new Error(`Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting. ${WOKEN_MACHINE_STILL_STARTING}`);
+      }
+      await sleep(POLL_MS);
+      recordNow = await api.launchStatus(recordNow.launchId);
     }
+    if (!recordNow.instanceId) {
+      throw new Error(`${BRAND.CLOUD_NAME} runner finished without an instance id.`);
+    }
+    const created = !existedBefore.has(recordNow.instanceId) && recordNow.launchId === launchId;
+    const ready = await waitForMachineKey(
+      recordNow.instanceId,
+      Math.max(deadline, now() + wokenMachineConnectWaitMs(os === "mac")),
+    );
+    const summary = summarizeRunner(ready.box, ready.all);
+    if (os === "linux" && requestedSize && summary.size && TIER_RANK[summary.size] < TIER_RANK[requestedSize]) {
+      throw new AdeExpectedError(
+        `This chat already has a ${summary.size} ${BRAND.CLOUD_NAME} runner, which is smaller than ${requestedSize}. Resize it in the chat header or delete it (\`${BRAND.CLI} cloud runner delete\`) before starting a ${requestedSize} runner.`,
+        "user",
+      );
+    }
+    logger.info?.("cloud.runner_launch_ready", { launchId: recordNow.launchId, instanceId: ready.box.instanceId, machineKey: ready.box.machineKey, created });
+    return { ...summary, created, woke: false };
   };
 
   const actions = {

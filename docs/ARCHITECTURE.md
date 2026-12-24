@@ -163,7 +163,7 @@ OAuth app still needs a computer. See
 **Account sync.** The vault and account settings reach every machine, DAEX
 Cloud included: one API key store (`provider_api_key`), Passwords and secrets,
 provider sign-ins and DAEX proxy logins as access-only copies, launch defaults
-and quick slots, and DAEX Cloud agent limits (`/cloud/limits`). A browser never
+and quick slots, and DAEX Cloud always-allow rules (`/cloud/limits`). A browser never
 reads a secret value: the push relay answers a request with an `Origin` header
 only on `BROWSER_ACCOUNT_ROUTES` (`apps/push-relay/src/relay.ts`), and none of
 them returns a secret. Personal chats stay on their machine.

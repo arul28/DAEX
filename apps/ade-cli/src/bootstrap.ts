@@ -118,7 +118,6 @@ import { createLaneTemplateService } from "../../desktop/src/main/services/lanes
 import { createCachedProjectOriginReader, createProjectNewLaneSettings } from "../../desktop/src/main/services/lanes/newLaneSettingsStore";
 import { createAutomationRuleAccountStore } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { createAutomationCloudRegistrar, type AutomationCloudRegistrar } from "../../desktop/src/main/services/automations/automationCloudRegistrar";
-import { CLOUD_AGENT_LIMITS_VAULT_KEY } from "../../desktop/src/main/services/adeCloud/cloudSleep";
 import { resolveWebhookRelayBaseUrl } from "../../desktop/src/main/services/automations/customWebhookService";
 import { ACCOUNT_RELAY_TOKEN_HEADER } from "../../desktop/src/main/services/github/githubRelayConfig";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
@@ -475,6 +474,7 @@ import {
 import {
   appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
+  deviceWorkFor,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
   stopCloudExpoForLane,
@@ -5255,21 +5255,6 @@ export async function createAdeRuntime(args: {
       cloudAutomationRegistrarRef = registrar;
       automationService.setCloudHome({ stateFor: (ruleId) => registrar.stateFor(ruleId), runNow: (rule) => registrar.runNow(rule) });
       teardown.push(automationService.onRuleDeleted((rule) => void registrar.forget(rule)));
-      // The server reads the agent limits when a rule is registered: a change of
-      // them (on any computer) sends the cloud rules again, so it takes effect.
-      if (accountVaultStore) {
-        const vault = accountVaultStore;
-        let limitsSeen: string | null | undefined;
-        teardown.push(vault.startPeriodicSync(undefined, (status) => {
-          if (status !== "ready") return;
-          const limits = vault.get(ACCOUNT_SCOPE_ALL, "integration", CLOUD_AGENT_LIMITS_VAULT_KEY);
-          if (limitsSeen !== undefined && limits !== limitsSeen) {
-            logger.info("automations.cloud_home_limits_changed", {});
-            void registrar.resendAll();
-          }
-          limitsSeen = limits;
-        }));
-      }
       void registrar.reconcile();
       teardown.push(() => registrar.dispose());
     }
@@ -6555,6 +6540,8 @@ export async function createAdeRuntime(args: {
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
     runtimeForCtoActions = runtime;
+    // Now, not at the first device command: a card a restart left open must take its answer.
+    deviceWorkFor(runtime);
 
     usageTrackingService.start();
     if (!callerClock) {

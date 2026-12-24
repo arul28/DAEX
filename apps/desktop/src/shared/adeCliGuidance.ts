@@ -432,10 +432,12 @@ export function buildAdeBootstrapGuidance(
     adeOtherSystemGuidance(),
     // One default per scenario: same chat and lane, subagents for other
     // models, and one wake per thing waited on, so an agent never polls.
+    // A saved automation runs and spends credits without asking, so it is
+    // only ever the user's idea.
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
-    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

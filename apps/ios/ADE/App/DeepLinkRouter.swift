@@ -417,7 +417,9 @@ final class DeepLinkRouter {
       return (.integrations, "appstore")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
-    case "integrations.ade-cloud", "integrations.ade-cloud-spending", "integrations.ade-cloud-agent-limits":
+    case "integrations.ade-cloud-agent-limits":
+      return (.adeCloud, CloudAlwaysAllowedRows.anchor)
+    case "integrations.ade-cloud", "integrations.ade-cloud-spending":
       return (.adeCloud, nil)
     case _ where entryId.hasPrefix("ade-cloud."):
       return (.adeCloud, nil)

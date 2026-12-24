@@ -96,8 +96,8 @@ export function RuleCloudField({
             </span>
           </label>
           <p className="text-[10.5px] text-muted-fg/60">
-            Nobody watches a run, so it counts as an agent: your agent limits set its largest size and how many new
-            computers it may start a day.
+            Runs never stop to ask. Each one starts its own computer, and its agent can start more. Your credits and your
+            plan's computers are the only limits.
           </p>
           {fullPriceLine ? <p className="text-[10.5px] text-muted-fg/80">{fullPriceLine}</p> : null}
           {!cloudEnabled ? (

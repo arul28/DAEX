@@ -2,10 +2,19 @@
 
 You can use any device on any of the person's machines: an iPhone simulator,
 an Android emulator, a screen (Mac, Windows or Linux Desktop), an app under
-App Control. Ask the person before you use another machine; say which and why.
+App Control.
+
+**iPhone, Android and Mac app work:** DAEX asks the person itself, on one card
+("Where should iPhone work run?"), and remembers the answer for you and your
+helpers. Just run the command; don't suggest a computer in chat. A refusal
+names the place they picked: use it. If it can't do the job, ask once with
+`daex devices ask ios --change --why "<reason>"` (or `android`, `mac`). While
+the card is open, leave that work alone and carry on with everything else.
+
+**Anything else on another machine:** ask the person first; say which and why.
 Ask once (`daex chat ask`), and put any step that needs their hands there
-(see **Limits** below) in the same question. Asking is the next step, not the
-end: once they say yes, do the work there yourself.
+(see **Limits** below) in the same question. Once they say yes, do the work
+there yourself.
 
 ## Find a device, pick it once
 

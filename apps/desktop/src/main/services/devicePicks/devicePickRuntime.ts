@@ -1,0 +1,163 @@
+/**
+ * Connects the device picks of one project (`devicePickStore.ts`,
+ * `devicePickService.ts`) to its chats, its database, the account's settings
+ * and the computers and cloud it can use.
+ */
+import os from "node:os";
+import type { AdeCardPayload } from "../../../shared/adeCard";
+import { isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
+import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { captureFeatureUsedAnalytics } from "../analytics/featureProductAnalytics";
+import { createApplePlanPrefsStore, type ApplePlanPrefsDb } from "../apple/applePlanPrefs";
+import type { createAgentChatService } from "../chat/agentChatService";
+import type { CardRequestChatInput } from "../chat/chatCardRequest";
+import { listDevicePlaces, type AccountComputer } from "./devicePlaces";
+import { createDevicePickService, type DevicePickService, type WherePlace } from "./devicePickService";
+import { createDevicePickStore } from "./devicePickStore";
+
+type ChatService = Pick<ReturnType<typeof createAgentChatService>,
+  | "getSessionOrchestrationParentId" | "getChatDevicePick" | "setChatDevicePick" | "closeStaleDeviceCards"
+  | "openDeviceCards" | "respondToDaexCard" | "tellAgentAnswer" | "queueAgentNote" | "getActiveTurnId"
+  | "getSessionSummary" | "emitAdeCard" | "getDevicePickLine" | "setDevicePickHost">;
+
+export type DevicePickRuntimeHost = {
+  projectId: string;
+  db: ApplePlanPrefsDb | null;
+  chats: ChatService | null;
+  session: (sessionId: string) => { laneId?: string | null; toolType?: string | null } | null;
+  requestChatInput: CardRequestChatInput | null;
+  accountSettings: { get(scope: string, key: string): unknown; set(scope: string, key: string, value: unknown): boolean; remove(scope: string, key: string): boolean } | null;
+  /** This computer's account key. */
+  selfKey: () => string | null;
+  computers: () => Promise<AccountComputer[]>;
+  /** Null on a cloud computer's own chat: it has nothing to borrow. */
+  cloudStatus: () => Promise<CloudAccountStatus | null>;
+  /** This chat's own borrowed cloud computers. */
+  ownCloud: (chatSessionId: string) => Promise<{ linux: "running" | "asleep" | null; mac: "running" | "asleep" | null }>;
+  /** This computer has what an Android emulator needs. Null: it can't run one at all. */
+  androidHere: () => Promise<"ready" | "not_set_up" | null>;
+  iphonePlaces: (input: { chatSessionId: string | null; laneId: string | null; fresh: boolean }) => Promise<WherePlace[]>;
+  analytics: Parameters<typeof captureFeatureUsedAnalytics>[0]["analytics"];
+  warn: (event: string, data: Record<string, unknown>) => void;
+};
+
+/** How long the list of computers and the cloud's prices are reused for the Change panel. */
+const PLACES_FRESH_MS = 30_000;
+
+const OUTCOME = {
+  asked: "started", picked: "completed", no: "denied", closed: "dismissed", changed: "completed", blocked: "blocked",
+} as const;
+
+export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickService {
+  const { chats } = host;
+  /** A chat with a transcript here: a tracked CLI has none, and another computer's chat isn't ours to write to. */
+  const isChatHere = (sessionId: string): boolean => Boolean(chats && isChatToolType(host.session(sessionId)?.toolType));
+  const settings = host.accountSettings;
+
+  const store = createDevicePickStore({
+    projectId: host.projectId,
+    prefs: createApplePlanPrefsStore({ db: host.db }),
+    hasProjectStore: host.db != null,
+    everywhere: settings
+      ? {
+        read: (kind) => settings.get(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind)),
+        write: (kind, pick) => {
+          if (pick) settings.set(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind), pick);
+          else settings.remove(ACCOUNT_SCOPE_ALL, devicePickSettingKey(kind));
+        },
+      }
+      : null,
+    chats: {
+      parentOf: (sessionId) => {
+        const parent = chats?.getSessionOrchestrationParentId(sessionId) ?? null;
+        // Its starter can be on another computer: the card then shows in this chat.
+        return parent && host.session(parent) ? parent : null;
+      },
+      laneOf: (sessionId) => host.session(sessionId)?.laneId?.trim() || null,
+      pickOf: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getChatDevicePick(sessionId, kind) : null),
+      savePick: (sessionId, kind, pick) => {
+        if (!isChatHere(sessionId)) throw new Error("This chat isn't on this computer.");
+        chats!.setChatDevicePick(sessionId, kind, pick);
+      },
+    },
+    selfKey: host.selfKey,
+  });
+
+  const recent = new Map<string, { at: number; places: Promise<WherePlace[]> }>();
+  const places: Parameters<typeof createDevicePickService>[0]["places"] = async (target, { fresh }) => {
+    const { kind, chatSessionId, laneId } = target;
+    if (kind === "ios") return await host.iphonePlaces({ chatSessionId, laneId, fresh });
+    const key = `${kind}\u0000${chatSessionId ?? ""}`;
+    const known = recent.get(key);
+    if (!fresh && known && Date.now() - known.at < PLACES_FRESH_MS) return await known.places;
+    const read = (async () => {
+      const [computers, cloud, ownCloud, android] = await Promise.all([
+        host.computers().catch(() => [] as AccountComputer[]),
+        host.cloudStatus().catch(() => null),
+        chatSessionId ? host.ownCloud(chatSessionId).catch(() => ({ linux: null, mac: null })) : { linux: null, mac: null },
+        kind === "android" ? host.androidHere().catch(() => "ready" as const) : null,
+      ]);
+      const self = computers.find((entry) => entry.isSelf);
+      return listDevicePlaces({
+        kind,
+        here: {
+          able: kind === "android" ? android !== null : process.platform === "darwin",
+          setUp: android !== "not_set_up",
+          name: self?.name ?? os.hostname().replace(/\.local$/i, ""),
+          machineKey: self?.machineKey ?? host.selfKey(),
+        },
+        computers,
+        cloud,
+        ownCloud,
+      });
+    })();
+    recent.delete(key);
+    recent.set(key, { at: Date.now(), places: read });
+    if (recent.size > 64) recent.delete(recent.keys().next().value!);
+    read.catch(() => recent.delete(key));
+    return await read;
+  };
+
+  const summary = async (sessionId: string) => (isChatHere(sessionId) ? await chats!.getSessionSummary(sessionId) : null);
+
+  const service = createDevicePickService({
+    store,
+    places,
+    chats: {
+      laneOf: (sessionId) => host.session(sessionId)?.laneId?.trim() || null,
+      requestChatInput: host.requestChatInput,
+      closeStaleCards: (sessionId, kind) => {
+        if (isChatHere(sessionId)) chats!.closeStaleDeviceCards(sessionId, kind);
+      },
+      openCards: (sessionId) => (isChatHere(sessionId) ? chats!.openDeviceCards(sessionId) : []),
+      answerCard: async (sessionId, itemId, answers) => {
+        await chats!.respondToDaexCard({ sessionId, itemId, decision: answers ? "accept" : "decline", ...(answers ? { answers } : {}) });
+      },
+      canTell: isChatHere,
+      tell: (sessionId, note) => chats!.tellAgentAnswer({ sessionId, note }),
+      note: (sessionId, note) => chats!.queueAgentNote({ sessionId, note }),
+      turnOf: (sessionId) => chats?.getActiveTurnId(sessionId) ?? null,
+      titleOf: async (sessionId) => (await summary(sessionId))?.title?.trim() || null,
+      isAutomationRun: async (sessionId) => {
+        for (const id of new Set([sessionId, store.rootOf(sessionId)])) if ((await summary(id))?.automationRunId) return true;
+        return false;
+      },
+      postLine: async (sessionId: string, card: AdeCardPayload) => {
+        if (isChatHere(sessionId)) await chats!.emitAdeCard({ sessionId, card });
+      },
+      lastLine: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getDevicePickLine(sessionId, kind) : null),
+    },
+    track: (action: keyof typeof OUTCOME, kind: DevicePickKind) => captureFeatureUsedAnalytics({
+      analytics: host.analytics,
+      surface: "api",
+      feature: "connections",
+      action: action === "changed" ? "device_pick_changed" : `device_pick_${kind}`,
+      outcome: OUTCOME[action],
+    }),
+    warn: host.warn,
+  });
+  chats?.setDevicePickHost(service.host);
+  return service;
+}

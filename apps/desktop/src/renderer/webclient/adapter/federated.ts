@@ -90,7 +90,7 @@ const ACCOUNT_WIDE_MEMBERS: ReadonlySet<string> = new Set([
 /**
  * Namespaces that only reach the account's ADE Cloud through whichever
  * computer answers: cloud access, the cloud computers, their sleep and wake,
- * and the account's agent limits (`webclient/adapter/cloud.ts`). The
+ * and the account's always-allow rules (`webclient/adapter/cloud.ts`). The
  * Connections panel reads them, and its Wake must work while the displayed
  * computer is the one that dropped.
  */

@@ -1077,7 +1077,7 @@ export function AutomationsWorkspace({
           ),
           entry.machine,
         );
-        // ADE Cloud answers a refusal (agent limits, the storm stop, one already waiting) as the run, not an error.
+        // ADE Cloud answers a refusal (no credits, the storm stop, one already waiting) as the run, not an error.
         if (run.triggerMetadata?.runsOn === "ade-cloud" && (run.status === "failed" || run.status === "cancelled")) {
           showToast({
             tone: "warning",

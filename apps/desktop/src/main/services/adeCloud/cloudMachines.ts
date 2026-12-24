@@ -102,23 +102,6 @@ function liveMachineKeys(instances: readonly CloudInstance[]): Set<string> {
   );
 }
 
-/**
- * Of these computers (as the provider lists them), the ones an agent made,
- * copied or moved since UTC midnight (they carry `ade_made_by_chat` or
- * `ade_made_by_agent`).
- */
-export function countAgentMadeToday(instances: readonly CloudInstance[], nowMs: number): number {
-  const midnight = new Date(nowMs);
-  midnight.setUTCHours(0, 0, 0, 0);
-  return instances.filter((instance) => {
-    const byAgent = instance.metadata[CLOUD_MADE_BY_CHAT_METADATA] || instance.metadata[CLOUD_MADE_BY_AGENT_METADATA];
-    if (!byAgent || instance.created == null) return false;
-    // the provider answers epoch seconds; milliseconds are accepted too.
-    const createdMs = instance.created < 1e12 ? instance.created * 1000 : instance.created;
-    return createdMs >= midnight.getTime();
-  }).length;
-}
-
 /** One read of the computers for the known keys must not hold up a connect for long. */
 const KNOWN_KEYS_READ_TIMEOUT_MS = 5_000;
 /**
@@ -791,12 +774,6 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     instanceMetadata: async (instanceId: string): Promise<Record<string, string> | null> => {
       const client = await deps.client();
       return client ? (await client.getInstance(instanceId)).metadata : null;
-    },
-    /** Machines an agent made, copied or moved since UTC midnight that still exist (`countAgentMadeToday`). */
-    agentMadeToday: async (): Promise<number> => {
-      const client = await deps.client();
-      if (!client) return 0;
-      return countAgentMadeToday(await client.listInstances(), now());
     },
     /** Plan and hours (a costly action from elsewhere checks them). */
     account: async (): Promise<CloudAccountState | null> => {

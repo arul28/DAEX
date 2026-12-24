@@ -142,6 +142,12 @@ export type MachineCallRequest = {
    * device release). True: always.
    */
   wake?: boolean;
+  /**
+   * May the caller use this machine for what it asks? Read once the machine is
+   * known and before anything of it is started; a throw is the call's answer.
+   * `ownRunner`: the caller chat's own borrowed cloud computer.
+   */
+  authorize?: (machine: { machineKey: string; onMac: boolean; ownRunner: boolean }) => Promise<void>;
   /** Told while a start this call made waits for the computer (`MachineWakeProgress`). */
   onWakeProgress?: (progress: MachineWakeProgress) => void;
   /**
@@ -656,7 +662,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     let pinned: string | null = null;
     for (;;) {
       try {
-        return await callOnce(pinned ? { ...input, machine: pinned } : input, (machineKey) => { pinned ??= machineKey; });
+        return await callOnce(pinned ? { ...input, machine: pinned, authorized: true } : input, (machineKey) => { pinned ??= machineKey; });
       } catch (error) {
         const comingBack = error instanceof MachineConnectionDroppedError
           || (attempt > 0 && (error instanceof MachineUnreachableError || error instanceof MachineOfflineError));
@@ -683,7 +689,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       || (domain === "pty" && args.action === "create");
   };
 
-  const callOnce = async (input: MachineCallRequest, picked?: (machineKey: string) => void): Promise<MachineCallResult> => {
+  const callOnce = async (input: MachineCallRequest & { authorized?: boolean }, picked?: (machineKey: string) => void): Promise<MachineCallResult> => {
     const method = input.method.trim();
     const params = isRecord(input.params) ? { ...input.params } : {};
     assertForwardable(method, params);
@@ -697,6 +703,8 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       allowAutoClone = checked?.allowAutoClone === true;
       forbidWake = checked?.forbidWake === true;
     }
+    // Once per call: a replay goes to the machine the first try was allowed on.
+    if (!input.authorized) await input.authorize?.({ machineKey: selected.machineKey, onMac: targetPathPlatform(selected.platform ?? null) === "darwin", ownRunner: forbidWake });
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
     // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.
     const acquired = await acquireWaking(selected, {

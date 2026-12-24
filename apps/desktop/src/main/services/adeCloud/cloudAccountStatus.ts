@@ -8,18 +8,13 @@ import {
   cloudHoursLeftMilli,
   cloudPlanComputerLimitOf,
   cloudExtraHourCentsOf,
-  cloudLimitsPresetOf,
   cloudPlanFactsOf,
   cloudPlanIdOf,
   cloudPlanLabelOf,
-  cloudShapeFor,
-  cloudShapeWithin,
   describeCloudMachineSize,
   type CloudAccountState,
-  type CloudAgentLimits,
   type CloudCatalog,
   type CloudDiskUsage,
-  type CloudLimitsPreset,
   type CloudMachine,
   type CloudMachinesResult,
   type CloudPlanId,
@@ -63,15 +58,11 @@ import { BRAND } from "../../../shared/brand";
 const CLOUD_CREDIT_DEFINITION = `A credit is an hour on a Medium computer or a minute on the ${BRAND.CLOUD_NAME} iPhone.`;
 /**
  * `cloud.status`: the whole ADE Cloud account in one read (plan, hours,
- * computers, each lane, the sizes, what agents may do, and whether a new lane
- * can start). The action (`cloudAgentActions.ts`) makes the reads; this
+ * computers, each lane, the sizes, and whether a new lane can start). The action (`cloudAgentActions.ts`) makes the reads; this
  * shapes the answer. Pricing v2: each plan has a number of cloud computers,
  * Small computers never use hours, and hours are Medium-hours. There is no
  * plan or account disk; each computer's own disk is in `lanes[].disk`.
  */
-
-/** Where a person changes how many new computers agents may start a day (Settings, the ADE Cloud card). */
-export const CLOUD_DAILY_LIMIT_SETTING = `Settings › Integrations › ${BRAND.CLOUD_NAME} › What agents may do › New computers a day`;
 
 /** `cloud.status` when the computers listed but the plan and hours didn't. */
 const CLOUD_ACCOUNT_UNKNOWN_MESSAGE =
@@ -249,18 +240,6 @@ export type CloudAccountStatus = {
   sizes: Array<{ id: CloudTierId; label: string; kind: "standard" | "full"; cpu: number; memoryGb: number; hoursRate: number; usesHours: boolean; isDefault: boolean }>;
   /** The size a new lane starts with when none is named; null when this ADE can't read the person's saved choice. */
   defaultSize: CloudTierId | null;
-  agents: {
-    /** False: agents nobody watches (full-auto chats, automations, ADE MCP apps) may not start anything that uses hours. */
-    unattendedSpend: boolean;
-    newComputersPerDay: number;
-    newComputersToday: number;
-    newComputersLeftToday: number;
-    /** The lane sizes agents nobody watches may pick on their own. */
-    sizesAllowed: CloudTierId[];
-    preset: CloudLimitsPreset | "custom";
-    /** Where the person changes these. */
-    setting: string;
-  } | null;
   /** A plain sentence when part of the picture couldn't be read, else null. */
   message: string | null;
   /**
@@ -364,16 +343,13 @@ export function canStartLaneOf(result: CloudMachinesResult): CloudCanStartLane {
 
 /**
  * `cloud.status`'s answer from the reads it made: one list of the computers
- * (with the account), the agent limits (null when unread), the saved default
- * size and the agents' new computers today. Pure: it reads nothing more.
+ * (with the account) and the saved default size. Pure: it reads nothing more.
  */
 export function buildCloudAccountStatus(input: {
   result: CloudMachinesResult;
-  limits: CloudAgentLimits | null;
   defaultSize: CloudTierId | null;
-  newComputersToday: number;
 }): CloudAccountStatus {
-  const { result, limits, defaultSize, newComputersToday } = input;
+  const { result, defaultSize } = input;
   const canStartLane = canStartLaneOf(result);
   const account = result.state === "ok" ? result.account : null;
   const catalog = cloudCatalogOf(account);
@@ -514,21 +490,6 @@ export function buildCloudAccountStatus(input: {
       isDefault: tier.id === defaultSize,
     })),
     defaultSize,
-    agents: limits
-      ? {
-          unattendedSpend: limits.unattendedSpend,
-          newComputersPerDay: limits.machinesPerDay,
-          newComputersToday,
-          newComputersLeftToday: limits.unattendedSpend ? Math.max(0, limits.machinesPerDay - newComputersToday) : 0,
-          // The same test `approve()` makes: the tier's shape within the largest allowed.
-          sizesAllowed: tiers.filter((tier) => {
-            const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-            return shape != null && cloudShapeWithin(shape.id, limits.maxShape);
-          }).map((tier) => tier.id),
-          preset: cloudLimitsPresetOf(limits) ?? "custom",
-          setting: CLOUD_DAILY_LIMIT_SETTING,
-        }
-      : null,
     message: result.state !== "ok" ? canStartLane.reason : !account ? CLOUD_ACCOUNT_UNKNOWN_MESSAGE : null,
     pricing: pricingStatusOf(account, tiers, words, new Set(lanes.flatMap((lane) => (lane.mac ? [lane.instanceId] : [])))),
   };

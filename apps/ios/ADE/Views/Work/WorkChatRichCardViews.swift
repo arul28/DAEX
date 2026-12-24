@@ -2800,7 +2800,7 @@ struct WorkResolvedQuestionCard: View {
 
   private var isDeclined: Bool {
     switch (resolution ?? "").lowercased() {
-    case "declined", "rejected", "cancelled", "canceled": return true
+    case "declined", "rejected", "cancelled", "canceled", "replaced": return true
     default: return false
     }
   }
@@ -2833,7 +2833,7 @@ struct WorkResolvedQuestionCard: View {
   /// freeform answer is anything else.
   private func isPlainStatus(_ value: String) -> Bool {
     switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "accepted", "answered", "declined", "rejected", "cancelled", "canceled", "resolved", "ok", "done":
+    case "accepted", "answered", "declined", "rejected", "cancelled", "canceled", "replaced", "resolved", "ok", "done":
       return true
     default:
       return false

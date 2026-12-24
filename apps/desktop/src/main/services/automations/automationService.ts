@@ -1014,9 +1014,9 @@ export function scopeAutomationAdeActionArgs(
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
     // ADE Cloud asks who decides. A rule is never the person, whatever its
-    // args say: it is an unattended agent, held to the agent limits (sizes,
-    // new computers a day, whether agents may spend credits),
-    // and never deletes a computer it didn't make.
+    // args say: it is an unattended agent, which starts a Linux computer
+    // because the person saved the rule, and never deletes a computer it
+    // didn't make.
     for (const candidate of candidates) {
       if (isRecord(candidate)) candidate.approval = AUTOMATION_CLOUD_APPROVAL;
     }
@@ -4781,8 +4781,8 @@ export function createAutomationService({
   /**
    * Makes a run's lane on its own new ADE Cloud computer (`cloud.lane_launch`)
    * and waits until it is ready there: the chat started (an agent rule) or
-   * the lane set up (built-in steps). The run asks as an unattended agent, so
-   * the person's agent limits answer for it. The run id is the launch id: a
+   * the lane set up (built-in steps). The run asks as the rule, whose save was
+   * the person's yes to its computer. The run id is the launch id: a
    * run dispatched again follows the same launch, never a second computer.
    * Records a `lane-setup` row either way.
    */

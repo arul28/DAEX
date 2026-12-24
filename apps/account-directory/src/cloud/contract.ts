@@ -3658,11 +3658,10 @@ export type CloudLaunchAttachment = {
  *   (`CLOUD_AUTO_SIZE`), and starts at Medium for a repository whose setup
  *   already needed it.
  * - `picked`: the person (or the agent) chose it. It stays.
- * - `capped`: ADE's default, but the agent limits keep an unattended agent's
- *   launch at Small. It stays.
- * Left out (an older ADE): `picked`.
+ * Left out (an older ADE): `picked`. An older ADE may send `capped` (it had
+ * agent limits); the server reads that as `picked`.
  */
-export type CloudLaunchSizeChoice = "default" | "picked" | "capped";
+export type CloudLaunchSizeChoice = "default" | "picked";
 
 /**
  * The one step a default-size launch takes on its own: Small (4 GB, uses no
@@ -3695,19 +3694,16 @@ export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checkin
  * Why a launch's computer stayed at its size when setup ran out of memory
  * (409 `size_kept` on the resize, `error.reason`):
  * - `picked`: the size was chosen for this launch.
- * - `capped`: the agent limits keep an unattended agent's launch at Small.
  * - `moved`: it already moved up once, or isn't a Small.
  * - `not_launch`: the computer isn't this launch's.
  */
-export type CloudAutoSizeRefusal = "picked" | "capped" | "moved" | "not_launch";
+export type CloudAutoSizeRefusal = "picked" | "moved" | "not_launch";
 
 export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): string {
   const { toLabel } = CLOUD_AUTO_SIZE;
   switch (reason) {
     case "picked":
       return `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${toLabel}, which uses credits.`;
-    case "capped":
-      return `Your agent limits keep agents nobody watches at Small, so DAEX didn't move it up. Start it again on ${toLabel}, or raise the limit in Settings › DAEX Cloud.`;
     case "moved":
       return "DAEX already moved this computer up once for this launch. Pick a bigger size, or make setup use less memory.";
     case "not_launch":
@@ -3775,9 +3771,7 @@ export type CloudServerLaunchRequest = {
   /**
    * Who asked: a person on the web or the phone (the default), or an
    * automation. Recorded on the computer (`ade_made_by_agent`) only: the
-   * server checks hours, computers and disk, never the agent limits (they live
-   * in the desktop's vault, which the server can't read), so an automation
-   * checks its own limits before it calls.
+   * server checks hours, computers and disk the same way for both.
    */
   madeBy?:
     | { kind: "person" }
@@ -4066,7 +4060,7 @@ export type CloudRunnerLaunchRequest = {
   channel?: CloudUpdateChannel;
   /** Optional Pricing v3 proof from the user's message that asked for this runner. */
   adProof?: { chatId: string; messageId: string };
-  /** Recorded on the created computer's metadata so daily agent limits and delete ownership stay accurate across restarts. */
+  /** Recorded on the created computer's metadata so delete ownership stays accurate across restarts. */
   madeBy?:
     | { kind: "person" }
     | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
@@ -4873,8 +4867,8 @@ export type CloudAutomationSummary = {
  * bearer and reaches only the caller's own account; none returns a secret
  * value.
  *
- *   GET    /cloud/limits                         CloudAgentLimitsState
- *   PUT    /cloud/limits                         CloudAgentLimitsState   (CloudAgentLimitsUpdate; 409 `limits_changed`)
+ *   GET    /cloud/limits                         CloudAlwaysAllowState
+ *   PUT    /cloud/limits                         CloudAlwaysAllowState   (CloudAlwaysAllowUpdate; 409 `limits_changed`)
  *   GET    /cloud/account-secrets?kind=&origin=  CloudAccountSecrets   (keys only)
  *   GET    /cloud/cto?origin=                    CloudCtoCopySummary
  *   GET    /cloud/bots/:botId/copy[?origin=]     CloudBotCopySummary   (`origin` for a `cto_` bot: its legacy copy)
@@ -5055,31 +5049,17 @@ export type CloudAgentAlwaysAllowRule = {
   createdAt: number;
 };
 
-/** What an unattended agent may spend: the account vault's `cloud-budget` item (the desktop's `CloudAgentLimits`). */
-export type CloudAgentLimitsValue = {
-  unattendedSpend: boolean;
-  machinesPerDay: number;
-  maxShape: "2x4" | "4x8" | "4x16" | "4x32";
-  /** Older apps' limit on paid extra disk (no longer sold since Pricing v2), cents a month: kept as saved, never a limit. */
-  extraDiskMonthCents: number | null;
-  /**
-   * "May they start a Mac?": with `unattendedSpend` also on, a full-auto chat
-   * or an automation run may start a DAEX Cloud Mac with no card, within
-   * `machinesPerDay`. False when unset (every preset), so a Mac start shows
-   * the person its card. Absent from an older server: false.
-   */
-  allowMacStart?: boolean;
-  /**
-   * Saved always-allow rules for starting DAEX Cloud lane computers without
-   * asking on a card. Daily count, largest size, credits and plan limits still
-   * apply. Absent from an older server: empty.
-   */
-  alwaysAllow?: CloudAgentAlwaysAllowRule[];
-};
-/** `revision`: what a write names in `ifRevision` (null: none stored yet). `stored: false`: these are the defaults. */
-export type CloudAgentLimitsState = { limits: CloudAgentLimitsValue; revision: string | null; stored: boolean };
-/** Only the fields sent change; every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */
-export type CloudAgentLimitsUpdate = { limits: Partial<CloudAgentLimitsValue>; ifRevision?: string | null };
+/**
+ * The account's saved always-allow rules: the vault's `cloud-budget` item.
+ * They start DAEX Cloud computers without a card; credits and plan limits
+ * still apply. The route and the `limits` field keep the names installed
+ * apps use.
+ */
+export type CloudAlwaysAllowValue = { alwaysAllow: CloudAgentAlwaysAllowRule[] };
+/** `revision`: what a write names in `ifRevision` (null: none stored yet). */
+export type CloudAlwaysAllowState = { limits: CloudAlwaysAllowValue; revision: string | null; stored: boolean };
+/** Every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */
+export type CloudAlwaysAllowUpdate = { limits: CloudAlwaysAllowValue; ifRevision?: string | null };
 
 /** The vault kinds `GET /cloud/account-secrets` lists. Sign-ins, the CTO copy and ADE MCP's own items are never listed. */
 export const CLOUD_ACCOUNT_SECRET_KINDS = ["secret", "provider_api_key", "provider_key", "integration", "project_secret"] as const;

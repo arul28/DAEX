@@ -535,15 +535,15 @@ export function AskQuestionComposer({
     : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });
   // The card's own headline ("Linear needs some details"), when it says more than who asks.
   const headline = !scoutName && answerCard?.headline && answerCard.headline !== question.question ? answerCard.headline : null;
-  const cloudLimits = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
+  const alwaysAllowedLink = request.providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true ? (
     <button
       type="button"
-      data-testid="ask-question-cloud-limits-link"
+      data-testid="ask-question-cloud-always-allowed-link"
       onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
       className="ade-pc-btn ade-pc-push"
       data-kind="quiet"
     >
-      What agents may do
+      Always allowed
     </button>
   ) : null;
 
@@ -684,7 +684,7 @@ export function AskQuestionComposer({
                 {option.label}
               </button>
             ))}
-            {cloudLimits}
+            {alwaysAllowedLink}
           </div>
         </>
       ) : (
@@ -905,7 +905,7 @@ export function AskQuestionComposer({
             <span className="ade-pq-keys ade-pc-push" aria-hidden>
               {options.length > 0 ? <><kbd>1-9</kbd> pick, </> : null}<kbd>↵</kbd> {isLast ? "send" : "next"}, <kbd>esc</kbd> not now
             </span>
-            {cloudLimits}
+            {alwaysAllowedLink}
           </div>
         </>
       )}

@@ -1047,13 +1047,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return served(record);
   };
 
-  /**
-   * `options.sizeChoice` "capped": the retry's caller is held to a size limit
-   * that no longer allows the one step up (an unattended agent whose limits
-   * were lowered since the first start), so a default size becomes "capped"
-   * in the saved launch and in the request the server keeps.
-   */
-  const retry = async (args: ChatLaunchIdArgs, options: { sizeChoice?: ChatLaunchCloudState["sizeChoice"] } = {}): Promise<ChatLaunchSnapshot | null> => {
+  const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
     // Nothing is left to retry on: the prompt starts again on a new computer.
@@ -1069,7 +1063,6 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       return served(record);
     }
     if (record.snapshot.phase !== "failed") return served(record);
-    if (options.sizeChoice === "capped" && record.snapshot.cloud.sizeChoice === "default") record.snapshot.cloud.sizeChoice = "capped";
     const runtime = runtimeFor(record.snapshot.launchId);
     if (runtime.abort.signal.aborted) runtime.abort = new AbortController();
     // A computer that failed on its own side begins again on a new one; the server leaves any other launch as it is.

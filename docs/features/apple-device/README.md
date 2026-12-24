@@ -60,7 +60,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
 | `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `DeviceLiveInput.swift` (live input, shared with Android), `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
-| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift`, `WorkApplePlanModel.swift`, `WorkApplePlanPickLine.swift`, `WorkDevicePickModel.swift`, `WorkDevicePickLine.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist, team/simulator pick line, and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"), promote `Stream it here` (`watch-in-mobile`) to the top as Recommended when ready on `my-iphone`, and leave "Use this next time" unchecked by default for streaming. |
 | `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | Phone handoff card (`ade_card` variant `apple_phone_link`): an install link shows the short URL and optional app version with Copy, `?` first-time setup steps, `Open install link` (opens in the browser), and native `Share`; an Expo preview carries only its lane and asks `apple.previewLink` for the tokened `exp://` link on tap; a simulator card opens the chat's live stream. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
@@ -204,9 +204,11 @@ out. The app is the agent's choice, never a card: in a repository with several
 apps and no `--path`, the plan returns `several_apps` with one command per app,
 and a card for an app the agent chose names it (`appName`). The agent never
 picks the route: when `--ask` runs out of time it returns
-`answerWait.state: "waiting"` and ends its turn with one line, and the
-person's later pick reaches it as a chat message with the command to run
-(`tellAgent`). The card outlives the turn (also on Codex, whose turn end
+`answerWait.state: "waiting"`, and the person's later pick reaches it by itself.
+For `preview` and `test` the card is "Where should iPhone work run?", the one
+every iPhone build, run and test shares: see
+[Devices and machines](../sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
+The rest of this section is about the other intents' cards. The card outlives the turn (also on Codex, whose turn end
 otherwise cancels ADE cards) and one chat holds one open plan card: a newer
 ask closes the older one as replaced. "Use this next time" works on any
 route; the saved choice stores its price (`applePlanPriceKey`), so a paid

@@ -4,6 +4,7 @@ import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenR
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
 import type { ChatMentionSuggestResult } from "../../../shared/types/chatMentions";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
+import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../../../shared/devicePicks";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { LEGACY_MAX_CHAT_ATTACHMENT_BYTES, MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
@@ -319,6 +320,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("setDeviceSource", pin);
       requireDeviceSourceCommand("chat.setDeviceSource");
       return await callRequiredMutation<ChatDeviceSourcesResult>("chat.setDeviceSource", args);
+    },
+    getDevicePick: async (args: { sessionId: string; kind: DevicePickKind }, pin?: RuntimePinArg) => {
+      guardPin("getDevicePick", pin);
+      requireDeviceSourceCommand("chat.getDevicePick");
+      return await callRequired<DevicePickPanel>("chat.getDevicePick", args, "Chat", true);
+    },
+    setDevicePick: async (args: DevicePickSetArgs, pin?: RuntimePinArg) => {
+      guardPin("setDevicePick", pin);
+      requireDeviceSourceCommand("chat.setDevicePick");
+      return await callRequiredMutation<DevicePickPanel>("chat.setDevicePick", args);
     },
     getRootFullAccess: async (pin?: RuntimePinArg) => {
       guardPin("getRootFullAccess", pin);

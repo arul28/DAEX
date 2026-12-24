@@ -289,7 +289,7 @@ Renderer components are under `renderer/components/`.
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
   `github/GitHubAppInstallPanel.tsx`, `LinearIntegrationSection.tsx`,
   `LinearSection.tsx`, `JiraSection.tsx`.
-- DAEX Cloud: `CloudSection.tsx`, `CloudAgentLimitsCard.tsx`,
+- DAEX Cloud: `CloudSection.tsx`, `CloudAlwaysAllowCard.tsx`,
   `WebAccountCloudCards.tsx`, `cloudDashboard/CloudDashboard.tsx`.
 - Passwords & Secrets: `passwords/PasswordsSection.tsx`, `PasswordDialogs.tsx`
   ([Passwords & Secrets](../passwords/README.md)).
@@ -814,7 +814,7 @@ An agent changes a setting by name, from a DAEX chat, a terminal or DAEX MCP:
   `AGENT_EDITABLE_PROJECT_CONFIG_KEYS`. An agent can still hand-edit
   `.ade/local.yaml` (a known gap).
 - **Not here on purpose:** sign-ins, keys, plans and billing, DAEX MCP access,
-  the DAEX Cloud agent limits, and what agents may do in the DAEX browser.
+  what agents may always start on DAEX Cloud, and what agents may do in the DAEX browser.
 - `shared/settingsAgentAccess.ts` says what each setting's chip shows.
 
 ### Account settings sync

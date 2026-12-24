@@ -2336,6 +2336,15 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
   case applePlanLink = "apple-plan-link"
+  /// "Where should iPhone work run?": asked by the chat and by a helper, for
+  /// Android and a Mac app; the small line, its Change sheet, and a closed card.
+  case applePlanWhere = "apple-plan-where"
+  case applePlanWhereHelper = "apple-plan-where-helper"
+  case applePlanWhereAndroid = "apple-plan-where-android"
+  case applePlanWhereMac = "apple-plan-where-mac"
+  case devicePickLine = "device-pick-line"
+  case devicePickChange = "device-pick-change"
+  case devicePickClosed = "device-pick-closed"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
@@ -2993,6 +3002,13 @@ struct ADEPreviewScreenHost: View {
     case .applePlanSimModelChoose: WorkApplePlanCardPreview(variant: "sim-model-choose")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()
+    case .applePlanWhere: WorkApplePlanCardPreview(variant: "where")
+    case .applePlanWhereHelper: WorkApplePlanCardPreview(variant: "where-helper")
+    case .applePlanWhereAndroid: WorkApplePlanCardPreview(variant: "where-android")
+    case .applePlanWhereMac: WorkApplePlanCardPreview(variant: "where-mac")
+    case .devicePickLine: WorkDevicePickPreview()
+    case .devicePickChange: WorkDevicePickPreview(change: true)
+    case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     }
   }
@@ -5521,6 +5537,43 @@ struct WorkApplePlanCardPreview: View {
 
 #Preview("Apple plan - choose a simulator model") {
   WorkApplePlanCardPreview(variant: "sim-model-choose")
+}
+#endif
+
+#if DEBUG
+/// `device-pick-*`: the small line in the real chat, its Change sheet, and
+/// what a closed card leaves.
+struct WorkDevicePickPreview: View {
+  let transcript: [WorkChatEnvelope]
+
+  /// Each row a minute after the last: a card's place in the chat is its time.
+  private static func row(_ sequence: Int, event: WorkChatEvent) -> WorkChatEnvelope {
+    WorkChatEnvelope(sessionId: WorkPreviewData.chatSummary.sessionId, timestamp: WorkPreviewData.iso(minutesAgo: 10 - sequence), sequence: sequence, event: event)
+  }
+
+  init(change: Bool = false, closed: Bool = false) {
+    WorkDevicePickFixtures.panel = WorkDevicePickFixtures.samplePanel()
+    WorkDevicePickFixtures.opensChange = change
+    let (question, detail) = WorkApplePlanCardFixtures.detailText("where")
+    let ask = Self.row(1, event: .userMessage(text: "Show me the sign-in screen.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true))
+    transcript = closed ? [
+      ask,
+      Self.row(2, event: .approvalRequest(description: question, detail: detail, itemId: "where-1", turnId: "turn-1")),
+      Self.row(3, event: .pendingInputResolved(itemId: "where-1", resolution: "cancelled", turnId: "turn-1")),
+      Self.row(4, event: .assistantText(text: "The code is done. I'll open it on an iPhone once you pick a place.", turnId: "turn-1", itemId: "a1")),
+    ] : [
+      ask,
+      Self.row(2, event: .adeCard(WorkDevicePickFixtures.movedLine)),
+      Self.row(3, event: .assistantText(text: "It's up on the cloud iPhone.", turnId: "turn-1", itemId: "a1")),
+      Self.row(4, event: .userMessage(text: "Use my Mac Studio from now on.", attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)),
+      Self.row(5, event: .adeCard(WorkDevicePickFixtures.currentLine)),
+      Self.row(6, event: .assistantText(text: "Moved over. The sign-in screen is open on your Mac Studio.", turnId: "turn-2", itemId: "a2")),
+    ]
+  }
+
+  var body: some View {
+    NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
+  }
 }
 #endif
 

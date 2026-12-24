@@ -1986,6 +1986,9 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Every device this chat can use, on every machine
     $ daex devices use <kind>@<machine|here> | current
                                                     Pick the machine this chat's iPhone, Android, screen or app runs on
+    $ daex devices ask ios|android|mac [--change] [--why "<reason>"]
+                                                    Ask the user where that work runs. Answers at once with their saved pick;
+                                                    --change asks for another place when that one can't do it
     $ daex new chat --mode chat|cli --provider <p> --model <id> --prompt "fix"
                                                     Start a ${BRAND.NAME} Work chat or tracked CLI session (from an agent: a subagent)
     $ daex desktop                                  Launch the installed ${BRAND.NAME} desktop app
@@ -6050,7 +6053,7 @@ ${ASC_HELP}`,
   xlarge are full computers: Android and Docker need one.
 
     $ daex cloud status --text                    Everything in one read: can a new lane start (and why not),
-                                                    plan, hours, computers (N of your plan's), each lane, sizes, agent limits
+                                                    plan, hours, computers (N of your plan's), each lane, sizes
     $ daex cloud list --text                      Lane computers, state, size, how many credits each uses an hour (Small: none)
 
   Lanes, chats and saved work (reads wake nothing; each delete asks you first)
@@ -6111,15 +6114,15 @@ ${ASC_HELP}`,
     $ daex cloud update <machine>                 Move to its channel's image now and restart; files stay
                                                     (each computer also updates itself when idle or asleep)
     $ daex cloud delete <machine>                 Gone for good, files and all
-    $ daex cloud limits [ask|balanced|hands-off]  What unattended agents may do (--per-day N, --max-shape large, --unattended on|off,
-                                                    --allow-mac-start on|off: may they start a DAEX Cloud Mac with no card)
+    $ daex cloud always-allowed                   Who may start a cloud computer without asking: what you saved on
+                                                    approval cards. Remove one in Settings › ${BRAND.CLOUD_NAME}
     $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new computer (sizes: small, medium,
                                                     large, xlarge); the chat starts there
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
-  daex cloud alone is daex cloud status. status, list, hours, limits (reading
-  them), invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
+  daex cloud alone is daex cloud status. status, list, hours, always-allowed,
+  invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
   jobs and project, and lanes keep are the account's and work from any folder;
   the rest run in this folder's project. A new lane is refused at
   once when status says no new lane can start, with the same sentence.
@@ -6145,14 +6148,12 @@ ${ASC_HELP}`,
   message), delete a lane, or move to a bigger plan.
   Outside agents (${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work on paid plans only.
 
-  Asks first: resize, update, delete,
-  raising the limits, a new lane (--machine cloud). In a ${BRAND.NAME} chat the card shows in
-  that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
-  ${BRAND.NAME} MCP, ${BRAND.NAME} applies the account's agent limits (including allowMacStart
-  when unattendedSpend is on); whenever a person's yes is required (above limits, unattendedSpend
-  off, Mac without allowMacStart, resize, delete), ${BRAND.NAME} opens a
-  native approval card in the ${BRAND.NAME} desktop app and sends an actionable push to your
-  signed-in phones, waiting up to 5 minutes for your answer.
+  Asks first: a new lane (--machine cloud), resize, update, delete. A new lane skips
+  the question only when you always allowed it on an earlier card. In a ${BRAND.NAME} chat the card
+  shows in that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
+  ${BRAND.NAME} MCP, ${BRAND.NAME} opens a native approval card in the ${BRAND.NAME} desktop app and sends
+  an actionable push to your signed-in phones, waiting up to 5 minutes for your answer.
+  ${BRAND.NAME} MCP and a Mac from a terminal always ask.
   To move one chat and its lane to another computer: daex chat move.
 `,
   "mcp servers": `${ADE_BANNER}
@@ -6318,6 +6319,9 @@ ${ASC_HELP}`,
 `,
   automations: `${ADE_BANNER}
   Automations
+
+  Agents: create one only when the person asks for it. A saved automation runs
+  without asking and can start cloud computers.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -26050,26 +26054,8 @@ function buildCloudPlan(args: string[]): CliPlan {
       return cloudStep("delete", "delete", { machine: target() }, "cloud-result", true);
     case "update":
       return cloudStep("update", "update", { machine: target() }, "cloud-result", true);
-    case "limits": {
-      // The value flags first: `--per-day 3` would hand `3` to the preset otherwise.
-      const perDay = readValue(args, ["--per-day"]);
-      const maxShape = readValue(args, ["--max-shape"]);
-      const unattended = readValue(args, ["--unattended"]);
-      // "May they start a Mac?": with --unattended on, a full-auto chat or an automation may start a DAEX Cloud Mac with no card.
-      const macStart = readValue(args, ["--allow-mac-start"]);
-      const macStartOn = macStart == null ? null : ["on", "yes", "true"].includes(macStart.trim().toLowerCase()) ? true
-        : ["off", "no", "false"].includes(macStart.trim().toLowerCase()) ? false : undefined;
-      if (macStartOn === undefined) throw new CliUsageError("--allow-mac-start takes on or off.");
-      const preset = firstPositional(args);
-      if (!preset && perDay == null && maxShape == null && unattended == null && macStartOn == null) return cloudStep("limits", "limits", {});
-      return cloudStep("limits", "set_limits", {
-        ...(preset ? { preset } : {}),
-        ...(perDay != null ? { machinesPerDay: Number(perDay) } : {}),
-        ...(maxShape != null ? { maxShape } : {}),
-        ...(unattended != null ? { unattendedSpend: unattended === "on" || unattended === "yes" || unattended === "true" } : {}),
-        ...(macStartOn != null ? { allowMacStart: macStartOn } : {}),
-      }, "cloud-result", true);
-    }
+    case "always-allowed":
+      return cloudStep("always-allowed", "limits", {});
     case "lanes":
     case "lane":
       return buildCloudLanesPlan(args, { project, size: shape });
@@ -26169,7 +26155,7 @@ function buildCloudPlan(args: string[]): CliPlan {
         ? cloudStep("project", "project_overview", { origin: project }, "cloud-project")
         : { kind: "execute", label: "cloud project", formatter: "cloud-project", steps: [actionStep("result", "cloud", "project_overview", {})] };
     default:
-      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, runner, chats, sessions, backups, snapshots, jobs, project, list, health, sleep, wake, resize, update, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
+      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, runner, chats, sessions, backups, snapshots, jobs, project, list, health, sleep, wake, resize, update, delete, always-allowed, hours, phone-provider, prepare-stop, push-work, work-state.`);
   }
 }
 
@@ -38862,8 +38848,10 @@ async function runServe(
       const located = await scopedChats.locateChat(chatSessionId, { boot: false });
       const chat = located?.runtime.agentChatService;
       if (!chat) return null;
+      const { deviceWorkFor } = await import("../../desktop/src/main/services/adeActions/registry");
       return {
         chat,
+        devicePicks: () => deviceWorkFor(located.runtime).picks,
         projectRoot: located.runtime.projectRoot ?? null,
         projectScoutId: located.runtime.projectScoutId ?? null,
         projectId: located.runtime.projectId ?? null,

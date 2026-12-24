@@ -37,6 +37,10 @@ from the request. When the person is signed in to DAEX, the URL goes through
 DAEX's relay, which holds requests for up to 3 days while their computer is
 asleep.
 
+Save one only when the person asks for an automation. Its runs never stop to
+ask, and they spend credits. To wait for one event in your own task, use the
+one-time wait above.
+
 Do not build this out of `daex automations create --from-file` with
 hand-written trigger JSON, a polling loop, or a tunnel you start yourself. Use
 `daex automations webhook create`.

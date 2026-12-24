@@ -126,6 +126,8 @@ import {
   ADE_ACTION_DOMAIN_NAMES,
   type AdeActionDomain,
   callerHasRoleAtLeast,
+  devicePicksOfChat,
+  deviceWorkFor,
   getAdeActionInputContract,
   getAdeActionDomainServices,
   pushAndRefreshPulls,
@@ -139,6 +141,9 @@ import {
   scopeAccountStatusForRole,
 } from "../../desktop/src/main/services/adeActions/registry";
 import { adeActionCallerRefusal } from "../../desktop/src/main/services/adeActions/actionPolicy";
+import { devicePickKindOfAction } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { DEVICE_PLACE_HERE } from "../../desktop/src/shared/devicePicks";
+import type { ChatSetDeviceSourceArgs } from "../../desktop/src/shared/types/deviceSources";
 import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/laneEnvironmentSetup";
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
@@ -5088,6 +5093,9 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],
+  // `daex devices ask`: where the caller's own device work runs. Setting it is the person's.
+  ["getDevicePick", "self"],
+  ["askDevicePick", "self"],
   ["setSessionActivity", "self"],
   // A CLI's hook reports its own turn; another session's would be a forged status.
   ["reportCliTurnSignal", "self"],
@@ -8403,8 +8411,8 @@ async function runTool(args: {
       // Who may say yes to spending or deleting: only a person's own desktop
       // client counts as the person here (web and phone reach cloud.write over
       // sync as the person). A scout, CTO thread, agent, automation, or DAEX
-      // MCP app goes through the cloud approval gate (saved always-allow rules,
-      // limits, or a card in its chat). Exception: machine-local cloud actions
+      // MCP app goes through the cloud approval gate (saved always-allow rules
+      // or a card in its chat). Exception: machine-local cloud actions
       // (`cloud.clear_caches`, and file-based `cloud_phone` `installApp`/
       // `launch`/`runTests`) must run on the selected computer, so a
       // cross-machine scout asks once via `confirmDestructive` on its home
@@ -8419,7 +8427,7 @@ async function runTool(args: {
       const callerIsPerson = mayUseUserOnlyActions(session) || remoteApprovedByScout;
       // An outside app on an ADE MCP connection with write access (the runner
       // gives it the operator role) has no chat: it is an unattended agent,
-      // held to the agent limits. Read only runs as `agent` and stays a
+      // which asks the person on a native card. Read only runs as `agent` and stays a
       // chatless agent, which is refused. The connection id is only an
       // environment claim, so the caller's process must also be one the
       // runner started and still runs; otherwise it stays a chatless agent.
@@ -9303,6 +9311,20 @@ async function runTool(args: {
       const hold = blocking(ownChat ?? namedChat, ownLane ?? namedLane)
         ?? (namedChat || namedLane ? blocking(namedChat ?? ownChat, namedLane ?? ownLane) : null);
       if (hold) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+    }
+    // The person's own switch in the app is their pick for this chat too.
+    if (domain === "chat" && action === "setDeviceSource" && mayUseUserOnlyActions(session) && !dispatchArgsList && !hasScalarArg) {
+      runtime.agentChatService?.notePersonDeviceChoice(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+    }
+    // The person picked another computer for this kind of work: it doesn't run
+    // here. A call from another computer's chat was checked by its own brain.
+    const workChat = !mayUseUserOnlyActions(session) && !isRemoteBrainCallerClientName(session.clientName)
+      ? asOptionalTrimmedString(session.identity.chatSessionId)
+      : null;
+    const workKind = workChat ? devicePickKindOfAction(domain, action, process.platform === "darwin") : null;
+    if (workChat && workKind) {
+      // The picks of the chat's own project, also when the command names another one.
+      await (await devicePicksOfChat(runtime, workChat) ?? deviceWorkFor(runtime).picks).authorize({ kind: workKind, chatSessionId: workChat, laneId: null, target: DEVICE_PLACE_HERE });
     }
     if (domain === "work_tools" && (action === "handoff" || action === "waitForHandBack")) {
       // Set here, never taken from the caller: a killed `daex ui wait` stops waiting.

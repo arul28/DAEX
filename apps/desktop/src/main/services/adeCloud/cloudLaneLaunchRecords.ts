@@ -68,7 +68,7 @@ export type CloudLaneLaunchRecord = {
   cleanupDone: boolean;
   /** The agent's chat that started it, or null for a person's launch. Older records lack it. */
   madeByChat?: string | null;
-  /** The kind of agent that started it (written on the computer for the daily limit); null for a person's. */
+  /** The kind of agent that started it (written on the computer); null for a person's. */
   madeByAgent?: CloudAgentMaker | null;
   /** Files from this computer already sent to the new one (queued messages): local path to the path there. */
   carriedFiles?: Record<string, string>;

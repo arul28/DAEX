@@ -503,6 +503,7 @@ import { resolvePendingInputs, type DerivedPendingInput } from "./pendingInput";
 import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } from "./chatRuntimeState";
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
+import { ApplePlanComposer } from "./ApplePlanCard";
 import {
   findUserMessageForTurn,
   parentUserMessageAt,
@@ -8930,6 +8931,7 @@ function AgentChatPaneContent({
   const steeringPendingInput = selectedPendingInputs.find((entry) =>
     isNonBlockingPendingRequest(entry.request),
   ) ?? null;
+  const steeringNativeCard = readNativeInputCard(steeringPendingInput?.request);
   const blockingPendingInputs = useMemo(
     () => selectedPendingInputs.filter((entry) => !isNonBlockingPendingRequest(entry.request)),
     [selectedPendingInputs],
@@ -8947,6 +8949,8 @@ function AgentChatPaneContent({
     Boolean(pendingInput)
     || (Boolean(composerSessionId)
       && selectedSession?.awaitingInput === true
+      // A card that leaves the chat usable is what the session waits on, not the composer.
+      && !steeringPendingInput
       // The answer that clears it is on its way.
       && closingPendingInputsOf(closingInputs, composerSessionId).length === 0);
   // A send this window made whose turn the transcript does not show yet shows
@@ -21011,6 +21015,8 @@ function AgentChatPaneContent({
         (blockingPending.length > 0 && !sendRedirectsPending)
         || (blockingPending.length === 0
           && selectedSession?.awaitingInput === true
+          // An open device card leaves the text box free: a typed message may be its answer.
+          && !sessionPending.some((entry) => isNonBlockingPendingRequest(entry.request))
           // A closed card's answer is on its way: the send waits for it (below).
           && closingPendingInputsOf(peekClosingPendingInputs(), selectedSessionId).length === 0)
         || (sendRedirectsPending && crossMachineSendsElsewhere(selectedSession?.crossMachineHandoff))
@@ -28569,7 +28575,18 @@ function AgentChatPaneContent({
           // Opaque: it can float over transcript text (ChatSurfaceShell `overlayFooter`).
           className="mx-auto w-full max-w-[var(--chat-column,52rem)] bg-[color:var(--chat-canvas-bg)]"
         >
-          <AskQuestionComposer
+          {steeringNativeCard?.kind === "apple-plan" ? (
+            <ApplePlanComposer
+              key={steeringPendingInput.itemId}
+              request={steeringPendingInput.request}
+              card={steeringNativeCard.card}
+              responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
+              error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
+              onAnswer={(answers) => { void handleApproval(steeringPendingInput.itemId, "accept", null, answers); }}
+              onDecline={() => handleApproval(steeringPendingInput.itemId, "decline")}
+              onClose={() => handleApproval(steeringPendingInput.itemId, "cancel")}
+            />
+          ) : <AskQuestionComposer
             key={steeringPendingInput.itemId}
             request={steeringPendingInput.request}
             responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
@@ -28591,7 +28608,7 @@ function AgentChatPaneContent({
             onDismiss={isDismissiblePendingRequest(steeringPendingInput.request)
               ? () => { void handleDismissPendingInput(steeringPendingInput.itemId); }
               : null}
-          />
+          />}
         </div>
       ) : null}
       {claudeModUi}

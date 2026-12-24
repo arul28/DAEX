@@ -6,7 +6,7 @@ private let cloudAtRestLog = Logger(subsystem: "com.ade.ios", category: "cloud-a
 // What the account server keeps for ADE Cloud lanes while no computer is
 // awake (contract.ts, "ADE without a computer"): one project's overview, the
 // Git summary of each lane, the copies of its CLI and shell sessions, the
-// CTO's account copy, the agent limits, and the Linear reads. The
+// CTO's account copy, the always-allow rules, and the Linear reads. The
 // phone reads them with its own account sign-in. A read never wakes a
 // computer.
 //
@@ -475,10 +475,11 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
 
   var isMac: Bool { os == "mac" }
   var isIphone: Bool { os == "iphone" }
-  var osLabel: String {
-    if isMac { return "Mac lanes" }
-    if isIphone { return "Cloud iPhone" }
-    return "Linux lanes"
+  /// What it starts without asking, as the list says it.
+  var startsLine: String {
+    if isMac { return "Starts cloud Macs" }
+    if isIphone { return "Starts the cloud iPhone" }
+    return "Starts Linux computers"
   }
 
   var displayTitle: String {
@@ -505,15 +506,6 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
     }
   }
 
-  var displaySubtitle: String {
-    switch scope {
-    case "all": return "Any chat or scout on any machine"
-    case "project": return "On all machines"
-    case "scout": return "Scout on all machines"
-    default: return "This chat only"
-    }
-  }
-
   var symbolName: String {
     switch scope {
     case "all": return "globe"
@@ -536,93 +528,18 @@ struct CloudAgentAlwaysAllowRule: Codable, Equatable, Identifiable {
   }
 }
 
-/// What an unattended agent may spend (`GET /cloud/limits`), with the
+/// The account's saved always-allow rules (`GET /cloud/limits`), with the
 /// revision a write names in `ifRevision`.
-struct CloudAgentLimitsState: Decodable, Equatable {
-  struct Limits: Decodable, Equatable {
-    let unattendedSpend: Bool
-    let machinesPerDay: Int
-    let maxShape: String
-    let extraDiskMonthCents: Int?
-    /// "May they start a Mac?": with `unattendedSpend` on, an unattended agent may start a
-    /// DAEX Cloud Mac with no card. False when unset (every preset) and from an older server.
-    let allowMacStart: Bool
-    /// Saved always-allow rules for starting DAEX Cloud lane computers. Empty from an older server.
-    let alwaysAllow: [CloudAgentAlwaysAllowRule]
-
-    private enum CodingKeys: String, CodingKey { case unattendedSpend, machinesPerDay, maxShape, extraDiskMonthCents, allowMacStart, alwaysAllow }
-
-    init(
-      unattendedSpend: Bool,
-      machinesPerDay: Int,
-      maxShape: String,
-      extraDiskMonthCents: Int?,
-      allowMacStart: Bool = false,
-      alwaysAllow: [CloudAgentAlwaysAllowRule] = []
-    ) {
-      self.unattendedSpend = unattendedSpend
-      self.machinesPerDay = machinesPerDay
-      self.maxShape = maxShape
-      self.extraDiskMonthCents = extraDiskMonthCents
-      self.allowMacStart = allowMacStart
-      self.alwaysAllow = alwaysAllow
-    }
-
-    init(from decoder: Decoder) throws {
-      let c = try decoder.container(keyedBy: CodingKeys.self)
-      unattendedSpend = c.lenient(Bool.self, forKey: .unattendedSpend) ?? true
-      machinesPerDay = c.lenient(Int.self, forKey: .machinesPerDay) ?? 3
-      maxShape = c.lenient(String.self, forKey: .maxShape) ?? "4x16"
-      extraDiskMonthCents = c.lenient(Int.self, forKey: .extraDiskMonthCents)
-      allowMacStart = c.lenient(Bool.self, forKey: .allowMacStart) ?? false
-      alwaysAllow = (try? c.decodeIfPresent([CloudAgentAlwaysAllowRule].self, forKey: .alwaysAllow)) ?? []
-    }
-  }
-
-  let limits: Limits
+struct CloudAlwaysAllowState: Decodable, Equatable {
+  let alwaysAllow: [CloudAgentAlwaysAllowRule]
   let revision: String?
 
   private enum CodingKeys: String, CodingKey { case limits, revision }
 
-  init(limits: Limits, revision: String?) {
-    self.limits = limits
-    self.revision = revision
-  }
-
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    limits = try c.decode(Limits.self, forKey: .limits)
+    alwaysAllow = try c.decode(CloudAlwaysAllowed.self, forKey: .limits).alwaysAllow
     revision = c.lenient(String.self, forKey: .revision)
-  }
-
-  /// The three levels the desktop names (`CLOUD_LIMITS_PRESETS` in `shared/adeCloud.ts`).
-  static let presets: [String: Limits] = [
-    "ask": Limits(unattendedSpend: false, machinesPerDay: 1, maxShape: "4x8", extraDiskMonthCents: nil),
-    "balanced": Limits(unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", extraDiskMonthCents: nil),
-    "hands_off": Limits(unattendedSpend: true, machinesPerDay: 10, maxShape: "4x32", extraDiskMonthCents: nil),
-  ]
-
-  /// The level these limits match, or `custom` (`cloudLimitsPresetOf`).
-  var preset: String {
-    Self.presets.first { _, candidate in
-      candidate.unattendedSpend == limits.unattendedSpend
-        && candidate.machinesPerDay == limits.machinesPerDay
-        && candidate.maxShape == limits.maxShape
-        && candidate.allowMacStart == limits.allowMacStart
-    }?.key ?? "custom"
-  }
-
-  /// The limits as the Settings screen shows them.
-  var phoneLimits: CloudPhoneLimits {
-    CloudPhoneLimits(
-      unattendedSpend: limits.unattendedSpend,
-      machinesPerDay: limits.machinesPerDay,
-      maxShape: limits.maxShape,
-      preset: preset,
-      extraDiskMonthCents: limits.extraDiskMonthCents,
-      allowMacStart: limits.allowMacStart,
-      alwaysAllow: limits.alwaysAllow
-    )
   }
 }
 
@@ -824,15 +741,18 @@ extension CloudServerClient {
     try decode(CloudCtoCopySummary.self, from: try await send("GET", "cloud/cto", query: [URLQueryItem(name: "origin", value: origin)]))
   }
 
-  func agentLimits() async throws -> CloudAgentLimitsState {
-    try decode(CloudAgentLimitsState.self, from: try await send("GET", "cloud/limits"))
+  func alwaysAllowed() async throws -> CloudAlwaysAllowState {
+    try decode(CloudAlwaysAllowState.self, from: try await send("GET", "cloud/limits"))
   }
 
-  /// Changes only the fields sent. A write that names an older revision is
-  /// refused with `limits_changed` (409): another device changed them first.
-  func setAgentLimits(_ changes: [String: Any], ifRevision: String?) async throws -> CloudAgentLimitsState {
-    let body = try JSONSerialization.data(withJSONObject: ["limits": changes, "ifRevision": ifRevision.map { $0 as Any } ?? NSNull()])
-    return try decode(CloudAgentLimitsState.self, from: try await send("PUT", "cloud/limits", body: body))
+  /// A write that names an older revision is refused with `limits_changed`
+  /// (409): another device changed the list first.
+  func setAlwaysAllowed(_ rules: [CloudAgentAlwaysAllowRule], ifRevision: String?) async throws -> CloudAlwaysAllowState {
+    let body = try JSONSerialization.data(withJSONObject: [
+      "limits": ["alwaysAllow": rules.map(\.jsonDictionary)],
+      "ifRevision": ifRevision.map { $0 as Any } ?? NSNull(),
+    ])
+    return try decode(CloudAlwaysAllowState.self, from: try await send("PUT", "cloud/limits", body: body))
   }
 
   /// One fixed Linear read (`CLOUD_LINEAR_OPS`) with the project's Linear connection.

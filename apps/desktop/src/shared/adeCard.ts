@@ -26,6 +26,7 @@
  */
 
 import { buildDeeplink, type DeeplinkTarget } from "./deeplinks";
+import type { DevicePickKind, DevicePickScope } from "./devicePicks";
 import type { AppNavigationTarget } from "./types/core";
 import type { ToolHoldEndedBy, ToolHoldKind, ToolHoldOrigin, ToolHoldPhase } from "./types/toolHolds";
 
@@ -72,6 +73,8 @@ export type AdeCardVariant =
    * `fallbackText`. See {@link AdeCardPhoneLink}.
    */
   | "apple_phone_link"
+  /** Where one kind of device work runs in this chat, with Change (`./devicePicks.ts`). */
+  | "device_pick"
   | (string & {});
 
 /** Semantic row glyph. Surfaces map these to their own icon vocabulary. */
@@ -164,6 +167,26 @@ export type AdeCardPayload = {
   toolHold?: AdeCardToolHold | null;
   /** On `apple_phone_link`: what the phone opens. */
   phoneLink?: AdeCardPhoneLink | null;
+  /** On `device_pick`: the place the work runs, and whose pick it is. */
+  devicePick?: AdeCardDevicePick | null;
+};
+
+/** A `device_pick` line's place. */
+export type AdeCardDevicePick = {
+  kind: DevicePickKind;
+  place: string;
+  label: string;
+  /** A computer's account key and system, for its icon. */
+  machineKey?: string | null;
+  platform?: string | null;
+  /** Null: nobody picked, DAEX ran it on the one obvious place. */
+  scope: DevicePickScope | null;
+  /** Its price in words, for a paid place. */
+  price?: string | null;
+  /** "Use next time": where what starts next runs, while this chat stays where it is. */
+  next?: { label: string; scope: DevicePickScope } | null;
+  /** The work moved on since: a newer line says where it runs now, and this one has no Change. */
+  past?: boolean;
 };
 
 /**
@@ -228,6 +251,7 @@ export const KNOWN_ADE_CARD_VARIANTS: readonly AdeCardVariant[] = [
   "cloud_disk_limit",
   "cloud_lane_action",
   "tool_handoff",
+  "device_pick",
 ];
 
 export function isKnownAdeCardVariant(variant: string | null | undefined): boolean {

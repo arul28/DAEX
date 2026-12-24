@@ -82,7 +82,7 @@ type CliActionsState = {
   respondingIds: ReadonlySet<string>;
   answer: (
     request: PendingInputRequest,
-    decision: "accept" | "decline",
+    decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
   ) => Promise<void>;
   /** A read or an action that failed, with a retry for a read. */
@@ -220,7 +220,7 @@ function CliActionsStateProvider({
 
   const answer = useCallback(async (
     request: PendingInputRequest,
-    decision: "accept" | "decline",
+    decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
   ) => {
     const itemId = cardId(request);
@@ -518,7 +518,7 @@ function CliCard({
   responding: boolean;
   onAnswer: (
     request: PendingInputRequest,
-    decision: "accept" | "decline",
+    decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
   ) => Promise<void>;
 }) {
@@ -637,6 +637,7 @@ function CliCard({
         chatProvider={provider}
         onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
         onDecline={decline}
+        {...(nativeCard.card.where ? { onClose: () => { void onAnswer(request, "cancel"); } } : {})}
       />
     );
   }

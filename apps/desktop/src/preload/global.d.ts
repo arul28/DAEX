@@ -23,7 +23,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -3257,6 +3257,16 @@ declare global {
           args: ChatSetDeviceSourceArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ChatDeviceSourcesResult>;
+        /** Where one kind of device work runs for a chat, and where it could. Absent on an older brain. */
+        getDevicePick?: (
+          args: { sessionId: string; kind: import("../shared/devicePicks").DevicePickKind },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/devicePicks").DevicePickPanel>;
+        /** The person moves it, for this chat, lane, project or everywhere. */
+        setDevicePick?: (
+          args: import("../shared/devicePicks").DevicePickSetArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/devicePicks").DevicePickPanel>;
         /** Whether Claude may run with Full access as root on the chat's machine. */
         getRootFullAccess?: (pin: OpenProjectBinding | null) => Promise<AgentChatRootFullAccessState>;
         /** The person allows (or stops allowing) Full access as root on the chat's machine. */
@@ -5876,9 +5886,9 @@ declare global {
         cloudSignInSaveKey?: (id: CloudSignInId, key: string) => Promise<CloudSignInStatus | null>;
         cloudSignInRemove?: (id: CloudSignInId) => Promise<CloudSignInStatus | null>;
         onCloudSignInChanged?: (cb: () => void) => () => void;
-        /** What unattended agents may do on ADE Cloud (account vault; no pin). */
-        getAgentLimits?: () => Promise<CloudAgentLimits | null>;
-        setAgentLimits?: (limits: Partial<CloudAgentLimits>) => Promise<CloudAgentLimits | null>;
+        /** The account's always-allow rules (account vault; no pin). */
+        getAgentLimits?: () => Promise<CloudAlwaysAllow | null>;
+        setAgentLimits?: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">) => Promise<CloudAlwaysAllow | null>;
         /** The account's plan (no pin): extra hours for paid accounts, and Stripe's pages in the browser. */
         setExtraHours?: (enabled: boolean) => Promise<CloudAccountState | null>;
         /**

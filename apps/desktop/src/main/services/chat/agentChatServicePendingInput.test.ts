@@ -859,6 +859,52 @@ describe("createAgentChatService", () => {
       first.service.forceDisposeAll();
     });
 
+    // A device card spends credits or uses the person's computers: a restart
+    // must not lose it, and only their own first answer counts.
+    it("keeps a device card over a restart, takes one answer to it, and reads only the person's own messages", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const host = () => ({
+        pickFor: () => null, onPersonMessage: vi.fn(), answerAfterRestart: vi.fn(async () => {}),
+        panel: vi.fn(), set: vi.fn(), askNow: vi.fn(), personChose: vi.fn(),
+      });
+      const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      void first.service.requestChatInput({
+        chatSessionId: session.id,
+        title: "Where should iPhone work run?",
+        body: "Where should iPhone work run?",
+        blocking: false,
+        providerMetadata: { applePlanChoice: { v: 1, planId: "where:1", intent: "preview", question: "Where should iPhone work run?", options: [{ id: "machine:57d1000000000000", label: "Mac Studio", costKind: "free" }], where: { kind: "ios", scopes: ["chat"], defaultScope: "chat" } } },
+        questions: [{ id: "apple_plan_option", header: "Where", question: "Where should iPhone work run?", options: [{ label: "Mac Studio", value: "machine:57d1000000000000" }] }],
+      }).catch(() => {});
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request");
+      await flushAllQueuedTranscriptWrites();
+      installRealTranscriptParser();
+
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+      const restarted = createService({ laneService: first.laneService, sessionService: first.sessionService }).service;
+      const picks = host();
+      restarted.setDevicePickHost(picks);
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
+      expect(restarted.openDeviceCards(session.id).map((request) => request.itemId)).toEqual([card.event.itemId]);
+
+      // The card never holds the text box.
+      await restarted.sendMessage({ sessionId: session.id, text: "use the mac studio" }, { awaitDispatch: true, author: { kind: "guest", userId: "u2", name: "Guest" } });
+      await Promise.resolve();
+      expect(picks.onPersonMessage).not.toHaveBeenCalled();
+
+      const answer = { sessionId: session.id, itemId: card.event.itemId };
+      // The way a typed "no" answers it.
+      await restarted.respondToDaexCard({ ...answer, decision: "decline" });
+      await restarted.respondToInput({ ...answer, decision: "accept", answers: { apple_plan_option: ["machine:57d1000000000000"] } });
+      expect(picks.answerAfterRestart.mock.calls).toEqual([[session.id, expect.objectContaining({ itemId: card.event.itemId }), null]]);
+      expect(restarted.openDeviceCards(session.id)).toEqual([]);
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
     // The busy list decides whether a DAEX Cloud computer may sleep: a working
     // agent counted as waiting is cut off in the middle of its turn.
     it("counts work past or behind an open card as busy, and a card with nothing running as waiting", async () => {

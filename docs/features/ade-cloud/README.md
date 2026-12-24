@@ -60,7 +60,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `cloudPendingCreates.ts`, `cloudMachineCopy.ts`,
   `cloudInstanceOps.ts` — the machine list, lane create/join, tier move.
 - `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` — sleep, wake for
-  use, agent limits.
+  use.
+- `cloudAlwaysAllow.ts`, `cloudAgentActions.ts` (`approve`) - who may start a
+  computer without asking.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
   `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
@@ -389,8 +391,7 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   the saved `cloudDefaultOs` (synced account setting) applies only to a
   person's own picks on desktop and web. Agents, DAEX MCP, automations and
   `daex` without `--os mac` start Linux, and an agent's Mac start needs the
-  person's yes, unless the person said yes to "May they start a Mac?"
-  (`CloudAgentLimits.allowMacStart`, below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
+  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
   their own components (`CloudMacRowNote`, `CloudMacExplainer`,
   `CloudMacSizeCard`, `CloudMacRateRow`), each fact in one of them.
 - **Known limit.** The phone doesn't read the synced `cloudDefaultOs`: its
@@ -410,7 +411,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
   every lane (city or list) with What uses the disk / Change size / Grow disk /
   Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
-  invites, sign-ins, agent limits, Free up space, saved lane work. Disk and
+  invites, sign-ins, the always-allowed list, Free up space, saved lane work. Disk and
   "work not on GitHub" come from each computer's idle report, so the dashboard
   wakes nothing.
 - **Web**: the same page; with no computer online it reads `GET /cloud/account`
@@ -2062,7 +2063,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 
 ### Sign-ins in the account vault
 
-- Kind `integration`, scope `all`: `cloud-budget` (agent limits),
+- Kind `integration`, scope `all`: `cloud-budget` (always-allow rules),
   `cloud-key-<provider>` (saved DAEX Cloud keys). Kind `provider_login`:
   `<provider>/<origin>.<slot>` and Claude passes `claude-pass/<12 hex>`. The
   setting `providerLogins.cloud` says which sign-in DAEX Cloud uses per provider.
@@ -2269,8 +2270,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
 `cloud.status` (`daex cloud status`) answers from one computer list and one
 account read, wakes nothing and never throws for "no DAEX Cloud": `canStartLane`,
 plan, credits, disk, computers, lanes (with `deletesAt`), sizes and
-`defaultSize`, agent limits, `lanesComputerDeleted`. `list`, `hours` and
-`limits` are narrow views. DAEX MCP read access, the phone and a projectless
+`defaultSize`, `lanesComputerDeleted`. `list` and `hours` are narrow views. DAEX MCP read access, the phone and a projectless
 brain can read it.
 
 ### Health and a wake that waits
@@ -2333,52 +2333,50 @@ A local chat can keep its agent running on the person's own machine while offloa
 
 - **Scouts and the CTO** (`createLane`, `spawnChat` with `machine: "cloud"`,
   `runMachineAction`, or `daex cloud` / `daex apple` in their shell) go through
-  the same cloud approval gate as any other agent (saved always-allow rules,
-  limits, or a single approval card in their chat - never skipping approval and
+  the same cloud approval gate as any other agent (saved always-allow rules
+  or a single approval card in their chat - never skipping approval and
   never asking twice via `confirmDestructive`).
-- **Automations** with `execution.cloud` run each run as a launch under the agent
-  limits.
-- **Asking first**: `lane_launch`, `wake` (when the computer is asleep/stopped),
-  and `cloud_phone` (once per session start) ask with the same `approve()` gate:
-  a card in an attended chat, the agent limits (daily count,
-  largest size, credits) in a full-auto chat or automation. When a full-auto
-  chat (or scout) hits a limit or has unattended spending off, DAEX shows the
-  approval card in that chat; when nobody is watching (an automation run, a
-  DAEX MCP app, or a chatless caller), DAEX declines cleanly with no card. On a
-  cloud approval card (Linux lane, Mac lane, wake, or DAEX Cloud iPhone), the
-  one-time start stays the default action beside `Not now`, with the three
-  always-allow choices tucked behind one compact menu control: this agent (a
-  scout on every machine, or this chat; child chats do not inherit), any agent
-  in this project (by git repository, on all machines), or all agents in DAEX.
-  Only a person's own click on the card can save an always-allow (agents,
-  automations, DAEX MCP apps and CLI callers can never grant or widen one).
-  Saved rules live on the account in `CloudAgentLimits.alwaysAllow` (`GET/PUT
-  /cloud/limits`), keep Linux, Mac, and Cloud iPhone separate (both Mac and
-  Cloud iPhone use 5 credits a minute, 4 with ads, and both ask even in
-  full-auto chats unless explicitly allowed), never apply to outside DAEX MCP
-  apps, and still enforce credits, the daily count, largest size (Linux) and
-  plan limits (when a limit blocks an always-allowed start in a chat, DAEX asks
-  on a card instead of silently failing). The DAEX Cloud iPhone asks once when
-  starting a new session and never per tap, screenshot, or follow-up action
-  while that session is running. Every cloud approval card links directly to
-  Settings > DAEX Cloud > What agents may do (`#cloud-agent-limits` on
-  desktop/web, `CloudLimitsScreen` on iPhone), where every saved rule can be
-  viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
+- **Automations** with `execution.cloud` start each run's own Linux computer
+  with no card. An automation never stops to ask: saving it was the yes, also
+  to a Mac, the DAEX Cloud iPhone or one more computer that the run's agent
+  starts. Credits and the plan's computers are its caps. It is still refused a
+  size change and a delete of a computer it didn't make. Agents are told to
+  save an automation only when the person asks for one.
+- **Asking first**: every new computer (`lane_launch`), a Mac's `wake` and
+  `cloud_phone` (once per session start) ask the person through one `approve()`
+  gate, in a full-auto chat too (an automation excepted). A Linux computer's `wake` asks in an attended
+  chat and goes ahead alone in a full-auto chat or an automation. There are no
+  agent limits: credits and the plan's computers are the only caps. When nobody
+  is watching (a chatless caller), DAEX declines with no card. On a cloud approval card (Linux lane, Mac lane, wake, or DAEX Cloud
+  iPhone), the one-time start stays the default action beside `Not now`, with
+  the three always-allow choices tucked behind one compact menu control: this
+  agent (a scout on every machine, or this chat; child chats do not inherit),
+  any agent in this project (by git repository, on all machines; a renamed
+  repository keeps its rule once this computer proved the old address,
+  `repositoryKeys`), or all agents
+  in DAEX. Only a person's own click on the card can save an always-allow
+  (agents, automations, DAEX MCP apps and CLI callers can never grant or widen
+  one). Saved rules live on the account (`GET/PUT /cloud/limits`, the vault item
+  `cloud-budget`; both names date from the agent limits DAEX dropped), keep
+  Linux, Mac, and Cloud iPhone separate (both Mac and Cloud iPhone use 5 credits
+  a minute, 4 with ads), and never apply to outside DAEX MCP apps or to a Mac
+  started from a terminal. With no credits an always-allowed start is refused;
+  when DAEX can't read the credits it asks on a card. The DAEX Cloud iPhone asks
+  once when starting a new session and never per tap, screenshot, or follow-up
+  action while that session is running. Every cloud approval card links directly
+  to Settings > DAEX Cloud > Always allowed to start (`#cloud-agent-limits` on
+  desktop/web, `CloudAlwaysAllowedScreen` on iPhone), where every saved rule can
+  be viewed and removed. Older apps that don't know `adeCloudLaneApproval` still
   render the one-time start and Decline via standard question options.
-- **"May they start a Mac?"** (`CloudAgentLimits.allowMacStart`, default
-  false in every preset): with "make or change computers" also on, a
-  full-auto chat or an automation may start a DAEX Cloud Mac with no card,
-  within the daily count; otherwise a Mac start shows the card unless a saved
-  Mac always-allow rule covers the caller. Turning `allowMacStart` on is
-  loosening the limits, so it needs the person. Desktop and web Settings show it
-  under Largest size (`CloudAgentLimitsCard`), the phone in `CloudLimitsScreen`,
-  the CLI as `daex cloud limits --allow-mac-start on|off`. `PUT /cloud/limits`
-  keeps both `allowMacStart` and `alwaysAllow` through a save of any other
-  field, and the `saveLimits` account call passes them on.
+- **Older apps** still show and apply their own agent limits. `/cloud/limits`
+  passes those fields through (`OLD_APP_FIELDS` in `alwaysAllow.ts`), and a
+  computer sends them to the phone (`OLD_PHONE_LIMITS_FIELDS` in
+  `syncRemoteCommandService.ts`), because those apps can't read the answer
+  without them.
 - **A chatless terminal** is refused (it cannot prove a person;
   `mayUseUserOnlyActions`).
-- **DAEX MCP** with write access is an unattended agent; resize, delete, move,
-  cancel and loosening limits always need the person; read-only connections can
+- **DAEX MCP** with write access is an unattended agent; a new computer, resize,
+  delete, move and cancel always need the person; read-only connections can
   read the account (`remoteMcpCommandPolicy.ts`, `isCloudAccountRead`).
 - **The card**: one question, an impact line, one line per yes; no "No" option
   (Decline says no); no answer in 5 minutes is no; a card closed by a stopped turn
@@ -2523,7 +2521,7 @@ and cloud automations send it with no computer. Routes:
 
 The server keeps the rule (`cloud_automations`, `automations.ts`) and watches its
 trigger: schedules in the rule's IANA zone, webhooks forwarded by the relay and
-signed per hook. Each run is a server launch under the agent limits; one at a
+signed per hook. Each run is a server launch; one at a
 time per rule; a storm pauses the rule. When the chat ends, the cron saves chats
 and backups and deletes the computer, keeping the lane. A run that cannot start
 fails before anything is made and the person hears by push (and at most one

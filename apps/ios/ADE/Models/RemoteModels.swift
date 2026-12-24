@@ -6276,6 +6276,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var toolHold: AgentChatAdeCardToolHold? = nil
   /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
   var phoneLink: AgentChatAdeCardPhoneLink? = nil
+  /// `device_pick`: where one kind of device work runs in the chat.
+  var devicePick: AgentChatAdeCardDevicePick? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6283,7 +6285,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink, devicePick
   }
 
   init() {}
@@ -6308,6 +6310,39 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
     phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
+    devicePick = try? container.decodeIfPresent(AgentChatAdeCardDevicePick.self, forKey: .devicePick)
+  }
+}
+
+/// `device_pick`'s place, raw (`AdeCardDevicePick`). `WorkDevicePickFacts` checks it before use.
+struct AgentChatAdeCardDevicePick: Decodable, Equatable {
+  struct Next: Decodable, Equatable {
+    var label: String?
+  }
+
+  var kind: String?
+  var place: String?
+  var label: String?
+  var machineKey: String?
+  var platform: String?
+  var scope: String?
+  var price: String?
+  var next: Next?
+  var past: Bool?
+
+  private enum CodingKeys: String, CodingKey { case kind, place, label, machineKey, platform, scope, price, next, past }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    place = try? c.decodeIfPresent(String.self, forKey: .place)
+    label = try? c.decodeIfPresent(String.self, forKey: .label)
+    machineKey = try? c.decodeIfPresent(String.self, forKey: .machineKey)
+    platform = try? c.decodeIfPresent(String.self, forKey: .platform)
+    scope = try? c.decodeIfPresent(String.self, forKey: .scope)
+    price = try? c.decodeIfPresent(String.self, forKey: .price)
+    next = try? c.decodeIfPresent(Next.self, forKey: .next)
+    past = try? c.decodeIfPresent(Bool.self, forKey: .past)
   }
 }
 
@@ -6440,6 +6475,12 @@ struct AgentChatAdeCardNavTarget: Decodable, Equatable {
   var detailTab: String?
   var branch: String?
   var issueIdentifier: String?
+}
+
+/// DAEX closed this card for a newer one that asks the same (`APPLE_PLAN_REPLACED`),
+/// which is not the person closing it.
+private func agentChatCardWasReplaced(_ answers: [String: RemoteJSONValue]?) -> Bool {
+  answers?["__closed"] == .string("replaced")
 }
 
 extension AgentChatEvent {
@@ -6589,6 +6630,7 @@ extension AgentChatEvent {
     case suggestion
     case targetItemId
     case resolution
+    case answers
     case revisedPrompt
     case savedPath
     case url
@@ -6790,7 +6832,8 @@ extension AgentChatEvent {
     case "pending_input_resolved":
       self = .pendingInputResolved(
         itemId: try container.decode(String.self, forKey: .itemId),
-        resolution: try container.decode(String.self, forKey: .resolution),
+        resolution: agentChatCardWasReplaced(try? container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .answers))
+          ? "replaced" : try container.decode(String.self, forKey: .resolution),
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "status":

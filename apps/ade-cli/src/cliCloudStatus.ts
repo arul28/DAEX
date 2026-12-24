@@ -228,13 +228,6 @@ export function formatCloudStatus(value: unknown): string {
     rows.push(["Computers", `${String(computers.inUse ?? "—")}${of} cloud ${computers.inUse === 1 && !of ? "computer" : "computers"} (asleep or not) · ${String(computers.awake ?? 0)} awake`]);
   }
   rows.push(["Default size", typeof status.defaultSize === "string" ? status.defaultSize : "unknown here (the app's choice)"]);
-  const agents = isRecord(status.agents) ? status.agents : null;
-  if (agents) {
-    const sizes = Array.isArray(agents.sizesAllowed) ? agents.sizesAllowed.join(", ") : "—";
-    rows.push(["Agents", agents.unattendedSpend === true
-      ? `${String(agents.newComputersLeftToday ?? 0)} of ${String(agents.newComputersPerDay ?? 0)} new computers left today · alone up to: ${sizes}`
-      : `agents nobody watches may not use ${words.noun}; attended agents ask in their chat`]);
-  }
   const width = Math.max(...rows.map(([label]) => label.length));
   for (const [label, text] of rows) lines.push(`${label.padEnd(width)}  ${text}`);
   const lanes = Array.isArray(status.lanes) ? status.lanes.filter(isRecord) : [];

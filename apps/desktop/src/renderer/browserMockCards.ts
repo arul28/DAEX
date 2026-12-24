@@ -17,7 +17,7 @@ const connect = (provider: string, more: Record<string, unknown> = {}) => ({
 const cloud = (os: string, question: string, specsLine: string, confirmLabel: string, more: Record<string, unknown> = {}) => ({
   metadata: { [CLOUD_LANE_APPROVAL_METADATA_KEY]: {
     v: 1, os, question, specsLine, confirmLabel,
-    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask. Limits still apply." : "Uses credits every time. Limits still apply.",
+    alwaysAllowNote: os === "linux" ? "Macs and iPhone still ask." : "Uses credits every time.",
     alwaysAllowOptions: [
       option("Release Scout", "always_agent", { hint: "On all machines" }),
       option("Any agent in acme/web", "always_project", { hint: "On all machines" }),
@@ -84,7 +84,7 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   publish: { metadata: { [PROJECT_PUBLISH_METADATA_KEY]: { reason: "So the tests can run on every change.", suggestedName: "launch-site", suggestedOwner: "acme", defaultPrivate: true, githubConnected: true, currentStorageKind: "daex" } } },
   "cloud-linux": cloud("linux", "Start a lane on DAEX Cloud?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.", "Start it", { detailLine: "If this repository's setup needs more than 4 GB, DAEX uses Medium (it uses 1 credit an hour) instead." }),
   "cloud-mac": cloud("mac", "Start a lane on a DAEX Cloud Mac?", "6 CPU, 8 GB, 20 GB drive · 5 credits a minute · 4 with ads", "Start the Mac"),
-  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "Your agents reached today's limit of 20 new computers a day.", alwaysAllowOptions: [] }),
+  "cloud-iphone": cloud("iphone", "Start the DAEX Cloud iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", "Start the iPhone", { limitNotice: "DAEX couldn't verify your DAEX Cloud credits right now, so it asked first.", alwaysAllowOptions: [] }),
   "app-connect": { metadata: { [COMPOSIO_CONNECT_METADATA_KEY]: { toolkitSlug: "slack", appName: "Slack", reason: "To post the release notes in #launch.", redirectUrl: "https://example.com/connect", connectionId: "mock" } } },
   "app-mail": appAction([action("gmail", "Send email", "write", {
     To: "sam@example.com",
