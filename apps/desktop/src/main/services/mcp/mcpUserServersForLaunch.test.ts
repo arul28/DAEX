@@ -9,6 +9,7 @@ import { createNpxDirectLauncher, npxCacheInstallDir } from "./npxDirectLaunch";
 import { resolveTrackedCliUserMcp } from "./trackedCliUserMcp";
 import { scanProviderMcpConfigs } from "./mcpProviderConfigScan";
 import { createMcpRegistryAuthTokenResolver } from "./mcpRegistryService";
+import { renewMcpSignInsForLaunch } from "../chat/mcpRegistryLaunch";
 
 let root: string;
 
@@ -42,6 +43,31 @@ describe("the user's MCP servers at launch", () => {
     expect(result.registryConfigured).toBe(true);
     expect(result.off).toBe(true);
     expect(result.accessToken).toBeUndefined();
+  });
+  it("one server that doesn't answer holds up one start, not every start for the next five minutes", async () => {
+    vi.useFakeTimers();
+    try {
+      const servers = [{ name: "example", url: "https://renewal.test/mcp" }];
+      const waited = async (renew: () => Promise<{ accessToken?: string }>): Promise<number> => {
+        const from = Date.now();
+        const start = renewMcpSignInsForLaunch(servers, renew).then(() => Date.now() - from);
+        await vi.advanceTimersByTimeAsync(10_000);
+        return await start;
+      };
+      let answerLate!: (answer: { accessToken: string }) => void;
+      expect(await waited(() => new Promise((resolve) => { answerLate = resolve; }))).toBe(10_000);
+      const tried = vi.fn(() => new Promise<never>(() => {}));
+      expect(await waited(tried)).toBe(0);
+      expect(tried).toHaveBeenCalledOnce();
+      // The first try renews after all: the next expired sign-in is waited for again.
+      answerLate({ accessToken: "fresh" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await waited(tried)).toBe(10_000);
+      vi.advanceTimersByTime(5 * 60_000);
+      expect(await waited(tried)).toBe(10_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("imports user provider configs while excluding repository configs", () => {
     const home = path.join(root, "home");

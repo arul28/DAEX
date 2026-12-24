@@ -1364,6 +1364,50 @@ extension SyncService {
     return machineFleet?.liveMachineKeys.first { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
   }
 
+  /// What each connected computer keeps for a cloud scout (`chat.heldStart`):
+  /// first messages that still wait, and those that will not be sent
+  /// (`refused`; an older computer names none). One that gives no answer soon
+  /// counts as keeping nothing, so a send goes on as it always did.
+  private func keptFirstMessages(_ bot: BotSummary) async -> [(brainKey: String, held: [[String: Any]], refused: [[String: Any]])] {
+    guard botHomeView(bot).kind == .cloud else { return [] }
+    var brains = Array(machineFleet?.liveMachineKeys ?? []).filter { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
+    if let focused = anyLiveBotsBrain(), !brains.contains(focused) { brains.append(focused) }
+    var kept: [(brainKey: String, held: [[String: Any]], refused: [[String: Any]])] = []
+    for brainKey in brains {
+      let payload: [String: Any] = ["botId": bot.id, "method": "chat.heldStart", "args": [String: Any]()]
+      let raw = try? await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
+      guard let answer = raw as? [String: Any] else { continue }
+      kept.append((brainKey, answer["held"] as? [[String: Any]] ?? [], answer["refused"] as? [[String: Any]] ?? []))
+    }
+    return kept
+  }
+
+  /// While a connected computer still keeps an earlier message for this scout,
+  /// a new one waits behind it there. False: none does, so it goes its own way.
+  func sendBehindKeptMessage(botId: String, text: String, messageId: String, hasFiles: Bool) async throws -> Bool {
+    guard let bot = BotsStore.shared.bot(botId) else { return false }
+    guard let brainKey = await keptFirstMessages(bot).first(where: { !$0.held.isEmpty })?.brainKey else { return false }
+    guard !hasFiles else { throw BotRegistryRefusal(message: "An earlier message still waits to be sent. Send files once it's gone.") }
+    let payload: [String: Any] = ["botId": botId, "method": "chat.startScout", "args": ["text": text, "clientSendId": messageId]]
+    _ = try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: Self.startScoutTimeoutNanoseconds, disconnectOnTimeout: false)
+    return true
+  }
+
+  /// A message a connected computer kept and will not send: this phone holds
+  /// it from here, with its reason, so the page shows it with Retry. It stays
+  /// here also when the computer's own copy can't be dropped now.
+  func takeRefusedFirstMessages(_ bot: BotSummary) async {
+    for kept in await keptFirstMessages(bot) {
+      for row in kept.refused {
+        guard let id = row["id"] as? String, let text = row["text"] as? String,
+              BotsStore.shared.holdFirstMessage(text, for: bot.id, clientSendId: id) else { continue }
+        BotsStore.shared.noteFirstMessageFailure((row["reason"] as? String) ?? "\(Brand.name) couldn't send this message.", for: bot.id, messageId: id)
+        let payload: [String: Any] = ["botId": bot.id, "method": "chat.cancelStart", "args": ["clientSendId": id]]
+        _ = try? await sendBotsCall(payload, fleetKey: kept.brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
+      }
+    }
+  }
+
   /// A plain send for a resting cloud scout, through the account's queue.
   /// Nil when the queue can't carry it (attachments, options, no chat yet).
   /// `heldForNewComputer`: its computer was deleted, so this phone holds the
@@ -2447,8 +2491,9 @@ final class BotsStore: ObservableObject {
     return heldFirstMessage(for: botId)?.failureMessage != nil || pending.allSatisfy { $0.failureMessage != nil }
   }
 
+  /// One that failed stays until the person sends it again or drops it.
   private static func isFromLastDay(_ entry: HeldFirstMessage) -> Bool {
-    heldDate(entry.heldAt).map { $0 > Date().addingTimeInterval(-24 * 60 * 60) } ?? false
+    entry.failureMessage != nil || heldDate(entry.heldAt).map { $0 > Date().addingTimeInterval(-24 * 60 * 60) } ?? false
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.

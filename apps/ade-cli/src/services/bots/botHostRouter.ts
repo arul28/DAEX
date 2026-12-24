@@ -1302,11 +1302,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       const clientSendId = isRecord(req.args) && typeof req.args.clientSendId === "string" && req.args.clientSendId.trim()
         ? req.args.clientSendId.trim().slice(0, 200)
         : null;
+      const wasRefused = clientSendId !== null && deferred.refused(req.botId).some((entry) => clientSendId === (entry.clientSendId || entry.ask.requestId));
       const removal = deferred.removePersonStarts(req.botId, clientSendId);
       if (!removal.ok) {
         throw new BotCallError(`Couldn't clear queued messages for this ${BRAND.BOT_NOUN} on this computer.`, "cancel_failed");
       }
-      if (removal.left === 0) {
+      // A refused message waited for no launch, so dropping it ends none.
+      if (removal.left === 0 && !wasRefused) {
         launchCancelGeneration.set(req.botId, (launchCancelGeneration.get(req.botId) ?? 0) + 1);
         launchesAsked.delete(req.botId);
         launchesInFlight.delete(req.botId);

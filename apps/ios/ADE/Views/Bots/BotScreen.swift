@@ -183,6 +183,10 @@ struct BotScreen: View {
         wireLive(bot)
         await load(bot, view: view)
       }
+      .task(id: loadKey(bot, view: view)) {
+        guard fixture == nil else { return }
+        await syncService.takeRefusedFirstMessages(bot)
+      }
       .task(id: cloudStart.startPollKey(bot: bot, view: view, phase: phase, isActive: scenePhase == .active, store: store)) {
         guard fixture == nil else { return }
         await cloudStart.followBotStart(
