@@ -998,6 +998,62 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
   });
+
+  it.each([
+    { read: "cancelled", savedChat: false, stopped: [LAUNCH], restored: 0 },
+    { read: "running", savedChat: false, stopped: [], restored: 0 },
+    { read: "no answer", savedChat: false, stopped: [], restored: 0 },
+    { read: "cancelled", savedChat: true, stopped: [], restored: 0 },
+    { read: "no answer", savedChat: true, stopped: [], restored: 1 },
+  ])("a launch that reads $read once it runs here (continues a saved chat: $savedChat)", async ({ read, savedChat, stopped, restored }) => {
+    const cancels: string[] = [];
+    let restores = 0;
+    let started = false;
+    let joined = () => {};
+    let tell!: (event: ChatLaunchEvent) => void;
+    const current = baseSnapshot(savedChat
+      ? { kind: "lane", phase: "completed", sessionId: null, sessionCreated: false, agentStarted: false }
+      : { agentStarted: false }) as never;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgcancel1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          if (started && read === "no answer") throw new Error("offline");
+          const request = { ...makeRequest(), ...(savedChat ? { continueChat: { machineKey: "old", chatId: "chat-1" } } : {}) };
+          return { launchId: LAUNCH, kind: "chat", state: started ? read : "joined", request, stages: [] };
+        },
+        reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+          if (update.state === "joined") return {};
+          // The pipeline here goes on to its end, so the follow ends too.
+          if (update.state === "running") queueMicrotask(() => tell({ type: "launch-updated", launch: baseSnapshot({ phase: "completed" }) } as unknown as ChatLaunchEvent));
+          joined();
+          throw new CloudApiError("This launch isn't running.", "launch_closed", 409);
+        },
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      // A setup's report is refused while the computer still joins the account.
+      afterJoin: () => new Promise<void>((resolve) => { if (savedChat) resolve(); else joined = resolve; }),
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      continueChat: async () => { restores += 1; return { sessionId: "chat-1", promptSent: true } as never; },
+      launches: async () => ({
+        start: async () => { started = true; return current; },
+        get: async () => current,
+        cancelKeepingLane: async (id) => { cancels.push(id); },
+        subscribe: (cb) => { tell = cb; return () => {}; },
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+    expect({ cancels, restores }).toEqual({ cancels: stopped, restores: restored });
+  });
 });
 
 describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
