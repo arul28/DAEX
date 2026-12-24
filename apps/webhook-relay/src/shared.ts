@@ -1,4 +1,5 @@
-// Leaf helpers shared by the relay router modules. Imports nothing local.
+// Leaf helpers shared by the relay router modules. Imports nothing from this Worker.
+import { constantTimeEqual, toHex } from "../../worker-common/src/crypto";
 
 export type RelayEnv = {
   DB: D1Database;
@@ -228,10 +229,6 @@ export function readBoolean(source: Record<string, unknown> | null | undefined, 
   return typeof value === "boolean" ? value : null;
 }
 
-export function toHex(bytes: ArrayBuffer): string {
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 export function base64Encode(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -250,21 +247,6 @@ export function base64ToBytes(value: string): Uint8Array {
     bytes[index] = binary.charCodeAt(index);
   }
   return bytes;
-}
-
-export function constantTimeEqual(left: string, right: string): boolean {
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
-  let diff = a.length ^ b.length;
-  const length = Math.max(a.length, b.length);
-  for (let index = 0; index < length; index += 1) {
-    diff |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return diff === 0;
-}
-
-export async function sha256Hex(value: string | BufferSource): Promise<string> {
-  return toHex(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : value));
 }
 
 export function parseLimit(url: URL): number {

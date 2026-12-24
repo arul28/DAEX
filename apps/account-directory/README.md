@@ -68,7 +68,7 @@ path), stored by migration `0011` and returned on every row. A register that
 omits them keeps the stored values.
 
 Shown client text (`adeHome`, the device flow's `machine_name`) goes through
-`boundedDisplayText` (`src/displayText.ts`): it replaces control and format
+`boundedDisplayText` (`apps/worker-common/src/displayText.ts`): it replaces control and format
 characters, folds whitespace and cuts the length. It cleans, never refuses.
 
 ## A resting ADE Cloud computer in the machine list
@@ -333,10 +333,8 @@ D1 refuses every write, so the route can never fill it.
 ADE machines. ADE's model router reads it to rate each route (harness × model
 × effort). The Worker builds a new snapshot once a day.
 
-The contract is `src/modelRegistryContract.ts`. Its desktop copy is
-`apps/desktop/src/shared/routerRegistry.ts`, and
-`test/modelRegistryContract.test.ts` fails when the two disagree. The contract
-names each field and its units.
+The contract is `apps/desktop/src/shared/routerRegistry.ts`, which the desktop
+app and this Worker both import. It names each field and its units.
 
 | | |
 |---|---|
@@ -1832,7 +1830,7 @@ policy's Retention section lists what stays; change it with this code.
 
 Only `production` reports: `env.production` sets `SENTRY_ENVIRONMENT`, and
 anything else (this development Worker, `wrangler dev`) is `development`,
-which `src/sentry.ts` never sends. The minute cron checks in to one Sentry
+which `apps/worker-common/src/sentry.ts` never sends. The minute cron checks in to one Sentry
 cron monitor, `account-directory-cleanup` (`CLEANUP_MONITOR_CONFIG` in
 `src/index.ts`); change its schedule with `triggers.crons`.
 

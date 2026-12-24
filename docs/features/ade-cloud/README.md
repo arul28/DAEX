@@ -2644,8 +2644,9 @@ email a day per rule). See [automations](../automations/README.md).
 
 ### A scout's computer
 
-A [scout](../bots/README.md) whose home is DAEX Cloud has its own Small
-computer, on every plan including Free (Free pays for unattended time from its
+A [scout](../bots/README.md) whose home is DAEX Cloud has its own
+computer, Small unless the person picked another size (`sizeId`), on every plan
+including Free (Free pays for unattended time from its
 credits by the normal price rules). `POST /cloud/launches` with
 `kind: "bot"`, `bot: { botId }` makes it: no repository, lane or chat. One
 live computer per scout (409 `bot_has_computer`, `botComputers.ts`); it counts
@@ -3187,9 +3188,13 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   at boot (`50%` of `MemTotal`, `zstd`/`lz4`, zero persistent disk used,
   best-effort in containers without `/dev/zram0`) and exports a default
   RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
-  for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
+  for the brain/OS/CLI when `--max-old-space-size` is not already set). The
+  brain runs with that value too, because its terminals, agents and lane setup
+  inherit it; `brainHeapGrowth.ts` keeps the brain's own heap small without
+  lowering the limit or changing what they inherit. DAEX's
   own `typecheck` / `lint` / `lint:ci` scripts launch via
-  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
+  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`; the tool
+  replaces the launcher process on macOS and Linux), and
   `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
   and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
   atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`

@@ -984,10 +984,12 @@ extension CloudAccountRequestTests {
       projectOrigin: "github.com/acme/app",
       madeByPerson: true,
       launchId: "launch-bot-1",
-      clientSendId: "send-1"
+      clientSendId: "send-1",
+      sizeId: "medium"
     )
     let personJson = try JSONSerialization.jsonObject(with: JSONEncoder().encode(personBody)) as? [String: Any]
     XCTAssertEqual(personJson?["kind"] as? String, "bot")
+    XCTAssertEqual(personJson?["sizeId"] as? String, "medium", "the picked size must reach the server, which bills it")
     let adProof = personJson?["adProof"] as? [String: String]
     XCTAssertEqual(adProof?["chatId"], "launch-bot-1")
     XCTAssertEqual(adProof?["messageId"], "send-1")

@@ -4,7 +4,6 @@
 import {
   awaitAllBackgroundTasks,
   claimPeriodicRun,
-  constantTimeEqual,
   contentLengthExceedsLimit,
   type CursorRow,
   DEFAULT_RETENTION_DAYS,
@@ -18,13 +17,13 @@ import {
   readString,
   type RelayEnv,
   runAfterResponse,
-  sha256Hex,
   signGitHubWebhookBody,
   text,
   verifyGitHubSignature,
 } from "./shared";
+import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
 import { authenticateAccount, readBearerToken } from "./auth";
-import { logCloudflareTransient } from "./cloudflareTransient";
+import { logCloudflareTransient } from "../../worker-common/src/cloudflareTransient";
 
 type CursorCloudEventRow = {
   event_seq: number;

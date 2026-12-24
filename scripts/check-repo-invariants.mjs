@@ -38,6 +38,12 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
+ *  13. A Worker that bundles `apps/worker-common` lists it in its
+ *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  14. A new D1 migration has a four-digit number that no other one has.
+ *  15. A top-level function whose name starts with `_` is named somewhere
+ *      besides its declaration. ESLint's unused check skips `_` names, so a
+ *      leftover test hook stays unseen.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -421,7 +427,7 @@ export function checkDestructiveKvDbMigrationsDiff({
   );
 }
 
-function resolveBaseRef(root, explicitBaseRef) {
+export function resolveBaseRef(root, explicitBaseRef) {
   const candidates = explicitBaseRef
     ? [explicitBaseRef]
     : [
@@ -1331,16 +1337,13 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
 
 const SECRET_REDACTION_TOKEN_FILES = [
   "apps/desktop/src/shared/secretTokenShapes.ts",
-  "apps/account-directory/src/sentryScrub.ts",
-  "apps/push-relay/src/sentryScrub.ts",
-  "apps/tunnel-relay/src/sentryScrub.ts",
-  "apps/webhook-relay/src/sentryScrub.ts",
+  "apps/worker-common/src/sentryScrub.ts",
 ];
 
 /**
  * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
  * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
- * and in every Cloudflare Worker's Sentry scrubber.
+ * and in the Cloudflare Workers' Sentry scrubber.
  */
 export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1356,6 +1359,53 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
     }
     if (!/daex_git_v/.test(src)) {
       errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+    }
+  }
+  return errors;
+}
+
+const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
+const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
+
+/** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
+function importsReach(srcDirs, targetDir) {
+  const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
+    fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (file.startsWith(targetDir + path.sep)) return true;
+    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+      const base = path.resolve(path.dirname(file), specifier);
+      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fs.existsSync(name));
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
+ * Worker that bundles `apps/worker-common` without listing it there keeps
+ * running the old shared code (its Sentry scrubber, say) after a merge.
+ */
+export function checkWorkerCommonDeploys(root = DEFAULT_ROOT) {
+  const appsDir = path.join(root, "apps");
+  const shared = path.join(appsDir, "worker-common");
+  const workers = fs.readdirSync(appsDir).filter((app) =>
+    fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
+    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared));
+  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const errors = [];
+  if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
+  for (const worker of workers) {
+    const job = worker === "web" ? "website" : worker;
+    const filter = new RegExp(`^ +${job}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
+    if (!WORKER_COMMON_ENTRY.test(filter)) {
+      errors.push(`${DEPLOY_WEB_REL}: ${job} bundles apps/worker-common, so its filter must list apps/worker-common/**.`);
     }
   }
   return errors;
@@ -1428,6 +1478,94 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
+function listMigrationsOnMain(root, baseRef) {
+  const mergeBase = resolveBaseRef(root, baseRef);
+  if (!mergeBase) return null;
+  const files = execFileSync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  }).split("\0");
+  return new Set(files.filter((file) => /^apps\/[^/]+\/migrations\/[^/]+\.sql$/.test(file)));
+}
+
+/**
+ * Wrangler applies D1 migrations in file name order. Two branches that both take
+ * the next number then run in an order neither was tested in. A migration on
+ * main may be applied already, and a rename would run it again, so only a new
+ * file is ever wrong.
+ */
+export function checkD1MigrationNumbers(root, onMain) {
+  const errors = [];
+  const appsDir = path.join(root, "apps");
+  for (const app of onMain && fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
+    const rel = `apps/${app}/migrations`;
+    const dir = path.join(root, rel);
+    if (!fs.existsSync(dir)) continue;
+    const files = fs.readdirSync(dir).filter((file) => file.endsWith(".sql")).sort();
+    for (const file of files.filter((name) => !onMain.has(`${rel}/${name}`))) {
+      const number = /^\d{4}_/.exec(file)?.[0];
+      const twin = number && files.find((other) => other !== file && other.startsWith(number));
+      if (!number) errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
+      else if (twin) errors.push(`${rel}/${file}: ${twin} has the same number. Give the new migration the next free one.`);
+    }
+  }
+  return errors;
+}
+
+/** `_` functions that already have no caller. Never add to this list; delete the function and its entry. */
+const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
+  "__resetAgentTurnCompletionSoundDebounce",
+  "__resetDialogRequestsForTests",
+  "__resetGlossaryCacheForTests",
+  "__resetHostedWebZoomForTests",
+  "__resetLaneGitActionRuntimeForTests",
+  "__resetStagedBoardMovesForTest",
+  "__setOpenCodeInventoryPersistencePathForTests",
+  "__testClearDeviceModelCache",
+]);
+
+/** Lines `git grep` finds in tracked and new files under `root`, whatever the person's git settings add to them. */
+function gitGrep(root, args) {
+  try {
+    return execFileSync("git", ["grep", "--untracked", "--no-recurse-submodules", "--no-color", "--no-column", "--no-line-number", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    }).split(/\r?\n/).filter(Boolean);
+  } catch (err) {
+    if (err.status === 1) return [];
+    throw err;
+  }
+}
+
+/**
+ * Looks for the name as a word anywhere in the code, so a callback or a string
+ * lookup counts and honest code never fails. A comment line or a one-line
+ * import does not count.
+ */
+export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+  const declared = new Map();
+  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
+    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
+  }
+  if (declared.size === 0) return [];
+  const mentions = new Map();
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
+  for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*(?:\/\/.*)?$)/.test(line)) continue;
+    for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
+  }
+  return [...declared]
+    .filter(([name, places]) => (mentions.get(name) ?? 0) <= places.length)
+    .map(([name, places]) => `${places.join(", ")}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1456,7 +1594,10 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
+    ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
+    ...checkD1MigrationNumbers(root, listMigrationsOnMain(root, options.baseRef ?? null)),
+    ...checkUnderscoreFunctionsHaveCallers(root),
   ];
 }
 

@@ -35621,6 +35621,9 @@ async function runServe(
   // next quiet full collection (`brainCodeAging.ts`).
   const { scheduleBrainCodeAging } = await import("./services/runtime/brainCodeAging");
   scheduleBrainCodeAging();
+  // On a DAEX Cloud computer the heap grows by half, not up to fourfold, between full collections.
+  const { limitCloudBrainHeapGrowth } = await import("./services/runtime/brainHeapGrowth");
+  limitCloudBrainHeapGrowth();
   // And this names the synchronous file call, path and caller, that the main
   // thread is stuck in, for the watchdog to read while it is stuck. Installed
   // before the watchdog starts, which hands the tracker's memory to its worker.

@@ -435,9 +435,7 @@ final class CtoStore: ObservableObject {
   var nextCheckReloadAt: Date? {
     routines
       .filter { ctoRoutineIsPending($0) && !ctoRoutineRowPaused($0) && !($0.check ?? "").isEmpty }
-      .compactMap { item in
-        item.nextRunAt.flatMap { ISO8601DateFormatter.ctoArchive.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
-      }
+      .compactMap { workParsedDate($0.nextRunAt) }
       .min()?
       .addingTimeInterval(5)
   }

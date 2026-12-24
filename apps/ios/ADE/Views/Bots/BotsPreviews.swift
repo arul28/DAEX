@@ -52,9 +52,10 @@ enum BotsPreviewData {
     let studioHome: [String: Any] = ["kind": "machine", "deviceId": "dev-studio", "name": "Studio Mac", "chosenAt": iso(minutesAgo: 9_000)]
     let airHome: [String: Any] = ["kind": "machine", "deviceId": "dev-air", "name": "MacBook Air", "chosenAt": iso(minutesAgo: 9_000)]
     let cloudHome: [String: Any] = ["kind": "cloud", "instanceId": NSNull(), "deviceId": NSNull(), "machineKey": NSNull(), "chosenAt": iso(minutesAgo: 9_000)]
+    let madeHome: [String: Any] = ["kind": "cloud", "instanceId": "scout-box", "deviceId": "dev-scout", "machineKey": "mk-scout", "chosenAt": iso(minutesAgo: 9_000)]
     return [
       Spec(id: ctoId, kind: "cto", name: "Nova", animal: .owl, color: .indigo, home: studioHome, project: "ADE", seq: 12, read: 12, working: true, minutesAgo: 3, activity: "Started a lane for the login fix"),
-      Spec(id: releaseId, kind: "bot", name: "Release Scout", animal: .fox, color: .orange, skin: .hue180, home: cloudHome, project: "ADE", seq: 4, read: 3, needsYou: true, minutesAgo: 14),
+      Spec(id: releaseId, kind: "bot", name: "Release Scout", animal: .fox, color: .orange, skin: .hue180, home: computerMade ? madeHome : cloudHome, project: "ADE", seq: 4, read: 3, needsYou: true, minutesAgo: 14),
       Spec(id: docsId, kind: "bot", name: "Docs Scout", animal: .koala, color: .teal, home: airHome, project: "ADE", seq: 2, read: 2, minutesAgo: 180),
       Spec(id: triageId, kind: "bot", name: "Triage Scout", animal: .frog, color: .emerald, skin: .hue240, home: cloudHome, project: nil, seq: 9, read: 6, minutesAgo: 22),
       Spec(id: depsId, kind: "bot", name: "Deps Scout", animal: .bear, color: .amber, home: studioHome, project: "ADE", seq: 5, read: 2, muted: true, minutesAgo: 60),
@@ -108,7 +109,20 @@ enum BotsPreviewData {
   }
 
   static func loadStore() {
+    CloudPreviews.seedPaidAccount()
+    SyncMenuSafePublisher.shared.service.cloudComputersKnown = true
     BotsStore.shared.loadFixtureRows(rows, homes: homes)
+  }
+
+  /// `-scoutComputerMade`: Release Scout's cloud computer exists, so its page
+  /// reads the size instead of offering one.
+  static let computerMade = ProcessInfo.processInfo.arguments.contains("-scoutComputerMade")
+
+  static func seedComputer() {
+    guard computerMade else { return }
+    let instance = #"{"id":"scout-box","name":"Release Scout","status":"running","pastDue":false,"type":"standard","resources":{"cpu":2,"memory":4,"disk":6},"metadata":{"ade_machine_key":"mk-scout"}}"#
+    guard let box = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(instance.utf8)) else { return }
+    SyncMenuSafePublisher.shared.service.cloudServerInstances = [box]
   }
 
   static func bot(_ id: String) -> BotSummary {
@@ -307,7 +321,9 @@ struct NewBotPreviewScreen: View {
   var lookOpen = false
 
   var body: some View {
-    NewBotSheet(store: BotsStore.shared, onMade: { _ in }, fixtureHomes: BotsPreviewData.homeChoices, fixtureProjects: BotsPreviewData.projectChoices, fixtureLookOpen: lookOpen)
+    NewBotSheet(store: BotsStore.shared, onMade: { _ in }, fixtureHomes: BotsPreviewData.homeChoices, fixtureProjects: BotsPreviewData.projectChoices, fixtureLookOpen: lookOpen,
+                // `-scoutHomeCloud`: opens with DAEX Cloud picked, so its size row shows.
+                fixtureWhereId: ProcessInfo.processInfo.arguments.contains("-scoutHomeCloud") ? "cloud" : nil)
       .onAppear { BotsPreviewData.loadStore() }
   }
 }
@@ -401,13 +417,14 @@ struct BotSettingsPreviewScreen: View {
       fixture: BotScreenFixture(
         bot: BotsPreviewData.bot(id),
         phase: .loading,
-        home: offline ? BotsPreviewData.laptopOffline : BotsPreviewData.cloudLive
+        home: offline ? BotsPreviewData.laptopOffline : route == .home && !BotsPreviewData.computerMade ? BotsPreviewData.cloudResting : BotsPreviewData.cloudLive
       ),
       initialRoute: route,
       onDeleted: {}
     )
     .onAppear {
       BotsPreviewData.loadStore()
+      BotsPreviewData.seedComputer()
       model.texting.texts = texts
     }
   }

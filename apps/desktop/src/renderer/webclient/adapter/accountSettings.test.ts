@@ -1,4 +1,3 @@
-/* @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";

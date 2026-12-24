@@ -674,6 +674,13 @@ function githubTimeoutError(phase: "request" | "response body"): Error {
   );
 }
 
+const headlessGitHubResponseCleanup = new WeakMap<Response, () => void>();
+
+function releaseGitHubResponse(response: Response): void {
+  headlessGitHubResponseCleanup.get(response)?.();
+  void response.body?.cancel().catch(() => {});
+}
+
 /**
  * Bound the body read on the same controller that owns the stream.
  *
@@ -691,6 +698,12 @@ function boundGitHubResponseBody(
 ): Response {
   const readText = response.text.bind(response);
   let bodyTimedOut = false;
+  let released = false;
+  const finish = (): void => {
+    if (released) return;
+    released = true;
+    release();
+  };
   Object.defineProperty(response, "text", {
     configurable: true,
     value: async (): Promise<string> => {
@@ -707,10 +720,11 @@ function boundGitHubResponseBody(
         throw error;
       } finally {
         clearTimeout(timer);
-        release();
+        finish();
       }
     },
   });
+  headlessGitHubResponseCleanup.set(response, finish);
   return response;
 }
 
@@ -1344,6 +1358,7 @@ export function createHeadlessGitHubService(
       );
       if (response.ok) {
         recordGithubCredentialRepositoryAccess(candidate, repo, true);
+        releaseGitHubResponse(response);
         return {
           ok: true,
           error: null,
@@ -1653,8 +1668,10 @@ export function createHeadlessGitHubService(
         if (cached) {
           recordGithubCredentialSuccess(candidate, response.headers);
           repositoryFallback.recordSuccess(candidate);
+          releaseGitHubResponse(response);
           return { data: cached.data as T, response, linkHeader: cached.linkHeader };
         }
+        releaseGitHubResponse(response);
         delete headers["if-none-match"];
         response = await requestGitHub(
           url,

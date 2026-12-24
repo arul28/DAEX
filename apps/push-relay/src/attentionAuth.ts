@@ -5,6 +5,7 @@ import {
   jwtVerify,
   type JWTPayload,
 } from "jose";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 export type AttentionAuthEnv = {
   CLERK_JWKS_URL?: string;
@@ -127,8 +128,7 @@ function configuredClerkVerifiers(env: AttentionAuthEnv): ClerkVerificationConfi
 
 /** The relay's account key for a Clerk user: SHA-256 of `issuer \0 subject`, hex. Every relay table keys its rows by it. */
 async function relayAccountKey(issuer: string, subject: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${issuer}\0${subject}`));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return await sha256Hex(`${issuer}\0${subject}`);
 }
 
 /**

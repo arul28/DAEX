@@ -1,6 +1,6 @@
 import { workerKeyedHash } from "./freePlan";
 import { clientPrefixHash } from "./unverifiedBackstop";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudSafety, type CloudSafetyExtra, type CloudSafetyStep, type CloudWaitUntil } from "./analytics";
 import { lookupClerkUser, sendCloudEmail, type CloudEmailEnv } from "./email";

@@ -17,7 +17,7 @@ import {
   runModelRegistryCron,
   type ModelRegistryEnv,
 } from "../src/modelRegistry";
-import type { ModelRegistrySnapshot } from "../src/modelRegistryContract";
+import { isModelRegistrySnapshot, type ModelRegistrySnapshot } from "../../desktop/src/shared/routerRegistry";
 import { FakeD1Database } from "./fakeD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
 
@@ -275,6 +275,7 @@ describe("refreshModelRegistry", () => {
     const result = await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources().fetchImpl });
     expect(result).toMatchObject({ stored: true, models: MIN_AA_MODELS + LEADERBOARD_ONLY, agents: 8 });
     const snapshot = newest(env);
+    expect(isModelRegistrySnapshot(snapshot)).toBe(true); // the guard the desktop app reads it with
     expect(snapshot.sources).toEqual({
       artificialAnalysis: { fetchedAt: new Date(NOW).toISOString(), ok: true },
       modelsDev: { fetchedAt: new Date(NOW).toISOString(), ok: true },

@@ -1288,10 +1288,6 @@ func workCursorModeLabel(_ modeId: String) -> String {
   }
 }
 
-func sessionStatusLabel(_ session: TerminalSessionSummary, summary: AgentChatSessionSummary? = nil) -> String {
-  sessionStatusLabel(for: normalizedWorkChatSessionStatus(session: session, summary: summary))
-}
-
 func sessionStatusLabel(for status: String) -> String {
   switch status {
   case "awaiting-input": return "Needs input"

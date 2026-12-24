@@ -14,6 +14,7 @@
  * colours, the avatar states and `defaultBotLookFor`); change both together.
  */
 
+import type { CloudTierId } from "../cloudTiers";
 import type { CtoPersonality } from "./cto";
 import type { ScreenControlState } from "./screenControl";
 
@@ -162,7 +163,16 @@ export type BotAvatarState = (typeof BOT_AVATAR_STATES)[number];
  */
 export type BotHome =
   | { kind: "machine"; deviceId: string; name: string; hostname?: string | null; chosenAt: string }
-  | { kind: "cloud"; instanceId: string | null; deviceId: string | null; machineKey: string | null; name?: string | null; chosenAt: string };
+  | {
+      kind: "cloud";
+      instanceId: string | null;
+      deviceId: string | null;
+      machineKey: string | null;
+      name?: string | null;
+      /** The size the person picked for its computer, for each one made for it. Left out: Small. */
+      sizeId?: CloudTierId | null;
+      chosenAt: string;
+    };
 
 /**
  * Where the bot's chat, memory and files are stored on its home. A storage

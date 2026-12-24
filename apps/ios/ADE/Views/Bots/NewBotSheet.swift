@@ -34,6 +34,9 @@ struct NewBotSheet: View {
   /// Its brain, picked for one home (another home lists other models); nil leaves it to the home.
   @State private var brainPick: (whereId: String, modelId: String, provider: String, reasoningEffort: String?)?
   @State private var pickingBrain = false
+  /// The size its DAEX Cloud computer starts at: Small unless picked, the big work goes to lanes.
+  @State private var cloudSizeId = cloudDefaultStartSizeId
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
   @FocusState private var nameFocused: Bool
 
@@ -42,6 +45,7 @@ struct NewBotSheet: View {
   var fixtureProjects: [BotProjectChoice]? = nil
   /// Opens the look picker at once (the `bots-new-look` preview screen).
   var fixtureLookOpen = false
+  var fixtureWhereId: String? = nil
 
   private var look: BotLook {
     if let pickedLook { return pickedLook }
@@ -92,6 +96,7 @@ struct NewBotSheet: View {
   private var full: Bool { store.bots.count >= BotRegistry.maxPerAccount }
   private var canMake: Bool {
     guard let selectedHome else { return false }
+    if selectedHome.isCloud, cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil { return false }
     return cleanName != nil && selectedHome.refusal == nil && !busy && !full && !waitingProjectMain
   }
 
@@ -114,6 +119,10 @@ struct NewBotSheet: View {
             ADESettingsRows {
               ForEach(homes) { choice in
                 homeRow(choice, selected: selectedHome?.id == choice.id, tint: look.tintColor)
+              }
+              if selectedHome?.isCloud == true, !cloudPhoneTiers(cloudStore.account?.catalog).isEmpty {
+                BotCloudSizePick(sizeId: cloudSizeId) { cloudSizeId = $0 }
+                  .disabled(busy)
               }
             }
           }
@@ -231,6 +240,10 @@ struct NewBotSheet: View {
         appeared = true
         nameFocused = fixtureHomes == nil && !fixtureLookOpen
         if fixtureLookOpen { lookOpen = true }
+        if let fixtureWhereId {
+          whereId = fixtureWhereId
+          scrollPosition.scrollTo(edge: .bottom)
+        }
       }
     }
   }
@@ -468,7 +481,7 @@ struct NewBotSheet: View {
 
   @MainActor
   private func make() async {
-    guard canMake, let cleanName, let home = selectedHome?.home() else { return }
+    guard canMake, let cleanName, let home = selectedHome?.home(cloudSizeId: cloudSizeId) else { return }
     busy = true
     errorText = nil
     defer { busy = false }
