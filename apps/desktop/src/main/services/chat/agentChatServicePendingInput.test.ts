@@ -1293,14 +1293,8 @@ describe("createAgentChatService", () => {
 
     it("keeps Codex isBlocking:false as live steering instead of awaiting you", async () => {
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.4",
-      });
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
       await service.sendMessage({
         sessionId: session.id,
         text: "Keep going while I answer.",
@@ -1346,6 +1340,9 @@ describe("createAgentChatService", () => {
       expect(summary?.steeringInput).toBe(true);
       expect(readPersistedChatState(session.id).awaitingInput).toBeUndefined();
       expect(readPersistedChatState(session.id).steeringInput).toBeUndefined();
+      // It blocks nothing, but a phone that reconnects must still get the card.
+      expect((await service.listUnresolvedPendingInputEnvelopes(session.id)).envelopes.map((entry) => entry.event))
+        .toEqual([expect.objectContaining({ type: "approval_request", itemId: "codex-steer-1" })]);
     });
 
     it("points pendingInputItemId at a blocking Codex request when a steering card is already live", async () => {
