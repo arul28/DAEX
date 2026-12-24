@@ -32,6 +32,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathsEqual } from "../shared/pathCompare";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatCodexRealtimeStartArgs,
@@ -766,7 +767,7 @@ export function createCodexVoiceSessions<
       `Chat: ${summary?.title?.trim() || "Untitled"}`,
       `Agent: ${providerDisplayLabel(provider, String(provider))} (${chat.session.model})`,
       summary?.laneName && `Lane: ${summary.laneName}`,
-      chat.laneWorktreePath && chat.laneWorktreePath !== homedir() && `Worktree: ${chat.laneWorktreePath}`,
+      chat.laneWorktreePath && !pathsEqual(chat.laneWorktreePath, homedir()) && `Worktree: ${chat.laneWorktreePath}`,
       `[STATUS] Agent: ${deps.chatIsRunning(chat) ? "working" : "idle"}`,
       SCREEN_CONTROL_VOICE_GUIDANCE,
       visibleApps.length > 0 && `Open apps on this computer: ${visibleApps.join(", ")}`,

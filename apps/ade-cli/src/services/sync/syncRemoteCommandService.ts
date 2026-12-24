@@ -1,6 +1,15 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
-import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
-import type { AgentChatGeminiVoiceTranscriptLine, AgentChatVoiceEndReason, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
+import {
+  assertVoicePayloadSize,
+  parseCodexRealtimeStateArgs,
+  parseExecuteGeminiVoiceToolArgs,
+  parseStartCodexRealtimeArgs,
+  parseStartGeminiVoiceArgs,
+  parseStopCodexRealtimeArgs,
+  parseStopGeminiVoiceArgs,
+  parseSyncGeminiVoiceArgs,
+  requireVoiceText,
+} from "./voiceCommandArgs";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
 import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
 import type { ShowSubscription } from "../workTools/workToolShowRequests";
@@ -5629,96 +5638,43 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
    */
   const chunkedAttachments = createChunkedAttachmentStagingRegistry();
   const voicePolicy = { viewerAllowed: false, controllerAllowed: true, queueable: false };
-  const voiceText = (value: unknown, max = 256) => {
-    const text = requireString(value, "Missing voice parameter.");
-    if (text.length > max) throw new Error("Invalid voice parameter.");
-    return text;
-  };
   const voiceSession = (payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext) => {
-    if (!context.controller || Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024) {
+    if (!context.controller) {
       throw new Error("Invalid voice request.");
     }
+    assertVoicePayloadSize(payload);
     return {
       chat: requireService(args.agentChatService, "Voice is unavailable."),
-      sessionId: voiceText(payload.sessionId),
+      sessionId: requireVoiceText(payload.sessionId),
     };
-  };
-  const transcript = (lines: unknown): AgentChatGeminiVoiceTranscriptLine[] | undefined => {
-    if (lines == null) return undefined;
-    if (!Array.isArray(lines) || lines.length > 128) throw new Error("Invalid voice transcript.");
-    return lines.map((line) => {
-      if (!isRecord(line) || (line.role !== "user" && line.role !== "assistant")
-        || typeof line.text !== "string" || line.text.length > 16_384
-        || (line.seq !== undefined && (typeof line.seq !== "number" || !Number.isSafeInteger(line.seq) || line.seq < 0))) {
-        throw new Error("Invalid voice transcript line.");
-      }
-      return { role: line.role, text: line.text, seq: line.seq };
-    });
-  };
-  const voiceEnd = (payload: Record<string, unknown>): { endReason?: AgentChatVoiceEndReason; error: string | null } => {
-    const { endReason } = payload;
-    if (endReason != null && endReason !== "user" && endReason !== "voice" && endReason !== "idle_timeout"
-      && endReason !== "ceiling_timeout" && endReason !== "system_sleep" && endReason !== "error") {
-      throw new Error("Invalid voice stop reason.");
-    }
-    return { endReason: endReason ?? undefined, error: payload.error ? voiceText(payload.error, 1024) : null };
   };
   register("chat.startGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const openSurfaces = Array.isArray(payload.openSurfaces) ? payload.openSurfaces.filter(
-      (item): item is VoiceSurfaceKind => ["browser", "ios", "android", "app_control"].includes(item),
-    ).slice(0, 4) : [];
-    return chat.startGeminiVoice({
-      sessionId, openSurfaces, preferences: normalizeCodexVoicePreferences(payload.preferences),
-      fallbackFrom: payload.fallbackFrom === "codex" ? "codex" : null,
-      timeZone: typeof payload.timeZone === "string" && payload.timeZone.length <= 64 ? payload.timeZone : undefined,
-    });
+    return chat.startGeminiVoice(parseStartGeminiVoiceArgs(sessionId, payload));
   });
   register("chat.executeGeminiVoiceTool", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const input = payload.arguments ?? {};
-    if (!isRecord(input) || Buffer.byteLength(JSON.stringify(input)) > 32_768) throw new Error("Invalid voice tool arguments.");
-    return chat.executeGeminiVoiceTool({
-      sessionId, token: voiceText(payload.token), callId: voiceText(payload.callId),
-      name: voiceText(payload.name, 128), arguments: input,
-    });
+    return chat.executeGeminiVoiceTool(parseExecuteGeminiVoiceToolArgs(sessionId, payload));
   });
   register("chat.syncGeminiVoiceState", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    const seq = payload.ackOutboundSeq;
-    return chat.syncGeminiVoiceState({
-      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines),
-      ackOutboundSeq: typeof seq === "number" && Number.isSafeInteger(seq) ? seq : undefined,
-      // Not `voiceText`: a blank one is real. It says the person is talking before any words exist.
-      userSpokeText: typeof payload.userSpokeText === "string" && payload.userSpokeText.length <= 16_384
-        ? payload.userSpokeText : undefined,
-      modelSpoke: payload.modelSpoke === true,
-    });
+    return chat.syncGeminiVoiceState(parseSyncGeminiVoiceArgs(sessionId, payload));
   });
   register("chat.stopGeminiVoice", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    return chat.stopGeminiVoice({
-      sessionId, token: voiceText(payload.token), transcriptLines: transcript(payload.transcriptLines), ...voiceEnd(payload),
-    });
+    return chat.stopGeminiVoice(parseStopGeminiVoiceArgs(sessionId, payload));
   });
   register("chat.startCodexRealtime", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    // Never trimmed: OpenAI rejects an offer that lost its last CRLF.
-    const { sdp } = payload;
-    if (typeof sdp !== "string" || !sdp.trim() || sdp.length > 64 * 1024) throw new Error("Invalid voice offer.");
-    return chat.startCodexRealtime({
-      sessionId, sdp, preferences: normalizeCodexVoicePreferences(payload.preferences),
-      fallbackFrom: payload.fallbackFrom === "daex" ? "daex" : null,
-    });
+    return chat.startCodexRealtime(parseStartCodexRealtimeArgs(sessionId, payload));
   });
   register("chat.getCodexRealtimeState", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    return chat.getCodexRealtimeState({ sessionId, token: voiceText(payload.token) });
+    return chat.getCodexRealtimeState(parseCodexRealtimeStateArgs(sessionId, payload));
   });
   register("chat.stopCodexRealtime", voicePolicy, async (payload, context) => {
     const { chat, sessionId } = voiceSession(payload, context);
-    // Always by token: a late hang-up must never end the call that replaced this one.
-    return chat.stopCodexRealtime({ sessionId, token: voiceText(payload.token), ...voiceEnd(payload) });
+    return chat.stopCodexRealtime(parseStopCodexRealtimeArgs(sessionId, payload));
   });
   register("chat.resolveSmartLinkPreview", { viewerAllowed: true, observesAbort: true }, async (payload) => {
     const url = requireString(payload.url, "chat.resolveSmartLinkPreview requires url.");

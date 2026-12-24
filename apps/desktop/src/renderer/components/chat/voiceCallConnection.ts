@@ -386,6 +386,7 @@ export function noteCallMuted(connection: VoiceConnection, muted: boolean): void
 
 export function toggleCallMute(connection: VoiceConnection): void {
   if (connection.remote) {
+    noteCallMuted(connection, !connection.muted);
     connection.remote.postMessage("toggle");
     return;
   }
@@ -414,11 +415,11 @@ export function callInTheWay(sessionId: string): { who: string; live: boolean } 
 }
 
 /** The same for the app's other windows, which only main knows. */
-export async function callInOtherWindow(sessionId: string): Promise<{ who: string; live: boolean } | null> {
+export async function callInOtherWindow(sessionId: string): Promise<{ sessionId: string; who: string; live: boolean } | null> {
   if (isWebClientMode()) return null;
   const call = await window.ade?.voice?.callInOtherWindow?.().catch(() => null);
   // The same chat's call just moves here.
-  return call && call.sessionId !== sessionId ? { who: call.who, live: true } : null;
+  return call && call.sessionId !== sessionId ? { sessionId: call.sessionId, who: call.who, live: true } : null;
 }
 
 /** Main holds an update's restart while a call runs. The web has no main, and its stand-in for this rejects. */
@@ -613,7 +614,7 @@ export function closeConnection(
     }
   }
   if (connection.remote) {
-    connection.remote.postMessage("stop");
+    connection.remote.postMessage({ type: "stop", notifyHost, endReason, error });
     connection.remote.close();
     connection.remote = undefined;
   }
@@ -896,33 +897,45 @@ export function retainMediaAcrossWindows(connection: VoiceConnection, media: Voi
   const sample = sampleLevels(media);
   let lastRead = Date.now();
   let closed = false;
-  const close = () => {
+  const close = (
+    notifyHost = true,
+    endReason: AgentChatVoiceEndReason = "user",
+    error: string | null = null,
+  ) => {
     if (closed) return;
     closed = true;
     window.clearInterval(timer);
-    window.removeEventListener("pagehide", close);
+    window.removeEventListener("pagehide", onPageHide);
     if (media.kind === "codex") media.pc.onconnectionstatechange = null;
     const usage = media.kind === "daex" ? media.handle.getUsage() : null;
     releaseMedia(media);
     port.postMessage("ended");
     port.close();
-    settleAndStopCall(connection, media, usage, true, "user", null);
+    settleAndStopCall(connection, media, usage, notifyHost, endReason, error);
   };
+  const onPageHide = () => close(true, "user", null);
   const timer = window.setInterval(() => {
-    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close();
+    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close(true, "error", "The voice window went away.");
     else port.postMessage(sample());
   }, LEVEL_TICK_MS);
   port.onmessage = ({ data }) => {
-    if (data === "stop") close();
-    if (data === "attached") lastRead = Date.now();
-    if (data === "toggle") {
+    if (data === "stop") close(true, "user", null);
+    else if (typeof data === "object" && data && data.type === "stop") {
+      close(
+        data.notifyHost !== false,
+        typeof data.endReason === "string" ? data.endReason as AgentChatVoiceEndReason : "user",
+        typeof data.error === "string" ? data.error : null,
+      );
+    } else if (data === "attached") lastRead = Date.now();
+    else if (data === "toggle") {
       setMediaMuted(media, !isMediaMuted(media));
+      port.postMessage(sample());
     }
   };
   if (media.kind === "codex") {
-    media.pc.onconnectionstatechange = () => { if (media.pc.connectionState === "failed") close(); };
+    media.pc.onconnectionstatechange = () => { if (media.pc.connectionState === "failed") close(true, "error", "Voice connection failed."); };
   }
-  window.addEventListener("pagehide", close);
+  window.addEventListener("pagehide", onPageHide);
 }
 
 /** Brings the call's own chat, or the Scout's page, on screen. */

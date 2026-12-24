@@ -1286,24 +1286,17 @@ extension SyncService {
     }
     let isStartScout = method == "chat.startScout"
     let effectiveTimeout = timeoutNanoseconds ?? (isStartScout ? Self.startScoutTimeoutNanoseconds : nil)
-    let disconnectOnTimeout = !isStartScout
+    let effectiveDisconnectOnTimeout = disconnectOnTimeout && !isStartScout
     let view = botHomeView(bot)
     switch view.kind {
     case .none:
       throw BotRegistryRefusal(message: "\(Brand.name) doesn't know which computer \(bot.name) lives on, so it sent nothing. Choose its home in its settings.")
     case .machine:
       guard let fleetKey = view.fleetKey, view.live else { throw BotRegistryRefusal(message: botOfflineMessage(bot)) }
-<<<<<<< HEAD
-      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
+      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
     case .cloud:
       if let fleetKey = view.fleetKey, view.live {
-        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds, disconnectOnTimeout: disconnectOnTimeout)
-=======
-      return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
-    case .cloud:
-      if let fleetKey = view.fleetKey, view.live {
-        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
->>>>>>> origin/main
+        return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
       }
       if (method == "chat.send" || method == "chat.steer"), let queued = try await queueBotCloudSend(bot, view: view, args: args) {
         return queued
@@ -1316,13 +1309,13 @@ extension SyncService {
         let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
         let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
-          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
+          return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
         }
         throw BotRegistryRefusal(message: cloudWakeFailure(fleetKey: fleetKey) ?? "\(bot.name)'s \(Brand.cloudName) computer is starting. Try again in a minute.")
       }
       // No computer yet: start or cancel through any live brain.
       if (method == "chat.startScout" || method == "chat.cancelStart"), let brainKey = anyLiveBotsBrain() {
-        return try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: disconnectOnTimeout)
+        return try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: effectiveTimeout, disconnectOnTimeout: effectiveDisconnectOnTimeout)
       }
       throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is starting. Its chat opens once it's up.")
     }

@@ -86,7 +86,7 @@ export type CodexVoiceController = {
   lookingAtSurface: boolean;
   watchingSurface: boolean;
   /** `switchAgreed`: the person already agreed to end the call that is in the way. */
-  start: (options?: { switchAgreed?: boolean }) => void;
+  start: (options?: { switchAgreed?: boolean; agreedOtherWindowSessionId?: string | null }) => void;
   stop: () => void;
   /** The call bar tells whether it is on screen. The top bar shows the call while it is not. */
   setBarOnScreen: (onScreen: boolean) => void;
@@ -119,6 +119,12 @@ async function readChatName(api: AgentChatApi, sessionId: string, pin: OpenProje
 
 let switchQuestionOpen = false;
 
+export type VoiceCallSwitchDecision = {
+  agreed: boolean;
+  /** The other-window call the person agreed to replace, if any. */
+  otherWindowSessionId: string | null;
+};
+
 /**
  * Asks before this chat's call takes the place of another one, also one in
  * another window. No question when none is in the way. A live call goes on until the new one is ready to
@@ -131,16 +137,18 @@ export async function confirmVoiceCallSwitch({ sessionId, botId, who, signal }: 
   /** Whom the new call is with, as the question names them. */
   who: () => string | Promise<string>;
   signal: AbortSignal;
-}): Promise<boolean> {
+}): Promise<VoiceCallSwitchDecision> {
   const otherWakes = () => Object.entries(useScoutCallWakes.getState())
     .flatMap(([id, wake]) => (wake && id !== botId ? [{ id, name: wake.name }] : []));
-  if (switchQuestionOpen) return false;
+  if (switchQuestionOpen) return { agreed: false, otherWindowSessionId: null };
   switchQuestionOpen = true;
   try {
-    const other = callInTheWay(sessionId)
+    const inThisWindow = callInTheWay(sessionId)
       ?? otherWakes().map(({ name }) => ({ who: name, live: false }))[0]
-      ?? await callInOtherWindow(sessionId);
-    if (!other) return !signal.aborted;
+      ?? null;
+    const inOtherWindow = inThisWindow ? null : await callInOtherWindow(sessionId);
+    const other = inThisWindow ?? inOtherWindow;
+    if (!other) return { agreed: !signal.aborted, otherWindowSessionId: null };
     // A chat's title comes from its computer, which can be slow to answer.
     const target = await Promise.race([
       who(),
@@ -153,13 +161,13 @@ export async function confirmVoiceCallSwitch({ sessionId, botId, who, signal }: 
       cancelLabel: other.live ? "Stay on this call" : "Keep calling",
       signal,
     });
-    if (!agreed) return false;
+    if (!agreed) return { agreed: false, otherWindowSessionId: null };
     cancelAllPendingAttempts();
     for (const { id } of otherWakes()) {
       endScoutCallWake(id);
       takePendingVoiceCall({ kind: "bot", botId: id });
     }
-    return true;
+    return { agreed: true, otherWindowSessionId: inOtherWindow?.sessionId ?? null };
   } finally {
     switchQuestionOpen = false;
   }
@@ -470,16 +478,15 @@ export function useCodexVoice({
       connectionRef.current = conn;
       attachConnectionUi(conn);
       remote.onmessage = ({ data }) => {
-        if (connectionRef.current?.remote !== remote) return;
+        if (conn.closed || conn.remote !== remote) return;
         if (data === "ended") {
           closeConnection(conn, false, "user", null, false);
         } else if (typeof data === "object" && data) {
           conn.lastMediaAt = Date.now();
           if (data.heard) conn.notIdleAt = Date.now();
           noteCallMuted(conn, data.muted);
-          setMicLevel(data.micLevel);
-          setSpeaking(data.speaking);
-          if (data.speaking || data.micLevel > 0.18) {
+          conn.onUiUpdate?.({ micLevel: data.micLevel, speaking: data.speaking });
+          if (data.speaking || data.micLevel > 0.16) {
             conn.lastActivityAt = Date.now();
           }
         }
@@ -940,23 +947,27 @@ export function useCodexVoice({
     return { ok: true };
   }, [api, attachConnectionUi, machine]);
 
-  const start = useCallback(async (options?: { switchAgreed?: boolean }) => {
+  const start = useCallback(async (options?: { switchAgreed?: boolean; agreedOtherWindowSessionId?: string | null }) => {
     const activeSessionId = sessionId;
     const free = () => !connectionRef.current && phaseRef.current === "idle";
     if (!canStart || !activeSessionId || !free()) return;
     const owner = ownerRef.current();
     const isScout = Boolean(owner.home?.page);
-    // Agreed before a wake covers this window's calls. One that went live in
-    // another window since then is asked about.
-    const agreed = (options?.switchAgreed && !await callInOtherWindow(activeSessionId)) || await confirmVoiceCallSwitch({
-      sessionId: activeSessionId,
-      botId,
-      who: async () => {
-        const name = owner.name ?? await owner.readName?.();
-        return name ? spokenCallName(name, isScout) : "this chat";
-      },
-      signal: paneRef.current.signal,
-    });
+    // Agreed before a wake covers this window's calls and the same other-window
+    // call already confirmed. A different call that went live in another window
+    // since then is still asked about.
+    const otherWindow = options?.switchAgreed ? await callInOtherWindow(activeSessionId) : null;
+    const otherWindowCovered = !otherWindow || otherWindow.sessionId === options?.agreedOtherWindowSessionId;
+    const agreed = (Boolean(options?.switchAgreed) && otherWindowCovered)
+      || (await confirmVoiceCallSwitch({
+        sessionId: activeSessionId,
+        botId,
+        who: async () => {
+          const name = owner.name ?? await owner.readName?.();
+          return name ? spokenCallName(name, isScout) : "this chat";
+        },
+        signal: paneRef.current.signal,
+      })).agreed;
     if (!agreed || !free()) return;
     // Another chat's live call goes on until this one is ready to take over
     // (`closeOtherLiveCalls`): a start that fails must not cost it.

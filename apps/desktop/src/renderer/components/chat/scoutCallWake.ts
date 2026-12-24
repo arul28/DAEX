@@ -10,7 +10,11 @@ import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall } from "./pendingVoi
  * up, and that one starts the call from the pending request. Until then nothing
  * takes the microphone.
  */
-type ScoutCallWake = { name: string; awake: boolean };
+type ScoutCallWake = {
+  name: string;
+  awake: boolean;
+  agreedOtherWindowSessionId?: string | null;
+};
 
 export const useScoutCallWakes = create<Record<string, ScoutCallWake | undefined>>(() => ({}));
 
@@ -19,10 +23,15 @@ export function endScoutCallWake(botId: string): void {
   if (useScoutCallWakes.getState()[botId]) useScoutCallWakes.setState({ [botId]: undefined });
 }
 
-export async function wakeScoutForCall(args: { botId: string; name: string; machineKey: string }): Promise<void> {
-  const { botId, name, machineKey } = args;
+export async function wakeScoutForCall(args: {
+  botId: string;
+  name: string;
+  machineKey: string;
+  agreedOtherWindowSessionId?: string | null;
+}): Promise<void> {
+  const { botId, name, machineKey, agreedOtherWindowSessionId = null } = args;
   if (useScoutCallWakes.getState()[botId]) return;
-  const wake: ScoutCallWake = { name, awake: false };
+  const wake: ScoutCallWake = { name, awake: false, agreedOtherWindowSessionId };
   useScoutCallWakes.setState({ [botId]: wake });
   const current = () => useScoutCallWakes.getState()[botId] === wake;
 
@@ -41,7 +50,7 @@ export async function wakeScoutForCall(args: { botId: string; name: string; mach
     });
     return;
   }
-  const awake: ScoutCallWake = { name, awake: true };
+  const awake: ScoutCallWake = { name, awake: true, agreedOtherWindowSessionId };
   useScoutCallWakes.setState({ [botId]: awake });
   requestPendingVoiceCall({ kind: "bot", botId });
   window.setTimeout(() => {

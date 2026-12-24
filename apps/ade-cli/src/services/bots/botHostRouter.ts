@@ -32,6 +32,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { AdeRuntime, BufferedEvent } from "../../bootstrap";
+import {
+  parseCodexRealtimeStateArgs,
+  parseExecuteGeminiVoiceToolArgs,
+  parseStartCodexRealtimeArgs,
+  parseStartGeminiVoiceArgs,
+  parseStopCodexRealtimeArgs,
+  parseStopGeminiVoiceArgs,
+  parseSyncGeminiVoiceArgs,
+} from "../sync/voiceCommandArgs";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { ctoIdentityPatchPersonOnlyFields } from "../../../../desktop/src/shared/adeActionAccess";
@@ -836,12 +845,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         // The caller can supply an offer, never choose a different chat on this home.
         if (!caller.userClient) throw new BotCallError("Voice requires the user's client.", "policy_refused", "policy");
         if (name === "startCodexRealtime") {
-          return await chat.startCodexRealtime({ ...args, sessionId });
+          return await chat.startCodexRealtime(parseStartCodexRealtimeArgs(sessionId, args));
         }
-        const token = requiredArg(args, "token", name);
         return name === "getCodexRealtimeState"
-          ? chat.getCodexRealtimeState({ sessionId, token })
-          : await chat.stopCodexRealtime({ ...args, sessionId, token });
+          ? chat.getCodexRealtimeState(parseCodexRealtimeStateArgs(sessionId, args))
+          : await chat.stopCodexRealtime(parseStopCodexRealtimeArgs(sessionId, args));
       }
       case "startGeminiVoice":
       case "executeGeminiVoiceTool":
@@ -849,24 +857,15 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "stopGeminiVoice": {
         if (!caller.userClient) throw new BotCallError("Voice requires the user's client.", "policy_refused", "policy");
         if (name === "startGeminiVoice") {
-          return await chat.startGeminiVoice({ ...args, sessionId });
+          return await chat.startGeminiVoice(parseStartGeminiVoiceArgs(sessionId, args));
         }
-        const token = requiredArg(args, "token", name);
         if (name === "executeGeminiVoiceTool") {
-          return await chat.executeGeminiVoiceTool({
-            sessionId,
-            token,
-            callId: requiredArg(args, "callId", name),
-            name: requiredArg(args, "name", name),
-            arguments: args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
-              ? args.arguments as Record<string, unknown>
-              : undefined,
-          });
+          return await chat.executeGeminiVoiceTool(parseExecuteGeminiVoiceToolArgs(sessionId, args));
         }
         if (name === "syncGeminiVoiceState") {
-          return chat.syncGeminiVoiceState({ ...args, sessionId, token });
+          return chat.syncGeminiVoiceState(parseSyncGeminiVoiceArgs(sessionId, args));
         }
-        return await chat.stopGeminiVoice({ ...args, sessionId, token });
+        return await chat.stopGeminiVoice(parseStopGeminiVoiceArgs(sessionId, args));
       }
       case "read":
         return await chat.readTranscript(sessionId, limit, typeof args.since === "string" ? args.since : undefined);

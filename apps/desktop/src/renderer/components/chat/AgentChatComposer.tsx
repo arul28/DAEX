@@ -4222,8 +4222,14 @@ function AgentChatComposerImpl({
   const wakeScoutCall = useCallback(async () => {
     if (!sessionId || !voiceBotId || !sleepingScoutKey) return;
     const { signal } = wakeQuestionRef.current;
-    if (!await confirmVoiceCallSwitch({ sessionId, botId: voiceBotId, who: () => scoutName, signal }) || signal.aborted) return;
-    void wakeScoutForCall({ botId: voiceBotId, name: scoutName, machineKey: sleepingScoutKey });
+    const decision = await confirmVoiceCallSwitch({ sessionId, botId: voiceBotId, who: () => scoutName, signal });
+    if (!decision.agreed || signal.aborted) return;
+    void wakeScoutForCall({
+      botId: voiceBotId,
+      name: scoutName,
+      machineKey: sleepingScoutKey,
+      agreedOtherWindowSessionId: decision.otherWindowSessionId,
+    });
   }, [scoutName, sessionId, sleepingScoutKey, voiceBotId]);
   const canWakeScoutCall = Boolean(
     sessionId && voiceBotId && sleepingScoutKey && codexVoicePreferences.enabled && daexVoiceReady,
@@ -4284,10 +4290,15 @@ function AgentChatComposerImpl({
       return;
     }
     // The person answered for a call in the way before the Scout's computer woke up.
-    const switchAgreed = Boolean(voiceBotId && useScoutCallWakes.getState()[voiceBotId]);
+    const wake = voiceBotId ? useScoutCallWakes.getState()[voiceBotId] : undefined;
+    const switchAgreed = Boolean(wake);
     if (voiceBotId) endScoutCallWake(voiceBotId);
-    if (voiceCallReady) codexVoice.start({ switchAgreed });
-    else setVoiceError(voiceCallRefusal);
+    if (voiceCallReady) {
+      codexVoice.start({
+        switchAgreed,
+        agreedOtherWindowSessionId: wake?.agreedOtherWindowSessionId ?? null,
+      });
+    } else setVoiceError(voiceCallRefusal);
   };
   useEffect(() => {
     voiceCallHandlerRef.current();

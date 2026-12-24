@@ -174,9 +174,10 @@ final class VoicePeer: NSObject {
   }
 
   private func down() {
-    guard !closed, let onDown else { return }
-    self.onDown = nil
+    guard !closed else { return }
     resolveOpen(false)
+    guard let onDown else { return }
+    self.onDown = nil
     onDown()
   }
 

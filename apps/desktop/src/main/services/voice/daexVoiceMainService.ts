@@ -501,6 +501,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const tokenBody = await tokenRes.json() as { auth_token?: unknown; expires_at?: unknown };
       const authToken = typeof tokenBody?.auth_token === "string" ? tokenBody.auth_token.trim() : "";
       if (!authToken) {
+        deps.logger.warn("daex_voice.byo_mint_missing_auth_token");
         recordStartAnalytics(args, "daex_voice_byo", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "Gemini did not return an ephemeral auth token." };
       }
@@ -714,10 +715,20 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const apiKey = ownKeyCalls.get(interactionId) ?? getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
       ownKeyCalls.delete(interactionId);
       if (!apiKey) return;
-      await fetchFn(
-        `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
-        { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000), redirect: "manual" },
-      ).catch(() => {});
+      try {
+        const res = await fetchFn(
+          `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
+          { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000), redirect: "manual" },
+        );
+        if (!res.ok && res.status !== 404) {
+          deps.logger.warn("daex_voice.revoke_failed", { source: "byo", status: res.status });
+        }
+      } catch (error) {
+        deps.logger.warn("daex_voice.revoke_failed", {
+          source: "byo",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
     const base = directoryBase();
@@ -726,12 +737,22 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       deps.logger.warn("daex_voice.revoke_skipped");
       return;
     }
-    await fetchFn(`${base}/voice/revoke`, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ interactionId, authToken: args.authToken }),
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => {});
+    try {
+      const res = await fetchFn(`${base}/voice/revoke`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ interactionId, authToken: args.authToken }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok && res.status !== 404) {
+        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: res.status });
+      }
+    } catch (error) {
+      deps.logger.warn("daex_voice.revoke_failed", {
+        source: "daex",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   const reportUsage = async (args: DaexVoiceUsageReportArgs): Promise<void> => {

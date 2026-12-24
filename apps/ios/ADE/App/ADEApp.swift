@@ -289,7 +289,9 @@ struct ADEApp: App {
           LaunchGateState.whenShown { DeepLinkRouter.shared.handle(url) }
         }
         // A call from a contact card, Recents or Siri.
-        .onContinueUserActivity(VoiceCallCenter.startCallActivity) { VoiceCallCenter.shared.handle($0) }
+        .onContinueUserActivity(VoiceCallCenter.startCallActivity) { activity in
+          LaunchGateState.whenShown { VoiceCallCenter.shared.handle(activity) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .adeSendToMacRequested)) { note in
           // Parse the URL out of the payload posted by `DeepLinkRouter`. We
           // accept either a `URL` or a `String` so callers don't have to

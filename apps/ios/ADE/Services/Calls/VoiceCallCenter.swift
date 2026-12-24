@@ -395,6 +395,7 @@ final class VoiceCallCenter: NSObject, ObservableObject {
   /// A tap on a row in Recents, on a contact card's call button, or in Siri.
   /// Goes through the link route, so the chat opens behind the call.
   func handle(_ activity: NSUserActivity) {
+    guard !ClientUpdateGateStore.shared.isPhoneBlocked else { return }
     let contacts: [INPerson]?
     switch activity.interaction?.intent {
     case let intent as INStartCallIntent: contacts = intent.contacts
@@ -595,8 +596,15 @@ extension VoiceCallCenter: CXProviderDelegate {
 
   nonisolated func providerDidReset(_ provider: CXProvider) {
     MainActor.assumeIsolated {
+      if audioIsActive {
+        rtcAudio.audioSessionDidDeactivate(AVAudioSession.sharedInstance())
+      }
+      rtcAudio.isAudioEnabled = false
+      audioIsActive = false
+      ownsAudio = false
       endedBySystem = true
       hangUp()
+      releaseCategory()
     }
   }
 }
@@ -605,20 +613,20 @@ extension VoiceCallTarget {
   /// The link that opens the chat and calls it (`docs/features/deeplinks`).
   var link: URL {
     switch self {
-    case .scout(let botId): return URL(string: "daex://call/bot/\(botId)")!
+    case .scout(let botId):
+      return URL(string: "daex://call/bot/\(ADEDeepLinkURLParsing.encodedPathSegment(botId))")!
     case .chat(let sessionId):
-      let id = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
-      return URL(string: "daex://call/session/\(id)")!
+      return URL(string: "daex://call/session/\(ADEDeepLinkURLParsing.encodedPathSegment(sessionId))")!
     }
   }
 
   /// The same on the web, for a contact card: it opens the app where it is installed.
   var webLink: URL {
     switch self {
-    case .scout(let botId): return URL(string: "https://\(ADEDeepLinkURLParsing.canonicalWebHost)/open?type=call&bot=\(botId)")!
+    case .scout(let botId):
+      return URL(string: "https://\(ADEDeepLinkURLParsing.canonicalWebHost)/open?type=call&bot=\(ADEDeepLinkURLParsing.encodedPathSegment(botId))")!
     case .chat(let sessionId):
-      let id = sessionId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? sessionId
-      return URL(string: "https://\(ADEDeepLinkURLParsing.canonicalWebHost)/open?type=call&session=\(id)")!
+      return URL(string: "https://\(ADEDeepLinkURLParsing.canonicalWebHost)/open?type=call&session=\(ADEDeepLinkURLParsing.encodedPathSegment(sessionId))")!
     }
   }
 }
