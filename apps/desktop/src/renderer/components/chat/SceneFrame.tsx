@@ -801,7 +801,7 @@ export function SceneFrame({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       stopResumeListeners();
     };
-  }, [expandedVariant, settled, mountedSrc, stillAttempt, scopeKey, title, sessionId, visiblePicture, canFileProof, chatScope.isRemote]);
+  }, [expandedVariant, settled, mountedSrc, stillAttempt, scopeKey, title, sessionId, visiblePicture, canFileProof, chatScope.isRemote, openedUnder]);
 
   /**
    * File the view as proof: a fresh grab of what is on screen now, so a scene
