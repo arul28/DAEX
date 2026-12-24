@@ -58,16 +58,18 @@ func cloudInstancesAfterList(
 /// A computer that said itself that it goes to sleep, as the account reads it
 /// once that sleep is done (seconds later), or as it runs when the sleep was
 /// called off. A start sent before that does nothing, and the sleep then wins.
-/// Nil when the computer is gone.
+/// Ends early when the computer is back on its link (`isBack`). Nil when it is gone.
 @MainActor
 func cloudInstanceAfterAnnouncedSleep(
   _ announced: CloudServerInstance,
-  pause: () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
+  pause: () async -> Void,
+  isBack: () -> Bool,
   ownRead: (String) async -> CloudInstanceOwnRead
 ) async -> CloudServerInstance? {
   var box = announced
   for _ in 0..<15 where box.isAwake || box.isStopping {
     await pause()
+    if isBack() { break }
     switch await ownRead(box.id) {
     case .found(let fresh): box = fresh
     case .gone: return nil
@@ -1836,8 +1838,23 @@ extension SyncService {
       var found = kept.first { $0.machineKey == machineKey }
       let justSlept = waitsForSleep && previous.contains { $0.machineKey == machineKey && $0.saidItRests }
       if justSlept, let box = found {
-        found = await cloudInstanceAfterAnnouncedSleep(box) { await Self.cloudOwnRead(client, instanceId: $0) }
+        let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
+        let isBack = { (fleetKey == self.focusedMachineKey && self.connectionState == .connected) || self.machineFleet?.isLive(fleetKey) == true }
+        var looks = 0
+        found = await cloudInstanceAfterAnnouncedSleep(box, pause: {
+          looks += 1
+          // A sleep that was called off opens the computer's link again: try it.
+          if looks.isMultiple(of: 5) { await self.retryCloudLinkDuringFreeze(fleetKey: fleetKey, accountMachineKey: machineKey) }
+          try? await Task.sleep(for: .seconds(1))
+        }, isBack: isBack) { await Self.cloudOwnRead(client, instanceId: $0) }
         guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
+        if isBack() { return .started }
+        // Not back and not asleep: this sleep takes longer. Nothing was started,
+        // and its word goes back on, so the next try waits for the sleep again.
+        if found?.isAwake == true {
+          noteCloudRestAnnounced(fleetKey: fleetKey, goingAway: SyncHostLiveGoingAway(reason: .cloudRest, announcedAt: Date()))
+          return .failed("\(name) is still going to sleep. Try again in a few seconds.")
+        }
       }
       guard let box = found else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")

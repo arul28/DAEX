@@ -378,7 +378,11 @@ struct AccountSessionEdits: Codable, Equatable {
   /// any device, so an edit follows its row. It dates no change, but a
   /// computer at rest makes none: what a row of the open computer
   /// (`machineKey`) says differently since the last live link is newer than
-  /// this phone's copy (`copy`). Returns whether what shows here changed.
+  /// this phone's copy (`copy`). A chat never heard over a live link has only
+  /// that copy to differ from: there a pin, snooze or settle the account has
+  /// counts. A missing one doesn't (an older DAEX saved rows without it), nor
+  /// does a name, which the two can word differently. Returns whether what
+  /// shows here changed.
   mutating func hear(
     _ rows: [CloudSavedChatRow],
     openMachineKey machineKey: String,
@@ -394,12 +398,15 @@ struct AccountSessionEdits: Codable, Equatable {
       let ofOpenComputer = row.machineKey.lowercased() == machineKey.lowercased()
       guard ofOpenComputer || edits[row.chatId] != nil else { continue }
       let says = Self.values(title: row.title, pinned: row.pinned, snoozedUntil: row.snoozedUntil, settledAt: row.settledAt)
-      if ofOpenComputer, live || heard[row.chatId] == nil { heard[row.chatId] = says }
+      let before = heard[row.chatId]
+      if ofOpenComputer, live || (before == nil && resting) { heard[row.chatId] = says }
       // The computer itself is the newest word now; the edits run out.
       if ofOpenComputer, live { continue }
       let changed = Field.allCases.filter { field in
         if let edit = edits[row.chatId]?[field] { return edit.value != says[field] }
-        return ofOpenComputer && resting && heard[row.chatId]?[field] != says[field]
+        guard ofOpenComputer, resting else { return false }
+        guard let before else { return field != .title && says[field] != nil }
+        return before[field] != says[field]
       }
       guard !changed.isEmpty else { continue }
       let copied = copy(row.chatId).map {

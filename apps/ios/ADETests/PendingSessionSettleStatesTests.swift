@@ -657,11 +657,23 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       let copied = try await shown()
       let title = try XCTUnwrap(copied?.title)
 
+      // The first read, with no live link before it: a pin the account has
+      // shows. A missing settle (an older DAEX saved the row) and a name in
+      // other words change nothing.
+      try database.executeSqlForTesting("update terminal_sessions set settled_at = '2026-08-09T12:00:00.000Z' where id = 'session-1';")
+      try accountSays(#","title":"Saved name","pinned":true"#)
+      var row = try await shown()
+      XCTAssertEqual(row?.pinned, true)
+      XCTAssertNotNil(row?.settledAt)
+      XCTAssertEqual(row?.title, title)
+      try database.executeSqlForTesting("update terminal_sessions set settled_at = null where id = 'session-1';")
+      service.accountSessionEdits = AccountSessionEdits()
+
       // The account's own words for a chat can differ from the copy's: only a
       // change since the last live link counts.
       try accountSays(#","title":"Saved name""#, live: true)
       try accountSays(#","title":"Saved name""#)
-      var row = try await shown()
+      row = try await shown()
       XCTAssertEqual(row?.title, title)
 
       try accountSays(#","title":"Saved name","pinned":true,"settledAt":"2026-08-10T12:00:00.000Z""#)
