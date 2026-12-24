@@ -2058,8 +2058,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     if (!(await deps.cloudApi())) throw new BotCallError(`Sign in to ${BRAND.NAME} to reach ${bot.name} on ${BRAND.CLOUD_NAME}.`, "home_offline");
     // One at a time: a message that comes while an earlier one is out waits for its answer, so it can't pass it.
     const turn = (personStartTurns.get(botId) ?? Promise.resolve()).then(async (): Promise<{ delivery: "queued_cloud"; launchId: string | null }> => {
-      // Messages still kept here were typed first, so they go first. While one still waits, this one waits behind it.
-      if (heldStarts(botId).length) await flushDeferred();
+      // Messages still kept here were typed first, so this one is kept behind them, and the next pass (2 s) sends them all in order.
+      // Not tried here: a server that doesn't answer would hold the person for each kept message's whole time limit.
       if (heldStarts(botId).length) {
         const stored = keptForLater(entry, false);
         if (!stored.result.accepted) throw new BotCallError(stored.result.message, "home_offline");

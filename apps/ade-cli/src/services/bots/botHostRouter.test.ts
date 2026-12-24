@@ -647,6 +647,7 @@ describe("asks kept for a resting cloud home", () => {
       sent.push({ machineKey, sessionId, text: body.text });
     });
     await start("And then this", "send-2");
+    await router.flushDeferred();
     expect(sent).toEqual([
       { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
       { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },
@@ -713,8 +714,11 @@ describe("asks kept for a resting cloud home", () => {
 
     // Two that overlap: the first one fails for a moment after the second was typed.
     answer = (text) => (text === "six" ? new Error("network") : null);
+    const triesBefore = sendChatMessage.mock.calls.length;
     await Promise.all([start("six"), start("seven")]);
     expect(sent.at(-1)).toBe("five");
+    // The second is kept at once, not after one more try of the first: a server that doesn't answer takes minutes each.
+    expect(sendChatMessage.mock.calls.length).toBe(triesBefore + 1);
     answer = () => null;
     await router.flushDeferred();
     expect(sent.slice(-2)).toEqual(["six", "seven"]);

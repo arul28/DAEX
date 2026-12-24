@@ -135,7 +135,7 @@ function advancedFormFrom(template: LaneTemplate): AdvancedForm {
     dockerCompose: template.docker?.composePath ?? "",
     dockerServices: template.docker?.services?.join(", ") ?? "",
     mountPoints: template.mountPoints ?? [],
-    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value })),
+    envVars: Object.entries(template.envVars ?? {}).map(([key, value]) => ({ key, value: String(value ?? "") })),
   };
 }
 

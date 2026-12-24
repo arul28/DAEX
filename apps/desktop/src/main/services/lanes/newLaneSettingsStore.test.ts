@@ -65,6 +65,10 @@ it("a template with a wrong form is refused by the name of its field, and one sa
   expect(templates.listTemplates()).toHaveLength(1);
 
   store.set("here", "lanes.templates", [{ id: "old", name: "Old", setupScript: "npm install" }]);
+  // Its other fields can be edited while the wrong one stays as it was.
+  save({ id: "old", name: "Older", setupScript: "npm install" })();
+  expect(templates.listTemplates()).toEqual([{ id: "old", name: "Older", setupScript: "npm install" }]);
+  expect(save({ id: "old", setupScript: "npm ci" })).toThrow(/"setupScript"/);
   templates.deleteTemplate("old");
   expect(templates.listTemplates()).toEqual([]);
 });

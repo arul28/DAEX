@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   LaneTemplate,
   LaneEnvInitConfig,
@@ -31,11 +32,12 @@ const TEMPLATE_FORMS: Record<string, { ok: (value: unknown) => boolean; form: st
   setupScript: { ok: objectWith({ ...commandLists, ...scriptPaths, steps: listOf(objectWith(commandLists)) }), form: '{ "commands": ["npm install"] }' },
 };
 
-function assertTemplateForm(template: LaneTemplate): void {
+/** `before`: the saved template. A field that is as it was saved is not refused, so an old template can still be edited. */
+function assertTemplateForm(template: LaneTemplate, before: LaneTemplate | null): void {
   if (!isObject(template) || !isText(template.id) || !template.id.trim()) throw new Error('A lane template needs an "id", such as "web".');
   for (const [field, { ok, form }] of Object.entries(TEMPLATE_FORMS)) {
     const value = (template as Record<string, unknown>)[field];
-    if (value != null && !ok(value)) throw new Error(`The lane template wasn't saved: "${field}" has the wrong form. Write it like this: ${form}`);
+    if (value != null && !ok(value) && !isDeepStrictEqual(value, (before as Record<string, unknown> | null)?.[field])) throw new Error(`The lane template wasn't saved: "${field}" has the wrong form. Write it like this: ${form}`);
   }
 }
 
@@ -88,9 +90,11 @@ export function createLaneTemplateService({
   }
 
   function saveTemplate(template: LaneTemplate): void {
-    assertTemplateForm(template);
+    const before = getTemplate(template.id);
+    const restored = restoreHiddenLaneTemplateSecrets(template, before);
+    assertTemplateForm(restored, before);
     const own = newLaneSettings.getTemplates().filter((entry) => entry.id !== template.id);
-    newLaneSettings.setTemplates([...own, restoreHiddenLaneTemplateSecrets(template, getTemplate(template.id))]);
+    newLaneSettings.setTemplates([...own, restored]);
     logger.info("lane_template.saved", { templateId: template.id });
   }
 
