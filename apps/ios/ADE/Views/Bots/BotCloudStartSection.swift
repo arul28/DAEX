@@ -593,6 +593,8 @@ final class BotCloudStartController: ObservableObject {
       // Its own task: a wake that is cut short by a fold reads as a failed one.
       let wake = Task { @MainActor in
         await Self.waitForComputerList(naming: fleetKey)
+        // Its computer may be newer than this phone's list of cloud computers.
+        if !sync.cloudMachineFleetKeys.contains(fleetKey) { await sync.refreshCloudServerInstances() }
         // Taken back meanwhile: nothing to wake it for.
         guard store.hasHeldFirstMessage(for: bot.id) else { return false }
         return await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userMessage)
