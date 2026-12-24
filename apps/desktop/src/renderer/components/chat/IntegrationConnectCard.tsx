@@ -55,7 +55,9 @@ const LINEAR_OAUTH_TIMEOUT_MS = 5 * 60_000;
  * the computer in front of the person.
  */
 function useChatRunsHere(): boolean {
-  return !useChatRuntimeScope().isRemote;
+  const scope = useChatRuntimeScope();
+  if (scope.scoutRests !== undefined && !scope.homeBinding) return false;
+  return scope.homeBinding?.kind !== "remote";
 }
 
 type OAuthState =
@@ -74,7 +76,7 @@ function useLinearOAuth(onSignedIn: () => void): {
   start: () => void;
   cancel: () => void;
 } {
-  const pin = useChatRuntimeScope().pin;
+  const pin = useChatRuntimeScope().homePin;
   const [state, setState] = useState<OAuthState>({ phase: "idle" });
   const [error, setError] = useState<string | null>(null);
   const onSignedInRef = useRef(onSignedIn);
@@ -169,15 +171,15 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
   start: () => void;
   cancel: () => void;
 } {
-  const pin = useChatRuntimeScope().pin;
+  const pin = useChatRuntimeScope().homePin;
   const [state, setState] = useState<DeviceState>({ phase: "idle" });
   const [error, setError] = useState<string | null>(null);
   const onSignedInRef = useRef(onSignedIn);
   onSignedInRef.current = onSignedIn;
 
   const start = useCallback(() => {
-    const github = window.ade?.github;
-    if (!github?.startAppUserDeviceAuth) {
+    const startAuth = window.ade?.github?.startAppUserDeviceAuth;
+    if (!startAuth) {
       setError(`${BRAND.NAME} app sign-in is not available here. Use a token.`);
       return;
     }
@@ -185,7 +187,7 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
     setState({ phase: "starting" });
     void (async () => {
       try {
-        const session = await github.startAppUserDeviceAuth(pin);
+        const session = await withChatPin(pin, (chatPin) => startAuth(chatPin));
         const url = session.verificationUriComplete ?? session.verificationUri;
         openExternalUrl(url);
         setState({ phase: "waiting", sessionId: session.sessionId, code: session.userCode, url, intervalMs: Math.max(1, session.intervalSec) * 1000 });
@@ -227,9 +229,9 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
       setError(deviceAuthErrorCopy(pollError));
     },
     poll: async () => {
-      const github = window.ade?.github;
-      if (!sessionId || !github?.pollAppUserDeviceAuth) return;
-      const result = await github.pollAppUserDeviceAuth({ sessionId }, pinRef.current);
+      const pollAuth = window.ade?.github?.pollAppUserDeviceAuth;
+      if (!sessionId || !pollAuth) return;
+      const result = await withChatPin(pinRef.current, (chatPin) => pollAuth({ sessionId }, chatPin));
       if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
       if (result.status === "authorized") {
         setState({ phase: "done" });
@@ -355,7 +357,7 @@ export function IntegrationConnectComposer({
 }) {
   const spec = connectProviderSpec(card.provider);
   const brand = integrationBrand(card.provider);
-  const scope = useChatRuntimeScope();
+  const { homePin } = useChatRuntimeScope();
   const runsHere = useChatRunsHere();
   const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   // The host offers what can still help (GitHub drops its app once reads
@@ -468,8 +470,8 @@ export function IntegrationConnectComposer({
   }, [cancelDevice, cancelOAuth, responding]);
 
   const openSettings = useCallback(() => {
-    navigateToAppTarget({ kind: "settings", entryId: spec.settingsSection, machineId: chatSettingsMachineId(scope) });
-  }, [scope, spec.settingsSection]);
+    navigateToAppTarget({ kind: "settings", entryId: spec.settingsSection, machineId: chatSettingsMachineId({ pin: homePin }) });
+  }, [homePin, spec.settingsSection]);
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
 

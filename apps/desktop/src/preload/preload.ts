@@ -10113,24 +10113,29 @@ const adeBridge = {
       callChatLaunchById<ChatLaunchSnapshot | null>("get", "getLaunch", args, pin),
     /** The runtime's launches and this project's ADE Cloud launches, one row per launch id. */
     list: async (pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot[]> => {
-      const [runtime, cloud] = await Promise.all([
-        callChatLaunchAction<ChatLaunchSnapshot[]>(pin, "listLaunches", { args: {} }),
-        callCloudLaneLaunch("list", {}, cloudLaneLaunchSource(pin))
-          .then((answer) => {
-            noteCloudSourceIdentity(pin, answer);
-            const project = cloudLaunchProjectFor(pin);
-            const snapshots = Array.isArray(answer.result) ? answer.result as ChatLaunchSnapshot[] : [];
-            return project ? snapshots.filter((snapshot) => snapshot.cloud?.projectOrigin === project) : [];
-          })
-          .catch((error: unknown) => {
-            // The runtime's launches still show; this app's cloud ones come back with the next read.
-            console.warn("ADE Cloud lane launches could not be read", error);
-            return [] as ChatLaunchSnapshot[];
-          }),
-      ]);
+      const runtime = await callChatLaunchAction<ChatLaunchSnapshot[]>(pin, "listLaunches", { args: {} })
+        .then((launches) => ({ launches }), (error: unknown) => ({ error }));
+      // After the runtime, which can be slow: a cloud launch removed meanwhile (a sign-out) would come back with an earlier answer.
+      const cloud = await callCloudLaneLaunch("list", {}, cloudLaneLaunchSource(pin))
+        .then((answer) => {
+          noteCloudSourceIdentity(pin, answer);
+          const project = cloudLaunchProjectFor(pin);
+          const snapshots = Array.isArray(answer.result) ? answer.result as ChatLaunchSnapshot[] : [];
+          return project ? snapshots.filter((snapshot) => snapshot.cloud?.projectOrigin === project) : [];
+        })
+        .catch((error: unknown) => {
+          // The runtime's launches still show; this app's cloud ones come back with the next read.
+          console.warn("ADE Cloud lane launches could not be read", error);
+          return [] as ChatLaunchSnapshot[];
+        });
+      if ("error" in runtime) {
+        // The window puts a list in place of what it shows, and the runtime's launches are unknown: the cloud ones reach it as updates.
+        for (const launch of cloud) ipcRenderer.emit(IPC.cloudLaneLaunchEvent, {}, { type: "launch-updated", launch } satisfies ChatLaunchEvent);
+        throw runtime.error;
+      }
       for (const snapshot of cloud) rememberCloudLaunch(snapshot);
       const cloudIds = new Set(cloud.map((snapshot) => snapshot.launchId));
-      return [...runtime.filter((snapshot) => !cloudIds.has(snapshot.launchId)), ...cloud];
+      return [...runtime.launches.filter((snapshot) => !cloudIds.has(snapshot.launchId)), ...cloud];
     },
     cancel: (args: ChatLaunchCancelArgs, pin?: OpenProjectBinding | null): Promise<ChatLaunchSnapshot | null> =>
       callChatLaunchById<ChatLaunchSnapshot | null>("cancel", "cancelLaunch", args, pin),

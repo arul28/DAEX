@@ -2274,6 +2274,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botScreen = "bot-screen"
   case botScreenOffline = "bot-screen-offline"
   case botScreenFirst = "bot-screen-first"
+  /// A new cloud scout with two waiting messages: its computer starts, and
+  /// the start of both failed.
+  case botScreenStarting = "bot-screen-starting"
+  case botScreenStartFailed = "bot-screen-start-failed"
   case botScreenAsk = "bot-screen-ask"
   case botProfileComputer = "bot-profile-computer"
   case botProfileComputerResting = "bot-profile-computer-resting"
@@ -2868,6 +2872,10 @@ struct ADEPreviewScreenHost: View {
       BotScreenPreviewScreen(variant: .ask)
     case .botScreenFirst:
       BotScreenPreviewScreen(variant: .firstMessage)
+    case .botScreenStarting:
+      BotScreenPreviewScreen(variant: .starting)
+    case .botScreenStartFailed:
+      BotScreenPreviewScreen(variant: .startFailed)
     case .botProfileComputer:
       BotScreenPreviewScreen(variant: .profileComputer)
     case .botProfileComputerResting:

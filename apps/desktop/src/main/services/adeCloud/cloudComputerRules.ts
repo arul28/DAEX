@@ -143,6 +143,7 @@ export class CloudComputerMainCheckoutError extends AdeExpectedError {
 type CloudComputerLane = { id: string; name: string; color: string | null };
 export type CloudComputerLaneReader = {
   getCloudComputerLane?: () => CloudComputerLane | null;
+  getArchivedCloudComputerLane?: () => { name: string } | null;
   getPrimaryLane?: () => { laneId: string } | null;
 };
 
@@ -179,8 +180,9 @@ export function laneIdsListedAs(laneService: CloudComputerLaneReader | null | un
 
 /**
  * The lane a new chat or agent CLI starts in. On a cloud computer that holds a
- * lane, none named means that lane, and its main checkout is refused. Anywhere
- * else the caller's own choice stands.
+ * lane, none named means that lane, and its main checkout is refused. With that
+ * lane archived, both are refused until it is restored. Anywhere else the
+ * caller's own choice stands.
  */
 export function laneForNewWork(
   laneService: CloudComputerLaneReader,
@@ -188,6 +190,10 @@ export function laneForNewWork(
 ): string {
   const laneId = requested?.trim() ?? "";
   const cloudLane = laneService.getCloudComputerLane?.() ?? null;
+  if (!cloudLane && (!laneId || laneService.getPrimaryLane?.()?.laneId === laneId)) {
+    const archived = laneService.getArchivedCloudComputerLane?.() ?? null;
+    if (archived) throw new CloudComputerLaneLimitError(archived.name);
+  }
   if (!cloudLane || laneId === cloudLane.id) return laneId;
   if (!laneId) return cloudLane.id;
   if (cloudLaneOfMainCheckout(laneService, laneId)) throw new CloudComputerMainCheckoutError(cloudLane);

@@ -841,6 +841,78 @@ describe("cross-scope chat wakes", () => {
     expect(askedAgain).not.toHaveBeenCalled();
   });
 
+  it("waits while a scout computer is not hosted yet and delivers to the scout's replacement chatId once hosted", async () => {
+    const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-scout-queue-"));
+    dirs.push(queueHome);
+    let state = "queued";
+    let hostedChatId: string | null = null;
+    const reported: Array<{ messageId: string; state: string; sessionId?: string | null }> = [];
+    const sent: Array<{ projectId: string; sessionId: string; text: string }> = [];
+    const providerCalls: Array<{ projectId: string; sessionId: string }> = [];
+    const queue = createCloudChatMessageQueue({
+      instanceId: "inst-scout",
+      adeHome: queueHome,
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => ({
+        computerMessages: async () => (state === "queued" || state === "sending"
+          ? [{
+              messageId: "msg-stale-1",
+              machineKey: "mk-scout",
+              chatId: "old-chat-id",
+              seq: 1,
+              state,
+              text: "Hello scout",
+              attachments: [],
+              provider: null,
+              modelId: null,
+              signIn: null,
+              error: null,
+              launchId: null,
+              createdAt: 1_000_000,
+              updatedAt: 1_000_000,
+              projectId: null,
+              laneId: null,
+              clientSendId: "send-stale-1",
+              targetKind: "chat",
+            }]
+          : []),
+        claimComputerMessage: async () => {
+          state = "sending";
+          return {} as never;
+        },
+        reportComputerMessage: async (_inst: string, messageId: string, body: { state: string; sessionId?: string | null }) => {
+          state = body.state;
+          reported.push({ messageId, state: body.state, sessionId: body.sessionId });
+          return {} as never;
+        },
+      }) as never,
+      locateChat: async () => (hostedChatId
+        ? { projectId: "daex-bots-scope", rootPath: queueHome, chatId: hostedChatId }
+        : { wait: true }),
+      chatProvider: async (projectId, sessionId) => {
+        providerCalls.push({ projectId, sessionId });
+        return "codex";
+      },
+      waitForChatIdle: async () => true,
+      sendChatMessage: async (projectId, sessionId, message) => {
+        sent.push({ projectId, sessionId, text: message.text });
+      },
+      now: () => 1_000_000,
+    });
+
+    // While the scout is not hosted yet, the message waits (never fails).
+    await expect(queue.drain("start")).resolves.toEqual({ listed: 1, done: false });
+    expect(reported).toEqual([]);
+    expect(sent).toEqual([]);
+
+    // Once hosted, the queue uses the scout's new chatId for provider/send while acknowledging the message.
+    hostedChatId = "new-scout-chat";
+    await expect(queue.drain("woke")).resolves.toEqual({ listed: 1, done: true });
+    expect(providerCalls).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat" }]);
+    expect(sent).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat", text: "Hello scout" }]);
+    expect(reported).toEqual([{ messageId: "msg-stale-1", state: "delivered", sessionId: "old-chat-id" }]);
+  });
+
   it("honors a moved chat's grant another brain on the same home recorded, and no brain's write drops another's", async () => {
     const destProject = fakeRuntime(["moved-a", "moved-b"]);
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));

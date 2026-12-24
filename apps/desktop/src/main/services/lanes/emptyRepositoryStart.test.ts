@@ -127,14 +127,16 @@ it("pushes a folder that never uploaded although a cloud computer put the empty 
   await expect(operations(mine).push({ laneId: "main" })).rejects.toThrow();
   expect(git(mine, "log", "--format=%s")).toBe("mine");
   fs.rmSync(hook);
-  // A terminal has another branch checked out: its files stay here. And the lane's own branch gets a commit during the upload.
+  // During the upload a terminal checks out another branch, whose files stay here, and the branch being sent gets a commit.
   for (const name of ["later", "private"]) {
     git(mine, "switch", "-q", "-c", name);
     write(mine, `${name}.txt`, name);
     git(mine, "add", `${name}.txt`);
     git(mine, "commit", "-qm", name, `${name}.txt`);
   }
-  fs.writeFileSync(hook, `#!/bin/sh\nrm "$0"\nenv -i PATH="$PATH" git -C "${mine}" update-ref refs/heads/trunk later\n`, { mode: 0o755 });
+  git(mine, "switch", "-q", "trunk");
+  const inMine = `env -i PATH="$PATH" git -C "${mine}"`;
+  fs.writeFileSync(hook, `#!/bin/sh\nrm "$0"\n${inMine} switch -q private\n${inMine} update-ref refs/heads/trunk later\n`, { mode: 0o755 });
   await operations(mine).push({ laneId: "main" });
   expect(git(remote, "ls-tree", "--name-only", "trunk")).toBe("later.txt\nwork.txt");
   expect(git(mine, "rev-parse", "trunk")).toBe(git(remote, "rev-parse", "trunk"));
@@ -195,4 +197,17 @@ it("a lane that started empty while the project was not reachable gets the proje
   git(mine, "remote", "set-url", "origin", remote);
   await operations(lane, "work").sync({ laneId: "lane", mode: "merge", baseRef: "trunk" });
   expect(git(lane, "ls-tree", "--name-only", "HEAD").split("\n")).toEqual(["mine.txt", "theirs.txt"]);
+});
+
+it("a first upload sends the branch a terminal has checked out, not the lane's own", async () => {
+  const mine = folder("mine", "init");
+  for (const branch of ["work", "other"]) {
+    git(mine, "checkout", "-q", "-B", branch);
+    git(mine, "commit", "-q", "--allow-empty", "-m", branch);
+  }
+  const { pushed } = await operations(mine, "work").push({ laneId: "work" });
+  const other = git(mine, "rev-parse", "other");
+  expect(online()).toBe(`refs/heads/other ${other}`);
+  expect(git(mine, "rev-parse", "--abbrev-ref", "other@{upstream}")).toBe("origin/other");
+  expect(pushed).toEqual([{ repo: null, branch: "other", sha: other }]);
 });

@@ -16,6 +16,7 @@
 
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
+import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 
 export type CloudPendingCreate = {
   requestId: string;
@@ -254,9 +255,13 @@ export async function reconcileCloudPendingCreate(
     // Delete only on a clear "signed out". A box that is not running (asleep,
     // stopped, starting) must never be woken by the startup sweep: keep it and
     // its record until it is running again.
-    const signedIn = deps.isSignedIn
+    // One that joined before, or that a sweep meets a day later, can hold
+    // work even when it is signed out now: it stays, on its row.
+    const mayHoldWork = Boolean(known.metadata[CLOUD_MACHINE_KEY_METADATA])
+      || (deps.isSignedIn != null && now() - record.startedAt >= CLOUD_PENDING_CREATE_TTL_MS);
+    const signedIn = mayHoldWork || (deps.isSignedIn
       ? (known.status === "running" ? await deps.isSignedIn(id) : "unknown")
-      : false;
+      : false);
     if (signedIn === true) {
       result.kept.push(id);
       continue;

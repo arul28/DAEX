@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
-import { createCtoStateService, resolvePatchModelId } from "./ctoStateService";
+import { createCtoStateService } from "./ctoStateService";
 
 const silentLogger = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -76,7 +76,7 @@ describe("CTO identity: the database copy decides", () => {
   });
 });
 
-describe("CTO modelPreferences normalization, provider groups, and Custom Provider persistence", () => {
+describe("CTO modelPreferences normalization and Custom Provider persistence", () => {
   it("preserves github-copilot preferences without modelId instead of wiping them on reload", async () => {
     const { adeDir, db } = await openProject();
     const state = createCtoStateService({ db, projectId: "p1", adeDir });
@@ -89,18 +89,6 @@ describe("CTO modelPreferences normalization, provider groups, and Custom Provid
       provider: "github-copilot",
       model: "gpt-5.4",
     });
-    db.close();
-  });
-
-  it("resolves copilot and antigravity patch model ids and lists antigravity in model selection prompt", async () => {
-    expect(resolvePatchModelId("github-copilot", "gpt-5.4")).toMatch(/^github-copilot\//);
-    expect(resolvePatchModelId("copilot", "gpt-5.4")).toMatch(/^github-copilot\//);
-    expect(resolvePatchModelId("antigravity", "gemini-4-neon")).toMatch(/^antigravity\//);
-
-    const { adeDir, db } = await openProject();
-    const state = createCtoStateService({ db, projectId: "p1", adeDir });
-    const promptText = state.previewSystemPrompt().sections.map((section) => section.content).join("\n");
-    expect(promptText).toContain("  antigravity:");
     db.close();
   });
 

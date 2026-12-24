@@ -159,6 +159,7 @@ import {
 } from "./chatTranscriptChrome";
 import { useAppStore } from "../../state/appStore";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { readerAnchorOffset, readReaderAnchor, type ReaderAnchor } from "./chatReaderAnchor";
 import { confirmRootFullAccess } from "./rootFullAccessPrompt";
@@ -410,13 +411,14 @@ import { useChatComposerOverlayInset } from "./chatComposerOverlayInset";
 import { ChatJumpToLatestPill } from "./ChatJumpToLatestPill";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
-import { withChatPin } from "./chatMachinePin";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { CtoFreshContextDivider, CtoToolChips } from "./cto/CtoToolChips";
 import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards } from "../bots/ScoutHandoffCard";
 import { CtoSentBadge, RemoteMachineName, useChatSender } from "../bots/ChatSender";
 import { ScoutHandoffContext, useScoutHandoffThread } from "../bots/handoffNavigation";
 import { CtoLearnedRow } from "./cto/CtoLearnedRow";
 import { CtoWorkingLine } from "./cto/CtoWorkingLine";
+import { useScoutStart } from "./cto/scoutStart";
 import { CtoSpawnRows } from "./cto/CtoSpawnRows";
 import { ctoTranscriptRows } from "./cto/ctoSpawnRules";
 import {
@@ -521,9 +523,9 @@ function ResetCreditNoticeRow({
   const [outcome, setOutcome] = useState<string | null>(null);
   // The credit belongs to the account on the chat's machine, which is not
   // always the machine the tab is bound to.
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const consume = window.ade?.usage?.consumeResetCredit;
-  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome;
+  const canSpend = Boolean(accountId) && isAdeAvailable(consume) && !outcome && (scoutRests === undefined || pin != null);
   const spend = useLatestCallback(async () => {
     if (!accountId) return;
     const call = window.ade?.usage?.consumeResetCredit;
@@ -609,10 +611,10 @@ function RootFullAccessNoticeRow({
   icon: React.ReactNode;
   chipLabel: string;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { homePin: pin, scoutRests } = useChatRuntimeScope();
   const [allowed, setAllowed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed;
+  const canAllow = typeof window.ade?.agentChat?.setRootFullAccess === "function" && !allowed && (scoutRests === undefined || pin != null);
   const allow = useLatestCallback(async () => {
     setBusy(true);
     try {
@@ -661,17 +663,19 @@ function SubagentAnswerUnsentNoticeRow({
   alreadySent: boolean;
   sessionId: string | null | undefined;
 }) {
-  const { pin } = useChatRuntimeScope();
+  const { pin, homePin } = useChatRuntimeScope();
+  const api = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [sendState, setState] = useState<"idle" | "sending" | "sent" | "failed">("idle");
   const state = alreadySent ? "sent" : sendState;
   const send = useLatestCallback(async () => {
-    const call = window.ade?.agentChat?.send;
+    const call = api?.send;
     if (!sessionId || !answerText || !isAdeAvailable(call)) return;
     setState("sending");
     try {
       const clientSendId = newClientSendId();
-      await withChatPin(pin, (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
-      noteCloudAdsSentInChat(pin, sessionId, clientSendId);
+      await withChatPin(chatApiPin(pin, bound), (chatPin) => call({ sessionId, text: answerText, clientSendId }, chatPin));
+      noteCloudAdsSentInChat(homePin, sessionId, clientSendId);
       setState("sent");
     } catch {
       setState("failed");
@@ -5128,19 +5132,7 @@ function renderEvent(
           displayName={agentCliInfo.displayName}
           machineName={options?.runtimeName?.trim() || "This computer"}
           sessionId={options?.sessionId ?? null}
-          details={(
-            <details>
-              <summary className="cursor-pointer list-none font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-medium text-muted-fg/40 transition-colors hover:text-muted-fg/65">
-                Details
-              </summary>
-              <div className="mt-1.5 flex items-start gap-2 rounded-[calc(var(--chat-radius-card)-8px)] border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
-                <div className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[length:calc(var(--chat-font-size)*10/14)] leading-relaxed text-fg/55 [[data-theme=light]_&]:text-muted-fg">
-                  {errorCopyValue}
-                </div>
-                <MessageCopyButton value={errorCopyValue} className="shrink-0" />
-              </div>
-            </details>
-          )}
+          details={errorCopyValue}
         />
       );
     }
@@ -7340,7 +7332,9 @@ function AgentChatMessageListMain({
   // chats from every machine, so reading the tab's binding labelled a foreign
   // chat's rows with whichever machine the tab happened to be pointed at.
   const chatScope = useChatRuntimeScope();
-  const runtimeName = chatScope.isRemote ? chatScope.machineName : null;
+  // A scout's chat names its own home: its scope has no project to read it from.
+  const scopeMachineName = useChatPaneScope()?.machineName?.trim() || null;
+  const runtimeName = scopeMachineName ?? (chatScope.isRemote ? chatScope.machineName : null);
   const timelineRowGapPx = useMemo(() => transcriptRowGapPx(chatTranscriptDensity), [chatTranscriptDensity]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const listRootRef = useRef<HTMLDivElement | null>(null);
@@ -8167,6 +8161,7 @@ function AgentChatMessageListMain({
   // Then one row per schedule (`foldScheduledWorkRows`), and an ended turn's
   // schedules move onto its turn-end line (`moveScheduledWorkToTurnEnds`).
   const ctoSurface = surfaceProfile === "persistent_identity";
+  const scoutStartOfPage = useScoutStart();
   // Match same-turn `trackWork(chatSessionId)` calls to the "Started a new task"
   // rows so they render as one element instead of a spawn row + separate chip.
   const ctoTurnTrackedSpawnsCacheRef = useRef<{
@@ -11621,6 +11616,10 @@ function AgentChatMessageListMain({
   // The same indicator element, so a live turn that follows the wake takes it
   // over in place instead of a second one fading in.
   const wakingIndicator = !liveTurnIndicator && !sessionEnded && wakingSinceMs != null;
+  // A scout's first computer: its start waits on this line like a wake, and a
+  // start that failed reads like a failed turn. The chat's own wake line wins.
+  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator ? scoutStartOfPage?.waiting ?? null : null;
+  const scoutStartFailure = ctoSurface && !sessionEnded && !liveTurnIndicator && !wakingIndicator ? scoutStartOfPage?.failure ?? null : null;
   // Each line says what the send waits for now: the computer to wake, then
   // the agent to start (or to download), then what the turn does.
   const workingActivity = wakingIndicator
@@ -11636,7 +11635,7 @@ function AgentChatMessageListMain({
     wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries,
     { waking: wakingIndicator || Boolean(agentSetupWait), retrying: Boolean(activeProviderRetryActivity) },
   );
-  const streamingIndicator = liveTurnIndicator || wakingIndicator ? (
+  const streamingIndicator = liveTurnIndicator || wakingIndicator || scoutStart ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
       // Read when it mounts: shown with the chat it opened with, it does not fade in.
@@ -11646,9 +11645,9 @@ function AgentChatMessageListMain({
     >
       {ctoSurface ? (
         <CtoWorkingLine
-          activity={workingActivity}
-          startedAt={wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs)}
-          toolEntries={wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
+          activity={scoutStart?.label ?? workingActivity}
+          startedAt={scoutStart?.sinceMs ?? (wakingIndicator ? wakingSinceMs : (activeTurnStartedAt ?? fallbackTurnStartedAtMs))}
+          toolEntries={scoutStart || wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries}
           onNavigateSuggestion={handleNavigateSuggestion}
           onInsertDraft={onInsertDraft}
           onRevealChatTerminal={onRevealChatTerminal}
@@ -11668,6 +11667,14 @@ function AgentChatMessageListMain({
         />
       )}
     </motion.div>
+  ) : scoutStartFailure ? (
+    <div className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2">
+      <TurnFailureLine
+        presentation={{ title: "The computer didn't start", body: scoutStartFailure.reason }}
+        disabled={false}
+        onRetry={scoutStartFailure.retry}
+      />
+    </div>
   ) : null;
 
   // End-of-turn dividers now render inline at each `done` row (DoneTurnDivider),

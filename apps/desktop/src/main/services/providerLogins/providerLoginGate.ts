@@ -48,6 +48,8 @@ export function createGate(s: SyncShared) {
    * take the renewal over (step 3b). The whole gate stays under 45 s; then
    * `owner_off` with the owner's name, and the turn goes ahead.
    */
+  let lastSettingsPullAt = 0;
+
   async function gate(provider: string, options: ProviderLoginGateOptions = {}): Promise<ProviderLoginGateOutcome> {
     const providerId = provider.trim().toLowerCase();
     // A cloud computer that just started: the turn waits for the account first,
@@ -57,12 +59,15 @@ export function createGate(s: SyncShared) {
       const waited = await waitForAccount(providerId, options);
       if (waited !== "joined") return { result: waited };
     }
-    // The account settings hold which sign-in ADE Cloud uses. Their tick does
-    // not pull when it starts, so the gate pulls them until one pull is ready.
+    // The account settings hold which sign-in ADE Cloud uses. Pull them on
+    // first turn and again once GATE_MAX_AGE_MS has elapsed (e.g. after sleep).
     const pullSettings = (): Promise<unknown> | undefined => {
-      if (s.settingsReady) return undefined;
+      if (s.settingsReady && now() - lastSettingsPullAt < GATE_MAX_AGE_MS) return undefined;
       return deps.settings()?.sync?.()?.then((status) => {
-        if (status === "ready") s.settingsReady = true;
+        if (status === "ready") {
+          s.settingsReady = true;
+          lastSettingsPullAt = now();
+        }
       });
     };
     const pullAccount = (): Promise<unknown> | undefined => {
@@ -71,11 +76,11 @@ export function createGate(s: SyncShared) {
       return settingsPull ? Promise.all([vaultPull, settingsPull]) : vaultPull;
     };
     const gated = PROVIDER_LOGIN_CARRY.some((row) => row.provider === providerId && row.carry === "carried")
-      || SAVED_KEYS.some((spec) => spec.provider === providerId);
+      || SAVED_KEYS.some((spec) => spec.providers.includes(providerId as ProviderLoginProvider));
     if (!gated) {
       // Claude's pass check (a registered check, after this gate) reads the vault and settings:
-      // pull both after a cold start or before the vault has completed its first ready sync.
-      const pulled = cold || deps.vault()?.health?.().syncReady === false ? pullAccount() : pullSettings();
+      // pull both bounded by GATE_MAX_AGE_MS so wake-ups and recent pass changes land first.
+      const pulled = pullAccount();
       if (pulled) await withTimeout(pulled, GATE_LIMIT_MS);
       return { result: "ok" };
     }

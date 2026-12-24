@@ -455,6 +455,30 @@ describe("ctoAccountCopyService across machines", () => {
     expect(account.copy()?.projectNotes).toContain("Freeze starts Friday");
   });
 
+  it("a second take-in after a move that brought only the chat's tail never holds the turns", async () => {
+    const account = createAccount();
+    const old = createMachine("device-old", account);
+    old.sources.tail = "Last conversation";
+    old.sources.sourceChat = { sessionId: "old-chat" };
+    tick();
+    await old.service.save("turn_ended");
+
+    // The old computer is gone: its tail lands, and nothing more can be read from it.
+    const importConversation = vi.fn(async ({ copy }: { copy: { tail: string } }) => (copy.tail
+      ? { outcome: "tail" as const, imported: 1, totalEvents: 1 }
+      : { outcome: "none" as const, imported: 0, totalEvents: 0 }));
+    const cloud = createMachine("device-cloud", account, undefined, { importConversation });
+    const home = homeOn("device-cloud");
+    account.settingsView().set(SCOPE, CTO_HOME_SETTING_KEY, home);
+    const move = { home, fromHome: { deviceId: "device-old", sessionId: "old-chat" } };
+    expect(await cloud.service.adopt(move)).toMatchObject({ restored: true, transcript: "tail" });
+    // A new cloud computer asks twice: its registry write hosts the scout, then its own first boot does.
+    await cloud.service.adopt(move);
+    expect(importConversation).toHaveBeenCalledTimes(2);
+    await expect(cloud.service.homeGate("Atlas")).resolves.toEqual({ ok: true });
+    await cloud.service.dispose();
+  });
+
   it("carries rules, skills and what the person undid, and leaves skills out whole when they don't fit", async () => {
     const account = createAccount();
     const b = createMachine("device-b", account);

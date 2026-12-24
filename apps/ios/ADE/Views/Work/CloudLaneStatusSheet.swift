@@ -136,12 +136,15 @@ struct CloudLaneStatusSheet: View {
   /// A failed wake or a refusal the terminal's button shows.
   var problem: String? = nil
   var problemRetry = false
+  /// Name of the scout or subject owning this computer (when it has no lane).
+  var displayName: String? = nil
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var computerActions = CloudComputerActions.shared
+  @ObservedObject private var botsStore = BotsStore.shared
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
   private var syncService: SyncService { syncPublishes.service }
@@ -179,7 +182,25 @@ struct CloudLaneStatusSheet: View {
   private var instance: CloudServerInstance? {
     syncService.cloudServerInstance(fleetKey: fleetKey) ?? syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
   }
-  private var laneName: String { instance?.laneName ?? "this lane" }
+
+  private var scout: BotSummary? {
+    botsStore.cloudScout(
+      instanceId: instance?.id,
+      machineKey: instance?.machineKey ?? syncService.cloudAccountMachineKey(fleetKey: fleetKey)
+    )
+  }
+
+  private var subjectName: String {
+    if let name = nonEmptyTrimmed(displayName) { return name }
+    if let name = nonEmptyTrimmed(instance?.laneName) { return name }
+    if let name = nonEmptyTrimmed(scout?.name) { return name }
+    if let name = nonEmptyTrimmed(instance?.name),
+       name != "\(Brand.cloudName) computer",
+       name != "\(Brand.formerName) Cloud computer" {
+      return name
+    }
+    return instance?.laneId != nil ? "this lane" : "this computer"
+  }
 
   @Environment(\.cloudLaneStatusReader) private var statusReader
 
@@ -232,14 +253,14 @@ struct CloudLaneStatusSheet: View {
     .fullScreenCover(item: $macScreen) { target in
       CloudMacScreenSheet(instanceId: target.id)
     }
-    .alert(CloudComputerActionWords.clearTitle(laneName), isPresented: $confirmClear) {
+    .alert(CloudComputerActionWords.clearTitle(subjectName), isPresented: $confirmClear) {
       Button("Clear caches") { clearCaches() }
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(CloudComputerActionWords.clearBody(awake: true))
     }
     .alert(
-      CloudComputerActionWords.freeTitle(laneName, mac: instance?.isMac == true),
+      CloudComputerActionWords.freeTitle(subjectName, mac: instance?.isMac == true),
       isPresented: $confirmFree
     ) {
       Button(CloudComputerActionWords.freeButton(mac: instance?.isMac == true)) { freeComputer() }
@@ -381,7 +402,7 @@ struct CloudLaneStatusSheet: View {
           account: store.account,
           adWords: CloudAdPriceWords(store.account),
           now: now.timeIntervalSince1970 * 1000,
-          job: cloudLaneMoveLine(move, laneName: laneName, tiers: cloudPhoneTiers(store.account?.catalog)),
+          job: cloudLaneMoveLine(move, laneName: subjectName, tiers: cloudPhoneTiers(store.account?.catalog)),
           setup: setupLine(instance),
           timeText: { Date(timeIntervalSince1970: $0 / 1000).formatted(date: .omitted, time: .shortened) },
           inChat: !inTerminal
@@ -435,7 +456,7 @@ struct CloudLaneStatusSheet: View {
         kind: model.isMac ? .mac : .linux,
         tierId: model.tierId,
         title: model.identity,
-        subtitle: laneName,
+        subtitle: subjectName,
         stateText: model.stateText,
         stateTone: model.setup != nil ? .warn : power.tone,
         run: model.run,
@@ -625,7 +646,8 @@ struct CloudLaneStatusSheet: View {
   }
 
   private func copyDiagnostics(_ model: CloudLaneStatusModel, meters: [CloudTelemetryMeter], facts: [CloudInspectorFact]) {
-    var lines = ["\(Brand.cloudName) computer: \(model.identity)", "State: \(model.stateText)", "Lane: \(laneName)"]
+    let subjectLine = instance?.laneId != nil ? "Lane: \(subjectName)" : "Computer: \(subjectName)"
+    var lines = ["\(Brand.cloudName) computer: \(model.identity)", "State: \(model.stateText)", subjectLine]
     if let run = model.run { lines.append("Run: \(run)") }
     for meter in meters + model.costTiles { lines.append("\(meter.label): \(meter.value)\(meter.detail.map { " \($0)" } ?? "")") }
     for fact in model.facts { lines.append("\(fact.label): \(fact.text)") }
@@ -738,7 +760,7 @@ struct CloudLaneStatusSheet: View {
             instanceId: instance.id,
             accountMachineKey: instance.machineKey,
             laneId: laneId,
-            laneName: laneName,
+            laneName: subjectName,
             unpushed: instance.laneWork?.unpushed,
             onDeleted: { dismiss() }
           ))
@@ -779,9 +801,9 @@ struct CloudLaneStatusSheet: View {
       running = turn == 1 ? 1 : nil
     }
     if let question = cloudSleepQuestion(running: running, what: inTerminal ? .session : .chats, mac: mac) {
-      sleepAsk = PendingSleep(question: question, instanceId: instance.id, name: laneName, mac: mac)
+      sleepAsk = PendingSleep(question: question, instanceId: instance.id, name: subjectName, mac: mac)
     } else {
-      sleepNow(instanceId: instance.id, name: laneName, mac: mac)
+      sleepNow(instanceId: instance.id, name: subjectName, mac: mac)
     }
   }
 
@@ -820,7 +842,7 @@ struct CloudLaneStatusSheet: View {
   private func clearCaches() {
     guard let instance else { return }
     let instanceId = instance.id
-    let name = laneName
+    let name = subjectName
     let sync = syncService
     clearing = true
     Task { @MainActor in
@@ -842,7 +864,7 @@ struct CloudLaneStatusSheet: View {
     guard let instance else { return }
     let instanceId = instance.id
     let mac = instance.isMac
-    let name = laneName
+    let name = subjectName
     let sync = syncService
     Task { @MainActor in
       guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.freeLane(instanceId: instanceId) }) else { return }
@@ -863,7 +885,7 @@ struct CloudLaneStatusSheet: View {
     guard !keeping else { return }
     keeping = true
     let instanceId = instance.id
-    let name = laneName
+    let name = subjectName
     Task { @MainActor in
       let failure = await store.keep(instanceId: instanceId, using: syncService)
       keeping = false

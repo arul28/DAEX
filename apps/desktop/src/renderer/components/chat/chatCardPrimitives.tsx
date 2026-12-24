@@ -9,6 +9,7 @@ import {
   XCircle,
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../ui/cn";
 
 /**
@@ -155,6 +156,24 @@ export function ChatCardTitle({ children, className }: { children: React.ReactNo
 
 export function ChatCardSub({ children, className }: { children: React.ReactNode; className?: string }) {
   return <div className={cn("truncate text-fg/50", CHAT_CARD_BODY_TEXT, className)}>{children}</div>;
+}
+
+/** A small link on a row's own line: Retry, Details, Copy. */
+export const CHAT_QUIET_LINK_CLASS = "rounded px-1 text-fg/55 underline decoration-fg/20 underline-offset-2 transition-colors hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40";
+
+/** What "Details" opens under a failed row: the exact words, with Copy. */
+export function ChatDetailsText({ text, className }: { text: string; className?: string }) {
+  const { copy, copied } = useCopyToClipboard();
+  return (
+    <div className={cn("flex items-start gap-2 border-l border-(color:--kit-rule) pl-2.5", className)}>
+      <pre className="max-h-40 min-w-0 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-(color:--kit-text-2)">
+        {text}
+      </pre>
+      <button type="button" className={cn(CHAT_QUIET_LINK_CLASS, CHAT_CARD_BODY_TEXT)} onClick={() => void copy(text)}>
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
 }
 
 export function ChatCardChip({

@@ -4065,6 +4065,8 @@ export type CloudBotLaunchRequest = {
   channel?: CloudUpdateChannel;
   /** Who asked: the person (default), or a bot making a bot (`BOTS_MADE_BY_BOTS_PER_DAY`). */
   madeBy?: { kind: "person" } | { kind: "bot"; botId: string };
+  /** Pricing v3: the person's first message for this scout (`adProof.ts`). */
+  adProof?: { chatId: string; messageId: string };
 };
 
 /** What a `bot` launch made. */
@@ -4457,7 +4459,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -4583,6 +4585,8 @@ export const CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT = `Cancelled. Someone used its
  * delete it: without it, such a computer is kept (`keptComputerId`).
  */
 export const CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER = "deleteComputer=1";
+/** Beside it, the computer the person said yes to: a Retry can have put another one in its place since. */
+export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
 /**
  * The query field a client sends on every `/cloud/launches` call when it
  * knows OpenCode Zen's free model at the sign-in step: `?zenFreeModel=1`.
