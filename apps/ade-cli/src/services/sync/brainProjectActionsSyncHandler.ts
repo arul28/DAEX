@@ -243,6 +243,8 @@ type BrainProjectActionsSyncHandlerArgs = {
   subscribeDroppedDevices?: (listener: (deviceId: string) => void) => () => void;
   /** A phone typed into a terminal here: use that keeps an ADE Cloud computer awake. */
   onRemoteUse?: (use: { action: string; args: unknown } | "terminal_input") => void;
+  /** A person saved a file by a command that this ingress ran. */
+  onRemoteFileWrite?: () => void;
   /**
    * Lane sharing: gives a guest's socket to an open project's host (the
    * shared listener's router). Absent: a guest is refused here, as before.
@@ -634,11 +636,10 @@ export function createBrainProjectActionsSyncHandler(
   const accountSecretsDir = args.secretsDir;
   const accountAuthService = args.accountAuthService ?? getSharedAccountAuthService({
     secretsDir: accountSecretsDir,
-    projectRoots: () => [],
     logger: args.logger,
   });
   const getAccountAttestationConfig = args.getAccountAttestationConfig ?? (() =>
-    getSharedAccountAttestationConfig({ secretsDir: accountSecretsDir }));
+    getSharedAccountAttestationConfig());
   const verifyAccountAttestation = args.verifyAccountAttestation
     ?? verifyClerkAccountAttestation;
   let accountAuthorizationUserId: string | null = null;
@@ -1115,6 +1116,7 @@ export function createBrainProjectActionsSyncHandler(
     router: args.projectCommandRouter,
     send,
     onRosterDirty: () => rosterFanout.markDirty(),
+    onRemoteFileWrite: args.onRemoteFileWrite,
     // Beside the brain's other sync stores (pairings, pin).
     ledgerPath: path.join(args.secretsDir, "sync-brain-command-ledger.json"),
     logger: args.logger,

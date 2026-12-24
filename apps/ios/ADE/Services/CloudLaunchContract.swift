@@ -125,8 +125,10 @@ struct CloudLaunchSignIn: Decodable, Equatable {
 struct CloudLaunchRecord: Decodable, Equatable {
   let launchId: String
   var state: String
-  /// `chat`, `lane` or `machine`; nil from an older server.
+  /// `chat`, `lane`, `bot` or `machine`; nil from an older server.
   let kind: String?
+  /// The scout id for a `kind == "bot"` launch; nil for other launches or older servers.
+  let botId: String?
   let projectOrigin: String?
   let laneId: String?
   let laneName: String?
@@ -170,9 +172,10 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
     case os, mac, sizeId, autoSize, snapshot
   }
+  private struct BotRef: Decodable { let botId: String? }
   private struct Approval: Decodable { let url: String? }
   private struct Request: Decodable {
     struct Chat: Decodable {
@@ -190,6 +193,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
     launchId = try c.decode(String.self, forKey: .launchId)
     state = c.lenient(String.self, forKey: .state) ?? "making"
     kind = c.lenient(String.self, forKey: .kind)
+    botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
     laneName = c.lenient(String.self, forKey: .laneName)
@@ -517,6 +521,18 @@ extension CloudServerClient {
   /// The account's launches still in progress, and failures of the last day.
   func activeLaunches() async throws -> [CloudLaunchRecord] {
     try decode(LaunchList.self, from: try await send("GET", "cloud/launches", query: Self.launchQuery(URLQueryItem(name: "active", value: "1")))).launches
+  }
+
+  /// One scout's newest live or recently failed `kind: "bot"` launch.
+  /// Filters to `kind == "bot"` so an older server that ignores `botId` never
+  /// leaks unrelated chat or lane launches onto the scout's screen.
+  func activeBotLaunches(botId: String) async throws -> [CloudLaunchRecord] {
+    let query = Self.launchQuery(
+      URLQueryItem(name: "active", value: "1"),
+      URLQueryItem(name: "botId", value: botId)
+    )
+    let launches = try decode(LaunchList.self, from: try await send("GET", "cloud/launches", query: query)).launches
+    return launches.filter { $0.kind == "bot" && ($0.botId == nil || $0.botId == botId) }
   }
 
   func accountSignIns() async throws -> CloudAccountSignIns {

@@ -229,7 +229,7 @@ enum BotsPreviewData {
       screen: BotComputerScreen(
         ownerId: id,
         ownerKind: "bot",
-        projectId: "daex-bots-scope",
+        projectId: SyncService.botsScopeProjectId,
         product: "Linux Desktop",
         width: 1600,
         height: 1000,
@@ -241,7 +241,7 @@ enum BotsPreviewData {
         streaming: false,
         recording: false
       ),
-      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: "daex-bots-scope")
+      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: SyncService.botsScopeProjectId)
     )
     model.outputs = BotOutputs(
       prs: [
@@ -313,7 +313,7 @@ struct NewBotPreviewScreen: View {
 }
 
 struct BotScreenPreviewScreen: View {
-  enum Variant { case chat, ask, offline, firstMessage, profileComputer, profileComputerResting, profileApps, profileActivity }
+  enum Variant { case chat, ask, offline, firstMessage, starting, startFailed, profileComputer, profileComputerResting, profileApps, profileActivity }
   let variant: Variant
   @StateObject private var live: CtoLiveModel
 
@@ -364,6 +364,8 @@ struct BotScreenPreviewScreen: View {
       return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.docsId), phase: .loading, home: BotsPreviewData.laptopOffline)
     case .firstMessage:
       return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.triageId), phase: .firstMessage, home: BotsPreviewData.cloudResting)
+    case .starting, .startFailed:
+      return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.triageId), phase: variant == .starting ? .starting : .firstMessage, home: BotsPreviewData.cloudResting)
     }
   }
 
@@ -371,7 +373,17 @@ struct BotScreenPreviewScreen: View {
     NavigationStack {
       BotScreen(botId: fixture.bot.id, fixture: fixture)
     }
-    .onAppear { BotsPreviewData.loadStore() }
+    .onAppear {
+      BotsPreviewData.loadStore()
+      guard variant == .starting || variant == .startFailed else { return }
+      let store = BotsStore.shared
+      for (id, text) in [("first", "Look at the open issues and tell me which ones to fix first."), ("second", "Start with the ones about sign-in.")] {
+        store.holdFirstMessage(text, for: fixture.bot.id, launchId: "fixture-launch", clientSendId: id)
+      }
+      if variant == .startFailed {
+        store.noteFirstMessageFailure("\(Brand.cloudName) couldn't start the computer.", for: fixture.bot.id)
+      }
+    }
   }
 }
 

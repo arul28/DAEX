@@ -153,7 +153,7 @@ export function useToolHandoff(args: {
     const clientSendId = newClientSendId();
     try {
       await sendWithCloudWakeMark(sessionId, chatPin, () => withChatPin(chatPin, (scopedPin) => (
-        window.ade.agentChat.send({ sessionId, text, clientSendId }, scopedPin)
+        window.ade.agentChat.send({ sessionId, text, clientSendId, sentByUser: true }, scopedPin)
       )));
       noteCloudAdsSentInChat(chatPin, sessionId, clientSendId);
       return true;

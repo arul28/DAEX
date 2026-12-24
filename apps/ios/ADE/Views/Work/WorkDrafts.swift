@@ -199,11 +199,18 @@ struct WorkComposerOverflowButton: View {
         }
       )
     }
-    .task(id: scope) {
+    // Also when they become available: a chat opened with its computer away
+    // reads them on connect.
+    .task(id: DraftsRead(scope: scope, available: draftsAvailable)) {
       guard draftsAvailable else { return }
       await drafts.refresh(syncService: syncService, scope: scope)
     }
   }
+}
+
+private struct DraftsRead: Equatable {
+  let scope: WorkDraftScope
+  let available: Bool
 }
 
 struct WorkChatComposerOverflowMenu: View {

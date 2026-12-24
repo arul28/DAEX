@@ -374,9 +374,8 @@ extension WorkChatSessionView {
   }
 
   /// "A newer version is out", while the chat is still on the older one.
-  /// The sign-in card takes the composer's place, and this with it. Hidden
-  /// while a turn runs (as on desktop) and suppressed while reconnecting or
-  /// offline so non-urgent promo tabs never stack awkwardly over the composer.
+  /// Hidden while a turn runs (as on desktop) and while reconnecting or
+  /// offline. It is a pill in the pill row, so neither moves the thread.
   var shownModelUpgradeOffer: WorkModelUpgrade? {
     guard inputLockMessage == nil,
           !isStreamingTurn,
@@ -398,10 +397,14 @@ extension WorkChatSessionView {
   /// list is read, so the strip never offers back what was just chosen.
   @MainActor
   func refreshModelUpgradeOffer() async {
-    modelUpgradeOffer = nil
     let modelId = chatSummaryContext.currentModelId
+    // The offer for this model stays while its list is read again.
+    if modelUpgradeOffer?.fromModelId != modelId { modelUpgradeOffer = nil }
     guard canSwitchChatModel, let load = loadModelUpgradeCandidates, !modelId.isEmpty,
-          workModelNewerVersionName(modelId) != nil else { return }
+          workModelNewerVersionName(modelId) != nil else {
+      modelUpgradeOffer = nil
+      return
+    }
     guard let available = await load(), !Task.isCancelled,
           chatSummaryContext.currentModelId == modelId else { return }
     modelUpgradeAvailable = available

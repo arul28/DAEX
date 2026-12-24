@@ -12,7 +12,9 @@ import { defaultCliShimsRoot } from "../shared/cliShimsRoot";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 import { pathKey } from "../shared/pathCompare";
 import { isPersonAuthoredUserMessage } from "../chat/crossMachineHandoffSource";
+import { runGit } from "../git/git";
 import { readGitOriginUrlWithoutGit } from "../projects/recentProjectSummary";
+import { GIT_ORIGIN_READ_ENV } from "./gitConfigOrigin";
 import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN, parseCodeHostRemote, type CodeHostKind } from "../../../shared/codeHost";
 import { isLaneShareGuestSend } from "../../../shared/messageAuthor";
 import type { AgentChatEvent } from "../../../shared/types/chat";
@@ -80,7 +82,7 @@ export const GITHUB_SHIM_MARKER_FILE = ".ade-github-shim";
 export const GH_TOKEN_ENDPOINT_ENV = "ADE_GH_TOKEN_ENDPOINT";
 export const GH_SHIM_OWNER_ENV = "ADE_GH_SHIM_OWNER";
 export const GH_SHIM_CODE_HOST_ENV = "ADE_GH_SHIM_CODE_HOST";
-const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
+export const GH_SHIM_PROJECT_ENV = "ADE_GH_SHIM_PROJECT";
 const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
 const NON_GITHUB_GH_REFUSAL = "gh: this project has no pull requests or GitHub repository. Stop here, run `daex lanes finish <lane>` if asked to merge, or run `daex projects publish-github --reason \"...\"` to move to GitHub (or pass --repo owner/name to target another GitHub repo).";
 /**
@@ -801,7 +803,7 @@ export function createGithubShellTokenServer(args: {
   endpoint: string;
   answer: (project: string) => GithubShellTokenAnswer | null;
   /** Without it, no request gets a DAEX project's token. */
-  authorizeDaexGit?: (request: DaexGitTokenRequest) => DaexGitTokenDecision;
+  authorizeDaexGit?: (request: DaexGitTokenRequest) => Promise<DaexGitTokenDecision>;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
   platform?: NodeJS.Platform;
 }) {
@@ -842,7 +844,7 @@ export function createGithubShellTokenServer(args: {
         getDefaultDaexGitTokenClient()?.forgetToken(slug, refused.trim());
         return finish(204);
       }
-      const decision = args.authorizeDaexGit?.({ slug, project: param("project"), chat: param("chat"), key: param("key") }) ?? "skip";
+      const decision = await args.authorizeDaexGit?.({ slug, project: param("project"), chat: param("chat"), key: param("key") }) ?? "skip";
       if (decision !== "allow") return finish(decision === "refuse" ? 403 : 204);
       const scope = param("scope") === "read" ? "read" : "write";
       let token: string | null = null;
@@ -1010,6 +1012,25 @@ export function noteGuestTurnForGitTokens(projectRoot: string, sessionId: string
   }
 }
 
+/** The callers wait 12 s at the least. */
+const ORIGIN_READ_TIMEOUT_MS = 3_000;
+
+/**
+ * The address a project's Git talks to. The config file when it settles it,
+ * else Git itself, for this folder. Null when Git gives no clear answer.
+ */
+async function readOriginForToken(root: string): Promise<string | null> {
+  const fromFile = readGitOriginUrlWithoutGit(root);
+  if (fromFile !== undefined) return fromFile;
+  // The limit covers the wait for a free git slot too, which `timeoutMs` does not.
+  const limit = AbortSignal.timeout(ORIGIN_READ_TIMEOUT_MS);
+  const result = await Promise.race([
+    runGit(["remote", "get-url", "origin"], { cwd: root, timeoutMs: ORIGIN_READ_TIMEOUT_MS, env: GIT_ORIGIN_READ_ENV, signal: limit }),
+    new Promise<null>((resolve) => limit.addEventListener("abort", () => resolve(null), { once: true })),
+  ]);
+  return result && result.exitCode === 0 && !result.timedOut && !result.stdoutTruncated ? result.stdout.trim() : null;
+}
+
 /**
  * Whether a caller may have the token of project `slug` from this process.
  * Everything a caller sends can be made up by the agent in a guest's turn,
@@ -1017,14 +1038,18 @@ export function noteGuestTurnForGitTokens(projectRoot: string, sessionId: string
  * while a guest drives any chat of the project, nobody gets the token here:
  * the request cannot be told from the guest's own. Refuse every fallback.
  */
-function authorizeDaexGitRequest(request: DaexGitTokenRequest): DaexGitTokenDecision {
+async function authorizeDaexGitRequest(request: DaexGitTokenRequest): Promise<DaexGitTokenDecision> {
   if (request.chat && guestChats.has(request.chat)) return "refuse";
   if (request.key && request.key === externalKey) return [...guestChats.values()].some((guest) => guest.turnOpen) ? "refuse" : "allow";
   const root = request.project ? projectRoots.get(request.project) : undefined;
   if (!root) return "skip";
   const folder = pathKey(path.resolve(root));
-  if ([...guestChats.values()].some((guest) => guest.root === folder && guest.turnOpen)) return "refuse";
-  const origin = parseCodeHostRemote(readGitOriginUrlWithoutGit(root));
+  const guestDrivesProject = () => [...guestChats.values()].some((guest) => guest.root === folder && guest.turnOpen);
+  if (guestDrivesProject()) return "refuse";
+  // An origin that could not be read gets no token.
+  const origin = parseCodeHostRemote(await readOriginForToken(root).catch(() => null));
+  // A guest's turn can start while Git answers.
+  if (guestDrivesProject() || (request.chat && guestChats.has(request.chat))) return "refuse";
   return origin?.kind === "daex" && origin.stableId === request.slug ? "allow" : "skip";
 }
 

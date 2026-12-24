@@ -4,6 +4,7 @@ import { CircleNotch, GithubLogo, Sparkle } from "@phosphor-icons/react";
 import type { CloudUpstreamIssueDetail, CloudUpstreamTask } from "../../../../../account-directory/src/cloud/contract";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { AdeCloudTray, CloudSizeButton } from "../chat/AdeCloudComposerParts";
+import { useKeepClearOfNotices } from "../app/toast/cornerNoticeDock";
 import { showToast } from "../app/toast/toastStore";
 import { adeCloudAccountBlock, runAdeCloudTrayAction, useAdeCloudDraft } from "../chat/useAdeCloudDraft";
 import { GitHubIssueView } from "../issues/GitHubIssueView";
@@ -17,6 +18,7 @@ import { Banner, type BannerModel } from "../ui/notice";
 import { upstreamIssueKey } from "../../../shared/upstreamRoutes";
 import { launchUpstreamTask } from "./launchUpstreamTask";
 import { defaultUpstreamMessage, editedUpstreamMessages } from "./upstreamMessages";
+import { ConnectGithubButton, GithubAccountMenu, useUpstreamGithub } from "./upstreamGithub";
 import { upstreamTakenText } from "./upstreamParts";
 import { upstreamTaskRoute, useUpstreamTasks } from "./upstreamTaskState";
 import { useUpstreamLaunchSetup } from "./useUpstreamLaunchSetup";
@@ -121,6 +123,7 @@ function StartedDock({ task }: { task: CloudUpstreamTask }) {
 function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue: GitHubIssueDetail }) {
   const navigate = useNavigate();
   const setup = useUpstreamLaunchSetup();
+  const github = useUpstreamGithub();
   const { repo, taken } = detail.issue;
   const cloud = useAdeCloudDraft({ enabled: true, originUrl: `https://github.com/${repo}` });
   const name = upstreamIssueKey(detail.issue);
@@ -142,8 +145,10 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
     : blocked ? { id: "upstream-blocked", tone: "warning", title: blocked }
     : setup.modelsFailed ? { id: "upstream-models", tone: "error", title: "Couldn't load the models", actions: [{ label: "Try again", onClick: setup.modelsFailed }] }
     : null;
-  const ready = Boolean(setup.config.modelId && text.trim() && !blocked && !notice);
+  const ready = Boolean(setup.config.modelId && text.trim() && !blocked && !notice && github.needed === false);
 
+  const dock = useRef<HTMLDivElement>(null);
+  useKeepClearOfNotices(dock);
   const here = useRef(false);
   useEffect(() => {
     here.current = true;
@@ -176,7 +181,7 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
   };
 
   return (
-    <div className="ade-issue-frame-dock up-dock">
+    <div ref={dock} className="ade-issue-frame-dock up-dock">
       {notice || problem ? (
         <div className="up-dock-notices">
           {notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} /> : null}
@@ -203,12 +208,22 @@ function LaunchDock({ detail, issue }: { detail: CloudUpstreamIssueDetail; issue
         os={cloud.os}
         onChooseOs={cloud.chooseOs}
       />
+      {github.needed ? (
+        <p className="up-dock-github" role="status">
+          {github.waiting ? "Finish in your browser. This page goes on by itself."
+            : github.ended ? "GitHub ended your connection. Connect it again to start."
+            : "Your agent opens the pull request from your GitHub account."}
+        </p>
+      ) : null}
       <span className="up-dock-actions">
+        {github.login ? <GithubAccountMenu login={github.login} /> : null}
         <Button variant="ghost" casing="sentence" disabled={launching} onClick={() => setEditing(true)}>Edit message</Button>
-        <Button variant="primary" casing="sentence" className="gap-1.5" disabled={!ready || launching} aria-busy={launching} onClick={() => void launch()}>
-          {launching ? <CircleNotch size={13} className="animate-spin" /> : <Sparkle size={13} weight="fill" />}
-          Launch
-        </Button>
+        {github.needed ? <ConnectGithubButton /> : (
+          <Button variant="primary" casing="sentence" className="gap-1.5" disabled={!ready || launching} aria-busy={launching} onClick={() => void launch()}>
+            {launching ? <CircleNotch size={13} className="animate-spin" /> : <Sparkle size={13} weight="fill" />}
+            Launch
+          </Button>
+        )}
       </span>
       {editing ? (
         <Dialog

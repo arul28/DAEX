@@ -29,6 +29,14 @@ func botRowLine(_ bot: BotSummary, home: BotHomeView) -> String {
   case .machine where home.offline:
     // Only the person's own computer can be offline.
     return home.offlineSentence
+  case .cloud where !home.live:
+    if let stopped = BotsStore.shared.firstMessagesStopped(for: bot.id) {
+      if stopped { return "Couldn't start" }
+      return botCloudStartingPhrase(botName: bot.name, hasComputer: home.fleetKey != nil, launchState: nil, isLive: false)
+    }
+    if SyncService.shared?.cloudServerInstance(fleetKey: home.fleetKey)?.isResting == true {
+      return home.label
+    }
   default:
     break
   }
@@ -92,6 +100,37 @@ struct BotsPinButton: View {
   }
 }
 
+enum ScoutsPart: String, CaseIterable { case scouts, chats }
+
+/// One line of trouble, in a part's header beside its count.
+struct ScoutsHeaderNote: Equatable {
+  let text: String
+  let symbol: String
+}
+
+/// How tall each part's rows were last. The parts then stand where they will
+/// stay on the first frame, before either list has laid its rows out.
+private enum ScoutsPartHeights {
+  private static let key = "ade.bots.partHeights"
+  /// More than any screen holds. A list this long takes all the room it is
+  /// given, and its own estimate of its height moves while it scrolls.
+  static let most: CGFloat = 2_000
+
+  static func saved() -> [ScoutsPart: CGFloat] {
+    let stored = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    return Dictionary(uniqueKeysWithValues: ScoutsPart.allCases.compactMap { part in
+      stored[part.rawValue].map { (part, CGFloat($0)) }
+    })
+  }
+
+  static func save(_ heights: [ScoutsPart: CGFloat]) {
+    UserDefaults.standard.set(
+      Dictionary(uniqueKeysWithValues: heights.map { ($0.key.rawValue, Double($0.value)) }),
+      forKey: key
+    )
+  }
+}
+
 /// The Scouts page's two sections, Scouts and Chats (desktop `ProjectlessSidebar`).
 /// Both headers always stay on screen and each list scrolls on its own, so
 /// the top of the chats is in sight however many scouts there are. A collapsed
@@ -102,53 +141,49 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
   let scoutCount: Int
   let needsYou: Int
   let chatCount: Int
+  var chatsNote: ScoutsHeaderNote? = nil
   let onRefresh: () async -> Void
-  @ViewBuilder var scouts: () -> Scouts
-  @ViewBuilder var chats: () -> Chats
+  /// A list started or stopped moving under a finger.
+  var onMoving: (ScoutsPart, Bool) -> Void = { _, _ in }
+  /// Where each list was left, for one that is built again (a fold on the Hub).
+  let place: (ScoutsPart) -> ListPlace
+  /// The ids of a list's rows, in the order shown.
+  let rowIds: (ScoutsPart) -> [String]
+  @ViewBuilder var scouts: (ListRowsOnScreen) -> Scouts
+  @ViewBuilder var chats: (ListRowsOnScreen) -> Chats
 
-  private enum Part: String { case scouts, chats }
-
-  @AppStorage("ade.bots.scoutsCollapsed") private var scoutsCollapsed = false
-  @AppStorage("ade.bots.chatsCollapsed") private var chatsCollapsed = false
+  @SavedSetting("ade.bots.scoutsCollapsed") private var scoutsCollapsed = false
+  @SavedSetting("ade.bots.chatsCollapsed") private var chatsCollapsed = false
   @ScaledMetric(relativeTo: .caption) private var headerHeight: CGFloat = ScoutsRailStyle.sectionHeaderHeight
-  @State private var height: CGFloat = 0
-  @State private var contentHeight: [Part: CGFloat] = [:]
+  @State private var contentHeight = ScoutsPartHeights.saved()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private func collapsed(_ part: Part) -> Bool {
+  private func collapsed(_ part: ScoutsPart) -> Bool {
     !showsAll && (part == .scouts ? scoutsCollapsed : chatsCollapsed)
   }
 
-  /// With both open, Scouts takes what it needs up to half the room, and more
-  /// when the chats leave some over. Chats fills the rest.
-  private var scoutsHeight: CGFloat {
-    let room = max(0, height - 2 * headerHeight)
-    let half = floor(room / 2)
-    let left = contentHeight[.chats].map { room - $0 } ?? half
-    return min(contentHeight[.scouts] ?? half, max(half, left))
-  }
-
   var body: some View {
-    let open = [Part.scouts, .chats].filter { !collapsed($0) }
-    let docked = [Part.scouts, .chats].filter { collapsed($0) }
-    VStack(spacing: 0) {
+    let open = ScoutsPart.allCases.filter { !collapsed($0) }
+    let docked = ScoutsPart.allCases.filter { collapsed($0) }
+    ScoutsSectionsLayout(headerHeight: headerHeight, openCount: open.count, contentHeight: contentHeight) {
       ForEach(open, id: \.self) { part in
         header(part, ruled: part != open.first)
+          .layoutValue(key: ScoutsSectionsLayout.Slot.self, value: .header)
         list(part)
-          .frame(height: part == .scouts && open.count == 2 ? scoutsHeight : nil)
+          .layoutValue(key: ScoutsSectionsLayout.Slot.self, value: .list(part))
       }
-      if open.isEmpty { Spacer(minLength: 0) }
       ForEach(docked, id: \.self) { part in
         header(part, ruled: true)
+          .layoutValue(key: ScoutsSectionsLayout.Slot.self, value: .docked)
       }
     }
-    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
   }
 
-  private func header(_ part: Part, ruled: Bool) -> some View {
+  private func header(_ part: ScoutsPart, ruled: Bool) -> some View {
     let isCollapsed = collapsed(part)
     let title = part == .scouts ? Brand.botsTabLabel : "Chats"
     let count = part == .scouts ? scoutCount : chatCount
+    let note = part == .chats ? chatsNote : nil
     return Button {
       guard !showsAll else { return }
       ADEHaptics.light()
@@ -168,6 +203,16 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
         if part == .scouts, isCollapsed, needsYou > 0 {
           ADEKitTag(text: needsYou == 1 ? "Needs you" : "\(needsYou) need you", tone: .warn)
         }
+        if let note {
+          HStack(spacing: 4) {
+            Image(systemName: note.symbol)
+              .font(.system(size: 9, weight: .semibold))
+            Text(note.text)
+              .font(.caption2.weight(.semibold))
+              .lineLimit(1)
+          }
+          .foregroundStyle(ADEColor.warning)
+        }
         Text("\(count)")
           .font(.caption2.monospacedDigit())
           .foregroundStyle(ADEColor.textMuted)
@@ -180,14 +225,20 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
     .overlay(alignment: .top) {
       if ruled { Rectangle().fill(ADEKit.rule).frame(height: 0.75) }
     }
-    .accessibilityLabel("\(title), \(count)")
+    .accessibilityLabel(note.map { "\(title), \(count), \($0.text)" } ?? "\(title), \(count)")
     .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
     .accessibilityAddTraits(.isHeader)
   }
 
-  private func list(_ part: Part) -> some View {
+  private func list(_ part: ScoutsPart) -> some View {
+    ListPlaceKeeper(place: place(part), rows: { rowIds(part) }) { _, onScreen in
+      rows(part, onScreen: onScreen)
+    }
+  }
+
+  private func rows(_ part: ScoutsPart, onScreen: ListRowsOnScreen) -> some View {
     List {
-      if part == .scouts { scouts() } else { chats() }
+      if part == .scouts { scouts(onScreen) } else { chats(onScreen) }
     }
     // Flat rows, like every other list column; the list's own separators are
     // off (each row draws its hairline) so swipe and menus work per row.
@@ -198,8 +249,63 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
     .scrollIndicators(.hidden)
     .scrollBounceBehavior(.basedOnSize)
     .refreshable { await onRefresh() }
-    .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, next in
-      if next > 0, contentHeight[part] != next { contentHeight[part] = next }
+    .onScrollGeometryChange(for: CGFloat.self) {
+      min(ScoutsPartHeights.most, $0.contentSize.height.rounded(.up))
+    } action: { _, next in
+      guard next > 0, contentHeight[part] != next else { return }
+      contentHeight[part] = next
+      // A search's few rows are not how tall the part is.
+      if !showsAll { ScoutsPartHeights.save(contentHeight) }
+    }
+    .onScrollPhaseChange { _, phase in onMoving(part, phase != .idle) }
+    .onDisappear { onMoving(part, false) }
+  }
+}
+
+/// The two parts, one over the other. The heights come from the room itself,
+/// in the layout, so no frame is drawn with the parts in the wrong place.
+private struct ScoutsSectionsLayout: Layout {
+  struct Slot: LayoutValueKey {
+    enum Value { case header, list(ScoutsPart), docked }
+    static let defaultValue = Value.header
+  }
+
+  let headerHeight: CGFloat
+  let openCount: Int
+  let contentHeight: [ScoutsPart: CGFloat]
+
+  /// With both open, Scouts takes what it needs up to half the room, and more
+  /// when the chats leave some over. Chats fills the rest.
+  private func height(of part: ScoutsPart, room: CGFloat) -> CGFloat {
+    guard openCount == 2 else { return room }
+    let half = floor(room / 2)
+    let left = contentHeight[.chats].map { room - $0 } ?? half
+    let scouts = min(contentHeight[.scouts] ?? half, max(half, left))
+    return part == .scouts ? scouts : room - scouts
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    proposal.replacingUnspecifiedDimensions()
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let room = max(0, bounds.height - CGFloat(ScoutsPart.allCases.count) * headerHeight)
+    var top = bounds.minY
+    var docked = bounds.maxY - CGFloat(ScoutsPart.allCases.count - openCount) * headerHeight
+    for subview in subviews {
+      let height: CGFloat
+      switch subview[Slot.self] {
+      case .header, .docked: height = headerHeight
+      case .list(let part): height = self.height(of: part, room: room)
+      }
+      let size = ProposedViewSize(width: bounds.width, height: height)
+      if case .docked = subview[Slot.self] {
+        subview.place(at: CGPoint(x: bounds.minX, y: docked), proposal: size)
+        docked += height
+      } else {
+        subview.place(at: CGPoint(x: bounds.minX, y: top), proposal: size)
+        top += height
+      }
     }
   }
 }
@@ -242,14 +348,22 @@ struct ScoutsSectionHeaderRow: View {
 /// pin order), then the account's groups (scouts in each, in group order),
 /// then the rest (the ones waiting on the person, then the most recent).
 struct BotsListSection: View {
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
   @ObservedObject var store: BotsStore
+  @ObservedObject var resting: ScoutsRestingRows<ListEntry>
+  let onScreen: ListRowsOnScreen
+  /// Where each scout lives, by scout id.
+  let homes: [String: BotHomeView]
+  /// What each scout's row says under its name (`botRowLine`), by scout id.
+  let lines: [String: String]
+  /// The CTO of an open project whose machine is from before scouts.
+  let legacyCtoName: String?
+  let legacyCtoAwaiting: Bool
   @Binding var searchText: String
   /// The scout a wide display's detail column shows.
   var isSelected: (String) -> Bool = { _ in false }
   let onNewScout: () -> Void
   let onOpenScout: (String) -> Void
+  let onOpenLegacyCto: () -> Void
 
   @State private var pendingDelete: BotSummary?
   @State private var deleteError: String?
@@ -259,7 +373,7 @@ struct BotsListSection: View {
     return store.bots.filter { needle.isEmpty || $0.name.lowercased().contains(needle) || ($0.project?.name.lowercased().contains(needle) ?? false) }
   }
 
-  private enum ListEntry: Identifiable {
+  enum ListEntry: Identifiable {
     case header(id: String, title: String, count: Int, symbol: String?)
     case bot(BotSummary)
 
@@ -334,7 +448,9 @@ struct BotsListSection: View {
     Button {
       onOpenScout(bot.id)
     } label: {
-      BotRow(bot: bot, home: homeView(bot), pinned: pinned)
+      let home = homes[bot.id] ?? BotHomeView.none
+      BotRow(bot: bot, home: home, line: lines[bot.id] ?? home.label, pinned: pinned)
+        .equatable()
     }
     .scoutsRowSelected(isSelected(bot.id))
     .buttonStyle(ADEKitRowButtonStyle())
@@ -353,25 +469,9 @@ struct BotsListSection: View {
     .botsListRow(ruleAbove: ruleAbove)
   }
 
-  private func homeView(_ bot: BotSummary) -> BotHomeView {
-    #if DEBUG
-    if let fixture = store.fixtureHomeViews[bot.id] { return fixture }
-    #endif
-    return syncService.botHomeView(bot)
-  }
-
-  /// The open project's name when its machine is from before scouts: its CTO
-  /// has no scout page there. A newer machine makes the record itself.
-  private var legacyCtoProjectName: String? {
-    guard !syncService.supportsRemoteAction("bots.call"), syncService.supportsRemoteAction("cto.getState"),
-          store.loaded, searchText.isEmpty, let project = syncService.activeProject else { return nil }
-    if let id = syncService.activeProjectCtoBotId, store.bot(id) != nil { return nil }
-    if store.registry.isDeleted(syncService.activeProjectCtoBotId ?? "") { return nil }
-    return project.displayName
-  }
-
   var body: some View {
     let matches = visible
+    let legacyCtoName = searchText.isEmpty ? self.legacyCtoName : nil
     // Each part is list rows (no stack around them), so every row has its
     // own menu and swipe.
     Group {
@@ -379,19 +479,17 @@ struct BotsListSection: View {
       Color.clear.frame(height: 0)
         .botDeleteConfirmation(bot: $pendingDelete, store: store, error: $deleteError)
         .botsListRow()
-      if let projectName = legacyCtoProjectName {
+      if let legacyCtoName {
         // Its own CTO screen, on its project's home machine.
-        NavigationLink {
-          CtoRootScreen()
-        } label: {
-          LegacyCtoRow(name: "\(projectName) CTO", awaiting: syncService.ctoAttention.isAwaitingInput)
+        Button(action: onOpenLegacyCto) {
+          LegacyCtoRow(name: legacyCtoName, awaiting: legacyCtoAwaiting)
         }
         .buttonStyle(ADEKitRowButtonStyle())
         .botsListRow()
       }
       // A cold launch shows this phone's copy at once; the spinner is only
       // for a first read with nothing to show yet.
-      if !store.loaded && store.loading && store.bots.isEmpty {
+      if !store.loaded, store.bots.isEmpty, store.lastError == nil {
         HStack(spacing: 10) {
           ProgressView().controlSize(.small)
           Text("Loading \(Brand.botsNoun)…")
@@ -401,7 +499,7 @@ struct BotsListSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, ScoutsRailStyle.inset)
         .padding(.vertical, 10)
-        .botsListRow(ruleAbove: legacyCtoProjectName != nil)
+        .botsListRow(ruleAbove: legacyCtoName != nil)
       } else if store.bots.isEmpty, let error = store.lastError {
         // A failed read is not an empty list: say so and offer the read again.
         HStack(alignment: .top, spacing: 10) {
@@ -427,7 +525,7 @@ struct BotsListSection: View {
         }
         .padding(.horizontal, ScoutsRailStyle.inset)
         .padding(.vertical, 9)
-        .botsListRow(ruleAbove: legacyCtoProjectName != nil)
+        .botsListRow(ruleAbove: legacyCtoName != nil)
       } else if matches.isEmpty, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         HStack(spacing: 10) {
           Text("No matching \(Brand.botsNoun)")
@@ -465,15 +563,17 @@ struct BotsListSection: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(ADEKitRowButtonStyle())
-        .botsListRow(ruleAbove: legacyCtoProjectName != nil)
+        .botsListRow(ruleAbove: legacyCtoName != nil)
       } else {
-        let list = entries(matches)
+        let list = resting.rows(entries(matches), for: [searchText] + store.pins)
         ForEach(Array(list.enumerated()), id: \.element.id) { index, entry in
           switch entry {
           case .header(_, let title, let count, let symbol):
-            ScoutsSectionHeaderRow(title: title, count: count, symbol: symbol, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+            ScoutsSectionHeaderRow(title: title, count: count, symbol: symbol, ruleAbove: index > 0 || legacyCtoName != nil)
+              .listPlaceRow(entry.id, in: onScreen)
           case .bot(let bot):
-            row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+            row(bot, ruleAbove: index > 0 || legacyCtoName != nil)
+              .listPlaceRow(entry.id, in: onScreen)
           }
         }
       }
@@ -492,13 +592,18 @@ struct BotsListSection: View {
 
 /// One scout: its still avatar, name, one status line and the same plain
 /// states as the desktop rail (amber needs-you/offline line, dot at the end).
-struct BotRow: View {
+struct BotRow: View, Equatable {
   let bot: BotSummary
   let home: BotHomeView
+  /// Also says what is not in `bot` or `home`: a computer that starts.
+  let line: String
   var pinned = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-  private var line: String { botRowLine(bot, home: home) }
+  static func == (lhs: BotRow, rhs: BotRow) -> Bool {
+    lhs.pinned == rhs.pinned && lhs.line == rhs.line && lhs.home == rhs.home && lhs.bot == rhs.bot
+  }
+
   private var stacksText: Bool { dynamicTypeSize.isAccessibilitySize }
   private var lineIsWarning: Bool { bot.badges.needsYou || home.offline }
 

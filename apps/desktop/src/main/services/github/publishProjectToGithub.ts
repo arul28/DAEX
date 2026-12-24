@@ -1,10 +1,14 @@
 import { parseCodeHostRemote } from "../../../shared/codeHost";
+import { daexRepoIdentityFromOrigin } from "../../../shared/accountProject";
 import { codedError } from "../../../shared/codedError";
 import { assertGithubRepositoryOwner } from "../../../shared/githubApiPath";
 import type { GitHubStatus, PublishProjectInput, PublishProjectResult } from "../../../shared/types";
 import { runGit } from "../git/git";
+import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
 import { withProjectMutationLock } from "../git/projectMutationLock";
+import { prepareHostedOriginSwitch } from "../projects/publishedOrigin";
 import { GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE } from "./githubConnectMode";
+import { gitSaysNoOrigin } from "./gitConfigOrigin";
 import { checkPublishHistory, publishProjectRefs } from "./publishProjectRefs";
 
 type Repository = {
@@ -59,8 +63,12 @@ export function publishProjectToGithub(deps: PublishDeps, args: PublishProjectIn
       if (!created || created.isPrivate !== args.isPrivate) throw await deps.diagnoseAccountAppRepoCreateError(targetOwner, args.name);
     }
 
-    const remote = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8_000 });
-    if (remote.timedOut || remote.stdoutTruncated) throw new Error("Could not inspect origin.");
+    const remote = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8_000, env: GIT_ENGLISH_MESSAGES_ENV });
+    // Only Git's own "no origin" may lead to a new repository. This reads the
+    // same repository as the commands below.
+    if (remote.timedOut || remote.stdoutTruncated || (remote.exitCode !== 0 && !gitSaysNoOrigin(remote, projectRoot))) {
+      throw new Error("Could not inspect origin.");
+    }
     const originUrl = remote.exitCode === 0 ? remote.stdout.trim() : "";
     const origin = parseCodeHostRemote(originUrl);
     if (originUrl && origin?.kind !== "daex") {
@@ -70,6 +78,9 @@ export function publishProjectToGithub(deps: PublishDeps, args: PublishProjectIn
     const accountProjectId = (await deps.resolveAccountProjectId?.(slug))?.trim() || null;
     if (origin?.kind === "daex" && !accountProjectId) throw new Error("Refresh the DAEX project before publishing.");
     if (origin?.kind === "daex" || !args.isPrivate) await checkPublishHistory(projectRoot, args.isPrivate);
+    // The switch is checked first, then the repository is created.
+    const hostedCloneUrl = origin?.kind === "daex" ? daexRepoIdentityFromOrigin(origin.repoKey)?.cloneUrl : null;
+    if (hostedCloneUrl) await prepareHostedOriginSwitch(projectRoot, hostedCloneUrl);
 
     if (!created) {
       try {

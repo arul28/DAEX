@@ -27,9 +27,11 @@ enum ADECloudMachine {
 /// in contract.ts). The phone always shows the server's sentence; the code
 /// only decides the state (for example "out of hours" keeps reading on).
 enum CloudRefusalCode {
+  static let botComputerGone = "bot_computer_gone"
+
   static let all: Set<String> = [
     "account_blocked", "out_of_hours", "over_plan_disk", "too_many_awake",
-    "computer_deleting", "computer_deleted", "unavailable", "update_in_progress",
+    "computer_deleting", "computer_deleted", "bot_computer_gone", "unavailable", "update_in_progress",
     "update_needed", "computer_busy", "creates_paused", "rate_limited",
     "needs_paid_plan", "disk_limit", "over_plan_limits", "git_credential_missing",
     "github_app_not_installed", "template_unset", "template_unavailable",
@@ -66,7 +68,9 @@ enum CloudRefusalCode {
 struct CloudServerInstance: Decodable, Equatable {
   let id: String
   let name: String?
-  let status: String
+  private(set) var status: String
+  /// `status` is this phone's reading of the computer's own word (`goingToSleep`), not the account's.
+  private(set) var saidItRests = false
   let pastDue: Bool
   /// The computer saves its work for an idle cleanup now: a wake is still
   /// needed even when `status` reads running (`idleSaving`, newer servers).
@@ -242,6 +246,25 @@ struct CloudServerInstance: Decodable, Equatable {
   /// On its way to sleep (`stopping`): it reads "Going to sleep" and offers
   /// no wake until it rests (a Mac saving its drive is `macStopping`).
   var isStopping: Bool { status == "stopping" }
+
+  /// This computer as it reads once it said itself that it goes to sleep,
+  /// while the account still lists it running.
+  func goingToSleep() -> CloudServerInstance {
+    guard status == "running" else { return self }
+    var next = self
+    next.status = "stopping"
+    next.saidItRests = true
+    return next
+  }
+
+  /// Without the computer's own word, as the account last said it.
+  func asAccountSaid() -> CloudServerInstance {
+    guard saidItRests else { return self }
+    var next = self
+    next.status = "running"
+    next.saidItRests = false
+    return next
+  }
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).

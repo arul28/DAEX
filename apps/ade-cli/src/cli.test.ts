@@ -1967,7 +1967,7 @@ describe("ADE CLI", () => {
           params: {
             action: "startDeviceLogin",
             // A headless sign-in keeps trying an account directory it can't reach yet (a fresh cloud computer).
-            args: { projectRoot: expect.any(String), ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
+            args: { ignoreEnvCredential: true, retryUnreachableForMs: 45_000 },
           },
         },
         {

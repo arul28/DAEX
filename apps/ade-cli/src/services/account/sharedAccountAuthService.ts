@@ -1,9 +1,4 @@
-import fs from "node:fs";
 import path from "node:path";
-import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
-import { expectedErrorKind, markExpected } from "../../../../desktop/src/shared/expectedError";
-import { createProjectSecretService } from "../../../../desktop/src/main/services/secrets/projectSecretService";
-import { SIGN_IN_CONFIG_SECRET_NAMES } from "../../../../desktop/src/shared/types/passwords";
 import {
   DEFAULT_ADE_CLERK_ISSUER,
   DEFAULT_ADE_CLERK_JWKS_URL,
@@ -11,6 +6,7 @@ import {
   isClerkDevelopmentIssuer,
   isClerkDevelopmentOAuthClientId,
   officialAccountDirectoryUrlForIssuer,
+  parseTrustedAccountDirectoryBaseUrl,
   shouldIgnoreDevelopmentAccountDirectoryUrl,
   shouldIgnoreDevelopmentClerkConfiguration,
   warnDevelopmentClerkIgnored,
@@ -27,7 +23,6 @@ import {
   type AccountRefreshBroker,
 } from "./accountAuthService";
 export { getSignedInAccountAccessToken };
-import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export type AccountAttestationConfig = {
   issuer: string;
@@ -36,154 +31,6 @@ export type AccountAttestationConfig = {
 };
 
 const sharedServices = new Map<string, AccountAuthService>();
-const configProjectRoots = new Map<string, Set<string>>();
-
-function rootsFor(secretsDir: string): Set<string> {
-  const key = path.resolve(secretsDir);
-  let roots = configProjectRoots.get(key);
-  if (!roots) {
-    roots = new Set<string>();
-    configProjectRoots.set(key, roots);
-  }
-  return roots;
-}
-
-export function registerAccountConfigProjectRoot(
-  projectRoot: string,
-  secretsDir = resolveMachineAdeLayout().secretsDir,
-  options: { prioritize?: boolean } = {},
-): void {
-  const normalized = projectRoot.trim();
-  if (!normalized) return;
-  const resolved = path.resolve(normalized);
-  const key = path.resolve(secretsDir);
-  const roots = rootsFor(secretsDir);
-  if (!options.prioritize) {
-    roots.add(resolved);
-    return;
-  }
-  // `ade login` passes its invoking project root here so that project's CLERK_*
-  // secrets win OAuth config resolution. resolveAccountOAuthConfig walks the set in
-  // insertion order, so re-seat this root at the FRONT — otherwise a project
-  // registered earlier (e.g. via registerAccountProjects) would shadow it in a
-  // multi-project brain.
-  if (roots.size === 0 || [...roots][0] === resolved) {
-    roots.add(resolved);
-    return;
-  }
-  const rest = [...roots].filter((root) => root !== resolved);
-  configProjectRoots.set(key, new Set([resolved, ...rest]));
-}
-
-/**
- * Project folders that must not be read for account settings: those the brain
- * refused as too slow to open (`projectOpenStrikes.ts`). The settings live in
- * each registered project's own secrets and are read synchronously, on the
- * brain's thread, so a refused folder would freeze it again.
- *
- * A refused folder is answered from what was last read from it, never from
- * the defaults: falling back to ADE's own sign-in settings while a project's
- * custom ones are out of reach would refresh a session against the wrong
- * issuer (and so mark it signed out) or read the wrong machine directory. So
- * every read from a project is remembered, in this machine's secrets folder,
- * and a refused folder never read before makes the settings unavailable
- * (an error for that call) rather than defaulted.
- */
-/**
- * The only names ever remembered on disk, in plain text: public identifiers
- * and URLs. Any other name is read as before, never remembered, and is
- * unavailable while its project is refused.
- */
-const REMEMBERED_ACCOUNT_SETTING_NAMES: ReadonlySet<string> = SIGN_IN_CONFIG_SECRET_NAMES;
-
-type AccountConfigRootGate = {
-  skip: (projectRoot: string) => boolean;
-  memoPath: string;
-  memo: Map<string, Record<string, string | null>> | null;
-};
-let accountConfigRootGate: AccountConfigRootGate | null = null;
-
-export function setAccountConfigRootSkip(skip: (projectRoot: string) => boolean, secretsDir: string): void {
-  accountConfigRootGate = { skip, memoPath: path.join(secretsDir, "account-project-settings.json"), memo: null };
-}
-
-function accountConfigMemo(gate: AccountConfigRootGate): Map<string, Record<string, string | null>> {
-  if (gate.memo) return gate.memo;
-  gate.memo = new Map();
-  try {
-    const parsed = JSON.parse(fs.readFileSync(gate.memoPath, "utf8")) as Record<string, unknown>;
-    for (const [root, values] of Object.entries(parsed ?? {})) {
-      if (!values || typeof values !== "object") continue;
-      const entry: Record<string, string | null> = {};
-      for (const [name, value] of Object.entries(values as Record<string, unknown>)) {
-        if (!REMEMBERED_ACCOUNT_SETTING_NAMES.has(name)) continue;
-        if (typeof value === "string" || value === null) entry[name] = value;
-      }
-      gate.memo.set(root, entry);
-    }
-  } catch {
-    // Missing or unreadable: nothing remembered yet.
-  }
-  return gate.memo;
-}
-
-function rememberProjectSecret(gate: AccountConfigRootGate, projectRoot: string, name: string, value: string | null): void {
-  if (!REMEMBERED_ACCOUNT_SETTING_NAMES.has(name)) return;
-  const memo = accountConfigMemo(gate);
-  const entry = memo.get(projectRoot) ?? {};
-  if (Object.prototype.hasOwnProperty.call(entry, name) && entry[name] === value) return;
-  entry[name] = value;
-  memo.set(projectRoot, entry);
-  try {
-    writeFileAtomic(gate.memoPath, `${JSON.stringify(Object.fromEntries(memo))}\n`, { mode: 0o600 });
-  } catch {
-    // Remembering is best-effort; the next read tries again.
-  }
-}
-
-/**
- * One project secret service per project folder. Account settings are read
- * from each registered project on every sign-in and directory lookup, several
- * times a minute at idle. The service keeps no values of its own (each read
- * asks the machine's password store, whose reads are cached against the
- * credential file), so one object can answer every read. Keeping it also keeps
- * its old per-project store object, whose reads are cached by the file's stat.
- */
-const projectSecretServices = new Map<string, ReturnType<typeof createProjectSecretService>>();
-
-function projectSecretServiceFor(projectRoot: string): ReturnType<typeof createProjectSecretService> {
-  const key = path.resolve(projectRoot);
-  let service = projectSecretServices.get(key);
-  if (!service) {
-    service = createProjectSecretService(projectRoot);
-    projectSecretServices.set(key, service);
-  }
-  return service;
-}
-
-function readProjectSecret(projectRoot: string, name: string): string | null {
-  const gate = accountConfigRootGate;
-  if (gate?.skip(projectRoot)) {
-    const remembered = REMEMBERED_ACCOUNT_SETTING_NAMES.has(name) ? accountConfigMemo(gate).get(projectRoot) : undefined;
-    if (remembered && Object.prototype.hasOwnProperty.call(remembered, name)) return remembered[name] ?? null;
-    throw markExpected(
-      new Error(`${BRAND.NAME} can't read your account settings right now: a project's folder is too slow to open. Try again later.`),
-      "environment",
-    );
-  }
-  let value: string | null;
-  try {
-    value = projectSecretServiceFor(projectRoot).getSignInConfig({ name }).value.trim() || null;
-  } catch (error) {
-    // The secret service answers "not set" with an expected `user` error;
-    // anything else is a read that failed. Only a real answer is remembered,
-    // so a failed read never replaces the last good one with "none".
-    if (gate && expectedErrorKind(error) === "user") rememberProjectSecret(gate, projectRoot, name, null);
-    return null;
-  }
-  if (gate) rememberProjectSecret(gate, projectRoot, name, value);
-  return value;
-}
 
 function enforcePackagedOAuthConfig(
   env: NodeJS.ProcessEnv,
@@ -223,133 +70,70 @@ function enforcePackagedAttestationConfig(
   };
 }
 
-export function resolveAccountOAuthConfig(args: {
-  env: NodeJS.ProcessEnv;
-  projectRoots: Iterable<string>;
-}): AccountOAuthConfig {
-  // Resolve issuer+clientId as an ATOMIC pair. The first project root that
-  // yields either half wins the pair (filling only the missing half from env),
-  // so we never combine an issuer from project A with a clientId from project B.
-  for (const projectRoot of args.projectRoots) {
-    const issuer = readProjectSecret(projectRoot, "CLERK_ISSUER");
-    const clientId = readProjectSecret(projectRoot, "CLERK_OAUTH_CLIENT_ID");
-    if (issuer || clientId) {
-      return enforcePackagedOAuthConfig(args.env, {
-        issuer: issuer ?? args.env.CLERK_ISSUER?.trim() ?? "",
-        clientId: clientId ?? args.env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "",
-      });
-    }
-  }
-  const issuer = args.env.CLERK_ISSUER?.trim() ?? "";
-  const clientId = args.env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "";
-  // Environment overrides are another atomic pair: a partial custom pair must
-  // fail closed rather than borrowing the missing half from ADE production.
+/**
+ * The sign-in service this computer uses: `CLERK_*` in its environment, else
+ * DAEX's own. The settings are the computer's, the same for every project.
+ */
+export function resolveAccountOAuthConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): AccountOAuthConfig {
+  const issuer = env.CLERK_ISSUER?.trim() ?? "";
+  const clientId = env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "";
+  // An atomic pair: a partial custom pair must fail closed rather than
+  // borrowing the missing half from ADE production.
   if (issuer || clientId) {
-    return enforcePackagedOAuthConfig(args.env, { issuer, clientId });
+    return enforcePackagedOAuthConfig(env, { issuer, clientId });
   }
-  return enforcePackagedOAuthConfig(args.env, {
+  return enforcePackagedOAuthConfig(env, {
     issuer: DEFAULT_ADE_CLERK_ISSUER,
     clientId: DEFAULT_ADE_CLERK_OAUTH_CLIENT_ID,
   });
 }
 
-export function resolveOfficialAccountDirectoryBaseUrl(args: {
-  env: NodeJS.ProcessEnv;
-  projectRoots: Iterable<string>;
-}): string {
-  return officialAccountDirectoryUrlForIssuer(resolveAccountOAuthConfig(args).issuer);
+export function resolveOfficialAccountDirectoryBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return officialAccountDirectoryUrlForIssuer(resolveAccountOAuthConfig(env).issuer);
 }
 
-function resolveDeviceBridgeUrl(args: {
-  env: NodeJS.ProcessEnv;
-  projectRoots: Iterable<string>;
-}): string {
-  for (const projectRoot of args.projectRoots) {
-    const value = readProjectSecret(projectRoot, "ADE_ACCOUNT_DIRECTORY_URL");
-    if (value) {
-      if (shouldIgnoreDevelopmentAccountDirectoryUrl(value, args.env)) {
-        warnDevelopmentClerkIgnored();
-        return resolveOfficialAccountDirectoryBaseUrl(args);
-      }
-      return value;
-    }
-  }
-  const machineOverride = args.env.ADE_ACCOUNT_DIRECTORY_URL?.trim();
-  if (machineOverride) {
-    if (shouldIgnoreDevelopmentAccountDirectoryUrl(machineOverride, args.env)) {
-      warnDevelopmentClerkIgnored();
-      return resolveOfficialAccountDirectoryBaseUrl(args);
-    }
-    return machineOverride;
-  }
-  return resolveOfficialAccountDirectoryBaseUrl(args);
-}
-
-function resolveAttestationConfig(args: {
-  env: NodeJS.ProcessEnv;
-  projectRoots: Iterable<string>;
-}): AccountAttestationConfig {
-  // Keep all Clerk verification settings on the same atomic-resolution path as
-  // account login. The first project that defines any CLERK_* value wins, with
-  // only missing values filled from the daemon environment; values from two
-  // different projects are never combined.
-  for (const projectRoot of args.projectRoots) {
-    const issuer = readProjectSecret(projectRoot, "CLERK_ISSUER");
-    const jwksUrl = readProjectSecret(projectRoot, "CLERK_JWKS_URL");
-    const oauthClientId = readProjectSecret(projectRoot, "CLERK_OAUTH_CLIENT_ID");
-    if (issuer || jwksUrl || oauthClientId) {
-      return enforcePackagedAttestationConfig(args.env, {
-        issuer: issuer ?? args.env.CLERK_ISSUER?.trim() ?? "",
-        jwksUrl: jwksUrl ?? args.env.CLERK_JWKS_URL?.trim() ?? "",
-        oauthClientId: oauthClientId ?? args.env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "",
-      });
-    }
-  }
-  const issuer = args.env.CLERK_ISSUER?.trim() ?? "";
-  const jwksUrl = args.env.CLERK_JWKS_URL?.trim() ?? "";
-  const oauthClientId = args.env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "";
+export function getSharedAccountAttestationConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): AccountAttestationConfig {
+  const issuer = env.CLERK_ISSUER?.trim() ?? "";
+  const jwksUrl = env.CLERK_JWKS_URL?.trim() ?? "";
+  const oauthClientId = env.CLERK_OAUTH_CLIENT_ID?.trim() ?? "";
   if (issuer || jwksUrl || oauthClientId) {
-    return enforcePackagedAttestationConfig(args.env, {
+    return enforcePackagedAttestationConfig(env, {
       issuer,
       jwksUrl,
       oauthClientId,
     });
   }
-  return enforcePackagedAttestationConfig(args.env, {
+  return enforcePackagedAttestationConfig(env, {
     issuer: DEFAULT_ADE_CLERK_ISSUER,
     jwksUrl: DEFAULT_ADE_CLERK_JWKS_URL,
     oauthClientId: DEFAULT_ADE_CLERK_OAUTH_CLIENT_ID,
   });
 }
 
-export function getSharedAccountAttestationConfig(args: {
-  secretsDir?: string;
-  projectRoots?: () => Iterable<string>;
-  env?: NodeJS.ProcessEnv;
-} = {}): AccountAttestationConfig {
-  const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout().secretsDir);
-  for (const projectRoot of args.projectRoots?.() ?? []) {
-    registerAccountConfigProjectRoot(projectRoot, secretsDir);
+/**
+ * The account server every client on this computer sends the account token to.
+ * The one place that address comes from: `ADE_ACCOUNT_DIRECTORY_URL` in this
+ * computer's environment (a self-hosted server), else DAEX's own. It is
+ * checked here (`parseTrustedAccountDirectoryBaseUrl`), so no client can send
+ * the token to an address that is not https (or this computer itself). Null
+ * when the environment names an address that fails the check.
+ */
+export function getSharedAccountDirectoryBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const machineOverride = env.ADE_ACCOUNT_DIRECTORY_URL?.trim();
+  if (!machineOverride) return resolveOfficialAccountDirectoryBaseUrl(env);
+  if (shouldIgnoreDevelopmentAccountDirectoryUrl(machineOverride, env)) {
+    warnDevelopmentClerkIgnored();
+    return resolveOfficialAccountDirectoryBaseUrl(env);
   }
-  return resolveAttestationConfig({
-    env: args.env ?? process.env,
-    projectRoots: rootsFor(secretsDir),
-  });
-}
-
-export function getSharedAccountDirectoryBaseUrl(args: {
-  secretsDir?: string;
-  projectRoots?: () => Iterable<string>;
-  env?: NodeJS.ProcessEnv;
-} = {}): string {
-  const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout().secretsDir);
-  for (const projectRoot of args.projectRoots?.() ?? []) {
-    registerAccountConfigProjectRoot(projectRoot, secretsDir);
-  }
-  return resolveDeviceBridgeUrl({
-    env: args.env ?? process.env,
-    projectRoots: rootsFor(secretsDir),
-  });
+  return parseTrustedAccountDirectoryBaseUrl(machineOverride);
 }
 
 /**
@@ -404,7 +188,6 @@ export function getSharedAccountRefreshBroker(): AccountRefreshBroker | null {
 
 export function getSharedAccountAuthService(args: {
   secretsDir?: string;
-  projectRoots?: () => Iterable<string>;
   env?: NodeJS.ProcessEnv;
   logger?: {
     info(message: string, meta?: Record<string, unknown>): void;
@@ -412,9 +195,6 @@ export function getSharedAccountAuthService(args: {
   };
 } = {}): AccountAuthService {
   const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout().secretsDir);
-  for (const projectRoot of args.projectRoots?.() ?? []) {
-    registerAccountConfigProjectRoot(projectRoot, secretsDir);
-  }
   const existing = sharedServices.get(secretsDir);
   if (existing) return existing;
 
@@ -423,18 +203,11 @@ export function getSharedAccountAuthService(args: {
     unsavedSessionSpare: createUnsavedSessionSpare(new EncryptedFileCredentialStore({
       secretsDir,
       credentialsPath: path.join(secretsDir, "account-unsaved-session.v1.enc"),
-      cacheSettledReads: false,
     }), (op, error) => {
       args.logger?.warn("account.unsaved_session_failed", { op, error: error instanceof Error ? error.message : String(error) });
     }),
-    getOAuthConfig: () => resolveAccountOAuthConfig({
-      env: args.env ?? process.env,
-      projectRoots: rootsFor(secretsDir),
-    }),
-    getDeviceBridgeUrl: () => getSharedAccountDirectoryBaseUrl({
-      secretsDir,
-      env: args.env,
-    }),
+    getOAuthConfig: () => resolveAccountOAuthConfig(args.env),
+    getDeviceBridgeUrl: () => getSharedAccountDirectoryBaseUrl(args.env) ?? "",
     getMachineKey: () => readMachineKey(secretsDir),
     // Loaded lazily: both modules are large, and only a sign-in needs them.
     getMachineName: async () => {
@@ -466,18 +239,7 @@ export async function resolveSharedTrafficCopContext(args: {
 } = {}): Promise<{ baseUrl: string | null; auth: { accessToken: string; machineKey: string | null } | null }> {
   const env = args.env ?? process.env;
   const secretsDir = path.resolve(args.secretsDir ?? resolveMachineAdeLayout(env).secretsDir);
-  let baseUrl: string | null = null;
-  try {
-    const raw = getSharedAccountDirectoryBaseUrl({ secretsDir, env }).trim().replace(/\/+$/, "");
-    if (raw) {
-      const parsed = new URL(raw);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        baseUrl = parsed.toString().replace(/\/+$/, "");
-      }
-    }
-  } catch {
-    baseUrl = null;
-  }
+  const baseUrl = getSharedAccountDirectoryBaseUrl(env);
   if (!baseUrl) return { baseUrl: null, auth: null };
   try {
     const service = args.authService ?? getSharedAccountAuthService({ secretsDir, env });

@@ -37,7 +37,7 @@ vi.mock("node:child_process", async () => {
         const code = isSecretRead && mockState.securitySecretExitCode !== null
           ? mockState.securitySecretExitCode
           : mockState.securityExitCode;
-        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), { stdout: stream(), stderr: stream(), pid: undefined, kill: () => true });
         const finish = () => {
           child.emit("exit", code);
@@ -53,8 +53,8 @@ vi.mock("node:child_process", async () => {
       if (args[0] === "/usr/bin/osascript") {
         mockState.osascriptCalls += 1;
         const verdict = mockState.keychainUnlockState;
-        const stdout = Object.assign(new EventEmitter(), { destroy: () => undefined });
-        const stderr = Object.assign(new EventEmitter(), { destroy: () => undefined });
+        const stdout = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
+        const stderr = Object.assign(new EventEmitter(), { destroy: () => undefined, resume: () => undefined });
         const child = Object.assign(new EventEmitter(), { stdout, stderr, pid: undefined, kill: () => true });
         queueMicrotask(() => {
           stdout.emit("data", Buffer.from(`${verdict}\n`));

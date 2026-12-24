@@ -277,7 +277,7 @@ export function GeneratedMediaCard({ event }: { event: MediaEvent }) {
           <ChatAttachmentPreviewModal
             attachmentPath={openPath}
             title={basenameCrossPlatform(openPath) || openPath}
-            pin={scope.pin}
+            pin={scope.homePin}
             fallbackImageDataUrl={openPath === primary && view.kind === "image" ? thumbnail.src : null}
             openOutsideWorkspaceHere={runsHere}
             onClose={() => setOpenPath(null)}

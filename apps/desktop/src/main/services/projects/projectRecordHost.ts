@@ -12,7 +12,7 @@ import type { ProjectIcon } from "../../../shared/types";
 import { createFileNewLaneAccountStore, type NewLaneAccountStore } from "../lanes/newLaneSettingsStore";
 import { createFileVersionTracker } from "../state/durableFile";
 import { rasterizeProjectIconPngWithSips } from "./projectIconThumbnail";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { findProjectHome, openLocalProjectHome } from "./projectHome";
 
 /**
  * What the desktop main process and the brain share about the project record
@@ -33,17 +33,20 @@ const standInCache = new Map<string, StandInEntry>();
 
 /**
  * The record on a host with no account store (a `--no-sync` brain, a desktop
- * whose brain is not answering): the same rows in `.ade/project-record.json`,
- * on this computer only. Reads are kept in memory until the file changes, so a
- * project list costs a stat, not a read. The desktop main process and the
+ * whose brain is not answering): the same rows in `project-record.json` in the
+ * project's folder in DAEX's home, on this computer only. Reads are kept in
+ * memory until the file changes, so a project list costs two small reads and
+ * two stats (to find that folder) and one more stat for each project. The desktop main process and the
  * brain both write the file, at times in one timestamp tick;
  * createFileVersionTracker tells such writes apart.
  */
 export function createProjectRecordStandInStore(projectRoot: string): ProjectRecordStore {
-  const filePath = path.join(resolveProjectAdeDir(projectRoot), "project-record.json");
-  const fileStore = createFileNewLaneAccountStore(filePath);
+  const fileIn = (home: string): string => path.join(home, "project-record.json");
   return {
     get(scope, key) {
+      const home = findProjectHome(projectRoot);
+      if (!home) return undefined;
+      const filePath = fileIn(home);
       let entry = standInCache.get(filePath);
       if (!entry) {
         if (standInCache.size >= STAND_IN_CACHE_MAX) standInCache.clear();
@@ -63,9 +66,10 @@ export function createProjectRecordStandInStore(projectRoot: string): ProjectRec
       return entry.rows?.[`${scope}|${key}`];
     },
     set: (scope, key, value) => {
+      const filePath = fileIn(openLocalProjectHome(projectRoot, null));
       // The write goes through another store, so the next read starts fresh.
       standInCache.delete(filePath);
-      return fileStore.set(scope, key, value);
+      return createFileNewLaneAccountStore(filePath).set(scope, key, value);
     },
   };
 }

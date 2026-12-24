@@ -4,8 +4,9 @@ import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
-import { readProcChildren, readPtyForeground, type ProcChildren } from "./procForeground";
+import { readPtyForeground, readSharedProcChildren } from "./procForeground";
 import { agentCliInterruptKeys, isAgentCliInterruptWrite } from "./agentCliKeys";
+import { unansweringRootOf } from "../state/unansweringRoots";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -78,7 +79,7 @@ import {
   windowsPowerShellCommand,
   windowsTaskkillInvocation,
 } from "../shared/processExecution";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
+import { isReallyInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, withAdeTerminalIdentityEnv } from "../shared/hostRuntimeEnv";
 import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
@@ -4974,6 +4975,8 @@ export function createPtyService({
   };
 
   const safeTranscriptPathFor = (sessionId: string) => path.join(transcriptsDir, `${sessionId}.log`);
+  /** Whether a row's log is in this project's transcripts folder: only there does this service write or delete one. */
+  const isOwnTranscriptPath = (transcriptPath: string): boolean => isReallyInside(transcriptPath, transcriptsDir);
 
   const computeHeadShaBestEffort = async (worktreePath: string): Promise<string | null> => {
     const res = await runGit(["rev-parse", "HEAD"], { cwd: worktreePath, timeoutMs: 6_000 });
@@ -9758,6 +9761,7 @@ export function createPtyService({
       logger.warn("pty.agent_shell_sweep_failed", { error: String(error) });
     },
     removeTranscript: (transcriptPath, sessionId) => {
+      if (!isOwnTranscriptPath(transcriptPath)) return;
       setImmediate(() => {
         const pending = transcriptDependentWorkBySession.get(sessionId);
         if (!pending) {
@@ -10226,9 +10230,12 @@ export function createPtyService({
       if (freshSignInRelaunch && existingSession) {
         sessionService.updateMeta({ sessionId, resumeCommand: initialResumeCommand, resumeMetadata: initialResumeMetadata });
       }
-      const transcriptPath = tracked
-        ? (existingSession?.transcriptPath?.trim() || safeTranscriptPathFor(sessionId))
-        : "";
+      const storedTranscriptPath = existingSession?.transcriptPath?.trim();
+      const transcriptPath = !tracked
+        ? ""
+        : storedTranscriptPath && isOwnTranscriptPath(storedTranscriptPath)
+          ? storedTranscriptPath
+          : safeTranscriptPathFor(sessionId);
       let startupCommand = requestedStartupCommand.trim();
       const cleanupPaths: string[] = [];
       let piSessionLease: PiSessionLease | null = null;
@@ -11347,6 +11354,7 @@ export function createPtyService({
           sessionId,
           ptyId,
           startedAt: freshRun ? startedAt : existingSession.startedAt,
+          ...(transcriptPath && transcriptPath !== storedTranscriptPath ? { transcriptPath } : {}),
           ...(ownerPid != null ? { ownerPid } : {}),
           ...(ownerProcessStartedAt != null ? { ownerProcessStartedAt } : {}),
         });
@@ -12854,12 +12862,17 @@ export function createPtyService({
      */
     async interruptAgentCli(sessionId: string): Promise<AgentCliInterruptResult> {
       const normalizedSessionId = sessionId.trim();
-      const session = normalizedSessionId ? sessionService.get(normalizedSessionId) : null;
+      const live = liveEntryBySessionId(normalizedSessionId);
+      // The row is on the project's drive. While that does not answer, the terminal that runs here says what it is.
+      const withoutRow = live !== null && unansweringRootOf(projectRoot) !== null;
+      if (withoutRow && (!live[1].tracked || !isTrackedAgentCliToolType(live[1].toolTypeHint))) {
+        throw ptySendPreDeliveryError(`Terminal session '${normalizedSessionId}' is not an agent CLI session.`);
+      }
+      const session = normalizedSessionId && !withoutRow ? sessionService.get(normalizedSessionId) : null;
       assertAgentCliSessionAction(normalizedSessionId, session, "interrupted");
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw new Error(`Terminal session '${normalizedSessionId}' runs under another live ${BRAND.NAME} runtime; stop it from there.`);
       }
-      const live = liveEntryBySessionId(normalizedSessionId);
       const provider = session?.resumeMetadata?.provider ?? providerFromTool(session?.toolType ?? live?.[1].toolTypeHint);
       if (!live || !provider) return { live: Boolean(live), interrupted: false, key: null };
       const [, entry] = live;
@@ -12870,10 +12883,15 @@ export function createPtyService({
       for (const [index, key] of keys.entries()) {
         if (index > 0) await delay(AGENT_CLI_REPEAT_CANCEL_KEY_DELAY_MS);
         if (entry.disposed) break;
+        // The key first: the note can write the row, and a drive that does not answer must not cost the Stop.
+        entry.pty.write(key);
         // The same note a person's Esc gets, so a CLI with no interrupt
         // signal of its own (Claude) ends its turn after the short quiet.
-        noteCliTurnInput(entry, key, false);
-        entry.pty.write(key);
+        try {
+          noteCliTurnInput(entry, key, false);
+        } catch (error) {
+          logger.warn("pty.agent_cli_interrupt_note_failed", { sessionId: normalizedSessionId, error: error instanceof Error ? error.message : String(error) });
+        }
       }
       logger.info("pty.agent_cli_interrupted", { sessionId: normalizedSessionId, provider, key: label });
       return { live: true, interrupted: true, key: label };
@@ -13742,12 +13760,10 @@ export function createPtyService({
      */
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
-      let children: ProcChildren | null = null;
-      const procChildren = () => children ??= readProcChildren();
       for (const entry of ptys.values()) {
         if (entry.disposed || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
         const runtime = runtimeStates.get(entry.sessionId);
-        const foreground = readPtyForeground(entry.pty.pid, procChildren);
+        const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
           kind: isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
           state: runtime?.state ?? "running",

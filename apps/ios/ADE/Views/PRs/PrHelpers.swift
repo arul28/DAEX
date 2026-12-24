@@ -6,27 +6,6 @@ import SwiftUI
 /// six files and one copy had already lost its full stop.
 let noCIReasonText = "No CI has run on this commit."
 
-
-private let prIsoFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let prIsoFallbackFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
-
-private let prDateFormatterLock = NSLock()
-
-private let prParsedDateCache: NSCache<NSString, NSDate> = {
-  let cache = NSCache<NSString, NSDate>()
-  cache.countLimit = 512
-  return cache
-}()
-
 private let prRelativeFormatter = RelativeDateTimeFormatter()
 
 private let prAbsoluteFormatter: DateFormatter = {
@@ -556,9 +535,9 @@ struct GitHubStackPositionBadge: View {
 // MARK: - GitHub PR list filter/sort/count (free functions)
 //
 // These mirror the predicates that used to live as private methods on
-// `PRsTabView`. Pulling them out lets the view precompute a memoized
-// `PrGitHubDerivedList` once per (snapshot + filter) change in `.onChange`,
-// instead of re-filtering / re-sorting / making 7 count passes on every render.
+// `PRsTabView`. Pulling them out lets `PrsListModel.derive` work out one
+// `PrGitHubDerivedList` per (snapshot + filter) change, instead of
+// re-filtering / re-sorting / making 7 count passes on every render.
 
 func prMatchesGitHubStatus(_ item: GitHubPrListItem, status: PrGitHubStatusFilter) -> Bool {
   switch status {
@@ -626,8 +605,8 @@ func prMatchesGitHubSearch(_ item: GitHubPrListItem, query: String) -> Bool {
 }
 
 /// Precompute the filtered/sorted GitHub PR list + filter counts + repo/external
-/// partition in a single pass set. Recomputed in `.onChange` of the snapshot or
-/// filter inputs — never inside a render. `prParsedDate` is cached, so sort
+/// partition in a single pass set. `PrsListModel.derive` runs it only when the
+/// snapshot or a filter changed. `prParsedDate` is cached, so sort
 /// comparisons reuse parsed dates instead of re-parsing strings each compare.
 func prComputeGitHubDerivedList(
   items: [GitHubPrListItem],
@@ -994,20 +973,7 @@ func titleCase(_ raw: String) -> String {
 }
 
 func prParsedDate(_ iso: String?) -> Date? {
-  guard let iso, !iso.isEmpty else { return nil }
-  let key = iso as NSString
-  if let cached = prParsedDateCache.object(forKey: key) {
-    return cached as Date
-  }
-
-  prDateFormatterLock.lock()
-  let parsed = prIsoFormatter.date(from: iso) ?? prIsoFallbackFormatter.date(from: iso)
-  prDateFormatterLock.unlock()
-
-  if let parsed {
-    prParsedDateCache.setObject(parsed as NSDate, forKey: key)
-  }
-  return parsed
+  RemoteRosterTimestamp.parseDate(iso)
 }
 
 /// Compact "12m" / "2h" / "3d" style relative string for mono-typed trailing
@@ -1429,7 +1395,8 @@ func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date
 /// Reads the brain's request budget (no GitHub request: the brain answers from
 /// its own credential health) now and once a minute while the calling view's
 /// task lives, and hands the notice to `update`. An older brain without the
-/// read never shows one.
+/// read never shows one. A watch that starts again (the link dropped and came
+/// back) says nothing before its first read, so the notice on screen stays.
 @MainActor
 func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (String?) -> Void) async {
   // The last budget read: a failed read keeps it, and the notice is worked
@@ -1437,13 +1404,13 @@ func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (
   var budget: SettingsGitHubBudget?
   while !Task.isCancelled {
     if syncService.activeProjectId != nil,
-       !syncService.connectionState.isHostUnreachable,
+       !syncService.presentedConnectionState.isHostUnreachable,
        syncService.supportsRemoteAction("github.getRequestBudget"),
        let read = try? await syncService.fetchGitHubRequestBudget() {
       budget = read
     }
     guard !Task.isCancelled else { return }
-    update(githubRateLimitNoticeText(budget))
+    if let budget { update(githubRateLimitNoticeText(budget)) }
     try? await Task.sleep(for: .seconds(60))
   }
 }

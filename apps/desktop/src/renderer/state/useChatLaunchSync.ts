@@ -77,8 +77,9 @@ export function createChatLaunchEventCoalescer(
  * the tab). Each subscription hydrates once with `chatLaunch.list` and then
  * follows events. The list is re-read whenever the event stream may have
  * dropped something — a buffer gap, a runtime restart (epoch change), a
- * reconnect after failed polls — and when a hidden window becomes visible
- * again. There is no polling.
+ * reconnect after failed polls — when a hidden window becomes visible again,
+ * and when the account's project list changes: a cloud computer another device
+ * started adds its copy there. There is no polling.
  *
  * The shell itself re-renders only when the SET of bindings to follow or the
  * set of freshly created lanes changes — never on a stage tick.
@@ -179,17 +180,19 @@ export function useChatLaunchSync(): void {
       hydrate(binding, pin);
       return unsubscribe;
     });
-    const onVisibility = () => {
+    const readAgain = () => {
       if (document.visibilityState !== "visible") return;
       for (const { binding, pin } of targets) hydrate(binding, pin);
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", readAgain);
+    const offAccountList = window.ade?.project?.onAccountListChanged?.(readAgain);
     return () => {
       // Deliver what already arrived before letting go of the subscription.
       coalescer.flush();
       coalescer.dispose();
       disposed = true;
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", readAgain);
+      offAccountList?.();
       for (const unsubscribe of unsubscribers) {
         try {
           unsubscribe();

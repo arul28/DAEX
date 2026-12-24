@@ -245,7 +245,7 @@ export type ChatLaunchServiceDeps = {
    * `background: "detach"` settles once the blocking steps ran; background
    * steps go on and report through `onEnvironmentEvent`.
    */
-  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach" }) => Promise<LaneEnvInitProgress>;
+  runEnvironment: (args: { laneId: string; templateId: string | null; background?: "await" | "detach"; signal?: AbortSignal }) => Promise<LaneEnvInitProgress>;
   onEnvironmentEvent: (listener: (event: LaneEnvInitEvent) => void) => () => void;
   /** Stop a lane's in-flight environment setup and kill its running commands (Cancel). */
   abortEnvironment?: (args: { laneId: string; worktreePath: string | null }) => void;
@@ -287,6 +287,8 @@ type LaunchRuntime = LaneSetupCardState & QueuedDeliveryState & {
   /** The in-flight environment setup, reused when the pipeline re-enters. */
   environment: Promise<EnvironmentOutcome> | null;
   startNow: (() => void) | null;
+  /** A DAEX Cloud start (`holdFirstMessage`): settles once the server answered that the agent starts. */
+  serverAnswered: (() => Promise<void>) | null;
   /** A disk grow is in flight for this launch's setup (its restart may come any moment): Start now waits. */
   growInFlight: boolean;
   /**
@@ -309,6 +311,8 @@ class LaunchCancelledError extends Error {
 
 const MAX_QUEUED_MESSAGES = 10;
 const CANCEL_PIPELINE_WAIT_MS = 15_000;
+/** A DAEX Cloud start's first message waits at most this long for the server's answer. */
+const FIRST_MESSAGE_HOLD_MS = 3_000;
 /** How long a setup stopped by a signal waits for the brain's own shutdown before it fails as itself. */
 const SIGNAL_STOP_SHUTDOWN_WAIT_MS = 10_000;
 
@@ -454,6 +458,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     deliveryAttempts: 0,
     deliveryTimer: null,
     startNow: null,
+    serverAnswered: null,
     growInFlight: false,
     backgroundSetup: null,
     backgroundFailure: null,
@@ -1041,7 +1046,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     try {
       // A lane launch starts no agent, so nothing could go on early.
       const detach = record.snapshot.kind !== "lane";
-      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, ...(detach ? { background: "detach" as const } : {}) });
+      let progress = await deps.runEnvironment({ laneId, templateId: record.templateId, signal: runtime.abort.signal, ...(detach ? { background: "detach" as const } : {}) });
       if (record.snapshot.phase === "cancelled") return "failed";
       if (progress.overallStatus === "running" && progress.backgroundStatus === "running") {
         progress = await runBackgroundSetup(record, progress, ended);
@@ -1459,6 +1464,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     setStage(record, "agent", "running");
     publish(record, { persist: false });
     const sessionId = record.snapshot.launchId;
+    // Asked while the chat is made. A cancel ends the wait at once.
+    const { serverAnswered, abort } = runtimeFor(sessionId);
+    const answered = serverAnswered && !record.messageSent && Promise.race([
+      serverAnswered(),
+      delay(FIRST_MESSAGE_HOLD_MS),
+      new Promise((resolve) => abort.signal.addEventListener("abort", resolve, { once: true })),
+    ]);
     const resumingSession = record.snapshot.sessionCreated;
     if (!record.snapshot.sessionCreated) {
       await deps.agentChatService.createSession({
@@ -1478,6 +1490,10 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       const landed = await openingMessageLanded(sessionId);
       assertActive(record);
       if (landed) record.messageSent = true;
+    }
+    if (answered) {
+      await answered;
+      assertActive(record);
     }
     if (!record.messageSent) {
       transcriptCard.arm(record);
@@ -1694,7 +1710,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
    * expected (the lane is still being made) and the pass after the pipeline
    * settles tries again, so only a final failure is an error.
    */
-  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean }): Promise<string[]> => {
+  const cleanupCancelled = async (record: LaunchRecord, opts: { final: boolean; keepLane: boolean }): Promise<string[]> => {
     const failures: string[] = [];
     // Closed kinds for the log: the failure text holds paths and branch names.
     const failureKinds: string[] = [];
@@ -1708,7 +1724,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       if (!expectedErrorKind(error)) unexpectedFailure = true;
     };
     const sessionId = record.snapshot.sessionId;
-    if (record.snapshot.sessionCreated && sessionId) {
+    if (record.snapshot.sessionCreated && sessionId && !opts.keepLane) {
       try {
         await deps.agentChatService.deleteSession({ sessionId });
         record.snapshot.sessionCreated = false;
@@ -1718,7 +1734,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     // A lane whose create inserted its row but never returned (restart
     // mid-checkout) is this launch's too, even though laneCreated is false.
-    if (record.snapshot.laneCreated || findInterruptedLane(record)) {
+    if (record.snapshot.laneCreated ? !opts.keepLane : findInterruptedLane(record)) {
       // An existing-branch lane adopted a branch the user already had.
       // Deleting the lane row is this launch's to do; deleting that branch
       // (local or remote) is not — the manual delete defaults to keeping it.
@@ -1745,7 +1761,8 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     return failures;
   };
 
-  const cancel = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
+  /** `keepLane`: the person cancelled the launch elsewhere (DAEX Cloud). Only the start stops; a finished lane and its chat stay. */
+  const cancel = async (args: ChatLaunchIdArgs, { keepLane = false }: { keepLane?: boolean } = {}): Promise<ChatLaunchSnapshot | null> => {
     const launchId = requireLaunchId(args?.launchId);
     const record = records.get(launchId);
     if (!record) return null;
@@ -1761,7 +1778,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     // Nothing to resume after a restart (the publish below writes it down).
     record.roomMark = null;
     // Messages queued for a chat that will never exist have nowhere to go.
-    record.snapshot.queuedMessages = [];
+    if (!keepLane) record.snapshot.queuedMessages = [];
     runtime.abort.abort();
     runtime.startNow?.();
     if (runtime.deliveryTimer) clearTimeout(runtime.deliveryTimer);
@@ -1786,7 +1803,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (pipeline) {
       await Promise.race([pipeline.then(() => { pipelineSettled = true; }), delay(CANCEL_PIPELINE_WAIT_MS)]);
     }
-    const failures = await cleanupCancelled(record, { final: pipelineSettled });
+    const failures = await cleanupCancelled(record, { final: pipelineSettled, keepLane });
     record.snapshot.error = failures.length ? `Cleanup incomplete — ${failures.join("; ")}` : null;
     record.snapshot.endedAt = nowIso();
     publish(record);
@@ -1803,7 +1820,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
           }
           return;
         }
-        const late = await cleanupCancelled(record, { final: true });
+        const late = await cleanupCancelled(record, { final: true, keepLane });
         record.snapshot.error = late.length ? `Cleanup incomplete — ${late.join("; ")}` : null;
         publish(record);
       }).catch((error: unknown) => {
@@ -1821,6 +1838,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
     logger.info("chat_launch.cancelled", { launchId });
     return cloneSnapshot(record.snapshot);
+  };
+
+  /** A DAEX Cloud start: no first message before `serverAnswered` settles, so a cancel the computer hasn't heard of yet stops it. */
+  const holdFirstMessage = (launchId: string, serverAnswered: () => Promise<void>): void => {
+    if (records.has(launchId)) runtimeFor(launchId).serverAnswered = serverAnswered;
   };
 
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
@@ -2065,6 +2087,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     get,
     list,
     cancel,
+    holdFirstMessage,
     retry,
     startNow,
     queueMessage,

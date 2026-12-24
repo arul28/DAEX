@@ -1,13 +1,24 @@
 /**
  * "Push all work to GitHub" on a cloud computer (`ade cloud push-work`): commits
  * every project's lanes as they stand and pushes them. The primary lane is only
- * counted, since its branch is usually the default one.
+ * counted, since its branch is usually the default one, and so is a local
+ * branch that no lane names (`unownedBranches.ts`) and a staged version that a
+ * lane's files no longer hold. Before a push commits such a lane's files, that
+ * version is put on a branch of its own, which is never pushed. Stashes are
+ * only listed, since no push carries one: the caller saves or names them.
  */
 
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
+import { readUnownedBranches, stagedVersionId, unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
+import { runGitOrThrow } from "../../../../desktop/src/main/services/git/git";
+import { hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
+import { readStagedVersionCommit, stagedBranchName } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
+import { localBranchNamesOfLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
+import { readStashes } from "../cloudChats/cloudLaneBackup";
+import { SAVED_STASHES_LINE_ID } from "../../../../account-directory/src/cloud/contract";
 import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
 import { MOVE_DELETE_WAITS_FOR } from "./cloudKeepAwake";
 import { checkPushForSecrets, type PushSecretCheck } from "./cloudPushSecretCheck";
@@ -22,8 +33,9 @@ const FETCH_STEP_TIMEOUT_MS = 60_000;
 
 /**
  * One lane as push-work left it. `unpushed`: work only on the computer (a
- * check, a primary lane, which is never pushed, or files Archive & Reclaim set
- * aside, which no push carries: `setAside`). `failed`: a push that
+ * check, a primary lane, which is never pushed, a branch no lane names, which
+ * is never pushed either, or files Archive & Reclaim set aside, which no push
+ * carries: `setAside`). `failed`: a push that
  * didn't go through, or a lane whose state couldn't be read. `pushed`: on
  * GitHub now. `clean`: read now, nothing GitHub doesn't have. `ahead` counts
  * commits no remote has (not commits past the lane's base). `reason` says why
@@ -60,7 +72,7 @@ export type CloudPushWorkFailReason = "github_refused" | "github_unreachable" | 
  * lane it couldn't read is `failed`. An older ADE left it out; its `clean`
  * primary lane may still hold unpushed commits, so the server trusts only this.
  */
-export type CloudPushWorkResult = { readsRemotes: true; pushed: number; failed: number; skipped: number; lanes: CloudPushWorkLane[] };
+export type CloudPushWorkResult = { readsRemotes: true; pushed: number; failed: number; skipped: number; stashes: string[]; lanes: CloudPushWorkLane[] };
 
 const GITHUB_REFUSED_KINDS: ReadonlySet<string> = new Set(["auth_failed", "permission_denied", "repository_not_found"]);
 const GITHUB_UNREACHABLE = /could not resolve host|failed to connect|connection (timed out|refused|reset)|timed out|network is unreachable/i;
@@ -104,8 +116,9 @@ type PushRuntime = Pick<AdeRuntime, "gitService"> & Partial<Pick<AdeRuntime, "pr
  */
 async function pushLane(
   runtime: PushRuntime,
-  lane: { id: string; worktreePath: string },
+  lane: { id: string; worktreePath: string; branchRef: string },
   dirty: boolean,
+  staged: string | null,
   message: string,
 ): Promise<{ error: unknown; reason?: CloudPushWorkFailReason; secretFiles?: string[] } | null> {
   const laneId = lane.id;
@@ -119,6 +132,8 @@ async function pushLane(
     const before = await checkPushForSecrets(lane.worktreePath, secretValues, dirty ? "uncommitted" : "unpushed");
     if (!before.ok) return stopped(before);
     if (dirty) {
+      // Staging the files replaces the staged version.
+      if (staged) await keepStagedVersion(lane, staged);
       // `git add -A` honours .gitignore: files git ignores are never committed or pushed.
       await runtime.gitService.stageAll({ laneId, paths: [] });
       // A computer with no git identity commits with ADE's (the runtime's `commitIdentityFallback`).
@@ -138,9 +153,22 @@ async function pushLane(
   }
 }
 
+const stagedBranchOf = (lane: { branchRef: string }): string => stagedBranchName(localBranchNamesOfLaneRef(lane.branchRef)[0] ?? null);
+
+/** Puts the staged version on its branch. A branch of that name with something else on it is not moved: the lane then stays as it is. */
+async function keepStagedVersion(lane: { worktreePath: string; branchRef: string }, staged: string): Promise<void> {
+  const opts = { cwd: lane.worktreePath, timeoutMs: 15_000 };
+  const name = stagedBranchOf(lane);
+  if (await hasLocalBranch(lane.worktreePath, name)) {
+    if ((await runGitOrThrow(["rev-parse", `refs/heads/${name}`], opts)).trim() === staged) return;
+    throw new Error(`The branch ${name} exists already, so ${BRAND.NAME} left this lane's staged version where it is.`);
+  }
+  await runGitOrThrow(["update-ref", `refs/heads/${name}`, staged, ""], opts);
+}
+
 export async function pushCloudComputerWork(args: {
   /** One loader per project, so a project that won't open doesn't stop the rest. */
-  projects: ReadonlyArray<() => Promise<PushRuntime & Pick<AdeRuntime, "laneService">>>;
+  projects: ReadonlyArray<() => Promise<PushRuntime & Pick<AdeRuntime, "laneService" | "projectRoot">>>;
   /**
    * Only read which lanes have work that isn't on GitHub; change nothing.
    * Delete lane asks this first so it can warn. Archived lanes count either
@@ -159,7 +187,7 @@ export async function pushCloudComputerWork(args: {
       args.logger?.warn("cloud.push_work_identity_failed", { error: errorText(error) });
     });
   }
-  const tally: CloudPushWorkResult = { readsRemotes: true, pushed: 0, failed: 0, skipped: 0, lanes: [] };
+  const tally: CloudPushWorkResult = { readsRemotes: true, pushed: 0, failed: 0, skipped: 0, stashes: [], lanes: [] };
   for (const load of args.projects) {
     try {
       const runtime = await load();
@@ -214,12 +242,22 @@ export async function pushCloudComputerWork(args: {
         if (setAside) entry.setAside = true;
         const pushable = dirty || ahead > 0;
         if (!pushable && !setAside) continue;
+        let staged: string | null = null;
+        try {
+          if (dirty) staged = await readStagedVersionCommit({ worktreePath: lane.worktreePath });
+        } catch (error) {
+          entry.state = "failed";
+          tally.failed += 1;
+          args.logger?.warn("cloud.push_work_lane_unreadable", { laneId: lane.id, error: errorText(error) });
+          continue;
+        }
         if (primary || args.check || !pushable) {
           entry.state = "unpushed";
           if (primary) tally.skipped += 1;
+          if (staged) tally.lanes.push({ laneId: stagedVersionId(lane.id), laneName: `${lane.name} (staged version)`, branchRef: stagedBranchOf(lane), primary: false, dirty: false, ahead: 1, state: "unpushed" });
           continue;
         }
-        const failure = await pushLane(runtime, lane, dirty, message);
+        const failure = await pushLane(runtime, lane, dirty, staged, message);
         if (!failure) {
           entry.state = setAside ? "unpushed" : "pushed";
           tally.pushed += 1;
@@ -231,14 +269,65 @@ export async function pushCloudComputerWork(args: {
         tally.failed += 1;
         args.logger?.warn(failure.secretFiles ? "cloud.push_work_secret_found" : "cloud.push_work_lane_failed", { laneId: lane.id, error: errorText(failure.error) });
       }
+      // After the pushes, so a branch one of them sent is not named. A read that fails counts as a project that couldn't be read.
+      const branches = fetchFailed ? [] : await readUnownedBranches({ cwd: runtime.projectRoot, laneRefs: lanes.map((lane) => lane.branchRef) });
+      for (const { name, tip, ahead } of branches) {
+        tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name, tip), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
+      }
+      tally.stashes.push(...(await readStashes(runtime.projectRoot)).map(({ tip }) => tip));
     } catch (error) {
       // A project that couldn't be read wasn't saved; the tally must not say it was.
       tally.failed += 1;
       args.logger?.warn("cloud.push_work_project_failed", { error: errorText(error) });
     }
   }
+  tally.stashes.sort();
   args.logger?.info("cloud.push_work", { pushed: tally.pushed, failed: tally.failed, skipped: tally.skipped, check: args.check === true });
   return tally;
+}
+
+/** The stashes that the save at the end of the last push had. */
+let savedStashes = "";
+
+/**
+ * The answer of `work-state`: the stashes as one more line, so that each app, an older one too, names them before a
+ * delete. The server's free leaves the line out only by the id of saved ones (`frees.ts`): a stash made since stops it.
+ */
+export function withStashLine(tally: CloudPushWorkResult): CloudPushWorkResult {
+  const count = tally.stashes.length;
+  if (count === 0) return tally;
+  const laneId = tally.stashes.join() === savedStashes ? SAVED_STASHES_LINE_ID : "stashes";
+  return { ...tally, lanes: [...tally.lanes, { laneId, laneName: `${count} ${count === 1 ? "stash" : "stashes"}, only on this computer`, branchRef: "", primary: false, dirty: true, ahead: 0, state: "unpushed" }] };
+}
+
+/** `ade cloud push-work` answers within 150 s in all (`buildCloudPushWorkPlan`). */
+const PUSH_WITH_SAVE_MS = 130_000;
+
+/**
+ * The end of a push: a free deletes the computer after it, so its stashes are saved now, and the saved copy of one that
+ * the person took out goes. One that can never be stored stops nothing (`cloudLaneBackup.ts`); with a stash here, a save
+ * that didn't go through counts as failed, so the computer stays.
+ */
+export async function saveStashesAfterPush(
+  tally: CloudPushWorkResult,
+  startedAt: number,
+  save: ((budgetMs: number, backupsOnly: boolean) => Promise<{ backups: { state: string } | null }>) | null,
+  logger?: Logger,
+): Promise<CloudPushWorkResult> {
+  if (tally.failed > 0) return tally;
+  const leftMs = Math.max(5_000, Math.min(tally.stashes.length ? 60_000 : 20_000, startedAt + PUSH_WITH_SAVE_MS - Date.now()));
+  let timer: NodeJS.Timeout | undefined;
+  const saved = await Promise.race([
+    save?.(leftMs, true).catch(() => null) ?? null,
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), leftMs); }),
+  ]).finally(() => clearTimeout(timer));
+  if (saved?.backups?.state === "current") {
+    savedStashes = tally.stashes.join();
+    return tally;
+  }
+  if (tally.stashes.length === 0) return tally;
+  logger?.warn("cloud.push_work_stashes_unsaved", { stashes: tally.stashes.length });
+  return { ...tally, failed: 1 };
 }
 
 /**

@@ -22,7 +22,8 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { createLaneService } from "../lanes/laneService";
 import { matchLaneOverlayPolicies } from "../config/laneOverlayMatcher";
 import { nowIso, resolvePathWithinRoot } from "../shared/utils";
-import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
+import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd, type CommandEndWatch } from "../shared/commandEnd";
+import { resolveCliSpawnInvocation, signalProcessGroup, terminateProcessTree } from "../shared/processExecution";
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
 
 type ActiveRunEntry = {
@@ -31,6 +32,7 @@ type ActiveRunEntry = {
   suiteId: string;
   suiteName: string;
   child: ChildProcessByStdio<null, Readable, Readable>;
+  watch: CommandEndWatch;
   startedAt: string;
   logPath: string;
   logStream: fs.WriteStream;
@@ -43,6 +45,30 @@ type ActiveRunEntry = {
 
 const MAX_TEST_LOG_BYTES = 10 * 1024 * 1024;
 const TEST_LOG_LIMIT_NOTICE = "\n[DAEX] test log limit reached (10MB). Further output omitted.\n";
+
+/** A process the runner left running holds the output open: this long without a new line ends the run. */
+const LEFT_OUTPUT_QUIET_MS = 2_000;
+/** The same for one that keeps printing. A suite can have no time limit, so nothing else would end its run. */
+const LEFT_OUTPUT_MAX_MS = 60_000;
+/** From the polite stop to the kill. */
+const STOP_GRACE_MS = 3_000;
+
+/**
+ * The runner's whole process group, also when the runner itself has already
+ * exited: a server it started can outlive it. Windows finds a tree only through
+ * a live runner. Answers false when nothing was left to signal.
+ */
+function signalRun(child: ActiveRunEntry["child"], signal: NodeJS.Signals | 0): boolean {
+  if (process.platform !== "win32" && typeof child.pid === "number") {
+    try {
+      signalProcessGroup(child.pid, signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return signal !== 0 && terminateProcessTree(child, signal);
+}
 
 function clampMaxBytes(maxBytes: number | undefined, fallback: number): number {
   if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes)) return fallback;
@@ -236,7 +262,8 @@ export function createTestService({
       clearTimeout(entry.timeoutTimer);
       entry.timeoutTimer = null;
     }
-    if (entry.killTimer) {
+    // After a stop the run can end before a process that ignored it: the kill still comes for that one.
+    if (entry.killTimer && !signalRun(entry.child, 0)) {
       clearTimeout(entry.killTimer);
       entry.killTimer = null;
     }
@@ -268,6 +295,20 @@ export function createTestService({
       exitCode,
       durationMs
     });
+  };
+
+  /** Stops the whole tree. The run ends moments later, also when a process outlives the kill. */
+  const stopRun = (entry: ActiveRunEntry, intent: "canceled" | "timed_out") => {
+    if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
+    if (entry.killTimer) clearTimeout(entry.killTimer);
+    entry.timeoutTimer = null;
+    entry.stopIntent = intent;
+    signalRun(entry.child, "SIGTERM");
+    entry.killTimer = setTimeout(() => {
+      signalRun(entry.child, "SIGKILL");
+      entry.killTimer = activeRuns.has(entry.runId) ? setTimeout(() => entry.watch.endNow(), KILLED_OUTPUT_WAIT_MS) : null;
+    }, STOP_GRACE_MS);
+    entry.watch.stopWaiting();
   };
 
   const spawnSuite = (laneId: string, suite: TestSuiteDefinition, overlay: LaneOverlayOverrides): TestRunSummary => {
@@ -306,6 +347,27 @@ export function createTestService({
       stdio: ["ignore", "pipe", "pipe"],
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       windowsHide: true,
+      // Its own process group, so a stop reaches everything the runner started.
+      // Never on Windows: there it would start the runner with no console.
+      detached: process.platform !== "win32",
+    });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    const onChunk = (stream: "stdout" | "stderr", chunk: string) => {
+      writeRunLogChunk(entry, chunk);
+      emitLog(runId, suite.id, stream, chunk);
+    };
+    const watch = watchCommandEnd(child, {
+      quietMs: LEFT_OUTPUT_QUIET_MS,
+      maxMs: LEFT_OUTPUT_MAX_MS,
+      onStdout: (chunk) => onChunk("stdout", String(chunk)),
+      onStderr: (chunk) => onChunk("stderr", String(chunk)),
+      onError: (err) => {
+        writeRunLogChunk(entry, `\n[test run error] ${String(err)}\n`);
+        finishRun(entry, null);
+      },
+      onEnd: ({ code }) => finishRun(entry, code),
     });
 
     const entry: ActiveRunEntry = {
@@ -314,6 +376,7 @@ export function createTestService({
       suiteId: suite.id,
       suiteName: suite.name,
       child,
+      watch,
       startedAt,
       logPath,
       logStream,
@@ -343,29 +406,10 @@ export function createTestService({
     };
     emitRun(summary);
 
-    const onChunk = (stream: "stdout" | "stderr", chunk: string) => {
-      writeRunLogChunk(entry, chunk);
-      emitLog(runId, suite.id, stream, chunk);
-    };
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => onChunk("stdout", chunk));
-    child.stderr.on("data", (chunk: string) => onChunk("stderr", chunk));
-    child.on("error", (err) => {
-      writeRunLogChunk(entry, `\n[test run error] ${String(err)}\n`);
-    });
-    child.on("close", (code) => finishRun(entry, code ?? null));
-
     if (suite.timeoutMs && suite.timeoutMs > 0) {
       entry.timeoutTimer = setTimeout(() => {
-        entry.stopIntent = "timed_out";
-        terminateProcessTree(child, "SIGTERM");
-        entry.killTimer = setTimeout(() => {
-          if (activeRuns.has(runId)) {
-            terminateProcessTree(child, "SIGKILL");
-          }
-        }, 3000);
+        // The runner itself is done: its own result counts, and what it left running stays.
+        if (!watch.stopWaiting()) stopRun(entry, "timed_out");
       }, suite.timeoutMs);
     }
 
@@ -399,21 +443,7 @@ export function createTestService({
 
     stop(arg: StopTestRunArgs): void {
       const entry = activeRuns.get(arg.runId);
-      if (!entry) return;
-      if (entry.timeoutTimer) {
-        clearTimeout(entry.timeoutTimer);
-        entry.timeoutTimer = null;
-      }
-      if (entry.killTimer) {
-        clearTimeout(entry.killTimer);
-        entry.killTimer = null;
-      }
-      entry.stopIntent = "canceled";
-      terminateProcessTree(entry.child, "SIGTERM");
-      entry.killTimer = setTimeout(() => {
-        if (!activeRuns.has(arg.runId)) return;
-        terminateProcessTree(entry.child, "SIGKILL");
-      }, 3000);
+      if (entry) stopRun(entry, "canceled");
     },
 
     listRuns(arg: ListTestRunsArgs = {}): TestRunSummary[] {
@@ -477,18 +507,17 @@ export function createTestService({
     },
 
     disposeAll() {
-      for (const entry of activeRuns.values()) {
-        if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
-        if (entry.killTimer) clearTimeout(entry.killTimer);
+      // Each run is recorded now: the database closes after this.
+      for (const entry of [...activeRuns.values()]) {
         try {
-          entry.child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        try {
-          entry.logStream.end();
-        } catch {
-          // ignore
+          if (!entry.stopIntent && entry.watch.stopWaiting()) continue;
+          entry.stopIntent ??= "canceled";
+          if (entry.killTimer) clearTimeout(entry.killTimer);
+          entry.killTimer = null;
+          signalRun(entry.child, "SIGKILL");
+          entry.watch.endNow();
+        } catch (error) {
+          logger.warn("tests.run.dispose_failed", { runId: entry.runId, error: error instanceof Error ? error.message : String(error) });
         }
       }
       activeRuns.clear();

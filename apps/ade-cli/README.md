@@ -174,7 +174,7 @@ ade init /path/to/project          # adds an explicit path
 - `projects clone` without `--path` clones beside the other projects; a `--path` for another computer must be absolute there (a leading `~` is that computer's home).
 - The account's project list lives on the account server. A machine's copies join it after each heartbeat, but after the first fill a copy only links to a project already on the account: the server answers `not_on_account` for the rest. `projects add --account` (`projects.addToAccount`) asks the server to add the project (`POST /account/projects`, idempotent; a removed project comes back), then sends a heartbeat so this folder links as its copy. It needs a GitHub origin and `daex login`. `projects clone` does the same for what it clones, as the desktop's Add project does; signed out, the clone still succeeds with a note.
 - `ade projects remove` removes only the entry. Deleting the folder is the person's act: the desktop **Remove project** dialog calls `projects.inspectRemoval` (changed files, unpushed commits, stashes, what runs), then `projects.removeCopy` with `deleteFolder` and the `stateToken` it saw. `projects.removeCopy` refuses agents and any role below cto, so no `ade` command wraps it.
-- A project with a git origin shows the account's shared name and icon (`project.name` / `project.icon` under `repo:<origin>` in account settings, or `.ade/project-record.json` with sync off) on every machine.
+- A project with a git origin shows the account's shared name and icon (`project.name` / `project.icon` under `repo:<origin>` in account settings, or `project-record.json` in the project's folder in DAEX's home with sync off) on every machine.
 
 ```text
 projects.list   { } -> ProjectRecord[]   # each record also carries a host-resolved icon
@@ -187,7 +187,7 @@ projects.checkOpen { projectId | rootPath } -> { ok: true }   # or the project_f
 
 **Too-slow folders.** A project whose open froze the brain until the freeze guard killed it (a folder on a drive too slow for its database) gets a strike in `$ADE_HOME/runtime/project-open-strikes.json`; the guard's breadcrumb names the projects that were opening (`openingProjects`). Two strikes within 15 minutes and every open of that project fails at once with `project_folder_too_slow`. The refusal lasts 15 minutes and doubles on each new refusal (up to 24 hours); a successful open or `ade projects retry` resets it. `projects.checkOpen` (follows a moved id; the desktop sends the path) throws the same refusal for a client about to read the folder. Log events: `project.open_freeze_killed`, `project.open_blocked`, `brain.project_open_stalled`.
 
-**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `.ade/local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
+**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
 
 Adding a project creates `<rootPath>/.ade/` and runs no onboarding. The first project-scoped call builds its `AdeRuntime` through `ProjectScopeRegistry`.
 

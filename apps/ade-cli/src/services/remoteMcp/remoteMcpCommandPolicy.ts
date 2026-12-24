@@ -75,10 +75,10 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["help", true],
   ["doctor", true],
   ["search", true],
-  // `find` and `list` read the built-in settings lists; `get` reads one value.
-  ["settings", new Set(["find", "search", "where", "list", "ls", "get"])],
-  ["setting", new Set(["find", "search", "where", "list", "ls", "get"])],
-  ["config", new Set(["find", "search", "where", "list", "ls", "get"])],
+  // `find` and `list` read the built-in settings lists; `get` reads one value, `path` names the file.
+  ["settings", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
+  ["setting", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
+  ["config", new Set(["find", "search", "where", "list", "ls", "get", "path"])],
   ["auth", new Set(["status"])],
   // The lane's Metro servers; `preview` drives the simulator and `init` writes files.
   ["expo", new Set(["status"])],

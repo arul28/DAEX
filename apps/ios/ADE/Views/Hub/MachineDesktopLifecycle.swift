@@ -44,7 +44,7 @@ enum MachineDesktopStreamAction: Equatable {
   /// Start or resume the single stream subscription on the current route.
   case start
   /// App entered background: release control and unsubscribe stream, while
-  /// keeping the remote display running on the host.
+  /// keeping the remote display running on the host and the last picture here.
   case pauseForBackground
   /// Underlying socket dropped: release control and clean up local stream state
   /// without tearing down the player view tree or stopping the host display.
@@ -500,7 +500,7 @@ final class MachineDesktopPlayerController: ObservableObject {
       return service.connectionState == .connected ? .focused : .disconnected
     }
     if let fleet {
-      return fleet.isLive(target.host.key) ? .fleet : .disconnected
+      return fleet.hasLink(target.host.key) ? .fleet : .disconnected
     }
     return target.host.connected(service) ? .fleet : .disconnected
   }
@@ -522,7 +522,7 @@ final class MachineDesktopPlayerController: ObservableObject {
       endedCheckTask?.cancel()
       endedCheckTask = nil
       releaseControl()
-      session.stop(using: service)
+      session.pause(using: service)
     case .handleDisconnect:
       startTask?.cancel()
       startTask = nil

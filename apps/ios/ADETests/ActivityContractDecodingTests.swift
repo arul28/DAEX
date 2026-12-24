@@ -536,6 +536,7 @@ final class ActivityContractDecodingTests: XCTestCase {
                     pinned: nil,
                     archived: nil,
                     lastActivityAt: ts((p * 100) + (c * 7)),
+                    lifecycleUpdatedAt: ts((p * 100) + (c * 7)),
                     preview: "initial"
                 )
             }
@@ -562,25 +563,38 @@ final class ActivityContractDecodingTests: XCTestCase {
             )
         }
 
-        func bruteForceChatOrder(_ chats: [RemoteRosterChat]) -> [String] {
-            chats.enumerated()
-                .sorted { lhs, rhs in
-                    let lAt = lhs.element.lastActivityAt ?? ""
-                    let rAt = rhs.element.lastActivityAt ?? ""
-                    if lAt != rAt { return lAt > rAt }
-                    return lhs.offset < rhs.offset
+        /// Chat ids newest first. Working chats with no resting one between
+        /// them have no order: they come sorted by id.
+        func bruteForceOrder(
+            _ projects: [RemoteRosterProject],
+            by time: KeyPath<RemoteRosterChat, String?>
+        ) -> [String] {
+            let sorted = projects.flatMap(\.chats).enumerated().sorted { lhs, rhs in
+                let lAt = lhs.element[keyPath: time] ?? ""
+                let rAt = rhs.element[keyPath: time] ?? ""
+                if lAt != rAt { return lAt > rAt }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            var order: [String] = []
+            var working: [String] = []
+            for chat in sorted {
+                if chat.status == .running {
+                    working.append(chat.id)
+                } else {
+                    order += working.sorted()
+                    order.append(chat.id)
+                    working = []
                 }
-                .map(\.element.id)
-        }
-
-        func bruteForceActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
-            bruteForceChatOrder(projects.flatMap(\.chats))
+            }
+            return order + working.sorted()
         }
 
         var seq = 1
         var clockOffset = 2_000
         for step in 0..<1_000 {
             seq += 1
+            // As the host does, most steps move both times together.
+            let movesLifecycle = nextRand() % 4 != 0
             let pIndex = Int(nextRand() % UInt64(projectCount))
             let cIndex = Int(nextRand() % UInt64(chatsPerProject))
             let project = current[pIndex]
@@ -609,6 +623,7 @@ final class ActivityContractDecodingTests: XCTestCase {
                 let otherProject = current[Int(nextRand() % UInt64(projectCount))]
                 patchedChat.lastActivityAt = otherProject.chats[Int(nextRand() % UInt64(chatsPerProject))].lastActivityAt
             }
+            if movesLifecycle { patchedChat.lifecycleUpdatedAt = patchedChat.lastActivityAt }
 
             let deltaPayload = RemoteRosterDeltaPayload(
                 seq: seq,
@@ -640,7 +655,8 @@ final class ActivityContractDecodingTests: XCTestCase {
             func referenceStructuralProjection(_ chat: RemoteRosterChat) -> RemoteRosterChat {
                 var copy = chat
                 copy.preview = nil
-                if copy.lifecycleUpdatedAt != nil { copy.lastActivityAt = nil }
+                copy.lastActivityAt = nil
+                copy.lifecycleUpdatedAt = nil
                 return copy
             }
 
@@ -654,11 +670,13 @@ final class ActivityContractDecodingTests: XCTestCase {
                     for (ca, cb) in zip(a.chats, b.chats) {
                         if ca.id != cb.id || referenceStructuralProjection(ca) != referenceStructuralProjection(cb) { return false }
                     }
-                    if bruteForceChatOrder(a.chats) != bruteForceChatOrder(b.chats) { return false }
                 }
                 return true
             }()
-            let expectedLiveMetaOnly = structuralSame && (bruteForceActivityOrder(current) == bruteForceActivityOrder(next))
+            let expectedLiveMetaOnly = structuralSame
+                && [\RemoteRosterChat.lastActivityAt, \RemoteRosterChat.lifecycleUpdatedAt].allSatisfy {
+                    bruteForceOrder(current, by: $0) == bruteForceOrder(next, by: $0)
+                }
             XCTAssertEqual(
                 optimizedLiveMetaOnly,
                 expectedLiveMetaOnly,

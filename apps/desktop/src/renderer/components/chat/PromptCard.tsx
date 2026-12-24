@@ -7,15 +7,19 @@
  * (`ChatComposerShell`) the box itself becomes the card, so there is never a
  * box in a box; anywhere else it draws its own edge.
  *
- * A card people see all day (a command, a plan) passes no `art`.
+ * A card people see all day (a command, a plan) passes no `art`. One whose
+ * answers need the room (a question) puts who asks and the question on the sky
+ * itself (`banner`), so no picture stands beside them.
  */
-import type { CSSProperties, DragEvent, KeyboardEvent, MouseEvent, ReactNode, Ref } from "react";
+import { createContext, useContext, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { GearSix, Robot, X } from "@phosphor-icons/react";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
+import { contrastRatio, mixColors, parseColor, toHex, WCAG_AA_TEXT_CONTRAST } from "../../../shared/theme/color";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
 import { ProviderLogo } from "../shared/ProviderLogos";
+import { providerColor } from "../usage/providerColors";
 import { cn } from "../ui/cn";
 import { useChatPaneScope } from "./agentChatApi";
 import "./promptCard.css";
@@ -34,6 +38,52 @@ export function usePromptCardAsker(family: string | null): PromptCardAsker {
   return { name: "Your agent", face: <Robot size={15} weight="duotone" aria-hidden /> };
 }
 
+/**
+ * The running turn's Stop button. A card stands in for the prompt box and its
+ * row of buttons, so the card carries the one that still counts.
+ */
+const PromptCardStopContext = createContext<ReactNode>(null);
+export const PromptCardStopProvider = PromptCardStopContext.Provider;
+export function PromptCardStop() {
+  const stop = useContext(PromptCardStopContext);
+  return stop ? <span className="contents" data-prompt-card-stop="">{stop}</span> : null;
+}
+
+/** Stop and its menu are not the card's own: Enter there stops the turn, it never answers the card. */
+function fromStop(event: { target: EventTarget }): boolean {
+  return event.target instanceof Element && event.target.closest("[data-prompt-card-stop], [data-active-stop-menu]") != null;
+}
+
+const WHITE = { r: 255, g: 255, b: 255 };
+const BLACK = { r: 0, g: 0, b: 0 };
+const NEAR_BLACK = { r: 27, g: 21, b: 18 };
+
+/** A color with words that read on it: near-black, or white on the color a shade deeper when it needs that. */
+function filled(color: string): { fill: string; ink: string } {
+  let fill = parseColor(color)!;
+  if (contrastRatio(NEAR_BLACK, fill) >= WCAG_AA_TEXT_CONTRAST) return { fill: color, ink: toHex(NEAR_BLACK) };
+  while (contrastRatio(WHITE, fill) < WCAG_AA_TEXT_CONTRAST) fill = mixColors(fill, BLACK, 0.98);
+  return { fill: toHex(fill), ink: toHex(WHITE) };
+}
+
+/** The sky's clouds lighten it, so the color under them leaves white words more room than they need. */
+const SKY_CONTRAST = 6.4;
+
+/** Dresses a card in the asking agent's own color: its buttons, its keys and its sky. */
+export function agentCardColors(family: string): CSSProperties {
+  const dark = filled(providerColor(family, "dark"));
+  const light = filled(providerColor(family, "light"));
+  let sky = parseColor(providerColor(family, "light"))!;
+  while (contrastRatio(WHITE, sky) < SKY_CONTRAST) sky = mixColors(sky, BLACK, 0.98);
+  return {
+    "--agent-dark": dark.fill,
+    "--agent-dark-ink": dark.ink,
+    "--agent-light": light.fill,
+    "--agent-light-ink": light.ink,
+    "--agent-sky": toHex(sky),
+  } as CSSProperties;
+}
+
 /** A short fact beside who asks: a state, a limit, where it came from. A long name is cut, so the close button keeps its place. */
 export function PromptCardChip({ tone, title, testId, children }: { tone?: "warn" | "danger"; title?: string; testId?: string; children: ReactNode }) {
   return <span className="ade-pc-chip" data-tone={tone} title={title} data-testid={testId}>{typeof children === "string" ? <span className="ade-pc-chip-text">{children}</span> : children}</span>;
@@ -46,8 +96,11 @@ export function PromptCard({
   verb = "asks",
   question,
   art,
+  banner,
   sky = "30% 40%",
+  lead,
   chips,
+  buttons,
   onOpenSettings,
   settingsLabel = "Open settings",
   onClose,
@@ -73,9 +126,15 @@ export function PromptCard({
   question: ReactNode;
   /** The thing the card is about, in its window. Absent: no window. */
   art?: ReactNode;
+  /** The asker's face, large, on a sky that carries the question too. Instead of `art`. */
+  banner?: ReactNode;
   /** Which part of the sky the window shows, so two cards in a row differ. */
   sky?: string;
+  /** Right after who asks: what it asks through, the questions it has. */
+  lead?: ReactNode;
   chips?: ReactNode;
+  /** The card's own small buttons, before Settings and Close. */
+  buttons?: ReactNode;
   onOpenSettings?: () => void;
   settingsLabel?: string;
   onClose?: () => void;
@@ -92,6 +151,36 @@ export function PromptCard({
   onDrop?: (event: DragEvent) => void;
   children?: ReactNode;
 }) {
+  const skyStyle = { backgroundImage: `url("${publicAssetUrl("scenes/thumbs/twilight-sky.webp")}")`, backgroundPosition: sky };
+  const words = (
+    <>
+      <div className="ade-pc-who">
+        {asker ? (
+          <span className="ade-pc-asker">
+            {banner ? null : <span className="ade-pc-face" aria-hidden>{asker.face}</span>}
+            <span className="ade-pc-asker-name">{asker.name} {verb}</span>
+          </span>
+        ) : null}
+        {lead ? <span className="ade-pc-lead">{lead}</span> : null}
+        <span className="ade-pc-tools">
+          {chips}
+          <PromptCardStop />
+          {buttons}
+          {onOpenSettings ? (
+            <button type="button" className="ade-pc-icon" title={settingsLabel} aria-label={settingsLabel} data-testid={settingsTestId} onClick={onOpenSettings}>
+              <GearSix size={15} weight="bold" aria-hidden />
+            </button>
+          ) : null}
+          {onClose ? (
+            <button type="button" className="ade-pc-icon" disabled={closeDisabled} title={closeLabel} aria-label={closeLabel} data-testid={closeTestId} onClick={onClose}>
+              <X size={14} weight="bold" aria-hidden />
+            </button>
+          ) : null}
+        </span>
+      </div>
+      <h3 className="ade-pc-question">{question}</h3>
+    </>
+  );
   return (
     <div
       {...rootProps}
@@ -101,45 +190,23 @@ export function PromptCard({
       data-testid={testId}
       data-art={art ? "true" : undefined}
       className={cn("ade-pc", className)}
-      onKeyDown={onKeyDown}
-      onMouseDown={onMouseDown}
+      onKeyDown={onKeyDown && ((event) => { if (!fromStop(event)) onKeyDown(event); })}
+      onMouseDown={onMouseDown && ((event) => { if (!fromStop(event)) onMouseDown(event); })}
       onDragOver={onDragOver}
       onDrop={onDrop}
       tabIndex={-1}
     >
+      {banner ? (
+        <div className="ade-pc-banner">
+          <span className="ade-pc-banner-sky" style={skyStyle} aria-hidden />
+          <span className="ade-pc-banner-face" aria-hidden>{banner}</span>
+          <div className="ade-pc-banner-words">{words}</div>
+        </div>
+      ) : null}
       <div className="ade-pc-grid">
-        {art ? (
-          <span
-            className="ade-pc-window"
-            style={{ backgroundImage: `url("${publicAssetUrl("scenes/thumbs/twilight-sky.webp")}")`, backgroundPosition: sky }}
-            aria-hidden
-          >
-            {art}
-          </span>
-        ) : null}
+        {art ? <span className="ade-pc-window" style={skyStyle} aria-hidden>{art}</span> : null}
         <div className="ade-pc-body">
-          <div className="ade-pc-who">
-            {asker ? (
-              <span className="ade-pc-asker">
-                <span className="ade-pc-face" aria-hidden>{asker.face}</span>
-                <span className="ade-pc-asker-name">{asker.name} {verb}</span>
-              </span>
-            ) : null}
-            <span className="ade-pc-tools">
-              {chips}
-              {onOpenSettings ? (
-                <button type="button" className="ade-pc-icon" title={settingsLabel} aria-label={settingsLabel} data-testid={settingsTestId} onClick={onOpenSettings}>
-                  <GearSix size={15} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-              {onClose ? (
-                <button type="button" className="ade-pc-icon" disabled={closeDisabled} title={closeLabel} aria-label={closeLabel} data-testid={closeTestId} onClick={onClose}>
-                  <X size={14} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-            </span>
-          </div>
-          <h3 className="ade-pc-question">{question}</h3>
+          {banner ? null : words}
           {children}
         </div>
       </div>

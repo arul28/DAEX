@@ -671,6 +671,10 @@ final class AccountProjectStore: ObservableObject {
   @Published private var unfinishedRepositories: [String: UnfinishedRepository] = [:]
   /// Cache writes and deletes run in order, off the main thread.
   private nonisolated static let cacheQueue = DispatchQueue(label: "com.ade.ios.account-projects-cache", qos: .utility)
+  /// The list this launch opens with, by account (`preloadCache`).
+  private let launchRead = LaunchRead<
+    (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)
+  >()
   private let fileManager = FileManager.default
 
   /// The cache holds at least one read, so the Hub has a list to show.
@@ -734,6 +738,7 @@ final class AccountProjectStore: ObservableObject {
     pendingChanges = [:]
     hostedRequestIds = [:]
     unfinishedRepositories = [:]
+    launchRead.drop()
     if let ownerId { deleteCache(userId: ownerId) }
     userId = nil
     lastAttemptAt = nil
@@ -1174,7 +1179,17 @@ final class AccountProjectStore: ObservableObject {
       .appendingPathComponent("\(digest.prefix(16)).json")
   }
 
+  /// A launch reads the list ahead of `activate`, off the main thread. Shows
+  /// and changes nothing.
+  func preloadCache(userId: String) {
+    guard AccountConfig.directoryBaseURL != nil, let url = cacheURL(userId: userId) else { return }
+    launchRead.start(userId) {
+      (try? Data(contentsOf: url)).flatMap { AccountProjectStore.decodeCache($0, userId: userId) }
+    }
+  }
+
   private func readCache(userId: String) -> (state: AccountProjectListState, display: [String: AccountProjectDisplay], fetchedAt: Date?)? {
+    if let preloaded = launchRead.take(userId) { return preloaded }
     guard let url = cacheURL(userId: userId),
           let data = try? Data(contentsOf: url) else { return nil }
     guard let cached = Self.decodeCache(data, userId: userId) else {

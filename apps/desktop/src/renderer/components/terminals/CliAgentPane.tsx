@@ -15,7 +15,8 @@ import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { ChatSubagentsPanel } from "../chat/ChatSubagentsPanel";
 import { ChatComputerUsePanel } from "../chat/ChatComputerUsePanel";
 import { ChatActionsDrawerPanel } from "../chat/ChatActionsDrawerPanel";
-import { AskQuestionComposer } from "../chat/AskQuestionComposer";
+import { AskQuestionComposer, keepAnswersUntilSent } from "../chat/AskQuestionComposer";
+import type { AskQuestionDraftState } from "../chat/closingPendingInputs";
 import {
   ProjectSecretRequestComposer,
   projectSecretKeepAnswers,
@@ -80,11 +81,12 @@ type CliActionsState = {
   readProof: () => void;
   cards: PendingInputRequest[];
   respondingIds: ReadonlySet<string>;
+  /** Answers whether it reached the CLI. */
   answer: (
     request: PendingInputRequest,
     decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** A read or an action that failed, with a retry for a read. */
   problem: CliActionsProblem | null;
   clearProblem: () => void;
@@ -222,7 +224,7 @@ function CliActionsStateProvider({
     request: PendingInputRequest,
     decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
-  ) => {
+  ): Promise<boolean> => {
     const itemId = cardId(request);
     setRespondingIds((current) => new Set(current).add(itemId));
     setProblem((current) => (current?.key === "action" ? null : current));
@@ -234,12 +236,14 @@ function CliActionsStateProvider({
         ...(answers ? { answers } : {}),
       }, requireChatPin(pinRef.current));
       setCards((current) => current.filter((card) => cardId(card) !== itemId));
+      return true;
     } catch (answerError) {
       setProblem({
         key: "action",
         title: "That answer didn't reach the CLI.",
         message: plainErrorText(answerError, `${BRAND.NAME} couldn't reach the CLI.`),
       });
+      return false;
     } finally {
       setRespondingIds((current) => {
         const next = new Set(current);
@@ -486,7 +490,7 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
     </div>
   ) : null;
   if (!state || state.cards.length === 0) return <>{banner}{children}</>;
-  const { cards, provider, respondingIds, answer } = state;
+  const { cards, provider, respondingIds, answer, sessionId } = state;
   return (
     <>
     {banner}
@@ -494,7 +498,8 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
       <div className="mx-auto w-full max-w-[var(--chat-column,46rem)] space-y-2">
         {cards.map((request) => (
           <CliCard
-            key={cardId(request)}
+            key={`${sessionId}:${cardId(request)}`}
+            sessionId={sessionId}
             request={request}
             provider={provider}
             responding={respondingIds.has(cardId(request))}
@@ -508,11 +513,13 @@ export function CliPromptSlot({ children }: { children?: ReactNode }) {
 }
 
 function CliCard({
+  sessionId,
   request,
   provider,
   responding,
   onAnswer,
 }: {
+  sessionId: string;
   request: PendingInputRequest;
   provider: string | null;
   responding: boolean;
@@ -520,9 +527,10 @@ function CliCard({
     request: PendingInputRequest,
     decision: "accept" | "decline" | "cancel",
     answers?: Record<string, string | string[]>,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }) {
   const nativeCard = readNativeInputCard(request);
+  const [answerFailed, setAnswerFailed] = useState(false);
   const decline = () => { void onAnswer(request, "decline"); };
   if (nativeCard?.kind === "secret") {
     const card = nativeCard.card;
@@ -641,12 +649,20 @@ function CliCard({
       />
     );
   }
+  const sendAnswer = (decision: "accept" | "decline", answers?: Record<string, string | string[]>, picked?: AskQuestionDraftState) => {
+    setAnswerFailed(false);
+    const sent = onAnswer(request, decision, answers);
+    if (picked) keepAnswersUntilSent(sessionId, request, picked, sent);
+    void sent.then((arrived) => setAnswerFailed(!arrived));
+  };
   return (
     <AskQuestionComposer
+      chatId={sessionId}
       request={request}
       responding={responding}
-      onSubmit={(answers) => { void onAnswer(request, "accept", answers); }}
-      onDecline={decline}
+      answerFailed={answerFailed}
+      onSubmit={(answers, picked) => { sendAnswer("accept", answers, picked); }}
+      onDecline={() => { sendAnswer("decline"); }}
     />
   );
 }

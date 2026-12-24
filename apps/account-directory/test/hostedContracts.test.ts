@@ -1,12 +1,17 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
+import worker from "../src/index";
 import { ProjectChanges } from "../src/accountProjects/changes";
 import { handleAccountProjectRequest } from "../src/accountProjects/routes";
 import { meter } from "../src/artifacts/usage";
 import { gitProxy } from "../src/artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
-import type { HostedCreateResponse, GitTokenResponse } from "../src/artifacts/contract";
+import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
 import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
@@ -53,7 +58,7 @@ async function setup() {
   return { ...db, env, call, refs };
 }
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("isolates project credentials, freezes writes and keeps the original project and address through publication", async () => {
   const { call, env, exec, rows } = await setup();
@@ -87,25 +92,59 @@ it("isolates project credentials, freezes writes and keeps the original project 
   for (const url of ["data:image/svg+xml;base64," + btoa("<script/>"), iconDataUrl + "A".repeat(24 * 1024)]) {
     expect((await metadata({ ...detected, iconDataUrl: url })).status).toBe(400);
   }
-  const channel = new ProjectChanges();
+  // The two runtime pieces that Node does not have: a socket pair, and an answer with status 101.
+  const sockets = new Set<unknown>();
   let ready!: () => void;
-  const listening = new Promise<void>((resolve) => { ready = resolve; });
+  const listening = () => new Promise<void>((resolve) => { ready = resolve; });
+  vi.stubGlobal("WebSocketPair", function () {
+    const client = Object.assign(new EventTarget(), { accept: () => ready(), close: () => sockets.delete(server) });
+    const server = { send: (data: string) => client.dispatchEvent(new MessageEvent("message", { data })) };
+    return [client, server];
+  });
+  vi.stubGlobal("Response", class extends Response {
+    constructor(body?: BodyInit | null, init?: ResponseInit) {
+      super(body, init?.status === 101 ? {} : init);
+      Object.assign(this, { webSocket: init?.webSocket });
+    }
+  });
+  const channel = new ProjectChanges({
+    acceptWebSocket: (socket: unknown) => sockets.add(socket), getWebSockets: () => [...sockets],
+  } as unknown as DurableObjectState);
   Object.assign(env, { PROJECT_CHANGES: {
     idFromName: (owner: string) => owner,
     get: (owner: string) => ({
       fetch(url: string, init?: RequestInit) {
         expect(owner).toBe(user);
-        const answer = channel.fetch(new Request(url, init));
-        if (!init) ready();
-        return answer;
+        return channel.fetch(new Request(url, init));
       },
     }),
   } });
   const before = await (await call("projects?hosted=1")).json() as { cursor: number };
+  let open = listening();
   const wake = call("projects/changes?since=" + before.cursor);
-  await listening;
+  await open;
   expect(await (await metadata(detected)).json()).toMatchObject({ project: detected });
   expect(await (await wake).json()).toEqual({ cursor: before.cursor + 1 });
+  expect(sockets.size).toBe(0);
+  // A computer that leaves the account takes its folders along: the other clients hear of it at once.
+  exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,'old-key','Old',0,0)", user);
+  exec("insert into account_project_copies values(?,'old-key','checkout',?,'/old',1,0)", user, project.id);
+  const authorization = "Bearer " + await mintToken({ sub: user });
+  const web = (path: string, method = "GET") => worker.fetch(new Request("https://directory.test/account/" + path, {
+    method, headers: { authorization, origin: site },
+  }), env as unknown as Parameters<typeof worker.fetch>[1]);
+  open = listening();
+  const removal = web("projects/changes?since=" + (before.cursor + 1));
+  await open;
+  await web("machines/old-key", "DELETE");
+  expect(await (await removal).json()).toEqual({ cursor: before.cursor + 2 });
+  // A removal ends every sign-in from an earlier second: the one of `call` too, on a slow computer.
+  exec("delete from revoked_machines");
+  // Past the limit on open waits (Cloudflare's own is 32,768), the web app can read a 503: a 200 makes it ask again at once.
+  for (let i = 0; i < 32_768; i++) sockets.add({});
+  const refused = await web("projects/changes?since=" + (before.cursor + 2));
+  expect([refused.status, refused.headers.get("access-control-allow-origin")]).toEqual([503, site]);
+  sockets.clear();
   const cleared = await (await metadata({ iconSource: "none" })).json() as { cursor: number };
   expect(await (await metadata(detected)).json()).toMatchObject({
     cursor: cleared.cursor, project: { iconSource: "none", iconDataUrl: null },
@@ -219,6 +258,31 @@ it("retains failed and interrupted creation intents for physical cleanup without
   expect(remove.mock.calls.flat().sort()).toEqual([slug, unseeded, "old"].sort());
   expect(rows("select slug from daex_hosted_repos where state <> 'deleted'")).toEqual([{ slug: "new" }]);
   expect((await call("projects/hosted", input)).status).toBe(201);
+});
+
+it("gives a new project the one first commit that every computer makes, and Git takes it", async () => {
+  const { call, env } = await setup();
+  await writeCloudSetting(env, "free_github_gate", "open", null, Date.now());
+  const repo = mkdtempSync(join(tmpdir(), "daex-first-commit-"));
+  try {
+    const git = (args: string[], input?: Uint8Array) => execFileSync("git", args, { cwd: repo, input });
+    git(["init", "-q", "--bare"]);
+    const storage = "http://127.0.0.1:9/git/test/";
+    const listRefs = async () => ({ head: null, refs: git(["for-each-ref", "--format=%(refname) %(objectname)"]).toString().trim().split("\n").filter(Boolean)
+      .map((line) => ({ name: line.split(" ")[0]!, hash: line.split(" ")[1]! })) });
+    env.ARTIFACTS.get = (async (slug: string) => ({ remote: storage + slug + ".git", listRefs, createToken: async () => ({ plaintext: "storage" }) })) as unknown as typeof env.ARTIFACTS.get;
+    const network = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).startsWith(storage)) return network(input, init);
+      return new Response(new Uint8Array(git(["receive-pack", "--stateless-rpc", "."], new Uint8Array(await (init!.body as Blob).arrayBuffer()))));
+    });
+    expect((await call("projects/hosted", { name: "New", initialSeed: true })).status).toBe(201);
+    expect((await listRefs()).refs).toEqual([{ name: main, hash: FIRST_COMMIT.oid }]);
+    expect(git(["cat-file", "commit", "main"]).toString()).toBe(FIRST_COMMIT.text);
+    git(["fsck", "--strict"]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 it("closes the gate across midnight, meters only unverified spend and groups an IPv6 /64", async () => {

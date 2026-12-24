@@ -5,8 +5,8 @@ import type { AgentChatUsageLimitResume, OpenProjectBinding } from "../../../sha
 import { usageLimitChip } from "../../../shared/usageLimitResumePresentation";
 import { showToast } from "../app/toast/toastStore";
 import { StatusChip, type StatusChipAction } from "../ui/notice/StatusChip";
-import { useAgentChatApi } from "./agentChatApi";
-import { withChatPin } from "./chatMachinePin";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { noteTipMoment } from "../../onboarding/tipMoments";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { plainErrorText } from "../../lib/plainError";
@@ -33,6 +33,7 @@ export function UsageLimitChip({
   onAddBackup?: () => void;
 }) {
   const agentChatApi = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   const [busy, setBusy] = React.useState(false);
   const model = usageLimitChip(resume, nowMs);
@@ -87,7 +88,7 @@ export function UsageLimitChip({
       onClick: () => run(async () => {
         const send = agentChatApi.continueUsageLimitOnAlternate;
         if (typeof send !== "function") return `This ${BRAND.NAME} runtime can't switch accounts yet. Update the app and try again.`;
-        const result = await withChatPin(runtimePin, (chatPin) => send({ sessionId }, chatPin));
+        const result = await withChatPin(chatApiPin(runtimePin, bound), (chatPin) => send({ sessionId }, chatPin));
         return result.ok ? null : result.message;
       }),
     });
@@ -109,7 +110,7 @@ export function UsageLimitChip({
       disabled: busy,
       testId: "usage-limit-auto-resume-toggle",
       onClick: () => run(async () => {
-        await withChatPin(runtimePin, (chatPin) => agentChatApi.updateSession({ sessionId, autoContinueAtUsageLimit: enable }, chatPin));
+        await withChatPin(chatApiPin(runtimePin, bound), (chatPin) => agentChatApi.updateSession({ sessionId, autoContinueAtUsageLimit: enable }, chatPin));
         return null;
       }),
     });

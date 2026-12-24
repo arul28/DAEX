@@ -19,7 +19,8 @@ function cleanWatchError(error: unknown): string {
  * Captures frames from the active lane preview (Browser, App Control, iOS
  * Simulator, Android Emulator), deduplicates unchanged frames, pauses while
  * the document is hidden, caps at 5 minutes, and auto-stops after 3
- * consecutive capture failures or call teardown.
+ * consecutive capture failures or call teardown. The preview of the first
+ * frame is the one the person agreed to: a watch never goes on with another.
  */
 export function useLiveSurfaceWatch({
   connectionRef,
@@ -38,6 +39,8 @@ export function useLiveSurfaceWatch({
     timer: number | null;
     startedAt: number;
     lastFrameData: string | null;
+    /** The preview of the first frame; null until there is one. */
+    surface: unknown;
     consecutiveFailures: number;
     seq: number;
   }>({
@@ -45,6 +48,7 @@ export function useLiveSurfaceWatch({
     timer: null,
     startedAt: 0,
     lastFrameData: null,
+    surface: null,
     consecutiveFailures: 0,
     seq: 0,
   });
@@ -102,6 +106,7 @@ export function useLiveSurfaceWatch({
     watch.active = true;
     watch.startedAt = Date.now();
     watch.lastFrameData = null;
+    watch.surface = null;
     watch.consecutiveFailures = 0;
     setWatchingSurface(true);
     setLookingAtSurface(true);
@@ -140,12 +145,13 @@ export function useLiveSurfaceWatch({
           token: activeConn.token!,
           callId: firstTick ? `eye_${Date.now()}` : `eye_tick_${Date.now()}`,
           name: "look_at_surface",
-          arguments: firstTick ? { surface: "auto" } : { surface: "auto", liveWatchTick: true },
+          arguments: firstTick ? { surface: "auto" } : { surface: watch.surface, liveWatchTick: true },
         }, chatPin));
         if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
           return false;
         }
         if (res.videoFrame && activeConn.media?.kind === "daex") {
+          watch.surface ??= res.result.surface;
           const frameData = res.videoFrame.dataBase64;
           const isInitialDelivery = watch.lastFrameData === null;
           if (isInitialDelivery || frameData !== watch.lastFrameData) {

@@ -163,6 +163,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   UPSTREAM_GITHUB_CLIENT_ID?: string;
   /** Secret. */
   UPSTREAM_GITHUB_CLIENT_SECRET?: string;
+  /** The origin of the app's one callback URL at GitHub (`upstreamGithubAccount.ts`). Unset: the request's own. */
+  UPSTREAM_GITHUB_CALLBACK_ORIGIN?: string;
 };
 
 /** The deployed production Worker, where a missing secret or an email that can't be sent is a failure, not a setup. */
@@ -525,6 +527,10 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
+  /** Projects that ask to join DAEX Upstream from the website, all callers together: each asks GitHub, on the budget the page lives on. */
+  upstream_joins: 1_000,
+  /** The same from one account, in the app: a flood on the website never closes this way in. */
+  upstream_joins_own: 30,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
 } as const;
@@ -1031,6 +1037,11 @@ export function moveQueuedMessagesStatement(
   `).bind(toMachineKey, MOVED_TO_OWN_MACHINE_MESSAGE_ERROR, now, userId, fromMachineKey, chatId, ...onlyIfBinds);
 }
 
+/** A message still waiting on a computer that was deleted before it brought the chat back. */
+const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
+/** The same for one the computer had claimed: it may have reached the chat there (a chat a move brought, filed under its old address). */
+const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
+
 /** A message the old computer took before a move paused it: it may have reached the chat there, so it is never sent again. */
 export const MOVE_CUT_MESSAGE_ERROR = "The move to the new computer started while this message was being sent. Check the chat, and send it again if it isn't there.";
 
@@ -1441,6 +1452,14 @@ export function closedComputerStatements(
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
+    // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
+    // or not: it can be sent again now.
+    env.DB.prepare(`
+      update cloud_chat_messages set state = 'failed', error = case when state = 'queued' then ? else ? end, updated_at = ?
+      where user_id = ? and instance_id = ? and via_launch = 0 and state in ('queued', 'sending', 'waiting_for_sign_in') and exists (
+        select 1 from cloud_chat_copies c where c.user_id = cloud_chat_messages.user_id and c.machine_key = cloud_chat_messages.machine_key
+          and c.chat_id = cloud_chat_messages.chat_id and c.instance_id is not cloud_chat_messages.instance_id)
+    `).bind(COMPUTER_DELETED_MESSAGE_ERROR, COMPUTER_DELETED_CLAIMED_ERROR, now, computer.user_id, computer.instance_id),
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
@@ -1643,7 +1662,7 @@ function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, 
       end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
-    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner')
+    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner', 'bot')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
   `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
 }

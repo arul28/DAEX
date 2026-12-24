@@ -45,6 +45,12 @@ import {
   type CloudSessionCopy,
   type CloudUpstreamHome,
   type CloudUpstreamIssueDetail,
+  type CloudUpstreamGithub,
+  type CloudUpstreamGithubDisconnected,
+  type CloudUpstreamGithubSignIn,
+  type CloudUpstreamGithubStart,
+  type CloudUpstreamGithubStarted,
+  type CloudUpstreamJoinAnswer,
   type CloudUpstreamTask,
   CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
@@ -84,11 +90,12 @@ export type AdeCloudAccountCall =
    */
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null }
+  /** `messageId`: the id of the first message it starts for, when the person wrote one. */
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
-  /** Lists active launches on the account (`GET /cloud/launches`), so a reopened page resumes showing progress. */
-  | { call: "activeLaunches" }
+  /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
+  | { call: "activeLaunches"; botId: string }
   /** Cancels an in-flight launch (`DELETE /cloud/launches/:id`). */
   | { call: "cancelLaunch"; launchId: string }
   /** DAEX Upstream (`GET /cloud/upstream`): its projects, their open issues, and what this account started. */
@@ -96,6 +103,13 @@ export type AdeCloudAccountCall =
   | { call: "upstreamIssue"; repo: string; number: number }
   /** Takes an Upstream issue for a launch about to begin. The same launch again is the same task. */
   | { call: "upstreamStart"; repo: string; number: number; launchId: string }
+  /** Sends an open source project to DAEX Upstream. Its rules file is on GitHub first. */
+  | { call: "upstreamJoin"; repo: string }
+  /** Whose GitHub account opens the person's Upstream pull requests, and the sign-in that connects one. */
+  | { call: "upstreamGithub" }
+  | { call: "upstreamGithubConnect"; start: CloudUpstreamGithubStart }
+  | { call: "upstreamGithubSignIn"; id: string }
+  | { call: "upstreamGithubDisconnect" }
   /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
   | { call: "scoutTexts" }
   /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
@@ -132,6 +146,11 @@ export type AdeCloudAccountResults = {
   upstreamHome: CloudUpstreamHome | null;
   upstreamIssue: CloudUpstreamIssueDetail;
   upstreamStart: CloudUpstreamTask;
+  upstreamJoin: CloudUpstreamJoinAnswer;
+  upstreamGithub: CloudUpstreamGithub;
+  upstreamGithubConnect: CloudUpstreamGithubStarted;
+  upstreamGithubSignIn: CloudUpstreamGithubSignIn;
+  upstreamGithubDisconnect: CloudUpstreamGithubDisconnected;
   scoutTexts: CloudScoutTexts | null;
   setUpScoutTexts: CloudScoutTexts;
   turnOffScoutTexts: CloudScoutTexts | null;
@@ -251,6 +270,19 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const issue = upstreamIssueOf(call);
       return await api.upstreamIssue(issue.repo, issue.number);
     }
+    case "upstreamJoin":
+      return await api.upstreamJoin({ repo: required(call.repo, 200, "project") });
+    case "upstreamGithub":
+      return await api.upstreamGithub();
+    case "upstreamGithubConnect": {
+      const { client, returnTo, pickAccount } = record(call.start);
+      if (client !== "desktop" && client !== "web") throw new InvalidCall(`${BRAND.NAME} couldn't read this request.`);
+      return await api.upstreamGithubConnect({ client, ...(client === "web" ? { returnTo: required(returnTo, 2_000, "page") } : {}), pickAccount: pickAccount === true });
+    }
+    case "upstreamGithubSignIn":
+      return await api.upstreamGithubSignIn(id(call.id, "sign-in"));
+    case "upstreamGithubDisconnect":
+      return await api.upstreamGithubDisconnect();
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "signIns":
@@ -343,16 +375,19 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const launchId = id(call.launchId, "launch");
       const name = required(call.name, 60, "name");
       const projectOrigin = text(call.projectOrigin, ORIGIN_MAX);
+      const messageId = text(call.messageId, 64);
       return await api.startLaunch({
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
+        ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }
     case "botLaunchStatus":
       return await api.launchStatus(id(call.launchId, "launch"));
     case "activeLaunches":
-      return await api.activeLaunches();
+      if (!isBotId(call.botId)) throw new InvalidCall(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+      return await api.activeBotLaunches(call.botId);
     case "cancelLaunch":
       return await api.cancelLaunch(id(call.launchId, "launch"));
     case "scoutTexts":

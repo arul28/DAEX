@@ -37,6 +37,7 @@ import {
   CLOUD_LAUNCH_OUT_OF_CREDITS,
   CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT,
   CLOUD_LAUNCH_COMPUTER_KEPT,
+  CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
@@ -77,7 +78,8 @@ import {
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf, launchOriginOf };
 import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
-import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
+import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, type CloudSize } from "./plans";
+import { proofIds } from "./adProof";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
 import { noteComputerJoin, smallUsesNoHours } from "./sponsoredSmall";
@@ -268,6 +270,15 @@ export type LaunchRouteDeps = {
    * clone + dependency setup finished) to enqueue the async fork->scrub->snapshot build.
    */
   onSnapshotReadyToBuild?: (args: { userId: string; instanceId: string; repoOrigin: string; setupKey: string; now: number }) => Promise<void>;
+  /**
+   * Wakes an existing resting computer for a bot launch under the normal wake
+   * rules (credits, awake cap, idle delete, signed-out). Null on wake; else the
+   * refusal response.
+   */
+  wakeComputer?: (
+    computer: ComputerRow,
+    options?: { adProof?: { chatId: string; messageId: string }; origin?: "person" | "bot" },
+  ) => Promise<Response | null>;
 };
 
 const UUID = UUID_PATTERN;
@@ -292,6 +303,8 @@ const notFound = () => fail("not_found", NOT_FOUND, 404);
 const JOIN_REFUSED = "This computer can't join with that code.";
 /** What a launch that never signed its computer in shows once its join window closed. */
 const JOIN_NEVER_FINISHED = "The new computer couldn't sign in.";
+/** A launch whose computer is a cloud Mac. */
+const isMacLaunch = (row: Pick<LaunchRow, "request_json">): boolean => row.request_json?.includes('"os":"mac"') === true;
 /** What a Mac launch shows when DAEX failed to start on its Mac at every try (`bootFailed` in macProvider.ts). */
 const MAC_BOOT_NEVER_FINISHED = "DAEX didn't start on this Mac. Retry to start the lane on a new Mac.";
 
@@ -311,6 +324,7 @@ export async function failMacLaunchAtBootCap(env: CloudEnv, instanceId: string, 
 const MAX_REJOINS = 5;
 /** What a person's start shows when nothing was made for it (`failUnjoinedLaunches`); Retry starts it again under the same id. */
 const LAUNCH_MADE_NOTHING = "DAEX Cloud couldn't make this lane's computer. Try again.";
+const BOT_LAUNCH_MADE_NOTHING = `DAEX Cloud couldn't make this ${BRAND.BOT_NOUN}'s computer. Try again.`;
 /** The computer joined before its launch's create finished: it asks again in a moment. */
 const joinNotReady = () => fail("join_not_ready", "The computer is still being set up.", 409);
 /** The stages before which a cancel still deletes the computer: nothing of the agent ran yet. */
@@ -586,7 +600,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
     computerInUse,
     keptComputerId: row.state === "cancelled" && row.error === CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? row.instance_id : null,
-    ...(row.kind !== "machine" && row.kind !== "bot" && row.request_json?.includes('"os":"mac"') ? { os: "mac" as const } : {}),
+    ...(row.kind !== "machine" && row.kind !== "bot" && isMacLaunch(row) ? { os: "mac" as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -802,6 +816,7 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     computerInUse: record.computerInUse ?? false,
     keptComputerId: record.keptComputerId ?? null,
     ...(record.snapshot ? { snapshot: record.snapshot } : {}),
+    ...(record.bot ? { bot: record.bot } : {}),
     provider: record.request?.chat?.provider ?? null,
     modelId: record.request?.chat?.modelId ?? null,
   };
@@ -1026,7 +1041,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (body.kind === "machine") return await handleMachineStart(env, userId, body, deps);
-  if (body.kind === "bot") return await handleBotStart(env, userId, body, deps);
+  if (body.kind === "bot") return await handleBotStart(request, env, userId, body, deps);
   if (body.kind === "runner") return await handleRunnerStart(request, env, userId, body, deps);
   // One of the account's projects, named by id (the web, the phone): its current clone origin.
   const project = body.project && typeof body.project === "object" ? body.project as Record<string, unknown> : null;
@@ -1057,21 +1072,56 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
+  const retry = body.retry === true;
   let restarted = false;
-  if (body.retry === true) {
-    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+  if (retry) {
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now, deps.waitUntil);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  return await startServerLaunch(env, userId, parsed, deps, { restarted, request });
+  // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
+  const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+    // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
+    if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
+    throw error;
+  });
+  if (taken && !answer.ok) {
+    const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+    await endRefusedRetry(env, taken, refusal?.error?.message, deps.now);
+  }
+  return answer;
 }
 
-/** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
+/**
+ * A refused Retry leaves a failed launch, with this reason and the messages
+ * that wait in it. Of two Retries at once, a computer reserved for the launch
+ * wins: then nothing changes here, and the same when a later Retry took the
+ * launch since (`updated_at`: as this Retry found it, or `now`, which its start
+ * wrote when it claimed a draft). Once the launch ended here, no computer can be
+ * reserved for it (`reserveComputer`).
+ */
+async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string | undefined, now: number): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where launch_id = ? and updated_at in (?, ?) and state = 'making' and instance_id is null
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
+        and c.deleted_at is null and c.mac_delete_after_save_at is null)
+  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at, now).run();
+}
+
+/** One launch at a time works in a project's main folder. */
+const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
+
+/**
+ * Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them.
+ * `skipped`: the launch was stopped on the computer (an app's cancel asks it before this server), and its agent never ran.
+ */
 function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending");
+  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
 }
 
 /**
@@ -1086,7 +1136,8 @@ function agentStartedIn(row: LaunchRow): boolean {
  * it.
  *
  * The retry is claimed first, against the row this read saw: a join or a
- * report that landed since wins, and its computer is kept. The claim marks
+ * report that landed since wins, and its computer is kept, and so does a use
+ * noted since (it leaves `updated_at` alone). The claim marks
  * the launch `retrying` and keeps the old computer on it until the delete
  * finishes, so another start answers the launch instead of making or
  * adopting a computer, and the old computer's reports and joins are
@@ -1119,14 +1170,15 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   const claim = () => env.DB.prepare(`
     update cloud_launches set state = 'retrying', join_expires_at = null, join_used_at = null, join_rejoins = 0,
       join_user_code = null, approval_url = null, stages_json = null, error = null, session_id = null, sign_in_json = null, updated_at = ?, expires_at = ?
-    where launch_id = ? and user_id = ? and updated_at = ? and state = ?
-  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state).run();
+    where launch_id = ? and user_id = ? and updated_at = ? and state = ? and (? or computer_used_at is ?)
+  `).bind(deps.now, deps.now + CLOUD_LAUNCH_RECORD_TTL_MS, launchId, userId, row.updated_at, row.state, keep ? 1 : 0, row.computer_used_at ?? null).run();
   let claimed: Awaited<ReturnType<typeof claim>>;
   try {
     claimed = await claim();
   } catch (error) {
     // A send started the other launch between the read above and this claim (`cloud_launches_continue`).
-    if (row.continue_chat_id && error instanceof Error && /UNIQUE/i.test(error.message)) return continuing();
+    // Or another launch holds the project's main folder since this one failed (`cloud_launch_primary`).
+    if (error instanceof Error && /UNIQUE/i.test(error.message)) return row.continue_chat_id ? continuing() : primaryBusy();
     throw error;
   }
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
@@ -1181,10 +1233,11 @@ export async function startServerLaunch(
   parsed: ParsedLaunchRequest,
   deps: LaunchRouteDeps,
   /**
+   * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
    */
-  options: { restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1261,7 +1314,6 @@ export async function startServerLaunch(
 
   // The unique index protects an exact origin. A primary launch that started
   // before publication or a rename still holds this project's checkout.
-  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
   if (parsed.checkoutMode === "primary") {
     const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
     if (addresses.length > 1 && await env.DB.prepare(`
@@ -1361,6 +1413,8 @@ export async function startServerLaunch(
     [CLOUD_LANE_METADATA.laneId]: parsed.lane.id,
     [CLOUD_LANE_METADATA.laneName]: parsed.lane.name,
     [CLOUD_LANE_METADATA.projectOrigin]: parsed.project.origin,
+    // Known before the computer names it: a computer that outlives its launch (a cancel's keep) still says where its lane goes on.
+    ...(parsed.lane.existingBranch ? { [CLOUD_LANE_METADATA.branch]: parsed.lane.existingBranch } : {}),
     [CLOUD_LAUNCH_METADATA.launchId]: launchId,
     ...(parsed.madeBy?.kind === "automation" ? { ade_made_by_agent: "automation" } : {}),
     ...(parsed.madeBy?.kind === "agent" ? { ade_made_by_agent: parsed.madeBy.agent } : {}),
@@ -1507,7 +1561,7 @@ export async function startServerLaunch(
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
         ]);
-      } else {
+      } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),
@@ -1744,9 +1798,24 @@ function botProjectOriginOf(value: unknown): string | null | undefined {
  * answered as a finished launch of its own (its request id), so the app
  * follows the same record shape either way.
  */
-async function liveBotLaunchAnswer(env: CloudEnv, userId: string, botId: string, now: number): Promise<Response | null> {
+async function liveBotLaunchAnswer(
+  env: CloudEnv,
+  userId: string,
+  botId: string,
+  now: number,
+  deps: Pick<LaunchRouteDeps, "provider" | "wakeComputer">,
+  wakeOptions?: { adProof?: { chatId: string; messageId: string }; origin?: "person" | "bot" },
+): Promise<Response | null> {
   const computer = await liveBotComputer(env, userId, botId);
   if (computer) {
+    // A resting scout computer (e.g. moved off cloud and back before release) must wake so its brain can re-claim home.
+    if (isRestingStatus(computer.status)) {
+      if (!deps.provider || !deps.wakeComputer) {
+        return fail("unavailable", "DAEX Cloud can't wake computers right now. Try again soon.", 503);
+      }
+      const refused = await deps.wakeComputer(computer, wakeOptions);
+      if (refused) return refused;
+    }
     const made = await env.DB.prepare("select * from cloud_launches where user_id = ? and instance_id = ? and kind = 'bot' order by created_at desc limit 1")
       .bind(userId, computer.instance_id).first<LaunchRow>();
     if (made && made.expires_at > now && made.state !== "failed" && made.state !== "cancelled") return json(recordOf(made, now), 200);
@@ -1773,7 +1842,7 @@ async function liveBotLaunchAnswer(env: CloudEnv, userId: string, botId: string,
  * in their own single write, so two starts at once make one computer. The
  * computer counts toward the plan's computer limit like any other.
  */
-async function handleBotStart(env: CloudEnv, userId: string, body: Record<string, unknown>, deps: LaunchRouteDeps): Promise<Response> {
+async function handleBotStart(request: Request, env: CloudEnv, userId: string, body: Record<string, unknown>, deps: LaunchRouteDeps): Promise<Response> {
   const { now } = deps;
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return badRequest("A launch needs a launch id (a UUID).");
@@ -1792,6 +1861,10 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   const madeBy = body.madeBy && typeof body.madeBy === "object" ? body.madeBy as Record<string, unknown> : null;
   if (madeBy && madeBy.kind !== "person" && !(madeBy.kind === "bot" && isBotId(madeBy.botId))) return badRequest("That launch can't be used.");
   const madeByBot = madeBy?.kind === "bot" ? madeBy.botId as string : null;
+  const rawAdProof = !madeByBot && body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  const proof = rawAdProof ? proofIds(rawAdProof.chatId, rawAdProof.messageId) : null;
+  const adProof = proof ? { request, ...proof } : undefined;
+  const wakeOptions = { ...(proof ? { adProof: proof } : {}), origin: (madeByBot ? "bot" : "person") as "bot" | "person" };
 
   const existing = await readLaunch(env, launchId);
   if (existing && (existing.user_id !== userId || existing.kind !== "bot" || botLaunchFactsOf(existing)?.botId !== botId)) return badRequest("That launch id can't be used.");
@@ -1801,7 +1874,7 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   if (!minVersion) return botLaunchUnavailable();
   if (!existing) {
     // One computer per bot: its computer, or the launch making it, is the answer.
-    const live = await liveBotLaunchAnswer(env, userId, botId, now);
+    const live = await liveBotLaunchAnswer(env, userId, botId, now, deps, wakeOptions);
     if (live) return live;
     const refusal = await deps.refuseNewLaunch?.();
     if (refusal) return refusal;
@@ -1813,7 +1886,7 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   }
   let salt = existing?.join_salt ?? newJoinSalt();
   if (!existing) {
-    const facts = { launchId, kind: "bot", botId, projectOrigin, sizeId: size.tier, type: size.type, name, madeBy: madeByBot ? { kind: "bot", botId: madeByBot } : { kind: "person" } };
+    const facts = { launchId, kind: "bot", botId, projectOrigin, sizeId: size.tier, type: size.type, name, madeBy: madeByBot ? { kind: "bot", botId: madeByBot } : { kind: "person" }, ...(proof ? { adProof: proof } : {}) };
     const firstHash = await sha256Hex((await joinCodeOf(env, launchId, salt))!);
     // One write: claimed only while no other live launch is this bot's.
     const claimed = await env.DB.prepare(`
@@ -1827,7 +1900,7 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
     ).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
       const row = await readLaunch(env, launchId);
-      if (!row) return await liveBotLaunchAnswer(env, userId, botId, now) ?? fail("computer_busy", BOT_COMPUTER_BUSY_MESSAGE, 409);
+      if (!row) return await liveBotLaunchAnswer(env, userId, botId, now, deps, wakeOptions) ?? fail("computer_busy", BOT_COMPUTER_BUSY_MESSAGE, 409);
       // Another start of the same id got in first: answer it, or go on into its create's replay.
       if (row.user_id !== userId || row.kind !== "bot" || botLaunchFactsOf(row)?.botId !== botId) return badRequest("That launch id can't be used.");
       if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
@@ -1838,6 +1911,7 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   const joinHash = await sha256Hex(joinCode);
   const joinExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
   const outcome = await deps.createComputer(userId, deps.provider, {
+    ...(adProof ? { adProof } : {}),
     body: {
       name: computerNameOf(`${name} · ${BRAND.BOTS_NAME}`),
       type: size.type,
@@ -1900,7 +1974,7 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
       await env.DB.prepare("delete from cloud_launches where launch_id = ? and state = 'making' and instance_id is null").bind(launchId).run();
       // Another start's computer got the bot first (the reservation's own check): that one is the answer.
       const code = await outcome.response.clone().json().then((answer) => (answer as { error?: { code?: unknown } }).error?.code).catch(() => null);
-      if (code === CLOUD_BOT_HAS_COMPUTER_CODE) return await liveBotLaunchAnswer(env, userId, botId, now) ?? fail("computer_busy", BOT_COMPUTER_BUSY_MESSAGE, 409);
+      if (code === CLOUD_BOT_HAS_COMPUTER_CODE) return await liveBotLaunchAnswer(env, userId, botId, now, deps, wakeOptions) ?? fail("computer_busy", BOT_COMPUTER_BUSY_MESSAGE, 409);
     }
     return createAnswerOf(outcome);
   }
@@ -2434,9 +2508,12 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
+  // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
+  // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
+  const macUsedAt = isMacLaunch(row) ? now : null;
   const report = env.DB.prepare(`
     update cloud_launches set
-      state = coalesce(?, state), lane_id = coalesce(?, lane_id),
+      state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
       error = case when ? then ? else error end,
@@ -2448,7 +2525,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
   `).bind(
-    state, primaryId, stages ? JSON.stringify(stages) : null,
+    state, primaryId, macUsedAt, stages ? JSON.stringify(stages) : null,
     sessionId !== undefined ? 1 : 0, sessionId ?? null,
     error !== undefined ? 1 : 0, error ?? null,
     state,
@@ -2898,6 +2975,26 @@ async function noteKeptByOther(env: CloudEnv, row: LaunchRow, now: number): Prom
   row.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
 }
 
+/** A cancelled launch whose computer someone used: it stays, a plain computer of the account. */
+async function keepCancelledComputer(env: CloudEnv, row: LaunchRow, instanceId: string, now: number): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("update cloud_launches set error = ?, updated_at = ? where launch_id = ? and state = 'cancelled'")
+      .bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, now, row.launch_id),
+    // The launch's create can't take it back as its own (`replayRequest`).
+    env.DB.prepare("update cloud_computers set request_id = null where instance_id = ? and user_id = ? and request_id = ?")
+      .bind(instanceId, row.user_id, row.launch_id),
+  ]);
+  row.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
+  row.instance_id = instanceId;
+  // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
+  const stored = parseJsonColumn<(CloudServerLaunchRequest & { adProof?: { chatId?: string; messageId?: string } }) | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
+  const firstMessageId = stored?.chat
+    ? stored.chat.messageId ?? row.launch_id
+    : typeof stored?.adProof?.messageId === "string" ? stored.adProof.messageId : null;
+  if (firstMessageId) await releaseFirstProof(env as GravityEnv, row.user_id, instanceId, firstMessageId, now);
+  logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId, why: "cancel" });
+}
+
 /**
  * The person's cancel of the queued message that started a continue launch
  * (`chatMessages.ts`): the launch's own cancel, with its rules for the
@@ -2915,10 +3012,19 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
   // The launch is cancelled; its computer's delete waits on the provider, and the server keeps trying (`markDeleteOwed`).
   const deleteOwed = () => fail(CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, 503);
   // Sent only after the person saw that someone used the computer and chose to delete that work too.
-  const deleteUsedComputer = request != null && new URL(request.url).searchParams.get("deleteComputer") === "1";
+  // It names that computer; an older app names none.
+  const query = request ? new URL(request.url).searchParams : null;
+  const mayDeleteUsed = (instanceId: string): boolean =>
+    query?.get("deleteComputer") === "1" && (query.get(CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY) ?? instanceId) === instanceId;
   if (row.state === "cancelled") {
     // A delete that failed last time is tried again while the computer is still on the account; a kept one stays.
-    if (row.instance_id && row.error !== CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT && await ownedComputer(env, row.user_id, row.instance_id)) {
+    const computer = row.instance_id && row.error !== CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? await ownedComputer(env, row.user_id, row.instance_id) : null;
+    if (computer) {
+      // The first cancel may not have written its keep yet: the same rule holds here, unless the delete is decided and owed.
+      if (!mayDeleteUsed(computer.instance_id) && computer.mac_delete_after_save_at == null && await launchComputerInUse(env, row, deps.now)) {
+        await keepCancelledComputer(env, row, computer.instance_id, deps.now);
+        return json(recordOf(row, deps.now));
+      }
       if (!deps.provider) return cannotDelete();
       const deleted = await deleteLaunchComputer(env, deps.provider, row, deps.now, CANCEL_DELETE, { owe: true });
       if (deleted === "owed") return deleteOwed();
@@ -2926,11 +3032,10 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     }
     return json(recordOf(row, deps.now));
   }
-  const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  const agentStarted = stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending");
-  if (row.state === "done" || agentStarted) {
-    return fail("launch_started", "The lane already started. Delete its computer to stop it.", 409);
-  }
+  const alreadyStarted = () => fail("launch_started", row.kind === "bot"
+    ? `This ${BRAND.BOT_NOUN}'s computer already started. Delete it to stop it.`
+    : "The lane already started. Delete its computer to stop it.", 409);
+  if (row.state === "done" || agentStartedIn(row)) return alreadyStarted();
   // Closed first, so the computer's next write is refused and a create in
   // flight deletes what it made. The computer to delete is the one the row
   // holds after this write: a create that adopted one since the read above is
@@ -2940,7 +3045,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     update cloud_launches set state = 'cancelled', approval_url = null, sign_in_json = null, updated_at = ? where launch_id = ? and state not in ('done', 'cancelled')
       and not exists (
         select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
+        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
       )
     returning instance_id
   `).bind(deps.now, row.launch_id, AGENT_STAGE).first<{ instance_id: string | null }>();
@@ -2948,28 +3053,16 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
   if (!closed) {
     // Another cancel won (its delete is retried like any), or the launch finished meanwhile.
     if (latest.state === "cancelled") return await handleCancel(env, latest, deps, request);
-    return fail("launch_started", "The lane already started. Delete its computer to stop it.", 409);
+    return alreadyStarted();
   }
   let kept = false;
   if (closed.instance_id) {
     const target = { ...latest, instance_id: closed.instance_id };
     // Someone used the computer (a terminal, another chat): without the person's confirm, given after the
     // warning, the launch ends and the computer stays theirs, a plain computer, like a Retry's keep.
-    kept = !deleteUsedComputer && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
+    kept = !mayDeleteUsed(closed.instance_id) && await ownedComputer(env, row.user_id, closed.instance_id) != null && await launchComputerInUse(env, target, deps.now);
     if (kept) {
-      await env.DB.batch([
-        env.DB.prepare("update cloud_launches set error = ?, updated_at = ? where launch_id = ? and state = 'cancelled'")
-          .bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, deps.now, row.launch_id),
-        // The launch's create can't take it back as its own (`replayRequest`).
-        env.DB.prepare("update cloud_computers set request_id = null where instance_id = ? and user_id = ? and request_id = ?")
-          .bind(closed.instance_id, row.user_id, row.launch_id),
-      ]);
-      latest.error = CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT;
-      latest.instance_id = closed.instance_id;
-      // Pricing v3: as a Retry's keep, the chat that never started holds no ad price on it (`releaseFirstProof`).
-      const stored = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: row.launch_id, column: "request_json" });
-      if (stored?.chat) await releaseFirstProof(env as GravityEnv, row.user_id, closed.instance_id, stored.chat.messageId ?? row.launch_id, deps.now);
-      logCloud("cloud.launch_computer_kept", { launchId: row.launch_id, instanceId: closed.instance_id, why: "cancel" });
+      await keepCancelledComputer(env, latest, closed.instance_id, deps.now);
     } else {
       if (!deps.provider) return cannotDelete();
       const deleted = await deleteLaunchComputer(env, deps.provider, target, deps.now, CANCEL_DELETE, { owe: true });
@@ -3076,11 +3169,12 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
 /* ---- The account-token routes ---- */
 
 export async function routeLaunches(request: Request, path: string, env: CloudEnv, userId: string, routeDeps: LaunchRouteDeps): Promise<Response> {
+  const url = new URL(request.url);
   // Only a client that says it knows Zen's free model at the sign-in step gets it offered (`CLOUD_LAUNCH_ZEN_QUERY`).
-  const deps: LaunchRouteDeps = { ...routeDeps, zenFreeModel: new URL(request.url).searchParams.get(CLOUD_LAUNCH_ZEN_QUERY) === "1" };
+  const deps: LaunchRouteDeps = { ...routeDeps, zenFreeModel: url.searchParams.get(CLOUD_LAUNCH_ZEN_QUERY) === "1" };
   if (path === CLOUD_PATHS.launches) {
     if (request.method === "POST") return handleStart(request, env, userId, deps);
-    if (request.method === "GET" && new URL(request.url).searchParams.get("active") === "1") return handleActiveList(env, userId, deps);
+    if (request.method === "GET" && url.searchParams.get("active") === "1") return handleActiveList(env, userId, deps, url.searchParams.get("botId"));
     return notFound();
   }
   const route = launchRouteOf(path);
@@ -3162,9 +3256,37 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
 const ACTIVE_LIST_LIMIT = 50;
 /** A failed launch stays on the active list this long, so a person who closed the tab still sees why. */
 const ACTIVE_FAILED_MS = 24 * 60 * 60_000;
+/** A scout's failed launch stays discoverable via `?active=1&botId=` for one hour. */
+const BOT_ACTIVE_FAILED_MS = 60 * 60_000;
+const LIVE_BOT_STATES: ReadonlySet<string> = new Set(["making", "joining", "needs_approval", "joined", "waiting_for_sign_in", "running", "retrying"]);
 
-async function handleActiveList(env: CloudEnv, userId: string, deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel">): Promise<Response> {
+async function handleActiveList(
+  env: CloudEnv,
+  userId: string,
+  deps: Pick<LaunchRouteDeps, "now" | "signInExtras" | "zenFreeModel">,
+  botIdParam?: string | null,
+): Promise<Response> {
   const now = deps.now;
+  if (botIdParam != null) {
+    if (!isBotId(botIdParam)) return json({ launches: [] } satisfies CloudLaunchList);
+    const newest = await env.DB.prepare(`
+      select * from cloud_launches
+      where user_id = ? and kind = 'bot' and bot_id = ?
+      order by created_at desc limit 1
+    `).bind(userId, botIdParam).first<LaunchRow>();
+    if (!newest) return json({ launches: [] } satisfies CloudLaunchList);
+    const live = LIVE_BOT_STATES.has(newest.state) && newest.expires_at > now;
+    const recentFailure = newest.state === "failed" && newest.updated_at > now - BOT_ACTIVE_FAILED_MS;
+    if (!live && !recentFailure) return json({ launches: [] } satisfies CloudLaunchList);
+    if (live && newest.instance_id) {
+      const deleted = await env.DB.prepare("select 1 as gone from cloud_computers where instance_id = ? and deleted_at is not null limit 1")
+        .bind(newest.instance_id).first<{ gone: number }>();
+      if (deleted) return json({ launches: [] } satisfies CloudLaunchList);
+    }
+    const entries = [{ row: newest, answer: summaryOf(newest, now) }];
+    await withSignInFacts(env, entries, deps);
+    return json({ launches: entries.map((entry) => entry.answer) } satisfies CloudLaunchList);
+  }
   const rows = (await env.DB.prepare(`
     select * from cloud_launches
     where user_id = ? and state not in ('draft', 'done', 'cancelled') and (state <> 'failed' or updated_at > ?)
@@ -3637,6 +3759,8 @@ export async function failUnjoinedLaunches(
   // here) but never made it, so every later send would go to a computer
   // without the lane or its chat. Its computer goes, and the lane is kept
   // without one again, so the next send starts a new computer as before.
+  // Not after a stop on the computer (`skipped`): use after that was not
+  // always noted, so only a person's Retry or Cancel deletes that one.
   const continued = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
     where l.state = 'failed' and l.continue_chat_id is not null and l.lane_id is not null and l.computer_used_at is null and l.sign_in_used_at is null and c.deleted_at is null
@@ -3670,7 +3794,7 @@ export async function failUnjoinedLaunches(
   // of "making" for a week.
   const unmade = (await env.DB.prepare(`
     select * from cloud_launches l
-    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane', 'runner') and l.updated_at <= ?
+    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane', 'runner', 'bot') and l.updated_at <= ?
       and not exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.request_id = l.launch_id and c.deleted_at is null)
     limit ?
   `).bind(now - MADE_NOTHING_AFTER_MS, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];
@@ -3680,7 +3804,7 @@ export async function failUnjoinedLaunches(
       update cloud_launches set state = 'failed', error = ?, updated_at = ?
       where launch_id = ? and state = 'making' and instance_id is null and updated_at <= ?
         and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id and c.deleted_at is null)
-    `).bind(LAUNCH_MADE_NOTHING, now, row.launch_id, now - MADE_NOTHING_AFTER_MS).run();
+    `).bind(row.kind === "bot" ? BOT_LAUNCH_MADE_NOTHING : LAUNCH_MADE_NOTHING, now, row.launch_id, now - MADE_NOTHING_AFTER_MS).run();
     if ((failed.meta?.changes ?? 0) !== 1) continue;
     ended += 1;
     logCloud("cloud.launch_made_nothing", { userId: row.user_id, launchId: row.launch_id });
@@ -3699,7 +3823,7 @@ export async function failUnjoinedLaunches(
   // (`request_id` cleared; the link above matched it by `request_id`).
   const leftByCancel = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
-    where (l.state = 'cancelled' or (l.state = 'failed' and l.kind = 'runner')) and l.kind in ('chat', 'lane', 'runner') and l.join_used_at is null and coalesce(l.error, '') <> ?
+    where (l.state = 'cancelled' or (l.state = 'failed' and l.kind = 'runner')) and l.kind in ('chat', 'lane', 'runner', 'bot') and l.join_used_at is null and coalesce(l.error, '') <> ?
       and c.deleted_at is null and c.machine_key is null and c.mac_delete_after_save_at is null and c.request_id = l.launch_id
     limit ?
   `).bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];

@@ -286,7 +286,6 @@ export class MachineIsLocalError extends Error {
 
 export type AgentMachineBridgeOptions = {
   appVersion: string;
-  projectRoots: () => string[];
   logger?: MachineBridgeLogger | null;
   /**
    * Wakes a sleeping cloud machine (a cloud box) a call names. True when
@@ -376,7 +375,6 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     deviceName: () => `${BRAND.NAME} agents on ${os.hostname()}`,
     initializeParams: agentCallerInitializeParams,
     appVersion: options.appVersion,
-    projectRoots: options.projectRoots,
     who: "agents",
     requestNoun: "requests from other machines' agents",
     logPrefix: "agent_cross_machine",

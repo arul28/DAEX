@@ -136,7 +136,7 @@ let hubStatusBandMinimumWidth: CGFloat = 180
 
 // MARK: - Sharing action pill
 
-/// A Liquid Glass pill at the top of the Hub's list, only while lane sharing
+/// A Liquid Glass pill under the Hub's list, only while lane sharing
 /// needs this person: an invite to accept, or someone asking to join one of
 /// their lanes. Never for a request they sent themselves; nothing at all when
 /// quiet. "Harris invited you to Finance", "1 invite and 1 request",
@@ -182,7 +182,7 @@ struct HubSharingActionPill: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(summary(count: count)). Review in Settings › Sharing.")
         .accessibilityIdentifier("hub-sharing-action-pill")
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
     .animation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.82), value: count)

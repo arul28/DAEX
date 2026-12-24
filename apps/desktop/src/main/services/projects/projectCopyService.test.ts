@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { writeFirstCommit } from "../git/firstCommit";
 import { runGitOrThrow } from "../git/git";
 import { createProjectCopyService, type ReadAccountProjectsFn } from "./projectCopyService";
 
@@ -73,6 +75,65 @@ it("blocks an incomplete registered checkout with a matching origin but no commi
     expect(await service.command("projects.planCopy", {
       source: { explicitCloneUrl: input.url }, projectName: input.name, parentOverride: input.parentDir,
     })).toMatchObject({ placement: "blocked" });
+  } finally {
+    cleanup();
+  }
+});
+
+it("installs a copy of a project with no commit, and finds it again after a restart", async () => {
+  const url = "https://github.com/example/project.git";
+  const parentDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "copy-")));
+  const registered: { rootPath: string; gitOriginUrl: string }[] = [];
+  const clone = vi.fn(async (input: { parentDir: string }) => {
+    const empty = path.join(input.parentDir, "empty.git");
+    const rootPath = path.join(input.parentDir, "project");
+    await runGitOrThrow(["init", "--bare", "-b", "main", empty], { cwd: input.parentDir, timeoutMs: 10_000 });
+    await runGitOrThrow(["clone", empty, rootPath], { cwd: input.parentDir, timeoutMs: 10_000 });
+    await runGitOrThrow(["remote", "set-url", "origin", url], { cwd: rootPath, timeoutMs: 10_000 });
+    return { rootPath };
+  });
+  const start = () => createProjectCopyService({
+    registry: {
+      path: path.join(parentDir, "registry.json"),
+      list: () => registered,
+      add: (rootPath: string) => {
+        registered.splice(0, 1, { rootPath, gitOriginUrl: url });
+        return { projectId: "project", displayName: "project" };
+      },
+    },
+    user: () => null,
+    clone,
+  }).legacy({ url, parentDir, name: "project" });
+  try {
+    const rootPath = path.join(parentDir, "project");
+    expect(await start()).toMatchObject({ rootPath });
+    expect(await start()).toMatchObject({ rootPath });
+    // Another computer's work came in, and a lane here is on it. The main folder itself still has no commit.
+    await writeFirstCommit(rootPath);
+    for (const ref of ["refs/remotes/origin/main", "refs/heads/lane"]) await runGitOrThrow(["update-ref", ref, FIRST_COMMIT.oid], { cwd: rootPath, timeoutMs: 10_000 });
+    expect(await start()).toMatchObject({ rootPath });
+    expect(clone).toHaveBeenCalledTimes(1);
+  } finally {
+    fs.rmSync(parentDir, { recursive: true, force: true });
+  }
+});
+
+it("finds a copy whose origin an included file names, and makes no second one when Git can't read it", async () => {
+  const { service, input, target, cleanup } = copyFixture("https://github.com/example/project.git");
+  try {
+    const git = (...command: string[]) => runGitOrThrow(command, { cwd: target, timeoutMs: 10_000 });
+    fs.mkdirSync(target);
+    await git("init", "-b", "main");
+    await git("-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-m", "start");
+    await git("read-tree", "HEAD");
+    const origin = path.join(target, ".git", "origin.config");
+    fs.writeFileSync(origin, `[remote "origin"]\n\turl = ${input.url}\n`);
+    await git("config", "include.path", "origin.config");
+    await service.command("projects.setDefaultFolder", { dir: input.parentDir });
+    const plan = () => service.command("projects.planCopy", { source: { explicitCloneUrl: input.url }, projectName: input.name });
+    expect(await plan()).toMatchObject({ placement: "found", displayPath: target });
+    fs.appendFileSync(origin, "[broken\n");
+    expect(await plan()).toMatchObject({ placement: "blocked", displayPath: target });
   } finally {
     cleanup();
   }

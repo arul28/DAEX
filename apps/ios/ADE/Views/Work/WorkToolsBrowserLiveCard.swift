@@ -50,6 +50,9 @@ struct WorkToolsBrowserLiveCard: View {
   @ObservedObject var surface: LiveSurfaceModel
   /// An older computer's newest picture of the tab, or a fixture's.
   let still: UIImage?
+  let connected: Bool
+  /// The computer is really gone, not on its way back.
+  let offline: Bool
   let standIn: WorkToolsBrowserStandIn?
   let laneId: String
   let title: String?
@@ -97,8 +100,9 @@ struct WorkToolsBrowserLiveCard: View {
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
   @ObservedObject private var turns = LiveStageTurns.shared
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
   @State private var zoom = MacDesktopZoom.identity
@@ -108,7 +112,7 @@ struct WorkToolsBrowserLiveCard: View {
   @State private var editingAddress = false
 
   private var isFullScreen: Bool { host.presentation.isFullScreen }
-  private var turnKey: String { LiveStageTurns.key("browser", context: stageContext, layout: duo) }
+  private var turnKey: String { LiveStageTurns.key("browser", context: stageContext, isLandscape: windowIsLandscape) }
   private var turned: Bool { turns.isTurned(turnKey) }
 
   private var pictureAspect: CGFloat? {
@@ -199,11 +203,12 @@ struct WorkToolsBrowserLiveCard: View {
   private var picture: some View {
     if surface.showsLive {
       LiveSurfacePicture(surface: surface)
-        .liveSurfaceDims(!surface.isLive)
+        .liveSurfaceDims(!surface.isLive, note: !surface.isLive, offline: offline)
     } else if let still {
       Image(uiImage: still)
         .resizable()
         .adeReplayMasked()
+        .liveSurfaceDims(!connected, note: !connected, offline: offline)
     }
   }
 
@@ -544,6 +549,7 @@ struct WorkToolsBrowserSurfaceLifecycle: ViewModifier {
   let key: String
   let inControl: Bool
   let update: () -> Void
+  let dropHeldPage: () -> Void
   let onControlLost: (LiveSurfaceModel.ControlLoss) -> Void
 
   func body(content: Content) -> some View {
@@ -564,6 +570,7 @@ struct WorkToolsBrowserSurfaceLifecycle: ViewModifier {
       .onAppear { surface.onControlLost = onControlLost }
       // The closure holds the sheet, and with it the model.
       .onDisappear { surface.onControlLost = nil }
+      .dropsHeldPicture(using: SyncMenuSafePublisher.shared.service) { if active { dropHeldPage() } }
   }
 }
 

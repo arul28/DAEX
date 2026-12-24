@@ -261,7 +261,7 @@ export function ProjectSecretRequestComposer({
     onSave(value, delivery);
   }, [canSave, delivery, onSave, value]);
 
-  const { pin, sessionId } = useChatRuntimeScope();
+  const { homePin: pin, sessionId } = useChatRuntimeScope();
   // A saved secret answers the card on the chat's computer, by id: the value
   // is read and saved there, never here. On a sleeping DAEX Cloud computer,
   // route through the chat's send reach so the box wakes before delivery.

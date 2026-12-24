@@ -1,5 +1,6 @@
 import type { CloudAccountState, CloudComputerStatus, CloudComputerVerdicts, CloudDiskUsage, CloudDiskUsageKind, CloudPrice } from "../../../../shared/adeCloud";
 import { cloudHoursLeftMilli, formatCloudDate } from "../../../../shared/adeCloud";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "../../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudRateNumber, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import type { CloudUnitWords } from "../../../../shared/cloudUnitWords";
@@ -149,7 +150,8 @@ function linuxDiskGauge({ status, box, awake }: GaugeInput): TelemetryGauge {
     usedGb,
     limitGb,
     verdict: awake ? toneOfPressure(status?.verdicts?.disk) : null,
-    sub: (tone) => (tone === "crit" ? "Almost full" : usedGb != null && limitGb ? `${gbNumber(Math.max(0, limitGb - usedGb))} GB free` : "Used"),
+    // The account names the new size from the moment it was accepted: the disk has it only after this restart.
+    sub: (tone) => (cloudComputerRestartOf(box) === "size_change" ? "After this restart" : tone === "crit" ? "Almost full" : usedGb != null && limitGb ? `${gbNumber(Math.max(0, limitGb - usedGb))} GB free` : "Used"),
     segments,
     tick: null,
   });
@@ -304,13 +306,13 @@ export const countdownText = (ms: number): string => formatDurationMs(Math.max(1
  * power everywhere (`cloudLanePowerText`), "…" while it moves. Linux "Awake ·
  * Asleep · Waking…", a Mac "On · Starting… · Stopped".
  */
-export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; updating?: boolean; unavailable?: boolean; signedOut?: boolean; deleting?: boolean }): string {
+export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; restart?: CloudComputerRestart | null; unavailable?: boolean; signedOut?: boolean; deleting?: boolean }): string {
   if (input.deleting) return "Deleting…";
   if (input.unavailable && input.power === "trouble") return CLOUD_COMPUTER_UNAVAILABLE_LABEL;
-  if (input.signedOut && input.power !== "stopping" && !(input.updating && input.power === "waking")) return input.power === "waking" ? "Signing in…" : CLOUD_COMPUTER_SIGNED_OUT_LABEL;
+  if (input.signedOut && input.power !== "stopping" && !(input.restart && input.power === "waking")) return input.power === "waking" ? "Signing in…" : CLOUD_COMPUTER_SIGNED_OUT_LABEL;
   // A Mac's words need a phase; one the list hasn't read yet still reads as a Mac.
   const phase = input.os === "mac" ? input.macPhase ?? "stopped" : null;
-  const word = cloudLanePowerText(input.power, phase, input.updating);
+  const word = cloudLanePowerText(input.power, phase, input.restart);
   return input.power === "waking" || input.power === "stopping" ? `${word}…` : word;
 }
 
@@ -374,7 +376,8 @@ export function machineDiagnosticsText(input: {
   const update = box?.update ?? null;
   const lines = [
     `${BRAND.CLOUD_NAME} ${input.os === "mac" ? "Mac" : "Linux"} computer`,
-    `Lane: ${input.laneName}`,
+    // A scout's or a chat's own computer has no lane.
+    `${box && !box.lane ? "For" : "Lane"}: ${input.laneName}`,
     `Machine: ${input.identity}`,
     `State: ${input.stateWord}${input.uptime ? ` · ${input.uptime}` : ""}`,
     box?.region ? `Region: ${box.region}` : null,

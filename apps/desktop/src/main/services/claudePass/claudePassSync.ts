@@ -33,7 +33,6 @@
  * the adopted boot token.
  */
 
-import fs from "node:fs";
 import path from "node:path";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import type { ClaudePassStatusEntry } from "../../../shared/cloudSignIns";
@@ -52,6 +51,7 @@ import {
   type ClaudePassVaultStoreLike,
 } from "../adeCloud/claudePassStore";
 import { cloudSignInVaultKey } from "../../../shared/cloudSignIns";
+import { claudeCredentialsFileHasLogin } from "../ai/providerCredentialSources";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { setClaudePassLaunchState } from "./claudePassLaunch";
 import { claudePassUseOf, claudePassVerifiedEmail, flushClaudePassUse, keepClaudePassUse } from "./claudePassUse";
@@ -109,8 +109,8 @@ export type ClaudePassSyncDeps = {
   env?: NodeJS.ProcessEnv;
   /**
    * True when the base Claude home holds a login someone made on this
-   * computer. Default: a non-empty `.credentials.json` in it (a stat; the
-   * file is never read).
+   * computer. Default: `claudeCredentialsFileHasLogin` of its
+   * `.credentials.json`.
    */
   baseHomeHasLogin?: () => boolean;
   /** Asks Claude whether it still takes a token (claudePassTokenCheck.ts). */
@@ -189,14 +189,8 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
   let accountlessToken: string | null = env[TOKEN_ENV]?.trim() || null;
 
   const homeOf = (id: string): string => path.join(deps.adeDir, "provider-homes", "claude", id);
-  const baseHomeHasLogin = deps.baseHomeHasLogin ?? (() => {
-    try {
-      const stat = fs.statSync(path.join(claudeConfigHome({ env, homeDir: env.HOME }), ".credentials.json"));
-      return stat.isFile() && stat.size > 0;
-    } catch {
-      return false;
-    }
-  });
+  const baseHomeHasLogin = deps.baseHomeHasLogin ?? (() =>
+    claudeCredentialsFileHasLogin(path.join(claudeConfigHome({ env, homeDir: env.HOME }), ".credentials.json")));
 
   /** The boot token: found in a pass, adopted as the legacy pass, or removed by the person. */
   function takeEnvToken(passVault: ReturnType<typeof claudePassVaultFromStore>, accountUserId: string | null): ClaudePassReconcileResult["envToken"] {
@@ -506,13 +500,9 @@ export function createClaudePassSync(deps: ClaudePassSyncDeps) {
       onAdded: (id, key) => {
         logger?.info("claude_pass.applied", { key });
         // Someone signed in inside a pass folder: kept, and named in the status.
-        try {
-          if (fs.existsSync(path.join(homeOf(id), ".credentials.json"))) {
-            homeHasLogin.add(key);
-            logger?.warn("claude_pass.home_has_login", { key });
-          }
-        } catch {
-          // The status just doesn't say it.
+        if (claudeCredentialsFileHasLogin(path.join(homeOf(id), ".credentials.json"))) {
+          homeHasLogin.add(key);
+          logger?.warn("claude_pass.home_has_login", { key });
         }
       },
       onRemoved: (_id, key) => logger?.info("claude_pass.removed", { key }),

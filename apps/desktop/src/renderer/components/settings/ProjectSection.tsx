@@ -14,16 +14,6 @@ function basename(filePath: string): string {
   return parts[parts.length - 1] || filePath;
 }
 
-function relativeAdePath(absolutePath: string, adeDir: string): string {
-  if (absolutePath.startsWith(adeDir)) {
-    const suffix = absolutePath.slice(adeDir.length).replace(/^[/\\]/, "");
-    // The folder's own name: `.daex`, or `.ade` in a project that keeps it.
-    const folder = basename(adeDir) || ".daex";
-    return suffix ? `${folder}/${suffix}` : folder;
-  }
-  return basename(absolutePath);
-}
-
 function formatCleanupNotice(result: AdeCleanupResult, verb: string): string {
   if (!result.changed) return `${verb}: no changes needed.`;
   return `${verb}: ${result.actions.length} change${result.actions.length === 1 ? "" : "s"} applied.`;
@@ -145,10 +135,10 @@ export function ProjectSection() {
 
   const hint = knownFolderName ? (
     <>
-      Team settings and local runtime data live in a <code className="ade-modern-code">{knownFolderName}/</code> folder inside this repo.
+      Chats, lanes and other project data live in a <code className="ade-modern-code">{knownFolderName}/</code> folder inside this repo.
     </>
   ) : (
-    <>Team settings and local runtime data live in {BRAND.NAME}'s data folder inside this repo.</>
+    <>Chats, lanes and other project data live in {BRAND.NAME}'s data folder inside this repo.</>
   );
 
   if (!snapshot) {
@@ -227,9 +217,6 @@ export function ProjectSection() {
           <span className="ade-modern-stat-value">
             <span className="kit-stat kit-num" style={warnings.length > 0 ? { color: "var(--kit-warn)" } : undefined}>{warnings.length}</span>
           </span>
-          <span className="ade-modern-stat-sub">
-            Your overrides: <span className="kit-num">{relativeAdePath(snapshot.config.localPath, snapshot.adeDir)}</span>
-          </span>
         </div>
       </div>
 
@@ -285,14 +272,12 @@ export function ProjectSection() {
 
           <CollapsiblePanel
             title="Config files"
-            subtitle="Team defaults, overrides, and secrets"
+            subtitle="This project's settings on this computer"
             expanded={configOpen}
             onToggle={() => setConfigOpen((open) => !open)}
           >
             <dl className="ade-modern-facts">
-              <dt>Team defaults</dt>
-              <dd className="ade-modern-path">{snapshot.config.sharedPath}</dd>
-              <dt>Your overrides</dt>
+              <dt>Settings</dt>
               <dd className="ade-modern-path">{snapshot.config.localPath}</dd>
               <dt>Secrets</dt>
               <dd className="ade-modern-path">{snapshot.config.secretPath}</dd>

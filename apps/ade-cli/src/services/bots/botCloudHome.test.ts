@@ -89,7 +89,7 @@ describe("the DAEX Cloud computer a scout starts on", () => {
     const stop = startCloudBotHome({
       botId: BOT_ID,
       registry: { available: () => true, isDeleted: () => false, get: () => makeBot(home), write, onChange: () => () => {} } as never,
-      botsScope: { hostScout: hostScout as never },
+      botsScope: { hostScout: hostScout as never, expectMoveIn: () => undefined },
       cloudInstanceId: "inst-cloud-1",
       localDeviceId: () => "dev-cloud-1",
       localMachineKey: () => "mk-cloud-1",
@@ -118,5 +118,98 @@ describe("the DAEX Cloud computer a scout starts on", () => {
     expect((await h.ended()).skipped).toBeUndefined();
     expect(h.write).toHaveBeenCalledTimes(1);
     expect(h.adopt).toHaveBeenCalledTimes(1);
+  });
+
+  it("claims a gone cloud computer's home, waits for readiness on first boot, and re-claims after returning", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-boot-bot-"));
+    folders.push(stateDir);
+    let currentHome: BotHome = { kind: "cloud", instanceId: "inst-old", deviceId: "dev-old", machineKey: "mk-old", name: "DAEX Cloud", chosenAt: "2026-12-04T11:00:00.000Z" };
+    let onChange: (() => void) | null = null;
+    const write = vi.fn(async (writes: Array<{ value: BotHome }>) => {
+      if (writes[0]?.value) currentHome = writes[0].value;
+    });
+    const adopt = vi.fn(async () => ({ restored: true, fromName: "DAEX Cloud", savedAt: "2026-12-04T11:59:00.000Z" }));
+    const hostScout = vi.fn(async () => ({ set: { accountCopy: { adopt } } }));
+    let listState: "live" | "error" | "gone" = "live";
+    let releaseReady!: () => void;
+    const waitReady = vi.fn(() => new Promise<void>((resolve) => { releaseReady = resolve; }));
+
+    const stop = startCloudBotHome({
+      botId: BOT_ID,
+      registry: {
+        available: () => true,
+        isDeleted: () => false,
+        get: () => makeBot(currentHome),
+        write,
+        onChange: (cb: () => void) => { onChange = cb; return () => { onChange = null; }; },
+      } as never,
+      botsScope: { hostScout: hostScout as never, expectMoveIn: () => undefined },
+      cloudInstanceId: "inst-cloud-1",
+      localDeviceId: () => "dev-cloud-1",
+      localMachineKey: () => "mk-cloud-1",
+      stateDir,
+      cloudApi: async () => ({
+        listComputers: async () => {
+          if (listState === "error") throw new Error("network down");
+          return listState === "live" ? [{ id: "inst-old", status: "running" } as CloudInstance] : [];
+        },
+      }),
+      waitReady,
+      logger,
+    });
+
+    // Live other cloud computer: leaves it untouched and writes skipped marker.
+    const marker = path.join(stateDir, `cloud-home-${BOT_ID}.json`);
+    await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true));
+    expect((JSON.parse(fs.readFileSync(marker, "utf8")) as { skipped?: string }).skipped).toBe("moved_away");
+    expect(write).not.toHaveBeenCalled();
+
+    // Fresh boot with failed listComputers: must NOT claim or skip.
+    stop();
+    fs.rmSync(marker, { force: true });
+    listState = "error";
+    const stop2 = startCloudBotHome({
+      botId: BOT_ID,
+      registry: {
+        available: () => true,
+        isDeleted: () => false,
+        get: () => makeBot(currentHome),
+        write,
+        onChange: (cb: () => void) => { onChange = cb; return () => { onChange = null; }; },
+      } as never,
+      botsScope: { hostScout: hostScout as never, expectMoveIn: () => undefined },
+      cloudInstanceId: "inst-cloud-1",
+      localDeviceId: () => "dev-cloud-1",
+      localMachineKey: () => "mk-cloud-1",
+      stateDir,
+      cloudApi: async () => ({
+        listComputers: async () => {
+          if (listState === "error") throw new Error("network down");
+          return [];
+        },
+      }),
+      waitReady,
+      logger,
+    });
+    await vi.waitFor(() => expect(onChange).not.toBeNull());
+    expect(write).not.toHaveBeenCalled();
+    expect(fs.existsSync(marker)).toBe(false);
+
+    // Once the old computer is confirmed gone, first claim waits for waitReady before writing home.
+    listState = "gone";
+    onChange!();
+    await vi.waitFor(() => expect(waitReady).toHaveBeenCalledTimes(1));
+    expect(write).not.toHaveBeenCalled();
+    releaseReady();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(adopt).toHaveBeenCalledTimes(1));
+
+    // Scout later moves away and returns to pending cloud: re-claims immediately without waitReady and adopts with fromHome.
+    currentHome = { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, name: "DAEX Cloud", chosenAt: "2026-12-05T00:00:00.000Z" };
+    onChange!();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(adopt).toHaveBeenCalledTimes(2));
+    expect(waitReady).toHaveBeenCalledTimes(1);
+    stop2();
   });
 });

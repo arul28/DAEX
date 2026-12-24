@@ -294,7 +294,7 @@ describe("createAgentChatService", () => {
       ]);
       expect(request.questions[0]?.options?.[0]).toMatchObject({
         preview: "<div><strong>Inline only</strong><p>Compact stream, no bottom summary card.</p></div>",
-        previewFormat: "markdown",
+        previewFormat: "html",
       });
 
       await service.respondToInput({

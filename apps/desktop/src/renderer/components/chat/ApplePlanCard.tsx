@@ -46,8 +46,8 @@ import {
 } from "../../../shared/devicePicks";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { withChatPin } from "./chatMachinePin";
-import { useAgentChatApi } from "./agentChatApi";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { showToast } from "../app/toast/toastStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { moveMenuFocus } from "../ui/ContextMenu";
@@ -56,7 +56,7 @@ import { CardError, CardReceipt } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor, machinePlatform } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
-import { PromptCard, PromptCardChip, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { PromptCard, PromptCardChip, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
 import { AppTile, IphoneArt, SlipArt } from "./promptCardArt";
 import "./applePlanCard.css";
 
@@ -206,6 +206,7 @@ function RefreshPlan({ card, onDecline, responding }: {
 }) {
   const { pin, sessionId } = useChatRuntimeScope();
   const api = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [state, setState] = useState<"ready" | "asking" | "sent" | "failed">("ready");
   const refresh = async () => {
     if (!sessionId) return;
@@ -220,7 +221,7 @@ function RefreshPlan({ card, onDecline, responding }: {
       const text = "Please refresh " + optionsOf(card, " for this request") + ". Show me the choices before continuing.";
       // A steer joins a running turn and starts one in an idle chat. A send
       // into a running turn is refused, and that refusal read as a stop.
-      const steered = await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
+      const steered = await withChatPin(chatApiPin(pin, bound), (target) => api.steer({ sessionId, text, sentByUser: true }, target));
       // A full queue resolves without delivering: that is a failure to show.
       if (steered?.reason === "queue_full") throw new Error("queue_full");
       setState("sent");
@@ -245,6 +246,7 @@ function RefreshPlan({ card, onDecline, responding }: {
           {state === "sent" ? "Refresh requested" : state === "asking" ? "Requesting…" : "Refresh options"}
         </button>
       ) : <span>Ask your agent to check availability again.</span>}
+      <PromptCardStop />
       {state === "failed" && <span role="alert">Couldn’t request new options. Try again.</span>}
     </div>
   );
@@ -725,13 +727,14 @@ export function ApplePlanComposer({
 function RememberedChoice({ card, logo }: { card: ApplePlanCardMetadata; logo: ReactNode }) {
   const { pin, sessionId } = useChatRuntimeScope();
   const api = useAgentChatApi();
+  const bound = useChatPaneScope() != null;
   const [state, setState] = useState<"ready" | "asking" | "sent">("ready");
   const change = async () => {
     if (!sessionId) return;
     setState("asking");
     try {
       const text = "Show me " + optionsOf(card) + " again so I can change my pick.";
-      const steered = await withChatPin(pin, (target) => api.steer({ sessionId, text, sentByUser: true }, target));
+      const steered = await withChatPin(chatApiPin(pin, bound), (target) => api.steer({ sessionId, text, sentByUser: true }, target));
       if (steered?.reason === "queue_full") throw new Error("queue_full");
       setState("sent");
     } catch {

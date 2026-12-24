@@ -1,4 +1,4 @@
-import { BRAND } from "../../../shared/brand";
+import { UPSTREAM_PR_LINE } from "../../../shared/adeDeeplinkFooter";
 import { upstreamIssueKey } from "../../../shared/upstreamRoutes";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
@@ -13,7 +13,7 @@ Keep the change small and only about this issue. Follow the project's own rules 
 When it works, show me what you changed and how you checked it. Open the pull request after I say yes. If you can't push to the project, push the same branch to my fork of it: add the fork as a remote named "fork", and leave origin as it is. Put these two lines in its description:
 
 Fixes #${number}
-Made using ${BRAND.NAME} Upstream`;
+${UPSTREAM_PR_LINE}`;
 }
 
 /** The first messages a person changed, by issue: they are still there after a look at another issue. */

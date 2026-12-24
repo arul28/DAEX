@@ -74,6 +74,8 @@ vi.mock("electron", () => ({
     isPackaged: true,
     // registerIpc disposes the Mac Desktop Escape hotkey on will-quit.
     once: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
   },
   BrowserWindow: {
     fromWebContents: browserWindowFromWebContents,
@@ -1239,7 +1241,9 @@ describe("registerRuntimeBridge", () => {
         expect(vi.getTimerCount()).toBe(1);
 
         // The runtime connection dropped, so the subscription ends itself. That
-        // path used to leave the sweeper running over an empty registry.
+        // path used to leave the sweeper running over an empty registry. One
+        // that ends within 2 s also waits to tell its window (`runtimeEventSubscribeRetry.ts`).
+        vi.advanceTimersByTime(2_000);
         subscriptions[0].end();
 
         expect(subscriptions[0].cleanup).toHaveBeenCalledTimes(1);

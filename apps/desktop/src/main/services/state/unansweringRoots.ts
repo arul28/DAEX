@@ -17,15 +17,78 @@ import { BRAND } from "../../../shared/brand";
 
 let roots: string[] = [];
 
+/**
+ * What is slow while a root is listed: only this drive, or the whole computer
+ * (its own disk did not answer in time either). It picks the words a person
+ * reads, never whether a call fails.
+ */
+export type UnansweringCause = "drive" | "computer";
+let cause: UnansweringCause = "drive";
+const changeListeners = new Set<() => void>();
+
 /** macOS and Windows match paths without case, and Windows either separator. */
 function comparablePath(value: string): string {
   if (process.platform === "win32") return value.replace(/\\/g, "/").toLowerCase();
   return process.platform === "darwin" ? value.toLowerCase() : value;
 }
 
-/** Replaces the list; empty clears it. */
-export function setUnansweringRoots(next: readonly string[]): void {
+/** Replaces the list; empty clears it. The cause stays readable after a clear: a turn's card can follow it. */
+export function setUnansweringRoots(next: readonly string[], nextCause?: UnansweringCause): void {
   roots = next.map((root) => root.replace(/[\\/]+$/, ""));
+  if (nextCause) cause = nextCause;
+  for (const listener of [...changeListeners]) listener();
+}
+
+/** Hears every new list, in the order of registration and before any {@link whenStorageAnswers} promise goes on. */
+export function onUnansweringRootsChange(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+export function unansweringCause(): UnansweringCause {
+  return cause;
+}
+
+/** How long a caller waits for a drive that does not answer. */
+export const STORAGE_ANSWER_LIMIT_MS = 120_000;
+
+/**
+ * Tells the caller when `target` answers again: null when no listed folder
+ * holds it (nothing to await, no cost), else a promise that ends when the
+ * folder leaves the list, at the limit, or on the signal. It reads no file and
+ * never polls: the monitor's next verdict ends it. Waiters end in the order in
+ * which they came.
+ */
+export function whenStorageAnswers(
+  target: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<"answered" | "timeout" | "aborted"> | null {
+  if (unansweringRootOf(target) === null) return null;
+  const { signal } = options;
+  return new Promise((resolve) => {
+    const finish = (outcome: "answered" | "timeout" | "aborted"): void => {
+      clearTimeout(timer);
+      changeListeners.delete(onChange);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onChange = (): void => {
+      if (unansweringRootOf(target) === null) finish("answered");
+    };
+    const onAbort = (): void => finish("aborted");
+    const timer = setTimeout(() => finish("timeout"), Math.max(0, options.timeoutMs ?? STORAGE_ANSWER_LIMIT_MS));
+    timer.unref?.();
+    changeListeners.add(onChange);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
+}
+
+/** Whether any folder is listed: false on a normal day, before a caller builds a path to ask about. */
+export function hasUnansweringRoots(): boolean {
+  return roots.length > 0;
 }
 
 /** The listed folder that contains `target`, or null. Cheap when the list is empty. */
@@ -45,6 +108,8 @@ export function unansweringRootOf(target: string): string | null {
   return null;
 }
 
+const NOT_ANSWERING_MARK = "right now: it is not answering.";
+
 /**
  * The fast failure that stands in for a wait. Coded `storage_read_failed`,
  * ADE's "unreadable, not corrupt" verdict, so callers and devices show the
@@ -55,11 +120,18 @@ export class StorageNotAnsweringError extends Error {
   readonly code = "storage_read_failed";
   readonly path: string;
   constructor(target: string, root: string) {
-    super(`${BRAND.NAME} can't read ${root} on this computer right now: it is not answering. ${notAnsweringHint()}`);
+    super(`${BRAND.NAME} can't read ${root} on this computer ${NOT_ANSWERING_MARK} ${notAnsweringHint()}`);
     this.path = target;
     // The machine's drive, not a defect in ADE: never a Sentry issue.
     markExpected(this, "environment");
   }
+}
+
+/** Whether an error is this fast failure, or a text that repeats it (a provider keeps only the words). */
+export function isStorageNotAnsweringFailure(error: unknown): boolean {
+  if (error instanceof StorageNotAnsweringError) return true;
+  const text = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  return text.includes(NOT_ANSWERING_MARK) && text.includes(`${BRAND.NAME} can't read `);
 }
 
 /** What to check, in the words of the platform the folder is on. */

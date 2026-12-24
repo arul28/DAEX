@@ -110,11 +110,8 @@ struct RecentlyDeletedSections: View {
     let rows = visible
     if !rows.isEmpty {
       Section {
-        ForEach(rows) { entry in
-          if case .lane(let lane) = entry {
-            laneRow(lane)
-          }
-        }
+        // `visible` holds only lanes for this style.
+        ForEach(rows) { entry in entryCell(entry) }
       } header: {
         ADEFlatSectionHeader("Recently deleted", detail: "\(rows.count)")
       }
@@ -148,12 +145,7 @@ struct RecentlyDeletedSections: View {
     } else if !rows.isEmpty {
       ForEach(dayGroups(rows), id: \.label) { group in
         Section {
-          ForEach(group.rows) { entry in
-            switch entry {
-            case .lane(let lane): laneRow(lane)
-            case .chat(let chat): chatRow(chat)
-            }
-          }
+          ForEach(group.rows) { entry in entryCell(entry) }
         } header: {
           ADESettingsHeader(title: group.label, inList: true) {
             Text("\(group.rows.count)")
@@ -186,6 +178,16 @@ struct RecentlyDeletedSections: View {
 
   // MARK: Rows
 
+  private func entryCell(_ entry: DeletedEntry) -> some View {
+    ListCell {
+      switch entry {
+      case .lane(let lane): laneRow(lane)
+      case .chat(let chat): chatRow(chat)
+      }
+    }
+    .modifier(DeletedRowChrome(style: style))
+  }
+
   private func laneRow(_ entry: DeletedLaneEntry) -> some View {
     let disabled = store.isBusy || !canRunLiveActions
     return DeletedLaneRow(
@@ -207,7 +209,6 @@ struct RecentlyDeletedSections: View {
     } message: {
       Text(deletedLaneDropMessage(entry.lane))
     }
-    .modifier(DeletedRowChrome(style: style))
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
       Button(role: .destructive) {
         store.pendingDrop = entry
@@ -260,7 +261,6 @@ struct RecentlyDeletedSections: View {
     } message: {
       Text(deletedChatRemoveMessage(entry.chat))
     }
-    .modifier(DeletedRowChrome(style: style))
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
       Button(role: .destructive) {
         store.pendingRemove = entry
@@ -298,20 +298,22 @@ struct RecentlyDeletedSections: View {
 }
 
 /// Each style's row chrome: flat rows on the page (Lanes) or the settings
-/// panel's surface (Settings).
+/// panel's surface (Settings). One chain for both, not a `switch`: see
+/// `ListCell`.
 private struct DeletedRowChrome: ViewModifier {
   let style: EveryMachineListStyle
 
   func body(content: Content) -> some View {
-    switch style {
-    case .flat:
-      content
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .adeFlatRow(insets: EdgeInsets(top: 0, leading: 2, bottom: 0, trailing: 6))
-    case .settings:
-      content.adeSettingsListRow()
-    }
+    let flat = style == .flat
+    content
+      .padding(.horizontal, flat ? 14 : 0)
+      .padding(.vertical, flat ? 10 : 0)
+      .listRowBackground(flat ? Color.clear : ADEKit.surface)
+      .listRowInsets(flat
+        ? EdgeInsets(top: 0, leading: 2, bottom: 0, trailing: 6)
+        : EdgeInsets(top: 11, leading: ADEKit.inset, bottom: 11, trailing: ADEKit.inset))
+      .listRowSeparatorTint(flat ? ADEFlat.hairline : ADEKit.rule)
+      .listSectionSeparator(flat ? .hidden : .automatic)
   }
 }
 

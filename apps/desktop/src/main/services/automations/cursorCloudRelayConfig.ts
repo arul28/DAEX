@@ -2,7 +2,6 @@ import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/cr
 import { DEFAULT_GITHUB_RELAY_API_BASE_URL } from "../github/githubRelayConfig";
 import type { AdeDb } from "../state/kvDb";
 
-export const CURSOR_CLOUD_RELAY_API_BASE_REF = "automations.cursorCloudRelay.apiBaseUrl";
 export const CURSOR_CLOUD_RELAY_SECRET_REF = "automations.cursorCloudRelay.secretRef";
 export const CURSOR_CLOUD_RELAY_LAST_EVENT_AT_REF = "automations.cursorCloudRelay.lastEventAt";
 export const CURSOR_CLOUD_RELAY_LAST_ERROR_REF = "automations.cursorCloudRelay.lastError";
@@ -35,10 +34,10 @@ function readString(db: CursorCloudRelayKvStore, key: string): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-export function resolveCursorCloudRelayBaseUrl(db: CursorCloudRelayKvStore): string {
+/** From this computer's environment, else DAEX's own; the same for every project. */
+export function resolveCursorCloudRelayBaseUrl(): string {
   return (
-    readString(db, CURSOR_CLOUD_RELAY_API_BASE_REF)
-    || process.env[CURSOR_CLOUD_RELAY_API_BASE_ENV_KEY]?.trim()
+    process.env[CURSOR_CLOUD_RELAY_API_BASE_ENV_KEY]?.trim()
     || DEFAULT_CURSOR_CLOUD_RELAY_API_BASE_URL
   ).replace(/\/+$/, "");
 }
@@ -134,7 +133,7 @@ export function readCursorCloudWebhookBinding(args: {
   if (!secret || secret.length < 32) return null;
   return {
     url: cursorCloudWebhookUrl(
-      resolveCursorCloudRelayBaseUrl(args.db),
+      resolveCursorCloudRelayBaseUrl(),
       readCursorCloudWebhookSecretId(args.credentialStore),
     ),
     secret,

@@ -666,7 +666,6 @@ func workPreviewChatSessionView(
     queueAwareStopAvailable: true,
     transportHealth: .connected,
     composerDraftRestore: nil,
-    transitionNamespace: nil,
     actions: actions,
     actionsAvailabilityMask: actions.availabilityMask,
     resolvedSessionStatus: compactFirst ? "idle" : normalizedWorkChatSessionStatus(
@@ -879,7 +878,6 @@ func workPreviewThreadModel(
     cacheOrigin: .host,
     sessionDeleted: false,
     visibleTimelineCount: workTimelinePageSize,
-    prependedTimelineCount: 0,
     didResetHistory: false,
     isUrgent: true,
     resumePoint: nil,
@@ -1119,8 +1117,7 @@ private struct WorkReportBackMenuPreviewHost: View {
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1165,8 +1162,7 @@ private struct WorkPreviewSessionListScreen: View {
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
-            transitionNamespace: nil,
-            selectedSessionId: $selectedSessionId,
+            selectedSessionId: selectedSessionId,
             isSelecting: false,
             isChecked: false,
             onLongPressSelect: { _ in },
@@ -1247,8 +1243,7 @@ private struct WorkRootPreviewHarness: View {
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
-                  transitionNamespace: nil,
-                  selectedSessionId: $selectedSessionId,
+                  selectedSessionId: selectedSessionId,
                   isSelecting: false,
                   isChecked: false,
                   onLongPressSelect: { _ in },
@@ -1359,10 +1354,9 @@ private struct WorkStreamGroupsPreviewHost: View {
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
-      transitionNamespace: nil,
       compact: compact,
       showsLaneIdentity: showsLaneIdentity,
-      selectedSessionId: $selectedSessionId,
+      selectedSessionId: selectedSessionId,
       isSelecting: false,
       isChecked: false,
       onLongPressSelect: { _ in },
@@ -1401,31 +1395,30 @@ private struct WorkStreamGroupsPreviewHost: View {
           Section {
             if !collapsed(bucket) {
               ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                WorkStreamGroupItemCell(
-                  item: item,
-                  groupKey: bucket.canonicalKey,
-                  railColor: rail,
-                  isFirst: index == 0,
-                  isLast: index == items.count - 1,
-                  nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                  wide: false,
-                  rowInsets: rowInsets,
-                  onToggleMarker: toggleCollapsed
-                ) { session, layout in
-                  row(
-                    session,
-                    compact: layout.compact,
-                    showsLaneIdentity: layout.showsLane,
+                ListCell {
+                  WorkStreamGroupItemCell(
+                    item: item,
+                    groupKey: bucket.canonicalKey,
                     railColor: rail,
-                    isFirst: layout.isFirst,
-                    isLast: layout.isLast,
-                    showsDivider: layout.showsDivider,
-                    cluster: layout.cluster
-                  )
-                  .listRowInsets(rowInsets)
-                  .listRowBackground(Color.clear)
-                  .listRowSeparator(.hidden)
+                    isFirst: index == 0,
+                    isLast: index == items.count - 1,
+                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+                    wide: false,
+                    onToggleMarker: toggleCollapsed
+                  ) { session, layout in
+                    row(
+                      session,
+                      compact: layout.compact,
+                      showsLaneIdentity: layout.showsLane,
+                      railColor: rail,
+                      isFirst: layout.isFirst,
+                      isLast: layout.isLast,
+                      showsDivider: layout.showsDivider,
+                      cluster: layout.cluster
+                    )
+                  }
                 }
+                .workListCellTraits(insets: rowInsets)
               }
             }
           } header: {
@@ -2274,6 +2267,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botScreen = "bot-screen"
   case botScreenOffline = "bot-screen-offline"
   case botScreenFirst = "bot-screen-first"
+  /// A new cloud scout with two waiting messages: its computer starts, and
+  /// the start of both failed.
+  case botScreenStarting = "bot-screen-starting"
+  case botScreenStartFailed = "bot-screen-start-failed"
   case botScreenAsk = "bot-screen-ask"
   case botProfileComputer = "bot-profile-computer"
   case botProfileComputerResting = "bot-profile-computer-resting"
@@ -2792,7 +2789,7 @@ struct ADEPreviewScreenHost: View {
     case .hubComposer:
       HubComposerPreviewHost()
     case .personalNewChat:
-      NavigationStack { PersonalChatNewScreen() }
+      NavigationStack { PersonalChatNewScreen(draft: PersonalChatDraft()) }
     case .draftSchedule:
       WorkDraftSchedulePreviewHost()
     case .importSession:
@@ -2877,6 +2874,10 @@ struct ADEPreviewScreenHost: View {
       BotScreenPreviewScreen(variant: .ask)
     case .botScreenFirst:
       BotScreenPreviewScreen(variant: .firstMessage)
+    case .botScreenStarting:
+      BotScreenPreviewScreen(variant: .starting)
+    case .botScreenStartFailed:
+      BotScreenPreviewScreen(variant: .startFailed)
     case .botProfileComputer:
       BotScreenPreviewScreen(variant: .profileComputer)
     case .botProfileComputerResting:
@@ -3785,7 +3786,7 @@ struct WorkConnectivityBannerPreviewHost: View {
   @State private var seeded = false
 
   var body: some View {
-    WorkRootScreen(isTabActive: true)
+    WorkRootScreen()
       .environmentObject(drawer)
       .onAppear(perform: seed)
   }
@@ -3892,7 +3893,7 @@ struct WorkListPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }
@@ -5163,7 +5164,7 @@ struct WorkPhoneLaunchPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }

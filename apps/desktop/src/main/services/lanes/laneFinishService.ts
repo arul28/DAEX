@@ -8,6 +8,7 @@ import { BRAND } from "../../../shared/brand";
 import { codedError } from "../../../shared/codedError";
 import { containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "../git/gitHistorySafety";
 import { runGit, runGitMergeTree } from "../git/git";
+import { removeWorktreeCheckout } from "./laneFolderRemoval";
 import { isNonFastForward, isOnBranch } from "../git/branchSafety";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
 import { checkIgnoredCollisions, dirtyFilesFromStatus, tryFastForwardPrimary, updateLocalDefaultBranchRef } from "./primaryCheckoutSync";
@@ -157,10 +158,8 @@ async function detachedMergeTree(args: MergeArgs): Promise<OffWorktreeMergeCommi
     if (tree.exitCode !== 0) throw new Error("Could not write the merged tree.");
     return commitMergedTree(args, tree.stdout.trim());
   } finally {
-    const removed = await runGit(["worktree", "remove", "--force", dir], opts).catch(() => null);
-    if (removed?.exitCode !== 0) captureError(new Error("Temporary merge worktree removal failed"));
-    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {
-      captureError(new Error("Temporary merge directory cleanup failed"));
+    await removeWorktreeCheckout(dir, args.cwd).catch(() => {
+      captureError(new Error("Temporary merge worktree removal failed"));
     });
   }
 }

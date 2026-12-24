@@ -1,6 +1,10 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   isPathInside,
+  isReallyInside,
   pathComparisonKey,
   pathKey,
   pathsEqual,
@@ -89,6 +93,28 @@ describe("pathCompare", () => {
     it("applies the same segment rule on posix", () => {
       expect(isPathInside("/project-old/src", "/project", "linux")).toBe(false);
       expect(isPathInside("/project/src", "/project", "linux")).toBe(true);
+    });
+  });
+
+  describe("isReallyInside", () => {
+    it("follows a linked folder in either path, also for a file that is not there", () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-really-inside-"));
+      try {
+        const logs = path.join(root, "project", "logs");
+        fs.mkdirSync(logs, { recursive: true });
+        fs.mkdirSync(path.join(root, "other"));
+        // A junction on Windows: it needs no special rights.
+        const opened = path.join(root, "opened");
+        fs.symlinkSync(path.join(root, "project"), opened, "junction");
+        fs.symlinkSync(path.join(root, "other"), path.join(logs, "elsewhere"), "junction");
+
+        expect(isReallyInside(path.join(logs, "a.log"), path.join(opened, "logs"))).toBe(true);
+        expect(isReallyInside(path.join(opened, "logs", "a.log"), logs)).toBe(true);
+        expect(isReallyInside(path.join(logs, "elsewhere", "a.log"), logs)).toBe(false);
+        expect(isReallyInside(path.join(root, "project", "logs-old", "a.log"), logs)).toBe(false);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 

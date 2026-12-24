@@ -668,7 +668,8 @@ export async function waitForCloudAccountRow(
  * wait for its brain, sign it in with this computer's account, wait for its
  * row, name it, and turn its sleep on. A new box and a copy (a fork, which
  * comes up signed out by design) both end here. A box that never signed in is
- * deleted on any failure; one that did is kept.
+ * deleted on any failure; one that did is kept, and so is one from before
+ * (`keep`).
  */
 export async function bringCloudBoxIntoAde(
   deps: CloudMachineCreatorDeps,
@@ -680,6 +681,8 @@ export async function bringCloudBoxIntoAde(
     signal?: AbortSignal;
     progress: (stage: CloudCreateProgress["stage"], message: string, instanceId?: string, approvalUrl?: string) => void;
     directory: string;
+    /** A computer from before this request: it can hold work, so no failure deletes it. */
+    keep?: boolean;
   },
 ): Promise<CloudCreateMachineResult> {
   const { client, instance, name, requestId, signal, progress, directory } = args;
@@ -693,6 +696,7 @@ export async function bringCloudBoxIntoAde(
   // box cannot be signed in to this account, so a failure may delete it
   // outright; after it, only the box's own answer decides.
   let approvalSent = false;
+  let otherAccount = false;
   try {
     checkCancelled();
     progress("waiting_for_brain", `Starting ${BRAND.NAME} on the new machine…`, instance.id);
@@ -704,6 +708,7 @@ export async function bringCloudBoxIntoAde(
       progress("signing_in", "Signing the new machine in to your account…", instance.id);
       const started = await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, sleep, logger });
       checkCancelled();
+      const account = deps.getAccountUserId?.() ?? null;
       const userCode = started.userCode;
       if (!userCode) {
         logger.warn?.("cloud.sign_in_no_code", { instanceId: instance.id, exitCode: started.exitCode, reason: started.reason });
@@ -718,7 +723,16 @@ export async function bringCloudBoxIntoAde(
         restartSignIn: async () => (await startCloudBoxSignInWhenReady(client, instance.id, "login", { signal, fresh: true, sleep, logger })).userCode,
         directory,
         signal,
-        readSignedIn: async () => (await readAuth())?.signedIn === true,
+        readSignedIn: async () => {
+          const now = await readAuth();
+          if (now?.signedIn !== true) return false;
+          // The approval page can be open in a browser that uses another account.
+          if (account && typeof now.userId === "string" && now.userId !== account) {
+            otherAccount = true;
+            throw new Error(`${name} was approved with another ${BRAND.NAME} account. You can try again with this one.`);
+          }
+          return true;
+        },
         onApprovalSent: () => { approvalSent = true; },
         progress,
       });
@@ -728,10 +742,12 @@ export async function bringCloudBoxIntoAde(
   } catch (error) {
     logger.warn?.("cloud.machine_setup_failed", { instanceId: instance.id, error: errorText(error) });
     const reasonFor = () => (signal?.aborted ? new CloudCreateCancelled().message : errorText(error));
+    if (args.keep) throw new Error(`${reasonFor()} ${BRAND.NAME} kept "${name}". If it's signed out, use "Sign in again" on its row under Your computers.`);
     // A cancel or failure after approval may come after the box signed in: then
     // it is a real machine on the account, not waste, and is kept. Asked
     // without the create's signal, which a cancel has already aborted.
-    if (approvalSent) {
+    // One that joined another account is not: a new computer joins the account that made it.
+    if (approvalSent && !otherAccount) {
       const signedIn = await readCloudBoxSignedIn(client, instance.id, logger);
       if (signedIn === true) {
         deps.pendingCreates?.finish(requestId);

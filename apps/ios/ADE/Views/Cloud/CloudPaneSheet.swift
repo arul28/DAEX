@@ -36,9 +36,15 @@ private let cloudPaneLog = Logger(subsystem: "com.ade.ios", category: "cloud-pan
 /// Layouts: on a phone and the Duo's outer display, one page that pushes a
 /// computer. On the inner display held as a book, the page on the left and
 /// the computer on the right; held as a laptop, what you read on the top half
-/// and what you tap on the bottom half.
+/// and what you tap on the bottom half. A computer the person opened stays
+/// open through a fold or a turn, with what is pushed on its page.
 struct CloudPaneSheet: View {
   @StateObject private var store: CloudPaneStore
+  /// The computer the person opened, by id; its page is the same one pushed
+  /// over the dashboard and beside it.
+  @State private var path: [String] = []
+  /// Counts the computers picked over an open one; each gets a stack of its own.
+  @State private var picks = 0
   @Environment(\.dismiss) private var dismiss
   @Environment(\.duoLayout) private var duo
 
@@ -54,43 +60,84 @@ struct CloudPaneSheet: View {
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
-      switch duo.family(landscape: landscape) {
-      case .wide:
-        bookLayout(fold: fold, size: size)
-      case .tall where fold.isStacked:
-        laptopLayout(fold: fold)
-      default:
-        NavigationStack {
-          CloudDashboardScreen(store: store, onClose: { dismiss() }, pushes: true)
-        }
+      let family = duo.family(landscape: landscape)
+      let isLaptop = family == .tall && fold.isStacked
+      ZStack {
+        // Behind the laptop layout, not gone: held flat again, the phone shows
+        // the same page at the same place.
+        pages(beside: family == .wide, fold: fold, size: size)
+          .opacity(isLaptop ? 0 : 1)
+          .allowsHitTesting(!isLaptop)
+          .accessibilityHidden(isLaptop)
+        if isLaptop { laptopLayout(fold: fold) }
       }
     }
     .task { await store.load() }
     .cloudLaneActionsHost()
   }
 
-  private func bookLayout(fold: DuoFold, size: CGSize) -> some View {
+  /// The dashboard and the open computer: beside each other, or one pushed
+  /// over the other.
+  private func pages(beside: Bool, fold: DuoFold, size: CGSize) -> some View {
     let listWidth: CGFloat = {
       if case .sideBySide(let rect) = fold, rect.minX > 240 { return rect.minX }
       return min(380, size.width * 0.42)
     }()
     return HStack(spacing: 0) {
-      NavigationStack {
-        CloudDashboardScreen(store: store, onClose: { dismiss() }, pushes: false)
+      if beside {
+        NavigationStack {
+          CloudDashboardScreen(store: store, onClose: { dismiss() }, pushes: false, onOpenComputer: { openComputer($0, beside: true) })
+        }
+        .frame(width: listWidth)
+        DuoSeam(axis: .vertical, foldRect: fold.frame)
       }
-      .frame(width: listWidth)
-      DuoSeam(axis: .vertical, foldRect: fold.frame)
-      NavigationStack {
-        if let id = store.selectedId {
-          CloudMachineScreen(store: store, instanceId: id, pops: false)
-        } else if store.phase == .loading {
-          ADELoadingStateView(title: "Loading computer…")
-            .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
-        } else {
-          CloudPickPrompt()
+      NavigationStack(path: $path) {
+        Group {
+          if !beside {
+            CloudDashboardScreen(store: store, onClose: { dismiss() }, pushes: true, onOpenComputer: { openComputer($0, beside: false) })
+          } else if path.isEmpty {
+            firstComputer
+          } else {
+            // Under the open computer's page, never seen.
+            ADEColor.pageBackground.ignoresSafeArea()
+          }
+        }
+        .navigationDestination(for: String.self) { id in
+          CloudMachineScreen(store: store, instanceId: id, pops: !beside)
+            // Beside the dashboard there is nothing to go back to.
+            .navigationBarBackButtonHidden(beside)
         }
       }
+      .id(picks)
     }
+    // The open computer was deleted, or moved to a new one: the page beside the
+    // list follows the row that is selected now.
+    .onChange(of: store.selectedId) { _, id in
+      guard beside, !path.isEmpty, path.first != id else { return }
+      picks += 1
+      path = id.map { [$0] } ?? []
+    }
+  }
+
+  /// Beside the dashboard before the person opened a computer.
+  @ViewBuilder
+  private var firstComputer: some View {
+    if let id = store.selectedId {
+      CloudMachineScreen(store: store, instanceId: id, pops: false)
+    } else if store.phase == .loading {
+      ADELoadingStateView(title: "Loading computer…")
+        .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
+    } else {
+      CloudPickPrompt()
+    }
+  }
+
+  private func openComputer(_ id: String, beside: Bool) {
+    // A new stack shows the computer at once, without what was pushed on the
+    // last one's page.
+    if beside || !path.isEmpty { picks += 1 }
+    path = [id]
+    store.selectedId = id
   }
 
   private func laptopLayout(fold: DuoFold) -> some View {
@@ -138,7 +185,7 @@ struct CloudPaneSheet: View {
               CloudMachineControls(store: store, machine: machine)
             }
             ADEEyebrow("Lanes and computers")
-            CloudMachineChips(store: store)
+            CloudMachineChips(store: store) { openComputer($0, beside: false) }
           }
           .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
           .frame(maxWidth: .infinity)
@@ -243,8 +290,34 @@ final class CloudPaneStore: ObservableObject {
   /// Bumped by each sign-ins read and write: only the newest one's answer lands.
   private var signInsRequest = 0
 
+  /// The cards `AccountCloudStore` and the computer list don't hold, as they
+  /// were last read (`ScreenMemory`), so the page opens whole.
+  private struct Known {
+    var alwaysAllow: [CloudAgentAlwaysAllowRule]?
+    var signIns: ProviderLoginsPhoneStatus?
+  }
+
+  /// Whose answers they are; nil for a fixture, which keeps nothing.
+  private var memoryScope: String?
+
+  private func remember() {
+    guard let memoryScope, memoryScope == syncService.accountComputerScope else { return }
+    ScreenMemory.shared.store(
+      Known(alwaysAllow: alwaysAllow, signIns: signIns),
+      "cloud-pane",
+      scope: memoryScope
+    )
+  }
+
   init(syncService: SyncService) {
     self.syncService = syncService
+    let scope = syncService.accountComputerScope
+    memoryScope = scope
+    isDirect = Self.readsDirect(syncService)
+    if let known: Known = ScreenMemory.shared.value("cloud-pane", scope: scope) {
+      alwaysAllow = known.alwaysAllow
+      signIns = known.signIns
+    }
     // The last known state at once (the app's own account read and computer
     // list, both from the account server); `load` reads the page again.
     account = AccountCloudStore.shared.account
@@ -298,7 +371,13 @@ final class CloudPaneStore: ObservableObject {
   /// Why the direct read of the account's computers failed; nil once it worked.
   @Published private(set) var instancesError: String?
   /// The revision of the always-allow rules a direct write names (`ifRevision`).
+  /// Rules kept from the last visit or read through a computer have none
+  /// (`knowsAlwaysAllowRevision`); nil is also the server's, with nothing saved.
   private var alwaysAllowRevision: String?
+  private var knowsAlwaysAllowRevision = false
+  /// Counts the starts and ends of direct writes: a read that began before one
+  /// is older than what it changed.
+  private var alwaysAllowWrites = 0
 
   /// The person may remove always-allow rules: through a connected
   /// computer, or straight on the account with their own sign-in.
@@ -306,7 +385,8 @@ final class CloudPaneStore: ObservableObject {
 
   /// Whether this page reads the account server itself.
   static func readsDirect(_ sync: SyncService) -> Bool {
-    !sync.cloudSupported || sync.connectionState != .connected
+    // A link that dials again on a return to the app answers in a moment.
+    !sync.cloudSupported || sync.presentedConnectionState != .connected
   }
 
   func reload() async {
@@ -369,6 +449,7 @@ final class CloudPaneStore: ObservableObject {
       do { return .success(try await client.instances()) } catch { return .failure(error) }
     }()
     alwaysAllowError = nil
+    let alwaysAllowWritesBefore = alwaysAllowWrites
     async let alwaysAllowRead = client.alwaysAllowed()
     let (account, instancesResult) = await (accountRead, instancesRead)
     // One list never forgets a computer (`cloudInstancesAfterList`): one it
@@ -397,14 +478,13 @@ final class CloudPaneStore: ObservableObject {
       if selectedId == nil || machine(selectedId!) == nil { selectedId = machines.first?.instanceId }
     }
     if account == nil, instances == nil {
-      if machines.isEmpty { phase = .failed("\(Brand.cloudName) didn't answer. Check the connection, then try again.") }
+      if machines.isEmpty, self.account == nil { phase = .failed("\(Brand.cloudName) didn't answer. Check the connection, then try again.") }
     } else {
       phase = .loaded
     }
     do {
       let state = try await alwaysAllowRead
-      alwaysAllow = state.alwaysAllow
-      alwaysAllowRevision = state.revision
+      if alwaysAllowWritesBefore == alwaysAllowWrites { showAlwaysAllow(state) }
     } catch CloudServerClient.Failure.noAccess {
       // An older server has no such route.
       alwaysAllowError = "This \(Brand.cloudName) server can't show this list yet."
@@ -421,6 +501,8 @@ final class CloudPaneStore: ObservableObject {
     alwaysAllowError = nil
     do {
       alwaysAllow = try await syncService.cloudRead("limits", as: CloudAlwaysAllowed.self).alwaysAllow
+      knowsAlwaysAllowRevision = false
+      remember()
     } catch {
       alwaysAllowError = cloudPhoneWords(error.localizedDescription) ?? "\(Brand.name) couldn't read this list."
       cloudPaneLog.notice("cloud_pane read=always_allow failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
@@ -452,6 +534,7 @@ final class CloudPaneStore: ObservableObject {
       guard request == signInsRequest else { return }
       signIns = status
       signInsUnreadable = false
+      remember()
     } catch {
       guard request == signInsRequest else { return }
       signInsUnreadable = signIns == nil
@@ -890,6 +973,11 @@ final class CloudPaneStore: ObservableObject {
 
   /// Removes one saved always-allow rule from the account.
   func removeAlwaysAllow(id: String) async {
+    // The write sends the rules that stay: they must be the account's, not the
+    // last visit's.
+    if isDirect, !knowsAlwaysAllowRevision, let client = await syncService.cloudServerClient() {
+      try? await readAlwaysAllowRevisionIfNeeded(client)
+    }
     await saveAlwaysAllow((alwaysAllow ?? []).filter { $0.id != id })
   }
 
@@ -913,6 +1001,20 @@ final class CloudPaneStore: ObservableObject {
     await readAlwaysAllowThroughComputer()
   }
 
+  /// The account's own answer about its always-allow rules, and the revision
+  /// the next direct write names.
+  private func showAlwaysAllow(_ state: CloudAlwaysAllowed) {
+    alwaysAllow = state.alwaysAllow
+    alwaysAllowRevision = state.revision
+    knowsAlwaysAllowRevision = true
+    remember()
+  }
+
+  private func readAlwaysAllowRevisionIfNeeded(_ client: CloudServerClient) async throws {
+    guard !knowsAlwaysAllowRevision else { return }
+    showAlwaysAllow(try await client.alwaysAllowed())
+  }
+
   /// One write on the account. Another device's newer write wins: the page
   /// reads the list again and says so.
   private func saveAlwaysAllowDirect(_ rules: [CloudAgentAlwaysAllowRule]) async {
@@ -920,17 +1022,15 @@ final class CloudPaneStore: ObservableObject {
       actionError = "Sign in to \(Brand.name) again, then try again."
       return
     }
+    alwaysAllowWrites += 1
+    defer { alwaysAllowWrites += 1 }
     do {
-      let state = try await client.setAlwaysAllowed(rules, ifRevision: alwaysAllowRevision)
-      alwaysAllow = state.alwaysAllow
-      alwaysAllowRevision = state.revision
+      try await readAlwaysAllowRevisionIfNeeded(client)
+      showAlwaysAllow(try await client.setAlwaysAllowed(rules, ifRevision: alwaysAllowRevision))
       ADEHaptics.success()
     } catch CloudServerClient.Failure.refused(let code, _, _) where code == "limits_changed" {
       actionError = "This list changed on another device. Check it, then try again."
-      if let state = try? await client.alwaysAllowed() {
-        alwaysAllow = state.alwaysAllow
-        alwaysAllowRevision = state.revision
-      }
+      if let state = try? await client.alwaysAllowed() { showAlwaysAllow(state) }
     } catch {
       actionError = cloudServerFailureMessage(error)
       ADEHaptics.error()

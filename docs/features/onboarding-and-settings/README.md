@@ -5,7 +5,8 @@
   project lands on Work; AI runtimes, GitHub and Linear live in Settings. No
   setup dashboard blocks the project.
 - **Settings** is long-lived configuration, grouped by scope. Project
-  configuration saves to `.ade/local.yaml` through `projectConfigService`;
+  configuration saves to the account or to `local.yaml` in DAEX's home, through
+  `projectConfigService`;
   desktop-install preferences (automatic update installs) save in the Electron
   user-data `ade-state.json`.
 
@@ -17,8 +18,8 @@ guest. The CLI is `daex`; `ade` is a permanent alias (both are `bin` entries in
 
 Detail docs:
 
-- [configuration-schema.md](./configuration-schema.md): `.ade/local.yaml` and
-  the one-time legacy carry-over.
+- [configuration-schema.md](./configuration-schema.md): `local.yaml`, where it
+  is, and how older settings come over.
 - [first-run.md](./first-run.md): what a first launch does.
 - [desktop-auto-update.md](./desktop-auto-update.md): update tracks, staging,
   install and the post-update transaction.
@@ -379,10 +380,9 @@ Renderer components are under `renderer/components/`.
   (everything or one repository). A value holding a path, a port or a hardware
   fact is machine scope; everything else is account scope. `SettingScope` is
   the four combinations.
-- **No trust gate, no committed config.** `.ade/ade.yaml` is carried into
-  `local.yaml` once, and deleted unless the repository tracks it
-  ([configuration-schema.md](./configuration-schema.md#no-trust-gate)). Use
-  `getEffective`.
+- **No trust gate, no committed config.** No setting is read from the project
+  folder ([configuration-schema.md](./configuration-schema.md#where-the-file-is)).
+  Use `getEffective`.
 - **New `ai.*` fields need both `coerceAiConfig` and `mergeAiConfig`**
   (`projectConfigService.ts`), or they fail to load or to survive the merge.
   Array fields replace; the UI writes the whole list.
@@ -410,7 +410,7 @@ Renderer components are under `renderer/components/`.
 |---|---|---|---|
 | Machine | `~/.ade/` (`ADE_HOME` overrides; Alpha uses `~/.ade-alpha/`) | runtime (`daex serve`) | socket, `projects.json`, `provider-instances.json` and `provider-homes/`, encrypted `secrets/`, `bin/ade`, natives, logs, `keep-awake.json`, account settings and vault caches |
 | Desktop install | `<Electron userData>/ade-state.json` | desktop main | recent projects, update handoff state, automatic-install preferences, the quick prompt's switch and key |
-| Project (local) | `<project>/.ade/local.yaml` | `projectConfigService` | per-user, gitignored config |
+| Project (local) | `<DAEX home>/project-data/<key>/local.yaml` | `projectConfigService` | this computer's settings of one project, and what waits for a sign-in |
 | Project (data) | `<project>/.ade/` | various | lanes, attachments, databases, generated assets |
 | Renderer | localStorage | renderer | per-computer UI state: appearance, keybindings, terminal preferences, capture-gesture switch, suggestions |
 | Account | account settings store | account server | `account` and `account-repo` scoped settings, onboarding progress, secrets vault |
@@ -434,9 +434,10 @@ Renderer components are under `renderer/components/`.
 - **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
   real folders (a move that failed on Windows), the brain at start copies the
   other name's `projects.json` records this list lacks, whole, with their
-  database records, and touches no project folder
+  settings and database records, and touches no project folder
   (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
-  makes it once, so a project removed later stays removed.
+  makes it once, so a project removed later stays removed. A project whose
+  settings could not be copied waits there for the next start.
 - **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
   every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
   installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds
@@ -812,7 +813,7 @@ An agent changes a setting by name, from a DAEX chat, a terminal or DAEX MCP:
   `USER_SETTING_WRITES` (`adeActions/actionPolicy.ts`), and
   `ownerOnlyProjectConfigChange` for an agent `project_config.save` outside
   `AGENT_EDITABLE_PROJECT_CONFIG_KEYS`. An agent can still hand-edit
-  `.ade/local.yaml` (a known gap).
+  `local.yaml` (a known gap).
 - **Not here on purpose:** sign-ins, keys, plans and billing, DAEX MCP access,
   what agents may always start on DAEX Cloud, and what agents may do in the DAEX browser.
 - `shared/settingsAgentAccess.ts` says what each setting's chip shows.

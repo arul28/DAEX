@@ -167,9 +167,6 @@ struct CtoRoutineRow: View {
     .padding(.vertical, 10)
     .frame(minHeight: 56)
     .opacity(pending ? 1 : 0.6)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
     .contentShape(Rectangle())
     .adeContextMenu {
       if pending, canRunNow {
@@ -208,6 +205,9 @@ struct CtoRoutineRow: View {
             .transition(.scale.combined(with: .opacity))
         }
       }
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: running)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: failing)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: off)
       .accessibilityHidden(true)
   }
 

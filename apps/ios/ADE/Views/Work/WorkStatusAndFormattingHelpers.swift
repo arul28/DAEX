@@ -681,6 +681,8 @@ func providerAssetName(_ provider: String?) -> String? {
     return "ProviderDevin"
   case "antigravity":
     return "ProviderAntigravity"
+  case "google", "gemini":
+    return "ProviderGemini"
   default:
     return nil
   }
@@ -1299,40 +1301,9 @@ func sessionStatusLabel(for status: String) -> String {
   }
 }
 
-private let workDateFormatterFractional: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private final class WorkParsedDateCacheBox: NSObject {
-  let date: Date
-
-  init(_ date: Date) {
-    self.date = date
-  }
-}
-
-private let workParsedDateCache: NSCache<NSString, WorkParsedDateCacheBox> = {
-  let cache = NSCache<NSString, WorkParsedDateCacheBox>()
-  cache.countLimit = 2_048
-  return cache
-}()
-
+/// Computers send timestamps with and without fractional seconds.
 func workParsedDate(_ value: String?) -> Date? {
-  guard let value, !value.isEmpty else { return nil }
-  let cacheKey = value as NSString
-  if let cached = workParsedDateCache.object(forKey: cacheKey) {
-    return cached.date
-  }
-  // Sync hosts emit timestamps with fractional seconds (`...095Z`); the default
-  // ISO8601DateFormatter rejects those, leaving `relativeTimestamp` to fall back
-  // to the raw ISO string and leaking it into the UI.
-  guard let date = workDateFormatterFractional.date(from: value) ?? workDateFormatter.date(from: value) else {
-    return nil
-  }
-  workParsedDateCache.setObject(WorkParsedDateCacheBox(date), forKey: cacheKey)
-  return date
+  RemoteRosterTimestamp.parseDate(value)
 }
 
 func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {

@@ -115,16 +115,18 @@ describe("ADE Cloud half-made boxes", () => {
     { box: "times out answering", auth: { exitCode: 124, stdout: "" }, outcome: "unresolved", boxRemains: true, recordRemains: true },
     { box: "answers something unreadable", auth: { exitCode: 0, stdout: "starting…" }, outcome: "unresolved", boxRemains: true, recordRemains: true },
     { box: "answers signed out but its delete never lands", auth: { exitCode: 0, stdout: "{\"signedIn\":false}" }, deleteNeverLands: true, outcome: "unresolved", boxRemains: true, recordRemains: true },
-  ])("the startup sweep finds a lost create by its request id; a box that $box is $outcome", async ({ auth, deleteNeverLands, outcome, boxRemains, recordRemains }) => {
+    { box: "joined the account before and is signed out now", auth: { exitCode: 0, stdout: "{\"signedIn\":false}" }, metadata: { ade_machine_key: "key-1" }, outcome: "kept", boxRemains: true, recordRemains: false },
+    { box: "answers signed out days after its create", auth: { exitCode: 0, stdout: "{\"signedIn\":false}" }, daysOld: 3, outcome: "kept", boxRemains: true, recordRemains: false },
+  ])("the startup sweep finds a lost create by its request id; a box that $box is $outcome", async ({ auth, deleteNeverLands, metadata, daysOld, outcome, boxRemains, recordRemains }) => {
     const fake = fakeCloud([
-      { id: "box-ours", status: "running", metadata: { created_by: "ade", ade_request_id: "req-1" }, auth, deleteNeverLands },
+      { id: "box-ours", status: "running", metadata: { created_by: "ade", ade_request_id: "req-1", ...metadata }, auth, deleteNeverLands },
       // Someone else's box (another computer's create, or not ADE's at all).
       { id: "box-theirs", status: "running", metadata: { created_by: "ade", ade_request_id: "req-other" }, auth: { exitCode: 0, stdout: "{\"signedIn\":false}" } },
     ]);
     const file = memoryCredentialFile();
     const store = createCloudPendingCreateStore(() => file.store, quiet);
     // Recorded before the create went out; the quit lost the box's id.
-    store.begin("req-1", Date.now());
+    store.begin("req-1", Date.now() - (daysOld ?? 0) * 86_400_000);
     const client = createProvider({ fetch: fake.fetch });
 
     const result = await reconcileCloudPendingCreate(client, store.list()[0]!, {

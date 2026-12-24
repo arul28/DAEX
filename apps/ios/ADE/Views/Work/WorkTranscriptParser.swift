@@ -459,6 +459,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
       let stopSource = optionalString(eventDict["stopSource"])
       let stopReason = optionalString(eventDict["stopReason"])
       let subagentResumed = eventDict["resumed"] as? Bool
+      let subagentStandby = eventDict["standby"] as? Bool
+      let subagentChildMachineName = optionalString(eventDict["childMachineName"])
       let subagentReadOnly = eventDict["readOnly"] as? Bool
       // Host-attached HTTP status on a terminal SDK API error (429 = usage
       // limit). The only limit signal the transcript itself carries; never
@@ -1036,7 +1038,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             automaticRecoveryAttempted: eventDict["automaticRecoveryAttempted"] as? Bool ?? false,
             provider: optionalString(eventDict["provider"]),
             recoveryCount: max(0, optionalWorkInt(eventDict["recoveryCount"]) ?? 0),
-            providerNeutral: true
+            providerNeutral: true,
+            providerRetryCause: optionalString((eventDict["providerRetry"] as? [String: Any])?["cause"])
           )
         )
       case "turn_resumable":
@@ -1300,6 +1303,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         subagentSpawnDepth: subagentSpawnDepth,
         subagentResourceLinks: subagentResourceLinks,
         subagentResumed: subagentResumed,
+        subagentStandby: subagentStandby,
+        subagentChildMachineName: subagentChildMachineName,
         subagentReadOnly: subagentReadOnly,
         apiErrorStatus: apiErrorStatus,
         isLegacySubagentCompletedFrame: type == "subagent.completed",

@@ -15,6 +15,7 @@ import {
 import { createCredentialProvenanceStore } from "../../../shared/credentialProvenanceStore";
 import { isRecord, getErrorMessage, isEnoentError } from "../shared/utils";
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
+import { findProjectHome } from "../projects/projectHome";
 import {
   LINEAR_REFRESH_OWNER_RECHECK_MS,
   linearInvalidGrantLikelyStaleRotation,
@@ -398,6 +399,12 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     setCredentialProvenance(MACHINE_OAUTH_CLIENT_KEY, source);
   };
 
+  /** The oldest place of the token: the project's settings on this computer, never a file in the project. */
+  const legacySecretPath = (): string => {
+    const home = findProjectHome(path.dirname(args.adeDir));
+    return home ? path.join(home, "local.secret.yaml") : "";
+  };
+
   const migrateLegacyProjectCredentialsIfNeeded = (): void => {
     if (!credentialStore) return;
     // The migration ends in a write (the migrated-roots record), and a write
@@ -415,7 +422,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
         persistToken(legacyToken);
         unlinkIfExists(tokenPath);
       } else {
-        const legacyPath = path.join(args.adeDir, "local.secret.yaml");
+        const legacyPath = legacySecretPath();
         try {
           const raw = fs.readFileSync(legacyPath, "utf8");
           const token = extractLegacyToken(raw);
@@ -569,7 +576,7 @@ export function createLinearCredentialService(args: LinearCredentialServiceArgs)
     // of recording an import that never happened.
     if (isSecureStorageCheckPending()) return;
     legacyImportDone = true;
-    const legacyPath = path.join(args.adeDir, "local.secret.yaml");
+    const legacyPath = legacySecretPath();
     try {
       // If token already exists or import sentinel is present, skip
       fs.accessSync(tokenPath);

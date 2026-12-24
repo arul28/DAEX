@@ -25,6 +25,7 @@
 import path from "node:path";
 import {
   CLOUD_CHAT_MESSAGE_TTL_MS,
+  CLOUD_CHAT_NOT_RESTORED_ERROR,
   type CloudChatMessageAttachment,
   type CloudComputerQueuedMessage,
 } from "../../../../account-directory/src/cloud/contract";
@@ -39,10 +40,12 @@ import {
 import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../../desktop/src/shared/adeCloud/chatQueue";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
 import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
+import { chatRestoreSettled } from "./cloudChatRestore";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
 type Logger = {
@@ -54,7 +57,10 @@ type Logger = {
 const CHAT_PARALLEL = 4;
 /** A round that left messages runs again after these waits (then the next wake drains). */
 const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 2 * 60_000, 5 * 60_000] as const;
-const MESSAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+export type LocatedCloudChat =
+  | { projectId: string; rootPath: string; chatId?: string }
+  | { wait: true };
 
 export type CloudChatQueueDeps = {
   instanceId: string;
@@ -65,16 +71,25 @@ export type CloudChatQueueDeps = {
   /**
    * The project on this computer that holds the chat: the message's own
    * project id when this brain knows it, else the project whose chats include
-   * it. Null when no project here has the chat.
+   * it. May return a replacement `chatId` (e.g. a scout computer's single chat)
+   * or `{ wait: true }` when the chat is still booting and must retry later.
+   * Null when no project here has the chat.
    */
-  locateChat: (message: CloudComputerQueuedMessage) => Promise<{ projectId: string; rootPath: string } | null>;
+  locateChat: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
+  /**
+   * The chat is not on this computer, but its lane may be (the account sent the
+   * message here so the lane keeps one computer): restores the chat's saved
+   * copy into that lane, with its own id. Null when the lane is not here;
+   * `wait` while this computer's launch still makes it.
+   */
+  restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
   /** The chat's provider here; null when the chat is gone. */
   chatProvider: (projectId: string, sessionId: string) => Promise<string | null>;
   /** The chat's current model, for a message that names none: a free model needs no sign-in. */
   chatModelId?: (projectId: string, sessionId: string) => Promise<string | null>;
   /** Resolves when the chat has no running turn (an event wait, never a poll); false at the wait's limit. */
   waitForChatIdle: (projectId: string, sessionId: string) => Promise<boolean>;
-  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
+  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
   /**
    * Applies the model and the settings picked with a message to the chat
    * (its `updateSession`) before the message goes. Chats only: a CLI ignores
@@ -175,7 +190,7 @@ async function downloadAttachments(
   attachments: readonly CloudChatMessageAttachment[],
 ): Promise<QueuedFile[]> {
   if (!attachments.length) return [];
-  if (!MESSAGE_ID.test(messageId)) throw new Error("The message has an id this computer can't keep files under.");
+  if (!CLOUD_QUEUE_MESSAGE_ID_PATTERN.test(messageId)) throw new Error("The message has an id this computer can't keep files under.");
   return await saveCloudFiles(
     path.join(resolveProjectAdeDir(rootPath), "attachments", `chat-message-${messageId}`),
     attachments,
@@ -335,14 +350,32 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
       const report = async (messageId: string, claimId: string, report: Parameters<CloudApiClient["reportComputerMessage"]>[2]) => {
         await api.reportComputerMessage(instanceId, messageId, { ...report, claimId });
       };
-      let located: { projectId: string; rootPath: string } | null | undefined;
-      const locate = async () => {
-        if (located === undefined) located = await deps.locateChat(first).catch(() => null);
+      let located: LocatedCloudChat | null | undefined;
+      let notHere = "This chat is not on its computer any more. Send the message again.";
+      const locate = async (): Promise<LocatedCloudChat | null> => {
+        if (located === undefined) {
+          const find = async (): Promise<LocatedCloudChat | null> => {
+            // A chat being restored has its row before its history: not here until that ended.
+            await chatRestoreSettled(sessionId);
+            const here = await deps.locateChat(first);
+            if (here || !first.laneId || first.targetKind === "cli" || !deps.restoreChat) return here;
+            return await deps.restoreChat(first).catch((error: unknown) => {
+              notHere = CLOUD_CHAT_NOT_RESTORED_ERROR;
+              throw error;
+            });
+          };
+          located = await find().catch((error: unknown) => {
+            logger.warn("cloud.chat_queue_locate_failed", { ...logMeta, error: errorText(error) });
+            return null;
+          });
+        }
         return located;
       };
+      const targetSessionId = (where: { projectId: string; rootPath: string; chatId?: string }): string =>
+        where.chatId?.trim() || sessionId;
       let kind: "chat" | "cli" | "cli_ended" | undefined;
-      const kindOf = async (projectId: string) => {
-        kind ??= deps.sessionKind ? await deps.sessionKind(projectId, sessionId).catch(() => "chat" as const) : "chat";
+      const kindOf = async (projectId: string, chatId: string) => {
+        kind ??= deps.sessionKind ? await deps.sessionKind(projectId, chatId).catch(() => "chat" as const) : "chat";
         return kind;
       };
       return await deliverInOrder(list, {
@@ -356,15 +389,17 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         },
         beforeSend: async (message, claimId) => {
           const where = await locate();
-          if (!where) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
-          const sessionKind = await kindOf(where.projectId);
+          if (!where) return { kind: "failed", error: notHere };
+          if ("wait" in where) return { kind: "stop" };
+          const chatId = targetSessionId(where);
+          const sessionKind = await kindOf(where.projectId, chatId);
           if (sessionKind === "cli_ended") return { kind: "failed", error: CLI_ENDED_SENTENCE };
           // A running CLI is signed in already; its own prompt waits for the turn.
           if (sessionKind === "cli") return deps.typeIntoCli ? { kind: "go" } : { kind: "failed", error: `This computer's ${BRAND.NAME} can't type into a CLI. Update ${BRAND.NAME}, then send the message again.` };
-          const provider = message.provider ?? await deps.chatProvider(where.projectId, sessionId).catch(() => null);
+          const provider = message.provider ?? await deps.chatProvider(where.projectId, chatId).catch(() => null);
           if (!provider) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
           if (!deps.signIn) return { kind: "go" };
-          const modelId = message.modelId ?? await deps.chatModelId?.(where.projectId, sessionId).catch(() => null) ?? null;
+          const modelId = message.modelId ?? await deps.chatModelId?.(where.projectId, chatId).catch(() => null) ?? null;
           const waited = await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS + 10 * 60_000, () => waitForSignIn(deps.signIn!, provider, {
             show: async (signIn) => {
               try {
@@ -390,17 +425,19 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         },
         waitIdle: async () => {
           const where = await locate();
-          if (!where) return false;
+          if (!where || "wait" in where) return false;
+          const chatId = targetSessionId(where);
           // A CLI's queued text is held on the brain and typed at its next free prompt.
-          if ((await kindOf(where.projectId)) === "cli") return true;
-          return await deps.waitForChatIdle(where.projectId, sessionId);
+          if ((await kindOf(where.projectId, chatId)) === "cli") return true;
+          return await deps.waitForChatIdle(where.projectId, chatId);
         },
         send: async (message) => {
           const where = await locate();
-          if (!where) throw new Error("This chat is not on its computer any more.");
+          if (!where || "wait" in where) throw new Error("This chat is not on its computer any more.");
+          const chatId = targetSessionId(where);
           const attachments = await downloadAttachments(api, where.rootPath, message.messageId, message.attachments ?? []);
-          if ((await kindOf(where.projectId)) === "cli" && deps.typeIntoCli) {
-            const outcome = await deps.typeIntoCli(where.projectId, sessionId, {
+          if ((await kindOf(where.projectId, chatId)) === "cli" && deps.typeIntoCli) {
+            const outcome = await deps.typeIntoCli(where.projectId, chatId, {
               text: withAttachmentPaths(message.text, attachments),
               clientMessageId: message.clientSendId || message.messageId,
             });
@@ -415,16 +452,18 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           const { compactFirst } = await applyPickedChatSettings({
             apply: deps.applyChatSettings,
             projectId: where.projectId,
-            sessionId,
+            sessionId: chatId,
             settings: message.settings,
             modelId: message.modelId,
             logger,
             logEvent: "cloud.chat_queue_settings_failed",
             logMeta,
           });
-          await deps.sendChatMessage(where.projectId, sessionId, {
+          await deps.sendChatMessage(where.projectId, chatId, {
             text: message.text,
             clientSendId: message.clientSendId || message.messageId,
+            // When the account took it: the chat then shows when the person sent it, not when the computer woke.
+            clientSubmittedAtMs: message.createdAt,
             ...(attachments.length ? { attachments } : {}),
             ...(compactFirst !== undefined ? { compactFirst } : {}),
           });

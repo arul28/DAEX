@@ -17,6 +17,9 @@ struct CloudDashboardScreen: View {
   var onClose: (() -> Void)?
   /// True on a phone: a row pushes the computer. False in the book layout: a row selects it.
   var pushes: Bool
+  /// Opens a row's computer in the sheet's own stack. Nil where the page is
+  /// itself pushed (Settings): a row there is a plain link.
+  var onOpenComputer: ((String) -> Void)?
   /// "You're on Plus", once per account, plan and period (`CloudPlanSeenStore`).
   @State private var moment: CloudPlanMoment?
   /// The account server's own read wins for a tester's provider pick: a save lands there first.
@@ -43,7 +46,7 @@ struct CloudDashboardScreen: View {
     ForEach(store.shownMoves) { move in
       CloudMoveCard(store: store, move: move)
     }
-    CloudLanesCard(store: store, pushes: pushes)
+    CloudLanesCard(store: store, pushes: pushes, onOpenComputer: onOpenComputer)
     CloudSavedLaneWorkCard(store: store)
     if let account = store.account, account.catalog != nil {
       CloudSizesCard(account: account, tiers: store.tiers)
@@ -702,6 +705,7 @@ struct CloudIdleHeldCard: View {
 struct CloudLanesCard: View {
   @ObservedObject var store: CloudPaneStore
   var pushes: Bool
+  var onOpenComputer: ((String) -> Void)?
   /// The lanes ADE kept without a computer, every project's: they list under the computers.
   @ObservedObject private var cloudStore = AccountCloudStore.shared
 
@@ -776,19 +780,18 @@ struct CloudLanesCard: View {
       now: store.now,
       busy: store.busy.contains(machine.instanceId)
     )
-    if pushes {
-      // A link that carries its page, not a value: Settings' stack keeps a
-      // `[String]` path, which can't hold a machine, so a value link there
-      // did nothing.
-      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
-        .buttonStyle(ADEKitRowButtonStyle())
-    } else {
+    if let onOpenComputer {
       Button {
-        ADEHaptics.light()
-        store.selectedId = machine.instanceId
+        if !pushes { ADEHaptics.light() }
+        onOpenComputer(machine.instanceId)
       } label: { rowView }
         .buttonStyle(ADEKitRowButtonStyle())
-        .background(store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+        .background(!pushes && store.selected?.instanceId == machine.instanceId ? ADEColor.accent.opacity(0.12) : Color.clear)
+    } else {
+      // A link that carries its page, not a value: Settings' stack keeps a
+      // `[String]` path of its own pages, so a value link there did nothing.
+      NavigationLink { CloudMachineScreen(store: store, instanceId: machine.instanceId) } label: { rowView }
+        .buttonStyle(ADEKitRowButtonStyle())
     }
   }
 }

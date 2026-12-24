@@ -4,8 +4,12 @@ type LaneLike = {
   baseRef?: string | null;
 };
 
+/** Without what git allows in no branch name. Not `trim()`: a name can end in a no-break space, and without it names another branch. */
+// eslint-disable-next-line no-control-regex
+const trimRef = (ref?: string | null): string => (ref ?? "").replace(/^[\0- \x7f]+|[\0- \x7f]+$/g, "");
+
 export function branchNameFromLaneRef(ref?: string | null): string {
-  const trimmed = (ref ?? "").trim();
+  const trimmed = trimRef(ref);
   if (trimmed.startsWith("refs/heads/")) return trimmed.slice("refs/heads/".length);
   if (trimmed.startsWith("refs/remotes/")) {
     const remoteRef = trimmed.slice("refs/remotes/".length);
@@ -22,7 +26,7 @@ export function branchNameFromLaneRef(ref?: string | null): string {
  * have a branch that is really called `origin/pricing`.
  */
 export function localBranchNamesOfLaneRef(ref?: string | null): string[] {
-  const exact = (ref ?? "").trim().replace(/^refs\/heads\//, "");
+  const exact = trimRef(ref).replace(/^refs\/heads\//, "");
   return [...new Set([exact, branchNameFromLaneRef(ref)])].filter(Boolean);
 }
 

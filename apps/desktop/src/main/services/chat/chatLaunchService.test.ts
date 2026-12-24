@@ -542,6 +542,8 @@ describe("chatLaunchService", () => {
     const cancelled = await h.service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(h.deps.abortEnvironment).toHaveBeenCalledWith({ laneId: LANE_ID, worktreePath: laneSummary().worktreePath });
+    // While the lane is still looked up there is no setup to abort: the signal stops the one that would start.
+    expect(vi.mocked(h.deps.runEnvironment).mock.lastCall?.[0].signal?.aborted).toBe(true);
     expect(h.calls).toContain("lane.delete");
     expect(h.calls.some((call) => call.startsWith("chat.create"))).toBe(false);
   });

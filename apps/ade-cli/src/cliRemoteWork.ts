@@ -18,6 +18,7 @@ import {
   type RemoteWorkFileOp,
 } from "../../desktop/src/shared/types/remoteWork";
 import { GIT_CONFIG_OVERRIDE_ARGS, GIT_HEADLESS_PROMPT_ENV, GIT_READ_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
+import { copyGitIndex } from "../../desktop/src/main/services/git/privateIndex";
 import { CliUsageError, asString, isRecord, type JsonObject } from "./cli";
 import { fileSha256 } from "./services/tools/download";
 
@@ -504,7 +505,7 @@ function readLocalWorkSource(cwd: string, options: { allowNoCode?: boolean } = {
   let patch: Buffer;
   try {
     try {
-      fs.copyFileSync(indexPath, tempIndex);
+      copyGitIndex(indexPath, tempIndex);
     } catch {
       // No index yet; git builds one.
     }

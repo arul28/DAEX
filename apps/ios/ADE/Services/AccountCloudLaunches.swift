@@ -97,6 +97,14 @@ final class AccountCloudLaunchStore: ObservableObject {
     /// The start failed, the launch failed, or it was cancelled.
     var failed: Bool { startError != nil || (answerLost == nil && record?.failed == true) }
     var cancelled: Bool { record?.cancelled == true }
+    /// Only the lane's own setup failed: its computer is up and can start the
+    /// chat without it. The host's rule for its own launches
+    /// (`chatLaunchCanStartAnyway`), read from the server's record.
+    var canStartAnyway: Bool {
+      guard !isLane, startError == nil, answerLost == nil, let record, record.state == "failed",
+            record.instanceId != nil, record.sessionId == nil else { return false }
+      return record.stages.first { $0.status == "failed" }?.id == ChatLaunchStageId.environment.rawValue
+    }
     /// The launch's page can queue a message now.
     var canQueueMessages: Bool { !isLane && startError == nil && record?.takesMessages == true }
     /// Still worth reading again: in progress, a lane launch whose computer
@@ -654,7 +662,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let maybeMade = startsMaybeMade.contains(launchId)
     guard let client = await sync.cloudServerClient() else {
       patch(launchId) {
-        $0.startError = "Sign in to \(Brand.name) to start a chat on \(Brand.cloudName)."
+        $0.startError = sync.cloudSignInProblem("start a chat on \(Brand.cloudName)")
         $0.startNeverReached = !maybeMade
       }
       return
@@ -749,7 +757,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// `deleteComputer`: the person confirmed a warning that the work done on its computer goes too.
   func cancel(_ launchId: String, deleteComputer: Bool = false, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to cancel this chat." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("cancel this chat") }
     do {
       let record = try await client.cancelLaunch(launchId, deleteComputer: deleteComputer)
       if generation == accountGeneration {
@@ -894,7 +902,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// sentence to show when the server refused it.
   func addMessage(_ launchId: String, text: String, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to send this message." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("send this message") }
     let messageId = unconfirmedMessages[launchId].flatMap { $0.text == text ? $0.messageId : nil } ?? Self.newMessageId()
     unconfirmedMessages[launchId] = (text, messageId)
     // Shown at once as "Sending", as the desktop does; the server's row replaces it.
@@ -979,6 +987,37 @@ final class AccountCloudLaunchStore: ObservableObject {
       connectPhases[launchId] = nil
     }
     return outcome
+  }
+
+  /// "Start anyway" on a chat whose lane setup failed: connects the launch's
+  /// computer (the tap may wake it) and has it start the agent without the
+  /// setup. Returns why not, or nil once the launch runs again.
+  func startAnyway(_ launchId: String, using sync: SyncService) async -> String? {
+    guard let entry = entries.first(where: { $0.launchId == launchId }), entry.canStartAnyway,
+          let instanceId = entry.record?.instanceId else { return nil }
+    let generation = accountGeneration
+    switch await connectComputer(launchId, wake: true, using: sync) {
+    case .ready: break
+    case .cancelled: return nil
+    case .computerGone: return "This chat's computer was deleted. Retry starts the chat again."
+    case .pairingFailed(let reason): return "Couldn't connect this phone to the chat's computer. \(reason)"
+    case .accountUnread, .answersAsAnother, .notAnswering, .notListed, .otherProject:
+      return "The chat's computer isn't answering. Try again in a moment."
+    }
+    do {
+      try await sync.startCloudLaunchNow(launchId: launchId, instanceId: instanceId, origin: entry.origin ?? entry.record?.projectOrigin)
+    } catch {
+      return SyncUserFacingError.message(for: error)
+    }
+    // Its computer tells the server within seconds; from then on the usual poll follows it.
+    for _ in 0..<10 {
+      guard generation == accountGeneration, !Task.isCancelled else { return nil }
+      await refresh(launchId, using: sync)
+      // Running, or stopped at a later step: the card says which.
+      guard entries.first(where: { $0.launchId == launchId })?.canStartAnyway == true else { return nil }
+      try? await Task.sleep(for: .seconds(2))
+    }
+    return "The computer took the start, but \(Brand.cloudName) doesn't show it yet."
   }
 
   /// Once a launch this phone started runs (its chat exists, or a lane

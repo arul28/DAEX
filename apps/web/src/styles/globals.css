@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "./redesign.css";
 @import "./product.css";
+@import "./upstream.css";
 
 @theme {
   --radius-xl: 16px;

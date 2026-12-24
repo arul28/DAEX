@@ -21,26 +21,8 @@ enum ChatThreadScope: Hashable, Sendable {
   case personal
   case crossProject(projectId: String, rootPath: String)
 
-  /// Inverse of `storageKey`, for keys read back from `ChatLogStore`.
-  init?(storageKey: String) {
-    if storageKey == "personal" {
-      self = .personal
-    } else if storageKey.hasPrefix("project:") {
-      self = .project(String(storageKey.dropFirst("project:".count)))
-    } else if storageKey.hasPrefix("cross:") {
-      let rest = storageKey.dropFirst("cross:".count)
-      guard let separator = rest.firstIndex(of: "|") else { return nil }
-      self = .crossProject(
-        projectId: String(rest[..<separator]),
-        rootPath: String(rest[rest.index(after: separator)...])
-      )
-    } else {
-      return nil
-    }
-  }
-
-  /// `ChatLogKey.scopeKey`.
-  var storageKey: String {
+  /// For diagnostics.
+  var label: String {
     switch self {
     case .project(let id):
       return "project:\(id)"
@@ -52,17 +34,29 @@ enum ChatThreadScope: Hashable, Sendable {
   }
 }
 
+/// One chat of one computer. `scope` says how to ask the computer for it from
+/// where it was opened (the Hub, its project), and is not part of what it is:
+/// a chat read in one place is there in every other, at the same line.
 struct ChatThreadKey: Hashable, Sendable, CustomStringConvertible {
   /// `SyncService` profile storage key of the host ("machine:<identity>").
   let machineKey: String
   let sessionId: String
   let scope: ChatThreadScope
 
-  var logKey: ChatLogKey {
-    ChatLogKey(machineKey: machineKey, sessionId: sessionId, scopeKey: scope.storageKey)
+  static func == (lhs: ChatThreadKey, rhs: ChatThreadKey) -> Bool {
+    lhs.sessionId == rhs.sessionId && lhs.machineKey == rhs.machineKey
   }
 
-  var description: String { "\(machineKey)|\(scope.storageKey)|\(sessionId)" }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(machineKey)
+    hasher.combine(sessionId)
+  }
+
+  var logKey: ChatLogKey {
+    ChatLogKey(machineKey: machineKey, sessionId: sessionId, scopeKey: ChatLogKey.everyPlace)
+  }
+
+  var description: String { "\(machineKey)|\(ChatLogKey.everyPlace)|\(sessionId)" }
 }
 
 // MARK: - Ingest
@@ -170,6 +164,8 @@ enum ChatThreadIngest: @unchecked Sendable {
   case cached(meta: ChatLogSessionMeta?, events: [ChatLogStoredEvent])
   case snapshot(ChatThreadSnapshotInput)
   case live([ChatThreadLiveEvent])
+  /// What the chat missed while this phone was away, in one batch.
+  case catchUp([ChatThreadLiveEvent])
   case olderPage(ChatThreadOlderPageInput)
   case invalidate(reason: String)
 }
@@ -238,6 +234,9 @@ struct ChatThreadOverlays: Equatable, @unchecked Sendable {
   /// reports the value it used on every frame.
   var visibleTimelineCount: Int = workTimelinePageSize
   var viewportWidth: CGFloat = 0
+  /// The reader is up in the history: new rows must not push the oldest shown
+  /// ones out of the paging window, since the row being read may be one of them.
+  var readerIsAboveTail = false
 }
 
 // MARK: - Frame
@@ -264,6 +263,9 @@ struct ChatThreadFrame: @unchecked Sendable {
   let turnToolActivity: WorkTurnToolActivityIndex
   /// Render-entry id -> `workChatTranscriptRowRevision`, for the visible rows.
   let rowRevisions: [String: Int]
+  /// Render-entry id -> the proof it draws (`workTimelineRowProofIds`), for the
+  /// visible rows that draw any.
+  var rowProofIds: [String: [String]] = [:]
   /// Visible render-entry ids whose revision changed since the last frame
   /// (includes rows that are new).
   let changedRowIds: Set<String>
@@ -291,10 +293,9 @@ struct ChatThreadFrame: @unchecked Sendable {
   let sessionDeleted: Bool
   /// The engine's paging window for this frame (grows on prepend).
   let visibleTimelineCount: Int
-  /// Timeline rows added above the previous first row by this frame.
-  let prependedTimelineCount: Int
-  /// History was replaced wholesale (generation change, invalidation): the
-  /// view should drop its scroll anchor and pin to the bottom.
+  /// History was replaced wholesale (generation change, invalidation). The
+  /// transcript keeps the reader's row, or the nearest one left; what this
+  /// frame adds is not "new messages below".
   let didResetHistory: Bool
   /// Apply immediately instead of waiting for the next display frame.
   let isUrgent: Bool
@@ -313,6 +314,16 @@ struct ChatThreadFrame: @unchecked Sendable {
   /// Monotonic per-engine log/metadata revision so delayed UI frame application
   /// cannot roll back newer detached resume-point or live-turn metadata.
   var metadataRevision: UInt64 = 0
+  /// How many times this engine took in what the phone had missed. A count, not
+  /// a flag, so a frame replaced before it was applied loses nothing.
+  var catchUpCount = 0
+  /// The chat's saved copy was read (or there is none to read). Until then an
+  /// empty thread is one that is still opening, with a link or without.
+  var diskLoadFinished = false
+  /// The saved place this chat was to open at, when its rows are not on this
+  /// phone any more. On every frame after, so a frame replaced before it was
+  /// applied loses nothing.
+  var lostPlace: ChatReaderPlace? = nil
 }
 
 /// Counts of what reached one engine from the host, for diagnostics only.

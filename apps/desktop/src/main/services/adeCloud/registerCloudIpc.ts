@@ -105,6 +105,13 @@ type Logger = {
 
 /** Set while the app is up: re-asks ADE Cloud's access after a sign-in or sign-out. */
 let recheckCloudAccess: (() => void) | null = null;
+const accountListeners = new Set<() => void>();
+
+/** Runs `listener` each time the DAEX account on this computer changes. Returns the stop. */
+export function onCloudAccountChanged(listener: () => void): () => void {
+  accountListeners.add(listener);
+  return () => accountListeners.delete(listener);
+}
 
 /**
  * The ADE account on this computer changed: every window drops what it read
@@ -114,6 +121,7 @@ let recheckCloudAccess: (() => void) | null = null;
 export function cloudAccountChanged(): void {
   sendToAllWindows(IPC.cloudStatusChanged);
   recheckCloudAccess?.();
+  for (const listener of accountListeners) listener();
 }
 
 export function registerCloudIpc(args: {

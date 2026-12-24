@@ -188,7 +188,7 @@ describe.skipIf(!LIVE)("cross-machine agents, live, two brains in one process", 
         dispose: async () => {},
         disposeAll: async () => {},
       };
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [record.rootPath] });
+      const bridge = createAgentMachineBridge({ appVersion: "test" });
       const cross = createCrossScopeChats({
         projectRegistry: registry,
         scopeRegistry,

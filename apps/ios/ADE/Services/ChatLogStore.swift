@@ -18,8 +18,11 @@ private let chatLogLog = Logger(subsystem: "com.ade.ios", category: "chat-log")
 struct ChatLogKey: Hashable, Sendable {
   let machineKey: String
   let sessionId: String
-  /// "project:<id>", "personal", etc.
+  /// `everyPlace`. Copies saved by older builds name the place the chat was
+  /// opened from ("project:<id>", "cross:<id>|<root>", "personal").
   let scopeKey: String
+
+  static let everyPlace = "chat"
 }
 
 struct ChatLogSessionMeta: Sendable, Equatable {
@@ -131,6 +134,8 @@ actor ChatLogStore {
   private var pending: [ChatLogKey: PendingChat] = [:]
   private var pendingBytes = 0
   private var flushTask: Task<Void, Never>?
+  /// Chats looked at by `ensureOpen(for:)` in this process.
+  private var joinedKeys = Set<ChatLogKey>()
 
   private static var defaultDirectoryURL: URL {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -146,6 +151,34 @@ actor ChatLogStore {
     for suffix in ["", "-wal", "-shm", "-journal"] {
       try? FileManager.default.removeItem(atPath: base + suffix)
     }
+    try? FileManager.default.removeItem(at: openChatURL)
+  }
+
+  // MARK: - The open chat
+
+  private static var openChatURL: URL {
+    defaultDirectoryURL.appendingPathComponent("open-chat.json")
+  }
+
+  /// The chat that is open as the app leaves the screen, beside its messages:
+  /// its model, mode and goal decide what a launch draws around them (the
+  /// bubble's colour, the prompt box's row), and no computer has said them yet
+  /// in the first frame. `nil`: no chat is open.
+  nonisolated static func saveOpenChat(_ summary: AgentChatSessionSummary?) {
+    guard let summary, let data = try? JSONEncoder().encode(summary) else {
+      try? FileManager.default.removeItem(at: openChatURL)
+      return
+    }
+    try? FileManager.default.createDirectory(at: defaultDirectoryURL, withIntermediateDirectories: true)
+    try? data.write(to: openChatURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  }
+
+  nonisolated static func openChat(sessionId: String) -> AgentChatSessionSummary? {
+    guard let data = try? Data(contentsOf: openChatURL),
+          let summary = try? JSONDecoder().decode(AgentChatSessionSummary.self, from: data),
+          summary.sessionId == sessionId
+    else { return nil }
+    return summary
   }
 
   init(directoryURL: URL? = nil, perChatByteBudget: Int = 1_500_000, totalByteBudget: Int = 150_000_000) {
@@ -172,7 +205,7 @@ actor ChatLogStore {
   /// writes that have not reached disk yet. Always returns at least one event
   /// when any exist, even if it alone exceeds `maxBytes`.
   func loadTail(_ key: ChatLogKey, maxEvents: Int, maxBytes: Int) -> (meta: ChatLogSessionMeta?, events: [ChatLogStoredEvent]) {
-    let opened = ensureOpen()
+    let opened = ensureOpen(for: key)
     let storedMeta = opened ? readMeta(key) : nil
     let meta = mergedMeta(key, stored: storedMeta)
     guard maxEvents > 0 else { return (meta, []) }
@@ -213,7 +246,7 @@ actor ChatLogStore {
   func loadBefore(_ key: ChatLogKey, beforeSequence: Int, maxEvents: Int) -> [ChatLogStoredEvent] {
     guard maxEvents > 0 else { return [] }
     var bySequence: [Int: ChatLogStoredEvent] = [:]
-    if ensureOpen() {
+    if ensureOpen(for: key) {
       run(
         "select sequence, timestamp, payload from chat_log_events where machine_key = ? and session_id = ? and scope_key = ? and sequence < ? order by sequence desc limit ?",
         bind: { stmt in
@@ -262,7 +295,7 @@ actor ChatLogStore {
   /// Upserts events by sequence. Buffered: reaches disk within 250 ms, at
   /// 256 KB of buffered payload, or on `flush()`.
   func append(_ key: ChatLogKey, events: [ChatLogStoredEvent], generation: Int?) {
-    guard ensureOpen() else { return }
+    guard ensureOpen(for: key) else { return }
     applyGeneration(key, generation)
     var chat = pending[key] ?? PendingChat()
     if let generation { chat.generation = generation }
@@ -294,7 +327,7 @@ actor ChatLogStore {
     hasOlder: Bool,
     olderCursor: Int?
   ) {
-    guard ensureOpen() else { return }
+    guard ensureOpen(for: key) else { return }
     applyGeneration(key, generation)
     flushPending(only: [key])
     guard db != nil else { return }
@@ -323,7 +356,7 @@ actor ChatLogStore {
 
   /// Removes rows older than `sequence` (a gap: never show them out of order).
   func dropBelow(_ key: ChatLogKey, sequence: Int) {
-    guard ensureOpen() else { return }
+    guard ensureOpen(for: key) else { return }
     if var chat = pending[key] {
       for (seq, event) in chat.events where seq < sequence {
         chat.events.removeValue(forKey: seq)
@@ -347,7 +380,7 @@ actor ChatLogStore {
   /// Edits the stored meta (creating the chat's row if needed). `bytes` and
   /// `eventCount` are derived from the rows and ignored here.
   func updateMeta(_ key: ChatLogKey, _ mutate: @Sendable (inout ChatLogSessionMeta) -> Void) {
-    guard ensureOpen() else { return }
+    guard ensureOpen(for: key) else { return }
     flushPending(only: [key])
     guard db != nil else { return }
     var meta = readMeta(key) ?? ChatLogSessionMeta(lastOpenedAt: Date())
@@ -380,7 +413,7 @@ actor ChatLogStore {
 
   /// Marks the chat as opened now (LRU order for eviction and `recentKeys`).
   func touch(_ key: ChatLogKey) {
-    guard ensureOpen() else { return }
+    guard ensureOpen(for: key) else { return }
     run(
       """
       insert into chat_log_sessions(machine_key, session_id, scope_key, last_opened_at) values (?, ?, ?, ?)
@@ -587,6 +620,116 @@ actor ChatLogStore {
         }
       )
     }
+  }
+
+  private struct SavedCopy {
+    let key: ChatLogKey
+    let generation: Int?
+    let oldest: Int?
+    let newest: Int?
+  }
+
+  /// The computer sends an open approval along from far before the messages it
+  /// sends, so a copy with an approval can miss what is between.
+  private func holdsApproval(_ key: ChatLogKey) -> Bool {
+    var holds = false
+    run(
+      """
+      select 1 from chat_log_events where machine_key = ? and session_id = ? and scope_key = ?
+        and cast(payload as text) like '%"type":"approval_request"%'
+      limit 1
+      """,
+      bind: { stmt in self.bindKey(stmt, key) },
+      row: { _ in
+        holds = true
+        return false
+      }
+    )
+    return holds
+  }
+
+  /// Opens the store, and the first time for each chat, joins the copies older
+  /// builds saved per place into the one it has now: the newest stays, with the
+  /// older messages the others hold. What does not join is read from the
+  /// computer again.
+  private func ensureOpen(for key: ChatLogKey) -> Bool {
+    guard ensureOpen() else { return false }
+    guard key.scopeKey == ChatLogKey.everyPlace, joinedKeys.insert(key).inserted else { return true }
+    var saved: [SavedCopy] = []
+    run(
+      """
+      select scope_key, generation, oldest_sequence, max_sequence from chat_log_sessions
+      where machine_key = ? and session_id = ?
+      order by generation desc, max_sequence desc
+      """,
+      bind: { stmt in
+        self.bindText(stmt, 1, key.machineKey)
+        self.bindText(stmt, 2, key.sessionId)
+      },
+      row: { stmt in
+        saved.append(SavedCopy(
+          key: ChatLogKey(machineKey: key.machineKey, sessionId: key.sessionId, scopeKey: self.columnText(stmt, 0)),
+          generation: self.columnOptionalInt(stmt, 1),
+          oldest: self.columnOptionalInt(stmt, 2),
+          newest: self.columnOptionalInt(stmt, 3)
+        ))
+        return true
+      }
+    )
+    guard let kept = saved.first, saved.count > 1 || kept.key != key else { return true }
+    transaction("joinCopies") {
+      var oldest = kept.oldest
+      for copy in saved.dropFirst() {
+        // Only when no message is missing in it or between the two.
+        if copy.generation == kept.generation, let start = oldest, let from = copy.oldest, let to = copy.newest,
+           from < start, to >= start - 1, !holdsApproval(copy.key) {
+          moveOlderMessages(of: copy.key, to: kept.key, before: start)
+          oldest = from
+        }
+        deleteChat(copy.key)
+      }
+      if kept.key != key {
+        for table in ["chat_log_events", "chat_log_sessions"] {
+          run(
+            "update \(table) set scope_key = ? where machine_key = ? and session_id = ? and scope_key = ?",
+            bind: { stmt in
+              self.bindText(stmt, 1, key.scopeKey)
+              self.bindKey(stmt, kept.key, from: 2)
+            }
+          )
+        }
+      }
+      if oldest != kept.oldest { recomputeAndTrim(key) }
+    }
+    return db != nil
+  }
+
+  /// What comes before them is what `copy` knew.
+  private func moveOlderMessages(of copy: ChatLogKey, to kept: ChatLogKey, before start: Int) {
+    run(
+      """
+      update chat_log_events set scope_key = ?
+      where machine_key = ? and session_id = ? and scope_key = ? and sequence < ?
+      """,
+      bind: { stmt in
+        self.bindText(stmt, 1, kept.scopeKey)
+        self.bindKey(stmt, copy, from: 2)
+        sqlite3_bind_int64(stmt, 5, sqlite3_int64(start))
+      }
+    )
+    run(
+      """
+      update chat_log_sessions set (has_older, older_cursor) = (
+        select has_older, older_cursor from chat_log_sessions
+        where machine_key = ? and session_id = ? and scope_key = ?
+      )
+      where machine_key = ? and session_id = ? and scope_key = ?
+      """,
+      bind: { stmt in
+        self.bindKey(stmt, copy)
+        self.bindKey(stmt, kept, from: 4)
+      }
+    )
   }
 
   // MARK: - Row helpers (call inside a transaction)

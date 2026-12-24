@@ -1645,14 +1645,10 @@ struct WorkFileChangeCardView: View, Equatable {
   }
 }
 
-/// Compact, calm native turn-error block that replaces the oversized
-/// `ADEInstructionErrorCard` + duplicate red `Failed` footer row:
-/// - Header row: 14pt warning/status icon + crisp 1-line title + right-aligned
-///   muted model & duration metadata (`Grok 4.5 · 2.7s`).
-/// - Concise 1–2 line plain-English summary (raw CLI/flag/daemon errors collapse
-///   into a plain summary with collapsible `Details ▸` monospaced block).
-/// - Real 1-tap pill buttons (`Retry`, `Switch model`, or `Connect GitHub` /
-///   `Sign in` for auth errors) instead of dead bullet text.
+/// A failed turn in the thread: one quiet line, no box (desktop
+/// `TurnFailureLine`). The amber glyph and the title make it hard to miss;
+/// Retry, Switch model and Details are plain text buttons. What went wrong in
+/// full waits behind Details, unless the person has to act on it first.
 struct WorkTurnErrorBlockView: View, Equatable {
   nonisolated static func == (lhs: WorkTurnErrorBlockView, rhs: WorkTurnErrorBlockView) -> Bool {
     lhs.card == rhs.card
@@ -1682,6 +1678,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   let canSignIn: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @State private var localDetailsExpanded = false
 
   init(
@@ -1750,17 +1747,6 @@ struct WorkTurnErrorBlockView: View, Equatable {
     )
   }
 
-  private var accentTint: Color {
-    switch card.tint {
-    case .danger:
-      return ADEColor.danger
-    case .warning:
-      return ADEColor.warning
-    default:
-      return ADEColor.warning
-    }
-  }
-
   private func specificHostNextAction(summary: String) -> String? {
     guard let raw = card.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
           !raw.isEmpty
@@ -1775,264 +1761,162 @@ struct WorkTurnErrorBlockView: View, Equatable {
     return raw
   }
 
-  private var showsActionRow: Bool {
-    let hasAuthButton: Bool = {
-      switch authAction {
-      case .connectGitHub: return true
-      case .signIn: return onSignIn != nil
-      case nil: return false
-      }
-    }()
-    return hasAuthButton || onRetry != nil || onSwitchModel != nil
+  /// The next step, for a failure the person has to do something about first.
+  /// Every other failure keeps its words behind Details.
+  private var instruction: String? {
+    guard authAction != nil || card.offersModelSwitch || resolvedCategory == "auth" else { return nil }
+    let summary = friendlyContent.summary
+    return [summary, specificHostNextAction(summary: summary)].compactMap { $0 }.joined(separator: " ")
+  }
+
+  private var details: String {
+    let content = friendlyContent
+    var parts: [String] = []
+    let words: [String?] = instruction == nil ? [content.summary, specificHostNextAction(summary: content.summary)] : []
+    for case let part? in words + [content.technicalDetails] where !part.isEmpty && !parts.contains(part) {
+      parts.append(part)
+    }
+    return parts.joined(separator: "\n\n")
   }
 
   var body: some View {
-    let content = friendlyContent
-    let auth = authAction
-    VStack(alignment: .leading, spacing: 7) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: card.icon.isEmpty ? "exclamationmark.triangle.fill" : card.icon)
-          .font(.system(size: 13.5, weight: .semibold))
-          .foregroundStyle(accentTint)
-          .accessibilityHidden(true)
-        Text(displayTitle)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .truncationMode(.tail)
-        Spacer(minLength: 8)
-        if let headerMeta {
-          Text(headerMeta)
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .layoutPriority(-1)
-            .accessibilityIdentifier("Work.TurnError.Meta")
+    VStack(alignment: .leading, spacing: 0) {
+      headline
+      VStack(alignment: .leading, spacing: 0) {
+        if dynamicTypeSize.isAccessibilitySize { metaLine }
+        if let instruction {
+          Text(instruction)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 2)
+        }
+        links
+        if authAction == .connectGitHub {
+          WorkTurnErrorGitHubFeedbackRow()
+        }
+        if isDetailsOpen, !details.isEmpty {
+          Text(details)
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(ADEColor.textSecondary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+              Rectangle().fill(ADEColor.border.opacity(0.6)).frame(width: 1)
+            }
+            .padding(.bottom, 4)
+            .transition(.opacity)
+            .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
         }
       }
-
-      Text(content.summary)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-
-      if let nextAction = specificHostNextAction(summary: content.summary) {
-        Text(nextAction)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-
-      if let technicalDetails = content.technicalDetails, !technicalDetails.isEmpty {
-        VStack(alignment: .leading, spacing: 6) {
-          Button {
-            ADEHaptics.light()
-            if let onToggleDetails {
-              onToggleDetails()
-            } else {
-              withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                localDetailsExpanded.toggle()
-              }
-            }
-          } label: {
-            HStack(spacing: 4) {
-              Text(isDetailsOpen ? "Hide details" : "Details")
-              Image(systemName: isDetailsOpen ? "chevron.down" : "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("Work.TurnError.DetailsToggle")
-
-          if isDetailsOpen {
-            Text(technicalDetails)
-              .font(.system(.caption2, design: .monospaced))
-              .foregroundStyle(ADEColor.textSecondary)
-              .textSelection(.enabled)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.horizontal, 9)
-              .padding(.vertical, 7)
-              .background(
-                ADEColor.recessedBackground.opacity(0.72),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-              )
-              .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                  .stroke(ADEColor.border.opacity(0.35), lineWidth: 0.5)
-              )
-              .transition(.opacity)
-              .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
-          }
-        }
-      }
-
-      if showsActionRow {
-        actionRow(auth: auth)
-          .padding(.top, 2)
-      }
+      .padding(.leading, 20)
     }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      ADEColor.surfaceBackground,
-      in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(accentTint.opacity(0.22), lineWidth: 0.75)
-    )
     .accessibilityElement(children: .contain)
-    .accessibilityLabel([displayTitle, headerMeta, content.summary].compactMap { $0 }.joined(separator: ". "))
+    .accessibilityLabel(displayTitle)
     .accessibilityIdentifier("Work.TurnError.Block")
   }
 
-  @ViewBuilder
-  private func actionRow(auth: WorkTurnErrorAuthAction?) -> some View {
-    let hasVisibleAuthButton: Bool = {
-      switch auth {
-      case .connectGitHub: return true
-      case .signIn: return onSignIn != nil
-      case nil: return false
+  private var headline: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Image(systemName: card.icon.isEmpty ? "exclamationmark.circle.fill" : card.icon)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(ADEColor.warning)
+        .frame(width: 14)
+        .accessibilityHidden(true)
+      Text(displayTitle)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
+      if card.failureCount > 1 {
+        Text("×\(card.failureCount)")
+          .font(.footnote.monospacedDigit())
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize()
+          .accessibilityLabel("\(card.failureCount) times")
       }
-    }()
-    VStack(alignment: .leading, spacing: 6) {
-      WorkPillWrapLayout(spacing: 8, lineSpacing: 8, wrapsBeforeCutting: true) {
-        if let auth, hasVisibleAuthButton {
-          switch auth {
-          case .connectGitHub:
-            WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
-          case .signIn:
-            if let onSignIn {
-              compactPillButton(
-                title: "Sign in",
-                systemImage: "person.badge.key",
-                prominence: .accent,
-                disabled: false,
-                identifier: "Work.TurnError.SignIn",
-                action: onSignIn
-              )
+      Spacer(minLength: 8)
+      if !dynamicTypeSize.isAccessibilitySize { metaLine }
+    }
+  }
+
+  /// Model and time: beside the title, or under it at the largest type sizes.
+  @ViewBuilder
+  private var metaLine: some View {
+    if let headerMeta {
+      Text(headerMeta)
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .layoutPriority(-1)
+        .accessibilityIdentifier("Work.TurnError.Meta")
+    }
+  }
+
+  private var links: some View {
+    WorkPillWrapLayout(spacing: 16, lineSpacing: 0, wrapsBeforeCutting: true) {
+      switch authAction {
+      case .connectGitHub:
+        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+      case .signIn:
+        if let onSignIn {
+          link("Sign in", identifier: "Work.TurnError.SignIn", tint: ADEColor.accentText, action: onSignIn)
+        }
+      case nil:
+        EmptyView()
+      }
+      // Only where another model is a way out, as in the desktop's line: a limit.
+      if card.offersModelSwitch || resolvedCategory == "rate_limit" { switchModelLink }
+      if let onRetry {
+        link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
+      }
+      if !details.isEmpty {
+        link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {
+          if let onToggleDetails {
+            onToggleDetails()
+          } else {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+              localDetailsExpanded.toggle()
             }
           }
-          retryPill(prominence: .secondary)
-          if auth != .connectGitHub {
-            switchModelPill(prominence: .secondary)
-          }
-        } else if card.offersModelSwitch {
-          switchModelPill(prominence: .primary)
-          retryPill(prominence: .secondary)
-        } else {
-          retryPill(prominence: .primary)
-          switchModelPill(prominence: .secondary)
         }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-
-      if auth == .connectGitHub {
-        WorkTurnErrorGitHubFeedbackRow()
-      }
     }
   }
 
   @ViewBuilder
-  private func retryPill(prominence: PillProminence) -> some View {
-    if let onRetry {
-      compactPillButton(
-        title: "Retry",
-        systemImage: "arrow.clockwise",
-        prominence: prominence,
-        disabled: retryDisabled,
-        identifier: "Work.TurnError.Retry",
-        action: onRetry
-      )
-    }
-  }
-
-  @ViewBuilder
-  private func switchModelPill(prominence: PillProminence) -> some View {
+  private var switchModelLink: some View {
     if let onSwitchModel {
-      compactPillButton(
-        title: "Switch model",
-        systemImage: "arrow.left.arrow.right",
-        prominence: prominence,
-        disabled: false,
-        identifier: "Work.TurnError.SwitchModel",
-        action: onSwitchModel
-      )
+      link("Switch model", identifier: "Work.TurnError.SwitchModel", action: onSwitchModel)
     }
   }
 
-  private enum PillProminence {
-    case primary
-    case accent
-    case secondary
-  }
-
-  private func compactPillButton(
-    title: String,
-    systemImage: String,
-    prominence: PillProminence,
-    disabled: Bool,
+  /// A quiet text button (desktop `TurnFailureLine`'s links). It takes taps a
+  /// little outside its words, so it is 44 points tall.
+  private func link(
+    _ title: String,
     identifier: String,
+    tint: Color = ADEColor.textSecondary,
+    disabled: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
     Button {
       ADEHaptics.light()
       action()
     } label: {
-      HStack(spacing: 4) {
-        Image(systemName: systemImage)
-          .font(.system(size: 10.5, weight: .semibold))
-        Text(title)
-          .font(.caption.weight(prominence == .secondary ? .medium : .semibold))
-          .lineLimit(1)
-      }
-      .foregroundStyle(foreground(for: prominence))
-      .padding(.horizontal, 11)
-      .frame(minHeight: 28)
-      .background(background(for: prominence), in: Capsule(style: .continuous))
-      .overlay {
-        if prominence == .secondary {
-          Capsule(style: .continuous)
-            .stroke(ADEColor.border.opacity(0.6), lineWidth: 0.75)
-        }
-      }
-      .contentShape(Capsule(style: .continuous))
+      Text(title)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(tint)
+        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+        .frame(minHeight: 36)
+        .contentShape(Rectangle().inset(by: -4))
     }
     .buttonStyle(.plain)
     .disabled(disabled)
     .opacity(disabled ? 0.45 : 1)
     .accessibilityIdentifier(identifier)
-  }
-
-  private func foreground(for prominence: PillProminence) -> Color {
-    switch prominence {
-    case .primary:
-      return ADEColor.pageBackground
-    case .accent:
-      return .white
-    case .secondary:
-      return ADEColor.textPrimary
-    }
-  }
-
-  private func background(for prominence: PillProminence) -> Color {
-    switch prominence {
-    case .primary:
-      return ADEColor.textPrimary
-    case .accent:
-      return ADEColor.accent
-    case .secondary:
-      return ADEColor.textPrimary.opacity(0.06)
-    }
   }
 }
 
@@ -2355,6 +2239,8 @@ extension WorkAgentCardLabels {
   static func healthQuietShort(_ minutes: Int) -> String { "Quiet for \(minutes) min" }
   static func healthNotRespondingShort(_ minutes: Int) -> String { "Not responding for \(minutes) min" }
   static let healthStuckWaitingShort = "Stuck waiting on a card that never came"
+  static func healthRetryingSilentShort(_ agent: String) -> String { "Stopped responding. \(agent) is retrying" }
+  static func healthRetryingErrorShort(_ agent: String) -> String { "Could not answer. \(agent) is retrying" }
   static let healthNoReplyNoTime = "No reply"
   static let healthQuietNoTime = "Gone quiet"
   static let healthNotRespondingNoTime = "Not responding"
@@ -2462,7 +2348,14 @@ struct WorkTurnHealthCardView: View {
       default: return WorkAgentCardLabels.resumeStoppedShort
       }
     }
-    switch card.recoveryContext?.reason {
+    let reason = card.recoveryContext?.reason
+    // Said only when the provider's own record shows it. DAEX retries nothing.
+    if let cause = card.recoveryContext?.providerRetryCause, !card.recoveryTurnEnded, reason != "waiting_on_approval", reason != "waiting_on_input" {
+      return cause == "silent"
+        ? WorkAgentCardLabels.healthRetryingSilentShort(providerName)
+        : WorkAgentCardLabels.healthRetryingErrorShort(providerName)
+    }
+    switch reason {
     case "waiting_on_approval", "waiting_on_input": return WorkAgentCardLabels.healthStuckWaitingShort
     case "runtime_state_unknown", "app_server_state_unknown":
       return silentMinutes.map(WorkAgentCardLabels.healthNotRespondingShort) ?? WorkAgentCardLabels.healthNotRespondingNoTime
@@ -2485,22 +2378,21 @@ struct WorkTurnHealthCardView: View {
     VStack(alignment: .leading, spacing: 8) {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 10) {
-          identity
+          identity(wraps: false)
           Spacer(minLength: 12)
-          buttons(fill: false)
+          HStack(spacing: 8) {
+            moreButton
+            ForEach(rowActions, id: \.self) { actionButton($0) }
+          }
         }
         // Too narrow for one row: the buttons share the width under the text.
         VStack(alignment: .leading, spacing: 10) {
-          identity
-          buttons(fill: true)
-            .padding(.leading, 28)
+          identity(wraps: true)
+          sharedWidth(rowActions) { moreButton }
         }
       }
       if (moreOpen || moreActions.contains(busyAction ?? "")) && !moreActions.isEmpty {
-        HStack(spacing: 8) {
-          ForEach(moreActions, id: \.self) { actionButton($0, fill: true) }
-        }
-        .padding(.leading, 28)
+        sharedWidth(moreActions) { EmptyView() }
       }
       if let failureText {
         Text(failureText)
@@ -2524,7 +2416,8 @@ struct WorkTurnHealthCardView: View {
     .accessibilityLabel("\(title): \(summary)")
   }
 
-  private var identity: some View {
+  /// `wraps`: under it there is room for more lines (very large text).
+  private func identity(wraps: Bool) -> some View {
     HStack(spacing: 10) {
       WorkProviderBareLogo(
         provider: provider,
@@ -2537,32 +2430,47 @@ struct WorkTurnHealthCardView: View {
         Text(title)
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
         Text(summary)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
       }
+      .fixedSize(horizontal: false, vertical: wraps)
     }
   }
 
-  private func buttons(fill: Bool) -> some View {
-    HStack(spacing: 8) {
-      if !moreActions.isEmpty {
-        Button {
-          moreOpen.toggle()
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canRecover || busyAction != nil)
-        .accessibilityLabel("More actions")
+  /// The buttons side by side at one width, or one under the other when their
+  /// words don't fit (very large text).
+  private func sharedWidth(_ actions: [String], @ViewBuilder more: () -> some View) -> some View {
+    let extra = more()
+    return ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        extra
+        ForEach(actions, id: \.self) { actionButton($0, fill: true) }
       }
-      ForEach(rowActions, id: \.self) { actionButton($0, fill: fill) }
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(actions, id: \.self) { actionButton($0, fill: true, wraps: true) }
+        extra
+      }
+    }
+    .padding(.leading, 28)
+  }
+
+  @ViewBuilder private var moreButton: some View {
+    if !moreActions.isEmpty {
+      Button {
+        moreOpen.toggle()
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(!canRecover || busyAction != nil)
+      .accessibilityLabel("More actions")
     }
   }
 
@@ -2576,7 +2484,7 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
-  private func actionButton(_ action: String, fill: Bool = false) -> some View {
+  private func actionButton(_ action: String, fill: Bool = false, wraps: Bool = false) -> some View {
     let primary = action == "resume_turn" || action == "restart_resume_thread"
     let busy = busyAction == action
     let text = labels(for: action)
@@ -2587,12 +2495,15 @@ struct WorkTurnHealthCardView: View {
         if busy {
           ProgressView().controlSize(.mini).tint(primary ? primaryFill.label : ADEColor.textSecondary)
         }
+        // Never shortened: a row whose words don't fit gives way to the next layout.
         Text(busy ? text.busy : text.label)
           .font(.footnote.weight(.semibold))
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
+          .fixedSize(horizontal: !wraps, vertical: true)
       }
       .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
       .padding(.horizontal, 13)
+      .padding(.vertical, wraps ? 8 : 0)
       .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
       .contentShape(Rectangle())
     }
@@ -3885,8 +3796,8 @@ struct WorkChatInfoDetailsSheet: View {
   var setGoalLockedReason: String? = nil
   /// The chat's team board entry (`WorkTeamBoardEntry`); draws nothing when the chat runs no team.
   var teamEntry: AnyView? = nil
-  @AppStorage private var paneUiRaw: String
-  @AppStorage private var paneClearedRaw: String
+  @SavedSetting private var paneUiRaw: String
+  @SavedSetting private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
   @State private var schedulePauseMutationInFlight = false
   @State private var showAllSources = false
@@ -3957,11 +3868,11 @@ struct WorkChatInfoDetailsSheet: View {
     self.onCancelScheduledWork = onCancelScheduledWork
     self.onSetScheduledWorkPaused = onSetScheduledWorkPaused
     self.onStopTask = onStopTask
-    self._paneUiRaw = AppStorage(
+    self._paneUiRaw = SavedSetting(
       wrappedValue: #"{"collapsed":{},"earlier":{}}"#,
       "ade.chat.paneUi.v1:\(sessionId)"
     )
-    self._paneClearedRaw = AppStorage(
+    self._paneClearedRaw = SavedSetting(
       wrappedValue: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#,
       "ade.chat.paneCleared.v1:\(sessionId)"
     )
@@ -4748,6 +4659,8 @@ private struct WorkChatInfoStatusMark: View {
       ProgressView()
         .controlSize(.mini)
         .accessibilityLabel("Running")
+    case .standby:
+      Text("standing by").font(.caption2.weight(.semibold)).foregroundStyle(ADEColor.textMuted)
     case .succeeded:
       Text("done").font(.caption2.weight(.semibold)).foregroundStyle(ADEColor.success)
     case .failed:
@@ -4914,7 +4827,7 @@ private struct WorkChatInfoSubagentRow: View {
     case .running: return ADEColor.accent
     case .failed: return ADEColor.danger
     // Finished rows step back, as desktop's do.
-    case .succeeded: return ADEColor.textSecondary
+    case .succeeded, .standby: return ADEColor.textSecondary
     case .stopped: return ADEColor.textMuted
     }
   }
@@ -5227,6 +5140,7 @@ private struct WorkSubagentGlyph: View {
 private func workSubagentStatusTint(_ status: WorkSubagentSnapshot.Status) -> Color {
   switch status {
   case .running: return ADEColor.workingText
+  case .standby: return ADEColor.textMuted
   case .succeeded: return ADEColor.successText
   case .failed: return ADEColor.dangerText
   case .stopped: return ADEColor.warningText
@@ -5234,7 +5148,9 @@ private func workSubagentStatusTint(_ status: WorkSubagentSnapshot.Status) -> Co
 }
 
 private func workSubagentElapsedLabel(_ snapshot: WorkSubagentSnapshot) -> String? {
-  guard let startedAt = snapshot.startedAt,
+  // A parked helper has no run to time.
+  guard snapshot.status != .standby,
+        let startedAt = snapshot.startedAt,
         let start = workParsedDate(startedAt)
   else { return nil }
   let end = snapshot.status == .running
@@ -5342,6 +5258,7 @@ private struct WorkSubagentTimelineGridTile: View {
   private var status: String {
     switch snapshot.status {
     case .running: return "running"
+    case .standby: return "standing by"
     case .succeeded: return "completed"
     case .failed: return "failed"
     case .stopped: return workSubagentStoppedStatusLine(snapshot)
@@ -5572,7 +5489,7 @@ private func workSubagentResultSummaryText(_ row: WorkSubagentTimelineRow) -> St
 /// Compact elapsed label for a settled subagent/background snapshot. Reuses the
 /// same start/end derivation as the drawer's elapsed label.
 func workSubagentDurationLabel(_ snapshot: WorkSubagentSnapshot) -> String? {
-  guard let startedAt = snapshot.startedAt,
+  guard snapshot.status != .standby, let startedAt = snapshot.startedAt,
         let start = workParsedDate(startedAt),
         let updatedAt = snapshot.updatedAt,
         let end = workParsedDate(updatedAt)

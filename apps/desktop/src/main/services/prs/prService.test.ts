@@ -2396,6 +2396,8 @@ describe("prService.getStatus", () => {
     const { service } = buildService({ db, githubService });
 
     const status = await service.getStatus("pr-fetchfail");
+    // Said in the status: this verdict can be about an earlier commit.
+    expect(status.checksUnread).toBe(true);
 
     expect(checkRunCalls, "check-runs must actually have been attempted").toBe(1);
     expect(status.checksStatus).toBe("passing");

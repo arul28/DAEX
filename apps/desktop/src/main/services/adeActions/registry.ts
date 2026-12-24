@@ -7,6 +7,7 @@ import {
   type SettingValuesDeps,
 } from "../settings/settingValuesService";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
+import { whenStorageAnswers } from "../state/unansweringRoots";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsUpdate } from "../../../shared/providerMachineSettings";
 import { markFeatureFound } from "../onboarding/featureFound";
@@ -160,6 +161,7 @@ import type {
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
+  AgentChatSteerResult,
   AgentChatTurnFileDiff,
   DraftClaimArgs,
   DraftCreateArgs,
@@ -336,6 +338,7 @@ import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { createAccountProjectMetadata } from "../projects/accountProjectMetadata";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
+import { inspectLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "../../../shared/botRegistry";
 import { isBotId, type BotRegistryChange, type BotRegistryParse } from "../../../shared/types/bots";
@@ -377,7 +380,7 @@ import { buildPasswordsDomainService } from "../passwords/passwordsDomain";
 import { buildMessagesDomain, type MessagesBridge } from "../messagesIntegration/messagesDomain";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { buildComposioAppsDomain } from "../composio/composioAppsDomain";
-import { readComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
+import { readComposioActiveCache, registerComposioAppsWarm, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
 import { buildMacAppsDomain } from "../macApps/macAppsDomain";
 import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineIdentity";
@@ -439,6 +442,7 @@ import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ad
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
 import { BRAND } from "../../../shared/brand";
+import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 
 export { ADE_ACTION_DOMAIN_NAMES } from "./domains";
@@ -1507,11 +1511,12 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const text = readSendText(record);
       // Which desktop is talking to this chat: "show this" requests go there.
       noteSessionInputOrigin(sessionId, inputOrigin);
-      await agentChatService.sendMessage({
+      const sent = await agentChatService.sendMessage({
         ...withoutHostOnlyChatMetadata(record),
         sessionId,
         text,
-      } as never);
+      } as never) as AgentChatSteerResult | void;
+      if (sent?.reason === "queue_full") return { ok: false, accepted: false, sessionId, reason: sent.reason, note: CHAT_QUEUE_FULL_MESSAGE };
       return {
         ok: true,
         accepted: true,
@@ -1533,6 +1538,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         runtime: _followsProvider,
         ...messageFields
       } = message;
+      // A new chat is written before its message: both wait for a drive that
+      // does not answer, for less than the desktop's 60 s for this call.
+      const until = Date.now() + 45_000;
+      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: 45_000 });
       const session = await agentChatService.createSession(create as never);
       const sessionId = session.id;
       try {
@@ -1548,7 +1557,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...withoutHostOnlyChatMetadata(record),
           sessionId,
           text: readSendText(record),
-        } as never);
+        } as never, { holdUntil: until });
       } catch (sendError) {
         await agentChatService.deleteSession({ sessionId }).catch((cleanupError: unknown) => {
           runtime.logger.warn("agent_chat.create_and_send_cleanup_failed", {
@@ -3093,7 +3102,7 @@ function projectNameSetting(
   const metadata = createAccountProjectMetadata({
     adeDir: resolveMachineAdeLayout().adeDir,
     userId: accountUserId,
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [root] }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     token: async () => await runtime.accountAuthService?.getAccessToken() ?? null,
     warn: (event) => runtime.logger.warn(event),
   });
@@ -3150,7 +3159,7 @@ function buildSettingsDomainService(runtime: AdeRuntime) {
       }
       const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
         appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       }).listMachines();
       if (result.state !== "ok") throw new AdeExpectedError(result.message ?? "Your computers can't be listed right now. Try again soon.", "environment");
       return result.machines;
@@ -5191,7 +5200,7 @@ function cloudSignInVaults(runtime: AccountDomainRuntime): CloudSignInVaults | n
 function cloudAccessDeps(runtime: AccountDomainRuntime): CloudAccessDeps {
   return cloudAccessDepsFor({
     account: () => runtime.accountAuthService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => os.hostname(),
     logger: runtime.logger,
   });
@@ -5243,7 +5252,7 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
         : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
-        baseUrl: getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) || null,
+        baseUrl: getSharedAccountDirectoryBaseUrl() || null,
         accessToken: async (options) => (runtime.accountAuthService?.getStatus().signedIn === true
           ? await runtime.accountAuthService.getAccessToken(options).catch(() => null)
           : null),
@@ -5947,7 +5956,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
   const credentials = cloudAccessDeps(runtime);
   const directoryBaseUrl = () => {
     try {
-      return getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) || null;
+      return getSharedAccountDirectoryBaseUrl() || null;
     } catch {
       return null;
     }
@@ -5981,7 +5990,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
         binary: chromium,
         // The link must be on this brain's own Clerk hosts and account directory.
         trust: () => ({
-          clerkIssuer: getSharedAccountAttestationConfig({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }).issuer,
+          clerkIssuer: getSharedAccountAttestationConfig().issuer,
           directoryBaseUrl: directoryBaseUrl(),
         }),
         logger: runtime.logger,
@@ -6249,7 +6258,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
   const credentials = cloudAccessDeps(runtime);
   // ADE's account server for this account, or null when signed out.
   const accountApi = () => {
-    const baseUrl = signedIn() ? getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }) : null;
+    const baseUrl = signedIn() ? getSharedAccountDirectoryBaseUrl() : null;
     return baseUrl
       ? createCloudApiClient({
           baseUrl,
@@ -6276,7 +6285,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
       if (!runtime.accountAuthService) throw new Error(`This ${BRAND.NAME} isn't signed in to your account.`);
       return await new AccountMachineDirectoryService(runtime.accountAuthService, {
         appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       }).deleteMachine(machineKey);
     },
     logger: runtime.logger,
@@ -6304,6 +6313,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),
     repositoryAddresses: (address) => repositoryKeysOnThisComputer(`repo:${address}`, runtime.accountAuthService?.getStatus().userId ?? null)
       .read.map((key) => key.replace(/^repo:/, "")),
+    inspectProjectOrigin: async () => (runtime.projectRoot ? await inspectLocalProjectOrigin(runtime.projectRoot) : null),
     // The size the person picked for new lanes (Settings, the composer's size
     // button), synced through the account settings. No store: can't read it.
     savedDefaultTier: runtime.accountSettingsStore
@@ -6520,16 +6530,13 @@ const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
 /** After the brain's first action call: soon, then again for an account still loading its sign-in. */
 const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
-const composioStartupWarmScheduled = new Set<string>();
 
-/** The account client and cache warm-up the Composio domain and its startup warm-up share. */
+/** The account client the Composio domain and its startup warm-up share. */
 function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const client = createComposioAccountClient({
-    getBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-      projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []),
-    }),
+    getBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccessToken: async () => (signedIn() ? await runtime.accountAuthService!.getAccessToken().catch(() => null) : null),
     getMachineKey: () => {
       try {
@@ -6539,23 +6546,7 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
       }
     },
   });
-  const warmActiveCache = () => {
-    if (!signedIn()) return;
-    const now = Date.now();
-    const lastWarm = composioWarmSyncByHome.get(layout.adeDir) ?? 0;
-    const cached = readComposioActiveCache(layout.adeDir);
-    if (now - lastWarm > COMPOSIO_WARM_SYNC_TTL_MS && now - cached.updatedAt > COMPOSIO_WARM_SYNC_TTL_MS) {
-      composioWarmSyncByHome.set(layout.adeDir, now);
-      void client.listConnections(false)
-        .then((res) => writeComposioActiveCache(layout.adeDir, res.connections))
-        .catch((error: unknown) => {
-          runtime.logger?.warn?.("composio.warm_cache_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-    }
-  };
-  return { layout, client, warmActiveCache };
+  return { layout, client };
 }
 
 /**
@@ -6567,22 +6558,59 @@ function composioAccountParts(runtime: AccountDomainRuntime) {
  * every `getAdeActionDomainServices` as well as by the domain's builder: a
  * project's domains are built lazily, and a computer may never read this one.
  */
-function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+export function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): (options?: { force?: boolean }) => Promise<void> | null {
   // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
   const adeDir = resolveMachineAdeDir();
-  if (composioStartupWarmScheduled.has(adeDir)) return;
-  composioStartupWarmScheduled.add(adeDir);
-  const { warmActiveCache } = composioAccountParts(runtime);
-  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+  const existing = composioStartupWarmRunners.get(adeDir);
+  if (existing) return existing;
+  const { layout, client } = composioAccountParts(runtime);
+  const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
+  let inFlight: Promise<void> | null = null;
+  const warmNow = (options?: { force?: boolean }): Promise<void> | null => {
+    if (!signedIn()) return null;
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    const lastWarm = composioWarmSyncByHome.get(layout.adeDir) ?? 0;
+    const cached = readComposioActiveCache(layout.adeDir);
+    if (!options?.force && !(now - lastWarm > COMPOSIO_WARM_SYNC_TTL_MS && now - cached.updatedAt > COMPOSIO_WARM_SYNC_TTL_MS)) {
+      return null;
+    }
+    composioWarmSyncByHome.set(layout.adeDir, now);
+    const task = client.listConnections(false)
+      .then((res) => {
+        writeComposioActiveCache(layout.adeDir, res.connections);
+      })
+      .catch((error: unknown) => {
+        runtime.logger?.warn?.("composio.warm_cache_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        if (inFlight === task) inFlight = null;
+      });
+    inFlight = task;
+    return task;
+  };
+  composioStartupWarmRunners.set(adeDir, warmNow);
+  registerComposioAppsWarm(adeDir, warmNow);
+  if (signedIn()) void warmNow();
+  runtime.accountAuthService?.onSignedIn?.(() => {
+    void warmNow({ force: true });
+  });
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(() => void warmNow(), delay).unref?.();
+  return warmNow;
 }
+const composioStartupWarmRunners = new Map<string, (options?: { force?: boolean }) => Promise<void> | null>();
 
 function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
-  scheduleComposioStartupWarm(runtime);
-  const { layout, client, warmActiveCache } = composioAccountParts(runtime);
+  const warmNow = scheduleComposioStartupWarm(runtime);
+  const { layout, client } = composioAccountParts(runtime);
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,
-    warmActiveCache,
+    warmActiveCache: () => {
+      void warmNow();
+    },
     requestChatInput: runtime.agentChatService ? (input) => runtime.agentChatService!.requestChatInput(input) : null,
     wakeChatOnApproval: runtime.agentChatService
       ? async (chatSessionId, prompt) => {
@@ -6904,7 +6932,7 @@ async function listAccountComputers(runtime: AdeRuntime): Promise<Array<AccountC
   try {
     const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
       appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     }).listMachines();
     if (result.state !== "ok") return [];
     const selfId = getOrCreateLocalAccountMachineIdentity().machineKey;

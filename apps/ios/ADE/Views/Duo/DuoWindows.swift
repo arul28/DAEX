@@ -30,22 +30,33 @@ struct DuoWindowPresentations: ViewModifier {
   @Environment(\.duoLayout) private var duo
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var chrome = DuoShellChrome.shared
-  @State private var isLandscape = false
   /// Settings adapts its contents as the phone folds. Keep its presenter
   /// stable until dismissal so an open desktop never loses its stream.
   @State private var settingsAsCover: Bool?
   @State private var settingsOpenPage: String?
+  /// Linear's presenter, kept until it is dismissed for the same reason: the
+  /// other one is another window, back at its first page and loading again.
+  @State private var linearAsCover: Bool?
+  /// Activity was opened as a sheet and stays one: turned to landscape, the
+  /// column would close it and open it again. (Opened as the column, it has to
+  /// become a sheet where there is no room beside the app.)
+  @State private var activityAsSheet = false
+  /// `postureIsWideLandscape`, taken without animation: a window the posture
+  /// changes is there in its new form, not sliding in. Nil on the first frame.
+  @State private var laidOutWideLandscape: Bool?
 
-  private var wideLandscape: Bool { duo.isWide && isLandscape }
+  private var postureIsWideLandscape: Bool { duo.isWide && duo.isLandscape }
+  private var wideLandscape: Bool { laidOutWideLandscape ?? postureIsWideLandscape }
   /// Activity as the app-wide trailing column: held landscape, unless the
   /// Hub's two pages are up, which show it in their right page instead.
-  private var activityColumn: Bool { wideLandscape && !chrome.hubHostsActivity }
+  private var activityColumn: Bool { wideLandscape && !activityAsSheet && !chrome.hubHostsActivity }
   /// Activity as a sheet: held upright or on a phone, unless the Hub hosts it.
-  private var activitySheet: Bool { !wideLandscape && !chrome.hubHostsActivity }
+  private var activitySheet: Bool { (!wideLandscape || activityAsSheet) && !chrome.hubHostsActivity }
   /// Settings' two columns: held landscape only. Upright the window is under
   /// ~700pt wide, where a split view lays its list over a dimmed page instead
   /// of beside it, so Settings stays the sheet there.
   private var settingsWindow: Bool { settingsAsCover ?? wideLandscape }
+  private var linearWindow: Bool { linearAsCover ?? duo.isWide }
 
   private var motion: Animation? {
     reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
@@ -81,11 +92,6 @@ struct DuoWindowPresentations: ViewModifier {
     }
     // Only slide on a continuous display. A book changes pages in place.
     .animation(activityColumn && duo.fold == .none ? motion : nil, value: syncService.attentionDrawerPresented)
-    .onGeometryChange(for: Bool.self) { proxy in
-      proxy.isLandscapeIgnoringKeyboard
-    } action: { landscape in
-      adeWithoutAnimation { isLandscape = landscape }
-    }
     .sheet(isPresented: shown(syncService.bindings.settingsPresented, when: !settingsWindow), onDismiss: { rootSheetDismissed("settings") }) {
       settings
     }
@@ -102,16 +108,28 @@ struct DuoWindowPresentations: ViewModifier {
       settingsOpenPage = page
       syncService.settingsRequestedPage = nil
     }
+    .onChange(of: syncService.linearPanePresented, initial: true) { _, presented in
+      linearAsCover = presented ? duo.isWide : nil
+    }
+    .onChange(of: syncService.attentionDrawerPresented, initial: true) { _, presented in
+      activityAsSheet = presented && !wideLandscape && !chrome.hubHostsActivity
+    }
+    .onChange(of: postureIsWideLandscape, initial: true) { _, wide in
+      adeWithoutAnimation {
+        laidOutWideLandscape = wide
+        if !wide, syncService.attentionDrawerPresented, !chrome.hubHostsActivity { activityAsSheet = true }
+      }
+    }
     .sheet(isPresented: shown(syncService.bindings.attentionDrawerPresented, when: activitySheet), onDismiss: { rootSheetDismissed("activity") }) {
       ActivityDrawerSheet()
         .environmentObject(syncService)
         .environmentObject(syncService.attentionDrawer)
         .laneShareRootSheet("activity")
     }
-    .sheet(isPresented: shown(syncService.bindings.linearPanePresented, when: !duo.isWide), onDismiss: { rootSheetDismissed("linear") }) {
+    .sheet(isPresented: shown(syncService.bindings.linearPanePresented, when: !linearWindow), onDismiss: { rootSheetDismissed("linear") }) {
       linear
     }
-    .fullScreenCover(isPresented: shown(syncService.bindings.linearPanePresented, when: duo.isWide), onDismiss: { rootSheetDismissed("linear") }) {
+    .fullScreenCover(isPresented: shown(syncService.bindings.linearPanePresented, when: linearWindow), onDismiss: { rootSheetDismissed("linear") }) {
       linear
     }
   }
@@ -127,7 +145,7 @@ struct DuoWindowPresentations: ViewModifier {
   }
 
   private var linear: some View {
-    LinearPaneSheet(syncService: syncService)
+    LinearPaneSheet(syncService: syncService, isWindow: linearWindow)
       .environmentObject(syncService)
       .laneShareRootSheet("linear")
   }
@@ -216,45 +234,44 @@ struct DuoActivityStateMenu: View {
 
 // MARK: - Settings
 
-/// Settings held landscape on the inner display: Apple Settings' two columns,
-/// the settings list on the left and the page a row opens on the right. A book
-/// fold puts each on its own page. Held upright it is the phone's stack.
-struct DuoSettingsSplit<Sidebar: View, Landing: View, Page: View>: View {
+/// Settings at any width. Held landscape on the inner display: Apple Settings'
+/// two columns, the settings list on the left and the page a row opens on the
+/// right (a book fold puts each on its own page). Everywhere else it is the
+/// phone's one stack, the page pushed over the list.
+///
+/// The page's stack is the same one in both: a turn or a fold brings the list
+/// in beside it or puts it under it, and the open page, everything pushed on
+/// it and its scroll stay.
+struct DuoSettingsSplit<Sidebar: View, Page: View>: View {
   /// Closes Settings. Its button sits on the page column, the trailing stack,
   /// so held landscape iOS puts it at the top of the edge bar under the
   /// thumb; the list column carries none.
   let onClose: () -> Void
-  /// The row the landing page belongs to, drawn selected until another row
-  /// is picked.
-  var landingTitle: String?
-  /// The open row, owned by the caller so it outlives a pose change (this
-  /// view's own state goes with its layout). Nil keeps it here.
-  var openPage: Binding<String?>? = nil
+  /// The row whose page the right column opens on.
+  let landingTitle: String
+  /// The open row; nil is the list alone (never beside a page column).
+  let openPage: Binding<String?>
   @ViewBuilder var sidebar: () -> Sidebar
-  @ViewBuilder var landing: () -> Landing
   /// The page for a picked row's title. Built on every pass, not kept from
   /// the tap, so the page shows what its values are now.
   @ViewBuilder var page: (String) -> Page
 
-  /// The row whose page fills the right column; nil while the landing page
-  /// shows. Rows read it through `\.duoSettingsSelection`.
-  @State private var ownSelection: String?
+  @Environment(\.duoLayout) private var duo
   private var selection: String? {
-    get { openPage?.wrappedValue ?? ownSelection }
-    nonmutating set {
-      if let openPage { openPage.wrappedValue = newValue } else { ownSelection = newValue }
-    }
+    get { openPage.wrappedValue }
+    nonmutating set { openPage.wrappedValue = newValue }
   }
   /// Counts the picks; each one rebuilds the right column's stack.
   @State private var picks = 0
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
-      if landscape && !fold.isStacked {
-        // Two stacks side by side, not a `NavigationSplitView`: the split
-        // owns its page column's pushes and keeps one on top across a new
-        // stack, so a picked row could not replace a pushed page.
-        HStack(spacing: 0) {
+      let split = duo.isWide && landscape && !fold.isStacked
+      // Two stacks side by side, not a `NavigationSplitView`: the split
+      // owns its page column's pushes and keeps one on top across a new
+      // stack, so a picked row could not replace a pushed page.
+      HStack(spacing: 0) {
+        if split {
           NavigationStack {
             sidebar()
               .duoLeadingColumnContent()
@@ -272,36 +289,47 @@ struct DuoSettingsSplit<Sidebar: View, Landing: View, Page: View>: View {
           .frame(width: sidebarWidth(fold: fold, size: size))
           DuoSeam(axis: .vertical, foldRect: fold.frame)
             .ignoresSafeArea(.container, edges: .vertical)
-          // Every page in this column, and every page it pushes, carries
-          // Close (`settingsPageClose`). A pick gives the stack a new
-          // identity, so a page the last row pushed goes with it, even when
-          // the same row is picked again.
-          NavigationStack {
-            if let selection {
-              page(selection)
+        }
+        // Every page in this stack, and every page it pushes, carries
+        // Close (`settingsPageClose`). A pick beside the list gives the stack
+        // a new identity, so a page the last row pushed goes with it, even
+        // when the same row is picked again.
+        StackOpensWithPages(path: path(split: split)) {
+          Group {
+            if split {
+              // Under a page always, so it is never seen.
+              ADEColor.pageBackground.ignoresSafeArea()
             } else {
-              landing()
+              sidebar()
+                .environment(\.settingsRootPush, SettingsRootPushAction { selection = $0 })
             }
           }
-          .id(picks)
-          .environment(\.settingsClose, onClose)
+          .navigationDestination(for: String.self) { title in
+            page(title)
+              .environment(\.settingsRootPush, nil)
+              // Beside the list there is nothing to go back to.
+              .navigationBarBackButtonHidden(split)
+          }
         }
-      } else {
-        // Held upright: one stack. The open row is its pushed page, so a fold
-        // from the two columns keeps the page that was open.
-        NavigationStack(path: Binding(
-          get: { selection.map { [$0] } ?? [] },
-          set: { selection = $0.first }
-        )) {
-          sidebar()
-            .environment(\.settingsRootPush, SettingsRootPushAction { selection = $0 })
-            .navigationDestination(for: String.self) { title in
-              page(title).environment(\.settingsRootPush, nil)
-            }
-        }
+        .id(picks)
         .environment(\.settingsClose, onClose)
+        .hubHeaderStaysOnTop(!duo.isWide)
+      }
+      // The page beside the list is the open one from here on, so a fold keeps it.
+      .onChange(of: split, initial: true) { _, split in
+        if split, selection == nil { selection = landingTitle }
       }
     }
+  }
+
+  private func path(split: Bool) -> Binding<[String]> {
+    Binding(
+      get: { split ? [selection ?? landingTitle] : (selection.map { [$0] } ?? []) },
+      set: { next in
+        guard !split, selection != next.first else { return }
+        selection = next.first
+      }
+    )
   }
 
   private var selectionBinding: Binding<String?> {
@@ -385,63 +413,65 @@ private struct SettingsPageCloseItem: ViewModifier {
 
 // MARK: - Linear
 
-/// Linear on the inner display: desktop's three panes. Held landscape, the
-/// views rail and the issue list share the leading column and the selected
-/// issue fills the detail column (one page each when book-folded). A roomy
-/// portrait iPad keeps that layout. A narrow upright window or a laptop
-/// fold puts the issues above the detail.
+/// Linear in every form it takes. On the inner display it is desktop's three
+/// panes: held landscape, the views rail and the issue list share the leading
+/// column and the selected issue fills the detail column (one page each when
+/// book-folded). A roomy portrait iPad keeps that layout. A narrow upright
+/// window or a laptop fold puts the issues above the detail. Everywhere else
+/// it is the phone's one stack, the issue pushed over the list.
 ///
-/// The selected issue is the first `.issue` route of the pane's own path, so
-/// deep links and the launch flow keep working unchanged: a launch pushes onto
-/// the detail column's stack.
+/// The selected issue is the first `.issue` route of the pane's own path, and
+/// its stack is the same one in every form: a fold or a turn moves the list
+/// beside it, above it or under it, and the open issue, the launch pushed on
+/// it and what is typed there stay.
 struct DuoLinearWindow<IssueList: View, Destination: View>: View {
   @ObservedObject var store: LinearPaneStore
   @Binding var path: [LinearRoute]
-  let onClose: () -> Void
+  /// Room for the issues beside or above the open one.
+  let showsColumns: Bool
   @ViewBuilder var issueList: () -> IssueList
   @ViewBuilder var destination: (LinearRoute) -> Destination
 
+  @Environment(\.duoLayout) private var duo
   @State private var listPath: [LinearRoute] = []
+  /// Counts the issues picked in the list; each one gets a stack of its own.
+  @State private var picks = 0
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
       let flatLeadingWidth = min(420, size.width * 0.44)
-      if case .sideBySide(let rect) = fold {
-        // The rail stays with the issue list. The detail stack begins at
-        // the far edge of the reserved region, even as its width changes.
-        HStack(spacing: 0) {
-          issuesColumn
-            .frame(width: max(0, min(rect.minX, size.width)))
-          DuoSeam(axis: .vertical, foldRect: rect)
-            .ignoresSafeArea(.container, edges: .vertical)
-          detailColumn
-            .frame(maxWidth: .infinity)
+      let sideBySide = switch fold {
+      case .sideBySide: true
+      case .stacked: false
+      case .none: landscape || flatLeadingWidth >= 360
+      }
+      // Folded, the list is exactly one page: the detail begins at the far
+      // edge of the reserved region, even as its width changes.
+      let listWidth = fold.frame.map { max(0, min($0.minX, size.width)) } ?? flatLeadingWidth
+      let listHeight = fold.frame.map { max(0, min($0.minY, size.height)) } ?? floor(size.height * 0.5)
+      let columns = sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+      columns {
+        if showsColumns {
+          issuesColumn(sideBySide: sideBySide)
+            .frame(width: sideBySide ? listWidth : nil, height: sideBySide ? nil : listHeight)
+          DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
         }
-      } else if !fold.isStacked && (landscape || flatLeadingWidth >= 360) {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-          issuesColumn
-            .navigationSplitViewColumnWidth(flatLeadingWidth)
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-          detailColumn
-        }
-        .navigationSplitViewStyle(.balanced)
-      } else {
-        DuoTwoPages {
-          issuesColumn
-        } second: {
-          detailColumn
-        }
+        openStack
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
-    .environment(\.linearIssueSelection, LinearIssueSelection(
-      selectedIssueId: selectedIssue?.id,
-      select: { issue in
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
-          path = [.issue(issue)]
-        }
+    .environment(\.linearIssueSelection, showsColumns
+      ? LinearIssueSelection(selectedIssueId: selectedIssue?.id, select: { select($0) })
+      : LinearIssueSelection())
+    .onChange(of: showsColumns) { _, columns in
+      guard !columns else { return }
+      // The page pushed on the list stays open where the list has no column.
+      // With Linear disconnected it goes: the list's place asks to connect.
+      adeWithoutAnimation {
+        if !duo.isWide { path += listPath }
+        listPath = []
       }
-    ))
+    }
   }
 
   private var selectedIssue: NormalizedLinearIssue? {
@@ -449,9 +479,19 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
     return issue
   }
 
+  private func select(_ issue: NormalizedLinearIssue) {
+    if path.first == .issue(issue) {
+      withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) { path = [.issue(issue)] }
+    } else {
+      // A new stack shows the issue at once instead of sliding it over the last one.
+      picks += 1
+      path = [.issue(issue)]
+    }
+  }
+
   /// The rail and the list, in a stack of their own so the list's gear can
   /// still push the connection screen.
-  private var issuesColumn: some View {
+  private func issuesColumn(sideBySide: Bool) -> some View {
     NavigationStack(path: $listPath) {
       HStack(alignment: .top, spacing: 0) {
         DuoLinearViewsRail(store: store)
@@ -460,6 +500,8 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
           .padding(.vertical, 8)
         issueList()
       }
+      // As `duoLeadingColumnContent`, only while the column ends at a divider.
+      .ignoresSafeArea(.container, edges: sideBySide ? .trailing : [])
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationDestination(for: LinearRoute.self) { route in
         destination(route)
@@ -467,33 +509,36 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
     }
   }
 
-  private var detailColumn: some View {
-    NavigationStack(path: detailPath) {
+  private var openStack: some View {
+    NavigationStack(path: openPath) {
       Group {
-        if let selectedIssue {
-          destination(.issue(selectedIssue))
-            .id(selectedIssue.id)
-        } else {
+        if showsColumns {
           ContentUnavailableView(
             "Select an issue",
             systemImage: "list.bullet.rectangle",
             description: Text("Pick an issue to read it here, then launch it into a lane.")
           )
           .background(ADEColor.pageBackground.ignoresSafeArea())
+        } else {
+          issueList()
         }
       }
       .navigationDestination(for: LinearRoute.self) { route in
         destination(route)
+          // Beside the list there is nothing to go back to.
+          .navigationBarBackButtonHidden(showsColumns && selectedIssue != nil && route == path.first)
       }
     }
+    .id(picks)
   }
 
-  /// The detail column's own stack: everything after the selected issue.
-  private var detailPath: Binding<[LinearRoute]> {
+  private var openPath: Binding<[LinearRoute]> {
     Binding(
-      get: { selectedIssue == nil ? path : Array(path.dropFirst()) },
-      set: { rest in
-        path = (selectedIssue.map { [.issue($0)] } ?? []) + rest
+      get: { path },
+      set: { next in
+        // The issue beside the list is changed there, never popped.
+        guard !(showsColumns && selectedIssue != nil && next.isEmpty) else { return }
+        path = next
       }
     )
   }
@@ -746,7 +791,6 @@ private struct DuoGitHubDiagnosticsFixture: View {
 private struct DuoFilesFixture: View {
   var body: some View {
     FilesRootScreen(
-      isTabActive: true,
       selectedWorkspaceId: DuoWindowsFixtureData.workspace.id,
       navigationPath: [
         .editor(
@@ -865,7 +909,7 @@ private struct DuoLinearFixture: View {
   @State private var path: [LinearRoute] = [.issue(DuoLinearFixtureSync.issues[1])]
 
   var body: some View {
-    DuoLinearWindow(store: store, path: $path, onClose: {}) {
+    DuoLinearWindow(store: store, path: $path, showsColumns: true) {
       LinearIssueListScreen(store: store)
     } destination: { route in
       switch route {

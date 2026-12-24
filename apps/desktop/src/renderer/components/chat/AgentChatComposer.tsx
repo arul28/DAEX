@@ -288,6 +288,7 @@ import { LinearMark, LINEAR_BRAND } from "../lanes/linearBrand";
 import { LinearPaneModal } from "../app/LinearPaneModal";
 import { Banner } from "../ui/notice";
 import { AskQuestionComposer } from "./AskQuestionComposer";
+import { PromptCardStopProvider } from "./PromptCard";
 import {
   peekClosingPendingInputs,
   restoredPendingInputDraft,
@@ -388,6 +389,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
+import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
@@ -1747,6 +1749,8 @@ function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | 
   return snapshot.configOptions.find((option) => option.id === snapshot.modeConfigId || option.category === "mode") ?? null;
 }
 
+const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
+
 /** Inline display of a single pending (queued) steer message with cancel and edit controls. */
 function PendingSteerItem({
   steer,
@@ -1768,7 +1772,8 @@ function PendingSteerItem({
   };
   capability: ActiveTurnSendCapability;
   onCancel: () => void;
-  onEdit: () => void;
+  /** Left out while the message is still on its way: there is nothing to edit yet. */
+  onEdit?: () => void;
   onSendNow?: () => void;
   onInterrupt?: () => void;
   /** Present only when the queue can be reordered and holds more than one row. */
@@ -1901,16 +1906,18 @@ function PendingSteerItem({
               </button>
             </SmartTooltip>
           ) : null}
-          <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
-            <button
-              type="button"
-              onClick={onEdit}
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
-              aria-label="Edit queued message"
-            >
-              <PencilSimple size={11} />
-            </button>
-          </SmartTooltip>
+          {onEdit ? (
+            <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
+              <button
+                type="button"
+                onClick={onEdit}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Edit queued message"
+              >
+                <PencilSimple size={11} />
+              </button>
+            </SmartTooltip>
+          ) : null}
           <SmartTooltip forceEnabled content={{ label: "Remove queued message", description: "Remove this steer message from the queue without interrupting the active turn." }}>
             <button
               type="button"
@@ -2287,6 +2294,7 @@ function ActiveTurnStopButton({
       <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
         <button
           type="button"
+          data-stop-shell=""
           className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
           aria-label="Stop active turn"
           onClick={onStop}
@@ -2299,7 +2307,7 @@ function ActiveTurnStopButton({
 
   return (
     <div className="relative inline-flex items-center">
-      <div className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
+      <div data-stop-shell="" className="inline-flex items-center overflow-hidden rounded-lg border border-red-500/25 bg-red-500/[0.08]">
         <SmartTooltip forceEnabled content={{ label: selectedCopy.label, description: selectedCopy.description, shortcut: `${modifierKeyLabel}+.` }}>
           <button
             type="button"
@@ -2604,6 +2612,7 @@ function AgentChatComposerImpl({
   onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
+  readSavedMentionModels,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
   cursorAvailabilityMode,
@@ -2661,6 +2670,7 @@ function AgentChatComposerImpl({
   pendingInput,
   pendingInputQueue,
   onSelectPendingInput,
+  pendingInputLoading = null,
   approvalResponding,
   pendingInputError,
   pendingInputRestoredDraft,
@@ -2747,6 +2757,8 @@ function AgentChatComposerImpl({
   promptSuggestion,
   onDismissPromptSuggestion,
   pendingSteers = [],
+  outgoingMessages = NO_OUTGOING_MESSAGES,
+  onCancelOutgoingMessage,
   onCancelSteer,
   onEditSteer,
   onDispatchSteerInline,
@@ -2863,6 +2875,11 @@ function AgentChatComposerImpl({
    * `availableModelIds`, which a running chat narrows to what it can switch to.
    */
   mentionModelIds?: string[];
+  /**
+   * Set while the chat's DAEX Cloud computer can't be asked (asleep, deleted):
+   * reads the models it saved. Answers whether the list is whole.
+   */
+  readSavedMentionModels?: () => Promise<boolean>;
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
@@ -2994,6 +3011,12 @@ function AgentChatComposerImpl({
    */
   pendingInputQueue?: readonly PendingInputStackEntry[];
   onSelectPendingInput?: (itemId: string) => void;
+  /**
+   * This chat is still loading, so a card may be open that `pendingInput` does
+   * not show yet: nothing of it is read ("unread"), or only what arrived before
+   * its history ("partial").
+   */
+  pendingInputLoading?: "unread" | "partial" | null;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -3074,7 +3097,8 @@ function AgentChatComposerImpl({
   /** Absent hides the Daybreak switch. */
   onCodexDaybreakChange?: (enabled: boolean) => void;
   onCursorCloudServiceTierChange?: (tier: CursorCloudServiceTier | null) => void;
-  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent) => void;
+  /** `fromBox`: the box rewrote its own text around a chip (a space, a token); the person typed nothing. */
+  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent, fromBox?: boolean) => void;
   /** Persisted display labels keyed by their canonical mention token. */
   mentionLabels?: Record<string, string>;
   onMentionLabelChange?: (token: string, title: string) => void;
@@ -3154,6 +3178,9 @@ function AgentChatComposerImpl({
     attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[];
   }>;
+  /** Messages for that list that are still on their way to the chat's computer, oldest first. */
+  outgoingMessages?: readonly OutgoingMessage[];
+  onCancelOutgoingMessage?: (clientSendId: string) => void;
   onCancelSteer?: (steerId: string) => void;
   onEditSteer?: (
     steerId: string,
@@ -3805,25 +3832,37 @@ function AgentChatComposerImpl({
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
-  // quiet row. A read only: it never wakes a sleeping computer.
+  // quiet row. A read only: it never wakes a sleeping computer, whose saved
+  // list answers instead. A list that may lack some models says so.
   const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
+  const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   useEffect(() => {
-    if (!modelMentionMenuOpen || !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) return;
+    if (!modelMentionMenuOpen) return;
+    if (!readSavedMentionModels && !runtimeCatalogScopeNeedsRefresh(modelCatalogScopeKey)) {
+      setModelMentionsPartial(false);
+      return;
+    }
     let cancelled = false;
     const pin = modelRuntimePinRef.current;
+    const read = readSavedMentionModels
+      ? readSavedMentionModels()
+      : refreshRuntimeCatalogScope({
+        scopeKey: modelCatalogScopeKey,
+        ...(pin ? { pin } : {}),
+      // No answer, and this window never had the list: a computer that is off, or a lost connection.
+      }).then((result) => result.status !== "error" || getSharedRuntimeCatalog(modelCatalogScopeKey) != null);
     setModelMentionsLoading(true);
-    void refreshRuntimeCatalogScope({
-      scopeKey: modelCatalogScopeKey,
-      ...(pin ? { pin } : {}),
-    }).finally(() => {
-      if (!cancelled) setModelMentionsLoading(false);
+    void read.catch(() => false).then((whole) => {
+      if (cancelled) return;
+      setModelMentionsPartial(!whole);
+      setModelMentionsLoading(false);
     });
     return () => {
       cancelled = true;
       setModelMentionsLoading(false);
     };
-  }, [modelCatalogScopeKey, modelMentionMenuOpen]);
+  }, [modelCatalogScopeKey, modelMentionMenuOpen, readSavedMentionModels]);
   // A model chip being edited: which chip, which part, which option is lit.
   // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
   // the popover; before that (auto-opened right after picking the chip), typing
@@ -5409,14 +5448,14 @@ function AgentChatComposerImpl({
     };
   }, [useRichComposer]);
 
-  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent) => {
+  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent, fromBox = false) => {
     lastSerializedDraftRef.current = value;
     const pending = unackedLocalDraftsRef.current;
     if (pending[pending.length - 1] !== value) {
       pending.push(value);
       if (pending.length > 32) pending.shift();
     }
-    onDraftChange(value, editIntent);
+    onDraftChange(value, editIntent, fromBox);
   }, [onDraftChange]);
 
   const syncRichDraft = useCallback(() => {
@@ -7286,7 +7325,7 @@ function AgentChatComposerImpl({
 
     const next = serializeRichEditor();
     if (next === lastSerializedDraftRef.current) return;
-    emitRichDraft(next);
+    emitRichDraft(next, undefined, true);
   }, [appControlContextItems, askQuestionActive, attachments, builtInBrowserContextItems, chipIds, createAppControlContextChipNode, createBuiltInBrowserContextChipNode, createIosContextChipNode, draft, emitRichDraft, getRichCursorTextOffset, hydrateMentionChipsInEditor, imagePreviewUrls, insertAttachmentChipAt, insertNodeAtTextOffset, iosElementContextItems, mentionLabels, openCloudChipSegment, openModelChipSegment, pendingImageAttachments, reconcileAttachmentChipsInEditor, restoreRichCaretAtTextOffset, serializeRichEditor, syncAttachmentChipNodes, tokenizeSmartLinksInEditor, useRichComposer]);
 
   // Linked hover glow, composer side: the chip(s) of the hovered tray item
@@ -8374,6 +8413,7 @@ function AgentChatComposerImpl({
   const stableOnAddAttachment = useLatestCallback(onAddAttachment);
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
+  const questionSeenOpenRef = useRef(false);
   useLayoutEffect(() => {
     if (!questionOwnerId) return;
     // The first pass for a chat that just came into this composer: the pane
@@ -8382,7 +8422,9 @@ function AgentChatComposerImpl({
     // old behaviour for that one visit.
     const cameIntoView = questionOwnerSeenRef.current !== questionOwnerId;
     questionOwnerSeenRef.current = questionOwnerId;
+    if (cameIntoView) questionSeenOpenRef.current = false;
     if (askQuestionActive) {
+      questionSeenOpenRef.current = true;
       // Several questions in a row keep the first set-aside text.
       if (draftsSetAsideForQuestion.has(questionOwnerId)) return;
       if (cameIntoView) {
@@ -8396,11 +8438,16 @@ function AgentChatComposerImpl({
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
     if (saved === undefined) return;
+    // Back in a chat whose question may still be open: the text in the editor is
+    // the answer left there. Letting go now would set that aside as a message.
+    // A card seen open on this visit and gone from a partial read did close.
+    if (pendingInputLoading === "unread") return;
+    if (pendingInputLoading === "partial" && !questionSeenOpenRef.current) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
     if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
+  }, [askQuestionActive, getComposerDraft, pendingInputLoading, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.
@@ -9354,6 +9401,8 @@ function AgentChatComposerImpl({
    * editor moves into the card and stays fully live.
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
+  // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
+  const pendingCardKey = pendingInput ? `${sessionId ?? ""}:${pendingInput.itemId ?? pendingInput.requestId}` : undefined;
   const selectedIosContext = iosElementContextItems.find((item) => item.id === selectedIosContextId) ?? null;
   const selectedAppControlContext = appControlContextItems.find((item) => item.id === selectedAppControlContextId) ?? null;
   const selectedBuiltInBrowserContext = builtInBrowserContextItems.find((item) => item.id === selectedBuiltInBrowserContextId) ?? null;
@@ -10464,6 +10513,7 @@ function AgentChatComposerImpl({
       onPrSearch={onSearchPullRequests}
       modelOptions={modelMentionOptions}
       modelsLoading={modelMentionsLoading}
+      modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
       cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
       anchor={commandMenuAnchor}
@@ -10471,7 +10521,7 @@ function AgentChatComposerImpl({
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {
@@ -10500,6 +10550,26 @@ function AgentChatComposerImpl({
     />
   ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
 
+  /* Hiding the model / permission / effort row while a question blocks is the
+     point; hiding the whole footer took the interrupt with it. A question always
+     arrives mid-turn, and handleKeyDown (which owns Cmd+.) is bound to the
+     textarea that is no longer rendered, so without this the user's only exit
+     from a running turn is Decline. */
+  const nativeCard = askQuestionRequest ? readNativeInputCard(askQuestionRequest) : null;
+  // Every card carries Stop itself but the texting one, which has its own frame.
+  const stopInFooter = nativeCard?.kind === "scout-texting";
+  const cardStopButton = askQuestionRequest && turnActive ? (
+    <ActiveTurnStopButton
+      mode={effectiveStopMode}
+      allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
+      backgroundJobCount={backgroundJobCount}
+      childChatCount={childChatCount}
+      provider={sessionProvider}
+      onModeChange={updateActiveTurnStopMode}
+      onStop={() => onInterrupt(effectiveStopMode)}
+    />
+  ) : null;
+
   const composerShell = (
       <ChatComposerShell
       mode={surfaceMode}
@@ -10522,7 +10592,7 @@ function AgentChatComposerImpl({
         ) : null}
         {askQuestionRequest ? null : pendingInput.kind === "plan_approval" ? (
           <ChatProposedPlanCard
-            key={pendingInput.itemId ?? pendingInput.requestId}
+            key={pendingCardKey}
             source={pendingInput.source}
             chatProvider={sessionProvider}
             subagent={pendingInput.subagent ?? null}
@@ -10551,7 +10621,7 @@ function AgentChatComposerImpl({
           // one agent card frame. An old host's card gets the descriptor
           // derived here (`agentCardForRequest`).
           <AgentCardComposer
-            key={pendingInput.itemId ?? pendingInput.requestId}
+            key={pendingCardKey}
             request={pendingInput}
             card={pendingAgentCard}
             chatProvider={sessionProvider}
@@ -10996,23 +11066,8 @@ function AgentChatComposerImpl({
         </>
       }
       footer={askQuestionRequest ? (
-        /* Hiding the model / permission / effort row while a question blocks is
-           the point; hiding the whole footer took the interrupt with it. A
-           question always arrives mid-turn, and handleKeyDown (which owns
-           Cmd+.) is bound to the textarea that is no longer rendered — so
-           without this the user's only exit from a running turn is Decline. */
-        turnActive ? (
-          <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">
-            <ActiveTurnStopButton
-              mode={effectiveStopMode}
-              allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
-              backgroundJobCount={backgroundJobCount}
-              childChatCount={childChatCount}
-              provider={sessionProvider}
-              onModeChange={updateActiveTurnStopMode}
-              onStop={() => onInterrupt(effectiveStopMode)}
-            />
-          </div>
+        cardStopButton && stopInFooter ? (
+          <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
         <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
@@ -11081,6 +11136,7 @@ function AgentChatComposerImpl({
         </div>
       )}
     >
+      <PromptCardStopProvider value={stopInFooter ? null : cardStopButton}>
       {(() => {
         /*
          * One editor, two homes.
@@ -11489,7 +11545,6 @@ function AgentChatComposerImpl({
         </div>
         );
 
-        const nativeCard = readNativeInputCard(askQuestionRequest);
         if (askQuestionRequest && nativeCard?.kind === "secret") {
           const secretRequestCard = nativeCard.card;
           // The private secret card. Its value travels only as the answer to
@@ -11497,7 +11552,7 @@ function AgentChatComposerImpl({
           // touched, so nothing typed here can ride a later message.
           return (
             <ProjectSecretRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={secretRequestCard}
               responding={approvalResponding ?? false}
@@ -11518,7 +11573,7 @@ function AgentChatComposerImpl({
           // machine, and a refusal comes back as `pendingInputError`.
           return (
             <IntegrationConnectComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
@@ -11535,7 +11590,7 @@ function AgentChatComposerImpl({
           // `pendingInputError`.
           return (
             <PasswordLoginRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11555,7 +11610,7 @@ function AgentChatComposerImpl({
           // `pendingInputError`.
           return (
             <McpServerRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11573,7 +11628,7 @@ function AgentChatComposerImpl({
           // `pendingInputError` and keeps the card open.
           return (
             <MachineRemovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11589,7 +11644,7 @@ function AgentChatComposerImpl({
           // the scout's computer closes the card once the first text is in.
           return (
             <ScoutTextingComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11602,7 +11657,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "connection-approval") {
           return (
             <ConnectionApprovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11617,7 +11672,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "composio-connect") {
           return (
             <ComposioConnectComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11632,7 +11687,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "cloud-lane-approval") {
           return (
             <CloudLaneApprovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11647,7 +11702,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "apple-plan") {
           return (
             <ApplePlanComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11662,7 +11717,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "project-publish") {
           return (
             <PublishProjectCard
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11678,7 +11733,8 @@ function AgentChatComposerImpl({
         if (askQuestionRequest) {
           return (
             <AskQuestionComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
+              chatId={sessionId ?? null}
               request={askQuestionRequest}
               chatProvider={sessionProvider}
               responding={approvalResponding ?? false}
@@ -11734,12 +11790,12 @@ function AgentChatComposerImpl({
         return (
           <>
       {/* Pending steers queue — shows queued messages above the input */}
-      {pendingSteers.length > 0 ? (
+      {pendingSteers.length + outgoingMessages.length > 0 ? (
         <div className="px-2 pb-1 pt-2">
         <div
           className="space-y-1"
           role="list"
-          aria-label={pendingSteers.length === 1 ? "Queued message" : `${pendingSteers.length} queued messages`}
+          aria-label={pendingSteers.length + outgoingMessages.length === 1 ? "Queued message" : `${pendingSteers.length + outgoingMessages.length} queued messages`}
         >
           {orderedPendingSteers.map((steer, index) => (
             <PendingSteerItem
@@ -11777,6 +11833,25 @@ function AgentChatComposerImpl({
               onInterrupt={onDispatchSteerInterrupt ? () => onDispatchSteerInterrupt(steer.steerId) : undefined}
             />
           ))}
+          {outgoingMessages.map((message) => (
+            <PendingSteerItem
+              key={message.clientSendId}
+              steer={{ ...message, steerId: message.clientSendId }}
+              capability={activeTurnSendCapability}
+              statusLabel={message.state === "sending" ? "Sending…" : "Queued"}
+              statusHint={message.state === "sending" ? "On its way to the chat's computer." : "Sent when this turn ends."}
+              attachmentTray={message.attachments.length || message.contextAttachments.length ? (
+                <ChatAttachmentTray
+                  attachments={message.attachments}
+                  contextAttachments={message.contextAttachments}
+                  machinePin={composerMachineBinding}
+                  mode={surfaceMode}
+                  className="mt-1 gap-1.5 px-0 py-0"
+                />
+              ) : null}
+              onCancel={() => onCancelOutgoingMessage?.(message.clientSendId)}
+            />
+          ))}
         </div>
           {queueLimitNote ? (
             <p className="px-1 pt-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/40">{queueLimitNote}</p>
@@ -11788,6 +11863,7 @@ function AgentChatComposerImpl({
           </>
         );
       })()}
+      </PromptCardStopProvider>
       </ChatComposerShell>
   );
 

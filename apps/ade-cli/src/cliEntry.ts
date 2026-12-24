@@ -2,6 +2,7 @@
 // Keep the same prelude as cli.ts, including delegation before any RPC.
 import "./lib/nodeWarnings";
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 import "./lib/packagedRuntimeFlag";
 import { isCliMainArgv } from "./lib/cliDelegation";

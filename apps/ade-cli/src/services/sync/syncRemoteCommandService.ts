@@ -33,6 +33,7 @@ import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/s
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
+import { laneSetupFailure } from "../../../../desktop/src/shared/laneSetupBackground";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
 import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
@@ -465,6 +466,8 @@ import {
 import { createArchiveService } from "../../../../desktop/src/main/services/archive/archiveService";
 import { resolveChatCreateModel } from "../../../../desktop/src/main/services/chat/chatCreateModelResolution";
 import {
+  clientSendIdField,
+  clientSubmittedAtField,
   parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
@@ -3188,6 +3191,8 @@ function parseAgentChatSteerArgs(value: Record<string, unknown>): AgentChatSteer
     ...(includeThreadComments ? { includeThreadComments: true } : {}),
     ...guestCommentsField(includeThreadComments, value.includeGuestComments),
     ...excludedThreadCommentsField(includeThreadComments, value.excludeThreadCommentClientIds),
+    ...clientSendIdField(value.clientSendId),
+    ...clientSubmittedAtField(value.clientSubmittedAtMs),
   };
 }
 
@@ -4611,7 +4616,10 @@ function registerLaneRemoteCommands({ args, register }: RemoteCommandRegistratio
         laneTemplateService: args.laneTemplateService ?? null,
       },
       laneId,
-    ).catch((error: unknown) => {
+    ).then((progress) => {
+      const failure = laneSetupFailure(progress);
+      if (failure) throw new Error(failure);
+    }).catch((error: unknown) => {
       args.logger.warn("sync.lane_default_setup_failed", {
         laneId,
         templateId: args.laneTemplateService?.getDefaultTemplateId() ?? null,

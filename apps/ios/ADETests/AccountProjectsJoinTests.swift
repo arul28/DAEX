@@ -259,6 +259,32 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(patched.asRemoteMachineProjectSummary.accountProjectId, "ap_1")
   }
 
+  /// An open project loses its PRs tab only when the computer said it is not
+  /// on GitHub (`repoOwner: null`), never because nobody has said yet.
+  @MainActor
+  func testPullRequestsHideOnlyForAProjectKnownNotOnGitHub() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: folder)
+    defer { database.close() }
+    let service = SyncService(database: database)
+    service.setActiveProjectForTesting(projectId: nil, rootPath: nil)
+    XCTAssertFalse(service.projectSupportsPullRequests, "no project open")
+    service.setActiveProjectForTesting(projectId: "p", rootPath: "/repo")
+    XCTAssertTrue(service.projectSupportsPullRequests, "not in the list yet")
+    for (fields, expected) in [
+      ("", true),
+      (#","repoOwner":null,"repoName":null"#, false),
+      (#","repoOwner":"owner","repoName":"repo""#, true),
+      (#","repoOwner":null,"repoName":null,"githubRepoId":42"#, true),
+      (#","repoScopeKey":"repo:gitlab.com/owner/repo""#, false),
+    ] {
+      let row = #"{"id":"p","displayName":"Repo","rootPath":"/repo","laneCount":0,"isAvailable":true,"isCached":true\#(fields)}"#
+      service.seedRemoteProjectCatalogForTesting([try JSONDecoder().decode(MobileProjectSummary.self, from: Data(row.utf8))])
+      XCTAssertEqual(service.projectSupportsPullRequests, expected, fields)
+    }
+  }
+
   func testOnlyGitHubOriginsGiveANameToMatch() {
     let cases: [(String?, String?)] = [
       ("github.com/Owner/Repo", "owner/repo"),
