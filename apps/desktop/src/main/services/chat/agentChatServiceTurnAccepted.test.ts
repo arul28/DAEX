@@ -695,34 +695,53 @@ describe("a Stop, and the next message at once", () => {
   };
 
   it.each([
-    { moment: "before the thread exists", waitsIn: "thread/start", reaches: ["second"] },
-    { moment: "while Codex takes the message", waitsIn: "turn/start", reaches: ["first", "second"] },
-  ])("Codex, stopped $moment: only the next message is answered", async ({ waitsIn, reaches }) => {
+    { moment: "before the thread exists", text: "first", waitsIn: "thread/start" },
+    { moment: "while it takes the message", text: "first", waitsIn: "turn/start", stops: "turn-1" },
+    { moment: "with a shell command that waits for the skill list", text: "!first", waitsIn: "skills/list" },
+    { moment: "while it takes a shell command", text: "!first", waitsIn: "thread/shellCommand", stops: "shell-1" },
+    { moment: "while it takes a review", text: "/review prompt first", waitsIn: "review/start", stops: "turn-1" },
+  ])("Codex, stopped $moment: only the next message is answered", async ({ text, waitsIn, stops }) => {
+    mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" });
     const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
-    const requests = (method: string) => mockState.codexRequestPayloads.filter((payload) => payload.method === method);
+    if (waitsIn === "skills/list") {
+      // An earlier chat saw a skill, so this one waits for its own Codex to list it.
+      mockState.codexResponseOverrides.set("skills/list", { skills: [{ name: "one-skill" }] });
+      const earlier = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId: earlier.id, text: "earlier" }, { awaitDispatch: true });
+      mockState.codexRequestPayloads.length = 0;
+    }
+    const asked = () => mockState.codexRequestPayloads
+      .filter((payload) => ["turn/start", "review/start", "thread/shellCommand"].includes(String(payload.method)))
+      .map((payload) => `${payload.method} ${JSON.stringify(payload.params).includes("second") ? "second" : "first"}`);
     const order: string[] = [];
     mockState.codexResponseOverrides.set("turn/interrupt", (payload) => {
       const { turnId } = payload.params as { turnId: string };
       setTimeout(() => {
-        order.push(`${turnId} ended after ${requests("turn/start").length} start`);
+        order.push(`${turnId} ended after ${asked().length} request`);
         mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "interrupted" } } });
       }, 20);
       return {};
     });
+    // A real Codex answers a shell command with nothing, and names its turn right after.
+    mockState.codexResponseOverrides.set("thread/shellCommand", {});
     mockState.delayedCodexMethods.add(waitsIn);
-    await service.sendMessage({ sessionId, text: "first" });
-    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+    await service.sendMessage({ sessionId, text });
+    // Codex is asked for its skills twice: as it starts, and for this message once the thread exists.
+    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(waitsIn === "skills/list" ? 2 : 1));
     const stopping = service.interrupt({ sessionId });
     const next = service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
     await stopping;
     mockState.delayedCodexMethods.clear();
     mockState.flushCodexResponses();
+    if (stops === "shell-1") {
+      setTimeout(() => mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: stops, status: "inProgress" } } }), 5);
+    }
     await next;
 
-    expect(requests("turn/start").map((payload) => reaches.find((text) => JSON.stringify(payload.params).includes(text)))).toEqual(reaches);
+    expect(asked()).toEqual([...(stops ? [`${waitsIn} first`] : []), "turn/start second"]);
     // The stopped turn has ended before the next one starts, on the same thread.
-    expect(order).toEqual(waitsIn === "turn/start" ? ["turn-1 ended after 1 start"] : []);
-    expect(requests("thread/start")).toHaveLength(1);
+    expect(order).toEqual(stops ? [`${stops} ended after 1 request`] : []);
+    expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/start")).toHaveLength(1);
     expect(ends()).toEqual(["interrupted"]);
     expect(written("error")).toEqual([]);
   });
@@ -793,7 +812,7 @@ describe("a Stop, and the next message at once", () => {
     // The stopped turn still waits for Claude's next message when the new one starts.
     await service.interrupt({ sessionId });
     await service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
-    return { ...chat, emit, says, ended, shown, first: stopped, second: idOf("second") };
+    return { ...chat, emit, says, ended, shown, send, first: stopped, second: idOf("second") };
   };
   const interruptedNote = { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } };
 
@@ -811,6 +830,29 @@ describe("a Stop, and the next message at once", () => {
     await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
     expect(shown().replace("steered. ", "")).toBe("one. two and more");
     expect(written("error")).toEqual([]);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+  });
+
+  // Recorded the same day: the steer's answer starts within a second of the result it interrupted, and then Claude thinks.
+  it("Claude: a steer that interrupts the new message is answered whole", async () => {
+    const { service, sessionId, ends, emit, says, ended, shown, second, send } = await stoppedClaude();
+    vi.useFakeTimers();
+    try {
+      emit(interruptedNote, { type: "command_lifecycle", state: "started", command_uuid: second });
+      await service.steer({ sessionId, text: "steer", dispatchMode: "interrupt" });
+      const steer = send.mock.calls.flatMap(([message]) => typeof message === "string" ? [] : [message.uuid]).at(-1);
+      emit(ended(second, "stopped"), { type: "command_lifecycle", state: "started", command_uuid: steer });
+      await vi.advanceTimersByTimeAsync(900);
+      const message = { id: "msg-steer", role: "assistant", content: [{ type: "text", text: "steered and more" }] };
+      emit({ type: "stream_event", user_message_uuid: steer, event: { type: "message_start", message: { id: message.id } } });
+      await vi.advanceTimersByTimeAsync(3_000);
+      emit(says("steered", steer), says(" and more", steer), { type: "assistant", user_message_uuid: steer, message }, ended(steer));
+      await vi.advanceTimersByTimeAsync(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown()).toBe("one. steered and more");
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
 

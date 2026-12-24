@@ -821,14 +821,19 @@ armed for restart.
   Muse). It never runs alongside the first turn or loses its text.
 - **A Stop ends its own message, and the next message is answered once.** A
   Stop turns a Codex start into a shown turn: before Codex has the message, the
-  turn ends and `turn/start` is never sent; while Codex takes it, that turn is
-  interrupted, and the next message waits until it has ended. With no Stop, a
-  second message is still steered, queued or refused as during any Codex turn.
+  turn ends and Codex gets no request; while Codex takes it, that turn is
+  interrupted, and the next message waits until it has ended. The same holds
+  for `/review` and a shell command (`!`). Codex answers a shell command with
+  no turn id, so DAEX waits up to 2 s for the `turn/started` that names it. With
+  no Stop, a second message is still steered, queued or refused as during any
+  Codex turn.
   After a Stop, Claude still sends the rest of the stopped message and one
   `result`, which names the message Claude worked on: the first one or a steer.
   `claudeMessageOwner` keeps both out of the next turn. It holds text with no
-  name until Claude says whose it is, for 10 seconds at most. A new message waits for a Stop that
-  still runs (`waitForRunningStop`, 10 s at most).
+  name until Claude says whose it is, for 10 seconds at most. When Claude goes on
+  within a second of a `result` (to a steer that interrupted the turn, or by
+  itself), the same turn stays open and shows that whole answer. A new message
+  waits for a Stop that still runs (`waitForRunningStop`, 10 s at most).
   A Stop while a cloud computer still fetches the provider's sign-in ends the
   message for every agent (`endSendStoppedAtSignIn`).
 - Every unattended turn starts with a `Woke on schedule` divider.

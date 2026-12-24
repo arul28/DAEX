@@ -8410,6 +8410,8 @@ function codexThreadIdentityEnv(env: NodeJS.ProcessEnv): Record<string, string> 
 const CODEX_INLINE_COMMAND_TIMEOUT_MS = 10_000;
 const CODEX_STALL_RECONCILE_TIMEOUT_MS = 10_000;
 const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
+/** How long Codex has to name the turn of a shell command after it took the command. */
+const CODEX_SHELL_TURN_START_TIMEOUT_MS = 2_000;
 /** What a Cursor start throws when a Stop came during it. */
 const CURSOR_START_STOPPED = "Cursor session interrupted.";
 /** How long a message waits for a Stop that still runs in its chat. */
@@ -40735,6 +40737,24 @@ export function createAgentChatService(args: {
     if (turnsShownBeforeRuntime.get(managed.session.id)?.stopped) throw codexResumeStoppedError();
   };
 
+  /**
+   * A Stop that arrived before the turn existed had nothing to stop
+   * (`stopRequestedDuringTurnStart`); the turn has an id now, so carry it out.
+   * That Stop settled the queue by its own mode. The chat's next message waits
+   * for this start, so it runs after the stopped turn has ended.
+   */
+  const stopStartedCodexTurn = async (managed: ManagedChatSession): Promise<void> => {
+    try {
+      await interrupt({ sessionId: managed.session.id, mode: "stop_only" });
+      await waitForHostedTurnToSettleAfterInterrupt(managed, managed.session.id);
+    } catch (error) {
+      logger.warn("agent_chat.codex_stop_after_turn_start_failed", {
+        sessionId: managed.session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   const sendCodexMessage = async (
     managed: ManagedChatSession,
     args: {
@@ -40763,6 +40783,8 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     runtime.skillCatalogSettle ??= settleCodexSkillCatalog(managed, runtime);
     await runtime.skillCatalogSettle;
+    // No command below waits before its request, so this holds for `/review` and a shell command too.
+    assertCodexStartNotStopped(managed);
     const attachments = args.attachments ?? [];
     const resolvedAttachments = args.resolvedAttachments ?? attachments.map((attachment) => ({
       ...attachment,
@@ -41166,6 +41188,7 @@ export function createAgentChatService(args: {
         completeInlineCodexSlash(usageError);
         return;
       }
+      runtime.stopRequestedDuringTurnStart = false;
       runtime.awaitingTurnStart = true;
       let reviewResult: { turn?: { id?: string } };
       try {
@@ -41190,6 +41213,7 @@ export function createAgentChatService(args: {
         }
         runtime.activeTurnId = reviewTurnId;
         scheduleCodexNoFirstEventWatchdog(managed, runtime, reviewTurnId);
+        if (runtime.stopRequestedDuringTurnStart) await stopStartedCodexTurn(managed);
       }
       return;
     }
@@ -41212,7 +41236,10 @@ export function createAgentChatService(args: {
         completeInlineCodexSlash("This Codex app-server cannot run unsandboxed user shell commands.");
         return;
       }
-      if (!skipTurnStartForActiveComposerCommand) runtime.awaitingTurnStart = true;
+      if (!skipTurnStartForActiveComposerCommand) {
+        runtime.stopRequestedDuringTurnStart = false;
+        runtime.awaitingTurnStart = true;
+      }
       try {
         const shellResult = await runtime.request<{ turn?: { id?: string } }>("thread/shellCommand", {
           threadId: managed.session.threadId,
@@ -41230,8 +41257,20 @@ export function createAgentChatService(args: {
         }
         const shellTurnId = typeof shellResult.turn?.id === "string" ? shellResult.turn.id : null;
         if (!shellTurnId) {
-          runtime.awaitingTurnStart = false;
-          completeInlineCodexSlash();
+          // Codex answers `{}` and names the turn in the `turn/started` that
+          // follows, which takes it as this chat's turn (0.177).
+          const giveUpAt = performance.now() + CODEX_SHELL_TURN_START_TIMEOUT_MS;
+          while (runtime.awaitingTurnStart && performance.now() < giveUpAt) await sleepMs(10);
+          if (runtime.awaitingTurnStart) {
+            runtime.awaitingTurnStart = false;
+            completeInlineCodexSlash(runtime.stopRequestedDuringTurnStart
+              ? "Codex did not say which turn runs this command, so Stop could not end it. It can still be running."
+              : undefined);
+            return;
+          }
+          markDispatched();
+          persistChatState(managed);
+          if (runtime.stopRequestedDuringTurnStart && runtime.activeTurnId) await stopStartedCodexTurn(managed);
           return;
         }
         runtime.awaitingTurnStart = false;
@@ -41241,6 +41280,7 @@ export function createAgentChatService(args: {
         } else {
           runtime.activeTurnId = shellTurnId;
           scheduleCodexNoFirstEventWatchdog(managed, runtime, shellTurnId);
+          if (runtime.stopRequestedDuringTurnStart) await stopStartedCodexTurn(managed);
         }
       } catch (error) {
         runtime.awaitingTurnStart = false;
@@ -41628,22 +41668,7 @@ export function createAgentChatService(args: {
           turnId,
         });
       }
-      // A Stop that arrived before the turn existed had nothing to stop; the
-      // turn has an id now, so carry it out. That Stop settled the queue by its
-      // own mode. The chat's next message waits for this start, so it runs
-      // after the stopped turn has ended.
-      if (stopRequestedDuringStart) {
-        try {
-          await interrupt({ sessionId: managed.session.id, mode: "stop_only" });
-          await waitForHostedTurnToSettleAfterInterrupt(managed, managed.session.id);
-        } catch (error) {
-          logger.warn("agent_chat.codex_stop_after_turn_start_failed", {
-            sessionId: managed.session.id,
-            turnId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
+      if (stopRequestedDuringStart) await stopStartedCodexTurn(managed);
     }
     persistChatState(managed);
   };
@@ -44619,6 +44644,10 @@ export function createAgentChatService(args: {
           logStalePostResultTailDiscard(msg);
           continue;
         }
+
+        // Claude goes on at once with its next answer (to a steer that interrupted
+        // this turn, or by itself): this turn shows all of it, up to its own result.
+        if (resultSeen && msg.type === "stream_event" && msg.event.type === "message_start" && !msg.parent_tool_use_id) resultSeen = false;
 
         // system:init — capture data silently (no UI emission)
         if (msg.type === "system" && (msg as any).subtype === "init") {
@@ -80449,7 +80478,8 @@ export function createAgentChatService(args: {
       // just log), so the terminal set is guaranteed here instead.
       if (!isCursorTurnAlreadyReported(error)) {
         markSessionIdleWithFreshCache(managed);
-        emitCursorTurnFailed(managed, turn, classifyCursorTurnFailure(managed, error));
+        if (readErrorMessage(error) === CURSOR_START_STOPPED) emitCursorTurnInterrupted(managed, turn);
+        else emitCursorTurnFailed(managed, turn, classifyCursorTurnFailure(managed, error));
         persistChatState(managed);
         markCursorTurnReported(error);
       }
@@ -80486,7 +80516,8 @@ export function createAgentChatService(args: {
       await runCursorSdkTurnWithRecovery(managed, args);
     } catch (error) {
       // Stopped during the start: the shown turn ends as stopped, with no error card.
-      if (args.turnId && args.optimisticCursorTurnStart && readErrorMessage(error) === CURSOR_START_STOPPED) {
+      if (args.turnId && args.optimisticCursorTurnStart && readErrorMessage(error) === CURSOR_START_STOPPED
+        && !isCursorTurnAlreadyReported(error)) {
         setSessionIdle(managed);
         emitCursorTurnInterrupted(managed, {
           turnId: args.turnId,
@@ -90926,22 +90957,25 @@ export function createAgentChatService(args: {
     if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
     if (stopped) settlePendingClaudeKeychainRetry(stopped);
-    // Never throws; the sweep is a local scheduler write.
-    if (internalOptions.cancelAutoResume) {
-      await autoResume.cancelForSession(args.sessionId, "stopped");
-      // A chain's armed retry went with the resume: it is not spent.
-      chatFallbackChains.forgetFailureRetry(args.sessionId);
-    }
-    // A caller that named the turn it may stop: still that turn, after the await above.
-    if (args.expectedTurnId !== undefined) {
-      const named = managedSessions.get(args.sessionId);
-      if (named) assertExpectedTurn(named, args.expectedTurnId);
-      takeBackIncoming();
-    }
-    const result = await interruptProviderTurn(
-      { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
-      internalOptions,
-    );
+    const stopThisChat = async (): Promise<AgentChatInterruptResult> => {
+      // Never throws; the sweep is a local scheduler write.
+      if (internalOptions.cancelAutoResume) {
+        await autoResume.cancelForSession(args.sessionId, "stopped");
+        // A chain's armed retry went with the resume: it is not spent.
+        chatFallbackChains.forgetFailureRetry(args.sessionId);
+      }
+      // A caller that named the turn it may stop: still that turn, after the await above.
+      if (args.expectedTurnId !== undefined) {
+        const named = managedSessions.get(args.sessionId);
+        if (named) assertExpectedTurn(named, args.expectedTurnId);
+        takeBackIncoming();
+      }
+      return await interruptProviderTurn(
+        { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
+        internalOptions,
+      );
+    };
+    const result = await noteStopRunning(args.sessionId, stopThisChat());
     if (!stopModeStopsChildren(mode)) return { ...result, mode };
     let stoppedChildChatCount = 0;
     const children = [...managedSessions.values()].filter((child) =>
@@ -90972,17 +91006,18 @@ export function createAgentChatService(args: {
     return { ...result, mode, stoppedChildChatCount };
   };
 
-  const interruptProviderTurn = async (
-    ...stopArgs: Parameters<typeof runProviderStop>
-  ): Promise<AgentChatInterruptResult> => {
-    const { sessionId } = stopArgs[0];
-    const stop = runProviderStop(...stopArgs);
+  /** Messages that come from now on wait until `stop` has settled (`waitForRunningStop`). */
+  const noteStopRunning = (sessionId: string, stop: Promise<AgentChatInterruptResult>): Promise<AgentChatInterruptResult> => {
     const settled = Promise.allSettled([stopsRunning.get(sessionId), stop]).then(() => {
       if (stopsRunning.get(sessionId) === settled) stopsRunning.delete(sessionId);
     });
     stopsRunning.set(sessionId, settled);
-    return await stop;
+    return stop;
   };
+
+  const interruptProviderTurn = (
+    ...stopArgs: Parameters<typeof runProviderStop>
+  ): Promise<AgentChatInterruptResult> => noteStopRunning(stopArgs[0].sessionId, runProviderStop(...stopArgs));
 
   const runProviderStop = async (
     { sessionId, mode: rawMode = "stop_and_clear" }: AgentChatInterruptArgs,
