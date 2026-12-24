@@ -948,11 +948,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [rawCrossMachineSlices]);
   const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
   // A launch pinned to another machine routes its chat there from the first
-  // frame, before that machine's slice lists the session.
+  // frame, before that machine's slice lists the session. Once a list has shown
+  // the chat (`bridgeRetired`), its lane can move, so the launch stops deciding.
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
-    for (const { snapshot, binding } of chatLaunchRowSources) {
-      if (binding && snapshot.sessionId && binding.key !== activeBindingKey) pins.set(snapshot.sessionId, binding);
+    for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
+      if (!binding || !snapshot.sessionId || bridgeRetired || binding.key === activeBindingKey) continue;
+      pins.set(snapshot.sessionId, binding);
     }
     return pins.size > 0 ? pins : null;
   }, [activeBindingKey, chatLaunchRowSources]);
