@@ -56,7 +56,7 @@ final class VoiceCallWindow {
 
 private struct VoiceCallWindowRoot: View {
   @ObservedObject private var center = VoiceCallCenter.shared
-  @AppStorage(ADEColorSchemeChoice.storageKey) private var schemeRaw = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting(ADEColorSchemeChoice.storageKey) private var schemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   /// False for the first frame, so the page slides in with its window.
