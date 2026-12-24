@@ -226,10 +226,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function asLaneTemplates(value: unknown): LaneTemplate[] | null {
   if (!Array.isArray(value)) return null;
-  return value.filter(
-    (entry): entry is LaneTemplate => isRecord(entry) && typeof entry.id === "string" && entry.id.trim().length > 0
-      && typeof entry.name === "string",
-  );
+  return value
+    .filter((entry): entry is LaneTemplate => isRecord(entry) && typeof entry.id === "string" && entry.id.trim().length > 0)
+    // One written by hand can lack a name: it shows by its id.
+    .map((entry) => (typeof entry.name === "string" ? entry : { ...entry, name: entry.id }));
 }
 
 /**

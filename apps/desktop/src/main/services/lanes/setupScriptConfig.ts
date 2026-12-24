@@ -3,6 +3,7 @@ import path from "node:path";
 import type { LaneSetupScriptConfig, LaneSetupStep, LaneSetupStepPhase } from "../../../shared/types";
 import { laneSetupScriptHasWork } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
+import { CANT_READ } from "../../../shared/readableLaneTemplate";
 
 /** One setup step as it runs on this platform. */
 export type ResolvedSetupStep = {
@@ -32,6 +33,8 @@ export type ResolvedSetupScript = {
    * they still run, and the setup step says how to fix the template.
    */
   macosOnlyOnLinux?: string;
+  /** Parts for this platform that can't be read (`readableLaneTemplate`): left out of `steps`. */
+  unreadable: string[];
 };
 
 const MACOS_ON_LINUX_NOTE = "written for macOS: add Linux commands to the template";
@@ -49,21 +52,26 @@ export function resolveSetupScriptConfig(
   cfg: LaneSetupScriptConfig | undefined,
   platform: NodeJS.Platform = process.platform,
 ): ResolvedSetupScript | null {
-  if (!laneSetupScriptHasWork(cfg)) return null;
+  // A part that can't be read is no work.
+  if (!laneSetupScriptHasWork(cfg && JSON.parse(JSON.stringify(cfg), (_key, value: unknown) => (value === CANT_READ ? null : value)))) return null;
+  cfg = cfg!;
+  const unreadable = new Set<string>();
 
   const isWindows = platform === "win32";
   const isMac = platform === "darwin";
   const isLinux = platform === "linux";
 
-  const scriptPath = (isWindows
+  const pickedPath = (isWindows
     ? (cfg.windowsScriptPath ?? cfg.scriptPath)
     : ((isMac ? cfg.macosScriptPath : isLinux ? cfg.linuxScriptPath : undefined) ?? cfg.unixScriptPath ?? cfg.scriptPath)
   )?.trim() || undefined;
+  if (pickedPath === CANT_READ) unreadable.add("the setup script file");
+  const scriptPath = pickedPath === CANT_READ ? undefined : pickedPath;
   const macosTool = isLinux ? macosOnlyToolOnLinux(cfg) : null;
 
   const steps: ResolvedSetupStep[] = [];
   if (Array.isArray(cfg.steps) && cfg.steps.length > 0) {
-    steps.push(...resolveSetupSteps(cfg.steps, platform));
+    steps.push(...resolveSetupSteps(cfg.steps, platform, unreadable));
     if (scriptPath) {
       steps.push({
         // Not a declared step's id (`script`, `script-file`, …).
@@ -75,7 +83,7 @@ export function resolveSetupScriptConfig(
       });
     }
   } else {
-    const commands = platformCommandList(cfg, platform);
+    const commands = platformCommandList(cfg, platform, unreadable);
     if (commands.length > 0 || scriptPath) {
       const count = commands.length + (scriptPath ? 1 : 0);
       steps.push({
@@ -87,10 +95,11 @@ export function resolveSetupScriptConfig(
       });
     }
   }
-  if (steps.length === 0) return null;
+  if (steps.length === 0 && unreadable.size === 0) return null;
 
   return {
     steps,
+    unreadable: [...unreadable],
     ...(scriptPath ? { scriptPath } : {}),
     injectPrimaryPath: cfg.injectPrimaryPath ?? false,
     ...(macosTool ? { macosOnlyOnLinux: macosTool } : {}),
@@ -106,11 +115,18 @@ function uniqueStepId(base: string, steps: readonly ResolvedSetupStep[]): string
 type CommandLists = Pick<LaneSetupStep, "commands" | "unixCommands" | "macosCommands" | "linuxCommands" | "windowsCommands">;
 
 /** The most specific list wins: this OS's own, then macOS/Linux, then any OS. Trimmed, blanks dropped. */
-function platformCommandList(lists: CommandLists, platform: NodeJS.Platform): string[] {
+function platformCommandList(lists: CommandLists, platform: NodeJS.Platform, unreadable: Set<string>): string[] {
   const own = platform === "win32"
     ? lists.windowsCommands
     : (platform === "darwin" ? lists.macosCommands : platform === "linux" ? lists.linuxCommands : undefined) ?? lists.unixCommands;
-  return (own ?? lists.commands ?? [])
+  const readable = (list: string[] | undefined): string[] => {
+    const kept = (list ?? []).filter((command) => command !== CANT_READ);
+    if (list && kept.length < list.length) unreadable.add(`setupScript.${Object.entries(lists).find(([, value]) => value === list)![0]}`);
+    return kept;
+  };
+  const kept = own && readable(own);
+  // An empty list of its own means "nothing here"; one where nothing can be read falls back, as if it weren't there.
+  return (kept && (kept.length || !own.length) ? kept : readable(lists.commands))
     .map((command) => command.trim())
     .filter((command) => command.length > 0);
 }
@@ -130,13 +146,13 @@ const MAX_TIMER_MS = 2_147_483_647;
  * A template's structured steps as they run here: steps with nothing to run on
  * this platform drop out, the rest keep their declared order, phase and group.
  */
-function resolveSetupSteps(steps: readonly LaneSetupStep[], platform: NodeJS.Platform): ResolvedSetupStep[] {
+function resolveSetupSteps(steps: readonly LaneSetupStep[], platform: NodeJS.Platform, unreadable: Set<string>): ResolvedSetupStep[] {
   const resolved: ResolvedSetupStep[] = [];
   steps.forEach((step, index) => {
     if (!step || typeof step !== "object") return;
-    const commands = platformCommandList(step, platform);
+    const commands = platformCommandList(step, platform, unreadable);
     if (commands.length === 0) return;
-    const group = step.group?.trim();
+    const group = step.group === CANT_READ ? undefined : step.group?.trim();
     resolved.push({
       id: uniqueStepId(`setup:${step.id?.trim() || String(index + 1)}`, resolved),
       label: stepLabel(step, commands),

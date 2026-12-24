@@ -6,9 +6,10 @@ import type { LaneTemplate } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
 import { setupScriptFormFrom, setupScriptToSave } from "../../../renderer/components/settings/LaneTemplatesSection";
-import { readableLaneTemplate, UNREADABLE_MARK } from "../../../renderer/components/settings/laneTemplateEditorParts";
+import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import { createLaneTemplateService } from "./laneTemplateService";
 import { createNewLaneSettingsStore, type NewLaneAccountStore } from "./newLaneSettingsStore";
+import { resolveSetupScriptConfig } from "./setupScriptConfig";
 
 // Cross-machine contract: the account store is shared with older brains,
 // which rewrite `lanes.newLaneDefaults` in their own shape.
@@ -58,7 +59,7 @@ describe("keys in lane templates", () => {
 it("a template with a wrong form is refused by the name of its field, and one saved before can still be deleted", () => {
   const store = memoryStore();
   const newLaneSettings = settings(store);
-  const templates = createLaneTemplateService({ logger: { info: () => {} } as never, newLaneSettings });
+  const templates = createLaneTemplateService({ logger: { info: () => {}, warn: () => {} } as never, newLaneSettings });
   const save = (fields: Record<string, unknown>) => () => templates.saveTemplate({ id: "web", name: "Web", ...fields } as LaneTemplate);
   expect(save({ setupScript: "npm install" })).toThrow(/"setupScript"/);
   expect(save({ setupScript: { commands: "npm install" } })).toThrow(/"setupScript"/);
@@ -87,12 +88,26 @@ it("a template with a wrong form is refused by the name of its field, and one sa
   // Settings and a new lane read the same command out of a plain text one, whatever else is wrong around it.
   const old = { id: "old", name: null, dependencies: ["npm ci", { command: "npm ci" }, null], setupScript: { commands: "npm ci", steps: [null, { linuxCommands: "npm ci" }] }, copyPaths: [null, {}, ".vscode"], docker: 5, envVars: "A" } as unknown as LaneTemplate;
   expect(readableLaneTemplate(old)).toMatchObject({ name: "", dependencies: [{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: [`can't be read${UNREADABLE_MARK}`] }], setupScript: { commands: ["npm ci"] }, copyPaths: [{ source: `can't be read${UNREADABLE_MARK}` }, { source: "" }, { source: ".vscode" }] });
-  expect(templates.resolveTemplateAsEnvInit(old).dependencies).toEqual([{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }, { command: null }]);
-  expect(templates.resolveTemplateAsEnvInit(old).setupScript).toEqual({ commands: ["npm ci"], steps: [null, { linuxCommands: ["npm ci"] }] });
+  expect(templates.resolveTemplateAsEnvInit(old)).toMatchObject({ dependencies: [{ command: ["npm", "ci"] }, { command: ["npm", "ci"] }], copyPaths: [{ source: ".vscode" }] });
+  // What this computer can read runs. The rest is named only where the setup used to break: a part it passed over must not stop a lane now.
+  for (const [setupScript, runs, unreadable] of [
+    [["npm ci"], [["npm ci"]], []],
+    [{ steps: "npm ci" }, [["npm ci"]], []],
+    [{ steps: [null, ["npm ci"], { commands: ["npm test"], windowsCommands: 42 }], macosCommands: 42 }, [["npm ci"], ["npm test"]], []],
+    [{ commands: "npm ci", unixCommands: 42 }, [["npm ci"]], ["setupScript.unixCommands"]],
+    [{ steps: [{ commands: ["npm ci", {}] }, { commands: ["npm test"] }] }, [["npm ci"], ["npm test"]], ["setupScript.commands"]],
+  ] as Array<[unknown, string[][], string[]]>) {
+    const run = resolveSetupScriptConfig(templates.resolveTemplateAsEnvInit({ id: "old", setupScript } as never).setupScript, "linux");
+    expect([run?.steps.map((step) => step.commands), run?.unreadable]).toEqual([runs, unreadable]);
+  }
+  // Without a name it was missing in the list, and the next save of the list lost it.
+  store.set("here", "lanes.templates", [{ id: "old", copyPaths: ".env" }]);
+  save({})();
+  expect(templates.listTemplates()).toEqual([{ id: "old", name: "old", copyPaths: ".env" }, { id: "web", name: "Web" }]);
   // Settings asks this of the setup while it draws.
   for (const raw of [42, [42], {}]) expect(macosOnlyToolOnLinux({ unixCommands: raw, steps: [{ commands: ["npm ci"], unixCommands: raw }, { commands: ["ditto a b"] }] } as never)).toBe("ditto");
   templates.deleteTemplate("old");
-  expect(templates.listTemplates()).toEqual([]);
+  expect(templates.listTemplates()).toEqual([{ id: "web", name: "Web" }]);
 });
 
 const VARS = { version: { source: "agent" as const, agentInstruction: "The release", needsTools: true } };

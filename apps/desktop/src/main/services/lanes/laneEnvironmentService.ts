@@ -338,6 +338,8 @@ export type LaneEnvInitOptions = {
   /** The lane template the run comes from, carried on its progress for status readers. */
   templateId?: string | null;
   templateName?: string | null;
+  /** Parts of that template that can't be read. They are left out, and a last step names them. */
+  unreadableParts?: string[];
 };
 
 /** A step planned for one init run, with the work it does. */
@@ -1429,6 +1431,18 @@ export function createLaneEnvironmentService({
             run: (progress, step) => runSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
           });
         }
+      }
+
+      const unreadable = [...(options?.unreadableParts ?? []), ...(resolvedSetupScript?.unreadable ?? [])];
+      if (unreadable.length) {
+        // Last, also behind background steps: a failed step ends the run, and what can be read must run.
+        plan({
+          id: "template-unreadable",
+          kind: "setup-script",
+          label: "Check the template",
+          phase: planned.some((entry) => entry.phase === "background") ? "background" : "blocking",
+          run: async () => `This template has parts that can't be read, so they were left out: ${unreadable.join(", ")}. Open it in Settings > Lanes and write them again.`,
+        });
       }
 
       const templateLabels = {
