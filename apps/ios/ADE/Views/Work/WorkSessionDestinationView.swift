@@ -985,9 +985,7 @@ struct WorkSessionDestinationView: View {
       return .android(.running)
     case .cloudIphone:
       let json = #"{"access":"on","supported":true,"capabilities":["screenshot","tap","type"],"minutes":{"included":300,"used":42,"left":258},"phone":{"id":"preview-phone","state":"ready","device":"iphone","idleSeconds":120}}"#
-      let decoded = (try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8)))
-        ?? (try! JSONDecoder().decode(CloudIphoneStatus.self, from: Data("{}".utf8)))
-      return .cloudIphone(decoded)
+      return .cloudIphone((try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8))) ?? .off)
     }
   }
   #endif

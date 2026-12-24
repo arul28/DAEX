@@ -4937,15 +4937,6 @@ func syncMissingWorkSessionLaneIds(
   })
 }
 
-/// The foreign project a cross-project chat "quick look" streams from. The
-/// envelope stays stamped with the active project (host-scoped); this override
-/// rides inside the chat_subscribe payload / command args, mirroring how a
-/// foreign `command` carries its target.
-struct SyncCrossProjectChatScope: Equatable {
-  let projectId: String?
-  let projectRootPath: String?
-}
-
 enum SyncChatCommandScope: Equatable {
   case foreignProject(projectId: String?, projectRootPath: String?)
   case personal
@@ -6087,7 +6078,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   private(set) var terminalBuffers: [String: String] = [:]
-  private(set) var terminalBufferUpdatedAt: [String: Date] = [:]
   private(set) var terminalBufferRevisionsBySessionId: [String: Int] = [:]
   /// The shared terminal stream state: subscriptions, transcript offsets,
   /// handlers and queued input. The client runs the input acks and the resend.
@@ -9550,7 +9540,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       terminalStream.hydrated.remove(sessionId)
       terminalStream.endOffsets.removeValue(forKey: sessionId)
       terminalBuffers.removeValue(forKey: sessionId)
-      terminalBufferUpdatedAt.removeValue(forKey: sessionId)
       terminalBufferRevisionsBySessionId.removeValue(forKey: sessionId)
     }
     terminalBufferRevision += 1
@@ -19867,12 +19856,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// is the transcript END byte offset after this chunk (nil on older hosts).
   private func handleTerminalDataChunk(sessionId: String, chunk: String, endOffset: Int?) {
     let deliverableChunk = terminalStream.orderedChunk(sessionId: sessionId, chunk: chunk, endOffset: endOffset)
-    guard let deliverableChunk, !deliverableChunk.isEmpty else {
-      terminalBufferUpdatedAt[sessionId] = Date()
-      return
-    }
+    guard let deliverableChunk, !deliverableChunk.isEmpty else { return }
     appendTerminalBuffer(sessionId: sessionId, deliverableChunk)
-    terminalBufferUpdatedAt[sessionId] = Date()
     markTerminalBufferChanged(sessionId: sessionId)
     terminalStream.handlers[sessionId]?(.chunk(text: deliverableChunk, endOffset: endOffset))
   }
@@ -19887,7 +19872,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         appendTerminalBuffer(sessionId: sessionId, snapshot.transcript)
         markTerminalBufferChanged(sessionId: sessionId, immediate: true)
       }
-      terminalBufferUpdatedAt[sessionId] = Date()
     } else {
       updateTerminalBuffer(sessionId: sessionId, transcript: snapshot.transcript, immediate: true)
     }
@@ -29827,7 +29811,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     terminalStream.subscribed.insert(sessionId)
     terminalStream.hydrated.insert(sessionId)
     terminalBuffers[sessionId] = transcript
-    terminalBufferUpdatedAt[sessionId] = Date()
     terminalBufferRevisionsBySessionId[sessionId, default: 0] += 1
     terminalBufferRevision += 1
   }
@@ -31418,7 +31401,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         guard terminalStream.subscribed.contains(sessionId) else { break }
         let exitCode = dict["exitCode"] as? Int
         appendTerminalBuffer(sessionId: sessionId, "\n\n[process exited\(exitCode.map { " with \($0)" } ?? "")]")
-        terminalBufferUpdatedAt[sessionId] = Date()
         markTerminalBufferChanged(sessionId: sessionId, immediate: true)
         terminalStream.handlers[sessionId]?(.exit(code: exitCode))
       }
@@ -33597,12 +33579,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func updateTerminalBuffer(sessionId: String, transcript: String, immediate: Bool = false) {
     let nextBuffer = trimmedTerminalBuffer(transcript)
-    guard terminalBuffers[sessionId] != nextBuffer else {
-      terminalBufferUpdatedAt[sessionId] = Date()
-      return
-    }
+    guard terminalBuffers[sessionId] != nextBuffer else { return }
     terminalBuffers[sessionId] = nextBuffer
-    terminalBufferUpdatedAt[sessionId] = Date()
     markTerminalBufferChanged(sessionId: sessionId, immediate: immediate)
   }
 
@@ -33679,7 +33657,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     terminalStream.forgetAllSessions()
     if clearHistory {
       terminalBuffers.removeAll()
-      terminalBufferUpdatedAt.removeAll()
       terminalBufferRevisionsBySessionId.removeAll()
     }
     terminalBufferRevision += 1
