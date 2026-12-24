@@ -86,6 +86,8 @@ final class VoiceCallCenter: NSObject, ObservableObject {
   private var audioIsActive = false
   /// The app turned the audio on, not CallKit, so the app turns it off.
   private var ownsAudio = false
+  /// Default to speaker when no AirPods, Bluetooth or CarPlay is connected.
+  private var wantsSpeaker = true
   private var starting = false
   /// CallKit asked for the end itself, so it needs no report of it.
   private var endedBySystem = false
@@ -101,7 +103,24 @@ final class VoiceCallCenter: NSObject, ObservableObject {
     super.init()
     NotificationCenter.default.addObserver(
       forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.readOutput() } }
+    ) { [weak self] notification in
+      let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+        .flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let session = AVAudioSession.sharedInstance()
+        switch reason {
+        case .override:
+          if let port = session.currentRoute.outputs.first?.portType, port == .builtInSpeaker || port == .builtInReceiver {
+            self.wantsSpeaker = port == .builtInSpeaker
+          }
+        case .oldDeviceUnavailable, .categoryChange:
+          if self.audioIsActive { self.applySpeakerIfBuiltIn(session) }
+        default: break
+        }
+        self.readOutput()
+      }
+    }
   }
 
   var isInCall: Bool { current != nil }
@@ -221,6 +240,7 @@ final class VoiceCallCenter: NSObject, ObservableObject {
     session.onSettled = { [weak self] in self?.settled() }
     current = call
     endedBySystem = false
+    wantsSpeaker = true
     settling += 1
     showsPage = true
     wakeStage = nil
@@ -294,6 +314,7 @@ final class VoiceCallCenter: NSObject, ObservableObject {
   /// Between the ear and the speaker. With AirPods or a car the list opens instead.
   func toggleSpeaker() {
     let toSpeaker = output != .speaker
+    wantsSpeaker = toSpeaker
     try? AVAudioSession.sharedInstance().overrideOutputAudioPort(toSpeaker ? .speaker : .none)
     readOutput()
   }
@@ -496,7 +517,14 @@ final class VoiceCallCenter: NSObject, ObservableObject {
     audio.isAudioEnabled = true
     audioIsActive = true
     ownsAudio = true
+    applySpeakerIfBuiltIn(AVAudioSession.sharedInstance())
     readOutput()
+  }
+
+  /// Starts on speaker when no AirPods, Bluetooth, CarPlay or headset is connected.
+  private func applySpeakerIfBuiltIn(_ session: AVAudioSession) {
+    guard wantsSpeaker, current != nil, session.currentRoute.outputs.first?.portType == .builtInReceiver else { return }
+    try? session.overrideOutputAudioPort(.speaker)
   }
 
   private func deactivateAudio() {
@@ -582,6 +610,7 @@ extension VoiceCallCenter: CXProviderDelegate {
       rtcAudio.isAudioEnabled = current != nil
       audioIsActive = true
       ownsAudio = false
+      applySpeakerIfBuiltIn(audioSession)
       readOutput()
     }
   }

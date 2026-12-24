@@ -33,8 +33,8 @@ final class VoicePeer: NSObject {
 
   private let connection: RTCPeerConnection
   private let microphone: RTCAudioTrack
-  private var channel: RTCDataChannel?
-  private let label: String
+  private var channels = VoicePeerChannels<RTCDataChannel>()
+  private nonisolated let label: String
   /// The largest message the other side takes, from its answer.
   private(set) var maxMessageBytes = 65_536
   private var closed = false
@@ -97,7 +97,7 @@ final class VoicePeer: NSObject {
 
   /// Waits until messages can flow. False when that did not happen in time.
   func waitUntilOpen(timeout: TimeInterval) async -> Bool {
-    if channel?.readyState == .open { return true }
+    if activeOpenChannel != nil { return true }
     if closed { return false }
     let timer = Task { [weak self] in
       try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
@@ -115,7 +115,19 @@ final class VoicePeer: NSObject {
 
   // MARK: In the call
 
-  var isOpen: Bool { !closed && channel?.readyState == .open }
+  private static func channelState(_ channel: RTCDataChannel) -> VoicePeerChannels<RTCDataChannel>.State {
+    switch channel.readyState {
+    case .open: return .open
+    case .connecting: return .connecting
+    default: return .closed
+    }
+  }
+
+  private var activeOpenChannel: RTCDataChannel? {
+    channels.activeOpen(state: Self.channelState)
+  }
+
+  var isOpen: Bool { !closed && activeOpenChannel != nil }
 
   func setMuted(_ muted: Bool) { microphone.isEnabled = !muted }
 
@@ -128,8 +140,8 @@ final class VoicePeer: NSObject {
   /// Text frames: the browser client sends strings.
   @discardableResult
   func send(_ data: Data) -> Bool {
-    guard isOpen, data.count <= maxMessageBytes, let channel else { return false }
-    return channel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    guard !closed, data.count <= maxMessageBytes, let target = activeOpenChannel else { return false }
+    return target.sendData(RTCDataBuffer(data: data, isBinary: false))
   }
 
   /// Energy per second of sound since the last read, as an RMS.
@@ -159,18 +171,21 @@ final class VoicePeer: NSObject {
     onDown = nil
     disconnectTimer?.cancel()
     resolveOpen(false)
-    channel?.delegate = nil
-    channel?.close()
+    for ch in channels.drainAll() {
+      ch.delegate = nil
+      ch.close()
+    }
     connection.delegate = nil
     connection.close()
   }
 
   // MARK: Events, on the main actor
 
-  private func attach(_ channel: RTCDataChannel) {
-    self.channel = channel
-    channel.delegate = self
-    if channel.readyState == .open { resolveOpen(true) }
+  private func attach(_ incoming: RTCDataChannel) {
+    incoming.delegate = self
+    if channels.attach(incoming, state: Self.channelState) {
+      resolveOpen(true)
+    }
   }
 
   private func down() {
@@ -197,23 +212,88 @@ final class VoicePeer: NSObject {
   }
 
   fileprivate func channelChanged(_ changed: RTCDataChannel) {
-    guard !closed, changed === channel else { return }
-    switch changed.readyState {
-    case .open: resolveOpen(true)
-    case .closed: down()
-    default: break
+    guard !closed else { return }
+    switch channels.changed(changed, state: Self.channelState) {
+    case .opened: resolveOpen(true)
+    case .down: down()
+    case .unchanged: break
     }
   }
 
-  fileprivate func received(_ data: Data) {
-    guard !closed else { return }
+  fileprivate func received(_ data: Data, from source: RTCDataChannel) {
+    guard !closed, channels.contains(source) else { return }
     onMessage?(data)
   }
 
   fileprivate func offered(_ incoming: RTCDataChannel) {
-    // The service may open the channel itself.
-    guard !closed, channel?.readyState != .open, incoming.label.isEmpty || incoming.label == label else { return }
+    guard !closed else {
+      incoming.delegate = nil
+      incoming.close()
+      return
+    }
+    guard incoming.label.isEmpty || incoming.label == label else { return }
     attach(incoming)
+  }
+}
+
+/// Tracks every matching WebRTC data channel (both our offer's channel and any
+/// server-opened channel with the same label). Matches `@google/genai`'s
+/// `InteractionWebRTCTransport`, which listens on every open `"events"` channel
+/// and prefers the most recently opened one for sends.
+struct VoicePeerChannels<Channel: AnyObject> {
+  enum State: Equatable { case connecting, open, closed }
+  enum Change: Equatable { case opened, down, unchanged }
+
+  private(set) var all: [Channel] = []
+  private(set) var preferred: Channel?
+
+  func contains(_ candidate: Channel) -> Bool {
+    all.contains { $0 === candidate }
+  }
+
+  func activeOpen(state: (Channel) -> State) -> Channel? {
+    if let preferred, contains(preferred), state(preferred) == .open { return preferred }
+    return all.last { state($0) == .open }
+  }
+
+  @discardableResult
+  mutating func attach(_ incoming: Channel, state: (Channel) -> State) -> Bool {
+    if !contains(incoming) { all.append(incoming) }
+    let incomingState = state(incoming)
+    if incomingState == .open || preferred == nil || preferred.map(state) != .open {
+      preferred = incoming
+    }
+    return incomingState == .open
+  }
+
+  mutating func changed(_ target: Channel, state: (Channel) -> State) -> Change {
+    guard contains(target) else { return .unchanged }
+    switch state(target) {
+    case .open:
+      preferred = target
+      return .opened
+    case .closed:
+      all.removeAll { $0 === target }
+      if let fallback = activeOpen(state: state) {
+        preferred = fallback
+        return .unchanged
+      }
+      if let pending = all.last(where: { state($0) == .connecting }) {
+        preferred = pending
+        return .unchanged
+      }
+      preferred = nil
+      return .down
+    case .connecting:
+      return .unchanged
+    }
+  }
+
+  mutating func drainAll() -> [Channel] {
+    let drained = all
+    all = []
+    preferred = nil
+    return drained
   }
 }
 
@@ -225,6 +305,10 @@ extension VoicePeer: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
   }
 
   nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
+    // Attach the delegate synchronously on WebRTC's signaling thread so early
+    // server frames cannot arrive before `offered` runs on the main queue.
+    guard dataChannel.label.isEmpty || dataChannel.label == label else { return }
+    dataChannel.delegate = self
     DispatchQueue.main.async { MainActor.assumeIsolated { self.offered(dataChannel) } }
   }
 
@@ -234,7 +318,7 @@ extension VoicePeer: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
 
   nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
     let data = buffer.data
-    DispatchQueue.main.async { MainActor.assumeIsolated { self.received(data) } }
+    DispatchQueue.main.async { MainActor.assumeIsolated { self.received(data, from: dataChannel) } }
   }
 
   nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
