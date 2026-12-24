@@ -1527,9 +1527,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 opencodeBinaryInstalled={opencodeBinaryInstalled}
                 opencodeBinaryKnown={opencodeBinaryKnown}
                 openCodeAssumed={openCodeAssumed}
-                refreshingProvider={activeProviderRefreshing ? activeRefreshProvider : null}
-                refreshErrorProvider={activeProviderRefreshFailed ? activeRefreshProvider : null}
-                onRetryRefresh={activeProviderFamily && onProviderRailSelect
+                refreshingProvider={!(openCodeAssumed && (activeProviderFamily === "opencode" || activeProviderFamily === "ollama" || activeProviderFamily === "lmstudio")) && activeProviderRefreshing ? activeRefreshProvider : null}
+                refreshErrorProvider={!(openCodeAssumed && (activeProviderFamily === "opencode" || activeProviderFamily === "ollama" || activeProviderFamily === "lmstudio")) && activeProviderRefreshFailed ? activeRefreshProvider : null}
+                onRetryRefresh={!(openCodeAssumed && (activeProviderFamily === "opencode" || activeProviderFamily === "ollama" || activeProviderFamily === "lmstudio")) && activeProviderFamily && onProviderRailSelect
                   ? () => onProviderRailSelect(activeProviderFamily, { force: true })
                   : undefined}
                 providerAuthStatus={effectiveAuth}

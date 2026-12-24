@@ -846,6 +846,9 @@ struct WorkModelPickerSheet: View {
   }
 
   private func runtimeProvider(for model: WorkModelOption) -> String {
+    if workIsAdeFreeModel(model.id) {
+      return "opencode"
+    }
     if let group = catalog.first(where: { group in
       group.providers.contains { provider in
         provider.models.contains { $0.id == model.id }
