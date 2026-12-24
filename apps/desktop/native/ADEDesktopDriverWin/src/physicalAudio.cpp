@@ -9,6 +9,7 @@
 #include <array>
 #include <cstring>
 #include <future>
+#include <string>
 
 namespace ade {
 namespace {
@@ -23,10 +24,19 @@ ComPtr<IMMDevice> defaultSpeaker() {
   return speaker;
 }
 
+std::wstring endpointId(const ComPtr<IMMDevice>& speaker) {
+  LPWSTR value = nullptr;
+  if (!speaker || FAILED(speaker->GetId(&value))) return {};
+  const std::wstring id(value);
+  CoTaskMemFree(value);
+  return id;
+}
+
 class RenderLoopback {
  public:
   bool open() {
     const auto speaker = defaultSpeaker();
+    endpoint_ = endpointId(speaker);
     if (!speaker || FAILED(speaker->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client_))) return false;
     // Ask the shared audio engine to convert to DAEX's mono 24 kHz PCM16
     // format. No system volume, mute, or endpoint settings are changed.
@@ -42,7 +52,14 @@ class RenderLoopback {
     // again. Release WASAPI's memory before invoking the transport.
     std::array<int16_t, 480> chunk{};
     size_t used = 0;
+    ULONGLONG checkAt = GetTickCount64() + 1000;
     while (running) {
+      // An old endpoint can stay open and silent after a speaker switch.
+      // Exit so the session's normal recovery opens the new default.
+      if (!endpoint_.empty() && GetTickCount64() >= checkAt) {
+        if (endpointId(defaultSpeaker()) != endpoint_) break;
+        checkAt = GetTickCount64() + 1000;
+      }
       BYTE* data = nullptr;
       UINT32 frames = 0;
       DWORD flags = 0;
@@ -70,6 +87,7 @@ class RenderLoopback {
   }
 
  private:
+  std::wstring endpoint_;
   ComPtr<IAudioClient> client_;
   ComPtr<IAudioCaptureClient> reader_;
 };

@@ -1183,85 +1183,43 @@ describe("macDesktopSyncStream", () => {
       return { steadyFps, minSteadySec: Math.min(...steady), badH264, maxInflightBytes, fpsChanges, deliveryLogs };
     }
 
-    // 1. Fast 15 Mbps 115ms RTT NoMac link with 10 Mbps video, 220KB IDR & 200ms spikes:
-    //    must keep 30 fps steady, zero H.264 gate violations, bounded inflight <= 1 MiB.
-    const fast = await runAckDelaySim({
-      baseRttMs: 115,
-      linkWireKbps: 15_000,
-      jitterMs: 50,
-      spikeEveryMs: 4_000,
-      spikeMs: 200,
-      initialRawBitrateKbps: 10_000,
-      bitrateOvershoot: 1.4,
-      minIdrRawBytes: 220_000,
-      durationMs: 12_000,
-    });
-    expect(fast.badH264).toBe(0);
-    expect(fast.steadyFps).toBeGreaterThanOrEqual(25);
-    expect(fast.maxInflightBytes).toBeLessThanOrEqual(1024 * 1024);
+    // All paths must deliver only independently decodable frame sequences.
+    async function checkLink(options: SimOptions, minFps: number | null, maxKiB?: number) {
+      const result = await runAckDelaySim(options);
+      const context = `link ${options.linkWireKbps} kbps, RTT ${options.baseRttMs} ms`;
+      expect(result.badH264, context).toBe(0);
+      if (minFps != null) expect(result.steadyFps, context).toBeGreaterThanOrEqual(minFps);
+      if (maxKiB != null) expect(result.maxInflightBytes, context).toBeLessThanOrEqual(maxKiB * 1024);
+      return result;
+    }
 
-    // 2. Constrained 3 Mbps 115ms RTT link with 1.6x encoder overshoot & spikes:
-    //    previously collapsed to ~1 fps via poisoned throughput & FPS-only ratchet.
-    const constrained = await runAckDelaySim({
-      baseRttMs: 115,
-      linkWireKbps: 3_000,
-      jitterMs: 60,
-      spikeEveryMs: 4_000,
-      spikeMs: 180,
-      initialRawBitrateKbps: 6_000,
-      bitrateOvershoot: 1.6,
-      minIdrRawBytes: 120_000,
-      durationMs: 12_000,
-    });
-    expect(constrained.badH264).toBe(0);
-    expect(constrained.steadyFps).toBeGreaterThanOrEqual(12);
+    const distant = { baseRttMs: 115, durationMs: 12_000 };
+    const fast = await checkLink({
+      ...distant, linkWireKbps: 15_000, jitterMs: 50, spikeEveryMs: 4_000, spikeMs: 200,
+      initialRawBitrateKbps: 10_000, bitrateOvershoot: 1.4, minIdrRawBytes: 220_000,
+    }, 25, 1024);
+
+    // Even with encoder overshoot and periodic stalls, delivery must not collapse to 1 fps.
+    const constrained = await checkLink({
+      ...distant, linkWireKbps: 3_000, jitterMs: 60, spikeEveryMs: 4_000, spikeMs: 180,
+      initialRawBitrateKbps: 6_000, bitrateOvershoot: 1.6, minIdrRawBytes: 120_000,
+    }, 12, 1024);
     expect(constrained.minSteadySec).toBeGreaterThanOrEqual(8);
-    expect(constrained.maxInflightBytes).toBeLessThanOrEqual(1024 * 1024);
 
-    // 3. Small 24KB IDR 3 Mbps video on 6 Mbps link + 180ms spikes:
-    //    isolated spikes must not seed a false low capacity or cut FPS from 30.
-    const smallIdr = await runAckDelaySim({
-      baseRttMs: 115,
-      linkWireKbps: 6_000,
-      jitterMs: 40,
-      spikeEveryMs: 3_500,
-      spikeMs: 180,
-      initialRawBitrateKbps: 3_000,
-      minIdrRawBytes: 24_000,
-      idrMultiplier: 2,
-      durationMs: 10_000,
-    });
-    expect(smallIdr.badH264).toBe(0);
-    expect(smallIdr.steadyFps).toBeGreaterThanOrEqual(28);
+    // Small keyframes with isolated spikes, a driver that only caps fps, and a slow link.
+    await checkLink({
+      baseRttMs: 115, durationMs: 10_000, linkWireKbps: 6_000, jitterMs: 40,
+      spikeEveryMs: 3_500, spikeMs: 180, initialRawBitrateKbps: 3_000, minIdrRawBytes: 24_000, idrMultiplier: 2,
+    }, 28);
+    await checkLink({
+      ...distant, linkWireKbps: 4_000, jitterMs: 30, initialRawBitrateKbps: 6_000,
+      honorsBitrateCap: false, fixedRawDeltaBytes: 20_000, minIdrRawBytes: 100_000,
+    }, 8, 1024);
+    await checkLink({
+      ...distant, linkWireKbps: 1_000, jitterMs: 30, initialRawBitrateKbps: 5_000, minIdrRawBytes: 40_000,
+    }, null, 512);
 
-    // 4. True FPS-only driver on 4 Mbps 115ms link adapts to sustainable FPS (not 1 fps).
-    const fpsOnly = await runAckDelaySim({
-      baseRttMs: 115,
-      linkWireKbps: 4_000,
-      jitterMs: 30,
-      initialRawBitrateKbps: 6_000,
-      honorsBitrateCap: false,
-      fixedRawDeltaBytes: 20_000,
-      minIdrRawBytes: 100_000,
-      durationMs: 12_000,
-    });
-    expect(fpsOnly.badH264).toBe(0);
-    expect(fpsOnly.steadyFps).toBeGreaterThanOrEqual(8);
-    expect(fpsOnly.maxInflightBytes).toBeLessThanOrEqual(1024 * 1024);
-
-    // 5. Slow 1 Mbps link stays decodable with strictly bounded inflight backlog.
-    const slow = await runAckDelaySim({
-      baseRttMs: 115,
-      linkWireKbps: 1_000,
-      jitterMs: 30,
-      initialRawBitrateKbps: 5_000,
-      minIdrRawBytes: 40_000,
-      durationMs: 12_000,
-    });
-    expect(slow.badH264).toBe(0);
-    expect(slow.maxInflightBytes).toBeLessThanOrEqual(512 * 1024);
-
-    // 6. Delivery diagnostics explicitly separate targetFps from actual sent/acked rates.
+    // Delivery diagnostics separate the target from actual sent and acknowledged rates.
     expect(fast.deliveryLogs.length).toBeGreaterThanOrEqual(2);
     const sampleLog = fast.deliveryLogs.at(-1)!;
     expect(sampleLog.windowMs).toBeGreaterThanOrEqual(5_000);
@@ -1273,55 +1231,24 @@ describe("macDesktopSyncStream", () => {
     expect(sampleLog.meanAckMs).toBeGreaterThanOrEqual(115);
     expect(sampleLog.rttFloorMs).toBeGreaterThanOrEqual(115);
 
-    // 7. 62 ms RTT, 8 Mbps high-motion 1440p + shared-socket 24 kHz audio noise:
-    //    must neither false-stall from small audio buffer writes nor cliff-crash when raising past 3.5 Mbps.
-    const audioShared = await runAckDelaySim({
-      baseRttMs: 62,
-      linkWireKbps: 8_000,
-      jitterMs: 25,
-      initialRawBitrateKbps: 8_850,
-      bitrateOvershoot: 1.25,
-      minIdrRawBytes: 150_000,
-      audioWireBytesPer20ms: 1_460,
-      audioTransientBufBytes: 2_920,
-      durationMs: 20_000,
-    });
-    expect(audioShared.badH264).toBe(0);
-    expect(audioShared.steadyFps).toBeGreaterThanOrEqual(28);
+    // Small audio writes on the same socket must not look like a stalled connection.
+    const audio = { baseRttMs: 62, audioWireBytesPer20ms: 1_460, initialRawBitrateKbps: 8_850, durationMs: 20_000 };
+    const audioShared = await checkLink({
+      ...audio, linkWireKbps: 8_000, jitterMs: 25, bitrateOvershoot: 1.25,
+      minIdrRawBytes: 150_000, audioTransientBufBytes: 2_920,
+    }, 28);
     expect(audioShared.minSteadySec).toBeGreaterThanOrEqual(24);
     expect(audioShared.fpsChanges).toBe(0);
 
-    // 8. 62 ms RTT, 15 Mbps high-motion 1440p + audio: must not thrash 30 <-> 60 fps
-    //    when uncapped 60 fps would exceed link capacity.
-    const noFastThrash = await runAckDelaySim({
-      baseRttMs: 62,
-      linkWireKbps: 15_000,
-      jitterMs: 15,
-      initialRawBitrateKbps: 8_850,
-      scaleUncappedAt60: true,
-      bitrateOvershoot: 1.3,
-      minIdrRawBytes: 180_000,
-      audioWireBytesPer20ms: 1_460,
-      durationMs: 20_000,
-    });
-    expect(noFastThrash.badH264).toBe(0);
-    expect(noFastThrash.steadyFps).toBeGreaterThanOrEqual(28);
+    // Avoid repeated promotion to 60 fps on a marginal link. Sustain it on a fast one.
+    const highRefresh = { ...audio, scaleUncappedAt60: true, minIdrRawBytes: 180_000 };
+    const noFastThrash = await checkLink({
+      ...highRefresh, linkWireKbps: 15_000, jitterMs: 15, bitrateOvershoot: 1.3,
+    }, 28);
     expect(noFastThrash.fpsChanges).toBeLessThanOrEqual(2);
-
-    // 9. 62 ms RTT, 35 Mbps link with periodic 180 KB keyframes + audio:
-    //    promotes to 60 fps and holds it across keyframe serialization without oscillating.
-    const fast60Steady = await runAckDelaySim({
-      baseRttMs: 62,
-      linkWireKbps: 35_000,
-      jitterMs: 10,
-      initialRawBitrateKbps: 8_000,
-      scaleUncappedAt60: true,
-      minIdrRawBytes: 180_000,
-      audioWireBytesPer20ms: 1_460,
-      durationMs: 12_000,
-    });
-    expect(fast60Steady.badH264).toBe(0);
-    expect(fast60Steady.steadyFps).toBeGreaterThanOrEqual(45);
+    const fast60Steady = await checkLink({
+      ...highRefresh, linkWireKbps: 35_000, jitterMs: 10, initialRawBitrateKbps: 8_000, durationMs: 12_000,
+    }, 45);
     expect(fast60Steady.fpsChanges).toBeLessThanOrEqual(2);
   });
 

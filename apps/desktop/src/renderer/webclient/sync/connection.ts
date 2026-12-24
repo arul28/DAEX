@@ -1945,13 +1945,10 @@ export class SyncConnection {
       }
       return new SyncConnectionError(payload.message, "account_session_changed", payload);
     }
-    if (payload.code === "host_update_required") {
-      this.shouldReconnect = false;
-      this.setStatus({ state: "error", error: payload.message });
-      return new SyncConnectionError(payload.message, "host_update_required", payload);
-    }
     if (
-      payload.code === "account_not_signed_in"
+      payload.code === "host_update_required"
+      || payload.code === "clock_skew"
+      || payload.code === "account_not_signed_in"
       || payload.code === "account_verification_failed"
     ) {
       this.shouldReconnect = false;
@@ -1987,6 +1984,7 @@ export class SyncConnection {
         || error.code === "terminal_auth_failed"
         || error.code === "relay_account_required"
         || error.code === "host_update_required"
+        || error.code === "clock_skew"
         || error.code === "account_not_signed_in"
         || error.code === "account_verification_failed"
         || error.code === "invalidation_only_v1_unsupported"

@@ -36,7 +36,7 @@ import {
   wordIndexOutsideFreeText,
 } from "./cliMachineTargeting";
 import { cloudPhoneAbilityLines } from "./cliCloudIphone";
-import { runShareScreen } from "./commands/shareScreen";
+import { localScreenOwner, runShareScreen } from "./commands/shareScreen";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 import {
   buildMachineDesktopCapabilities,
@@ -646,7 +646,7 @@ async function readLocalShareScreenStatus(fromChat: boolean): Promise<LocalShare
   try {
     const result = await runShareScreen(
       { action: "status", control: false, durationMs: null },
-      { adeDir: resolveMachineAdeLayout().adeDir, fromChat },
+      { adeDir: resolveMachineAdeLayout().adeDir, fromChat, signedInUserId: localScreenOwner },
     );
     return { supported: result.supported, sharing: result.sharing, expiresAt: result.expiresAt };
   } catch {

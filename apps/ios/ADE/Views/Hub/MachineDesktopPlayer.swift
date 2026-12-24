@@ -266,7 +266,7 @@ struct MachineDesktopPlayer: View {
             MachineDisplaySizing(
               session: controller.session, target: target, service: service, lease: lease,
               active: phase == .active && !isLocked,
-              windows: desktop.platform == "win32",
+              canControl: canControl, windows: desktop.platform == "win32",
               refresh: { refreshGeometry(controller.session, resize: false) },
               notice: { lease.notice = $0 }
             )
@@ -405,7 +405,6 @@ struct MachineDesktopPlayer: View {
       }
       return EdgeInsets(top: 0, leading: safe.leading, bottom: 0, trailing: safe.trailing)
     }()
-    #if DEBUG
     return MacDesktopTakeoverStage(
       laneId: routingKey,
       display: .init(name: name, width: display.width, height: display.height,
@@ -423,7 +422,7 @@ struct MachineDesktopPlayer: View {
       laptopHeaderHandlesModes: duo.fold.isStacked,
       showsControlHalfWhenWatching: chromeInControlHalf,
       onTap: {},
-      previewControlling: isPreview ? previewControlling : nil,
+      previewControlling: isPreview ? isControlling : nil,
       previewHeading: "\(name) · \(displayTitle)",
       controlHalfHeader: {
         if duo.fold.isStacked {
@@ -440,40 +439,6 @@ struct MachineDesktopPlayer: View {
       },
       watchingControlHalf: { watchingHalfPanel }
     )
-    #else
-    return MacDesktopTakeoverStage(
-      laneId: routingKey,
-      display: .init(name: name, width: display.width, height: display.height,
-                     mode: "virtual", origin: .init(x: 0, y: 0)),
-      session: activeSession,
-      lease: lease,
-      family: hostFamily,
-      inputMode: inputMode,
-      cornerRadius: 0,
-      insets: stageInsets,
-      trailingDeckSafeInset: 0,
-      externalKeyboardOn: $railKeyboardOn,
-      externalShortcutsOpen: $railShortcutsOpen,
-      externalLaptopCombinedPad: $laptopCombinedPad,
-      laptopHeaderHandlesModes: duo.fold.isStacked,
-      showsControlHalfWhenWatching: chromeInControlHalf,
-      onTap: {},
-      controlHalfHeader: {
-        if duo.fold.isStacked {
-          VStack(spacing: 0) {
-            laptopControlStrip
-            statusBanner
-          }
-        } else if !rightRail {
-          VStack(spacing: 0) {
-            chromeBar(inControlHalf: true, safe: safe)
-            statusBanner
-          }
-        }
-      },
-      watchingControlHalf: { watchingHalfPanel }
-    )
-    #endif
   }
 
   // MARK: - Chrome delegation
@@ -495,6 +460,7 @@ struct MachineDesktopPlayer: View {
       canSendFile: canSendFile,
       isBookFold: isBook,
       laptopMode: activeLaptopMode,
+      closeAction: isTemporaryDisplay ? .closeTemporaryDisplay : .stopShare,
       onClose: { handleClose() },
       onTakeControl: { takeControl() },
       onStopControl: { stopControl() },
@@ -889,6 +855,7 @@ private struct MachineDisplaySizing: View {
   let service: SyncService
   @ObservedObject var lease: MacDesktopControlHolder
   let active: Bool
+  let canControl: Bool
   let windows: Bool
   let refresh: () -> Void
   let notice: (String) -> Void
@@ -914,7 +881,7 @@ private struct MachineDisplaySizing: View {
         if session.displayMode == nil {
           notice(windows ? "Virtual Display isn’t available on this PC. Sharing the screen instead."
                          : "This Mac can’t confirm Virtual Display. Sharing its screen.")
-        } else if session.displayMode == "shared" && !lease.controlling {
+        } else if canControl && session.displayMode == "shared" && !lease.controlling {
           notice("Sharing the screen. Take control to try Virtual Display.")
         }
       }

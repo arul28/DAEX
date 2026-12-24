@@ -70,7 +70,6 @@ constexpr size_t kTypeChunkChars = 24;
 constexpr int kMaxConsecutiveCaptureErrors = 5;
 constexpr int64_t kFitGuardHandshakeMs = 2000;
 constexpr int64_t kFitGuardDisarmMs = 500;
-constexpr int kFitGuardMaxLockWaits = 1200;
 constexpr int kFitGuardMaxRestoreAttempts = 5;
 
 std::atomic<HWND> gPhysicalControlWindow{nullptr};
@@ -215,37 +214,63 @@ double monitorScale(HMONITOR monitor) {
   return 1.0;
 }
 
+struct ActiveDisplayConfig {
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+};
+
+// Empty when Windows reports no active path or the query fails. The layout can
+// change between the size call and the query, so a short buffer is retried.
+ActiveDisplayConfig queryActiveDisplayConfig() {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    UINT32 pathCount = 0;
+    UINT32 modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
+      return {};
+    }
+    ActiveDisplayConfig config;
+    config.paths.resize(pathCount);
+    config.modes.resize(modeCount);
+    const LONG status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, config.paths.data(), &modeCount,
+                                           config.modes.data(), nullptr);
+    if (status == ERROR_SUCCESS) {
+      config.paths.resize(pathCount);
+      config.modes.resize(modeCount);
+      return config;
+    }
+    if (status != ERROR_INSUFFICIENT_BUFFER) return {};
+  }
+  return {};
+}
+
+bool querySourceDeviceName(const DISPLAYCONFIG_PATH_INFO& path, std::wstring& nameOut) {
+  DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+  sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+  sourceName.header.size = sizeof(sourceName);
+  sourceName.header.adapterId = path.sourceInfo.adapterId;
+  sourceName.header.id = path.sourceInfo.id;
+  if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) return false;
+  nameOut = sourceName.viewGdiDeviceName;
+  return true;
+}
+
 std::map<std::wstring, std::string> queryFriendlyDisplayNames() {
   std::map<std::wstring, std::string> names;
-  UINT32 pathCount = 0;
-  UINT32 modeCount = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
-    return names;
-  }
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) !=
-      ERROR_SUCCESS) {
-    return names;
-  }
-  for (UINT32 i = 0; i < pathCount; ++i) {
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
-    sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    sourceName.header.size = sizeof(sourceName);
-    sourceName.header.adapterId = paths[i].sourceInfo.adapterId;
-    sourceName.header.id = paths[i].sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) return {};
+  const ActiveDisplayConfig config = queryActiveDisplayConfig();
+  for (const auto& path : config.paths) {
+    std::wstring deviceName;
+    if (!querySourceDeviceName(path, deviceName)) return {};
 
     DISPLAYCONFIG_TARGET_DEVICE_NAME targetName{};
     targetName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     targetName.header.size = sizeof(targetName);
-    targetName.header.adapterId = paths[i].targetInfo.adapterId;
-    targetName.header.id = paths[i].targetInfo.id;
+    targetName.header.adapterId = path.targetInfo.adapterId;
+    targetName.header.id = path.targetInfo.id;
     if (DisplayConfigGetDeviceInfo(&targetName.header) != ERROR_SUCCESS) continue;
 
     std::wstring friendly(targetName.monitorFriendlyDeviceName);
-    if (!friendly.empty() && sourceName.viewGdiDeviceName[0] != L'\0') {
-      names[sourceName.viewGdiDeviceName] = sanitizeNoticeLabel(narrow(friendly), "");
+    if (!friendly.empty() && !deviceName.empty()) {
+      names[deviceName] = sanitizeNoticeLabel(narrow(friendly), "");
     }
   }
   return names;
@@ -326,39 +351,14 @@ std::vector<PhysicalDisplay> enumeratePhysicalDisplays(DisplayDetails details = 
 
 std::vector<PhysicalDisplayPathInfo> queryActiveDisplayPaths() {
   std::vector<PhysicalDisplayPathInfo> out;
-  UINT32 pathCount = 0;
-  UINT32 modeCount = 0;
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-  LONG status = ERROR_GEN_FAILURE;
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
-    if (status != ERROR_SUCCESS || pathCount == 0) return out;
-    paths.resize(pathCount);
-    modes.resize(modeCount);
-    status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
-    if (status == ERROR_SUCCESS) break;
-    if (status != ERROR_INSUFFICIENT_BUFFER) return out;
-  }
-  if (status != ERROR_SUCCESS) return out;
-  paths.resize(pathCount);
-  modes.resize(modeCount);
-
-  out.reserve(pathCount);
-  for (UINT32 i = 0; i < pathCount; ++i) {
-    const DISPLAYCONFIG_PATH_INFO& path = paths[i];
+  const ActiveDisplayConfig config = queryActiveDisplayConfig();
+  const auto& modes = config.modes;
+  out.reserve(config.paths.size());
+  for (const auto& path : config.paths) {
     if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
 
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
-    sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    sourceName.header.size = sizeof(sourceName);
-    sourceName.header.adapterId = path.sourceInfo.adapterId;
-    sourceName.header.id = path.sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) return {};
-    if (sourceName.viewGdiDeviceName[0] == L'\0') return {};
-
     PhysicalDisplayPathInfo info;
-    info.gdiDeviceName = sourceName.viewGdiDeviceName;
+    if (!querySourceDeviceName(path, info.gdiDeviceName) || info.gdiDeviceName.empty()) return {};
     info.adapterLow = static_cast<uint32_t>(path.sourceInfo.adapterId.LowPart);
     info.adapterHigh = static_cast<int32_t>(path.sourceInfo.adapterId.HighPart);
     info.sourceId = path.sourceInfo.id;
@@ -1719,8 +1719,9 @@ class PhysicalCapture {
         initOk = opened;
         initError = openErr;
         initDone = true;
+        // start() owns the stack condition variable until it reacquires the mutex.
+        initCv.notify_one();
       }
-      initCv.notify_one();
 
       if (opened) {
         captureLoop(encoder, encoderFps, monitor, rect, encW, encH, encoderFps, initialBitrate, initialRateVersion, canEmit,
@@ -2166,10 +2167,7 @@ class PhysicalSession {
     const bool unlockedNow = locked_ && !nowLocked;
     const bool changed = resized || unlockedNow;
 
-    frame_ = located->bounds;
-    scale_ = located->scale;
-    targetName_ = located->name;
-    targetMonitor_ = located->monitor;
+    adoptDisplay(*located);
     locked_ = false;
     pausedForLock_ = false;
 
@@ -2225,6 +2223,13 @@ class PhysicalSession {
       if (d.id == id) return d;
     }
     return std::nullopt;
+  }
+
+  void adoptDisplay(const PhysicalDisplay& display) {
+    frame_ = display.bounds;
+    scale_ = display.scale;
+    targetName_ = display.name;
+    targetMonitor_ = display.monitor;
   }
 
   void handleLockedTransition() {
@@ -2504,10 +2509,7 @@ class PhysicalSession {
       }
 
       target_ = *parsed;
-      targetName_ = located->name;
-      targetMonitor_ = located->monitor;
-      frame_ = located->bounds;
-      scale_ = located->scale;
+      adoptDisplay(*located);
       locked_ = false;
       pausedForLock_ = false;
 
@@ -2587,16 +2589,20 @@ class PhysicalSession {
       struct FitRollback {
         PhysicalSession& self;
         bool& committed;
+        bool changing;
         ~FitRollback() {
+          if (!committed && changing) {
+            // The old encoder is already stopped. A live viewer must not wait
+            // indefinitely for frames if the new display cannot start.
+            self.end("capture_stopped", "The display stream could not resume.");
+            return;
+          }
           if (!committed && (self.fit_.isActive() || self.fit_.isRestorePending())) {
             self.restoreDisplayFit();
             if (self.target_.has_value()) {
               const auto d = enumeratePhysicalDisplays();
               if (const auto loc = findDisplay(d, self.target_->id)) {
-                self.frame_ = loc->bounds;
-                self.scale_ = loc->scale;
-                self.targetName_ = loc->name;
-                self.targetMonitor_ = loc->monitor;
+                self.adoptDisplay(*loc);
               }
               if (const auto c = readConsentFile(self.consentPath_)) {
                 self.showNotice(*c);
@@ -2604,7 +2610,7 @@ class PhysicalSession {
             }
           }
         }
-      } rollback{*this, started};
+      } rollback{*this, started, changing};
 
       if (fit_.isRestorePending() || fit_.lostGuard()) {
         restoreDisplayFit();
@@ -2641,10 +2647,7 @@ class PhysicalSession {
       if (!located.has_value()) fail(physical_code::kTargetGone, "That display is not connected.");
       requireNoticeShown(consent);
 
-      frame_ = located->bounds;
-      scale_ = located->scale;
-      targetName_ = located->name;
-      targetMonitor_ = located->monitor;
+      adoptDisplay(*located);
       locked_ = false;
       pausedForLock_ = false;
       streaming_ = true;
@@ -2698,10 +2701,7 @@ class PhysicalSession {
       if (target_.has_value()) {
         const auto displays = enumeratePhysicalDisplays();
         if (const auto located = findDisplay(displays, target_->id)) {
-          frame_ = located->bounds;
-          scale_ = located->scale;
-          targetName_ = located->name;
-          targetMonitor_ = located->monitor;
+          adoptDisplay(*located);
         }
         if (const auto consent = readConsentFile(consentPath_)) {
           showNotice(*consent);
@@ -2789,6 +2789,36 @@ class PhysicalSession {
     }
 
     fail(code::kUnknownOp, "Unknown operation " + op + ".");
+  }
+
+  void requireUnlockedLease(const std::string& holderId) const {
+    requireConsoleAndUnlocked();
+    if (!isPhysicalLeaseValid(lease_, holderId, epochNowMs())) {
+      fail(physical_code::kLeaseRequired, "Take control of this screen first.");
+    }
+  }
+
+  void requireInputNotice() const {
+    if (!notice_.isShowing()) {
+      postSignal(kMsgTrayCheck);
+      fail(physical_code::kNoNotice, "The sharing status icon is not available, so input was refused.");
+    }
+    if (notice_.isMenuOpen()) {
+      fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
+    }
+  }
+
+  // Re-checks authorization between the steps of one action. Reads the consent
+  // file every time, so turning control off at the PC stops the next step.
+  void requireInputStillAllowed(const std::string& holderId) {
+    notice_.pumpMessages();
+    if (ended_ || stdinClosed_) fail(physical_code::kNotAllowed, "Sharing ended.");
+    const auto consent = readConsentFile(consentPath_);
+    if (!consent.has_value() || !consent->control) {
+      fail(physical_code::kNotAllowed, "Control of this PC was turned off.");
+    }
+    requireUnlockedLease(holderId);
+    requireInputNotice();
   }
 
   // Verifies the hit window at virtual-screen point `pt` is neither our own
@@ -2902,23 +2932,7 @@ class PhysicalSession {
 
     for (int i = 1; i <= steps; ++i) {
       if (stepSleepMs > 0) Sleep(stepSleepMs);
-      notice_.pumpMessages();
-      if (ended_ || stdinClosed_) fail(physical_code::kNotAllowed, "Sharing ended.");
-      const auto consent = readConsentFile(consentPath_);
-      if (!consent.has_value() || !consent->control) {
-        fail(physical_code::kNotAllowed, "Control of this PC was turned off.");
-      }
-      requireConsoleAndUnlocked();
-      if (!isPhysicalLeaseValid(lease_, holderId, epochNowMs())) {
-        fail(physical_code::kLeaseRequired, "Take control of this screen first.");
-      }
-      if (!notice_.isShowing()) {
-        postSignal(kMsgTrayCheck);
-        fail(physical_code::kNoNotice, "The sharing status icon is not available, so input was refused.");
-      }
-      if (notice_.isMenuOpen()) {
-        fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
-      }
+      requireInputStillAllowed(holderId);
       const double t = static_cast<double>(i) / static_cast<double>(steps);
       const PhysicalPoint pt{
           static_cast<int>(std::llround(from.x + (to.x - from.x) * t)),
@@ -2954,10 +2968,7 @@ class PhysicalSession {
 
     const auto consent = requireConsent();
     if (!consent.control) fail(physical_code::kNotAllowed, "This PC only allows viewing.");
-    requireConsoleAndUnlocked();
-    if (!isPhysicalLeaseValid(lease_, holderId, epochNowMs())) {
-      fail(physical_code::kLeaseRequired, "Take control of this screen first.");
-    }
+    requireUnlockedLease(holderId);
     if (posting_) fail(physical_code::kBusy, "The last action is still running.");
     if (!target_.has_value()) fail(physical_code::kTargetGone, "That display is gone.");
 
@@ -2967,13 +2978,7 @@ class PhysicalSession {
     if (located->monitor != targetMonitor_ || located->bounds != frame_) {
       fail(physical_code::kCovered, "The display changed size. Try again.");
     }
-    if (!notice_.isShowing()) {
-      postSignal(kMsgTrayCheck);
-      fail(physical_code::kNoNotice, "The sharing status icon is not available, so input was refused.");
-    }
-    if (notice_.isMenuOpen()) {
-      fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
-    }
+    requireInputNotice();
 
     posting_ = true;
     struct PostingGuard {
@@ -3078,25 +3083,7 @@ class PhysicalSession {
         fail(code::kInvalidArgument, "Type at most " + std::to_string(kMaxTypedChars) + " characters at a time.");
       }
       for (size_t offset = 0; offset < wide.size(); offset += kTypeChunkChars) {
-        if (offset > 0) {
-          notice_.pumpMessages();
-          if (ended_ || stdinClosed_) fail(physical_code::kNotAllowed, "Sharing ended.");
-          const auto liveConsent = readConsentFile(consentPath_);
-          if (!liveConsent.has_value() || !liveConsent->control) {
-            fail(physical_code::kNotAllowed, "Control of this PC was turned off.");
-          }
-          requireConsoleAndUnlocked();
-          if (!isPhysicalLeaseValid(lease_, holderId, epochNowMs())) {
-            fail(physical_code::kLeaseRequired, "Take control of this screen first.");
-          }
-          if (!notice_.isShowing()) {
-            postSignal(kMsgTrayCheck);
-            fail(physical_code::kNoNotice, "The sharing status icon is not available, so input was refused.");
-          }
-          if (notice_.isMenuOpen()) {
-            fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
-          }
-        }
+        if (offset > 0) requireInputStillAllowed(holderId);
         const auto currentDisplays = enumeratePhysicalDisplays(DisplayDetails::Input);
         requireKeysAllowed(static_cast<int>(currentDisplays.size()));
         const std::wstring chunk = wide.substr(offset, std::min(kTypeChunkChars, wide.size() - offset));
@@ -3105,22 +3092,7 @@ class PhysicalSession {
         }
       }
       if (req["submit"].asBool()) {
-        notice_.pumpMessages();
-        const auto liveConsent = readConsentFile(consentPath_);
-        if (ended_ || stdinClosed_ || !liveConsent.has_value() || !liveConsent->control) {
-          fail(physical_code::kNotAllowed, "Control of this PC was turned off.");
-        }
-        requireConsoleAndUnlocked();
-        if (!isPhysicalLeaseValid(lease_, holderId, epochNowMs())) {
-          fail(physical_code::kLeaseRequired, "Take control of this screen first.");
-        }
-        if (!notice_.isShowing()) {
-          postSignal(kMsgTrayCheck);
-          fail(physical_code::kNoNotice, "The sharing status icon is not available, so input was refused.");
-        }
-        if (notice_.isMenuOpen()) {
-          fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
-        }
+        requireInputStillAllowed(holderId);
         requireKeysAllowed(static_cast<int>(enumeratePhysicalDisplays(DisplayDetails::Input).size()));
         if (!sendKeys("return", {})) {
           fail(physical_code::kLocked, "This PC is locked. Unlock it at the PC first.");
@@ -3357,11 +3329,10 @@ int runPhysicalFitGuard() {
   // Parent process exited or crashed without disarming. Restore original mode
   // ONLY if the display is still primary, uncloned, same monitor, and still on
   // the exact mode applied by the session (respecting manual user changes).
-  int lockWaits = 0;
+  // A lock can outlast the viewer. Only an unlocked restore attempt counts.
   int unlockedFailures = 0;
   for (;;) {
     if (!inConsoleSession() || isSessionLocked()) {
-      if (++lockWaits > kFitGuardMaxLockWaits) return 0;
       Sleep(500);
       continue;
     }
@@ -3372,7 +3343,6 @@ int runPhysicalFitGuard() {
       return 0;
     }
     if (!inConsoleSession() || isSessionLocked()) {
-      if (++lockWaits > kFitGuardMaxLockWaits) return 0;
       Sleep(500);
       continue;
     }

@@ -105,24 +105,6 @@ struct MacDesktopViewer: View {
   /// subscription.
   @State private var inspect: LiveInspectMarkupModel?
 
-  #if DEBUG
-  init(
-    laneId: String,
-    initialState: WorkToolsMacDesktopState?,
-    chatSessionId: String? = nil,
-    presentation: LiveStagePresentation = .fullScreen,
-    chromeInsets: EdgeInsets? = nil,
-    preview: MacDesktopViewerPreview? = nil
-  ) {
-    self.laneId = laneId
-    self.chatSessionId = chatSessionId
-    self.presentation = presentation
-    self.chromeInsets = chromeInsets
-    self.preview = preview
-    _desktop = State(initialValue: preview?.desktop ?? initialState)
-    _previewControlling = State(initialValue: preview?.controlling ?? false)
-  }
-  #else
   init(
     laneId: String,
     initialState: WorkToolsMacDesktopState?,
@@ -135,6 +117,26 @@ struct MacDesktopViewer: View {
     self.presentation = presentation
     self.chromeInsets = chromeInsets
     _desktop = State(initialValue: initialState)
+  }
+
+  #if DEBUG
+  init(
+    laneId: String,
+    initialState: WorkToolsMacDesktopState?,
+    chatSessionId: String? = nil,
+    presentation: LiveStagePresentation = .fullScreen,
+    chromeInsets: EdgeInsets? = nil,
+    preview: MacDesktopViewerPreview?
+  ) {
+    self.init(
+      laneId: laneId,
+      initialState: preview?.desktop ?? initialState,
+      chatSessionId: chatSessionId,
+      presentation: presentation,
+      chromeInsets: chromeInsets
+    )
+    self.preview = preview
+    _previewControlling = State(initialValue: preview?.controlling ?? false)
   }
   #endif
 
@@ -408,14 +410,15 @@ struct MacDesktopViewer: View {
     isLaptopFold: Bool,
     chromeInControlHalf: Bool
   ) -> some View {
-    #if DEBUG
-    if preview != nil {
+    if isPreview {
+      #if DEBUG
       previewStage(
         safe: safe,
         rightRail: rightRail,
         isLaptopFold: isLaptopFold,
         chromeInControlHalf: chromeInControlHalf
       )
+      #endif
     } else {
       liveStage(
         safe: safe,
@@ -424,14 +427,6 @@ struct MacDesktopViewer: View {
         chromeInControlHalf: chromeInControlHalf
       )
     }
-    #else
-    liveStage(
-      safe: safe,
-      rightRail: rightRail,
-      isLaptopFold: isLaptopFold,
-      chromeInControlHalf: chromeInControlHalf
-    )
-    #endif
   }
 
   @ViewBuilder
@@ -512,7 +507,6 @@ struct MacDesktopViewer: View {
     previewControlling: Bool?
   ) -> some View {
     let insets = stageInsets(safe: safe, rightRail: rightRail, isLaptopFold: isLaptopFold)
-    #if DEBUG
     return MacDesktopTakeoverStage(
       laneId: laneId,
       display: display,
@@ -546,39 +540,6 @@ struct MacDesktopViewer: View {
       },
       watchingControlHalf: { watchingHalfPanel }
     )
-    #else
-    return MacDesktopTakeoverStage(
-      laneId: laneId,
-      display: display,
-      session: session,
-      lease: lease,
-      family: MacDesktopHostFamily(desktop),
-      inputMode: inputMode,
-      cornerRadius: cornerRadius,
-      insets: insets,
-      trailingDeckSafeInset: 0,
-      externalKeyboardOn: $railKeyboardOn,
-      externalShortcutsOpen: $railShortcutsOpen,
-      externalLaptopCombinedPad: $laptopCombinedPad,
-      laptopHeaderHandlesModes: isLaptopFold,
-      showsControlHalfWhenWatching: chromeInControlHalf,
-      onTap: { toggleMenu() },
-      controlHalfHeader: {
-        if isLaptopFold {
-          VStack(spacing: 0) {
-            laptopControlStrip
-            hintBanner
-          }
-        } else if !rightRail && chromeInControlHalf {
-          VStack(spacing: 0) {
-            horizontalBar(safe: safe, inControlHalf: true)
-            hintBanner
-          }
-        }
-      },
-      watchingControlHalf: { watchingHalfPanel }
-    )
-    #endif
   }
 
   /// Laptop posture split for DAEX Cloud Mac's NoMac viewer: full desktop until
@@ -801,7 +762,7 @@ struct MacDesktopViewer: View {
       isBookFold: isBook,
       laptopMode: activeLaptopMode,
       showsClose: !embeddedInDrawer || stageClose != nil,
-      closeAccessibilityLabel: "Close",
+      closeAction: .closeViewer,
       closeIdentifier: "MacDesktopViewer.Close",
       secondaryAction: secondary,
       showsInputControls: !cloudMac.inUse && (isPreview || session != nil),

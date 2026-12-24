@@ -108,6 +108,10 @@ describe("the permission", () => {
     let signedIn: string | null = "owner";
     const h = harness("darwin", { signedInUserId: () => signedIn });
     connectAccountScreens(adeDir, "owner");
+    const status = () => runShareScreen({ action: "status", control: false, durationMs: null }, {
+      adeDir, fromChat: true, binary: () => "test", signedInUserId: () => signedIn,
+    });
+    expect((await status()).sharing).toBe("control");
     const peer = (accountOwnerUserId: string) => ({ peer: { pairingRecord: { ...PHONE.pairingRecord, accountOwnerUserId } } });
     for (const context of [{ peer: PHONE }, peer("other")]) {
       await expect(h.call("machineDesktop.targets", { accountOwnerUserId: "owner" }, context))
@@ -116,9 +120,11 @@ describe("the permission", () => {
     expect(h.drivers).toHaveLength(0);
     await h.call("machineDesktop.start", { kind: "physical", target: TARGET }, peer("owner"));
     signedIn = null;
+    expect((await status()).sharing).toBe("off");
     h.checkConsent();
     expect(h.drivers[0]!.driver.close).toHaveBeenCalled();
     signedIn = "other";
+    expect((await status()).sharing).toBe("off");
     await expect(h.call("machineDesktop.targets", {}, peer("other"))).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
   });
 
@@ -506,7 +512,7 @@ describe("a shared screen", () => {
   });
 
   it.each(["darwin", "win32"] as const)("isolates system audio by live connection, leaving video sequence and other viewers intact (%s)", async (platform) => {
-    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    writePhysicalConsent(adeDir, { control: true, systemAudio: true, expiresAtMs: null });
     const h = harness(platform, { hello: { inConsoleSession: true } });
     const { sessionId } = await h.start();
     const driver = h.drivers[0]!;
@@ -595,9 +601,9 @@ describe("a shared screen", () => {
     h.host.releaseConnection("conn-a");
   });
 
-  it("never sends system audio over a single-window share or after local revocation", async () => {
-    for (const target of [{ type: "window", id: 42 }, TARGET]) {
-      writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+  it("keeps legacy grants and windows silent and stops audio on revocation", async () => {
+    for (const [target, audio] of [[{ type: "window", id: 42 }, true], [TARGET, false], [TARGET, true]] as const) {
+      writePhysicalConsent(adeDir, { control: true, systemAudio: audio, expiresAtMs: null });
       const h = harness();
       const { sessionId } = await h.call<MachineDesktopSession>("machineDesktop.start", { kind: "physical", target });
       const driver = h.drivers[0]!;
@@ -609,7 +615,7 @@ describe("a shared screen", () => {
       const args = { sessionId, subscriptionId: "audio-test" };
       await h.call("machineDesktop.streamSubscribe", args, { sink });
       const unmute = h.call("machineDesktop.streamSubscribe", { ...args, systemAudioEnabled: true }, { sink });
-      if (target.type === "window") {
+      if (target.type === "window" || !audio) {
         await expect(unmute).rejects.toMatchObject({ code: expect.any(String) });
         expect(driver.sent("physical.stream.audio")).toHaveLength(0);
       } else {

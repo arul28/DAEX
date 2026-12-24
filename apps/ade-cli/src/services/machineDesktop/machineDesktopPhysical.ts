@@ -23,7 +23,7 @@ import {
   type MachineDesktopPhysicalTargets,
 } from "../../../../desktop/src/shared/types/machineDesktop";
 import { MachineDesktopError } from "./machineDesktopError";
-import type { MachineDesktopPhysicalConsent } from "./machineDesktopPhysicalConsent";
+import { effectivePhysicalConsent, type MachineDesktopPhysicalConsent } from "./machineDesktopPhysicalConsent";
 import { PhysicalDriverError, type PhysicalDriver } from "./machineDesktopPhysicalDriver";
 
 const CONSENT_CHECK_MS = 1_000;
@@ -166,11 +166,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     if (!supported()) refuse(CODES.physicalUnsupported, unsupportedReason());
   };
 
-  const currentConsent = (): MachineDesktopPhysicalConsent | null => {
-    const grant = deps.consent();
-    if (grant?.accountOwnerUserId && grant.accountOwnerUserId !== deps.signedInUserId?.()) return null;
-    return grant;
-  };
+  const currentConsent = () => effectivePhysicalConsent(deps.consent(), deps.signedInUserId);
 
   const requireConsent = (control = false): MachineDesktopPhysicalConsent => {
     const consent = currentConsent();
@@ -237,6 +233,10 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     // grant, or when the owner switches accounts.
     if (!consent || consent.accountOwnerUserId !== session.accountOwnerUserId) {
       return endedByItself(session, "revoked", null);
+    }
+    if (!consent.systemAudio && session.audioOwners.size) {
+      session.audioOwners.clear();
+      void queued(session, () => stopAudio(session));
     }
     if (!consent.control && session.lease) {
       session.lease = null;
@@ -440,6 +440,11 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           if (!consent || consent.accountOwnerUserId !== session.accountOwnerUserId) {
             return endedByItself(session, "revoked", null);
           }
+          if (!consent.systemAudio) {
+            session.audioOwners.clear();
+            void queued(session, () => stopAudio(session));
+            continue;
+          }
           const data = record.payload.toString("base64");
           for (const listener of session.audioOwners.values()) {
             // No retries or video ack debt for stale sound.
@@ -501,10 +506,19 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     session.lease = next;
     try {
       // The label puts the controlling device's name on the notice at the Mac.
-      await send(session, "physical.lease.set", {
-        holderId,
-        expiresAtMs: next.expiresAtMs,
-        ...(next.label ? { label: next.label } : {}),
+      // Display changes briefly reject other commands. Serialize renewals with
+      // the resize and recheck the reservation after waiting for it.
+      await queued(session, async () => {
+        requireLive(session.id);
+        if (session.lease !== next || !leaseState(session) ||
+            requireConsent(true).accountOwnerUserId !== session.accountOwnerUserId) {
+          refuse(CODES.leaseRequired, "Take control of this screen first.");
+        }
+        await send(session, "physical.lease.set", {
+          holderId,
+          expiresAtMs: next.expiresAtMs,
+          ...(next.label ? { label: next.label } : {}),
+        });
       });
     } catch (error) {
       if (session.lease === next) session.lease = null;
@@ -588,7 +602,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     stream,
 
     audioAvailable(id: string): boolean {
-      return live?.id === id && live.audioAvailable && !live.ended && !live.ending;
+      return live?.id === id && live.audioAvailable && !live.ended && !live.ending && currentConsent()?.systemAudio === true;
     },
 
     async setAudio(id: string, subscriptionId: string, sink: MacDesktopSyncStreamSink, enabled: boolean): Promise<boolean> {
@@ -601,8 +615,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           if (session.audioOwners.delete(owner) && !session.audioOwners.size) await stopAudio(session);
           return false;
         }
-        if (session.geometry.locked || requireConsent().accountOwnerUserId !== session.accountOwnerUserId) {
-          refuse(CODES.physicalNotAllowed, "Unlock the computer and check screen sharing.");
+        const grant = requireConsent();
+        if (session.geometry.locked || !grant.systemAudio || grant.accountOwnerUserId !== session.accountOwnerUserId) {
+          refuse(CODES.physicalNotAllowed, "Unlock the computer and enable system audio in Screen Sharing.");
         }
         if (session.audioOwners.has(owner)) return true;
         if (!session.audioOwners.size) {
@@ -615,7 +630,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           }
           const consent = currentConsent();
           if (answer.enabled !== true || !session.owners.has(owner) || session.ended || session.ending ||
-              session.geometry.locked || !consent || consent.accountOwnerUserId !== session.accountOwnerUserId) {
+              session.geometry.locked || !consent?.systemAudio || consent.accountOwnerUserId !== session.accountOwnerUserId) {
             await stopAudio(session);
             refuse(CODES.physicalNotAllowed, "Could not start system audio.");
           }
@@ -850,7 +865,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       session.lease = null;
       session.localCursor = null;
       refreshCursor(session);
-      await send(session, "physical.lease.clear");
+      await queued(session, () => send(session, "physical.lease.clear"));
       return leaseState(session);
     },
 

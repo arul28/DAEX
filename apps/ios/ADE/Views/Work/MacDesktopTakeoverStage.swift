@@ -62,7 +62,9 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   #if DEBUG
   var previewControlling: Bool?
   var previewHeading: String = "Lane screen"
+  #endif
 
+  /// The preview arguments change the view only in DEBUG builds.
   init(
     laneId: String,
     display: WorkToolsMacDesktopDisplay,
@@ -99,50 +101,13 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     self.laptopHeaderHandlesModes = laptopHeaderHandlesModes
     self.showsControlHalfWhenWatching = showsControlHalfWhenWatching
     self.onTap = onTap
+    #if DEBUG
     self.previewControlling = previewControlling
     self.previewHeading = previewHeading
+    #endif
     self.controlHalfHeader = controlHalfHeader
     self.watchingControlHalf = watchingControlHalf
   }
-  #else
-  init(
-    laneId: String,
-    display: WorkToolsMacDesktopDisplay,
-    session: MacDesktopLiveSession,
-    lease: MacDesktopControlHolder,
-    family: MacDesktopHostFamily,
-    inputMode: Binding<MacDesktopInputMode>,
-    cornerRadius: CGFloat,
-    insets: EdgeInsets? = nil,
-    trailingDeckSafeInset: CGFloat = 0,
-    externalKeyboardOn: Binding<Bool>? = nil,
-    externalShortcutsOpen: Binding<Bool>? = nil,
-    externalLaptopCombinedPad: Binding<Bool>? = nil,
-    laptopHeaderHandlesModes: Bool = false,
-    showsControlHalfWhenWatching: Bool = false,
-    onTap: @escaping () -> Void,
-    @ViewBuilder controlHalfHeader: @escaping () -> ControlHalfHeader,
-    @ViewBuilder watchingControlHalf: @escaping () -> WatchingControlHalf
-  ) {
-    self.laneId = laneId
-    self.display = display
-    self._session = ObservedObject(wrappedValue: session)
-    self._lease = ObservedObject(wrappedValue: lease)
-    self.family = family
-    self._inputMode = inputMode
-    self.cornerRadius = cornerRadius
-    self.insets = insets
-    self.trailingDeckSafeInset = trailingDeckSafeInset
-    self.externalKeyboardOn = externalKeyboardOn
-    self.externalShortcutsOpen = externalShortcutsOpen
-    self.externalLaptopCombinedPad = externalLaptopCombinedPad
-    self.laptopHeaderHandlesModes = laptopHeaderHandlesModes
-    self.showsControlHalfWhenWatching = showsControlHalfWhenWatching
-    self.onTap = onTap
-    self.controlHalfHeader = controlHalfHeader
-    self.watchingControlHalf = watchingControlHalf
-  }
-  #endif
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -560,19 +525,17 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
 
   @ViewBuilder
   private var picture: some View {
-    #if DEBUG
     if isPreview {
+      #if DEBUG
       MacDesktopPreviewPicture(heading: previewHeading)
         .frame(maxWidth: .infinity)
         .aspectRatio(session.aspectRatio, contentMode: .fit)
         .liveStageReportsAspect(session.aspectRatio)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+      #endif
     } else {
       livePicture
     }
-    #else
-    livePicture
-    #endif
   }
 
   private var livePicture: some View {
@@ -604,15 +567,13 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     input.display = geometry
     input.speedMultiplier = speed.multiplier
     input.zoomScale = zoom.scale
-    #if DEBUG
     if isPreview {
+      #if DEBUG
       input.configure(laneId: laneId, holder: lease) { _, _ in }
+      #endif
     } else {
       configureLiveInput()
     }
-    #else
-    configureLiveInput()
-    #endif
     input.onPointerMoved = { [weak input] point in
       guard let input, let display = input.display else { return }
       followPointer(point, display: display)
@@ -899,7 +860,6 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
 }
 
 extension MacDesktopTakeoverStage where ControlHalfHeader == EmptyView, WatchingControlHalf == EmptyView {
-  #if DEBUG
   init(
     laneId: String,
     display: WorkToolsMacDesktopDisplay,
@@ -930,34 +890,6 @@ extension MacDesktopTakeoverStage where ControlHalfHeader == EmptyView, Watching
       watchingControlHalf: { EmptyView() }
     )
   }
-  #else
-  init(
-    laneId: String,
-    display: WorkToolsMacDesktopDisplay,
-    session: MacDesktopLiveSession,
-    lease: MacDesktopControlHolder,
-    family: MacDesktopHostFamily,
-    inputMode: Binding<MacDesktopInputMode>,
-    cornerRadius: CGFloat,
-    insets: EdgeInsets? = nil,
-    onTap: @escaping () -> Void
-  ) {
-    self.init(
-      laneId: laneId,
-      display: display,
-      session: session,
-      lease: lease,
-      family: family,
-      inputMode: inputMode,
-      cornerRadius: cornerRadius,
-      insets: insets,
-      showsControlHalfWhenWatching: false,
-      onTap: onTap,
-      controlHalfHeader: { EmptyView() },
-      watchingControlHalf: { EmptyView() }
-    )
-  }
-  #endif
 }
 
 // MARK: - Deck layout

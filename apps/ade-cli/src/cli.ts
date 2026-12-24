@@ -52453,8 +52453,9 @@ async function runParsedCli(
       };
     }
     if (plan.kind === "share-screen") {
-      const { runShareScreen } = await import("./commands/shareScreen");
+      const { runShareScreen, localScreenOwner } = await import("./commands/shareScreen");
       const result = await runShareScreen(plan, {
+        signedInUserId: localScreenOwner,
         adeDir: resolveMachineAdeLayout().adeDir,
         fromChat: Boolean(process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim()),
       });

@@ -59,7 +59,7 @@ import {
 } from "./syncRuntimeTransport";
 import { SYNC_ADOPTION_HANDOFF } from "../../../shared/types/sync";
 import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
-import { MAX_ROUTE_ATTEMPTS, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
+import { MAX_ROUTE_ATTEMPTS, pairedRuntimeFailureMessage, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -253,6 +253,8 @@ function classifyAccountMachineAdoptionFailure(
   failure: AccountMachineAdoptionFailure,
 ): RemoteRuntimeConnectionAttemptFailure {
   switch (failure.helloCode) {
+    case "clock_skew":
+      return "clock_skew";
     case "account_not_signed_in":
     case "account_verification_failed":
     case "account_session_changed":
@@ -298,6 +300,7 @@ const ACCOUNT_ADOPTION_FAILURE_PRECEDENCE: readonly RemoteRuntimeConnectionAttem
   "authentication",
   "pairing",
   "identity",
+  "clock_skew",
   "capability",
   "protocol",
   "superseded",
@@ -338,6 +341,8 @@ function accountMachineAdoptionFailureMessage(
     )
     .find((reason): reason is string => reason != null);
   switch (dominant) {
+    case "clock_skew":
+      return pairedRuntimeFailureMessage(dominant, machineName);
     case "authentication":
       if (retryLaterReason) {
         return `Could not connect to ${machineName}. ${retryLaterReason}.`;

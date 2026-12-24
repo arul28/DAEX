@@ -480,6 +480,7 @@ const HELLO_CODE_FAILURES: Record<
   // hosts too old to send `repair_required`. Account problems use their own
   // authentication codes; `relay_account_required` remains the relay-only form.
   auth_failed: "pairing",
+  clock_skew: "clock_skew",
   account_not_signed_in: "authentication",
   account_verification_failed: "authentication",
   relay_account_required: "authentication",
@@ -576,6 +577,7 @@ const FAILURE_PRECEDENCE: readonly RemoteRuntimeConnectionAttemptFailure[] = [
   "pairing",
   "authentication",
   "identity",
+  "clock_skew",
   "capability",
   "protocol",
   "superseded",
@@ -612,6 +614,8 @@ export function pairedRuntimeFailureMessage(
 ): string {
   const machine = machineNameValue?.trim() || "that computer";
   switch (failure) {
+    case "clock_skew":
+      return `Check the date and time on this computer and ${machine}, then try again.`;
     case "pairing":
       return `${machine} says this device's pairing is out of date — pair it again.`;
     case "authentication":

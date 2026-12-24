@@ -63,6 +63,24 @@ enum MacDesktopChromeLayout {
 /// - `MachineDesktopHorizontalBar`: compact top bar for non-Duo iPhones, iPads,
 ///   and embedded Work thread panes.
 struct MachineDesktopPlayerChromeModel {
+  /// What the close button does. Its icon, tint and label follow from this.
+  enum CloseAction {
+    /// Stops the share of a computer's own screen.
+    case stopShare
+    /// Closes a temporary display.
+    case closeTemporaryDisplay
+    /// Closes the viewer only.
+    case closeViewer
+
+    var accessibilityLabel: String {
+      switch self {
+      case .stopShare: return "Stop"
+      case .closeTemporaryDisplay: return "Close temporary display"
+      case .closeViewer: return "Close"
+      }
+    }
+  }
+
   struct SecondaryAction {
     let systemImage: String
     let title: String
@@ -88,7 +106,7 @@ struct MachineDesktopPlayerChromeModel {
   let isBookFold: Bool
   let laptopMode: MacDesktopLaptopMode
   var showsClose: Bool = true
-  var closeAccessibilityLabel: String? = nil
+  let closeAction: CloseAction
   var closeIdentifier: String = "MachineDesktopPlayer.Close"
   var secondaryAction: SecondaryAction? = nil
   var showsInputControls: Bool = true
@@ -106,11 +124,8 @@ struct MachineDesktopPlayerChromeModel {
 
   var flatMode: MacDesktopLaptopMode { laptopMode == .combined ? .trackpad : laptopMode }
   var showsModes: Bool { isControlling && isPlaying && showsInputControls }
-  var stopsShare: Bool { !isTemporaryDisplay && closeAccessibilityLabel == nil }
+  var stopsShare: Bool { closeAction == .stopShare }
   var closeTint: Color { stopsShare ? ADEColor.danger : .white.opacity(0.9) }
-  var resolvedCloseLabel: String {
-    closeAccessibilityLabel ?? (isTemporaryDisplay ? "Close temporary display" : "Stop")
-  }
 }
 
 // MARK: - Duo vertical action rail
@@ -133,7 +148,7 @@ struct MachineDesktopVerticalRail<ActionsMenu: View>: View {
           caption: model.stopsShare ? "Stop" : nil,
           size: buttonSize,
           tint: model.closeTint,
-          label: model.resolvedCloseLabel,
+          label: model.closeAction.accessibilityLabel,
           identifier: model.closeIdentifier,
           action: model.onClose
         )
@@ -288,7 +303,7 @@ struct MachineDesktopLaptopStrip<ActionsMenu: View>: View {
         }
         .buttonStyle(.plain)
         .disabled(model.closeBusy)
-        .accessibilityLabel(model.resolvedCloseLabel)
+        .accessibilityLabel(model.closeAction.accessibilityLabel)
         .accessibilityIdentifier(model.closeIdentifier)
       }
 
@@ -404,7 +419,7 @@ struct MachineDesktopHorizontalBar<ActionsMenu: View>: View {
         }
         .buttonStyle(.plain)
         .disabled(model.closeBusy)
-        .accessibilityLabel(model.resolvedCloseLabel)
+        .accessibilityLabel(model.closeAction.accessibilityLabel)
         .accessibilityIdentifier(model.closeIdentifier)
       }
 

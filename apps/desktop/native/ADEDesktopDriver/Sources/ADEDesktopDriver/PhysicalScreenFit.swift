@@ -29,7 +29,7 @@ final class PhysicalScreenFit {
     private init(host: VirtualDisplayHost, lane: String, original: CGDirectDisplayID, source: CGDirectDisplayID) {
         self.host = host
         self.lane = lane
-        route = Route(original: original, source: source, serial: VirtualDisplayIdentity.serial(forLane: lane))
+        route = Route(original: original, source: source, serial: CGDisplaySerialNumber(source))
     }
 
     static func begin(host: VirtualDisplayHost, original: CGDirectDisplayID,
@@ -45,13 +45,14 @@ final class PhysicalScreenFit {
 
         let lane = "screen-fit-" + UUID().uuidString
         let source: CGDirectDisplayID? = autoreleasepool {
-            let handle = host.create(laneId: lane, name: "DAEX Screen", width: width, height: height, scale: 1)
+            // One-screen mode can refuse a second virtual display. Keep the original desktop.
+            guard let handle = try? host.create(laneId: lane, name: "DAEX Screen", width: width, height: height, scale: 1) else { return nil }
             return handle.mode == "virtual" ? handle.displayId : nil
         }
         guard let source else { _ = host.destroy(laneId: lane); return nil }
         let fit = PhysicalScreenFit(host: host, lane: lane, original: original, source: source)
         guard eligible(), CGDisplayIsInMirrorSet(source) == 0,
-              VirtualDisplayIdentity.isADEDisplay(source), CGDisplaySerialNumber(source) == fit.route.serial,
+              VirtualDisplayIdentity.isADEDisplay(source), fit.route.serial != 0, CGDisplaySerialNumber(source) == fit.route.serial,
               fit.configure(source: source) else { fit.restore(); return nil }
 
         // AppKit's screen list can lag the CoreGraphics transaction.

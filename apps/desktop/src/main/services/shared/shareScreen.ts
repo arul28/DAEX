@@ -9,6 +9,7 @@
 import { spawn } from "node:child_process";
 import {
   clearPhysicalConsent,
+  effectivePhysicalConsent,
   readPhysicalConsent,
   writePhysicalConsent,
 } from "./machineDesktopPhysicalConsent";
@@ -36,6 +37,7 @@ export type ShareScreenDeps = {
   binary?: () => string | null;
   /** An agent's chat runs this shell. */
   fromChat: boolean;
+  signedInUserId?: () => string | null;
   now?: () => number;
   /** Asks the person at the computer. Anything but a clear yes is a no. */
   confirmOwner?: (binary: string, control: boolean) => Promise<{ ok: boolean; message: string | null }>;
@@ -77,7 +79,7 @@ export async function runShareScreen(
   const now = deps.now ?? (() => Date.now());
   const binary = (deps.binary ?? physicalDriverBinary)();
   const state = (message?: string, ok = true): ShareScreenResult => {
-    const consent = readPhysicalConsent(deps.adeDir, now());
+    const consent = effectivePhysicalConsent(readPhysicalConsent(deps.adeDir, now()), deps.signedInUserId);
     const expiresAt = consent?.expiresAtMs ? new Date(consent.expiresAtMs).toISOString() : null;
     const until = expiresAt ? `until ${expiresAt}` : "until you turn it off";
     return {

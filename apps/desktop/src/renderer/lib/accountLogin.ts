@@ -9,12 +9,17 @@ import type {
 } from "../../shared/types";
 import { BRAND } from "../../shared/brand";
 
+function canConnectPhoneScreens(): boolean {
+  if (isWebClientMode()) return false;
+  const platform = window.ade?.app?.runtimeTarget?.platform;
+  return platform === "darwin" || platform === "win32";
+}
+
 /** Shown by the two interactive desktop sign-in surfaces, never by repair. */
 export function phoneScreenDisclosure(): string | null {
-  if (isWebClientMode()) return null;
-  const platform = window.ade?.app?.runtimeTarget?.platform;
-  if (platform !== "darwin" && platform !== "win32") return null;
-  return `Signing in lets paired iPhones and iPads on your account view and control this ${platform === "darwin" ? "Mac" : "PC"}. Manage access in Connections → Phone.`;
+  if (!canConnectPhoneScreens()) return null;
+  const device = window.ade.app.runtimeTarget?.platform === "darwin" ? "Mac" : "PC";
+  return `Signing in lets paired iPhones and iPads on your account view and control this ${device} and hear its system audio. Manage access in Connections → Phone.`;
 }
 
 // Drives the machine-owned account OAuth PKCE login from the renderer: start the
@@ -148,7 +153,7 @@ export function useAccountLogin(options?: {
       if (attemptRef.current !== attemptId) return;
       let result: Awaited<ReturnType<NonNullable<typeof api>["pollLogin"]>>;
       try {
-        result = await api.pollLogin({ sessionId, connectScreens: phoneScreenDisclosure() !== null });
+        result = await api.pollLogin({ sessionId, connectScreens: canConnectPhoneScreens() });
       } catch {
         continue; // Transient IPC hiccup — keep polling until the TTL.
       }
@@ -389,7 +394,7 @@ export function useAccountDeviceLogin(options?: {
     setPrompt(null);
     setPhase("starting");
     const outcome = await runAccountDeviceLogin({
-      connectScreens: phoneScreenDisclosure() !== null,
+      connectScreens: canConnectPhoneScreens(),
       isCancelled: stale,
       // Never open this computer's browser: the sign-in belongs elsewhere.
       openUrl: () => false,

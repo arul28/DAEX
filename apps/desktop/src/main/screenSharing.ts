@@ -1,13 +1,13 @@
 import { dialog } from "electron";
 import {
-  clearPhysicalConsent, readPhysicalConsent, writePhysicalConsent,
+  clearPhysicalConsent, effectivePhysicalConsent, readPhysicalConsent, writePhysicalConsent,
 } from "./services/shared/machineDesktopPhysicalConsent";
 
 let showing = false;
 
 export function screenSharingStatus(adeDir: string, userId: string | null): "off" | "view" | "control" {
-  const grant = readPhysicalConsent(adeDir);
-  if (!grant || (grant.accountOwnerUserId && grant.accountOwnerUserId !== userId)) return "off";
+  const grant = effectivePhysicalConsent(readPhysicalConsent(adeDir), () => userId);
+  if (!grant) return "off";
   return grant.control ? "control" : "view";
 }
 
@@ -17,11 +17,13 @@ export async function showScreenSharing(adeDir: string, userId: string | null): 
   showing = true;
   try {
     const current = { control: "View and Control", view: "View Only", off: "Off" }[screenSharingStatus(adeDir, userId)];
-    const { response } = await dialog.showMessageBox({
+    const { response, checkboxChecked } = await dialog.showMessageBox({
       type: "question",
       message: "Screen Sharing",
       detail: `Current access: ${current}.\n\n${userId ? "Paired iPhones and iPads on your account" : "Locally paired iPhones and iPads"} can see this computer’s screen, including notifications, when sharing is on.`,
       buttons: ["View Only", "View and Control", "Cancel", "Turn Off"],
+      checkboxLabel: "Include system audio",
+      checkboxChecked: effectivePhysicalConsent(readPhysicalConsent(adeDir), () => userId)?.systemAudio === true,
       defaultId: 2,
       cancelId: 2,
       noLink: true,
@@ -31,6 +33,7 @@ export async function showScreenSharing(adeDir: string, userId: string | null): 
       writePhysicalConsent(adeDir, {
         ...(userId ? { accountOwnerUserId: userId } : {}),
         control: response === 1,
+        systemAudio: checkboxChecked,
         expiresAtMs: null,
       });
     }

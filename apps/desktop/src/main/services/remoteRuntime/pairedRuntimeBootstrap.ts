@@ -770,6 +770,7 @@ const PAIRED_ROUTE_FAILURE_KIND: Record<RemoteRuntimeConnectionAttemptFailure, E
   unreachable: "network",
   timeout: "network",
   identity: "network",
+  clock_skew: "user",
   superseded: "network",
   pairing: "user",
   authentication: "user",

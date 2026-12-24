@@ -75,7 +75,7 @@ struct MachineDesktopViewerSheet: View {
     let sessionId: String
   }
 
-  private struct PendingOpenTarget: Equatable {
+  private struct PendingOpenTarget {
     let source: String
     let id: Int
     let row: String
@@ -89,12 +89,7 @@ struct MachineDesktopViewerSheet: View {
   @State private var starting: String?
   @State private var confirmSetup = false
   @State private var setup: Task<Void, Never>?
-  @State private var requestingPermission: MachinePhysicalPermission?
-  @State private var waitingForPermission: MachinePhysicalPermission?
-  @State private var permissionWaitDeadline: Date?
-  @State private var pendingOpenTarget: PendingOpenTarget?
-  @State private var permissionRequestTask: Task<Void, Never>?
-  @State private var permissionRecheckTask: Task<Void, Never>?
+  @State private var permissions = MachinePermissionFlow<PendingOpenTarget>()
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.duoLayout) private var duo
   @Environment(\.scenePhase) private var scenePhase
@@ -197,7 +192,7 @@ struct MachineDesktopViewerSheet: View {
     }
     .onDisappear {
       setup?.cancel()
-      cancelPermissionWork(clearPendingTarget: true)
+      permissions.cancel()
     }
   }
 
@@ -262,7 +257,7 @@ struct MachineDesktopViewerSheet: View {
 
   private func resume(_ item: MachineDisplaySession) {
     guard item.state == "running", item.display != nil else { return }
-    cancelPermissionWork(clearPendingTarget: true)
+    permissions.cancel()
     choosingWindow = false
     pendingSwitch = nil
     previousSession = item
@@ -288,18 +283,11 @@ struct MachineDesktopViewerSheet: View {
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .background {
-        permissionRecheckTask?.cancel()
-        permissionRecheckTask = nil
+        permissions.pauseRecheck()
         return
       }
       guard phase == .active, isChooserActive else { return }
-      if let waiting = waitingForPermission {
-        if let deadline = permissionWaitDeadline, Date() < deadline {
-          startPermissionRecheck(permission: waiting, deadline: deadline, immediate: true)
-          return
-        }
-        clearPermissionWait(clearPendingTarget: true)
-      }
+      if permissions.resumeRecheck(on: permissionPage) { return }
       guard options?.physical.supported == true,
             targets == nil || options?.physical.control == false || options?.physical.needsAccessibility == true else { return }
       Task { await load() }
@@ -659,7 +647,7 @@ struct MachineDesktopViewerSheet: View {
         physicalViewOnlyHint(options, platform: platform)
           .padding(.top, 4)
       }
-    } else if options.physical.supported {
+    } else {
       let hint = MachineScreensCopy.screenHint(options.physical, platform: platform)
       let requestable = options.physical.requestablePermission(for: .screenRecording, platform: platform)
       MachineScreenHint(
@@ -667,15 +655,13 @@ struct MachineDesktopViewerSheet: View {
         detail: hint.detail,
         loading: loading,
         actionTitle: requestable != nil ? MachineScreensCopy.openSettingsActionTitle : nil,
-        actionBusy: requestingPermission == .screenRecording,
-        actionStatus: waitingForPermission == .screenRecording
+        actionBusy: permissions.requesting == .screenRecording,
+        actionStatus: permissions.waiting == .screenRecording
           ? MachineScreensCopy.waitingForPermissionStatus(.screenRecording) : nil,
-        action: requestable.map { permission in { requestPermission(permission) } }
+        action: requestable.map { permission in { permissions.request(permission, on: permissionPage) } }
       ) {
         Task { await load() }
       }
-    } else {
-      note("This Mac doesn’t list real screens yet. Update \(Brand.name) on it.")
     }
   }
 
@@ -689,10 +675,10 @@ struct MachineDesktopViewerSheet: View {
       detail: MachineScreensCopy.controlHint(options.physical, platform: platform),
       loading: loading,
       actionTitle: requestable != nil ? MachineScreensCopy.openSettingsActionTitle : nil,
-      actionBusy: requestingPermission == .accessibility,
-      actionStatus: waitingForPermission == .accessibility
+      actionBusy: permissions.requesting == .accessibility,
+      actionStatus: permissions.waiting == .accessibility
         ? MachineScreensCopy.waitingForPermissionStatus(.accessibility) : nil,
-      action: requestable.map { permission in { requestPermission(permission) } }
+      action: requestable.map { permission in { permissions.request(permission, on: permissionPage) } }
     ) { Task { await load() } }
   }
 
@@ -896,169 +882,36 @@ struct MachineDesktopViewerSheet: View {
     }
   }
 
-  private func requestPermission(_ permission: MachinePhysicalPermission) {
-    guard isChooserActive, requestingPermission == nil else { return }
-    permissionRequestTask?.cancel()
-    permissionRecheckTask?.cancel()
-    permissionRecheckTask = nil
-    failure = nil
-
+  private var permissionPage: MachinePermissionPage {
+    var page = MachinePermissionPage(
+      host: host, service: service, machine: machine,
+      options: $options, targets: $targets, failure: $failure,
+      isActive: { isChooserActive },
+      isSceneActive: { scenePhase == .active },
+      isLoading: { loading },
+      reload: { await load() },
+      didRefresh: { handleCapabilitiesUpdated(($0, $1)) }
+    )
     #if DEBUG
-    if isPreview {
-      waitingForPermission = permission
-      permissionWaitDeadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
-      return
-    }
+    page.isPreview = isPreview
     #endif
-
-    requestingPermission = permission
-    permissionRequestTask = Task {
-      defer {
-        if requestingPermission == permission { requestingPermission = nil }
-      }
-      do {
-        let updated = try await host.requestPhysicalPermission(permission, using: service)
-        guard !Task.isCancelled, isChooserActive else { return }
-        if let current = options {
-          options = current.replacingPhysical(updated)
-        }
-        let platform = options.map { MachineScreensCopy.normalizedPlatform($0, machine: machine) } ?? machine.platform
-        if updated.isPermissionSatisfied(permission, platform: platform) {
-          if requestingPermission == permission { requestingPermission = nil }
-          clearPermissionWait(clearPendingTarget: false)
-          await load()
-          return
-        }
-        if updated.requestablePermission(for: permission, platform: platform) != nil {
-          let deadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
-          waitingForPermission = permission
-          permissionWaitDeadline = deadline
-          startPermissionRecheck(permission: permission, deadline: deadline, immediate: false)
-        } else {
-          clearPermissionWait(clearPendingTarget: true)
-        }
-      } catch {
-        guard !Task.isCancelled, isChooserActive else { return }
-        let code = (error as NSError).userInfo["ADEErrorCode"] as? String
-        let platform = options.map { MachineScreensCopy.normalizedPlatform($0, machine: machine) } ?? machine.platform
-        if code == "MACHINE_DESKTOP_SETUP_REQUIRED",
-           options?.physical.requestablePermission(for: permission, platform: platform) != nil {
-          let deadline = permissionWaitDeadline.flatMap { $0 > Date() ? $0 : nil }
-            ?? Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
-          waitingForPermission = permission
-          permissionWaitDeadline = deadline
-          startPermissionRecheck(permission: permission, deadline: deadline, immediate: false)
-          return
-        }
-        clearPermissionWait(clearPendingTarget: true)
-        failure = error.localizedDescription
-      }
-    }
-  }
-
-  private func startPermissionRecheck(
-    permission: MachinePhysicalPermission,
-    deadline: Date,
-    immediate: Bool
-  ) {
-    permissionRecheckTask?.cancel()
-    permissionRecheckTask = Task {
-      var consecutiveErrors = 0
-      for attempt in 0..<MachineDesktopOperations.permissionRecheckMaxAttempts {
-        if attempt > 0 || !immediate {
-          do {
-            try await Task.sleep(for: MachineDesktopOperations.permissionRecheckInterval)
-          } catch {
-            return
-          }
-        }
-        guard !Task.isCancelled, isChooserActive, scenePhase == .active,
-              waitingForPermission == permission else {
-          return
-        }
-        guard Date() < deadline else {
-          clearPermissionWait(clearPendingTarget: true)
-          return
-        }
-        if loading || requestingPermission != nil { continue }
-        if !host.connected(service) { continue }
-        do {
-          let fetched = try await MachineDesktopOperations.fetchCapabilities(host: host, service: service)
-          guard !Task.isCancelled, isChooserActive, waitingForPermission == permission else { return }
-          consecutiveErrors = 0
-          options = fetched.options
-          targets = fetched.targets
-          failure = nil
-          handleCapabilitiesUpdated(fetched)
-          if waitingForPermission != permission { return }
-        } catch {
-          guard !Task.isCancelled else { return }
-          consecutiveErrors += 1
-          if consecutiveErrors >= 4 {
-            clearPermissionWait(clearPendingTarget: true)
-            return
-          }
-        }
-      }
-      if waitingForPermission == permission {
-        clearPermissionWait(clearPendingTarget: true)
-      }
-    }
+    return page
   }
 
   private func handleCapabilitiesUpdated(
     _ fetched: (options: MachineDisplayOptions, targets: MachineDisplayTargets?)
   ) {
     let platform = MachineScreensCopy.normalizedPlatform(fetched.options, machine: machine)
-    if let waited = waitingForPermission {
-      if fetched.options.physical.isPermissionSatisfied(waited, platform: platform) {
-        clearPermissionWait(clearPendingTarget: false)
-      } else if fetched.options.physical.requestablePermission(for: waited, platform: platform) == nil {
-        clearPermissionWait(clearPendingTarget: true)
+    guard let pending = permissions.settle(
+      fetched.options.physical, platform: platform, isActive: isChooserActive
+    ), let targets = fetched.targets else { return }
+    let exists = (pending.source == "display" && targets.displays.contains { $0.id == pending.id })
+      || (pending.source == "window" && targets.windows.contains { $0.id == pending.id })
+    if exists {
+      Task {
+        await start(kind: "physical", source: pending.source, id: pending.id, row: pending.row)
       }
     }
-    guard let pending = pendingOpenTarget, isChooserActive else { return }
-    if let deadline = permissionWaitDeadline, Date() >= deadline {
-      pendingOpenTarget = nil
-      permissionWaitDeadline = nil
-      return
-    }
-    if fetched.options.physical.isPermissionSatisfied(.screenRecording, platform: platform) {
-      pendingOpenTarget = nil
-      permissionWaitDeadline = nil
-      guard let targets = fetched.targets else { return }
-      let exists = (pending.source == "display" && targets.displays.contains { $0.id == pending.id })
-        || (pending.source == "window" && targets.windows.contains { $0.id == pending.id })
-      if exists {
-        Task {
-          await start(kind: "physical", source: pending.source, id: pending.id, row: pending.row)
-        }
-      }
-    } else if fetched.options.physical.enabled == false
-      || !fetched.options.physical.supported
-      || fetched.options.physical.isLocked {
-      pendingOpenTarget = nil
-      permissionWaitDeadline = nil
-    }
-  }
-
-  private func clearPermissionWait(clearPendingTarget: Bool) {
-    permissionRecheckTask?.cancel()
-    permissionRecheckTask = nil
-    waitingForPermission = nil
-    if clearPendingTarget {
-      pendingOpenTarget = nil
-      permissionWaitDeadline = nil
-    } else if pendingOpenTarget == nil {
-      permissionWaitDeadline = nil
-    }
-  }
-
-  private func cancelPermissionWork(clearPendingTarget: Bool) {
-    permissionRequestTask?.cancel()
-    permissionRequestTask = nil
-    requestingPermission = nil
-    clearPermissionWait(clearPendingTarget: clearPendingTarget)
   }
 
   private func setUp() async {
@@ -1108,7 +961,7 @@ struct MachineDesktopViewerSheet: View {
     confirmedReplacement: String? = nil
   ) async {
     guard !loading else { return }
-    cancelPermissionWork(clearPendingTarget: true)
+    permissions.cancel()
     if kind == "physical", let source, let id,
        let existing = options?.sessions.first(where: { $0.kind == "physical" }) {
       // Tapping the display or window that is already streaming resumes it directly.
@@ -1183,8 +1036,7 @@ struct MachineDesktopViewerSheet: View {
            options?.physical.enabled == true,
            options?.physical.supported == true {
           if let source, let id {
-            pendingOpenTarget = PendingOpenTarget(source: source, id: id, row: row)
-            permissionWaitDeadline = Date().addingTimeInterval(MachineDesktopOperations.permissionRecheckWindow)
+            permissions.hold(PendingOpenTarget(source: source, id: id, row: row))
           }
           return
         }

@@ -13,7 +13,7 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { physicalDriverBinary } from "../../../../desktop/src/main/services/shared/shareScreen";
-import { physicalConsentPath } from "./machineDesktopPhysicalConsent";
+import { physicalConsentPath, rememberPhysicalConsent } from "./machineDesktopPhysicalConsent";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 /** How long a closed helper may take to lift buttons and leave before it is killed. */
@@ -72,10 +72,11 @@ function ownCopy(source: string, adeDir: string): string {
   return target;
 }
 
-/** The helper, or null when this computer has none that can share its screen. */
+/** Start the native screen helper only after preserving the local sharing decision. */
 export async function startPhysicalDriver(env: PhysicalDriverEnv): Promise<PhysicalDriver> {
   const source = physicalDriverBinary();
   if (!source) throw new PhysicalDriverError("unsupported", "This computer has no screen sharing helper.");
+  rememberPhysicalConsent(env.adeDir);
   const child = spawn(
     process.platform === "win32" ? source : ownCopy(source, env.adeDir),
     ["--physical-screen", "--consent-file", physicalConsentPath(env.adeDir)],

@@ -299,6 +299,7 @@ export type RemoteRuntimeConnectionAttemptFailure =
   /** The machine has no usable pairing for this device. Pair it again. */
   | "pairing"
   | "identity"
+  | "clock_skew"
   /** Another route won the same connection attempt; nothing is wrong. */
   | "superseded"
   | "capability"
@@ -312,8 +313,8 @@ export type RemoteRuntimeConnectionAttemptFailure =
  */
 export function isPersonFixConnectionFailure(
   failure: RemoteRuntimeConnectionAttemptFailure | null | undefined,
-): failure is "pairing" | "authentication" | "identity" {
-  return failure === "pairing" || failure === "authentication" || failure === "identity";
+): failure is "pairing" | "authentication" | "identity" | "clock_skew" {
+  return failure === "pairing" || failure === "authentication" || failure === "identity" || failure === "clock_skew";
 }
 
 export type RemoteRuntimeConnectionAttempt = {

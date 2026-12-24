@@ -78,8 +78,10 @@ The lower panel switches between **Trackpad**, **Keyboard**, **Pad + Keys** and
 controls on a native stream, including Mac and Linux cloud lanes. The cloud
 Mac’s account viewer remains a fallback when lane streaming is unavailable.
 
-On a supported shared Mac or Windows display, system sound starts automatically with the
-first picture. **Mute audio** stops it for this viewer, including on reconnect.
+When the computer owner allows system audio, sound starts with the first
+picture on a supported Mac or Windows display. Older grants and grants made
+through the CLI stay silent. To enable sound, open **Screen Sharing…** on
+the computer, select **Include system audio** and choose the access level. **Mute audio** stops it for this viewer, including on reconnect.
 Choose **Play audio** to turn it back on. The computer shows when system audio
 is shared. Capture stops when the last listener mutes or disconnects. DAEX
 leaves the microphone off. Single-app windows, private desktops and older hosts
@@ -158,7 +160,7 @@ Browsers, lane-share guests and physical sessions are refused.
 ### Permission
 
 On Mac and Windows the desktop sign-in screen explains how paired iPhones
-and iPads on the same account can view and control the computer. The first
+and iPads on the same account can view and control the computer and hear system audio. The first
 interactive sign-in with that disclosure enables access for that account
 if the computer has no previous sharing decision. Existing sessions and
 token refreshes do not enable sharing. Signing out ends account-bound access.
@@ -218,7 +220,9 @@ The phone reads incoming commands while decoding desktop records in order.
 With three records waiting, it resumes reading as soon as the oldest one
 finishes. Closing the viewer discards late results from that connection.
 If the computer locks, the host discards unsent pictures and suppresses
-audio. After unlock it sends the screen dimensions and a fresh keyframe
+audio. A Mac using Virtual Display ends the session and restores the
+original layout on lock. Start sharing again after unlocking. For an
+ordinary share the host sends the screen dimensions and a fresh keyframe on unlock
 before sending incremental changes. If a busy connection refuses the
 dimensions, the host retries them before the next keyframe.
 
