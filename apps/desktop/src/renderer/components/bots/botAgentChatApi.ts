@@ -36,7 +36,7 @@ import { cloudQueuedBubbleMessageId, cloudQueuedBubbleMetadata } from "../chat/C
 import { createEventCursor, personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
 import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
-import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, subscribeBots, writeBotPart } from "../../state/botsStore";
+import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, refreshBots, subscribeBots, writeBotPart } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { FINAL_QUEUE_REFUSAL_CODES, newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
@@ -364,7 +364,7 @@ const HELD_DELIVERED_SHOW_MS = 10 * 60_000;
  */
 /** `taken`: the brain answered that it has it, so it is no longer there only once it was sent on or refused. */
 const shownHeldStarts = new Map<BotId, Array<{ text: string; at: number; envelope: AgentChatEventEnvelope; taken?: boolean }>>();
-/** Open pages of a connected scout: a message handed on reaches their chat by itself, so its waiting bubble goes. */
+/** Open pages a message handed on reaches by itself (a connected scout's chat; in DAEX Web also the account's queue), so its waiting bubble goes. */
 const handedOnListeners = new Map<BotId, Set<(messageIds: string[]) => void>>();
 /** Hosted web client (no local computer): start messages held in memory + tab-scoped sessionStorage while the scout's cloud computer boots. */
 type WebPendingStartEntry = { text: string; at: string; clientSendId: string; paneSessionId: string; envelope: AgentChatEventEnvelope };
@@ -453,11 +453,13 @@ function ensureWebPendingAccountWatch(): void {
 
 let webRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** While this tab keeps a message it is tried once a minute: a server that comes back changes nothing in the scouts list. Ends the hour too. */
+/** While this tab keeps a message it is tried once a minute, with a fresh scouts list: nothing else may tell this tab that the computer is up. Ends the hour too. */
 function ensureWebRetry(): void {
   if (webRetryTimer !== null || webPendingStarts.size === 0) return;
   webRetryTimer = setTimeout(() => {
     webRetryTimer = null;
+    // Not waited for: the list's own update sends too, and a read that never answers must not end the tries.
+    void refreshBots();
     for (const botId of [...webPendingStarts.keys()]) void flushWebPendingStartsFor(botId);
     ensureWebRetry();
   }, WEB_RETRY_MS);
@@ -1096,7 +1098,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
   let activeSettleGen: number | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let settleWake: (() => void) | null = null;
-  let liveEventListeners = 0;
+  let eventListeners = 0;
   const stopSettleQueued = () => {
     settleGeneration += 1;
     activeSettleGen = null;
@@ -1512,26 +1514,34 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       : call<{ dataUrl: string }>("getImageDataUrl", { path })),
     // A resting cloud home is never read live: its stream would wake it.
     onEvent: (listener: (event: AgentChatEventEnvelope) => void, _pin?: unknown, options?: { onResync?: () => void }) => {
+      const hearHandedOn = () => {
+        const pages = handedOnListeners.get(botId) ?? new Set();
+        handedOnListeners.set(botId, pages.add(dropTakenBack));
+        eventListeners += 1;
+        return () => {
+          eventListeners = Math.max(0, eventListeners - 1);
+          if (eventListeners > 0) return;
+          pages.delete(dropTakenBack);
+          stopSettleQueued();
+        };
+      };
       if (home.resting || !home.target) {
-        return listenResting(botId, listener);
+        const stopResting = listenResting(botId, listener);
+        if (!isWebClientMode()) return stopResting;
+        const stopHandedOn = hearHandedOn();
+        return () => { stopResting(); stopHandedOn(); };
       }
       // A project's CTO scout: its project runtime on the home pushes its chat's events.
       const stop = home.projectPin ? subscribePushed(home.projectPin, listener) : chatPush.subscribe(listener);
       // A message kept behind an earlier one shows as its queued bubble here too.
       const stopResting = listenResting(botId, listener);
-      const pages = handedOnListeners.get(botId) ?? new Set();
-      handedOnListeners.set(botId, pages.add(dropTakenBack));
+      const stopHandedOn = hearHandedOn();
       if (options?.onResync) resyncs.set(listener, options.onResync);
-      liveEventListeners += 1;
       return () => {
         resyncs.delete(listener);
         stop();
         stopResting();
-        liveEventListeners = Math.max(0, liveEventListeners - 1);
-        if (liveEventListeners === 0) {
-          pages.delete(dropTakenBack);
-          stopSettleQueued();
-        }
+        stopHandedOn();
       };
     },
   } satisfies PartialAgentChatApi;

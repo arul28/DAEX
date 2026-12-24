@@ -13,7 +13,8 @@ import { useCallback, useMemo, useRef } from "react";
 import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../account-directory/src/cloud/contract";
 import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
-import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
+import { cloudQueuedBubbleMessageId, cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
 
 const EMPTY_MESSAGES: CloudChatQueuedMessage[] = [];
@@ -44,21 +45,26 @@ export function useCloudQueuedBubbles(args: {
 } {
   const { messages, followedLaunchId, sessionId, events } = args;
   const hasMessages = messages.length > 0;
-  const sentIds = useMemo(() => {
-    if (!hasMessages) return EMPTY_IDS;
-    const ids = new Set<string>();
+  const { sentIds, shownIds } = useMemo(() => {
+    if (!hasMessages) return { sentIds: EMPTY_IDS, shownIds: EMPTY_IDS };
+    const sent = new Set<string>();
+    const shown = new Set<string>();
     for (const { event } of events) {
-      if (event.type === "user_message" && event.clientSendId) ids.add(event.clientSendId);
+      if (event.type !== "user_message" || !event.clientSendId) continue;
+      shown.add(event.clientSendId);
+      // DAEX Web: a bubble that still waits in this tab (a scout's first message) is not in the chat yet. It goes when the message is handed on, and the queue's row takes its place.
+      if (isWebClientMode() && cloudQueuedBubbleMessageId(event) !== null) continue;
+      sent.add(event.clientSendId);
     }
-    return ids;
+    return { sentIds: sent, shownIds: shown };
   }, [events, hasMessages]);
   const open = useMemo(() => {
     if (!hasMessages || !sessionId) return EMPTY_MESSAGES;
     const waiting = messages.filter((message) => (
-      !(message.launchId && message.launchId === followedLaunchId) && !sentIds.has(message.messageId)
+      !(message.launchId && message.launchId === followedLaunchId) && !shownIds.has(message.messageId)
     ));
     return waiting.length ? waiting : EMPTY_MESSAGES;
-  }, [followedLaunchId, hasMessages, messages, sentIds, sessionId]);
+  }, [followedLaunchId, hasMessages, messages, sessionId, shownIds]);
   const bubbleTimesRef = useRef(new Map<string, string>());
   const envelopes = useMemo(() => (
     sessionId && open.length
