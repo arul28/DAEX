@@ -13,8 +13,8 @@ import { useCallback, useMemo, useRef } from "react";
 import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../account-directory/src/cloud/contract";
 import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
-import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
-import { adeCloudQueuedTypedAt, QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
+import { cloudQueuedBubbleMessageId, cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
+import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
 
 const EMPTY_MESSAGES: CloudChatQueuedMessage[] = [];
 const EMPTY_ENVELOPES: AgentChatEventEnvelope[] = [];
@@ -48,7 +48,8 @@ export function useCloudQueuedBubbles(args: {
     if (!hasMessages) return EMPTY_IDS;
     const ids = new Set<string>();
     for (const { event } of events) {
-      if (event.type === "user_message" && event.clientSendId) ids.add(event.clientSendId);
+      // A bubble that still waits (a scout's first message, kept in this tab) is not in the chat yet.
+      if (event.type === "user_message" && event.clientSendId && cloudQueuedBubbleMessageId(event) === null) ids.add(event.clientSendId);
     }
     return ids;
   }, [events, hasMessages]);
@@ -65,7 +66,7 @@ export function useCloudQueuedBubbles(args: {
       ? open.map((message, index) => cloudQueuedMessageEnvelope(
         message,
         sessionId,
-        bubbleTimesRef.current.get(message.messageId) ?? adeCloudQueuedTypedAt(message.messageId) ?? new Date(message.createdAt).toISOString(),
+        bubbleTimesRef.current.get(message.messageId) ?? new Date(message.createdAt).toISOString(),
         heldBySignIn(open, index),
       ))
       : EMPTY_ENVELOPES
