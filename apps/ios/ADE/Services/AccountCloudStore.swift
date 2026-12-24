@@ -421,7 +421,7 @@ final class AccountCloudStore: ObservableObject {
   /// "Keep it" for a computer the idle cleanup warned about. Nil when it
   /// worked, else the sentence to show.
   func keep(instanceId: String, using sync: SyncService) async -> String? {
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to keep this computer." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("keep this computer") }
     do {
       try await client.keep(instanceId: instanceId)
       keptInstanceIds.insert(instanceId)
@@ -436,7 +436,7 @@ final class AccountCloudStore: ObservableObject {
   /// deleted (its lane kept when it has one), then the computer lists read
   /// again. Nil when it worked, else the sentence to show.
   func deleteHeld(instanceId: String, keepLane: Bool, using sync: SyncService) async -> String? {
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to delete this computer." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("delete this computer") }
     do {
       guard try await client.deleteInstanceConfirmed(instanceId, keepLane: keepLane) else { return "Try again in a moment." }
       accountCloudLog.notice("cloud_store delete_held=done")
@@ -453,7 +453,7 @@ final class AccountCloudStore: ObservableObject {
   /// keep working on (`ClientUpdateGate.swift`). Nil when the update started,
   /// else the sentence to show.
   func updateComputer(instanceId: String, using sync: SyncService) async -> String? {
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to update this computer." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("update this computer") }
     do {
       try await client.update(instanceId: instanceId)
       accountCloudLog.notice("cloud_store update=started")
@@ -471,7 +471,7 @@ final class AccountCloudStore: ObservableObject {
   /// last send; the computer applies them before the message.
   func queueSend(machineKey: String, chatId: String, messageId: String, text: String, files: [CloudQueuedFile] = [], compactFirst: Bool? = nil, picks: CloudChatPicks? = nil, using sync: SyncService) async -> SendOutcome {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return .failed("Sign in to \(Brand.name) to send this message.") }
+    guard let client = await sync.cloudServerClient() else { return .failed(sync.cloudSignInProblem("send this message")) }
     let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
     // Files go up first, to a draft launch the message then names; the
     // computer fetches them when it wakes.
@@ -529,7 +529,7 @@ final class AccountCloudStore: ObservableObject {
 
   /// Cancels a message that still waits. Nil when it worked.
   func cancelQueued(machineKey: String, chatId: String, messageId: String, using sync: SyncService) async -> String? {
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to cancel this message." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("cancel this message") }
     do {
       try await client.cancelQueuedMessage(machineKey: machineKey, chatId: chatId, messageId: messageId)
       let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
@@ -835,7 +835,7 @@ final class AccountCloudStore: ObservableObject {
         // A read started for an account that has since signed out says nothing to the next one.
         guard generation == self.accountGeneration, !Task.isCancelled else { return }
         guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
-        sync.chatThreadRegistry.markSnapshotStalled(key, message: "Sign in to \(Brand.name) to read this chat.")
+        sync.chatThreadRegistry.markSnapshotStalled(key, message: sync.cloudSignInProblem("read this chat"))
         return
       }
       var pagesRead = 0
@@ -938,7 +938,7 @@ final class AccountCloudStore: ObservableObject {
     }
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient(), generation == accountGeneration else {
-      return .failed(sessionId: key.sessionId, message: "Sign in to \(Brand.name) to read earlier messages.")
+      return .failed(sessionId: key.sessionId, message: sync.cloudSignInProblem("read earlier messages"))
     }
     var accumulated: [ChatThreadLiveEvent] = []
     var pagesRead = 0

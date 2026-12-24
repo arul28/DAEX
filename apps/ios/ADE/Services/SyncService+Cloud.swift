@@ -47,7 +47,9 @@ func cloudInstancesAfterList(
     switch outcomes[index] ?? .unknown {
     case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
     case .gone: continue
-    case .unknown: kept.append(old)
+    // A sleep the computer announced can be called off: its word goes back
+    // on (`markAnnouncedCloudRests`) only while the announcement stands.
+    case .unknown: kept.append(old.asAccountSaid())
     }
   }
   return kept
@@ -1374,7 +1376,7 @@ extension SyncService {
     guard let saved = savedCloudSession(rowId) else { return false }
     let atTap = database.fetchSession(id: saved.sessionId)
     guard let client = await cloudServerClient() else {
-      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: "Sign in to \(Brand.name) to change this while its computer is asleep."])
+      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }
     let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
     // A delete the server found nothing for is already done.
@@ -1384,6 +1386,14 @@ extension SyncService {
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
     showAccountEdit(edit, on: atTap)
     return true
+  }
+
+  /// Why this phone can't ask the account server itself. A sign-in it has but
+  /// can't renew now (no connection) is not a missing one.
+  func cloudSignInProblem(_ purpose: String) -> String {
+    AccountService.shared.currentPairingAuthorization == nil
+      ? "Sign in to \(Brand.name) to \(purpose)."
+      : "\(Brand.name) couldn't check your sign-in. Check the connection and try again."
   }
 
   /// The delete form of `editSavedCloudSession`. Every screen asks first when
@@ -1725,7 +1735,7 @@ extension SyncService {
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
-    else { return .unreachable("Sign in to \(Brand.name) to wake \(name).") }
+    else { return .unreachable(cloudSignInProblem("wake \(name)")) }
     var listed = false
     let previous = cloudServerInstances
     do {

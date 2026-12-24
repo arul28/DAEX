@@ -1378,7 +1378,7 @@ extension SyncService {
   /// scout: the server answers the scout's live launch for a second start.
   func startBotCloudComputer(_ bot: BotSummary) async throws {
     guard let client = await cloudServerClient() else {
-      throw BotRegistryRefusal(message: "Sign in to \(Brand.name) to start \(bot.name)'s \(Brand.cloudName) computer.")
+      throw BotRegistryRefusal(message: cloudSignInProblem("start \(bot.name)'s \(Brand.cloudName) computer"))
     }
     var botBody: [String: RemoteJSONValue] = ["botId": .string(bot.id), "name": .string(bot.name)]
     if let origin = bot.project?.origin { botBody["projectOrigin"] = .string(origin) }

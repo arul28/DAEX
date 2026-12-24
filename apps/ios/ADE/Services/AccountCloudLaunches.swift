@@ -662,7 +662,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let maybeMade = startsMaybeMade.contains(launchId)
     guard let client = await sync.cloudServerClient() else {
       patch(launchId) {
-        $0.startError = "Sign in to \(Brand.name) to start a chat on \(Brand.cloudName)."
+        $0.startError = sync.cloudSignInProblem("start a chat on \(Brand.cloudName)")
         $0.startNeverReached = !maybeMade
       }
       return
@@ -757,7 +757,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// `deleteComputer`: the person confirmed a warning that the work done on its computer goes too.
   func cancel(_ launchId: String, deleteComputer: Bool = false, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to cancel this chat." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("cancel this chat") }
     do {
       let record = try await client.cancelLaunch(launchId, deleteComputer: deleteComputer)
       if generation == accountGeneration {
@@ -902,7 +902,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   /// sentence to show when the server refused it.
   func addMessage(_ launchId: String, text: String, using sync: SyncService) async -> String? {
     let generation = accountGeneration
-    guard let client = await sync.cloudServerClient() else { return "Sign in to \(Brand.name) to send this message." }
+    guard let client = await sync.cloudServerClient() else { return sync.cloudSignInProblem("send this message") }
     let messageId = unconfirmedMessages[launchId].flatMap { $0.text == text ? $0.messageId : nil } ?? Self.newMessageId()
     unconfirmedMessages[launchId] = (text, messageId)
     // Shown at once as "Sending", as the desktop does; the server's row replaces it.
