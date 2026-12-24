@@ -575,6 +575,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
   };
   const demoEngines = deps.demoEngines ?? createDemoEngineSet({ logger: demoLogger });
   type PendingRecordingStart = {
+    id: string;
     laneId: string;
     udid: string;
     chatSessionId: string | null;
@@ -799,6 +800,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       resolveSettled = resolve;
     });
     const pendingEntry: PendingRecordingStart = {
+      id,
       laneId: args.laneId,
       udid: args.udid,
       chatSessionId: args.chatSessionId,
@@ -1269,7 +1271,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     udid: string,
     reason: "orphan-on-start" | "orphan-on-stop" | "device-off" | "released",
     transport: SimHelperTransport = requireTransport(),
-    fileProof = true,
+    filesProof: (record: SimRecording) => boolean = () => true,
   ): Promise<SimRecording | null> => {
     let reply: Record<string, unknown>;
     try {
@@ -1322,7 +1324,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         }
       }
     }
-    const filed = fileProof ? fileAsProof(record) : record;
+    const filed = filesProof(record) ? fileAsProof(record) : record;
     writeSidecar(filed);
     // The lane's pane never saw this recording stop, so it re-reads now.
     notify(filed.laneId, "stopped", filed);
@@ -1333,10 +1335,14 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
    * This service has no recording on the lane. The helper can still have one
    * on the lane's device (see `reclaimHelperRecording`), so ask it. A recording
    * that no command can stop is the bug this closes.
+   *
+   * With `id`, only that recording is the caller's. The helper can hold an
+   * older one instead: it is stopped and filed like any lost recording, never
+   * discarded or returned as the caller's.
    */
   const stopLostRecording = async (
     udid: string | null | undefined,
-    options: { discard: boolean; fileProof: boolean },
+    options: { discard: boolean; fileProof: boolean; id?: string },
   ): Promise<SimRecording | null> => {
     if (!udid || disposed || !deps.transport) return null;
     // Another lane's or another project's recording on the same device is
@@ -1348,8 +1354,12 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       if (pending.udid === udid) return null;
     }
     if (otherScopeOwner(udid)) return null;
-    const reclaimed = await reclaimHelperRecording(udid, "orphan-on-stop", undefined, options.fileProof && !options.discard);
-    if (reclaimed && options.discard) {
+    const isCallers = (record: SimRecording) => options.id === undefined || record.id === options.id;
+    const reclaimed = await reclaimHelperRecording(udid, "orphan-on-stop", undefined, (record) => (
+      !isCallers(record) || (options.fileProof && !options.discard)
+    ));
+    if (!reclaimed || !isCallers(reclaimed)) return null;
+    if (options.discard) {
       removeFiles(reclaimed);
       return null;
     }
@@ -1493,9 +1503,10 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         // kept or discarded as for any stop, once the start has settled.
         await Promise.all(ownPending.map((pending) => pending.settled));
         if (active.has(args.laneId) || stoppingLanes.has(args.laneId)) return service.stop(args);
-        // The start's answer never came. Only the helper's recording is meant,
-        // never an earlier one that nobody collected yet.
-        return stopLostRecording(ownPending[0]!.udid, { discard, fileProof: args.proof !== false });
+        // The start's answer never came. Only its own recording is meant, never
+        // an earlier one that nobody collected yet.
+        const { id, udid } = ownPending[0]!;
+        return stopLostRecording(udid, { discard, fileProof: args.proof !== false, id });
       }
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
       if (inFlight) {
