@@ -418,19 +418,21 @@ struct AccountSessionEdits: Codable, Equatable {
     if edits[sessionId]?.isEmpty == true { edits[sessionId] = nil }
   }
 
-  /// `live`: the rows' own computer is connected. Returns whether an edit
-  /// ended, so the caller can repaint.
+  /// `live`: the rows' own computer is connected. Its time runs out for an
+  /// edit of a project that is no longer open too, or the sweep that waits for
+  /// it would never end. Returns whether an edit ended, so the caller can repaint.
   mutating func prune(against rows: [TerminalSessionSummary], live: Bool, uptime: TimeInterval) -> Bool {
-    guard !edits.isEmpty else { return false }
     var ended = false
-    for row in rows {
-      for (field, edit) in edits[row.id] ?? [:] {
-        let backAt = live ? edit.backAtUptime ?? uptime : nil
-        if let backAt, Self.says(edit.value, field, row) || uptime - backAt >= PendingSessionSettleStates.staleAfter {
-          drop(field, for: row.id)
+    for (sessionId, fields) in edits {
+      let row = rows.first { $0.id == sessionId }
+      for (field, edit) in fields {
+        let backAt = live ? edit.backAtUptime ?? (row == nil ? nil : uptime) : nil
+        let answered = row.map { Self.says(edit.value, field, $0) } ?? false
+        if let backAt, answered || uptime - backAt >= PendingSessionSettleStates.staleAfter {
+          drop(field, for: sessionId)
           ended = true
         } else {
-          edits[row.id]?[field]?.backAtUptime = backAt
+          edits[sessionId]?[field]?.backAtUptime = backAt
         }
       }
     }

@@ -625,6 +625,15 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       _ = try await shown()
       XCTAssertTrue(service.accountSessionEdits.isEmpty)
 
+      // Its time runs out in another project too, so nothing keeps repainting.
+      var edits = AccountSessionEdits()
+      edits.note(.pinned(true), for: "session-1")
+      let copied = try XCTUnwrap(database.fetchSession(id: "session-1"))
+      XCTAssertFalse(edits.prune(against: [copied], live: true, uptime: 100))
+      XCTAssertTrue(edits.isWaitingForComputer)
+      XCTAssertTrue(edits.prune(against: [], live: true, uptime: 100 + PendingSessionSettleStates.staleAfter))
+      XCTAssertFalse(edits.isWaitingForComputer)
+
       service.showAccountEdit(.settled(true), for: "session-1")
       service.beginPendingSessionSettleForTesting(.unsettle(uptime: ProcessInfo.processInfo.systemUptime), for: "session-1")
       row = try await shown()
