@@ -40,7 +40,11 @@
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  *  13. A Worker that bundles `apps/worker-common` lists it in its
  *      `deploy-web.yml` filter, so a change to the shared code deploys it.
- *  14. Nothing that the brain's GitHub and Linear services import, directly or
+ *  14. A new D1 migration has a four-digit number that no other one has.
+ *  15. A top-level function whose name starts with `_` is named somewhere
+ *      besides its declaration. ESLint's unused check skips `_` names, so a
+ *      leftover test hook stays unseen.
+ *  16. Nothing that the brain's GitHub and Linear services import, directly or
  *      through another file, imports `electron`. The CLI build replaces it with
  *      a stub that throws when it loads.
  */
@@ -426,7 +430,7 @@ export function checkDestructiveKvDbMigrationsDiff({
   );
 }
 
-function resolveBaseRef(root, explicitBaseRef) {
+export function resolveBaseRef(root, explicitBaseRef) {
   const candidates = explicitBaseRef
     ? [explicitBaseRef]
     : [
@@ -1515,6 +1519,94 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
+function listMigrationsOnMain(root, baseRef) {
+  const mergeBase = resolveBaseRef(root, baseRef);
+  if (!mergeBase) return null;
+  const files = execFileSync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  }).split("\0");
+  return new Set(files.filter((file) => /^apps\/[^/]+\/migrations\/[^/]+\.sql$/.test(file)));
+}
+
+/**
+ * Wrangler applies D1 migrations in file name order. Two branches that both take
+ * the next number then run in an order neither was tested in. A migration on
+ * main may be applied already, and a rename would run it again, so only a new
+ * file is ever wrong.
+ */
+export function checkD1MigrationNumbers(root, onMain) {
+  const errors = [];
+  const appsDir = path.join(root, "apps");
+  for (const app of onMain && fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
+    const rel = `apps/${app}/migrations`;
+    const dir = path.join(root, rel);
+    if (!fs.existsSync(dir)) continue;
+    const files = fs.readdirSync(dir).filter((file) => file.endsWith(".sql")).sort();
+    for (const file of files.filter((name) => !onMain.has(`${rel}/${name}`))) {
+      const number = /^\d{4}_/.exec(file)?.[0];
+      const twin = number && files.find((other) => other !== file && other.startsWith(number));
+      if (!number) errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
+      else if (twin) errors.push(`${rel}/${file}: ${twin} has the same number. Give the new migration the next free one.`);
+    }
+  }
+  return errors;
+}
+
+/** `_` functions that already have no caller. Never add to this list; delete the function and its entry. */
+const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
+  "__resetAgentTurnCompletionSoundDebounce",
+  "__resetDialogRequestsForTests",
+  "__resetGlossaryCacheForTests",
+  "__resetHostedWebZoomForTests",
+  "__resetLaneGitActionRuntimeForTests",
+  "__resetStagedBoardMovesForTest",
+  "__setOpenCodeInventoryPersistencePathForTests",
+  "__testClearDeviceModelCache",
+]);
+
+/** Lines `git grep` finds in tracked and new files under `root`, whatever the person's git settings add to them. */
+function gitGrep(root, args) {
+  try {
+    return execFileSync("git", ["grep", "--untracked", "--no-recurse-submodules", "--no-color", "--no-column", "--no-line-number", ...args], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    }).split(/\r?\n/).filter(Boolean);
+  } catch (err) {
+    if (err.status === 1) return [];
+    throw err;
+  }
+}
+
+/**
+ * Looks for the name as a word anywhere in the code, so a callback or a string
+ * lookup counts and honest code never fails. A comment line or a one-line
+ * import does not count.
+ */
+export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
+  const declared = new Map();
+  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+    const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
+    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
+  }
+  if (declared.size === 0) return [];
+  const mentions = new Map();
+  const names = [...declared.keys()].flatMap((name) => ["-e", name]);
+  const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
+  for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*(?:\/\/.*)?$)/.test(line)) continue;
+    for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
+  }
+  return [...declared]
+    .filter(([name, places]) => (mentions.get(name) ?? 0) <= places.length)
+    .map(([name, places]) => `${places.join(", ")}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1546,6 +1638,8 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDaexSecretTokenRedaction(root),
     ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
+    ...checkD1MigrationNumbers(root, listMigrationsOnMain(root, options.baseRef ?? null)),
+    ...checkUnderscoreFunctionsHaveCallers(root),
   ];
 }
 

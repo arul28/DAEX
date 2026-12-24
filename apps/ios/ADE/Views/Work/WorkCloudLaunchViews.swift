@@ -146,12 +146,12 @@ func workCloudStageStatus(_ state: CloudSetupStepState) -> ChatLaunchStageStatus
 /// ms since 1970 as the ISO time the transcript views read.
 func workCloudLaunchIso(ms: Double?) -> String? {
   guard let ms, ms > 0 else { return nil }
-  return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: ms / 1000))
+  return Date(timeIntervalSince1970: ms / 1000).formatted(.iso8601)
 }
 
 /// When the launch started: the server's time, else when this phone first knew it.
 func workCloudLaunchStartedAt(_ entry: AccountCloudLaunchStore.Entry) -> String {
-  workCloudLaunchIso(ms: entry.record?.createdAt) ?? ISO8601DateFormatter().string(from: entry.startedAt)
+  workCloudLaunchIso(ms: entry.record?.createdAt) ?? entry.startedAt.formatted(.iso8601)
 }
 
 // MARK: - Work row

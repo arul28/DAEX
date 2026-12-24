@@ -1613,17 +1613,26 @@ struct WorkFreeModelsChatNotice: View {
   }
 }
 
+/// Made once, not on every step of a download.
+@MainActor
+private enum WorkFreeModelsMegabytes {
+  static let bare = formatter(includesUnit: false)
+  static let withUnit = formatter(includesUnit: true)
+
+  private static func formatter(includesUnit: Bool) -> ByteCountFormatter {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowedUnits = [.useMB]
+    formatter.includesUnit = includesUnit
+    return formatter
+  }
+}
+
 /// "12 of 48 MB", or nil before the size is known.
+@MainActor
 func workFreeModelsProgressText(received: Double?, total: Double?) -> String? {
   guard let received, let total, total > 0 else { return nil }
-  let part = ByteCountFormatter()
-  part.countStyle = .file
-  part.allowedUnits = [.useMB]
-  part.includesUnit = false
-  let whole = ByteCountFormatter()
-  whole.countStyle = .file
-  whole.allowedUnits = [.useMB]
-  return "\(part.string(fromByteCount: Int64(received))) of \(whole.string(fromByteCount: Int64(total)))"
+  return "\(WorkFreeModelsMegabytes.bare.string(fromByteCount: Int64(received))) of \(WorkFreeModelsMegabytes.withUnit.string(fromByteCount: Int64(total)))"
 }
 
 /// The DAEX Free Models sheet a DAEX Cloud send opened (`submitOnCloud`),

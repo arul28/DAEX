@@ -425,6 +425,10 @@ enum BotRegistry {
     return "bot_" + String(base32(bytes).prefix(26))
   }
 
+  /// An scp-style remote, `git@host:owner/repo`. Compiled once: the scout list
+  /// normalizes an origin for every scout and project it shows.
+  private static let scpRemotePattern = try! NSRegularExpression(pattern: "^(?:[^@/:]+@)?([^:]+):(.+)$")
+
   /// Desktop `normalizeGitRemoteIdentity` (`crossMachineHandoff.ts`).
   static func normalizeGitRemoteIdentity(_ value: String?) -> String? {
     let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -437,10 +441,8 @@ enum BotRegistry {
     }
     if !trimmed.contains("://") {
       let withoutSuffix = stripSuffix(trimmed)
-      // `^(?:[^@/:]+@)?([^:]+):(.+)$`
-      let scp = try! NSRegularExpression(pattern: "^(?:[^@/:]+@)?([^:]+):(.+)$")
       let ns = withoutSuffix as NSString
-      if let match = scp.firstMatch(in: withoutSuffix, range: NSRange(location: 0, length: ns.length)) {
+      if let match = scpRemotePattern.firstMatch(in: withoutSuffix, range: NSRange(location: 0, length: ns.length)) {
         let host = ns.substring(with: match.range(at: 1))
         var path = ns.substring(with: match.range(at: 2))
         while path.hasPrefix("/") { path.removeFirst() }
