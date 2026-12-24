@@ -2314,33 +2314,35 @@ describe("cloud prepare-stop before a delete", () => {
   });
 
   /** One project runtime; `busy` turns are still running when the prepare reads it. */
-  function runtimeWith(args: { busy: () => number; onInterrupt?: () => void }) {
+  function runtimeWith(args: { busy: () => number; waiting?: boolean; onInterrupt?: () => void }) {
     return {
       agentChatService: {
-        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void }) => {
-          options?.onStopping?.("chat-1");
+        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: (sessionId: string) => void }) => {
+          if (args.waiting && options?.keepWaitingOnPerson) options.keepWaitingOnPerson("chat-2");
+          else options?.onStopping?.(args.waiting ? "chat-2" : "chat-1");
           args.onInterrupt?.();
           return 1;
         },
-        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: false, lastActivityAt: 0 })),
+        listBusyFacts: () => Array.from({ length: args.busy() }, () => ({ waitingOnPerson: args.waiting === true, lastActivityAt: 0 })),
       },
       ptyService: { interruptAgentClis: () => 0 },
     } as never;
   }
 
   // The person's Sleep freezes the same way, so the lanes' backups it saves are all the computer's work when it rests.
-  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
+  it.each<[string, { forDelete: boolean; forSleep?: boolean; busy: () => number; waiting?: boolean; timeoutMs: number; saveEndsAfterFreeze?: boolean }, boolean]>([
     ["confirmed for a delete: frozen until the delete", { forDelete: true, busy: () => 0, timeoutMs: 40_000 }, true],
     // Work could start once the freeze ran out, so the backups saved before that aren't all its work.
     ["a Sleep whose rest save ends after its freeze ran out: not frozen", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000, saveEndsAfterFreeze: true }, false],
     ["a turn still runs at the deadline: the server keeps it, so no freeze", { forDelete: true, busy: () => 1, timeoutMs: 1_000 }, false],
     ["confirmed for the person's Sleep: frozen until it sleeps", { forDelete: false, forSleep: true, busy: () => 0, timeoutMs: 40_000 }, true],
     ["a Sleep whose turn still runs at the deadline: no freeze, so it rests not saved", { forDelete: false, forSleep: true, busy: () => 1, timeoutMs: 1_000 }, false],
+    ["a Sleep with an open question: it stays open, so its backups never count as complete", { forDelete: false, forSleep: true, busy: () => 1, waiting: true, timeoutMs: 40_000 }, true],
     ["neither (the 0-hours stop): no freeze", { forDelete: false, busy: () => 0, timeoutMs: 40_000 }, false],
   ])("%s", async (_label, input, frozen) => {
     let refusedDuringPrepare: string | null = null;
     const result = await prepareCloudComputerToStop({
-      runtimes: [runtimeWith({ busy: input.busy, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
+      runtimes: [runtimeWith({ busy: input.busy, waiting: input.waiting, onInterrupt: () => { refusedDuringPrepare = cloudDeleteFreezeRefusal(); } })],
       timeoutMs: input.timeoutMs,
       forDelete: input.forDelete,
       forSleep: input.forSleep,
@@ -2349,19 +2351,20 @@ describe("cloud prepare-stop before a delete", () => {
           const late = Date.now() + input.timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS + 1;
           vi.spyOn(Date, "now").mockReturnValue(late);
         }
-        return { sessions: 0, git: 0 };
+        return { sessions: 0, git: 0, backups: { state: "current" } as never };
       },
     });
     const sentence = input.forDelete ? CLOUD_COMPUTER_REMOVING_SENTENCE : input.forSleep ? CLOUD_COMPUTER_SLEEPING_SENTENCE : null;
 
     expect(result.frozen).toBe(frozen);
+    expect(input.waiting ? result.backups : null).toBeNull();
     // From the start of the prepare, so nothing starts between the interrupts and the save.
     expect(refusedDuringPrepare).toBe(sentence);
     expect(cloudDeleteFreezeRefusal()).toBe(frozen ? sentence : null);
     // A computer the server never deletes takes work again on its own.
     expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS + 1)).toBeNull();
-    // The stopped chat's saved row reads Stopped while the computer rests.
-    expect(cloudChatStoppedForRest("chat-1")).toBe(true);
+    // The stopped chat's saved row reads Stopped while the computer rests; a kept question's never does.
+    expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
   });
 
   it("a prepare that fails part way leaves nothing frozen", async () => {

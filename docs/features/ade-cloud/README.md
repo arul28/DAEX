@@ -3066,7 +3066,9 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   a sentence and keeps Retry;
   `--machine` prints the sentence.
 - **The person's Sleep** runs `prepare-stop --timeout 20 --for-sleep` (stop turns,
-  save chats and backups, freeze new work), then sleeps.
+  save chats and backups, freeze new work), then sleeps. A chat that waits on an
+  open card keeps it (`keepWaitingOnPerson`); the backups of that sleep then
+  never count as complete, so a move wakes the computer first.
 - `prepare-stop` marks chats whose turn it interrupted, so their saved row reads
   Stopped, not Done.
 - Capsules and copies are replaced atomically and each owns its storage key

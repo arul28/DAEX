@@ -44183,6 +44183,7 @@ export function createAgentChatService(args: {
               type: "tool_call",
               tool: toolName,
               args: block.input ?? {},
+              ...(providerMessageId ? { messageId: providerMessageId } : {}),
               itemId,
               turnId,
             });
@@ -44332,6 +44333,7 @@ export function createAgentChatService(args: {
           type: "tool_call",
           tool: toolName,
           args: block.input ?? {},
+          ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
           itemId,
           turnId,
         });
@@ -44364,6 +44366,7 @@ export function createAgentChatService(args: {
             type: "tool_call",
             tool: meta.toolName,
             args: parsed,
+            ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
             itemId: meta.itemId,
             turnId,
           });
@@ -46796,6 +46799,7 @@ export function createAgentChatService(args: {
                       type: "tool_call",
                       tool: toolName,
                       args: block.input ?? {},
+                      ...(assistantProviderMessageId ? { messageId: assistantProviderMessageId } : {}),
                       itemId,
                       turnId,
                     });
@@ -46950,6 +46954,7 @@ export function createAgentChatService(args: {
                   type: "tool_call",
                   tool: toolName,
                   args: block.input ?? {},
+                  ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                   itemId,
                   turnId,
                 });
@@ -47014,6 +47019,7 @@ export function createAgentChatService(args: {
                     type: "tool_call",
                     tool: meta.toolName,
                     args: parsed as Record<string, unknown>,
+                    ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                     itemId: meta.itemId,
                     turnId,
                   });
@@ -87489,7 +87495,8 @@ export function createAgentChatService(args: {
   /**
    * `react`: the CTO answers the person's newest message with an emoji
    * instead of words, and the turn ends with no written reply (except 👀,
-   * which the look's findings may follow). A newer
+   * which the look's findings may follow, and a message the person sent while
+   * the model was already reacting, which it still has to read). A newer
    * reaction on the same message replaces the older one (clients keep the
    * newest `user_message_reaction` per key).
    */
@@ -87531,7 +87538,11 @@ export function createAgentChatService(args: {
       emoji: args.emoji,
       ...(turn.turnId ? { turnId: turn.turnId } : {}),
     });
-    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
+    if (!ctoReactionEndsTurn(args.emoji)) return { reacted: true };
+    if (ctoTurn?.personWroteSinceStep) {
+      return { reacted: true, note: "They wrote again while you reacted, so the turn goes on. Answer what needs an answer in words. If nothing does, end with noReply." };
+    }
+    endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
     return { reacted: true };
   };
 
@@ -97890,11 +97901,21 @@ export function createAgentChatService(args: {
    * (`ade cloud prepare-stop`). A turn stopped this way shows as interrupted,
    * the same as a Stop, and the chat copy written afterwards records it.
    * `onStopping` hears each chat before its stop, so the caller can mark it
-   * before the turn's end event comes.
+   * before the turn's end event comes. With `keepWaitingOnPerson`, a chat that
+   * waits on an open card is told to it and left alone: a stop would answer the
+   * question for the person.
    */
-  const interruptRunningTurns = async (options?: { onStopping?: (sessionId: string) => void }): Promise<number> => {
-    const running = [...managedSessions.values()].filter((managed) =>
-      !managed.closed && !managed.deleted && (managed.session.status === "active" || hasRuntimeActiveWorkload(managed.runtime)));
+  const interruptRunningTurns = async (options?: {
+    onStopping?: (sessionId: string) => void;
+    keepWaitingOnPerson?: (sessionId: string) => void;
+  }): Promise<number> => {
+    const running = [...managedSessions.values()].filter((managed) => {
+      if (managed.closed || managed.deleted) return false;
+      if (managed.session.status !== "active" && !hasRuntimeActiveWorkload(managed.runtime)) return false;
+      if (!options?.keepWaitingOnPerson || !busyFactOf(managed)?.waitingOnPerson) return true;
+      options.keepWaitingOnPerson(managed.session.id);
+      return false;
+    });
     await Promise.allSettled(running.map(async (managed) => {
       try {
         options?.onStopping?.(managed.session.id);

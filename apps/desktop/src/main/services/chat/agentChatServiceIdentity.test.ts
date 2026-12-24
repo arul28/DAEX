@@ -2813,6 +2813,13 @@ describe("CTO quiet turns (noReply and react)", () => {
       .map((envelope) => (envelope.event as Extract<AgentChatEvent, { type: "user_message_reaction" }>).emoji);
     expect(turn5Reactions).toEqual(["👍"]);
 
+    // A question that lands while the model is already reacting still gets its answer.
+    await service.sendMessage({ sessionId: session.id, text: "Remember the blue one" }, { awaitDispatch: true });
+    await service.steer({ sessionId: session.id, text: "And what is left?" });
+    expect(service.reactToCtoMessage({ sessionId: session.id, emoji: "👍" })).toMatchObject({ reacted: true, note: expect.any(String) });
+    await completeCodexTurn(events, "turn-6", "One PR.");
+    expect(textOf(events, "turn-6")).toBe("One PR.");
+
     // Every client's completion chime reads the quiet ending off the `done` itself.
     const quietOf = (turnId: string) => events.find((envelope) => envelope.event.type === "done" && envelope.event.turnId === turnId)
       ?.event as Extract<AgentChatEvent, { type: "done" }> | undefined;
