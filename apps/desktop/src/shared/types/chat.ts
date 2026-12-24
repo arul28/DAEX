@@ -831,7 +831,9 @@ export type AgentChatHostContinuationMetadata = {
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
      */
-    | "automation_message";
+    | "automation_message"
+    /** A usage limit or a failure ended the turn; the chat goes on by itself on another account or model. */
+    | "usage_limit_move";
   eventWaitId?: string;
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
@@ -874,6 +876,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   tool_hold: "Told the agent who has the tool",
   event_wait: "An event it was waiting for arrived",
   automation_message: "An automation sent this",
+  usage_limit_move: "Continuing on another account or model",
 };
 
 /** The line for a reason, or null for a reason this build does not know. */
@@ -1807,6 +1810,11 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * a DAEX row and do not clear attention, while this is the person's answer.
    */
   pendingInputAnswer?: { itemId: string };
+  /**
+   * Set only by the host on a wake that otherwise reads as the person's message
+   * (one they queued for later): a question a restart left open stays open.
+   */
+  leavesQuestionsOpen?: true;
   /**
    * Set only by the host: a person's message the CTO got while a turn was
    * running. The model was told to answer it now with `replyNow` if it asks

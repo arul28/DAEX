@@ -1,6 +1,6 @@
 import { APPLE_PLAN_CARD_METADATA_KEY } from "./applePlan";
 import { PURCHASE_CARD_METADATA_KEY } from "./purchaseGuard";
-import { isPersonAuthoredUserMessage } from "./chatMessageAuthorship";
+import { messageMovesPastOpenQuestions } from "./chatMessageAuthorship";
 import type { AgentChatEventEnvelope, PendingInputRequest } from "./types";
 
 /** True when an envelope raises an approval or structured-question card. */
@@ -145,13 +145,13 @@ function eventTurnIdOf(envelope: AgentChatEventEnvelope): string | null {
   return typeof turnId === "string" && turnId.trim().length ? turnId.trim() : null;
 }
 
-/** A message the person sent that opened a turn: not one staged into a running turn, nor one that never went out. */
+/** A message the person sent that opened a turn (`delivered`: a queued one, too): not one a running turn took, nor one that never went out. */
 function isPersonTurnMessage(event: AgentChatEventEnvelope["event"]): boolean {
   return event.type === "user_message"
-    && !event.steerId
+    && (!event.steerId || event.deliveryState === "delivered")
     && event.deliveryState !== "queued"
     && event.deliveryState !== "failed"
-    && isPersonAuthoredUserMessage(event.metadata);
+    && messageMovesPastOpenQuestions(event.metadata);
 }
 
 /**

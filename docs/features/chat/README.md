@@ -189,7 +189,8 @@ failure remains inspectable in the work log.
   open cards on open; paging older history in an attached pane also re-derives
   pending inputs. A phone without that capability (app 1.1.23 and older) saves a
   pinned card as its log's oldest row and never fills the gap behind it, so it
-  gets only cards from the bytes its snapshot read (`peerKeepsPinnedEventsApart`).
+  gets none (`peerKeepsPinnedEventsApart`): its snapshot starts at an open card
+  that is near enough, with every row after it.
   One rule decides which cards are still open (`applyPendingInputEvent`). Every
   non-silent turn start names the cards open as it begins, also when there are
   none (`openPendingInputItemIds`), and closes the ones it leaves out. A start
@@ -206,10 +207,13 @@ failure remains inspectable in the work log.
 - **Only the person ends a question a restart left open**: their answer, or a new
   message, whose turn start closes every remaining restart-preserved card with a
   `pending_input_resolved` receipt. Whatever starts work without them asks
-  `hasOpenQuestion` first (a live waiter or a restart-preserved card). A timer, an
-  event wait, a held background completion and another agent's message wait for
-  the answer. A report its sender would lose (a finished subagent) still runs, and
-  its turn start names the card, which stays open.
+  `hasOpenQuestion` first (a live waiter or a restart-preserved card). Only what is
+  kept and tried again waits for the answer: a timer, an event wait, a held
+  background completion, the automatic idle `/compact`; another agent's message
+  is refused with the reason. Every other wake still runs (a subagent's report, a
+  `chat send --after`, stamped `leavesQuestionsOpen` when it reads as the
+  person's), and its turn start names the card, which stays open. So does the
+  automatic continue after a usage limit (`hostContinuation` `usage_limit_move`).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
   question.

@@ -62,3 +62,8 @@ export function isPersonAuthoredUserMessage(metadata: AgentChatEventMetadata | n
   if (metadata.usageLimitResume || metadata.spawnDispatch || metadata.orchestrationOrigin || metadata.sentBy) return false;
   return messageClearsAttentionMarkers(metadata);
 }
+
+/** Whether a user_message moves the chat past the questions still open: the person's own, not one a wake brought. */
+export function messageMovesPastOpenQuestions(metadata: AgentChatEventMetadata | null | undefined): boolean {
+  return metadata?.leavesQuestionsOpen !== true && isPersonAuthoredUserMessage(metadata);
+}

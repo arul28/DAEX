@@ -22353,6 +22353,11 @@ export function createAgentChatService(args: {
     separatePinnedEvents?: boolean;
     /** Unresolved pending-input cards scanned from before `transcriptHistory.startOffset`. */
     extraUnresolvedBeforeWindow?: readonly AgentChatEventEnvelope[];
+    /**
+     * Pin nothing and start the window at the oldest open card that is near
+     * enough, for a client that must not get a card without the rows after it.
+     */
+    windowReachesOpenCards?: boolean;
     /** Receives the window before approvals are re-admitted ahead of it. */
     windowOut?: { events: readonly AgentChatEventEnvelope[] };
     transcriptHistory: Pick<
@@ -22401,6 +22406,17 @@ export function createAgentChatService(args: {
       );
       if (alignedStart < naturalStart) budgeted = parentVisibleMerged.slice(alignedStart);
     }
+    if (args.windowReachesOpenCards) {
+      const open = new Set(unresolvedApprovalRequestEnvelopes(parentVisibleMerged));
+      let start = parentVisibleLength - budgeted.length;
+      let extraBytes = 0;
+      for (let index = start - 1; index >= 0; index -= 1) {
+        extraBytes += estimateEnvelopeBytes(parentVisibleMerged[index]!);
+        if (extraBytes > CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES) break;
+        if (open.has(parentVisibleMerged[index]!)) start = index;
+      }
+      budgeted = parentVisibleMerged.slice(start);
+    }
     // An `approval_request` with no receipt is a control, not history: aging it
     // out deletes the card from every client while this service goes on
     // counting the session as blocked. Re-admitted in place, past both budgets
@@ -22418,7 +22434,9 @@ export function createAgentChatService(args: {
     let pinnedEvents: AgentChatEventEnvelope[] | null = null;
     if (args.separatePinnedEvents) {
       const inWindow = new Set<AgentChatEventEnvelope>(budgeted);
-      pinnedEvents = [...preWindowUnresolved, ...retained.filter((envelope) => !inWindow.has(envelope))];
+      pinnedEvents = args.windowReachesOpenCards !== undefined
+        ? []
+        : [...preWindowUnresolved, ...retained.filter((envelope) => !inWindow.has(envelope))];
       windowed = budgeted;
     }
     const windowTruncated =
@@ -22781,9 +22799,10 @@ export function createAgentChatService(args: {
       /** Force scanning before the tail window for unresolved pending-input cards. */
       includeOlderPendingInputs?: boolean;
       /**
-       * Leave out unresolved cards from before the bytes this read covers: for
-       * a phone that would save one as its log's oldest row and never page in
-       * what lies between (`peerKeepsPinnedEventsApart`).
+       * Pin nothing: for a phone that would save a card as its log's oldest row
+       * and never page in what lies between (`peerKeepsPinnedEventsApart`). In
+       * a chat that waits on the person, the window reaches back to the card
+       * instead when it is near enough.
        */
       omitOlderPendingInputs?: boolean;
       /**
@@ -22826,22 +22845,24 @@ export function createAgentChatService(args: {
       && chatAutoAdoptable(trimmedId, readPersistedStateReadOnly(trimmedId), { quiet: true })) {
       ensureManagedSession(trimmedId);
     }
-    const readPreTailUnresolvedApprovals = async (
-      historySlice: typeof transcriptHistory,
-    ): Promise<AgentChatEventEnvelope[]> => {
-      if (options?.omitOlderPendingInputs === true) return [];
-      if (!historySlice.truncated || historySlice.startOffset <= 0) return [];
+    const mightHavePendingInput = (): boolean => {
       const managed = managedSessions.get(trimmedId);
       const persisted = managed ? null : readPersistedStateReadOnly(trimmedId);
       const hasAsyncQuestions = (managed?.asyncQuestions.size ?? 0) > 0
         || (persisted?.asyncQuestions?.length ?? 0) > 0;
-      const mightHavePendingInput = options?.includeOlderPendingInputs === true
+      return options?.includeOlderPendingInputs === true
         || hasOpenQuestion(managed)
         || persisted?.awaitingInput === true
         || hasAsyncQuestions
         || Boolean(row.pendingInputItemId?.trim())
         || row.attentionSource === "provider_structured";
-      if (!mightHavePendingInput) return [];
+    };
+    const readPreTailUnresolvedApprovals = async (
+      historySlice: typeof transcriptHistory,
+    ): Promise<AgentChatEventEnvelope[]> => {
+      if (options?.omitOlderPendingInputs === true) return [];
+      if (!historySlice.truncated || historySlice.startOffset <= 0) return [];
+      if (!mightHavePendingInput()) return [];
       const transcriptPath = await resolveTranscriptPathForSessionId(trimmedId, options?.signal);
       if (!transcriptPath) return [];
       try {
@@ -22870,6 +22891,7 @@ export function createAgentChatService(args: {
       includeLeadingMessage: alignLeadingMessage,
       alignExtraBytes,
       separatePinnedEvents: options?.separatePinnedEvents === true,
+      ...(options?.omitOlderPendingInputs === true ? { windowReachesOpenCards: mightHavePendingInput() } : {}),
       extraUnresolvedBeforeWindow,
       windowOut: window,
       transcriptHistory,
@@ -32259,7 +32281,12 @@ export function createAgentChatService(args: {
       return;
     }
     if (continueText) {
-      await sendMessage({ sessionId: managed.session.id, text: continueText, expectedTurnId: null }, {
+      await sendMessage({
+        sessionId: managed.session.id,
+        text: continueText,
+        expectedTurnId: null,
+        metadata: { hostContinuation: { reason: "usage_limit_move" } },
+      }, {
         releasingHeldSteer: true,
       });
     }
@@ -32559,6 +32586,7 @@ export function createAgentChatService(args: {
     await sendMessage({
       sessionId: managed.session.id,
       text: compactOnly ? "/compact" : `Continue where you stopped. The last turn ended at the ${from.label || from.id} account's usage limit, and this chat now runs on the ${alternate.label} account. Do not redo work that already completed.`,
+      ...(compactOnly ? {} : { metadata: { hostContinuation: { reason: "usage_limit_move" } } }),
     });
     return { ok: true };
   };
@@ -34721,7 +34749,9 @@ export function createAgentChatService(args: {
     // never compacts on its own then. `hasRuntimeActiveWorkload` is the close
     // guard's predicate (busy, approvals, background tasks), so an idle turn
     // with a live background shell or subagent is not compacted underneath it.
-    isIdle: (managed) => isIdleForCompactFirst(managed) && !hasRuntimeActiveWorkload(managed.runtime),
+    // Nor one with a question a restart left open: a `/compact` reads as the
+    // person's own message, which would close it.
+    isIdle: (managed) => isIdleForCompactFirst(managed) && !hasOpenQuestion(managed) && !hasRuntimeActiveWorkload(managed.runtime),
     // No ADE time limit, the same as a `/compact` the user types: Stop ends it.
     compact: async (managed) => {
       automaticCompactSessions.add(managed.session.id);
@@ -35324,11 +35354,10 @@ export function createAgentChatService(args: {
     let personMovesPastCards = false;
     if (
       normalizedEvent.type === "user_message"
-      && normalizedEvent.deliveryState !== "queued"
-      && normalizedEvent.deliveryState !== "failed"
+      && userMessageStartsWork(managed, normalizedEvent)
       && normalizedEvent.deliveryState !== "unprocessed"
     ) {
-      const fromPerson = turnTriggerOf(
+      const fromPerson = normalizedEvent.metadata?.leavesQuestionsOpen !== true && turnTriggerOf(
         normalizedEvent.metadata,
         isPersonAuthoredUserMessage(normalizedEvent.metadata),
       ) === "user";
@@ -89431,9 +89460,9 @@ export function createAgentChatService(args: {
     }
     const activeTarget = statusBefore === "active" || runtimeMidTurn(managed);
     // A question a restart left open. The person's own message moves past it
-    // (their answer comes this way too). Anything else waits for them, the same
-    // as at a live card, when its sender keeps it and tries again. A report its
-    // sender would lose goes on: the turn it starts leaves the card open.
+    // (their answer comes this way too). Only a sender known to keep its message
+    // and try again waits for them, and another agent is told to. Every other
+    // wake goes on, since its sender would lose it: the card stays open.
     const readsAsPersons = turnTriggerOf(metadata, isPersonAuthoredUserMessage(metadata)) === "user";
     if (
       !awaitingInputBefore
@@ -89445,7 +89474,10 @@ export function createAgentChatService(args: {
       const continuation = metadata?.hostContinuation?.reason;
       if (metadata?.scheduledWake) throw new ScheduledWakeRetryableRefusalError(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
       if (continuation === "event_wait" || continuation === "background_work_ended") throw new ChatWakeDeferredError(sessionId);
-      if (normalizedKind !== "wake" || readsAsPersons) throw pendingInputBlocksMessageError(sessionId);
+      if (normalizedKind !== "wake") throw pendingInputBlocksMessageError(sessionId);
+    }
+    if (normalizedKind === "wake" && readsAsPersons && managed.awaitingInputAtLoad === true && options?.sentByUser !== true) {
+      metadata = { ...metadata, leavesQuestionsOpen: true };
     }
     // Scheduled wakes intentionally start fresh work at a turn boundary. A
     // subagent completion is different: it is live context returning to the

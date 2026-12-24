@@ -127,6 +127,8 @@ export const HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS = [
   // person's message; a caller asserting one would mislabel its own words.
   "ctoMidTask",
   "ctoResend",
+  // The host's mark on a wake that leaves a question open (`messageSession`).
+  "leavesQuestionsOpen",
   // A scout's answer in the chat that asked it: stamped in-process when the
   // relay delivers it (`botAskRelay`). A caller asserting one would draw its
   // own words with a scout's name and look, as that scout's reply.

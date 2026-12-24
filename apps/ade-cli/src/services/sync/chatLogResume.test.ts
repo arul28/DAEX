@@ -212,6 +212,12 @@ describe("readTurnAlignedTranscriptTail", () => {
     const args = { transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 };
     expect((await readTurnAlignedTranscriptTail(args)).pinnedEvents.map((event) => event.sequence)).toEqual([1]);
     expect((await readTurnAlignedTranscriptTail({ ...args, omitOlderPinnedEvents: true })).pinnedEvents).toEqual([]);
+    // A card inside the bytes read comes with every row after it.
+    const near = row(202, { type: "approval_request", itemId: "near-open", kind: "command", description: "Approve deploy" });
+    fs.appendFileSync(file, [near, ...Array.from({ length: 10 }, (_, index) => text(index + 203, 1_000))].join(""));
+    const reaching = await readTurnAlignedTranscriptTail({ ...args, omitOlderPinnedEvents: true });
+    expect(reaching.pinnedEvents).toEqual([]);
+    expect(reaching.events.map((event) => event.sequence)).toEqual(Array.from({ length: 11 }, (_, index) => index + 202));
   });
 
   it("pins an unresolved approval sitting further back than 2x maxBytes and drops it once resolved in the tail", async () => {

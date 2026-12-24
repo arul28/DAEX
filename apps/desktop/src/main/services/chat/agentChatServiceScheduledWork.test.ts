@@ -3727,12 +3727,15 @@ describe("createAgentChatService", () => {
         { type: "status", turnStatus: "started", turnId: "idle-turn" },
         { type: "done", status: "completed", turnId: "idle-turn" },
       ];
-      fs.writeFileSync(
-        path.join(transcriptDir, `${session.id}.jsonl`),
-        `${oldRows.map((event, index) => JSON.stringify({ sessionId: session.id, timestamp: `2026-12-23T08:15:0${index}.000Z`, sequence: index + 1, event })).join("\n")}\n`,
-        "utf8",
-      );
-      writePersistedChatState(session.id, { ...readPersistedChatState(session.id), awaitingInput: true, eventSequence: oldRows.length });
+      const writeTranscript = (sessionId: string, rows: readonly unknown[]) => {
+        fs.writeFileSync(
+          path.join(transcriptDir, `${sessionId}.jsonl`),
+          `${rows.map((event, index) => JSON.stringify({ sessionId, timestamp: `2026-12-23T08:15:0${index}.000Z`, sequence: index + 1, event })).join("\n")}\n`,
+          "utf8",
+        );
+        writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), awaitingInput: true, eventSequence: rows.length });
+      };
+      writeTranscript(session.id, oldRows);
       first.sessionService.end({ sessionId: session.id, status: "detached" });
 
       const afterEvents: AgentChatEventEnvelope[] = [];
@@ -3755,12 +3758,11 @@ describe("createAgentChatService", () => {
       }
       expect(afterEvents.some((entry) => entry.event.type === "user_message")).toBe(false);
 
-      // A report its sender would lose starts a turn, and that turn names the open question.
+      // A message queued for later (`--after`) would be lost: it starts a turn, and that turn names the open question.
       await restarted.messageSession({
         sessionId: session.id,
-        text: "Your subagent waits on the person",
+        text: "Go on once the other chat is done",
         kind: "wake",
-        metadata: { hostContinuation: { reason: "subagent_awaiting_user" } },
       });
       const started = await waitForEvent(afterEvents, (entry): entry is AgentChatEventEnvelope =>
         entry.event.type === "status" && entry.event.turnStatus === "started");
@@ -3775,6 +3777,27 @@ describe("createAgentChatService", () => {
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
 
       restarted.forceDisposeAll();
+
+      // Allowing a tool from before the update goes on the same way.
+      const allowed = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const approval = { requestId: "tool-1", itemId: "tool-1", source: "codex", kind: "approval", description: "Run ls", turnId: "turn-1", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false };
+      const approvalRows = [
+        { type: "approval_request", itemId: "tool-1", kind: "command", requestKind: "approval", description: "Run ls", turnId: "turn-1", detail: { request: approval } },
+        ...oldRows.slice(1),
+      ];
+      writeTranscript(allowed.id, approvalRows);
+      first.sessionService.end({ sessionId: allowed.id, status: "detached" });
+      const again = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+      await again.respondToInput({ sessionId: allowed.id, itemId: "tool-1", decision: "accept" });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: "tool-1", resolution: "accepted" }),
+      }));
+
+      again.forceDisposeAll();
       first.service.forceDisposeAll();
     });
   });

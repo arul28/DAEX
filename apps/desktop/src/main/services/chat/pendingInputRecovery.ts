@@ -2,7 +2,7 @@ import type { AgentChatEventEnvelope, PendingInputRequest } from "../../../share
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { BRAND } from "../../../shared/brand";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
-import { isPersonAuthoredUserMessage } from "../../../shared/chatMessageAuthorship";
+import { messageMovesPastOpenQuestions } from "../../../shared/chatMessageAuthorship";
 import { turnStartOpenPendingInputItemIds } from "../../../shared/chatPendingInputRetention";
 
 export type PendingInputRecord = {
@@ -62,8 +62,8 @@ export function readPendingInputRecord(
 
 /**
  * Whether the chat still waits at this card: the person sent no message since,
- * and no turn started that did not name it as open. A wake or a report that ran
- * meanwhile left it open (`openPendingInputItemIds`), so its answer still goes
+ * and no turn start says it is closed (`openPendingInputItemIds` without it). A
+ * wake or a report that ran meanwhile left it open, so its answer still goes
  * on. An old card in a chat that went on must never start it again.
  */
 export function pendingInputIsLatestWork(events: readonly AgentChatEventEnvelope[], itemId: string): boolean {
@@ -73,12 +73,18 @@ export function pendingInputIsLatestWork(events: readonly AgentChatEventEnvelope
       const recorded = readRecord(readRecord(event.detail)?.request);
       if (event.itemId === itemId || recorded?.itemId === itemId) latest = true;
     } else if (
-      (event.type === "user_message" && isPersonAuthoredUserMessage(event.metadata))
+      (
+        event.type === "user_message"
+        && event.deliveryState !== "queued"
+        && event.deliveryState !== "failed"
+        && messageMovesPastOpenQuestions(event.metadata)
+      )
       || (
         event.type === "status"
         && event.turnStatus === "started"
         && event.silentTurn !== true
-        && !turnStartOpenPendingInputItemIds(event)?.has(itemId)
+        // No mark: an older version wrote the start, which proves nothing.
+        && turnStartOpenPendingInputItemIds(event)?.has(itemId) === false
       )
     ) {
       latest = false;
