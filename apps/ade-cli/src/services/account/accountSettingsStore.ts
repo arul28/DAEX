@@ -228,8 +228,6 @@ export function createAccountSettingsStore(args: {
           joined();
         }
         Object.assign(queued, on);
-        // On disk too: DAEX can stop before the answer.
-        cache.persist();
       }
       value = next;
       last = on;
@@ -237,6 +235,8 @@ export function createAccountSettingsStore(args: {
     for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
       // The project keeps what doesn't fit on this computer (`projectNewLaneSettings.ts`) and saves the rest again.
       if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
+      // DAEX can stop before the answer: what is sent is on disk first.
+      if (!cache.persist()) throw new Error("The lane templates couldn't be saved on this computer.");
       const writtenAt = new Date(last.baseAt ? Date.parse(last.baseAt) - RELAY_CONFLICT_TOLERANCE_MS : 0).toISOString();
       const answer = await args.relay!.putAccountSettings(
         [{ scope: entry.scope, key: entry.key, value, changedAt, writtenAt }],
