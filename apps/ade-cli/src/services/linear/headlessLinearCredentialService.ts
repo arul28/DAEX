@@ -9,16 +9,7 @@ import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../..
 import type { createLinearCredentialService } from "../../../../desktop/src/main/services/cto/linearCredentialService";
 import { createCredentialProvenanceStore } from "../../../../desktop/src/shared/credentialProvenanceStore";
 import { deviceCredentialProvenance, type CredentialProvenance } from "../../../../desktop/src/shared/types/credentialProvenance";
-import {
-  LINEAR_REFRESH_OWNER_RECHECK_MS,
-  linearInvalidGrantLikelyStaleRotation,
-  linearTokenNeedsRefresh,
-  refreshLinearOAuthAccessToken,
-} from "../../../../desktop/src/main/services/cto/linearTokenRefresh";
-import {
-  LinearOAuthRefreshLockTimeoutError,
-  withLinearOAuthRefreshLock,
-} from "../../../../desktop/src/main/services/cto/linearOAuthRefreshLock";
+import { createLinearTokenRefresher } from "../../../../desktop/src/main/services/cto/linearTokenRefresher";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 
 // Keep headless runtimes aligned with the desktop credential service so packaged
@@ -85,8 +76,6 @@ export function createHeadlessLinearCredentialService(args: {
   const tokenClientIdKey = "linear.tokenClientId.v1";
   let tokenOverride: string | null = null;
   let tokenDecryptionFailed = false;
-  /** Until when another machine is known to own the refresh grant (see LINEAR_REFRESH_OWNER_RECHECK_MS). */
-  let refreshOwnedElsewhereUntilMs = 0;
 
   const readCredential = (key: string): string | null => {
     try {
@@ -141,11 +130,18 @@ export function createHeadlessLinearCredentialService(args: {
 
   const writeStoredCredential = (record: LinearAccountCredential | null): void => {
     tokenOverride = record ? record.token : "";
+    // First: without the renewed one, the next refresh sends a spent token.
+    writeCredential(refreshTokenKey, record?.authMode === "oauth" ? record.refreshToken : null);
     writeCredential(tokenKey, record?.token ?? null);
     writeCredential(authModeKey, record?.authMode ?? null);
-    writeCredential(refreshTokenKey, record?.authMode === "oauth" ? record.refreshToken : null);
     writeCredential(tokenExpiresAtKey, record?.authMode === "oauth" ? record.expiresAt : null);
     writeCredential(tokenClientIdKey, record?.authMode === "oauth" ? record.clientId?.trim() || null : null);
+  };
+
+  const clearStoredCredential = (): void => {
+    writeStoredCredential(null);
+    deleteCredentialProvenance(tokenKey);
+    deleteCredentialProvenance(refreshTokenKey);
   };
 
   const accountSync = createLinearAccountSync({
@@ -165,13 +161,9 @@ export function createHeadlessLinearCredentialService(args: {
       if (record.authMode === "oauth" && record.refreshToken) setCredentialProvenance(refreshTokenKey, provenance);
       else deleteCredentialProvenance(refreshTokenKey);
       writeStoredCredential(record);
-      refreshOwnedElsewhereUntilMs = 0;
+      tokenRefresher.forgetOtherOwner();
     },
-    clearFromAccount: () => {
-      writeStoredCredential(null);
-      deleteCredentialProvenance(tokenKey);
-      deleteCredentialProvenance(refreshTokenKey);
-    },
+    clearFromAccount: clearStoredCredential,
   });
 
   const readToken = (): {
@@ -227,119 +219,31 @@ export function createHeadlessLinearCredentialService(args: {
     }
   };
 
-  // Refresh an OAuth access token near expiry (parity with the desktop service)
-  // so headless `ade serve` Linear connections survive past Linear's ~24h token
-  // lifetime. No-op for manual tokens / env tokens / when no refresh token.
-  let refreshInFlight: Promise<void> | null = null;
-  const ensureFreshToken = async (opts?: { force?: boolean }): Promise<void> => {
-    if (readToken().source === "env") return;
-    if (readCredential(authModeKey) !== "oauth") return;
-    const refreshToken = readCredential(refreshTokenKey);
-    if (!refreshToken) return;
-    if (!opts?.force && !linearTokenNeedsRefresh(readCredential(tokenExpiresAtKey), Date.now())) return;
-    // A forced refresh follows a 401, which is worth asking the vault about again.
-    if (!opts?.force && Date.now() < refreshOwnedElsewhereUntilMs) return;
-    if (refreshInFlight) {
-      await refreshInFlight;
-      return;
-    }
-    const client = readOAuthClientCredentials();
-    if (!client) return;
-    refreshInFlight = (async () => {
-      const stored = readStoredCredential();
-      const plan = stored ? await accountSync.planRefresh(stored) : { renew: true, publish: false };
-      if (!plan.renew) {
-        refreshOwnedElsewhereUntilMs = Date.now() + LINEAR_REFRESH_OWNER_RECHECK_MS;
-        args.logger?.info("linear_sync.oauth_refresh_skipped_other_owner", {});
-        return;
-      }
-      const performRefresh = async (tokenToRefresh: string): Promise<void> => {
-        // The exchange spends the stored refresh token, so it waits for a free store before and after.
-        if (!(await credentialStore.waitUntilWritable(refreshTokenKey))) {
-          args.logger?.warn("linear_sync.oauth_refresh_store_busy", {});
-          return;
-        }
-        const result = await refreshLinearOAuthAccessToken({
-          refreshToken: tokenToRefresh,
-          clientId: client.clientId,
-          clientSecret: client.clientSecret,
-        });
-        if (result.ok) {
-          tokenOverride = result.accessToken;
-          const nextRefreshToken = result.refreshToken ?? tokenToRefresh;
-          await credentialStore.waitUntilWritable(refreshTokenKey);
-          // First: without it the next refresh sends the spent one.
-          writeCredential(refreshTokenKey, nextRefreshToken);
-          writeCredential(tokenKey, result.accessToken);
-          writeCredential(authModeKey, "oauth");
-          writeCredential(tokenExpiresAtKey, result.expiresAt);
-          // The refresh with this client went through: the grant is proven to be the client's.
-          writeCredential(tokenClientIdKey, client.clientId);
-          // The owner publishes each turn before the lock opens, so a sibling
-          // process here (or another machine) reads it instead of exchanging.
-          if (plan.publish) {
-            await accountSync.publishNow({
-              token: result.accessToken,
-              authMode: "oauth",
-              refreshToken: nextRefreshToken,
-              expiresAt: result.expiresAt,
-              clientId: client.clientId,
-            });
-          }
-          return;
-        }
-        if (result.invalidGrant) {
-          const rereadRefresh = readCredential(refreshTokenKey);
-          const rereadExpires = readCredential(tokenExpiresAtKey);
-          if (
-            linearInvalidGrantLikelyStaleRotation({
-              attemptedRefreshToken: tokenToRefresh,
-              rereadRefreshToken: rereadRefresh,
-              rereadExpiresAt: rereadExpires,
-              trustFreshExpiresAt: !opts?.force,
-            })
-          ) {
-            tokenOverride = readCredential(tokenKey);
-            return;
-          }
-          tokenOverride = "";
-          writeCredential(tokenKey, null);
-          writeCredential(authModeKey, null);
-          writeCredential(refreshTokenKey, null);
-          writeCredential(tokenClientIdKey, null);
-          writeCredential(tokenExpiresAtKey, null);
-          deleteCredentialProvenance(tokenKey);
-          deleteCredentialProvenance(refreshTokenKey);
-          // Only the owner of a shared grant may say it is dead everywhere.
-          if (plan.publish) accountSync.publish(null);
-        }
-      };
-
-      try {
-        await withLinearOAuthRefreshLock(secretsDir, async () => {
-          const latestRefresh = readCredential(refreshTokenKey);
-          if (!latestRefresh) return;
-          if (!opts?.force && !linearTokenNeedsRefresh(readCredential(tokenExpiresAtKey), Date.now())) return;
-          const latest = readStoredCredential();
-          if (latest && await accountSync.adoptNewerTurn(latest)) return;
-          await performRefresh(latestRefresh);
-        });
-      } catch (error: unknown) {
-        if (!(error instanceof LinearOAuthRefreshLockTimeoutError)) throw error;
-        args.logger?.warn("linear_sync.oauth_refresh_lock_timeout", {
-          message: error.message,
-        });
-      }
-    })().finally(() => {
-      refreshInFlight = null;
-    });
-    await refreshInFlight;
-  };
+  const tokenRefresher = createLinearTokenRefresher({
+    logger: args.logger,
+    accountSync,
+    store: {
+      read: readStoredCredential,
+      reload: () => {
+        const stored = readStoredCredential();
+        // A sibling process can have renewed it since this one last wrote it.
+        if (stored) tokenOverride = stored.token;
+        return stored;
+      },
+      readClient: readOAuthClientCredentials,
+      waitUntilWritable: () => credentialStore.waitUntilWritable(refreshTokenKey),
+      lockDir: secretsDir,
+      saveRenewed: writeStoredCredential,
+      saveRevoked: ({ publish }) => {
+        clearStoredCredential();
+        if (publish) accountSync.publish(null);
+      },
+    },
+  });
 
   const hydrateFromVault = async (): Promise<void> => {
     await accountSync.hydrate();
-    // An adopted or republished connection can change who renews; ask again.
-    refreshOwnedElsewhereUntilMs = 0;
+    tokenRefresher.forgetOtherOwner();
   };
 
   return {
@@ -386,7 +290,7 @@ export function createHeadlessLinearCredentialService(args: {
       return token.trim();
     },
     setToken(nextToken: string) {
-      refreshOwnedElsewhereUntilMs = 0;
+      tokenRefresher.forgetOtherOwner();
       tokenOverride = nextToken.trim();
       writeCredential(tokenKey, tokenOverride);
       writeCredential(authModeKey, "manual");
@@ -404,7 +308,7 @@ export function createHeadlessLinearCredentialService(args: {
       /** The client the code exchange went through with (proven). */
       clientId?: string | null;
     }) {
-      refreshOwnedElsewhereUntilMs = 0;
+      tokenRefresher.forgetOtherOwner();
       tokenOverride = args.accessToken.trim();
       writeCredential(tokenKey, tokenOverride);
       writeCredential(authModeKey, "oauth");
@@ -427,15 +331,8 @@ export function createHeadlessLinearCredentialService(args: {
       } : null);
     },
     clearToken() {
-      refreshOwnedElsewhereUntilMs = 0;
-      tokenOverride = "";
-      writeCredential(tokenKey, null);
-      writeCredential(authModeKey, null);
-      writeCredential(refreshTokenKey, null);
-      writeCredential(tokenClientIdKey, null);
-      writeCredential(tokenExpiresAtKey, null);
-      deleteCredentialProvenance(tokenKey);
-      deleteCredentialProvenance(refreshTokenKey);
+      tokenRefresher.forgetOtherOwner();
+      clearStoredCredential();
       accountSync.publish(null);
     },
     hydrateFromVault,
@@ -484,6 +381,6 @@ export function createHeadlessLinearCredentialService(args: {
       // the ADE app even when a user pasted it in as a "custom" client.
       return readOAuthClientCredentials()?.clientId === BUNDLED_LINEAR_OAUTH_CLIENT_ID ? "ade-app" : "custom";
     },
-    ensureFreshToken,
+    ensureFreshToken: tokenRefresher.ensureFresh,
   };
 }

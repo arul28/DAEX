@@ -40,6 +40,9 @@
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  *  13. A Worker that bundles `apps/worker-common` lists it in its
  *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  14. Nothing that the brain's GitHub and Linear services import, directly or
+ *      through another file, imports `electron`. The CLI build replaces it with
+ *      a stub that throws when it loads.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -854,6 +857,42 @@ export function checkAccountAddressSource(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const BRAIN_CREDENTIAL_SERVICE_RELS = [
+  "apps/ade-cli/src/headlessLinearServices.ts",
+  "apps/ade-cli/src/services/linear/headlessLinearCredentialService.ts",
+];
+const RUNTIME_IMPORT_RE = /^(?:import|export)\s+(?!type\b)(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']/gm;
+
+/**
+ * The desktop's GitHub and Linear code runs in the brain too. The desktop gives
+ * it `safeStorage` from a file that the brain never imports.
+ */
+export function checkBrainServicesWithoutElectron(root = DEFAULT_ROOT) {
+  const errors = [];
+  const importedBy = new Map();
+  const queue = BRAIN_CREDENTIAL_SERVICE_RELS
+    .map((rel) => path.join(root, rel))
+    .filter((file) => fs.existsSync(file))
+    .map((file) => [file, null]);
+  while (queue.length > 0) {
+    const [file, importer] = queue.pop();
+    if (importedBy.has(file)) continue;
+    importedBy.set(file, importer);
+    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(RUNTIME_IMPORT_RE)) {
+      if (specifier === "electron") {
+        const chain = [];
+        for (let at = file; at; at = importedBy.get(at)) chain.push(path.relative(root, at).replaceAll(path.sep, "/"));
+        errors.push(`${chain.join(" <- ")}: the brain loads this import of electron. Use "import type", or give it the value from a desktop-only file.`);
+      }
+      if (!specifier.startsWith(".")) continue;
+      const base = path.resolve(path.dirname(file), specifier);
+      const target = [`${base}.ts`, path.join(base, "index.ts")].find((candidate) => fs.existsSync(candidate));
+      if (target) queue.push([target, file]);
+    }
+  }
+  return errors;
+}
+
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
 const RENDERER_VITE_CONFIGS_REL = ["apps/desktop/vite.config.ts", "apps/desktop/vite.webclient.config.ts"];
 const STRICT_WORKER_OUTPUT_RE = /\brolldownOptions:\s*\{\s*output:\s*\{[^}]*\bstrict:\s*true\b/;
@@ -1490,6 +1529,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
     ...checkAccountAddressSource(root),
+    ...checkBrainServicesWithoutElectron(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
