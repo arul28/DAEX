@@ -1420,6 +1420,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     // Reset account-owned caches directly even if `machineFleet` is not yet
     // attached (e.g., cold-launch race) or `SyncService.shared` is nil.
     SyncService.shared?.clearCloudServerCache()
+    AccountSessionEdits().save()
     AccountCloudLaunchStore.shared.reset()
     AccountCloudStore.shared.reset()
     CloudAtRestStore.shared.reset()

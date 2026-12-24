@@ -94,10 +94,36 @@ func cloudInstancesAfterList(
     switch outcomes[index] ?? .unknown {
     case .found(let fresh): if !fresh.isGone { kept.append(fresh) }
     case .gone: continue
-    case .unknown: kept.append(old)
+    // A sleep the computer announced can be called off: its word goes back
+    // on (`markAnnouncedCloudRests`) only while the announcement stands.
+    case .unknown: kept.append(old.asAccountSaid())
     }
   }
   return kept
+}
+
+/// A computer that said itself that it goes to sleep, as the account reads it
+/// once that sleep is done (seconds later), or as it runs when the sleep was
+/// called off. A start sent before that does nothing, and the sleep then wins.
+/// Ends early when the computer is back on its link (`isBack`). Nil when it is gone.
+@MainActor
+func cloudInstanceAfterAnnouncedSleep(
+  _ announced: CloudServerInstance,
+  pause: () async -> Void,
+  isBack: () -> Bool,
+  ownRead: (String) async -> CloudInstanceOwnRead
+) async -> CloudServerInstance? {
+  var box = announced
+  for _ in 0..<15 where box.isAwake || box.isStopping {
+    await pause()
+    if isBack() { break }
+    switch await ownRead(box.id) {
+    case .found(let fresh): box = fresh
+    case .gone: return nil
+    case .unknown: continue
+    }
+  }
+  return box.isGone ? nil : box
 }
 
 struct CloudPhoneSleep: Decodable, Equatable {
@@ -1041,7 +1067,7 @@ extension SyncService {
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
-    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
+    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason, waitsForSleep: true)
     guard case .unreachable(let message) = direct else { return direct }
     // Each way is tried in turn: a computer that could not send it (an
     // older one, one whose own server call failed) leaves it to the next.
@@ -1311,6 +1337,8 @@ extension SyncService {
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
     cloudSavedChatChanges = []
+    accountSessionEdits = AccountSessionEdits()
+    sessionEditOrder.forget()
     cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
@@ -1416,10 +1444,15 @@ extension SyncService {
       && focusedAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
+    try requireStillSignedIn(as: owner)
     if result.chatIds.contains(sessionId) {
+      guard sessionEditOrder.shows(number, .settledAt, for: sessionId) else { return true }
       showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1427,7 +1460,11 @@ extension SyncService {
     // The account named no change: already in the asked-for state, or the row
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
-    return settled ? row.settledAt != nil : row.settledAt == nil
+    let already = settled ? row.settledAt != nil : row.settledAt == nil
+    if already, sessionEditOrder.shows(number, .settledAt, for: sessionId) {
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
+    }
+    return already
   }
 
   /// The saved session a Work row names while its DAEX Cloud computer has no
@@ -1452,16 +1489,40 @@ extension SyncService {
   /// session's own computer takes the change (it is live, or not a cloud one).
   func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
     guard let saved = savedCloudSession(rowId) else { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
     guard let client = await cloudServerClient() else {
-      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: "Sign in to \(Brand.name) to change this while its computer is asleep."])
+      throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }
     let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
+    try requireStillSignedIn(as: owner)
     // A delete the server found nothing for is already done.
     guard edit.isDelete || changed.contains(saved.sessionId) else {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
     }
+    guard sessionEditOrder.shows(number, edit, for: saved.sessionId) else { return true }
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
+    showAccountEdit(edit, for: saved.sessionId, on: saved.accountKey)
     return true
+  }
+
+  /// For an answer that came after a wait. Signed out or another account since
+  /// `owner`: nothing of it may show or stay on this phone, so it throws, and
+  /// the screen that asked stops there too.
+  private func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
+    if let owner, AccountService.shared.isPairingCommitAuthorized(owner) { return }
+    throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "The account changed before this finished."])
+  }
+
+  /// Why this phone can't ask the account server itself. A sign-in it has but
+  /// can't renew now (no connection), or is still restoring after a launch, is
+  /// not a missing one.
+  func cloudSignInProblem(_ purpose: String) -> String {
+    let account = AccountService.shared
+    let isRestoring = account.showsSignedIn && !account.isSignedIn
+    return account.currentPairingAuthorization == nil && !isRestoring
+      ? "Sign in to \(Brand.name) to \(purpose)."
+      : "\(Brand.name) couldn't check your sign-in. Check the connection and try again."
   }
 
   /// The delete form of `editSavedCloudSession`. Every screen asks first when
@@ -1563,10 +1624,11 @@ extension SyncService {
   }
 
   private func readCloudServer(force: Bool) async {
-    guard let client = await cloudServerClient(),
-          let owner = AccountService.shared.currentPairingAuthorization else {
+    guard let owner = AccountService.shared.currentPairingAuthorization,
+          let client = await cloudServerClient() else {
       // Signed out there is nothing to read; signed in, the list was not read.
-      if AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
+      // An account change cancels this read: it says nothing about the next account.
+      if !Task.isCancelled, AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
       return
     }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
@@ -1676,6 +1738,14 @@ extension SyncService {
       cloudSavedChatChanges = cloudSavedChatChanges.filter { $0.tick > startTick }
       for (_, change) in cloudSavedChatChanges {
         for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
+      }
+      if let machineKey = focusedMachineKey.flatMap({ cloudAccountMachineKey(fleetKey: $0) }) {
+        showAccountChanges(
+          in: cloudSavedChats,
+          openMachineKey: machineKey,
+          live: canSendLiveRequests(),
+          resting: isCloudMachineResting(accountMachineKey: machineKey)
+        )
       }
     }
     guard instances != nil || chats != nil else { return }
@@ -1805,12 +1875,14 @@ extension SyncService {
 
   /// Wakes an ADE Cloud computer through the account server, with no other
   /// computer: finds it by its machine key and asks the server to start it.
-  /// `name` is the computer's name for the failure message.
-  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
+  /// `name` is the computer's name for the failure message. `waitsForSleep`:
+  /// a computer that just said it goes to sleep is started once it sleeps; a
+  /// caller without it asks again each round.
+  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason, waitsForSleep: Bool = false) async -> CloudWakeResult {
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
-    else { return .unreachable("Sign in to \(Brand.name) to wake \(name).") }
+    else { return .unreachable(cloudSignInProblem("wake \(name)")) }
     var listed = false
     let previous = cloudServerInstances
     do {
@@ -1824,7 +1896,28 @@ extension SyncService {
       // An account change while it read: the list is the old account's.
       guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
       cloudServerInstances = kept
-      guard let box = kept.first(where: { $0.machineKey == machineKey }) else {
+      var found = kept.first { $0.machineKey == machineKey }
+      let justSlept = waitsForSleep && previous.contains { $0.machineKey == machineKey && $0.saidItRests }
+      if justSlept, let box = found {
+        let fleetKey = cloudFleetKey(accountMachineKey: machineKey)
+        let isBack = { (fleetKey == self.focusedMachineKey && self.connectionState == .connected) || self.machineFleet?.hasLink(fleetKey) == true }
+        var looks = 0
+        found = await cloudInstanceAfterAnnouncedSleep(box, pause: {
+          looks += 1
+          // A sleep that was called off opens the computer's link again: try it.
+          if looks.isMultiple(of: 5) { await self.retryCloudLinkDuringFreeze(fleetKey: fleetKey, accountMachineKey: machineKey) }
+          try? await Task.sleep(for: .seconds(1))
+        }, isBack: isBack) { await Self.cloudOwnRead(client, instanceId: $0) }
+        guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
+        if isBack() { return .started }
+        // Not back and not asleep: this sleep takes longer. Nothing was started,
+        // and its word goes back on, so the next try waits for the sleep again.
+        if found?.isAwake == true {
+          noteCloudRestAnnounced(fleetKey: fleetKey, goingAway: SyncHostLiveGoingAway(reason: .cloudRest, announcedAt: Date()))
+          return .failed("\(name) is still going to sleep. Try again in a few seconds.")
+        }
+      }
+      guard let box = found else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")
       }
       // A wake never brings back a lost DAEX sign-in: the person signs it in again.
@@ -1832,20 +1925,30 @@ extension SyncService {
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
-      do {
-        try await client.start(instanceId: box.id)
-      } catch let startFailure as CloudServerClient.Failure {
-        // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
-        let retryable: Bool
-        switch startFailure {
-        case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
-        default: retryable = false
+      let startsUntil = Date().addingTimeInterval(justSlept ? 15 : 0)
+      while true {
+        do {
+          try await client.start(instanceId: box.id)
+          break
+        } catch let startFailure as CloudServerClient.Failure {
+          // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
+          let retryable: Bool
+          switch startFailure {
+          case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
+          default: retryable = false
+          }
+          if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
+            noteCloudWakeRequested(accountMachineKey: machineKey)
+            return .started
+          }
+          // One that fell asleep a moment ago can refuse until that sleep is over
+          // (`try_again` and its like arrive as `.server`).
+          var passes = retryable
+          if case .server = startFailure { passes = true }
+          guard passes, Date() < startsUntil else { throw startFailure }
+          try? await Task.sleep(for: .seconds(1))
+          guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
         }
-        if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
-          noteCloudWakeRequested(accountMachineKey: machineKey)
-          return .started
-        }
-        throw startFailure
       }
       noteCloudWakeRequested(accountMachineKey: machineKey)
       return .started

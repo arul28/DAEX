@@ -86,7 +86,7 @@ extension SyncService {
       throw AccountLinearError(code: nil, message: "This project has no GitHub repository, so Linear needs \(Brand.name) on a computer.")
     }
     guard let client = await cloudServerClient() else {
-      throw AccountLinearError(code: nil, message: "Sign in to \(Brand.name) to see Linear issues here.")
+      throw AccountLinearError(code: nil, message: cloudSignInProblem("see Linear issues here"))
     }
     do {
       return try await client.linearQuery(origin: origin, op: op, vars: vars).data

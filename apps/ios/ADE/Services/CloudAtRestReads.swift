@@ -1037,7 +1037,7 @@ final class CloudAtRestStore: ObservableObject {
     guard let client = await sync.cloudServerClient() else {
       guard started == generation else { return }
       summaryReadAt.removeValue(forKey: key)
-      summaries[key] = .failed("Sign in to \(Brand.name) to read this lane's saved Git state.")
+      summaries[key] = .failed(sync.cloudSignInProblem("read this lane's saved Git state"))
       return
     }
     guard started == generation else { return }

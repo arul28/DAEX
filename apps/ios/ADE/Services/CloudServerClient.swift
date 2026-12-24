@@ -256,6 +256,15 @@ struct CloudServerInstance: Decodable, Equatable {
     next.saidItRests = true
     return next
   }
+
+  /// Without the computer's own word, as the account last said it.
+  func asAccountSaid() -> CloudServerInstance {
+    guard saidItRests else { return self }
+    var next = self
+    next.status = "running"
+    next.saidItRests = false
+    return next
+  }
 }
 
 /// Whether the computer that saved a chat still exists (`CloudChatComputer`).

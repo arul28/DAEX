@@ -353,6 +353,33 @@ extension CloudAccountRequestTests {
 }
 
 extension CloudAccountRequestTests {
+  /// A Wake pressed while the computer goes to sleep: the start waits for that
+  /// sleep. Sent before it, the start does nothing and the sleep wins.
+  @MainActor func testAWakeWaitsForTheSleepTheComputerAnnounced() async {
+    func box(_ status: String) -> CloudServerInstance {
+      CloudServerInstance(id: "a", name: "a", status: status, pastDue: false, metadata: [:])
+    }
+    let running = CloudInstanceOwnRead.found(box("running"))
+    let cases: [(name: String, reads: [CloudInstanceOwnRead], expected: String?)] = [
+      ("it falls asleep", [running, .unknown, .found(box("stopping")), .found(box("sleeping")), running], "sleeping"),
+      ("it still runs after the wait", [running], "running"),
+      ("it is deleted", [running, .gone, running], nil),
+    ]
+    for c in cases {
+      var left = c.reads
+      let after = await cloudInstanceAfterAnnouncedSleep(box("running"), pause: {}, isBack: { false }) { _ in
+        left.count > 1 ? left.removeFirst() : left[0]
+      }
+      XCTAssertEqual(after?.status, c.expected, c.name)
+    }
+    var pauses = 0
+    let back = await cloudInstanceAfterAnnouncedSleep(box("running"), pause: { pauses += 1 }, isBack: { pauses == 3 }) { _ in running }
+    XCTAssertEqual(back?.status, "running")
+    XCTAssertEqual(pauses, 3, "a computer back on its link ends the wait")
+  }
+}
+
+extension CloudAccountRequestTests {
   /// Which phone a chat's proof names, from the chat's own phone status.
   func testAChatHoldingALivePhoneNamesItEvenWithAStaleAccountRead() async throws {
     func status(_ phone: String?, state: String = "ready", heldBy chat: String? = "chat-2") throws -> CloudIphoneStatus {

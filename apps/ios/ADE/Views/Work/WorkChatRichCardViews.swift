@@ -2378,22 +2378,21 @@ struct WorkTurnHealthCardView: View {
     VStack(alignment: .leading, spacing: 8) {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 10) {
-          identity
+          identity(wraps: false)
           Spacer(minLength: 12)
-          buttons(fill: false)
+          HStack(spacing: 8) {
+            moreButton
+            ForEach(rowActions, id: \.self) { actionButton($0) }
+          }
         }
         // Too narrow for one row: the buttons share the width under the text.
         VStack(alignment: .leading, spacing: 10) {
-          identity
-          buttons(fill: true)
-            .padding(.leading, 28)
+          identity(wraps: true)
+          sharedWidth(rowActions) { moreButton }
         }
       }
       if (moreOpen || moreActions.contains(busyAction ?? "")) && !moreActions.isEmpty {
-        HStack(spacing: 8) {
-          ForEach(moreActions, id: \.self) { actionButton($0, fill: true) }
-        }
-        .padding(.leading, 28)
+        sharedWidth(moreActions) { EmptyView() }
       }
       if let failureText {
         Text(failureText)
@@ -2417,7 +2416,8 @@ struct WorkTurnHealthCardView: View {
     .accessibilityLabel("\(title): \(summary)")
   }
 
-  private var identity: some View {
+  /// `wraps`: under it there is room for more lines (very large text).
+  private func identity(wraps: Bool) -> some View {
     HStack(spacing: 10) {
       WorkProviderBareLogo(
         provider: provider,
@@ -2430,32 +2430,47 @@ struct WorkTurnHealthCardView: View {
         Text(title)
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
         Text(summary)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
       }
+      .fixedSize(horizontal: false, vertical: wraps)
     }
   }
 
-  private func buttons(fill: Bool) -> some View {
-    HStack(spacing: 8) {
-      if !moreActions.isEmpty {
-        Button {
-          moreOpen.toggle()
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canRecover || busyAction != nil)
-        .accessibilityLabel("More actions")
+  /// The buttons side by side at one width, or one under the other when their
+  /// words don't fit (very large text).
+  private func sharedWidth(_ actions: [String], @ViewBuilder more: () -> some View) -> some View {
+    let extra = more()
+    return ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        extra
+        ForEach(actions, id: \.self) { actionButton($0, fill: true) }
       }
-      ForEach(rowActions, id: \.self) { actionButton($0, fill: fill) }
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(actions, id: \.self) { actionButton($0, fill: true, wraps: true) }
+        extra
+      }
+    }
+    .padding(.leading, 28)
+  }
+
+  @ViewBuilder private var moreButton: some View {
+    if !moreActions.isEmpty {
+      Button {
+        moreOpen.toggle()
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(!canRecover || busyAction != nil)
+      .accessibilityLabel("More actions")
     }
   }
 
@@ -2469,7 +2484,7 @@ struct WorkTurnHealthCardView: View {
     }
   }
 
-  private func actionButton(_ action: String, fill: Bool = false) -> some View {
+  private func actionButton(_ action: String, fill: Bool = false, wraps: Bool = false) -> some View {
     let primary = action == "resume_turn" || action == "restart_resume_thread"
     let busy = busyAction == action
     let text = labels(for: action)
@@ -2480,12 +2495,15 @@ struct WorkTurnHealthCardView: View {
         if busy {
           ProgressView().controlSize(.mini).tint(primary ? primaryFill.label : ADEColor.textSecondary)
         }
+        // Never shortened: a row whose words don't fit gives way to the next layout.
         Text(busy ? text.busy : text.label)
           .font(.footnote.weight(.semibold))
-          .lineLimit(1)
+          .lineLimit(wraps ? nil : 1)
+          .fixedSize(horizontal: !wraps, vertical: true)
       }
       .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
       .padding(.horizontal, 13)
+      .padding(.vertical, wraps ? 8 : 0)
       .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
       .contentShape(Rectangle())
     }

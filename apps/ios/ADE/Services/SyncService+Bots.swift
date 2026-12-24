@@ -1452,7 +1452,7 @@ extension SyncService {
     clientSendId: String? = nil
   ) async throws -> CloudLaunchRecord {
     guard let client = await cloudServerClient() else {
-      throw BotRegistryRefusal(message: "Sign in to \(Brand.name) to start \(bot.name)'s \(Brand.cloudName) computer.")
+      throw BotRegistryRefusal(message: cloudSignInProblem("start \(bot.name)'s \(Brand.cloudName) computer"))
     }
     let body = Self.botCloudLaunchBody(
       botId: bot.id,
