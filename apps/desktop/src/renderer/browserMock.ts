@@ -1798,7 +1798,10 @@ function browserMockBotRows(): BotRegistryRowInput[] {
 
   bot(research, "bot", "Research Scout", { animal: "penguin", color: "teal", skin: "hue180" }, 60 * 5);
   add("project", research, null);
-  add("home", research, { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
+  // `?mockScoutUnmade`: its cloud computer isn't made yet, so its size can still be picked.
+  add("home", research, browserMockFlag("mockScoutUnmade")
+    ? { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, name: null, chosenAt: at(5) }
+    : { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
   add("brain", research, { modelId: "anthropic/claude-sonnet-5-5", reasoningEffort: "medium" });
   status(research, "dev_scout_cloud", { lastReplySeq: 2 });
   add("read", research, { seq: 2 });

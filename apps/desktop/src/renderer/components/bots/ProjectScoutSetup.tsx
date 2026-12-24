@@ -117,6 +117,7 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
                   cloudState={form.cloudState}
                   cloudLine={form.cloudLine}
                   cloudFull={form.cloudFull}
+                  cloudSize={form.cloudSize}
                   onUpgradeCloud={() => navigate(adeCloudSettingsRoute(ADE_CLOUD_PLAN_ANCHOR))}
                   brain={form.brain}
                   brainModels={form.brainModels}

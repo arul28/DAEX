@@ -156,6 +156,7 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
               cloudState={form.cloudState}
               cloudLine={form.cloudLine}
               cloudFull={form.cloudFull}
+              cloudSize={form.cloudSize}
               onUpgradeCloud={() => { onClose(); navigate(adeCloudSettingsRoute(ADE_CLOUD_PLAN_ANCHOR)); }}
               brain={form.brain}
               brainModels={form.brainModels}

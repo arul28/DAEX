@@ -1,0 +1,209 @@
+import SwiftUI
+
+// The size of a scout's own DAEX Cloud computer (desktop `ScoutCloudSize`):
+// picked before the computer exists (the new-scout sheet, the Computer page),
+// then read from the computer and changed on its own page.
+
+/// The size of a computer that isn't made yet: what it is, what it costs, and
+/// the size menu a kept lane's new computer uses.
+struct BotCloudSizePick: View {
+  let sizeId: String
+  let onPick: (String) -> Void
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  var body: some View {
+    let account = cloudStore.account
+    let tiers = cloudPhoneTiers(account?.catalog)
+    if let tier = tiers.first(where: { $0.id == sizeId }) {
+      HStack(spacing: 12) {
+        BotCloudSizeFacts(tier: tier, title: nil, later: Self.laterLine(tier, tiers: tiers), refusal: cloudStore.startRefusal(cloudStartSize(tierId: sizeId)))
+        Spacer(minLength: 8)
+        CloudNewComputerSizeMenu(pick: CloudNewComputerSizePick(
+          tiers: tiers,
+          picked: sizeId,
+          pick: { onPick($0 ?? cloudDefaultStartSizeId) },
+          words: CloudBalanceWords(account),
+          leftMilli: account?.displayHoursLeftMilli
+        ))
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 11)
+    }
+  }
+
+  /// A scout's computer keeps its kind for life (`bot_move_unsupported`), so
+  /// the size it can change to later is said up front.
+  static func laterLine(_ tier: CloudPhoneTier, tiers: [CloudPhoneTier]) -> String? {
+    guard let at = tiers.firstIndex(where: { $0.id == tier.id }),
+          let other = tiers.firstIndex(where: { $0.type == tier.type && $0.id != tier.id }) else { return nil }
+    return "Can \(other > at ? "grow" : "shrink") to \(tiers[other].label) later"
+  }
+}
+
+/// The Computer page's size row of a scout on DAEX Cloud: the pick before its
+/// computer exists, else what it runs on now, which opens the computer.
+struct BotCloudSizeRow: View {
+  let bot: BotSummary
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @State private var managing: String?
+  @State private var error: String?
+  @State private var saving = false
+
+  private var computer: CloudServerInstance? { bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ADESettingsRows {
+        if let computer {
+          madeRow(computer)
+        } else if bot.home?.isUnmadeCloud == true {
+          BotCloudSizePick(sizeId: bot.home?.cloudSizeId ?? cloudDefaultStartSizeId) { sizeId in Task { await save(sizeId) } }
+            .disabled(saving)
+        } else {
+          Text("Reading its size…")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 13)
+        }
+      }
+      if let error { ADESettingsNotice(message: error, tone: .crit) }
+    }
+    .sheet(item: Binding(get: { managing.map(ManagedComputer.init) }, set: { managing = $0?.id })) { item in
+      CloudLaneManageSheet(syncService: syncPublishes.service, instanceId: item.id, showsOpenWork: false)
+    }
+  }
+
+  private func madeRow(_ computer: CloudServerInstance) -> some View {
+    let tier = computer.cloudTier(cloudStore.account?.catalog)
+    return Button { managing = computer.id } label: {
+      HStack(spacing: 12) {
+        if let tier {
+          BotCloudSizeFacts(tier: tier, title: "\(tier.label) computer", later: nil, refusal: nil)
+        } else {
+          CloudKindLogo(mac: false, size: 20)
+          Text("Its computer").foregroundStyle(ADEColor.textPrimary)
+        }
+        Spacer(minLength: 8)
+        Image(systemName: "chevron.right")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 11)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .accessibilityHint("Opens the computer, where you can change its size")
+  }
+
+  @MainActor
+  private func save(_ sizeId: String) async {
+    guard !saving else { return }
+    saving = true
+    error = nil
+    defer { saving = false }
+    let sync = syncPublishes.service
+    guard let client = await sync.cloudServerClient() else {
+      error = sync.cloudSignInProblem("change its size")
+      return
+    }
+    do {
+      // Asked now: another device may have started it, and a size saved then would name one it doesn't have.
+      if try await client.activeBotLaunches(botId: bot.id).contains(where: { !$0.failed }) {
+        error = "Its computer is already starting. Change the size once it's ready."
+        return
+      }
+      guard let latest = BotsStore.shared.bot(bot.id)?.home, latest.isUnmadeCloud,
+            case let .cloud(_, _, _, name, _, chosenAt) = latest else { return }
+      let home = BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: name, sizeId: sizeId, chosenAt: chosenAt)
+      try await BotsStore.shared.write(BotRegistryWrite(part: .home, botId: bot.id, value: home.json))
+    } catch let failure {
+      error = failure.localizedDescription
+    }
+  }
+}
+
+/// The scout's kept computer on the Computer page's move: it goes back to that
+/// one, so there is no size to pick.
+struct BotCloudSizeKept: View {
+  let computer: CloudServerInstance
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  var body: some View {
+    HStack(spacing: 12) {
+      if let tier = computer.cloudTier(cloudStore.account?.catalog) {
+        BotCloudSizeFacts(tier: tier, title: "Goes back to its \(tier.label) computer", later: nil, refusal: nil)
+      } else {
+        CloudKindLogo(mac: false, size: 20)
+        Text("Goes back to its computer").foregroundStyle(ADEColor.textPrimary)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+  }
+}
+
+extension BotSummary {
+  /// The scout's own DAEX Cloud computer: the one its home names, else the one
+  /// made for it (its home doesn't name it yet, or it moved away and the
+  /// computer is still there; the server hands that one back instead of
+  /// making another).
+  func cloudComputer(in boxes: [CloudServerInstance]) -> CloudServerInstance? {
+    if case let .cloud(instanceId, _, machineKey, _, _, _) = home, home?.isUnmadeCloud == false {
+      if let id = nonEmptyTrimmed(instanceId), let box = boxes.first(where: { $0.id == id }) { return box }
+      guard let key = nonEmptyTrimmed(machineKey)?.lowercased() else { return nil }
+      return boxes.first { $0.machineKey?.lowercased() == key }
+    }
+    return boxes.first { $0.botId == id }
+  }
+}
+
+extension CloudServerInstance {
+  func cloudTier(_ catalog: CloudPhoneAccount.Catalog?) -> CloudPhoneTier? {
+    resources.flatMap { cloudPhoneTier(type: type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(catalog)) }
+  }
+}
+
+private struct ManagedComputer: Identifiable { let id: String }
+
+private struct BotCloudSizeFacts: View {
+  let tier: CloudPhoneTier
+  let title: String?
+  let later: String?
+  let refusal: String?
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+
+  var body: some View {
+    let account = cloudStore.account
+    let shape = "Linux · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
+    let price = CloudStartWords.linuxPrice(tier, words: CloudBalanceWords(account), ad: CloudAdPriceWords(account))
+    HStack(spacing: 12) {
+      CloudKindLogo(mac: false, size: 20)
+        .foregroundStyle(ADEColor.textPrimary)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title ?? shape)
+          .font(.system(size: 15, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+        Group {
+          if let refusal {
+            Text(refusal).foregroundStyle(ADEColor.warning).fixedSize(horizontal: false, vertical: true)
+          } else if title != nil {
+            Text("\(shape) · \(price)")
+          } else {
+            // The later size only where it fits on the price's line.
+            ViewThatFits(in: .horizontal) {
+              if let later { Text("\(price). \(later)").lineLimit(1) }
+              Text(price)
+            }
+          }
+        }
+        .font(.system(size: 12.5))
+        .foregroundStyle(ADEColor.textSecondary)
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+}

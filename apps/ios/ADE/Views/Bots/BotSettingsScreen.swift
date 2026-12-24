@@ -243,7 +243,7 @@ struct BotSettingsScreen: View {
     let statusLabel = view.offline
       ? "\(view.label) · \(view.awake ? "Not connected" : "Offline")"
       : view.kind == .cloud
-        ? (view.resting ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
+        ? (view.resting && bot.home?.isUnmadeCloud != true ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
         : view.kind == .none
           ? "No computer yet"
           : view.label
