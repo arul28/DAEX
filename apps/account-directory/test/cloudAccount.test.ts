@@ -7334,13 +7334,15 @@ describe("ADE Cloud without a computer", () => {
     expect([third.status, ((await third.json()) as { wake: { launchId: string } }).wake.launchId]).toEqual([201, expect.not.stringMatching(wake.launchId)]);
   });
 
-  it.each<[string, { features?: string; checkout?: string; deleted?: boolean; scout?: boolean }, boolean]>([
+  it.each<[string, { features?: string; checkout?: string; launchedAgo?: number; indexed?: boolean; deleted?: boolean; scout?: boolean }, boolean]>([
     ["a live computer that has the lane and restores chats takes the message", {}, true],
     ["one that can't restore a chat gets nothing: a new computer, as before", { features: "chat_queue,chat_controls" }, false],
     ["one whose launch ended before the lane was made gets nothing", { checkout: "running" }, false],
+    ["one that made the lane long ago and still lists it takes the message", { launchedAgo: DAY, indexed: true }, true],
+    ["one that made the lane long ago and lists it no more (deleted there) gets nothing", { launchedAgo: DAY }, false],
     ["a deleted one gets nothing", { deleted: true }, false],
     ["a scout's computer gets nothing", { scout: true }, false],
-  ])("a chat whose computer is gone, its lane on another computer: %s", async (_label, { features = "chat_queue,chat_restore", checkout = "done", deleted, scout }, taken) => {
+  ])("a chat whose computer is gone, its lane on another computer: %s", async (_label, { features = "chat_queue,chat_restore", checkout = "done", launchedAgo = 0, indexed, deleted, scout }, taken) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
@@ -7355,8 +7357,9 @@ describe("ADE Cloud without a computer", () => {
     if (scout) harness.insert("cloud_bot_computers", { instance_id: SECOND, user_id: OWNER, bot_id: "scout-1", launched: 1, created_at: NOW });
     harness.insert("cloud_launches", {
       launch_id: "3e0c5a8d-9b1f-4c7e-8a2d-6f4b1d0e9c73", user_id: OWNER, state: "cancelled", kind: "chat", instance_id: SECOND, lane_id: LANE,
-      continue_machine_key: "key-gone", continue_chat_id: "c1", stages_json: JSON.stringify([{ id: "checkout", status: checkout }]), created_at: NOW, updated_at: NOW, expires_at: NOW + DAY,
+      continue_machine_key: "key-gone", continue_chat_id: "c1", stages_json: JSON.stringify([{ id: "checkout", status: checkout }]), created_at: NOW - launchedAgo, updated_at: NOW - launchedAgo, expires_at: NOW + DAY,
     });
+    if (indexed) harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-kept", lane_id: LANE, name: "Fix the login page", updated_at: NOW });
     const send = async (messageId: string) => {
       const response = await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId, text: "Go on." });
       return [response.status, ((await response.json()) as { wake?: { state: string } }).wake?.state];
@@ -7366,6 +7369,8 @@ describe("ADE Cloud without a computer", () => {
     expect(sent).toEqual(taken ? [[201, "awake"], [201, "awake"]] : [[201, "launching"], [201, "launching"]]);
     expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(taken ? 0 : 1);
     if (!taken) return;
+    // The same message again answers with the computer it went to.
+    expect(await send("m1")).toEqual([200, "awake"]);
     const listed = (await (await harness.send(OWNER, "GET", `/cloud/instances/${SECOND}/messages`)).json()) as { messages: Array<{ messageId: string; machineKey: string; chatId: string; laneId: string | null }> };
     expect(listed.messages.map((message) => [message.messageId, message.machineKey, message.chatId, message.laneId]).sort()).toEqual([["m1", "key-gone", "c1", LANE], ["m2", "key-gone", "c1", LANE]]);
     // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.

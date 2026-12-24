@@ -86,6 +86,8 @@ const CONTROLS_FEATURE = "chat_controls";
 const REMOTE_WAKE_FEATURE = "remote_wake";
 /** It restores a chat it doesn't have into its lane there before the send (`laneTargetOf`). */
 const CHAT_RESTORE_FEATURE = "chat_restore";
+/** How long after a launch's last change its checkout stage stands in for the lane index, which comes up to 30 s later. */
+const LANE_INDEX_LAG_MS = 2 * 60_000;
 const REMOTE_WAKE_MAX_BYTES = 32_000;
 const REMOTE_WAKE_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't accept queued child wakes yet.";
 const CONTROLS_NOT_CARRIED_MESSAGE = "DAEX Cloud can't carry the access level you picked with a queued message.";
@@ -651,13 +653,14 @@ async function queueComputerOf(
  * second computer for the lane would split its work. The message goes there,
  * and that computer restores the chat first. Only one that says it can
  * (`chat_restore`) and that has the lane: its own lane index names it, or its
- * launch reported the checkout done (the index comes up to 30 s later).
- * Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
+ * launch reported the checkout done moments ago (`LANE_INDEX_LAG_MS`). Later
+ * only the index counts: a lane deleted there leaves it, but never the
+ * computer's row or its launch's stages. Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
  * Never while a launch continues this chat (it takes the message), never a
  * CLI, and never a scout's computer, which has one chat. The answer is the
  * address to route by: that computer's, so a move of it holds the message too.
  */
-async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget): Promise<QueueTarget | null> {
+async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, now: number): Promise<QueueTarget | null> {
   if (!chat.lane_id || chat.kind !== "chat" || chat.bare) return null;
   const found = await env.DB.prepare(`
     select c.* from cloud_computers c
@@ -667,12 +670,12 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget): P
         exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
         or exists (
           select 1 from cloud_launches l, json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end) s
-          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id
+          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id and l.updated_at > ?
             and json_extract(s.value, '$.id') = 'checkout' and json_extract(s.value, '$.status') in ('done', 'warning')
         )
       )
     order by c.created_at desc
-  `).bind(userId, chat.lane_id).all<ComputerRow>();
+  `).bind(userId, chat.lane_id, now - LANE_INDEX_LAG_MS).all<ComputerRow>();
   const holder = (found.results ?? []).find((computer) => namesFeature(computer.ade_features, CHAT_RESTORE_FEATURE));
   if (!holder || await activeContinueLaunch(env, userId, chat.lane_id, chat.chat_id)) return null;
   if (await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) return null;
@@ -960,9 +963,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   ]);
   if (!keys) return unavailable();
 
-  // The same id again is the same message: its answer, with no second wake.
+  // The same id again is the same message: its answer, with no second wake. Its row names the computer it went to,
+  // which can be the one that has the lane (`laneTargetOf`).
   if (repeat) {
-    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, chat);
+    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, { ...chat, instance_id: repeat.instance_id ?? chat.instance_id });
     const wake: CloudWakeOutcome = repeat.via_launch
       ? { state: "launching", launchId: repeat.launch_id }
       : routed?.held
@@ -1003,7 +1007,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
   const own = botTarget ?? await queueComputerOf(env, userId, chat);
   // Its own is gone: the live computer that has its lane, before a new one is made.
-  const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat);
+  const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat, now);
   const { computer, held, landsOn } = onLane ? await queueComputerOf(env, userId, onLane) : own;
   if (held && !computer) return fail("computer_busy", "This chat's computer is moving to a new one. Send the message again in a minute.", 409);
   // Required controls, for a computer whose last boot report said it can't apply them: the app wakes it and sends
