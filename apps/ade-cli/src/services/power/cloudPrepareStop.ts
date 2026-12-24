@@ -77,8 +77,12 @@ export async function prepareCloudComputerToStop(args: {
     // Frozen means no work could start after the save: not when the freeze ran out (or was lifted) before the save ended.
     const result = prepared.frozen && !cloudFreezeHolds(args.forDelete ? "delete" : "sleep") ? { ...prepared, frozen: false } : prepared;
     if ((args.forDelete || forSleep) && !result.frozen) lift();
-    // Counted from the answer, so a prepare that ran long still covers the sleep that follows.
-    else if (forSleep) freezeCloudComputerForSleep();
+    // Counted from the answer, so a prepare that ran long still covers the sleep that follows, and one that was
+    // quick doesn't leave its unused time on the freeze: a computer woken again within seconds refuses messages for it.
+    else if (forSleep) {
+      liftCloudSleepFreeze();
+      freezeCloudComputerForSleep();
+    }
     args.logger?.info("cloud.prepare_stop", result);
     return result;
   } catch (error) {

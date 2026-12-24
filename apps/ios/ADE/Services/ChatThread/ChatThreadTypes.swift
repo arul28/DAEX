@@ -123,6 +123,10 @@ struct ChatThreadSnapshotInput: @unchecked Sendable {
   var events: [ChatThreadLiveEvent]
   /// Approval requests re-admitted from before the window (`pinnedEvents`).
   var pinnedEvents: [ChatThreadLiveEvent] = []
+  /// True when the wire payload explicitly carried `pinnedEvents` (including
+  /// empty `[]`), so a `resumed: true` ack authoritatively replaces stale
+  /// in-memory pinned cards (e.g. cards answered while offline).
+  var pinnedEventsAuthoritative: Bool = false
   var resumed: Bool = false
   /// `"sequence"` when the host served a durable `sinceSequence` resume.
   var resumeKind: String? = nil
@@ -1058,6 +1062,7 @@ func chatThreadDecodeSnapshotFrame(
     sessionId: wire.sessionId,
     events: events,
     pinnedEvents: pinned,
+    pinnedEventsAuthoritative: wire.pinnedEvents != nil,
     resumed: wire.resumed == true,
     resumeKind: wire.resumeKind,
     gap: wire.gap == true,

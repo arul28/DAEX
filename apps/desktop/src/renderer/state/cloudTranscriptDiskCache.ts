@@ -1,4 +1,5 @@
 import type { AgentChatEventEnvelope, AgentChatSessionSummary } from "../../shared/types/chat";
+import { unresolvedApprovalRequestEnvelopes } from "../../shared/chatPendingInputRetention";
 import {
   hasClippedLeadingAssistantMessage,
   messageAlignedSnapshotStart,
@@ -467,12 +468,51 @@ function fitEventsToCaps(
   let sliced = start > 0 ? rawEvents.slice(start) : rawEvents.slice();
   let trimmed = headTrimmed || sliced.length < rawEvents.length;
   sliced = sanitizeEventsForDisk(sliced);
+  // Compute unresolved cards from `rawEvents` upfront so when byte-trimming
+  // drops older rows we reserve their budget BEFORE reply-boundary alignment
+  // (preventing a later prepend from slicing into an already-aligned reply).
+  const unresolvedFromRaw = unresolvedApprovalRequestEnvelopes(rawEvents);
+  const missingUnresolvedFor = (windowEvents: readonly AgentChatEventEnvelope[]): AgentChatEventEnvelope[] => {
+    if (!unresolvedFromRaw.length) return [];
+    const presentItemIds = new Set<string>();
+    for (const envelope of windowEvents) {
+      if (envelope.event.type === "approval_request" || envelope.event.type === "structured_question") {
+        const itemId = typeof envelope.event.itemId === "string" ? envelope.event.itemId.trim() : "";
+        if (itemId.length) presentItemIds.add(itemId);
+      }
+    }
+    return sanitizeEventsForDisk(unresolvedFromRaw.filter((envelope) => {
+      if (envelope.event.type !== "approval_request" && envelope.event.type !== "structured_question") return false;
+      const itemId = typeof envelope.event.itemId === "string" ? envelope.event.itemId.trim() : "";
+      return itemId.length > 0 && !presentItemIds.has(itemId);
+    }));
+  };
+  const computeReservedCards = (
+    windowEvents: readonly AgentChatEventEnvelope[],
+  ): { cards: AgentChatEventEnvelope[]; bytes: number } => {
+    const cards = missingUnresolvedFor(windowEvents);
+    const cardBytes = cards.length > 0 ? estimateSanitizedEventsBytes(cards) : 0;
+    if (cardBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
+      return { cards: [], bytes: 0 };
+    }
+    return { cards, bytes: cardBytes };
+  };
+  let { cards: reservedCards, bytes: reservedBytes } = sliced.length < rawEvents.length
+    ? computeReservedCards(sliced)
+    : { cards: [], bytes: 0 };
   let bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   // If a single session exceeds the per-session byte ceiling (e.g. giant tool
   // output in an older event), keep the newest message-aligned tail that fits
-  // so we still paint recent messages instantly without chopping a reply.
-  if (sliced.length > 1 && bytes > limits.maxBytesPerSession) {
-    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - MODEL_METADATA_OVERHEAD_BYTES);
+  // (reserving space for any unresolved cards outside the tail).
+  if (sliced.length > 1 && bytes + reservedBytes > limits.maxBytesPerSession) {
+    // Re-check against the post-trim candidate budget: any card dropped by the
+    // byte cut itself will also be pinned ahead of the window.
+    const allUnresolvedSanitized = unresolvedFromRaw.length > 0 ? sanitizeEventsForDisk(unresolvedFromRaw) : [];
+    const maxCardReserve = allUnresolvedSanitized.length > 0 ? estimateSanitizedEventsBytes(allUnresolvedSanitized) : 0;
+    const effectiveReserve = maxCardReserve + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession
+      ? maxCardReserve
+      : 0;
+    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - MODEL_METADATA_OVERHEAD_BYTES - effectiveReserve);
     let keptBytes = 0;
     let byteStart = sliced.length;
     for (let index = sliced.length - 1; index >= 0; index -= 1) {
@@ -506,14 +546,28 @@ function fitEventsToCaps(
       trimmed = true;
       bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
     }
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
   }
-  while (sliced.length > 1 && bytes > limits.maxBytesPerSession) {
+  while (sliced.length > 1 && bytes + reservedBytes > limits.maxBytesPerSession) {
     sliced = sliced.slice(Math.max(1, Math.floor(sliced.length / 2)));
     trimmed = true;
+    ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
     bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   }
-  if (bytes > limits.maxBytesPerSession && sliced.length === 1) {
+  if (bytes + reservedBytes > limits.maxBytesPerSession && sliced.length === 1) {
+    if (reservedCards.length > 0 && reservedBytes + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession) {
+      return {
+        events: reservedCards,
+        historyCursor: null,
+        headTrimmed: true,
+        estimatedBytes: reservedBytes + MODEL_METADATA_OVERHEAD_BYTES,
+      };
+    }
     return { events: [], historyCursor: null, headTrimmed: true, estimatedBytes: 0 };
+  }
+  if (reservedCards.length > 0) {
+    sliced = [...reservedCards, ...sliced];
+    bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
   }
   // If we dropped events off the head of the caller's window, clear any `0`
   // ("head reached") cursor so scrolling up knows older history exists.

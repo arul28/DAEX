@@ -357,7 +357,9 @@ network drive behaves the same.
   under a marked folder then fail fast with `storage_read_failed`. A deadline
   that fires late (a busy brain) first gives the same listing up to three 1 s
   windows. The mark's `cause` (`drive`, or `computer` when the computer's own
-  disk was slow too) only picks a chat card's words.
+  disk was slow too) picks both the chat card's words and
+  `StorageNotAnsweringError`'s hint (heavy load instead of blaming drive
+  permissions).
 - `whenStorageAnswers` ends when the folder leaves the list, at a limit or on an
   abort. It returns null, at no cost, while nothing is marked.
 - What a chat does meanwhile is in

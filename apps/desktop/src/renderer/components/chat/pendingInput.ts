@@ -7,6 +7,10 @@ import type {
 import { isAskQuestionRequest } from "../../../shared/pendingInputAnswers";
 import { readRecord } from "./chatTranscriptRows";
 import { readPendingInputOption, readPendingInputRequest } from "../../../shared/pendingInputRequest";
+import {
+  pendingInputRequestSupersededByTurnStart,
+  turnStartOpenPendingInputItemIds,
+} from "../../../shared/chatPendingInputRetention";
 
 export type DerivedPendingInput = {
   sessionId: string;
@@ -148,6 +152,24 @@ export function derivePendingInputRequests(events: AgentChatEventEnvelope[]): De
 
   for (const envelope of events) {
     const event = envelope.event;
+
+    if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+      // A later non-silent turn moving on from an older turn's receiptless
+      // blocking card is evidence that card is over (older builds dropped a
+      // restart-preserved wait without writing `pending_input_resolved`).
+      // Uses the shared rule so non-blocking, subagent/mirrored, Apple plan,
+      // purchase, and host-stamped `openPendingInputItemIds` cards are never
+      // swept. Only a sweep — `resolvePendingInputs` still rescues any card
+      // the host's `pendingInputItemId` actively claims.
+      const openItemIds = turnStartOpenPendingInputItemIds(event);
+      for (const [itemId, entry] of pending) {
+        if (openItemIds?.has(itemId)) continue;
+        if (pendingInputRequestSupersededByTurnStart(entry.request, entry.request.turnId, event.turnId, openItemIds, itemId)) {
+          sweep(itemId);
+        }
+      }
+      continue;
+    }
 
     if (event.type === "done") {
       if (event.status !== "completed") {

@@ -32,6 +32,7 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { isCodesignDetritusError } from "../ios/appleTestRun";
+import { sharedXcodeBuildGate } from "../ios/xcodeBuildGate";
 import type { Logger } from "../logging/logger";
 import { isPathInside } from "../shared/pathCompare";
 import {
@@ -78,6 +79,7 @@ export type AppleReleaseRunCommand = (
     stallTimeoutMs?: number;
     logPath?: string;
     signal?: AbortSignal;
+    onTeardownPending?: (done: Promise<void>) => void;
   },
 ) => Promise<{ stdout: string; stderr: string }>;
 
@@ -1597,17 +1599,34 @@ async function runAppleLocalReleaseSerialized(
 
       // 1. Archive
       const archiveLogPath = path.join(logDir, `release-${runId}-archive.log`);
+      let releaseArchiveGate: (() => void) | null = null;
+      const archiveTeardowns: Promise<void>[] = [];
       try {
+        releaseArchiveGate = await sharedXcodeBuildGate.acquire({
+          kind: "build",
+          label: `release archive ${scheme}`,
+          signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_archive", runId, behind: active.label }),
+        });
         await deps.run("xcodebuild", buildArchiveArgs(archivePath, p8Path), {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
           logPath: archiveLogPath,
           signal: runSignal,
+          onTeardownPending: (done) => {
+            archiveTeardowns.push(done);
+          },
         });
       } catch (error) {
         assertNotAborted(runSignal);
         throw await releaseStageFailure(error, "archive", archiveLogPath, deps.logger);
+      } finally {
+        if (releaseArchiveGate) {
+          const release = releaseArchiveGate;
+          if (archiveTeardowns.length > 0) void Promise.all(archiveTeardowns).finally(release);
+          else release();
+        }
       }
 
       assertNotAborted(runSignal);
@@ -1631,17 +1650,34 @@ async function runAppleLocalReleaseSerialized(
         "-allowProvisioningUpdates",
       ];
       const exportLogPath = path.join(logDir, `release-${runId}-export.log`);
+      let releaseExportGate: (() => void) | null = null;
+      const exportTeardowns: Promise<void>[] = [];
       try {
+        releaseExportGate = await sharedXcodeBuildGate.acquire({
+          kind: "build",
+          label: `release export ${scheme}`,
+          signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_export", runId, behind: active.label }),
+        });
         await deps.run("xcodebuild", exportArgs, {
           cwd: appDir,
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
           logPath: exportLogPath,
           signal: runSignal,
+          onTeardownPending: (done) => {
+            exportTeardowns.push(done);
+          },
         });
       } catch (error) {
         assertNotAborted(runSignal);
         throw await releaseStageFailure(error, "export", exportLogPath, deps.logger);
+      } finally {
+        if (releaseExportGate) {
+          const release = releaseExportGate;
+          if (exportTeardowns.length > 0) void Promise.all(exportTeardowns).finally(release);
+          else release();
+        }
       }
 
       if (exportOnly && exportOutputDir) {

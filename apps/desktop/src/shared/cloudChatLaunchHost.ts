@@ -178,6 +178,8 @@ type HeldLaunch = {
   brainReadAt: number;
   sizeReadAt: number;
   goneSince: number | null;
+  /** This app began this attempt, so its times are this app's. Else they are the server's. */
+  ownClock: boolean;
   serverMessages: CloudLaunchMessage[];
   waiting: WaitingMessage[];
   delivering: boolean;
@@ -293,7 +295,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const { snapshot } = record;
     if (held.get(snapshot.launchId) !== record) return;
     snapshot.sequence += 1;
-    snapshot.updatedAt = nowIso();
+    // The list shows this time: for one this app only found, when it ended.
+    snapshot.updatedAt = (!record.ownClock && snapshot.endedAt) || nowIso();
     snapshot.queuedMessages = [...record.brainQueued, ...stillHere(record)];
     emit({ type: "launch-updated", launch: served(record) }, record);
     const finished = isChatLaunchTerminal(snapshot.phase) && !snapshot.queuedMessages.length && snapshot.cloud.computerLeft !== true;
@@ -342,6 +345,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       brainReadAt: 0,
       sizeReadAt: 0,
       goneSince: null,
+      ownClock: from.launch !== null,
       serverMessages: [],
       waiting: [],
       delivering: false,
@@ -364,14 +368,17 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     record.chatReadyAt = null;
   };
 
-  const fail = (record: HeldLaunch, error: unknown): void => {
+  /** A launch this app only found can have failed long before this app read it. */
+  const failedAt = (record: HeldLaunch, server: CloudLaunchRecord): string => (record.ownClock ? nowIso() : new Date(server.updatedAt).toISOString());
+
+  const fail = (record: HeldLaunch, error: unknown, endedAt = nowIso()): void => {
     const { snapshot } = record;
     const sentence = messageOf(error);
     const stage = failingChatLaunchStage(snapshot);
     if (stage) setChatLaunchStage(snapshot, stage, "failed", nowIso(), { error: sentence });
     snapshot.phase = "failed";
     snapshot.error = sentence;
-    snapshot.endedAt = nowIso();
+    snapshot.endedAt = endedAt;
     if (error instanceof LaunchFailure) {
       if (error.refusal) snapshot.cloud.refusal = error.refusal;
       if (error.fix) snapshot.cloud.fix = error.fix;
@@ -611,14 +618,14 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       if (!state.instanceId || !cloudLaunchAgentBegan(server)) {
         // Its lane is there: the card offers to start without the setup, and only that press reaches the computer (`startNow`).
         snapshot.laneCreated = cloudLaunchSetupFailed(server);
-        fail(record, failure);
+        fail(record, failure, failedAt(record, server));
         return true;
       }
       // Its agent began: the computer's own launch is the one to hold, so Retry reaches the computer.
       const { attempt } = record;
       if (changed) publish(record);
       void bind(record).then(() => {
-        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure);
+        if (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) fail(record, failure, failedAt(record, server));
       });
       return true;
     }
@@ -827,7 +834,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (server && server.instanceId !== record.snapshot.cloud.instanceId) {
       // A Retry on another device replaced the computer, or has no new one.
       record.elsewhere = true;
-      beginAgain(record);
+      beginAgain(record, server);
       take(record, server);
       return true;
     }
@@ -845,7 +852,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (!server) return false;
     record.server = server;
     if (server.state === "cancelled") close(record, { endNote: server.endNote, kept: Boolean(server.keptComputerId) });
-    else if (server.state === "failed") fail(record, new LaunchFailure(cloudLaunchFailureSentence(server)));
+    else if (server.state === "failed") fail(record, new LaunchFailure(cloudLaunchFailureSentence(server)), failedAt(record, server));
     else if (server.state === "done" || server.sessionId) complete(record);
     else return false;
     return true;
@@ -1076,7 +1083,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       complete(known);
       return;
     }
-    beginAgain(known);
+    beginAgain(known, server);
     take(known, server);
   };
 
@@ -1120,7 +1127,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     return held.get(launchId) ?? null;
   };
 
-  const beginAgain = (record: HeldLaunch): void => {
+  /** `server`: a Retry on another device, with the times of the server. Without it, the Retry of this app. */
+  const beginAgain = (record: HeldLaunch, server?: CloudLaunchRecord): void => {
     const { snapshot } = record;
     record.attempt = {};
     record.clonedAt = null;
@@ -1129,7 +1137,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     snapshot.phase = "running";
     snapshot.laneCreated = false;
     snapshot.error = null;
-    snapshot.startedAt = nowIso();
+    record.ownClock = !server;
+    // The server keeps no start of a Retry: its last change is the nearest time while it goes on.
+    snapshot.startedAt = server ? new Date(server.state === "failed" ? server.createdAt : server.updatedAt).toISOString() : nowIso();
     snapshot.endedAt = null;
     delete snapshot.cloud.refusal;
     delete snapshot.cloud.fix;

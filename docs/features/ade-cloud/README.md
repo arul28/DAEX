@@ -3154,7 +3154,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
   own `typecheck` / `lint` / `lint:ci` scripts launch via
   `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
-  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM.
+  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM
+  and CPU load (default cap 4, overridable via `ADE_LINT_WORKERS`) and uses an
+  atomic local content-hashed cache under `.ade/cache/desktop-lint-ratchet.json`
+  outside CI (`--no-cache` disables it).
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
   make room (caches and build output a build makes again; a shell on the lane
   still works). The agent's prompt names the drive, `df -h ~/drive` and what is

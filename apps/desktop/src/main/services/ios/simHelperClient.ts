@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathKey } from "../shared/pathCompare";
 import { signalProcessGroup, isRecord } from "../shared/utils";
 import {
   formatNativeHelperSearch,
@@ -748,5 +749,107 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     refusedProtocol: () => incompatibleProtocol,
     exists: () => fileIsUsable(options.binaryPath),
     dispose,
+  };
+}
+
+export type SharedSimHelperClientLease = {
+  client: SimHelperClient;
+  /** Release this caller's claim; disposes the shared helper only when the last holder releases. */
+  release: () => void;
+  /** Current number of active leases sharing this helper instance (1 when unshared/isolated). */
+  holderCount: () => number;
+};
+
+type SharedSimHelperEntry = {
+  key: string;
+  client: SimHelperClient;
+  refCount: number;
+};
+
+const sharedSimHelperClients = new Map<string, SharedSimHelperEntry>();
+let sharedSimHelperFactory: (options: SimHelperClientOptions) => SimHelperClient = createSimHelperClient;
+
+export function sharedSimHelperPoolKey(options: Pick<SimHelperClientOptions, "binaryPath" | "platform">): string {
+  const platform = options.platform ?? process.platform;
+  const raw = options.binaryPath.trim();
+  const normalized = raw ? pathKey(path.resolve(raw), platform) : "";
+  return `${platform}:${normalized}`;
+}
+
+/**
+ * Acquire a refcounted process-wide `SimHelperClient` keyed by normalized
+ * `binaryPath` (and platform). ONE `ade-sim-helper` process drives every
+ * simulator on this Mac across all open projects; callers attach their own
+ * `onEvent` listeners, unsubscribe them on dispose, and call `release()`
+ * (calling `lease.client.dispose()` also delegates to `release()` so no single
+ * caller can poison the shared pool for other holders).
+ *
+ * When `options.spawnHelper` is injected (tests), returns an isolated unpooled
+ * lease so tests remain completely independent.
+ */
+export function acquireSharedSimHelperClient(options: SimHelperClientOptions): SharedSimHelperClientLease {
+  if (options.spawnHelper) {
+    const isolated = createSimHelperClient(options);
+    let released = false;
+    return {
+      client: isolated,
+      release: () => {
+        released = true;
+        isolated.dispose();
+      },
+      holderCount: () => (released ? 0 : 1),
+    };
+  }
+  const key = sharedSimHelperPoolKey(options);
+  let entry = sharedSimHelperClients.get(key);
+  if (entry) {
+    entry.refCount += 1;
+  } else {
+    entry = {
+      key,
+      client: sharedSimHelperFactory(options),
+      refCount: 1,
+    };
+    sharedSimHelperClients.set(key, entry);
+  }
+  const acquired = entry;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    if (sharedSimHelperClients.get(acquired.key) !== acquired) return;
+    acquired.refCount -= 1;
+    if (acquired.refCount <= 0) {
+      sharedSimHelperClients.delete(acquired.key);
+      acquired.client.dispose();
+    }
+  };
+  return {
+    client: {
+      ...acquired.client,
+      dispose: release,
+    },
+    release,
+    holderCount: () => (released || sharedSimHelperClients.get(acquired.key) !== acquired ? 0 : acquired.refCount),
+  };
+}
+
+/** Dispose and clear every pooled `SimHelperClient` (tests only). */
+export function __testResetSharedSimHelperClients(): void {
+  for (const entry of sharedSimHelperClients.values()) {
+    entry.client.dispose();
+  }
+  sharedSimHelperClients.clear();
+}
+
+/** Swap the factory used by `acquireSharedSimHelperClient` (tests only). */
+export function __testSetSharedSimHelperFactory(
+  factory: (options: SimHelperClientOptions) => SimHelperClient,
+): () => void {
+  const previous = sharedSimHelperFactory;
+  sharedSimHelperFactory = factory;
+  return () => {
+    sharedSimHelperFactory = previous;
+    __testResetSharedSimHelperClients();
   };
 }

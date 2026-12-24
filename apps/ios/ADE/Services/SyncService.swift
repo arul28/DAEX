@@ -28980,6 +28980,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         // chats load on demand (`loadOlderRosterChats`). Older hosts keep
         // sending every chat.
         "rosterChatPagesV1",
+        // Pre-window `pinnedEvents` live outside `sequenced`/`ChatLogStore`, so
+        // the host may send authoritative `pinnedEvents` on `chatLogV2` sequence
+        // resumes without creating a sequence hole on older builds.
+        "chatLogV2PinnedEventsV1",
         // The command list grouped by scope and policy (about a quarter of
         // the bytes). Older hosts send the flat list.
         "commandRoutingGroupsV1",
@@ -37894,6 +37898,7 @@ extension SyncService {
       "rosterChatDeltaV1",
       "rosterPrioritySnapshotV1",
       "rosterChatPagesV1",
+      "chatLogV2PinnedEventsV1",
       // A chat this machine cannot serve answers with its reason
       // (`MachineConnection.handleChatSnapshot`), not silence.
       "chatSubscribeUnavailableV1",

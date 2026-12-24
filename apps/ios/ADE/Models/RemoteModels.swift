@@ -5053,6 +5053,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   var userMessageAdeReasonLabel: String?
   /// True on a `status` event for a silent background wake (e.g. reaction) before visible work starts.
   var statusSilentTurn: Bool?
+  /// Pending-input `itemId`s still live on the host when a `status: started` turn began.
+  var statusOpenPendingInputItemIds: [String]?
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet: Bool = false
   /// The name of the other person who wrote a `user_message` on a shared lane
@@ -5203,6 +5205,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var steerId: String?
     var turnId: String?
     var silentTurn: Bool?
+    var openPendingInputItemIds: [String]?
     var quiet: Bool?
 
     private struct MessageAuthor: Decodable {
@@ -5275,6 +5278,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case steerId
       case turnId
       case silentTurn
+      case openPendingInputItemIds
       case quiet
     }
 
@@ -5306,6 +5310,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
       steerId = (try? container.decodeIfPresent(String.self, forKey: .steerId)).flatMap { $0 }
       silentTurn = try? container.decodeIfPresent(Bool.self, forKey: .silentTurn)
+      if let rawOpenIds = (try? container.decodeIfPresent([String].self, forKey: .openPendingInputItemIds)) ?? nil {
+        let trimmed = rawOpenIds.compactMap { nonEmptyTrimmed($0) }
+        openPendingInputItemIds = trimmed.isEmpty ? nil : trimmed
+      }
       quiet = try? container.decodeIfPresent(Bool.self, forKey: .quiet)
       turnId = (try? container.decodeIfPresent(String.self, forKey: .turnId)).flatMap { $0 }
       if let metadata = try? container.nestedContainer(keyedBy: MetadataKey.self, forKey: .metadata) {
@@ -5425,6 +5433,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageAdeReason = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationReason : nil
     userMessageAdeReasonLabel = rawEvent?.type == "user_message" ? rawEvent?.metadataHostContinuationLabel : nil
     statusSilentTurn = rawEvent?.type == "status" ? rawEvent?.silentTurn : nil
+    statusOpenPendingInputItemIds = rawEvent?.type == "status" ? rawEvent?.openPendingInputItemIds : nil
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil

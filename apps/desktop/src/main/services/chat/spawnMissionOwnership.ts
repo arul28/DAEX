@@ -127,6 +127,8 @@ export const HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS = [
   // person's message; a caller asserting one would mislabel its own words.
   "ctoMidTask",
   "ctoResend",
+  // The host's mark on a wake that leaves a question open (`messageSession`).
+  "leavesQuestionsOpen",
   // A scout's answer in the chat that asked it: stamped in-process when the
   // relay delivers it (`botAskRelay`). A caller asserting one would draw its
   // own words with a scout's name and look, as that scout's reply.
@@ -158,55 +160,7 @@ export const stripHostAuthoredMessageProvenance = (metadata: Record<string, unkn
   }
 };
 
-/**
- * Metadata that marks a message as one the HOST wrote on the agent's behalf,
- * rather than one a person sent.
- *
- * Only a person engaging with a chat may clear its lifecycle markers (the
- * settle / attention / turn-failure columns). A host-authored delivery must
- * not: a subagent reporting in (`spawnCompletion`), a continuation or repair
- * prompt ADE composed itself (`hostContinuation`), or a durable scheduler
- * firing (`scheduledWake`) would otherwise wipe a real "Needs you" the user
- * has not seen — the child's report masks the parent's raised hand, and the
- * row goes quiet with a question still open. A message another bound agent
- * sent (`agentRelay`: a grandchild reporting in, a sibling) is the same case:
- * an agent wrote it, so it is not the user answering.
- */
-const HOST_AUTHORED_NON_USER_ACTIVITY_KEYS = [
-  "scheduledWake",
-  "spawnCompletion",
-  "hostContinuation",
-  "agentRelay",
-  // PR Watch telling the agent about its PR: the watch wrote it, not the user.
-  "prWatchWake",
-  // An automation run's prompt.
-  "automationRun",
-  // A terminal watch relaying new output: the watch wrote it, not the user.
-  "terminalWatchWake",
-] as const;
-
-/**
- * Whether delivering this message counts as the user engaging with the chat,
- * and so may clear the attention/settle markers.
- *
- * A board move is host-authored in provenance (ADE writes the text, and
- * `stripHostAuthoredMessageProvenance` refuses the marker from a caller) but
- * it is a human ACT: the user dragged the card. So it clears — except a move
- * INTO Needs you, whose entire point is the attention write it would
- * otherwise erase in the same breath.
- */
-export const messageClearsAttentionMarkers = (
-  metadata: AgentChatEventMetadata | null | undefined,
-): boolean => {
-  if (!metadata) return true;
-  // A board move into Needs you is the user parking the chat for their input,
-  // so it must not count as agent activity. Every other target does.
-  if (metadata.boardMove) return metadata.boardMove.to !== "needs_you";
-  // A scout's or a chat's ask (or a scout's answer) is another agent's words:
-  // it must not lower the hand a scout raised to the person.
-  if (metadata.sentBy?.kind === "bot" || metadata.sentBy?.kind === "chat") return false;
-  return !HOST_AUTHORED_NON_USER_ACTIVITY_KEYS.some((key) => metadata[key]);
-};
+export { messageClearsAttentionMarkers } from "../../../shared/chatMessageAuthorship";
 
 /**
  * The child turn a `spawn_completion_delivery_failed` notice was written for,
