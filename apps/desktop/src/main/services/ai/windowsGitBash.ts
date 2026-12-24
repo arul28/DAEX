@@ -72,7 +72,8 @@ export function findWindowsGitBash(args?: {
   for (const { root, fromPath } of candidates) {
     const bash = win.join(root, "bin", "bash.exe");
     const key = bash.toLowerCase();
-    if (seen.has(key)) continue;
+    // A relative PATH entry would name a file in whatever folder the agent works in.
+    if (seen.has(key) || !win.isAbsolute(bash)) continue;
     seen.add(key);
     if (!exists(bash)) continue;
     // A PATH directory names a Git install only when Git is really there, so
