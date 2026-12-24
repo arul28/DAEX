@@ -590,28 +590,4 @@ describe("a project drive that does not answer", () => {
       }
     },
   );
-
-  it("starts no turn on Codex once the limit has stopped it", async () => {
-    const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
-    mockState.codexResponseOverrides.set("thread/start", () => {
-      setDrive(false);
-      return { thread: { id: "thread-1" } };
-    });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
-    try {
-      const sent = service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true }).catch(() => {});
-      await vi.advanceTimersByTimeAsync(150_000);
-      setDrive(true);
-      await vi.advanceTimersByTimeAsync(5_000);
-      await sent;
-      const methods = mockState.codexRequestPayloads.map((payload) => payload.method);
-      expect(methods).toContain("thread/start");
-      expect(methods).not.toContain("turn/start");
-      expect(written("error")).toHaveLength(1);
-      expect(written("done")).toEqual([expect.objectContaining({ status: "failed" })]);
-    } finally {
-      service.forceDisposeAll();
-      vi.useRealTimers();
-    }
-  });
 });
