@@ -44,7 +44,7 @@ describe("unresolvedApprovalRequestEnvelopes", () => {
     expect(unresolvedApprovalRequestEnvelopes(events)).toEqual([events[1]]);
   });
 
-  it("drops a blocking receiptless card superseded by a later non-silent turn start while sparing cards that outlive turns", () => {
+  it("drops a blocking receiptless card a marked turn start leaves out, and one the person moved past in an older version, while sparing cards that outlive turns", () => {
     const blockingOld = envelope(1, {
       type: "approval_request",
       itemId: "old-blocking",
@@ -132,18 +132,26 @@ describe("unresolvedApprovalRequestEnvelopes", () => {
       turnId: "claude-idle-1",
       openPendingInputItemIds: ["old-blocking"],
     });
-    const nextStart = envelope(9, { type: "status", turnStatus: "started", turnId: "turn-2" });
+    const oldVersionStart = envelope(9, { type: "status", turnStatus: "started", turnId: "turn-2" });
+    const nextStart = envelope(9, { type: "status", turnStatus: "started", turnId: "turn-2", openPendingInputItemIds: [] });
+    const wakeMessage = envelope(8, { type: "user_message", text: "Check now", metadata: { scheduledWake: { scheduleId: "s" } } });
+    const personMessage = envelope(8, { type: "user_message", text: "Never mind" });
 
     const allCards = [blockingOld, asyncCard, mirroredCard, backgroundSubagentCard, applePlanCard, purchaseCard];
     expect(unresolvedApprovalRequestEnvelopes([...allCards, silentStart])).toEqual(allCards);
     expect(unresolvedApprovalRequestEnvelopes([...allCards, liveStampedStart])).toEqual(allCards);
-    expect(unresolvedApprovalRequestEnvelopes([...allCards, nextStart])).toEqual([
-      asyncCard,
-      mirroredCard,
-      backgroundSubagentCard,
-      applePlanCard,
-      purchaseCard,
-    ]);
+    // An older version wrote no mark, also while a question was open: its start proves nothing.
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, wakeMessage, oldVersionStart])).toEqual(allCards);
+    const outliving = [asyncCard, mirroredCard, backgroundSubagentCard, applePlanCard, purchaseCard];
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, nextStart])).toEqual(outliving);
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, personMessage, oldVersionStart])).toEqual(outliving);
+    // A window joined to that scan holds the card and the start, not the message.
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, oldVersionStart])).toEqual(outliving);
+    // A message after the start closes nothing at it, however often the same rows are read.
+    const reopened = { ...blockingOld };
+    const spokeLater = [reopened, oldVersionStart, envelope(10, { type: "user_message", text: "Never mind" })];
+    expect(unresolvedApprovalRequestEnvelopes(spokeLater)).toEqual([reopened]);
+    expect(unresolvedApprovalRequestEnvelopes(spokeLater)).toEqual([reopened]);
   });
 });
 

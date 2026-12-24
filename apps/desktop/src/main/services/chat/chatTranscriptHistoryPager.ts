@@ -3,10 +3,7 @@ import {
   parseAgentChatTranscript,
   parseTranscriptLineEnvelope,
 } from "../../../shared/chatTranscript";
-import {
-  pendingInputSupersededByTurnStart,
-  turnStartOpenPendingInputItemIds,
-} from "../../../shared/chatPendingInputRetention";
+import { applyPendingInputEvent } from "../../../shared/chatPendingInputRetention";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   readHistoryFileRange,
@@ -960,6 +957,7 @@ const PENDING_INPUT_SCAN_NEEDLES = [
   Buffer.from('"auto_approval_review"'),
   Buffer.from('"turnStatus":"started"'),
   Buffer.from('"turnStatus": "started"'),
+  Buffer.from('"user_message"'),
 ] as const;
 
 function bufferContainsPendingInputNeedle(buf: Buffer): boolean {
@@ -989,8 +987,8 @@ export type TranscriptPendingInputScanResult = {
 
 /**
  * Stream-scan `[start, beforeOffset)` for parent-visible pending-input cards
- * that were neither resolved nor superseded by a later non-silent turn start
- * before `beforeOffset`.
+ * still open before `beforeOffset`, by the one shared rule
+ * (`applyPendingInputEvent`).
  *
  * Supports incremental extension via `seed` (`startOffset`, `envelopes`,
  * `complete`) so growing append-only transcripts only scan newly written bytes
@@ -1065,28 +1063,7 @@ export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
       },
     })) {
       if (envelope.sessionId !== args.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) continue;
-      const event = envelope.event;
-      if (event.type === "approval_request" || event.type === "structured_question") {
-        const itemId = typeof event.itemId === "string" ? event.itemId.trim() : "";
-        if (itemId.length) {
-          unresolved.delete(itemId);
-          unresolved.set(itemId, envelope);
-        }
-      } else if (event.type === "pending_input_resolved") {
-        const itemId = typeof event.itemId === "string" ? event.itemId.trim() : "";
-        if (itemId.length) unresolved.delete(itemId);
-      } else if (event.type === "auto_approval_review") {
-        const itemId = typeof event.targetItemId === "string" ? event.targetItemId.trim() : "";
-        if (itemId.length) unresolved.delete(itemId);
-      } else if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
-        const openItemIds = turnStartOpenPendingInputItemIds(event);
-        for (const [itemId, card] of unresolved) {
-          if (openItemIds?.has(itemId)) continue;
-          if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) {
-            unresolved.delete(itemId);
-          }
-        }
-      }
+      applyPendingInputEvent(unresolved, envelope);
     }
   };
 

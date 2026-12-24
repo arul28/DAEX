@@ -37,6 +37,7 @@ import {
   chatSubscribeUnavailableSnapshot,
   compactChatEventEnvelopeForMobileSync,
   compactChatEventEnvelopeForSync,
+  peerKeepsPinnedEventsApart,
   prepareChatSnapshotEventsForPeer,
   readStoredToolResultResponse,
 } from "./syncChatWire";
@@ -328,6 +329,7 @@ export function createBrainChatSubscriptions(args: {
         sessionId,
         maxBytes: clampChatSnapshotMaxBytes(payload.maxBytes),
         chatLogV2: chatLogV2Requested,
+        omitOlderPinnedEvents: !peerKeepsPinnedEventsApart(peer.metadata?.capabilities),
         knownSize: hydrationStartOffset,
         logger: args.logger,
         logPrefix: "sync_brain",

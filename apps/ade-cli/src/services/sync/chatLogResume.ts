@@ -212,6 +212,11 @@ export async function readTurnAlignedTranscriptTail(args: {
   transcriptPath: string;
   sessionId: string;
   maxBytes: number;
+  /**
+   * Pin nothing (`peerKeepsPinnedEventsApart`): an open card in the bytes read
+   * here moves the window's start back to it, so no row between is missing.
+   */
+  omitOlderPinnedEvents?: boolean;
   signal?: AbortSignal;
 }): Promise<TurnAlignedTranscriptTail> {
   const maxBytes = Math.max(1_024, Math.floor(args.maxBytes));
@@ -247,16 +252,20 @@ export async function readTurnAlignedTranscriptTail(args: {
   // A newest row larger than the budget starts before the cut. Keep it: an
   // empty window blanks a chat that has history.
   if (naturalStart === events.length && naturalStart > 0) naturalStart -= 1;
-  const start = turnAlignedSnapshotStart(
+  const alignedStart = turnAlignedSnapshotStart(
     events,
     naturalStart,
     maxBytes,
     (index) => (offsets[index + 1] ?? size) - offsets[index]!,
   );
+  const openInTail = alignedStart > 0 ? unresolvedApprovalRequestEnvelopes(events) : [];
+  const start = args.omitOlderPinnedEvents && openInTail.length > 0
+    ? Math.min(alignedStart, events.indexOf(openInTail[0]!))
+    : alignedStart;
   const windowEvents = events.slice(start);
   const tailStartOffset = offsets[start] ?? beforeOffset;
   const inWindow = new Set(windowEvents);
-  const preTailUnresolved = beforeOffset > 0
+  const preTailUnresolved = beforeOffset > 0 && !args.omitOlderPinnedEvents
     ? (await scanTranscriptPendingInputEnvelopesBeforeOffset({
       transcriptPath: args.transcriptPath,
       sessionId: args.sessionId,
@@ -265,9 +274,7 @@ export async function readTurnAlignedTranscriptTail(args: {
     })).envelopes
     : [];
   const survivingPreTail = resolvePreWindowUnresolvedApprovals(preTailUnresolved, events);
-  const inTailPinned = start > 0
-    ? unresolvedApprovalRequestEnvelopes(events).filter((envelope) => !inWindow.has(envelope))
-    : [];
+  const inTailPinned = openInTail.filter((envelope) => !inWindow.has(envelope));
   const pinnedEvents = [...survivingPreTail, ...inTailPinned];
   return {
     events: windowEvents,

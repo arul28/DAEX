@@ -3706,5 +3706,99 @@ describe("createAgentChatService", () => {
         status: "scheduled",
       });
     });
+
+    it("keeps a question an older version left open through the update and through wakes, until the person answers", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const itemId = "asked-before-update";
+      const request = {
+        requestId: itemId, itemId, source: "ade", kind: "structured_question", description: "Which route?", turnId: "turn-1",
+        questions: [{ id: "q1", header: "Route", question: "Which route?", allowsFreeform: true }],
+        allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+      };
+      // As v1.2.152 wrote it: a turn started by itself while the question was
+      // open, and its start does not say so.
+      const oldRows = [
+        { type: "approval_request", itemId, kind: "tool_call", requestKind: request.kind, description: request.description, turnId: "turn-1", detail: { request } },
+        { type: "done", status: "completed", turnId: "turn-1" },
+        { type: "status", turnStatus: "started", turnId: "idle-turn" },
+        { type: "done", status: "completed", turnId: "idle-turn" },
+      ];
+      const writeTranscript = (sessionId: string, rows: readonly unknown[]) => {
+        fs.writeFileSync(
+          path.join(transcriptDir, `${sessionId}.jsonl`),
+          `${rows.map((event, index) => JSON.stringify({ sessionId, timestamp: `2026-12-23T08:15:0${index}.000Z`, sequence: index + 1, event })).join("\n")}\n`,
+          "utf8",
+        );
+        writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), awaitingInput: true, eventSequence: rows.length });
+      };
+      writeTranscript(session.id, oldRows);
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+      const stillOpen = { awaitingInput: true, pendingInputItemId: itemId };
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject(stillOpen);
+
+      // A timer and a watched event wait for the answer; another agent is told to.
+      const wakes = [
+        { kind: "wake" as const, metadata: { scheduledWake: { scheduleId: "timer-1" } } as never },
+        { kind: "wake" as const, metadata: { hostContinuation: { reason: "event_wait", eventWaitId: "wait-1" } } as never },
+        { kind: "auto" as const, metadata: { agentRelay: { fromSessionId: "another-chat" } } as never },
+      ];
+      for (const wake of wakes) {
+        await expect(restarted.messageSession({ sessionId: session.id, text: "Check the build", ...wake })).rejects.toThrow();
+      }
+      expect(afterEvents.some((entry) => entry.event.type === "user_message")).toBe(false);
+
+      // A message queued for later (`--after`) would be lost: it starts a turn, and that turn names the open question.
+      await restarted.messageSession({
+        sessionId: session.id,
+        text: "Go on once the other chat is done",
+        kind: "wake",
+      });
+      const started = await waitForEvent(afterEvents, (entry): entry is AgentChatEventEnvelope =>
+        entry.event.type === "status" && entry.event.turnStatus === "started");
+      expect(started.event).toMatchObject({ openPendingInputItemIds: [itemId] });
+      expect(afterEvents.some((entry) => entry.event.type === "pending_input_resolved")).toBe(false);
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject(stillOpen);
+
+      await restarted.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { q1: "Route A" } });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId, resolution: "accepted" }),
+      }));
+      await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
+
+      restarted.forceDisposeAll();
+
+      // Allowing a tool from before the update goes on the same way.
+      const allowed = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const approval = { requestId: "tool-1", itemId: "tool-1", source: "codex", kind: "approval", description: "Run ls", turnId: "turn-1", questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false };
+      const approvalRows = [
+        { type: "approval_request", itemId: "tool-1", kind: "command", requestKind: "approval", description: "Run ls", turnId: "turn-1", detail: { request: approval } },
+        ...oldRows.slice(1),
+      ];
+      writeTranscript(allowed.id, approvalRows);
+      first.sessionService.end({ sessionId: allowed.id, status: "detached" });
+      const again = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+      await again.respondToInput({ sessionId: allowed.id, itemId: "tool-1", decision: "accept" });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: "tool-1", resolution: "accepted" }),
+      }));
+
+      again.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
   });
 });
