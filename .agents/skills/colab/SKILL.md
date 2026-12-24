@@ -137,11 +137,11 @@ When a `ControlMaster` socket (`$CTL`) is already open, route `rsync` and `ssh` 
 
 ```bash
 # 1. Sync current working tree (includes uncommitted edits, honors .gitignore AND !exceptions
-#    such as tracked lockfiles, and keeps local secrets off Colab). Uses active ControlMaster ($CTL):
+#    such as tracked lockfiles, rejects submodule/nested-repo dirs, and keeps local secrets off Colab):
 git ls-files -z --cached --others --exclude-standard \
-  | python3 -c 'import os,sys; [sys.stdout.buffer.write(p+b"\0") for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.lexists(p)]' \
-  | rsync -rlz --from0 --files-from=- \
-      --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' --exclude='.ade' \
+  | python3 -c 'import os,sys; [sys.stdout.buffer.write(p+b"\0") for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p))]' \
+  | rsync -lz --no-recursive --from0 --files-from=- \
+      --exclude='.git' --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' --exclude='.ade' \
       -e "ssh -S $CTL" ./ root@colab:/content/work/
 
 # 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits):
