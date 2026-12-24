@@ -83,6 +83,111 @@ describe("account settings store", () => {
     expect(resent).not.toContain(scout);
   });
 
+  // Data contract: two computers that change one repository's lane templates at the same time lose none of them.
+  describe("lane templates of two computers", () => {
+    const REPO = "repo:github.com/acme/app";
+    const KEY = "lanes.templates";
+    const template = (id: string, name = id) => ({ id, name });
+    let clock: number;
+    let row: AccountSettingRecord | null;
+    /** The relay's own rule (`staleWriteThreshold`): a row is replaced by its own device, or when no newer one is there. */
+    const accountRelay = (duringPut?: () => void): AccountSettingsRelay => ({
+      async getAccountSettings({ since } = {}) {
+        const settings = row && (!since || row.updatedAt > since) ? [structuredClone(row)] : [];
+        return { settings, cursor: row?.updatedAt ?? since ?? null, truncated: false };
+      },
+      async putAccountSettings([write], deviceId, options) {
+        duringPut?.();
+        clock += 1_000;
+        const stamp = new Date(clock).toISOString();
+        const limit = options?.relayTimes ? Math.min(clock, Date.parse(write!.writtenAt!)) + 5_000 : clock;
+        if (row && Date.parse(row.updatedAt) > limit && !(deviceId && row.writerDeviceId === deviceId)) {
+          return { updatedAt: null, results: [{ status: "stale", current: structuredClone(row) }] };
+        }
+        row = { scope: write!.scope, key: write!.key, value: structuredClone(write!.value), updatedAt: stamp, changedAt: write!.changedAt ?? null, writerDeviceId: deviceId };
+        return { updatedAt: stamp, results: [{ status: "written" }] };
+      },
+      deleteAccountSetting: async () => true,
+    });
+    const computer = (name: string, accountRelayHere = accountRelay()) => {
+      const store = makeStore({ adeDir: path.join(adeDir, name), getDeviceId: () => name, relay: accountRelayHere, now: () => clock });
+      const save = (...templates: unknown[]) => {
+        clock += 1_000;
+        store.set(REPO, KEY, templates);
+      };
+      return { sync: () => store.sync(), save, store, templates: () => store.get(REPO, KEY) };
+    };
+    beforeEach(() => {
+      clock = Date.parse("2026-09-16T00:00:00.000Z");
+      row = null;
+    });
+
+    it("joins what each changed while the other was offline, and brings no deleted template back", async () => {
+      const laptop = computer("laptop");
+      const desk = computer("desk");
+      laptop.save(template("a"), template("b"), template("c"), template("d"));
+      await laptop.sync();
+      await desk.sync();
+      clock += 3_600_000;
+
+      // Offline, for longer than the store's own stale check allows.
+      laptop.save(template("a"), template("c", "c laptop"), template("d", "d laptop"), template("laptop"));
+      clock += 3_600_000;
+      desk.save(template("a"), template("b", "b desk"), template("c", "c desk"), template("d"), template("desk"));
+      await desk.sync();
+      // A restart keeps what the laptop started from.
+      const restarted = computer("laptop");
+      await restarted.sync();
+      await desk.sync();
+
+      expect(restarted.templates()).toEqual([
+        template("a"), template("c", "c desk"), template("d", "d laptop"), template("desk"), template("laptop"),
+      ]);
+      expect(desk.templates()).toEqual(restarted.templates());
+      expect(row!.value).toEqual(restarted.templates());
+      // The next change here starts from the joined list.
+      restarted.save(template("a"));
+      await restarted.sync();
+      expect(row!.value).toEqual([template("a")]);
+    });
+
+    it("keeps both computers' templates when one is saved during the upload that joins them", async () => {
+      const desk = computer("desk");
+      desk.save(template("a"));
+      await desk.sync();
+      let saveDuringPut: (() => void) | null = null;
+      const laptop = computer("laptop", accountRelay(() => {
+        saveDuringPut?.();
+        saveDuringPut = null;
+      }));
+      await laptop.sync();
+      desk.save(template("a"), template("desk"));
+      await desk.sync();
+      laptop.save(template("a"), template("one"));
+      saveDuringPut = () => laptop.save(template("one"), template("two"));
+      await laptop.sync();
+      expect(laptop.templates()).toEqual([template("desk"), template("one"), template("two")]);
+      await laptop.sync();
+      await desk.sync();
+      expect(desk.templates()).toEqual(laptop.templates());
+    });
+
+    it("keeps a joined list that is over the cap on this computer, and nothing of the account is lost", async () => {
+      const laptop = computer("laptop");
+      const desk = computer("desk");
+      desk.save(template("desk", "x".repeat(9_000)));
+      await desk.sync();
+      laptop.save(template("laptop", "y".repeat(9_000)));
+      await laptop.sync();
+      expect((laptop.templates() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "laptop"]);
+      expect(laptop.store.lastOnAccount(REPO, KEY)).toEqual(row!.value);
+      // The project splits it: what fits goes up at once.
+      laptop.save(template("desk", "x".repeat(9_000)), template("small"));
+      await laptop.sync();
+      expect((row!.value as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "small"]);
+    });
+  });
+
   it("answers a read from the cache without touching the network", () => {
     const store = makeStore();
     store.set("all", "appearance.theme", "dark");

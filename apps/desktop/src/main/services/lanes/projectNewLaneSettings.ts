@@ -7,6 +7,12 @@ import type { LaneTemplate, ProjectConfigAccountNotice, ProjectConfigSnapshot } 
 import type { Logger } from "../logging/logger";
 import { previousProjectRoots } from "../projects/projectHome";
 import { pathKey } from "../shared/pathCompare";
+import {
+  accountSettingSize,
+  LANE_TEMPLATES_KEY,
+  MAX_ACCOUNT_SETTING_CHARS,
+  splitLaneTemplatesBySize,
+} from "./laneTemplateRow";
 import { createLaneTemplateSecrets } from "./laneTemplateSecrets";
 import {
   ACCOUNT_COPY_SCOPE,
@@ -14,7 +20,6 @@ import {
   createFileNewLaneAccountStore,
   createNewLaneSettingsStore,
   HERE_SCOPE,
-  LANE_TEMPLATES_KEY,
   legacyNewLaneSettingsFromConfig,
   NEW_LANE_DEFAULTS_KEY,
   newLaneChoiceRows,
@@ -28,6 +33,9 @@ import {
 
 /** Choices the account did not take, because another computer chose something else meanwhile. One row for each repository. */
 const KEPT_SCOPE = "kept";
+/** Templates the account has no room for. One row for each repository. `onAccount`: it holds an older version. */
+const LARGE_SCOPE = "large";
+type LargeTemplate = { template: LaneTemplate; onAccount: boolean };
 /** The account that the copy, the changes and the kept choices in the file are for. */
 const OWNER = "owner|account";
 
@@ -106,7 +114,65 @@ export function createProjectNewLaneSettings(args: {
     readOriginUrl: null,
     legacy: () => ({}),
   });
-  const account = accountStore ? createNewLaneSettingsStore({ ...shared, store: accountStore, readOriginUrl }) : null;
+
+  /** The large templates kept here beside `list`; one that another computer deleted from the account is gone. */
+  const largeBeside = (scope: string, list: unknown): LargeTemplate[] => {
+    try {
+      const rows = file.rows();
+      const user = signedInAccount();
+      if (!user || rows[OWNER] !== user) return [];
+      const inAccount = new Set((Array.isArray(list) ? list as LaneTemplate[] : []).map(({ id }) => id));
+      return ((rows[`${LARGE_SCOPE}|${scope}`] ?? []) as LargeTemplate[]).filter((large) => !large.onAccount || inAccount.has(large.template.id));
+    } catch {
+      return [];
+    }
+  };
+  const keepLarge = (scope: string, next: LargeTemplate[]): void => {
+    const row = `${LARGE_SCOPE}|${scope}`;
+    const { [row]: was, ...rest } = file.rows();
+    if (!isDeepStrictEqual(was ?? [], next)) file.replaceRows(next.length > 0 ? { ...rest, [row]: next } : rest);
+  };
+  /** The account's rows, with this computer's large templates in the list of templates. */
+  const accountRows: NewLaneAccountStore | null = accountStore ? {
+    ...accountStore,
+    get(scope, key) {
+      const value = accountStore.get(scope, key);
+      const large = key === LANE_TEMPLATES_KEY ? largeBeside(scope, value) : [];
+      if (large.length === 0) return value;
+      const list = Array.isArray(value) ? value as LaneTemplate[] : [];
+      return [
+        ...list.map((template) => large.find((kept) => kept.template.id === template.id)?.template ?? template),
+        ...large.filter((kept) => !kept.onAccount && !list.some(({ id }) => id === kept.template.id)).map((kept) => kept.template),
+      ];
+    },
+    set(scope, key, value) {
+      if (key !== LANE_TEMPLATES_KEY) return accountStore.set(scope, key, value);
+      const now = accountStore.get(scope, key);
+      const last = accountStore.lastOnAccount ? accountStore.lastOnAccount(scope, key) : now;
+      const split = splitLaneTemplatesBySize(value as LaneTemplate[], Array.isArray(last) ? last as LaneTemplate[] : []);
+      const large = split.here.map((template) => ({ template, onAccount: split.account.some(({ id }) => id === template.id) }));
+      const before = largeBeside(scope, now);
+      // In the file before the account's list leaves them out, and out of it after the account has them.
+      if (large.length > 0) keepLarge(scope, [...large, ...before.filter((kept) => !split.here.some(({ id }) => id === kept.template.id))]);
+      const saved = isDeepStrictEqual(split.account, now) || accountStore.set(scope, key, split.account) !== false;
+      if (large.length > 0 || before.length > 0) keepLarge(scope, saved ? large : before);
+      return saved;
+    },
+  } : null;
+  const account = accountRows ? createNewLaneSettingsStore({ ...shared, store: accountRows, readOriginUrl }) : null;
+  /** The address whose templates are in use. */
+  const templatesScope = (): string | undefined =>
+    repositoryKeysOf(readOriginUrl())?.read.find((scope) => accountRows?.get(scope, LANE_TEMPLATES_KEY) !== undefined);
+  /** Room can come or go: another computer's templates joined the list, or left it. */
+  const splitAgain = (): void => {
+    const scope = templatesScope();
+    if (!scope) return;
+    const list = accountStore!.get(scope, LANE_TEMPLATES_KEY);
+    if (accountSettingSize(list) <= MAX_ACCOUNT_SETTING_CHARS && largeBeside(scope, list).length === 0) return;
+    if (accountRows!.set(scope, LANE_TEMPLATES_KEY, accountRows!.get(scope, LANE_TEMPLATES_KEY)) === false) {
+      logger.warn("lanes.new_lane_settings.split_failed", { scope });
+    }
+  };
 
   const rowsWithout = (scope: string): Record<string, unknown> =>
     Object.fromEntries(Object.entries(file.rows()).filter(([row]) => !row.startsWith(`${scope}|`)));
@@ -174,7 +240,7 @@ export function createProjectNewLaneSettings(args: {
     const next: Record<string, unknown> = { [OWNER]: userId };
     for (const [row, value] of Object.entries(rows)) {
       if (row === OWNER) continue;
-      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, KEPT_SCOPE].some((scope) => row.startsWith(`${scope}|`));
+      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, KEPT_SCOPE, LARGE_SCOPE].some((scope) => row.startsWith(`${scope}|`));
       if (row.startsWith(`${userId}|`)) next[row.slice(userId.length + 1)] = value;
       // Without an owner, nobody was signed in yet: this account takes them.
       else next[own && typeof owner === "string" ? `${owner}|${row}` : row] = value;
@@ -328,6 +394,7 @@ export function createProjectNewLaneSettings(args: {
           bringToAccount(account, saidBy(older.found), saidBy({}), older.rows, older.found[NEW_LANE_DEFAULTS_KEY] !== undefined);
         }
         const adopted = account.adoptLegacySettings();
+        splitAgain();
         const kept = keptChoices();
         if (kept) {
           // Another computer chose the same since.
@@ -351,7 +418,16 @@ export function createProjectNewLaneSettings(args: {
      */
     notices(): ProjectConfigAccountNotice[] {
       inUse();
-      return keptChoices() ? [{ kind: "account_setting", key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : [];
+      const scope = templatesScope();
+      return [
+        ...(keptChoices() ? [{ kind: "account_setting" as const, key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : []),
+        ...(scope ? largeBeside(scope, accountStore!.get(scope, LANE_TEMPLATES_KEY)) : []).map(({ template }) => ({
+          kind: "kept_here" as const,
+          key: `${LANE_TEMPLATES_KEY}.${template.id}`,
+          label: `Lane template "${template.name}"`,
+          reason: "list_full" as const,
+        })),
+      ];
     },
     /** The person's answer to that notice; false when there is none. A refused save throws, and the notice stays. */
     resolveNotice(key: string, choice: "use_local" | "keep"): boolean {
