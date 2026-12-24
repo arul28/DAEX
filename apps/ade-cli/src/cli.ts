@@ -7,6 +7,7 @@ import "./lib/nodeWarnings";
 // $ADE_CLI_PATH): folds each DAEX_* variable into its ADE_* name
 // (shared/envAliases.ts). Import-free, so it cannot pull in node:sqlite.
 import "../../desktop/src/shared/envAliasesInit";
+import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 // Right after on purpose: hands this run to $ADE_CLI_PATH when a shell rc put an
 // older `ade` first on PATH, before the rest of the bundle loads.
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
@@ -962,12 +963,13 @@ import {
 import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/src/shared/types/recovery";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
-import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
+import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
+import { createSyncRemoteUse } from "./services/power/syncRemoteUse";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
@@ -19350,12 +19352,12 @@ async function runChatHereThenElsewhere(
     return await withShellScopeFor(there.options, () => runParsedCli(there));
   }
   // Asleep on ADE Cloud: a send goes to the computer that saved the chat, and
-  // the `--machine` call wakes it (a wake uses credits, like a send from the app).
+  // the `--machine` call wakes it (a wake uses credits, except on a Small, like a send from the app).
   // A read is not worth a wake: it gets the "asleep" sentence instead.
   if (!match && report.restingCloud?.length && isChatSendCommand(parsed.command)) {
     const resting = await restingCloudChatLocation(parsed.options, report);
     if (resting) {
-      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it, which uses credits)\n`);
+      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it${resting.free ? "" : ", which uses credits"})\n`);
       return await runOnMachine(routedToLocation(parsed, resting));
     }
   }
@@ -37062,33 +37064,13 @@ async function runServe(
   const noteRemoteInteraction = (): void => {
     lastRemoteInteractionAtMs = Date.now();
   };
-  /**
-   * A phone's command or terminal typing over the sync channel: the same rule
-   * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard. A live screen a person
-   * drives is told to the server too, which waits for it in a launch's sign-in
-   * wait: nothing else reports it. A chat or a terminal is in the activity report.
-   */
-  const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
-    if (use === "terminal_input") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      return;
-    }
-    if (!cloudKeepAwakeModule) return;
-    const dot = use.action.indexOf(".");
-    if (dot <= 0) return;
-    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
-    if (kind === "work") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
-      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
-    } else if (kind === "typing") {
-      noteRemoteInteraction();
-      if (cloudKeepAwake) cloudKeepAwake.noteTyping();
-    }
-  };
+  /** What phones and DAEX on the web do over the sync channel (`syncRemoteUse.ts`). */
+  const syncRemoteUse = createSyncRemoteUse({
+    keepAwake: cloudKeepAwake,
+    rest: cloudRest,
+    rules: cloudKeepAwakeModule,
+    noteInteraction: noteRemoteInteraction,
+  });
   // Work the busy list can't see (a first clone, a push). Held while it runs
   // and counted as use when it ends: the checks come once a minute, so work
   // that fits between two of them would otherwise leave no trace, and the
@@ -37889,7 +37871,8 @@ async function runServe(
         droppedDeviceListeners.add(listener);
         return () => droppedDeviceListeners.delete(listener);
       },
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // A lane share guest goes to its project's host (the router set below).
       routeLaneShareGuest: async (handoff) => (await sharedSyncListener?.routeLaneShareGuest(handoff)) ?? false,
       projectCatalogProvider: machineProjectCatalogProvider,
@@ -38293,12 +38276,9 @@ async function runServe(
       }),
       personalChatScope,
       // A save from the web or the phone is work, and keeps a cloud machine awake.
-      onRemoteFileWrite: () => {
-        noteRemoteInteraction();
-        void cloudKeepAwake?.noteUse();
-      },
+      onRemoteFileWrite: syncRemoteUse.onRemoteFileWrite,
       // The phone's commands and terminal typing count as a desktop's calls do.
-      onRemoteUse: noteSyncRemoteUse,
+      onRemoteUse: syncRemoteUse.onRemoteUse,
     },
   });
   simulatorReclaimScopes = () => scopeRegistry.listReady().map((scope) => ({
@@ -40090,7 +40070,7 @@ async function runServe(
             const runtimes = await bootedRuntimes();
             // `--chats-only` (an older server's Sleep) saves no lane backups: the sleep waits for this prepare.
             const saveForRest = chatsOnly ? null : cloudRest?.saveBeforeStop ?? null;
-            return await prepareCloudComputerToStop({
+            const prepared = prepareCloudComputerToStop({
               runtimes,
               timeoutMs,
               logger: headlessProjectLogger,
@@ -40100,6 +40080,8 @@ async function runServe(
               ...(forDelete && !keepTurns ? { forDelete: true } : {}),
               ...(forSleep && !keepTurns ? { forSleep: true } : {}),
             });
+            if (forSleep) await Promise.all([prepared, cloudKeepAwake.holdPings(timeoutMs + CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS)]);
+            return await prepared;
           }
         : null,
       unfreezeCloudComputer: cloudKeepAwake

@@ -203,8 +203,16 @@ import {
 } from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
 import { createStorageOwedWork, createStorageSendHold, presentStorageFailure, watchStorageDuring, type UnsentReason } from "./chatStorageWait";
+import { createStorageEventGate, MIN_HELD_LINE_BYTES, type StorageEventGate } from "./storageEventGate";
 import { createChatTurnEndTrace, type DispatchTrace, type TracedTurn } from "./chatTurnEndTrace";
-import { isStorageNotAnsweringFailure, StorageNotAnsweringError, unansweringRootOf } from "../state/unansweringRoots";
+import {
+  hasUnansweringRoots,
+  isStorageNotAnsweringFailure,
+  STORAGE_ANSWER_LIMIT_MS,
+  StorageNotAnsweringError,
+  unansweringRootOf,
+  whenStorageAnswers,
+} from "../state/unansweringRoots";
 import { createQuietTurnHandler, staleTurnError, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
   INTERRUPTED_TURN_REASK_TEXT,
@@ -1109,6 +1117,7 @@ import type {
   TerminalSessionStatus,
   TerminalToolType,
   TerminalResumeMetadata,
+  LaneEnvInitProgress,
   LaneSummary,
   CtoAttentionState,
   CtoUndoLearnedArgs,
@@ -2708,6 +2717,7 @@ const UNATTENDED_QUESTION_MESSAGE = "This automation run has nobody to answer qu
 const CLAUDE_CARD_CLOSED_MESSAGE = "DAEX closed this approval before the user answered (the turn was stopped or the asking agent ended). Nobody denied it.";
 /** canUseTool's answer when Claude withdrew the request; the SDK discards it. */
 const CLAUDE_REQUEST_WITHDRAWN_MESSAGE = "Claude withdrew this request.";
+const STOPPED_BEFORE_TOOL = "Stopped before this tool ran.";
 /** Longer than a recurring Claude cron's default life (30 days), so a claim never lapses mid-schedule. */
 const SCHEDULED_WORK_CLAIM_RETENTION_MS = 31 * 24 * 60 * 60 * 1_000;
 /**
@@ -4137,6 +4147,8 @@ type CodexRuntime = {
   approvals: Map<string, PendingCodexApproval>;
   activeTurnId: string | null;
   startedTurnId: string | null;
+  /** The turn that Codex runs, while its `turn/started` waits for the drive. It goes with that line, or with the runtime. */
+  heldTurnId: string | null;
   awaitingTurnStart: boolean;
   /** Stop arrived while `turn/start` was in flight, with no turn yet to interrupt. */
   stopRequestedDuringTurnStart: boolean;
@@ -4553,6 +4565,11 @@ type ClaudeRuntime = {
   stopSeq: number;
   /** Whether the latest Stop cleared queued messages. */
   stopClearedQueue: boolean;
+  /** Both armed by a Stop that keeps the queue of a turn whose message is not sent yet (`keepQueueThroughStop`). */
+  preserveQueuedSteersOnInterrupt?: boolean;
+  runQueueAfterStop?: boolean;
+  /** The turn that began last. After a Stop the next one can begin while the stopped one still waits for its start. */
+  latestTurn?: { returnUnsentContext: () => void };
   /**
    * Stash for Task-tool inputs captured at the assistant tool_use boundary,
    * keyed by the Task tool_use_id. Lets the `system:task_*` system-message
@@ -8547,6 +8564,13 @@ class CodexResumeStoppedError extends Error {
   constructor(options?: { codexRequestTimeout?: boolean }) {
     super("Stopped before the turn started. Send again to continue.");
     this.codexRequestTimeout = options?.codexRequestTimeout === true;
+  }
+}
+
+/** The chat was closed, or its agent restarted, while a start prepared its MCP servers. */
+class McpLaunchCancelledError extends Error {
+  constructor() {
+    super("Stopped before the turn started. Send again to continue.");
   }
 }
 
@@ -15224,7 +15248,7 @@ export function createAgentChatService(args: {
    * project's lane env config) for a lane a batch move imported here. Absent
    * means this host cannot run setup, and the import records `not_configured`.
    */
-  runCrossMachineLaneSetup?: ((laneId: string) => Promise<void>) | null;
+  runCrossMachineLaneSetup?: ((laneId: string) => Promise<LaneEnvInitProgress>) | null;
   /**
    * Tell the person (phone push): an agent asked to move a chat, or a move
    * they weren't watching (agent-started or queued) landed or failed.
@@ -15963,7 +15987,7 @@ export function createAgentChatService(args: {
       void pending.catch(() => leases.delete(key));
     }
     const lease = await pending;
-    if (bridgeLeases.get(managed) !== leases) throw new Error("MCP launch cancelled");
+    if (bridgeLeases.get(managed) !== leases) throw new McpLaunchCancelledError();
     // Include both the header and bare bearer value in provider diagnostics redaction.
     const credentials = bridgeCredentials.get(managed) ?? {};
     credentials["\u0000" + key] = lease.config;
@@ -16022,7 +16046,12 @@ export function createAgentChatService(args: {
       serverName: entry.name,
       ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
     })) : null;
-    return Promise.all([renewAll, appsWarm]).then(() => attachApps());
+    const epoch = runtimeTeardownEpoch(managed);
+    return Promise.all([renewAll, appsWarm]).then(() => {
+      // Closed or restarted meanwhile: a bridge opened now would have nobody to close it.
+      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new McpLaunchCancelledError();
+      return attachApps();
+    });
   };
 
   const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
@@ -18836,6 +18865,191 @@ export function createAgentChatService(args: {
   /** CLIs whose queued texts a Stop cleared while the drive did not answer: none is typed before they are gone. */
   const cliQueueClearsOwed = new Set<string>();
   const chatsOwedPersist = new Set<ManagedChatSession>();
+  /** What each running Claude or Codex chat's agent sent while the drive did not answer (`storageEventGate.ts`). */
+  const eventGates = new WeakMap<ManagedChatSession, StorageEventGate>();
+  /** Lets a Codex runtime whose held events were dropped start nothing more, and answers what stops it. */
+  const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => () => void>();
+  /** Chats whose drive card, or whose Stop, says that a part of the turn is missing. */
+  const chatsWithLostEvents = new WeakSet<ManagedChatSession>();
+  /** Chats that say it when the drive answers. A new turn or a teardown leaves their mark. */
+  const lostEventsToTell = new WeakSet<ManagedChatSession>();
+  /** For lost events that no card names: when the drive answers, the chat says once that a part of the turn is missing. */
+  const tellLostEvents = (managed: ManagedChatSession, turnId: string | null): void => {
+    lostEventsToTell.add(managed);
+    storageOwed.run(() => {
+      lostEventsToTell.delete(managed);
+      if (!chatsWithLostEvents.delete(managed) || managed.deleted) return;
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: "The drive did not answer, so part of this turn is missing.",
+        ...(turnId ? { turnId } : {}),
+      });
+    });
+  };
+  const forgetLostEvents = (managed: ManagedChatSession): void => {
+    if (!lostEventsToTell.has(managed)) chatsWithLostEvents.delete(managed);
+  };
+  const eventGateOf = (managed: ManagedChatSession): StorageEventGate => {
+    let gate = eventGates.get(managed);
+    if (!gate) {
+      const sessionId = managed.session.id;
+      gate = createStorageEventGate({
+        roots: () => storageRootsOf(sessionId),
+        turnRunning: () => runtimeMidTurn(managed) || managed.session.status === "active" || hasTurnStartInFlight(sessionId)
+          || (managed.runtime?.kind === "codex" && managed.runtime.heldTurnId !== null),
+        onLimit: (error, { lostEvents, reason }) => {
+          logger.warn("agent_chat.held_events_dropped", { sessionId, provider: managed.session.provider, lostEvents, reason });
+          if (lostEvents > 0) chatsWithLostEvents.add(managed);
+          // Claude's reader hears the limit itself. For Codex, the sends that
+          // waited on the answers in the line go on first.
+          const stop = managed.runtime?.kind === "codex" ? stopCodexAtLimit.get(managed.runtime)?.(error) : null;
+          if (stop) setImmediate(stop);
+        },
+        onStepError: (error) => {
+          logger.warn("agent_chat.held_event_failed", { sessionId, error: getErrorMessage(error) });
+          if (isStorageNotAnsweringFailure(error)) chatsWithLostEvents.add(managed);
+        },
+      });
+      eventGates.set(managed, gate);
+    }
+    return gate;
+  };
+  /**
+   * For a Stop while the drive does not answer: what is held runs now, so the
+   * Stop knows the turn and hears the agent. When the drive answers, the chat
+   * says once if something of the turn was lost, also what came after the Stop.
+   */
+  const openEventGate = async (managed: ManagedChatSession): Promise<void> => {
+    const gate = eventGateOf(managed);
+    if (!gate.isClosed()) return;
+    const activeTurnId = (): string | null => {
+      const runtime = managed.runtime;
+      return runtime?.kind === "claude" || runtime?.kind === "codex" ? runtime.activeTurnId : null;
+    };
+    const claudeTurnId = managed.runtime?.kind === "claude" ? activeTurnId() : null;
+    // The reader of a stopped Claude turn leaves the message that it holds.
+    if (claudeTurnId && gate.isHolding()) chatsWithLostEvents.add(managed);
+    gate.open();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    tellLostEvents(managed, claudeTurnId ?? activeTurnId());
+  };
+  /** A new turn: what its agent sends waits for the drive, also after a Stop opened the gate. */
+  const closeEventGate = (managed: ManagedChatSession): void => {
+    eventGates.get(managed)?.close();
+    forgetLostEvents(managed);
+  };
+  /** Null on a normal day, else a promise that lets Claude's reader handle its next message (it rejects at the limit). */
+  const holdClaudeReader = (managed: ManagedChatSession): Promise<void> | null => {
+    const gate = eventGateOf(managed);
+    const hold = gate.ready();
+    if (!hold) return null;
+    // The SDK reads its process without a limit and keeps every message for this reader.
+    const stopCounting = claudeSubprocessReaper.watchOutput(managed.session.id, (bytes) => gate.noteBytes(bytes));
+    return hold.finally(stopCounting);
+  };
+  /**
+   * Null on a normal day, else a promise for the drive and for the events held
+   * before this callback. At `limitMs` the callback goes on and meets the
+   * drive's own error. It rejects when the callback's own Claude is gone.
+   */
+  const claudeCallbackHold = (managed: ManagedChatSession, limitMs: number): Promise<void> | null => {
+    const gate = eventGates.get(managed);
+    const markedRoot = (): string | undefined => hasUnansweringRoots()
+      ? storageRootsOf(managed.session.id).find((root) => unansweringRootOf(root) !== null)
+      : undefined;
+    if (markedRoot() === undefined && !gate?.isHolding()) return null;
+    const runtime = managed.runtime?.kind === "claude" ? managed.runtime : null;
+    const generation = runtime?.queryGeneration;
+    return (async () => {
+      const deadline = Date.now() + limitMs;
+      for (let root = markedRoot(); root !== undefined && Date.now() < deadline; root = markedRoot()) {
+        await whenStorageAnswers(root, { timeoutMs: deadline - Date.now() });
+      }
+      const empty = gate?.whenEmpty();
+      if (empty) {
+        let timer: NodeJS.Timeout | null = null;
+        await Promise.race([empty, new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+        })]);
+        if (timer) clearTimeout(timer);
+      }
+      // The reader first handles what the SDK kept behind the held message.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (runtime && (managed.runtime !== runtime || runtime.queryGeneration !== generation)) {
+        throw new Error("This Claude session ended while the project's drive did not answer.");
+      }
+    })();
+  };
+  /**
+   * Taken before a callback of Claude waits; says after the wait whether a Stop
+   * means that it must not act. Its own aborted signal always means that. For a
+   * background agent only the signal counts, because a Stop can spare it.
+   * `interrupted` is read after the wait: a turn that Claude began by itself
+   * since an older Stop can still be in the held line. With the line open it is
+   * read before the wait: such a turn then clears it while the drive is silent.
+   * `agentId: null`: the caller cannot say which agent asks. `interrupted` stays
+   * after a Stop, and a background agent that it spared can ask much later, so
+   * for this caller it does not count after the wait.
+   */
+  const claudeStopWatch = (managed: ManagedChatSession): ((caller: { signal?: AbortSignal; agentId?: string | null }) => boolean) => {
+    const claude = (): ClaudeRuntime | null => managed.runtime?.kind === "claude" ? managed.runtime : null;
+    const stopSeq = claude()?.stopSeq;
+    const stoppedAlready = claude()?.interrupted === true && eventGates.get(managed)?.isClosed() === false;
+    return ({ signal, agentId }) => {
+      if (signal?.aborted) return true;
+      if (agentId && signal) return false;
+      return stoppedAlready || claude()?.stopSeq !== stopSeq || (agentId !== null && claude()?.interrupted === true);
+    };
+  };
+  /**
+   * Claude Code gives up on most hooks after 600 seconds, and on these after 30
+   * (Agent SDK docs, "Hook timeout"). A hook waits less than that.
+   */
+  const CLAUDE_SHORT_HOOKS = new Set(["UserPromptSubmit", "Interrupt", "PreModelSwitch", "PostModelSwitch"]);
+  const CLAUDE_SHORT_HOOK_WAIT_MS = 20_000;
+  /**
+   * Makes each callback that Claude waits on wait for the drive first. After a
+   * Stop, one that lets Claude act or that asks the person gives `refuse`'s
+   * answer. The other hooks only record what already happened, so they run.
+   */
+  const holdClaudeCallbacks = (managed: ManagedChatSession, opts: ClaudeSDKOptions): void => {
+    const held = <A extends unknown[], R>(
+      callback: (...args: A) => Promise<R>,
+      limitMs: number,
+      refuse?: (stopped: ReturnType<typeof claudeStopWatch>, ...args: A) => R | null,
+    ) =>
+      (...args: A): Promise<R> => {
+        const hold = claudeCallbackHold(managed, limitMs);
+        if (!hold) return callback(...args);
+        const stopped = claudeStopWatch(managed);
+        return hold.then(() => refuse?.(stopped, ...args) ?? callback(...args));
+      };
+    if (opts.canUseTool) {
+      opts.canUseTool = held(opts.canUseTool, STORAGE_ANSWER_LIMIT_MS, (stopped, _tool, _input, { signal, agentID }) =>
+        stopped({ signal, agentId: agentID }) ? { behavior: "deny", message: CLAUDE_REQUEST_WITHDRAWN_MESSAGE } : null);
+    }
+    if (opts.onElicitation) {
+      opts.onElicitation = held(opts.onElicitation, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
+        stopped({ signal, agentId: null }) ? { action: "cancel" } : null);
+    }
+    if (opts.onUserDialog) {
+      opts.onUserDialog = held(opts.onUserDialog, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
+        stopped({ signal, agentId: null }) ? { behavior: "cancelled" } : null);
+    }
+    for (const [event, matchers] of Object.entries(opts.hooks ?? {})) {
+      const limitMs = CLAUDE_SHORT_HOOKS.has(event) ? CLAUDE_SHORT_HOOK_WAIT_MS : STORAGE_ANSWER_LIMIT_MS;
+      for (const matcher of matchers ?? []) {
+        matcher.hooks = matcher.hooks.map((hook) => held(hook, limitMs, (stopped, input, _toolUseId, { signal }) => {
+          const hookEventName = input.hook_event_name;
+          if (hookEventName !== "PreToolUse" && hookEventName !== "PreSkillShellCommand") return null;
+          if (!stopped({ signal, agentId: input.agent_id })) return null;
+          return { hookSpecificOutput: { hookEventName, permissionDecision: "deny", permissionDecisionReason: CLAUDE_REQUEST_WITHDRAWN_MESSAGE } };
+        }));
+      }
+    }
+  };
   /** Runs after a turn's `done`: a throw here would fail a turn that has ended. */
   const saveHeadShaEnd = (managed: ManagedChatSession, sha: string): void => {
     storageOwed.run(() => sessionService.setHeadShaEnd(managed.session.id, sha));
@@ -18889,7 +19103,11 @@ export function createAgentChatService(args: {
         logger.warn("agent_chat.turn_recovery_analytics_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     },
-    handleProviderQuiet: (managed, info) => handleCodexQuietTurn(managed, info),
+    handleProviderQuiet: (managed, info): boolean => {
+      // The agent did not go quiet: its events wait for the drive.
+      if (eventGates.get(managed)?.isHolding()) return quietTurns.keepWaiting(info.sessionId, info.turnId);
+      return handleCodexQuietTurn(managed, info);
+    },
     quietEvidence: (managed, sinceMs) => managed.runtime?.kind === "acp"
       ? managed.runtime.backgroundWork?.quietEvidence?.(sinceMs) ?? null
       : null,
@@ -30276,7 +30494,8 @@ export function createAgentChatService(args: {
     // some runtimes mark the chat idle just before they emit the `done` that
     // says the turn was stopped (Codex).
     if (lastTurnWasStopped(managed)) return;
-    setTimeout(() => {
+    // Behind the turn's own end, when that waits for the drive.
+    setTimeout(() => storageOwed.run(() => {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
       if (noteUpdatedAt) {
@@ -30296,7 +30515,7 @@ export function createAgentChatService(args: {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-    }, 0);
+    }), 0);
   };
 
   const markSessionIdleWithFreshCache = (managed: ManagedChatSession): void => {
@@ -30308,7 +30527,7 @@ export function createAgentChatService(args: {
       // Defer a tick (matching maybeRefreshIdleStatusLine) because Codex marks
       // the chat idle just before emitting the `done` event that sets
       // `lastTurnInterrupted`.
-      setTimeout(() => {
+      setTimeout(() => storageOwed.run(() => {
         if (
           managed.deleted
           || lastTurnWasStopped(managed)
@@ -30318,7 +30537,7 @@ export function createAgentChatService(args: {
           return;
         }
         runWorkOrganizationJevChecks(managed, turnStartedAt);
-      }, 0);
+      }), 0);
     }
     // Auto-recording on an Apple device is owned by the turn that started it
     // (`docs/plans/apple-device-env.md` §5). This is the provider-agnostic
@@ -32631,7 +32850,11 @@ export function createAgentChatService(args: {
     options: CommitChatEventOptions = {},
   ): void => {
     let decoratedEvent = event.type === "error"
-      ? presentStorageFailure(decorateAgentCliError(managed, event), managed.session)
+      ? presentStorageFailure(
+        decorateAgentCliError(managed, event),
+        managed.session,
+        isStorageNotAnsweringFailure(event.message) && chatsWithLostEvents.delete(managed),
+      )
       : event;
     if (decoratedEvent.type === "done" && managed.session.identityKey === "cto") {
       // Never leave the person with silence when they wrote in this turn: if
@@ -38382,7 +38605,13 @@ export function createAgentChatService(args: {
         name,
         toolDefinition.description,
         toolDefinition.inputSchema as any,
-        async (args: unknown) => {
+        async (args: unknown, extra: unknown) => {
+          const hold = claudeCallbackHold(managed, STORAGE_ANSWER_LIMIT_MS);
+          if (hold) {
+            const stopped = claudeStopWatch(managed);
+            await hold;
+            if (stopped({ signal: (extra as { signal?: AbortSignal } | undefined)?.signal, agentId: null })) throw new Error(STOPPED_BEFORE_TOOL);
+          }
           const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
           if (!parsed.success) {
             return {
@@ -39177,6 +39406,11 @@ export function createAgentChatService(args: {
     },
   ): void => {
     runtimeTeardownEpochs.set(managed, runtimeTeardownEpoch(managed) + 1);
+    if (eventGates.get(managed)?.clear() && (runtimeMidTurn(managed) || managed.session.status === "active")) {
+      chatsWithLostEvents.add(managed);
+      tellLostEvents(managed, null);
+    }
+    forgetLostEvents(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
@@ -39678,7 +39912,7 @@ export function createAgentChatService(args: {
     teardownRuntime(managed, "handle_close", { backgroundLossCause: "runtime_exit" });
     managed.closed = false;
     managed.endedNotified = false;
-    sessionService.reopen(managed.session.id);
+    storageOwed.run(() => sessionService.reopen(managed.session.id));
     persistChatState(managed);
   };
 
@@ -41173,6 +41407,7 @@ export function createAgentChatService(args: {
     let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
     const planningApprovalGuarded = managed.session.permissionMode === "plan";
     let result: { turn?: { id?: string } };
+    closeEventGate(managed);
     runtime.turnStartReserved = true;
     runtime.stopRequestedDuringTurnStart = false;
     try {
@@ -41891,6 +42126,7 @@ export function createAgentChatService(args: {
     state.turnId = turnId;
     runtime.backgroundWorkEndedAt = null;
     captureTurnBeforeSha(managed);
+    closeEventGate(managed);
     runtime.interrupted = false;
     runtime.interruptEventsEmitted = false;
     runtime.spareBackgroundOnInterrupt = false;
@@ -43426,6 +43662,8 @@ export function createAgentChatService(args: {
             );
             return;
           }
+          const hold = next.done ? null : holdClaudeReader(managed);
+          if (hold) await hold;
           if (
             managed.runtime !== runtime
             || runtime.query !== sessionQuery
@@ -43461,6 +43699,9 @@ export function createAgentChatService(args: {
           sessionId: managed.session.id,
           error: error instanceof Error ? error.message : String(error),
         });
+        if (error instanceof StorageNotAnsweringError && !runtime.interrupted && state.turnId && runtime.activeTurnId === state.turnId) {
+          emitChatEvent(managed, { type: "error", message: error.message, turnId: state.turnId });
+        }
         await terminateEndedQuery(
           "failed",
           "Claude's background query ended before this task reported completion.",
@@ -43605,7 +43846,9 @@ export function createAgentChatService(args: {
       reject: rejectInitialInput,
       settled: false,
     };
+    closeEventGate(managed);
     runtime.interrupted = false;
+    runtime.preserveQueuedSteersOnInterrupt = runtime.runQueueAfterStop = false;
     runtime.interruptEventsEmitted = false;
     runtime.spareBackgroundOnInterrupt = false;
     runtime.resolvedToolUseIds.clear();
@@ -43859,6 +44102,20 @@ export function createAgentChatService(args: {
     runtime.resumeIdleWatchdog = () => {};
     /** The staged context this turn took, until Claude has the message: a failure before then restages it. */
     let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
+    let messageSent = false;
+    const thisTurn = {
+      returnUnsentContext: (): void => {
+        if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
+        undispatchedTurnContext = null;
+      },
+    };
+    // This turn carries the context that a stopped one took and never sent.
+    runtime.latestTurn?.returnUnsentContext();
+    runtime.latestTurn = thisTurn;
+    /** After each wait before the send: a turn that a Stop ended must not start, reset or reach Claude. */
+    const assertNotStopped = (): void => {
+      if (runtime.interrupted || runtime.latestTurn !== thisTurn) throw new Error("Claude turn interrupted before its message was sent.");
+    };
 
     try {
       const providerSlashCommand = args.providerSlashCommand === true;
@@ -43893,15 +44150,14 @@ export function createAgentChatService(args: {
       if (timeoutError) {
         throw timeoutError;
       }
-      if (runtime.interrupted) {
-        throw new Error("Claude turn interrupted during warmup.");
-      }
+      assertNotStopped();
       // Full access was allowed on this machine since Claude started in Accept
       // edits: start it again (same conversation) so it starts with full access.
       if (managed.claudeRootBypassDowngraded && !claudeCodeRefusesBypassHere(process.env)) {
         managed.claudeRootBypassDowngraded = false;
         if (runtime.query) {
           await resetClaudeQuerySession(managed, runtime, "session_reset", { preserveInitialInputDispatchGate: true });
+          assertNotStopped();
         }
       }
       if (chatSendTiming.isOpen(managed.session.id)) {
@@ -43913,6 +44169,7 @@ export function createAgentChatService(args: {
         chatSendTiming.noteQuery(managed.session.id, queryKind);
       }
       let sessionQuery = await ensureClaudeQuery(managed, runtime);
+      assertNotStopped();
       chatSendTiming.mark(managed.session.id, "queryReady");
 
       const turnPermissionMode = resolveClaudeTurnPermissionMode(managed);
@@ -43923,6 +44180,7 @@ export function createAgentChatService(args: {
           try {
             await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
           } catch (permErr) {
+            assertNotStopped();
             // Invalidate the resumed query and immediately start a fresh
             // one. Some Claude modes, notably bypassPermissions, must be enabled
             // when the underlying CLI session starts; resuming the old SDK id and
@@ -43940,7 +44198,9 @@ export function createAgentChatService(args: {
               clearSdkSessionId: true,
               preserveInitialInputDispatchGate: true,
             });
+            assertNotStopped();
             sessionQuery = await ensureClaudeQuery(managed, runtime);
+            assertNotStopped();
             sessionControl = getClaudeQueryControl(sessionQuery);
             if (typeof sessionControl.setPermissionMode === "function") {
               if (runtime.appliedPermissionMode !== turnPermissionMode) {
@@ -43974,10 +44234,12 @@ export function createAgentChatService(args: {
 
       const pendingPostResultSettledBeforeInput = runtime.pendingPostResultNextSettledAt != null;
       bumpClaudeIdleDeadline();
+      assertNotStopped();
       if (!runtime.inputPump) {
         throw new Error("Claude's live input stream closed before the turn could be dispatched.");
       }
       pushClaudeMessage(managed, runtime, runtime.inputPump, messageToSend);
+      messageSent = true;
       undispatchedTurnContext = null;
       chatSendTiming.mark(managed.session.id, "promptWritten");
       captureTurnBeforeSha(managed);
@@ -44131,6 +44393,8 @@ export function createAgentChatService(args: {
           break;
         }
         if (nextMessage.done) break;
+        const hold = holdClaudeReader(managed);
+        if (hold) await hold;
         const msg = nextMessage.value;
         if (chatSendTiming.isOpen(managed.session.id)) {
           const msgType = (msg as { type?: unknown; subtype?: unknown }).subtype;
@@ -46144,8 +46408,12 @@ export function createAgentChatService(args: {
       const failedBeforeBackendDispatch = Boolean(onBackendDispatched);
       // Claude never got the message, so the replay and continuity it carried
       // wait for the next send instead of being lost with this one.
-      if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
-      undispatchedTurnContext = null;
+      thisTurn.returnUnsentContext();
+      // A newer turn runs: Claude, the queue and the rest of the runtime are its own.
+      if (!messageSent && runtime.latestTurn !== thisTurn) {
+        if (failedBeforeBackendDispatch) throw error;
+        return;
+      }
       // Read before this branch reaps the session below: a signal ADE sends
       // from here on is its own cleanup, not the cause of the failure.
       const adeSignalledProcess = claudeSubprocessReaper.terminatedByAdeSince(managed.session.id, turnStartedAt);
@@ -46419,7 +46687,20 @@ export function createAgentChatService(args: {
         claudeReplayOverflow.reportRetryFailed(managed, runtime, turnId);
       }
       persistChatState(managed);
+      const stoppedBeforeSend = !messageSent && runtime.interrupted && managed.runtime === runtime;
+      const runsKeptQueue = takeQueueKeptByStop(runtime) && stoppedBeforeSend;
+      if (!stoppedBeforeSend) runtime.preserveQueuedSteersOnInterrupt = false;
       cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
+      // As the end of a turn that was sent does: the kept queue runs next, else a query that lives on is read.
+      if (stoppedBeforeSend) {
+        void (async () => {
+          if (runsKeptQueue && await deliverNextQueuedSteer(managed, runtime)) return;
+          if (managed.runtime === runtime) startClaudeIdleReader(managed, runtime, "turn_completed");
+        })().catch((deliverError) => {
+          logger.warn("agent_chat.claude_kept_queue_failed", { sessionId: managed.session.id, error: getErrorMessage(deliverError) });
+          emitManagedSendFailure(managed, deliverError);
+        });
+      }
       if (failedBeforeBackendDispatch) throw effectiveError;
       return;
     }
@@ -47581,7 +47862,7 @@ export function createAgentChatService(args: {
     const pipe = args.pipeMcp;
     const epoch = runtimeTeardownEpoch(managed);
     const assertLive = () => {
-      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new Error("MCP launch cancelled");
+      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new McpLaunchCancelledError();
     };
     const daexHttpMcpLeases = local.map((lease) => ({
       name: lease.serverName,
@@ -47658,7 +47939,8 @@ export function createAgentChatService(args: {
       // and its runtime was released, not adopted. Its senders take the
       // chat's current start (joined, or a fresh one) once, unless the chat
       // itself is gone.
-      if (!(error instanceof AcpRuntimeSupersededError) || retried || managedSessions.get(managed.session.id) !== managed) {
+      const superseded = error instanceof AcpRuntimeSupersededError || error instanceof McpLaunchCancelledError;
+      if (!superseded || retried || managedSessions.get(managed.session.id) !== managed) {
         throw error;
       }
       return ensureAcpSessionRuntime(managed, true);
@@ -48065,8 +48347,13 @@ export function createAgentChatService(args: {
           closeHttpMcpServers(managed);
         },
         onOpenFailed: (error) => {
+          // The teardown closed this start's servers, and the chat's next start may own the ones
+          // open now. A chat that is gone has no next start: nothing may stay open or wait.
+          const cancelled = error instanceof McpLaunchCancelledError;
+          if (cancelled && managedSessions.get(managed.session.id) === managed) return;
           closeHttpMcpServers(managed);
           settleParkedAcpPermissions(managed, null);
+          if (cancelled) return;
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
           if (error instanceof AcpModeUnsupportedError) return;
           const message = error instanceof Error ? error.message : String(error);
@@ -52641,6 +52928,32 @@ export function createAgentChatService(args: {
     if (permissionPolicyDeniesByFallback(managed.session)) return false;
     runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept_for_session") });
     return true;
+  };
+
+  /** Answers a request that no card shows as a Stop answers an open card: nothing runs, and no card appears. */
+  const refuseCodexServerRequest = (runtime: CodexRuntime, { id, method }: JsonRpcEnvelope): void => {
+    if (id == null) return;
+    switch (method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("decline") });
+        return;
+      case "item/permissions/requestApproval":
+        runtime.sendResponse(id, { permissions: {}, scope: "turn" });
+        return;
+      case "mcpServer/elicitation/request":
+        runtime.sendResponse(id, { action: "cancel", content: null, _meta: null });
+        return;
+      case "item/tool/requestUserInput":
+      case "tool/requestUserInput":
+        runtime.sendResponse(id, { answers: {} });
+        return;
+      case "item/tool/call":
+        runtime.sendResponse(id, { success: false, contentItems: [{ type: "inputText", text: STOPPED_BEFORE_TOOL }] });
+        return;
+      default:
+        runtime.sendError(id, "Stopped before DAEX read this request.");
+    }
   };
 
   const handleCodexServerRequest = (managed: ManagedChatSession, runtime: CodexRuntime, payload: JsonRpcEnvelope): void => {
@@ -59335,7 +59648,7 @@ export function createAgentChatService(args: {
     codexHostByRuntime.delete(runtime);
     const { host, client } = seat;
     const ownThreadId = managed?.session.threadId ?? null;
-    const turnId = runtime.activeTurnId ?? runtime.startedTurnId ?? null;
+    const turnId = runtime.heldTurnId ?? runtime.activeTurnId ?? runtime.startedTurnId ?? null;
     const threadIds = [ownThreadId, ...runtime.codexSubagentThreads.keys()].filter((id): id is string => Boolean(id));
     const remaining = host.detach(client, threadIds);
     if (options?.unresponsive) {
@@ -59665,6 +59978,21 @@ export function createAgentChatService(args: {
     const proc = host.process;
     const reader = host.reader;
     const pending = new Map<string, PendingRpc>();
+    // All that this chat hears from its process goes through one gate, in the
+    // order in which it came. A runtime that DAEX let go has no line to wait
+    // in, and neither has one that only reads Codex's lists for no chat.
+    const gate = eventGateOf(managed);
+    const hasLine = (): boolean => codexHostByRuntime.has(runtime) && managedSessions.get(managed.session.id) === managed;
+    const holds = (): boolean => gate.isClosed() && hasLine();
+    const inOrder = (
+      step: () => void,
+      options: { event?: boolean; payload?: unknown; atLimit?: (error: Error) => void; refuse?: () => void } = {},
+    ): void => {
+      if (hasLine()) gate.run(step, { ...options, bytes: () => JSON.stringify(options.payload ?? "").length });
+      else step();
+    };
+    /** Set at the limit: a send that goes on after it starts nothing on this runtime. */
+    let stoppedAtLimit: StorageNotAnsweringError | null = null;
 
     const runtime: CodexRuntime = {
       kind: "codex",
@@ -59680,6 +60008,7 @@ export function createAgentChatService(args: {
       approvals: new Map<string, PendingCodexApproval>(),
       activeTurnId: null,
       startedTurnId: null,
+      heldTurnId: null,
       awaitingTurnStart: false,
       stopRequestedDuringTurnStart: false,
       turnStartReserved: false,
@@ -59745,6 +60074,7 @@ export function createAgentChatService(args: {
       dynamicTools: new Map(),
       dynamicToolSpecs: [],
       request: async <T = unknown>(method: string, params?: unknown, options?: CodexRequestOptions): Promise<T> => {
+        if (stoppedAtLimit) throw stoppedAtLimit;
         const id = host.nextRequestId();
         runtime.nextRequestId = id + 1;
 
@@ -59771,8 +60101,8 @@ export function createAgentChatService(args: {
             timer = null;
           };
           if (timeoutMs != null) {
-            timer = setTimeout(() => {
-              pending.delete(key);
+            const onTimeout = (): void => {
+              if (!pending.delete(key)) return;
               host.forgetResponse(id);
               logger.warn("agent_chat.codex_request_timeout", {
                 sessionId: managed.session.id,
@@ -59780,8 +60110,22 @@ export function createAgentChatService(args: {
                 timeoutMs,
               });
               reject(Object.assign(new Error(`Codex request '${method}' timed out after ${timeoutMs}ms.`), { code: CODEX_REQUEST_TIMEOUT_CODE }));
-            }, timeoutMs);
-            timer.unref?.();
+            };
+            // The drive's silence is not Codex's: the request gets its full time again after it.
+            const startTimer = (): void => {
+              timer = setTimeout(() => {
+                // At the limit the drive is the reason, not Codex.
+                const atLimit = (error: Error): void => {
+                  if (!pending.delete(key)) return;
+                  host.forgetResponse(id);
+                  reject(error);
+                };
+                if (holds()) inOrder(() => { if (pending.has(key)) startTimer(); }, { atLimit });
+                else onTimeout();
+              }, timeoutMs);
+              timer.unref?.();
+            };
+            startTimer();
           }
           pending.set(key, {
             method,
@@ -59795,7 +60139,7 @@ export function createAgentChatService(args: {
               reject(error);
             },
           });
-          host.expectResponse(id, hostClient, handleCodexResponse);
+          host.expectResponse(id, hostClient, (payload) => inOrder(() => handleCodexResponse(payload), { payload }));
           try {
             host.write(payload);
           } catch (error) {
@@ -59831,7 +60175,11 @@ export function createAgentChatService(args: {
       if (payload.id == null) return;
       const key = String(payload.id);
       const request = pending.get(key);
-      if (!request) return;
+      if (!request) {
+        // It waited for the drive while the chat left its process.
+        if (!codexHostByRuntime.has(runtime)) host.releaseOrphanThread(payload);
+        return;
+      }
       pending.delete(key);
 
       if (payload.error) {
@@ -59873,20 +60221,7 @@ export function createAgentChatService(args: {
       );
     };
 
-    const onProcessError = (error: Error) => {
-      const redactedError = redactCallerMcpText(
-        error instanceof Error ? error.message : String(error),
-        callerMcpServersForRedaction(managed),
-      );
-      const message = `Codex app-server failed to start: ${redactedError}`;
-      logger.warn("agent_chat.codex_spawn_failed", {
-        sessionId: managed.session.id,
-        cwd: managed.laneWorktreePath,
-        path: getPathEnvValue(process.env) ?? "",
-        shellPath: process.env.SHELL ?? "",
-        error: redactedError,
-      });
-
+    const failThisRuntime = (message: string): void => {
       rejectPendingCodexRequests(pending, message);
       settleThisRuntimesCardsIfStillCurrent();
       runtime.suppressExitError = true;
@@ -59901,6 +60236,46 @@ export function createAgentChatService(args: {
         turnId: runtime.activeTurnId,
         ...(runtime.activeTurnId ? { turnStatus: "failed" as const } : {}),
       });
+    };
+    stopCodexAtLimit.set(runtime, (error) => {
+      stoppedAtLimit = error;
+      return () => {
+        if (managed.runtime !== runtime) return;
+        const active = managed.session.status === "active";
+        if (active) runtime.activeTurnId ??= runtime.startedTurnId;
+        // A send that waits on a request reports its failure itself.
+        const sendReports = runtime.turnStartReserved || (runtime.awaitingTurnStart && pending.size > 0);
+        if (!sendReports) {
+          runtime.activeTurnId ??= runtime.heldTurnId;
+          // Codex took the message without a turn id, and no line names the turn yet.
+          if (active && runtime.awaitingTurnStart) runtime.activeTurnId ??= randomUUID();
+        }
+        if (runtime.activeTurnId) {
+          failThisRuntime(error.message);
+          return;
+        }
+        // No turn is open, or a send reports its failure itself.
+        if (chatsWithLostEvents.has(managed)) tellLostEvents(managed, null);
+        runtime.suppressExitError = true;
+        rejectPendingCodexRequests(pending, error.message);
+        teardownRuntime(managed, "handle_close");
+      };
+    });
+
+    const onProcessError = (error: Error) => {
+      const redactedError = redactCallerMcpText(
+        error instanceof Error ? error.message : String(error),
+        callerMcpServersForRedaction(managed),
+      );
+      const message = `Codex app-server failed to start: ${redactedError}`;
+      logger.warn("agent_chat.codex_spawn_failed", {
+        sessionId: managed.session.id,
+        cwd: managed.laneWorktreePath,
+        path: getPathEnvValue(process.env) ?? "",
+        shellPath: process.env.SHELL ?? "",
+        error: redactedError,
+      });
+      failThisRuntime(message);
     };
 
     const onProcessExit = (code: number | null, signal: NodeJS.Signals | null) => {
@@ -59933,26 +60308,57 @@ export function createAgentChatService(args: {
       });
     };
 
+    const deliver = (payload: JsonRpcEnvelope): void => {
+      if (payload.id != null) {
+        handleCodexServerRequest(managed, runtime, payload);
+        return;
+      }
+      void handleCodexNotification(managed, runtime, payload).catch((error) => {
+        if (isStorageNotAnsweringFailure(error)) chatsWithLostEvents.add(managed);
+        logger.warn("agent_chat.codex_notification_failed", {
+          sessionId: managed.session.id,
+          method: payload.method,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      });
+    };
+
+    /** A turn that Codex starts from its own queue, and not the one that a Stop just ended. */
+    const startsAnotherTurn = (params: unknown): boolean => {
+      const turnId = extractCodexTurnId(params);
+      return extractCodexThreadId(params) === managed.session.threadId
+        && !runtime.awaitingTurnStart
+        && turnId !== runtime.activeTurnId
+        && turnId !== runtime.startedTurnId;
+    };
+
+    /** The turn of the chat's own thread that this line starts or ends. */
+    const ownTurnOf = (line: JsonRpcEnvelope, method: "turn/started" | "turn/completed"): string | null =>
+      line.method === method && extractCodexThreadId(line.params) === managed.session.threadId
+        ? extractCodexTurnId(line.params) ?? null
+        : null;
+
     const hostClient: CodexAppServerClient = {
       label: managed.session.id,
       ownsThread: (threadId) => managed.session.threadId === threadId || runtime.codexSubagentThreads.has(threadId),
       awaitingThread: () => !managed.session.threadId,
       acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
+      holdsLines: () => gate.isHolding(),
+      noteHeldBytes: (bytes) => gate.noteBytes(Math.max(bytes, MIN_HELD_LINE_BYTES)),
       deliver: (payload) => {
-        if (payload.id != null) {
-          handleCodexServerRequest(managed, runtime, payload as JsonRpcEnvelope);
-          return;
-        }
-        void handleCodexNotification(managed, runtime, payload as JsonRpcEnvelope).catch((error) => {
-          logger.warn("agent_chat.codex_notification_failed", {
-            sessionId: managed.session.id,
-            method: payload.method,
-            error: error instanceof Error ? error.message : String(error)
-          });
-        });
+        const line = payload as JsonRpcEnvelope;
+        const started = ownTurnOf(line, "turn/started");
+        if (started && startsAnotherTurn(line.params)) closeEventGate(managed);
+        if (started && holds()) runtime.heldTurnId = started;
+        // Codex is at rest again, so its events wait past the time limit.
+        else if (runtime.heldTurnId && ownTurnOf(line, "turn/completed") === runtime.heldTurnId) runtime.heldTurnId = null;
+        inOrder(() => {
+          if (started && runtime.heldTurnId === started) runtime.heldTurnId = null;
+          deliver(line);
+        }, { event: true, payload, ...(line.id != null ? { refuse: () => refuseCodexServerRequest(runtime, line) } : {}) });
       },
-      onProcessError,
-      onProcessExit,
+      onProcessError: (error) => inOrder(() => onProcessError(error), { event: true }),
+      onProcessExit: (code, signal) => inOrder(() => onProcessExit(code, signal), { event: true }),
     };
     codexHostByRuntime.set(runtime, { host, client: hostClient });
     codexRedactionByClient.set(hostClient, (text) => redactCallerMcpText(text, callerMcpServersForRedaction(managed)));
@@ -61698,6 +62104,7 @@ export function createAgentChatService(args: {
         },
       ],
     };
+    holdClaudeCallbacks(managed, opts);
     const model = opts.model ?? resolveClaudeCliModel(managed.session.model) ?? defaultClaudeModel();
     return { ...opts, model };
   };
@@ -62337,10 +62744,12 @@ export function createAgentChatService(args: {
     claudeSdkLoad.catch(() => {});
     const pump = new ClaudeInputPump();
     const assertCurrentStart = (spawnedQuery?: ClaudeQuery): void => {
-      if (runtime.queryGeneration === startGeneration) return;
+      const chatStillRunsThis = managed.runtime === runtime;
+      if (chatStillRunsThis && runtime.queryGeneration === startGeneration) return;
       try { spawnedQuery?.close(); } catch { /* ignore */ }
       pump.close();
-      claudeSubprocessReaper.reapForSession(managed.session.id, "claude_stale_start");
+      // After a teardown, the chat's processes are those of a newer runtime.
+      if (chatStillRunsThis) claudeSubprocessReaper.reapForSession(managed.session.id, "claude_stale_start");
       throw new Error("Claude query start superseded by reset/interrupt");
     };
     const claudeDownload = chatPinnedToolDownload(managed, "claude-code", "Claude Code");
@@ -87867,6 +88276,12 @@ export function createAgentChatService(args: {
 
   /** Messages that wait for the drive to answer (`chatStorageWait.ts`). The chat reads as working meanwhile. */
   const heldSends = createStorageSendHold({
+    // What the agent sent first is handled first, with what its library kept behind it.
+    before: (sessionId) => {
+      const managed = managedSessions.get(sessionId);
+      const empty = managed ? eventGates.get(managed)?.whenEmpty() : null;
+      return empty ? empty.then(() => new Promise<void>((resolve) => setImmediate(resolve))) : null;
+    },
     onHeldChange: (sessionId, held) => {
       const managed = managedSessions.get(sessionId);
       logger.info("agent_chat.send_waits_for_drive", { sessionId, held });
@@ -90673,6 +91088,8 @@ export function createAgentChatService(args: {
     }
 
     if (managed.session.provider === "codex") {
+      // The turn's id and Codex's answer to this Stop come through the gate.
+      await openEventGate(managed);
       // A dead app-server has nothing left to stop: settle the chat (its turn
       // ends as interrupted, the chat goes idle) and do not start a new
       // process just to find no turn on it.
@@ -90858,6 +91275,7 @@ export function createAgentChatService(args: {
       // The stopped turn kept its queue, and this Stop clears it before it runs.
       if (stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue && runtime.pendingSteers.length) {
         const rows = [...runtime.pendingSteers];
+        runtime.preserveQueuedSteersOnInterrupt = runtime.runQueueAfterStop = false;
         cancelQueuedSteers(managed, runtime, "interrupted");
         result.cancelledQueuedCount = rows.length;
         const recovery = createCancelledQueueRecovery(managed, rows, mode);
@@ -90928,9 +91346,16 @@ export function createAgentChatService(args: {
       interruptResponse = await requestClaudeInterrupt();
       emitClaudeInterruptReceipt(managed, runtime, interruptResponse, mode);
     }
+    // A turn whose message is not sent yet cancels its queue when it ends.
+    if (!stopModeClearsQueue(mode) && runtime.initialInputDispatchGate) {
+      keepQueueThroughStop(runtime);
+      // The reset below would close Claude while it works on a kept message: the next turn runs the queue.
+      if (stopModeStopsBackground(mode)) runtime.runQueueAfterStop = false;
+    }
     // Set interrupted before touching the runtime so the streaming loop can
     // break cleanly while the underlying SDK stream is aborted below.
     runtime.interrupted = true;
+    void openEventGate(managed);
     runtime.spareBackgroundOnInterrupt = !stopModeStopsBackground(mode);
     runtime.stopSeq += 1;
     runtime.stopClearedQueue = stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue;
@@ -100927,6 +101352,8 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
     heldSends.stop(sessionId);
+    // A turn whose agent still starts ends here, as with Stop, not with that start's error.
+    stopTurnShownBeforeRuntime(managed);
     abortActiveBashControllers(managed, "Session disposed.");
     codexVoice.endForChat(managed, "The chat closed.");
     geminiVoice.endForChat(managed, "The chat closed.");

@@ -3,6 +3,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeDb } from "../state/kvDb";
 import { runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
+import { GIT_ORIGIN_READ_ENV, gitSaysNoOrigin } from "../github/gitConfigOrigin";
 import type { Logger } from "../logging/logger";
 import { branchNameFromLaneRef } from "../../../shared/laneBaseResolution";
 import { resolveLinearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -369,8 +370,12 @@ export function createLaneBranchNaming(deps: {
     const origin = await runGit(["remote", "get-url", "origin"], {
       cwd: lane.worktree_path,
       timeoutMs: 8_000,
+      env: GIT_ORIGIN_READ_ENV,
     });
     hasOrigin = origin.exitCode === 0 && origin.stdout.trim().length > 0;
+    if (!hasOrigin && !gitSaysNoOrigin(origin, lane.worktree_path)) {
+      return blocked("remote_state_unavailable", `${BRAND.NAME} couldn't read this project's Git address to check that the branch was never pushed. Try again.`);
+    }
     if (hasOrigin) {
       const remote = await runGitWithGithubAuthFallback(
         ["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`],

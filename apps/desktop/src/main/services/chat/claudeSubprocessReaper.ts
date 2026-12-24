@@ -902,6 +902,17 @@ export function createClaudeSubprocessReaper(args: {
       if (!lines.length) return null;
       return lines.join("\n").slice(-STDERR_TAIL_REPORT_CHARS);
     },
+    /** Counts the bytes this chat's Claude process writes from now on. Returns what ends the count. */
+    watchOutput: (sessionId: string, onBytes: (bytes: number) => void): (() => void) => {
+      const onData = (chunk: Buffer | string): void => onBytes(chunk.length);
+      const streams = [...live.values()]
+        .filter((entry) => entry.record.sessionId === sessionId)
+        .map((entry) => entry.process.stdout);
+      for (const stream of streams) stream?.on("data", onData);
+      return () => {
+        for (const stream of streams) stream?.off("data", onData);
+      };
+    },
     liveRecords: (): ClaudeSubprocessRecord[] => [...live.values()].map((entry) => ({ ...entry.record })),
     /**
      * Live SDK processes owned by one chat, for the surfaces that report what a

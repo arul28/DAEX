@@ -131,6 +131,46 @@ describe("new-lane settings of a project", () => {
     expect(laptop.getTemplates()[0]?.envVars).toEqual({ API_TOKEN: "secret" });
   });
 
+  it("keep a template that the account has no room for on this computer, with a notice, and nothing leaves the account for it", () => {
+    const laptop = computer("laptop");
+    const desk = computer("desk");
+    const big = (id: string, name: string) => ({ ...template(id, name), description: "x".repeat(9_000) }) as LaneTemplate;
+    laptop.setTemplates([template("a", "A"), big("b", "Big")]);
+    laptop.setTemplates([template("a", "A, now big"), big("b", "Big"), big("c", "Second")].map((entry) => (entry.id === "a" ? big("a", entry.name) : entry)));
+    expect(names(laptop)).toEqual(["A, now big", "Big", "Second"]);
+    expect(names(desk)).toEqual(["A", "Big"]);
+    expect(laptop.notices().map((notice) => [notice.kind, notice.label])).toEqual([
+      ["kept_here", 'Lane template "A, now big"'], ["kept_here", 'Lane template "Second"'],
+    ]);
+    expect(desk.notices()).toEqual([]);
+
+    // Signed out, and with another account in between, they go on working here.
+    auth.userId = null;
+    expect(names(laptop)).toEqual(["A, now big", "Big", "Second"]);
+    const mine = rows;
+    rows = new Map();
+    auth.userId = "another";
+    expect([names(laptop), laptop.notices()]).toEqual([[], []]);
+    rows = mine;
+    auth.userId = "me";
+    expect(names(laptop)).toEqual(["A, now big", "Big", "Second"]);
+
+    // Deleted on the other computer, one is gone and leaves room for the next.
+    desk.setTemplates(desk.getTemplates().filter((entry) => entry.id !== "b"));
+    laptop.adoptLegacySettings();
+    expect(names(laptop)).toEqual(["A, now big", "Second"]);
+    expect(names(desk)).toEqual(["A, now big"]);
+    expect(laptop.notices().map((notice) => notice.label)).toEqual(['Lane template "Second"']);
+    laptop.setTemplates([]);
+    expect([names(laptop), names(desk), laptop.notices()]).toEqual([[], [], []]);
+
+    // A save the account refuses changes nothing.
+    laptop.setTemplates([template("a", "A")]);
+    const refusing = computer("laptop", undefined, { ...account, set: () => false });
+    expect(() => refusing.setTemplates([big("b", "Big"), big("c", "Second")])).toThrow();
+    expect([names(laptop), laptop.notices()]).toEqual([["A"], []]);
+  });
+
   it("an older version saved in a file reach the account beside what it has, and a different default asks", () => {
     const desk = computer("desk");
     desk.setTemplates([template("a", "Account")]);

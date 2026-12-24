@@ -180,6 +180,7 @@ import {
   ensureDistinctLaneName,
   legacyAutoLaneTemporaryBranch,
 } from "../../../shared/laneNameFallback";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, isRuntimeTransportTimeoutError } from "../../../shared/runtimeErrors";
 import {
   machineIdForBinding,
@@ -18055,9 +18056,20 @@ function AgentChatPaneContent({
       }
       if (configured?.templateId) {
         const templateId = configured.templateId;
-        await withChatPin(pin, (chatPin) => window.ade.lanes
+        // The run starts all the same: it works in the provider's cloud, not in this folder.
+        const setupFailure = await withChatPin(pin, (chatPin) => window.ade.lanes
           .applyTemplate({ laneId: createdLane.id, templateId }, chatPin))
-          .catch(() => undefined);
+          .then(laneSetupFailure, (setupError: unknown) => errorMessage(setupError));
+        if (setupFailure) {
+          showToast({
+            id: `lane-setup-failed:${createdLane.id}`,
+            title: `Lane setup failed: ${createdLane.name}`,
+            message: setupFailure,
+            replayMask: { title: true, message: true },
+            tone: "error",
+            durationMs: 0,
+          });
+        }
       }
       // A user-named lane keeps its name; only prompt-derived lanes get AI-named.
       if (!configuredName) {

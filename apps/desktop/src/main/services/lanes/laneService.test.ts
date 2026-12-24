@@ -187,7 +187,7 @@ describe("laneService automatic lane identity", () => {
             return { exitCode: 1, stdout: "", stderr: "" };
           }
           if (args[0] === "remote" && args[1] === "get-url") {
-            return { exitCode: 2, stdout: "", stderr: "" };
+            return { exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" };
           }
           if (args[0] === "check-ref-format") return { exitCode: 0, stdout: "", stderr: "" };
           if (args[0] === "show-ref") return { exitCode: 1, stdout: "", stderr: "" };
@@ -268,7 +268,7 @@ describe("laneService automatic lane identity", () => {
           return { exitCode: 0, stdout: `${moved ? newBranch : "ade/1a2b3c4d"}\n`, stderr: "" };
         }
         if (args[0] === "rev-parse" && args.includes("@{upstream}")) return { exitCode: 1, stdout: "", stderr: "" };
-        if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 2, stdout: "", stderr: "" };
+        if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" };
         if (args[0] === "check-ref-format") return { exitCode: 0, stdout: "", stderr: "" };
         if (args[0] === "show-ref") {
           return args.includes(`refs/heads/${newBranch}`)
