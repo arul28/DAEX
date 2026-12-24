@@ -817,6 +817,8 @@ struct WorkChatTranscriptRowInputs: Equatable {
   var allProofRevision = 0
   /// The usage-limit pill is up, which hides the quota card saying the same.
   var hasUsageLimitResume = false
+  /// `WorkChatSessionView.cloudComputerAtRest`, which rests a live CI card.
+  var cloudComputerAtRest = false
 }
 
 /// The optimistic reaction a row draws for its answer, if there is one.
@@ -956,6 +958,10 @@ func workChatTranscriptRowRevision(
   case .adeCard(let card):
     if card.variant == "claude_session_quota", inputs.hasUsageLimitResume {
       hasher.combine("usage-limit-resume")
+      touched = true
+    }
+    if workAdeCardIsAtRest(card, computerAtRest: inputs.cloudComputerAtRest) {
+      hasher.combine("at-rest")
       touched = true
     }
   default:
@@ -1512,6 +1518,9 @@ struct WorkChatSessionView: View, Equatable {
   var sponsoredChatTitle: String? = nil
   /// This chat's DAEX Cloud lane state, when it lives on a cloud computer.
   var cloudLaneState: CloudLaneState? = nil
+  /// Nothing from the chat's DAEX Cloud computer updates its cards now: it is
+  /// asleep, waking, deleted, refused or signed out.
+  var cloudComputerAtRest: Bool { cloudLaneState.map { $0 != .awake } ?? false }
   /// Mac phase / stopping / unavailable facts for this chat's cloud computer.
   var cloudComputerWords: CloudLaneComputerWords = CloudLaneComputerWords()
   /// True when a replacement computer is being created for a deleted lane computer.
@@ -3171,7 +3180,8 @@ struct WorkChatSessionView: View, Equatable {
       rowProofIds: frame?.rowProofIds ?? [:],
       proofRevisions: citedProofRevisions,
       allProofRevision: allProofRevision,
-      hasUsageLimitResume: chatSummaryContext.usageLimitResume != nil
+      hasUsageLimitResume: chatSummaryContext.usageLimitResume != nil,
+      cloudComputerAtRest: cloudComputerAtRest
     )
   }
 

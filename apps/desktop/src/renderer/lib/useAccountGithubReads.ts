@@ -48,17 +48,33 @@ function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubD
   };
 }
 
-/** Pull requests of one repository (open by default). */
-export function useAccountGithubPulls(repo: GithubDirectRepoRef | null, options: { state?: GithubDirectListState } = {}) {
+/** Pull requests of one repository (open by default). `maxPages`: 5 when left out. */
+export function useAccountGithubPulls(repo: GithubDirectRepoRef | null, options: { state?: GithubDirectListState; maxPages?: number } = {}) {
   const state = options.state ?? "open";
+  const maxPages = options.maxPages;
   const owner = repo?.owner ?? null;
   const name = repo?.name ?? null;
   const request = useMemo(
-    () => (owner && name ? { op: "listPulls" as const, params: { owner, name, state } } : null),
-    [owner, name, state],
+    () => (owner && name ? { op: "listPulls" as const, params: { owner, name, state, ...(maxPages ? { maxPages } : {}) } } : null),
+    [owner, name, state, maxPages],
   );
   const read = useAccountGithubRead<"listPulls">(request);
   return { ...read, pulls: read.data ?? [] };
+}
+
+/**
+ * One pull request, read at most once a minute while it shows, and not again
+ * once it is merged or closed. Off while `enabled` is false: no read, no timer.
+ */
+export function useAccountGithubPull(repo: GithubDirectRepoRef | null, number: number | null, enabled: boolean) {
+  const owner = repo?.owner ?? null;
+  const name = repo?.name ?? null;
+  const request = useMemo(
+    () => (enabled && owner && name && number ? { op: "getPull" as const, params: { owner, name, number } } : null),
+    [enabled, owner, name, number],
+  );
+  const read = useAccountGithubRead<"getPull">(request);
+  return { ...read, pull: read.data };
 }
 
 /** Issues of one repository (open by default). GitHub's pull requests are left out. */

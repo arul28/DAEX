@@ -36,7 +36,11 @@ import { GitHubStackBadge } from "../prs/shared/GitHubStackBadge";
 import { PrWatchPill } from "./PrWatchPill";
 import { withChatPin } from "./chatMachinePin";
 import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
+import { restingPr } from "../../state/savedPullRequests";
+import { usePaneOffScreen } from "../../lib/parkedSurface";
 import { keepEmptyArray, orKeepEmptyArray } from "../../lib/stableIdentity";
+import { useAccountGithubPull } from "../../lib/useAccountGithubReads";
+import { NO_LANE_PRS } from "../terminals/useLanePrs";
 import { BRAND } from "../../../shared/brand";
 
 // ---------------------------------------------------------------------------
@@ -192,21 +196,38 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   // How the machine last answered a PR read: not yet, with its PRs (none is an
   // answer too, as a fresh unlink gives), or not at all.
   const [liveRead, setLiveRead] = useState<"pending" | "answered" | "failed">("pending");
-  // Another machine's PR rows, as the last read of its lanes carried them (what
-  // the Work row shows). A sleeping DAEX Cloud computer answers no read, and a
-  // read never wakes it, so until the machine answers, while it is offline or
-  // its live read fails, the header shows these; no network.
-  const pinMachine = useMachineEntryForBinding(foreignPin);
-  const pinMachineOnline = pinMachine?.online ?? null;
-  const useSavedRows = liveRead === "failed" || (liveRead === "pending" && pinMachineOnline === false);
+  // The PR rows of the chat's machine, as the last read of its lanes or the
+  // account carried them (what the Work row shows). A sleeping DAEX Cloud
+  // computer answers no read, and a read never wakes it, so until the machine
+  // answers, while it is offline or its live read fails, the header shows these.
+  const pinMachine = useMachineEntryForBinding(runtimePin);
+  // The tab's own machine has its connection state elsewhere; its slice can lag.
+  const pinMachineOnline = foreignPin ? pinMachine?.online ?? null : null;
+  const useSavedRows = liveRead === "failed" || (liveRead === "pending" && pinMachine?.online === false);
   const savedPinPrs = useSavedRows ? pinMachine?.prs ?? null : null;
   const savedPr = useMemo(
     () => (savedPinPrs ? pickChatLanePrs(laneForPr, selectPrsForChatInLane(savedPinPrs, laneId, sessionId), sessionId) : null),
     [laneForPr, laneId, savedPinPrs, sessionId],
   );
-  const shownPrs = liveLinkedPr ? { pr: liveLinkedPr, prs: liveLinkedPrs } : savedPr;
-  const linkedPr = shownPrs?.pr ?? null;
-  const linkedPrs = shownPrs?.prs ?? [];
+  const knownPr = liveLinkedPr ?? savedPr?.pr ?? null;
+  const knownPrs = liveLinkedPr ? liveLinkedPrs : savedPr?.prs ?? NO_LANE_PRS;
+  // Nobody but GitHub can say what became of an open pull request while its
+  // computer rests: one small read a minute with the account's own sign-in,
+  // only while this header is on screen. It wakes nothing.
+  const prRests = knownPr != null && (!liveLinkedPr || pinMachineOnline === false);
+  const readsGithub = prRests && (knownPr.state === "open" || knownPr.state === "draft");
+  const [toolbarElement, setToolbarElement] = useState<HTMLDivElement | null>(null);
+  const toolbarOffScreen = usePaneOffScreen(useMemo(() => ({ current: toolbarElement }), [toolbarElement]), { parked: true });
+  const { pull } = useAccountGithubPull(
+    readsGithub ? { owner: knownPr.repoOwner, name: knownPr.repoName } : null,
+    knownPr?.githubPrNumber ?? null,
+    readsGithub && !toolbarOffScreen,
+  );
+  const linkedPr = useMemo(() => (knownPr && prRests ? restingPr(knownPr, pull) : knownPr), [knownPr, prRests, pull]);
+  const linkedPrs = useMemo(
+    () => (linkedPr && linkedPr !== knownPr ? knownPrs.map((pr) => (pr.id === linkedPr.id ? linkedPr : pr)) : knownPrs),
+    [knownPr, knownPrs, linkedPr],
+  );
   const [prLoaded, setPrLoaded] = useState(false);
   const [prActionBusy, setPrActionBusy] = useState(false);
   const [prMenuOpen, setPrMenuOpen] = useState(false);
@@ -426,7 +447,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       navigate,
       localPath: `/prs${buildPrsRouteSearch({
         activeTab: "normal",
-        selectedPrId: pr.id,
+        selectedPrId: pr.unmapped ? null : pr.id,
         selectedPrNumber: pr.githubPrNumber,
         repoOwner: pr.repoOwner,
         repoName: pr.repoName,
@@ -443,7 +464,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const openPrInPrsTab = useCallback((pr: PrSummary) => {
     navigate(`/prs${buildPrsRouteSearch({
       activeTab: "normal",
-      selectedPrId: foreignPin ? null : pr.id,
+      selectedPrId: foreignPin || pr.unmapped ? null : pr.id,
       selectedPrNumber: pr.githubPrNumber,
       repoOwner: pr.repoOwner,
       repoName: pr.repoName,
@@ -806,7 +827,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   if (linkedPrOnly && !prBadge && !runtime.error) return null;
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div ref={readsGithub ? setToolbarElement : undefined} className="flex items-center gap-1.5">
       {/* Files-changed (dirty count) badge intentionally removed from the header —
           the Git actions pane in the Tools sidebar already surfaces this. */}
 

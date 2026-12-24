@@ -326,10 +326,12 @@ export function selectGithubLanePrTags(
 }
 
 function toLaneTabPrTagFromPrSummary(pr: PrSummary, laneRole?: "active" | "previous"): LaneTabPrTag {
+  // A bookmark: no machine here has its row, and nobody read its checks, reviews or size.
+  const readable = pr.unmapped ? null : pr;
   return {
     source: "ade",
     id: pr.id,
-    linkedPrId: pr.id,
+    linkedPrId: readable?.id ?? null,
     githubPrNumber: pr.githubPrNumber,
     githubUrl: pr.githubUrl,
     repoOwner: pr.repoOwner,
@@ -339,11 +341,13 @@ function toLaneTabPrTagFromPrSummary(pr: PrSummary, laneRole?: "active" | "previ
     laneRole,
     baseBranch: pr.baseBranch,
     headBranch: pr.headBranch,
-    checksStatus: pr.checksStatus,
-    checksReason: pr.checksReason ?? null,
-    reviewStatus: pr.reviewStatus,
-    additions: pr.additions,
-    deletions: pr.deletions,
+    ...(readable ? {
+      checksStatus: readable.checksStatus,
+      checksReason: readable.checksReason ?? null,
+      reviewStatus: readable.reviewStatus,
+      additions: readable.additions,
+      deletions: readable.deletions,
+    } : {}),
     mergeConflicts: pr.mergeConflicts,
     behindBaseBy: pr.behindBaseBy,
     updatedAt: pr.updatedAt,

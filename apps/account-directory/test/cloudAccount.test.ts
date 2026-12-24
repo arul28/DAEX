@@ -16953,6 +16953,65 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     expect(overview.git.map((row) => row.machineKey)).toEqual(["mk-keep"]);
   });
 
+  // A sleeping computer is never woken to ask, so this answer is all a client has. The title is the person's: sealed only.
+  it("gives each lane its pull requests from its Git summary, then its Upstream task, then the lane index, and a summary of an older computer still reads", async () => {
+    const lanes = { saved: LANE, fork: ORPHAN_LANE, older: "7b6a5c4d-3e2f-4321-8765-4321fedcba96", none: "6c5b4a3d-2e1f-4321-8765-4321fedcba95" };
+    const project = { projectKey: "github.com/acme/widgets" };
+    const pr = (number: number, extra: object = {}) => ({
+      number, title: `Private title ${number}`, state: "open", repoOwner: "acme", repoName: "widgets", headBranch: "ade/fix", baseBranch: "main",
+      headRepoFullName: "acme/widgets", updatedAt: NOW - HOUR, ...extra,
+    });
+    const save = async (name: keyof typeof lanes, prs?: unknown) => {
+      expect((await harness.send(OWNER, "PUT", `/cloud/git/mk-${name}/${lanes[name]}`, {
+        instanceId: `box${name}`, ...project, summary: { branch: "ade/fix", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: NOW, ...(prs ? { prs } : {}) },
+      })).status).toBe(200);
+    };
+    for (const [name, laneId] of Object.entries(lanes)) {
+      seedComputer(harness, {
+        instance_id: `box${name}`, machine_key: `mk-${name}`, lane_id: laneId, lane_name: name, lane_project_origin: ORIGIN, status: "sleeping",
+        lane_work_json: JSON.stringify({ checkedAt: NOW, unpushed: false, prState: "draft" }),
+      });
+    }
+    const index = (name: keyof typeof lanes, prNumber: number, projectKey = project.projectKey) =>
+      harness.insert("account_lane_index", { user_id: OWNER, machine_key: `mk-${name}`, lane_id: lanes[name], name, project_key: projectKey, pr_number: prNumber, updated_at: NOW });
+    const task = (name: keyof typeof lanes, prNumber: number, state: string | null) =>
+      harness.insert("cloud_upstream_tasks", { user_id: OWNER, launch_id: lanes[name], repo: "acme/widgets", issue_number: 1, issue_title: "", created_at: NOW, branch: "fix-1", pr_number: prNumber, pr_state: state });
+
+    // More than the cap, with one entry nobody can read among them.
+    const links = { chatSessionIds: ["chat-1", "chat-2"], crossLaneChatSessionIds: ["chat-2"], dismissedChatSessionIds: ["chat-3"] };
+    await save("saved", [pr(30, links), { number: 0 }, ...Array.from({ length: 11 }, (_, at) => pr(29 - at))]);
+    task("saved", 30, "merged");
+    index("saved", 99);
+    // Its computer names no pull request; the server found the one from the fork.
+    await save("fork", []);
+    task("fork", 7, null);
+    index("fork", 98);
+    // Asleep since before computers saved pull requests.
+    await save("older");
+    index("older", 41);
+    await save("none");
+    index("none", 97, "github.com/acme/other");
+
+    const read = async () => {
+      const overview = (await (await harness.send(OWNER, "GET", `/cloud/projects/overview?origin=${encodeURIComponent(ORIGIN)}`)).json()) as { lanes: Array<{ laneId: string; prs: Array<{ number: number }> }> };
+      return new Map(overview.lanes.map((lane) => [lane.laneId, lane.prs]));
+    };
+    const prs = await read();
+    // The computer's own words and links, with the merge the server heard of later. The index adds nothing to them.
+    expect(prs.get(lanes.saved)).toHaveLength(10);
+    expect(prs.get(lanes.saved)![0]).toEqual(pr(30, { ...links, state: "merged" }));
+    expect(prs.get(lanes.saved)!.map((row) => row.number)).toEqual([30, 29, 28, 27, 26, 25, 24, 23, 22, 21]);
+    const bare = { title: null, repoOwner: "acme", repoName: "widgets", headBranch: null, baseBranch: null, headRepoFullName: null, updatedAt: null };
+    expect(prs.get(lanes.fork)).toEqual([{ ...bare, number: 7, state: "open", headBranch: "fix-1" }]);
+    expect(prs.get(lanes.older)).toEqual([{ ...bare, number: 41, state: "draft" }]);
+    expect(prs.get(lanes.none)).toEqual([]);
+
+    // Nothing the account keeps in plain text names the pull request.
+    for (const table of ["cloud_git_summaries", "cloud_computers", "account_lane_index"]) {
+      expect(JSON.stringify(harness.rows(`select * from ${table}`))).not.toContain("Private title");
+    }
+  });
+
   it("bot_moved preserves data across pre-deploy retries, deferred Mac deletes and owner-only reads, while bot_deleted, cron and account deletion still purge it", async () => {
     const BOT_A = `bot_${"a".repeat(26)}`;
     const BOT_LOCAL = `bot_${"b".repeat(26)}`;

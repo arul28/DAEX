@@ -3098,6 +3098,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
   resting or disconnected until a send carries them (avoiding both unintended
   wakes and 30 s temp-attachment RPC hangs).
+- **A resting lane keeps its pull request** in the Work row, the chat header and
+  the PR tool, from the overview's `prs` and the disk copy; GitHub is asked
+  directly for an open one. See
+  [pull requests](../pull-requests/README.md#with-no-computer-awake).
 - **The @ menu reads the same asleep as awake.** The rest save asks each project
   for its mention rows but machines (`listMentionSnapshotRows`) and each lane's
   file and folder names (`listQuickOpenPaths`, ignored files left out), builds

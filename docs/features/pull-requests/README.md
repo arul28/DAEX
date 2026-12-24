@@ -159,6 +159,30 @@ refreshes every 60 s only while shown and visible, uses ETags, skips timed
 refreshes under 10 % rate limit, waits 5 minutes on a state only a person can
 fix, and drops stored data when the DAEX account changes.
 
+One pull request (`useAccountGithubPull`) uses the same store. A merged or
+closed one is read once and gets no timer.
+
+**A resting lane's PR** comes from the account, never from the computer:
+
+- The project overview carries `prs` per lane. The saved-chats sync puts them on
+  the resting computer's slice as `unmapped` rows (`state/savedPullRequests.ts`),
+  with checks and reviews `none`, and fills the lane's empty branch. A computer
+  that is live here keeps its own rows. A merge is never taken back, and a
+  server that sends no `prs` changes nothing.
+- `crossMachineLaneMemory.ts` keeps the rows on disk per account, at most 100
+  per machine, so the badge shows at once after a restart. A sign-out drops them.
+- `ChatGitToolbar` shows them when the live read fails or the machine is
+  offline. For an open or draft one it asks GitHub for that number, at most once
+  a minute and only while the header is on screen (`restingPr` puts the answer
+  on top).
+- `ChatPrPane` uses its resting view for an asleep computer and for every
+  account-answered pin (a deleted computer too). A PR known by number wins over
+  a branch match. Only a lane with no known number lists pull requests by branch
+  (`useWindowMachineGithubPrs`): through the `machine` reader, else one direct
+  page, without those whose head repository GitHub no longer names. "No pull
+  request found" needs a read that worked; with GitHub silent the row says
+  "Saved" and when.
+
 **Lane chips** come from one read of the account lane index (`GET
 /account/lanes`, `useLaneMentionsByPr`) per list open. A lane on an online
 machine opens in Lanes; on a resting DAEX Cloud computer it wakes it first
@@ -284,7 +308,10 @@ has no "map" or "unmap" words. The link decides only:
 
 Everything else (merge, close, reopen, comments, reviews, labels, re-run,
 graph, logs, branch cleanup) is a GitHub call through `resolvePrTarget`.
-`cleanupBranch` refuses fork PRs and PRs outside this project's repository.
+`cleanupBranch` refuses fork PRs and PRs outside this project's repository. A
+lane's row does not store the head's repository, so every branch delete
+(`cleanupBranch`, `runPostMergeCleanup`, `land`) asks GitHub first
+(`sameRepoHeadBranch`); no answer keeps the branch.
 The one offer is **Open as lane**, hidden for terminal PRs and where a lane
 exists.
 
@@ -403,8 +430,8 @@ Each PR is handled once. A first-sight merge (backfill, first snapshot after
 restart) files silently with no toast. Chats reach `linked` for PRs opened
 outside DAEX through auto-map (up to three agent sessions open when the PR was
 created) and `prShellLinkWatcher.ts`, which reads `gh pr create` / `gh pr merge`
-in a chat's shell commands; GitHub must confirm the PR is this repo's, not a
-fork, with the lane's branch as head.
+in a chat's shell commands; GitHub must confirm the PR is this repo's, with the
+lane's branch as head. A PR from a fork is linked only by its own `gh pr create`.
 
 **PR text repair.** When a chat writes PR text with `gh pr create` or
 `gh pr edit --body`, the watcher reads it back, restores the "Open in DAEX"
@@ -609,6 +636,7 @@ The PR companion panel answers "what is true now" (opens only by toggle). An
 transcript path so cards replay after restart and sync to mobile.
 
 - CI cards key on `prId + headSha + runAttempt` and update in place; at most three failure-first rows, CI and Other split by `isCiProducerCheck`. A failed read sets `degradedReason` with Retry, never a false status.
+- A live `pr_ci` card whose computer is asleep, away or gone, or whose last update is 6 hours old, shows "CI was running" and "last update 3:12 PM" in a neutral tone (`LiveCiCard` in `AdeCard.tsx`). It runs no clock and reads nothing. The transcript keeps the live card, so the next read after a wake updates it.
 - `pr_conflict` is one quiet line.
 
 ### PR Watch / Ship: waking the chat

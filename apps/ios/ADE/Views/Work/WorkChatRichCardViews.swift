@@ -5621,24 +5621,44 @@ private struct WorkAdeCardWakeTextDisclosure: View {
 
 struct WorkAdeCardView: View, Equatable {
   nonisolated static func == (lhs: WorkAdeCardView, rhs: WorkAdeCardView) -> Bool {
-    lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded
+    lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded && lhs.isAtRest == rhs.isAtRest
   }
 
+  /// The card as drawn: a CI card at rest already says so (`workRestingCiCard`).
   let card: WorkAdeCardModel
   /// Full card while its turn is live; a single "CI · PR #490  18✓ 3✕" row once
   /// the turn has ended. Owned by the session so a reopened chat starts folded.
-  var isExpanded: Bool = true
-  var onToggle: () -> Void = {}
+  let isExpanded: Bool
+  let onToggle: () -> Void
   /// Dispatch for host-specific actions. The reserved `open` action is handled
   /// locally through `navTarget` on every client.
-  var onAction: ((WorkAdeCardAction) -> Void)? = nil
+  let onAction: ((WorkAdeCardAction) -> Void)?
+  /// A live CI card nothing updates now (`workAdeCardIsAtRest`): neutral, with
+  /// no running dot and no result.
+  let isAtRest: Bool
   var onOpenDeeplink: (URL) -> Void = { DeepLinkRouter.shared.handle($0) }
+
+  init(
+    card: WorkAdeCardModel,
+    isExpanded: Bool = true,
+    onToggle: @escaping () -> Void = {},
+    onAction: ((WorkAdeCardAction) -> Void)? = nil,
+    isAtRest: Bool = false
+  ) {
+    self.card = isAtRest ? workRestingCiCard(card) : card
+    self.isExpanded = isExpanded
+    self.onToggle = onToggle
+    self.onAction = onAction
+    self.isAtRest = isAtRest
+  }
 
   private var deeplink: URL? { workAdeCardDeeplink(card.navTarget) }
 
   /// Amber whenever anything on the card is in a warning tone (the contract's
-  /// failure state), emerald for a settled all-good card, accent otherwise.
+  /// failure state), emerald for a settled all-good card, accent otherwise. A
+  /// CI card at rest has no result, so it has no tone.
   private var accentTone: WorkAdeCardTone {
+    if isAtRest { return .neutral }
     if card.degradedReason != nil { return .warning }
     if let progress = card.progress, progress.failed > 0 { return .warning }
     if card.metrics.contains(where: { $0.tone == .warning })
@@ -5686,22 +5706,28 @@ struct WorkAdeCardView: View, Equatable {
     }
     .adeKitCard(padding: nil)
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(isExpanded ? card.fallbackText : workAdeCardCollapsedAccessibilityLabel(card))
+    .accessibilityLabel(isExpanded ? card.fallbackText : collapsedAccessibilityText)
     .workCollapsedCardPeek(enabled: !isExpanded, onExpand: onToggle) {
       expandedPeekBody
     }
   }
 
-  /// The one-line form: glyph, `Title · PR #490`, pass/fail chips, chevron.
+  /// The one-line form: glyph, `Title · PR #490`, pass/fail chips, chevron. At
+  /// rest the line is the whole sentence, with the time of the last update.
   private var collapsedRow: some View {
     WorkCollapsedCardRow(
-      systemImage: workAdeCardCollapsedGlyph(card),
+      systemImage: isAtRest ? workRestingCiGlyph : workAdeCardCollapsedGlyph(card),
       glyphTint: accentTint,
-      summary: workAdeCardCollapsedSummary(card),
+      summary: isAtRest ? card.fallbackText : workAdeCardCollapsedSummary(card),
+      summaryLineLimit: isAtRest ? 2 : 1,
       chips: workAdeCardCollapsedChips(card),
-      accessibilityText: workAdeCardCollapsedAccessibilityLabel(card),
+      accessibilityText: collapsedAccessibilityText,
       onToggle: onToggle
     )
+  }
+
+  private var collapsedAccessibilityText: String {
+    isAtRest ? "\(card.fallbackText), collapsed" : workAdeCardCollapsedAccessibilityLabel(card)
   }
 
   private var expandedPeekBody: some View {
@@ -5746,6 +5772,12 @@ struct WorkAdeCardView: View, Equatable {
       let actions = card.actions.filter { onAction != nil || ($0.id == "open" && target != nil) }
       let rows = workAdeCardCandidateRows(card)
       header(deeplink: target)
+      if isAtRest, let updateText = workRestingCiUpdateText(card) {
+        Text(updateText)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 12)
+      }
       if card.degradedReason != nil || card.isStale == true { degradedStatus }
       if !card.metrics.isEmpty { metricsRow }
       if !rows.isEmpty { detailRows(rows) }
@@ -5819,7 +5851,11 @@ struct WorkAdeCardView: View, Equatable {
 
   @ViewBuilder
   private var statusGlyph: some View {
-    if card.isTerminal {
+    if isAtRest {
+      Image(systemName: workRestingCiGlyph)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(accentTint)
+    } else if card.isTerminal {
       let tone = accentTone
       Image(systemName: tone == .warning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
         .font(.system(size: 11, weight: .semibold))
@@ -6176,6 +6212,59 @@ private func workAdeCardCandidateRows(_ card: WorkAdeCardModel) -> [WorkAdeCardR
   // Mobile's selected checks treatment is failures-only. A green run stays
   // one line; failed checks earn the small amount of transcript space.
   return card.rows.filter { $0.icon == .fail || $0.tone == .warning }
+}
+
+/// How old the last update of a live CI card can be before it stops reading as
+/// running. A new push gets its own card, so the one before it can stay live.
+private let workCiCardRestsAfter: TimeInterval = 6 * 60 * 60
+private let workRestingCiGlyph = "pause.circle"
+
+/// A live CI card that nothing updates now. Only its computer reads GitHub for
+/// it, so it rests while that computer does (`computerAtRest`).
+func workAdeCardIsAtRest(_ card: WorkAdeCardModel, computerAtRest: Bool, now: Date = Date()) -> Bool {
+  guard card.variant == "pr_ci", !card.isTerminal else { return false }
+  if computerAtRest { return true }
+  guard let updatedAt = workParsedDate(card.lastUpdateAt) else { return false }
+  return now.timeIntervalSince(updatedAt) > workCiCardRestsAfter
+}
+
+/// "last update 3:12 PM", with the day when it is not today's.
+func workRestingCiUpdateText(_ card: WorkAdeCardModel, now: Date = Date()) -> String? {
+  workParsedDate(card.lastUpdateAt).map { date in
+    let time = Calendar.current.isDate(date, inSameDayAs: now)
+      ? date.formatted(date: .omitted, time: .shortened)
+      : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+    return "last update \(time)"
+  }
+}
+
+/// What a live CI card says at rest: "CI was running · PR #490 · last update
+/// 3:12 PM". How the run ended is unknown, so no count keeps a pass or fail
+/// color, and the failed rows, the meter and the read error go.
+func workRestingCiCard(_ card: WorkAdeCardModel, now: Date = Date()) -> WorkAdeCardModel {
+  let title = "CI was running"
+  // "PR #490 · <run name or reason>": the rest is about the running state.
+  let subtitle = card.subtitle?.components(separatedBy: " · ").first
+  return WorkAdeCardModel(
+    id: card.id,
+    variant: card.variant,
+    isTerminal: card.isTerminal,
+    title: title,
+    subtitle: subtitle,
+    metrics: card.metrics.map { WorkAdeCardMetric(label: $0.label, value: $0.value, tone: .neutral) },
+    rows: [],
+    progress: nil,
+    navTarget: card.navTarget,
+    actions: card.actions,
+    durationMs: nil,
+    degradedReason: nil,
+    isStale: nil,
+    rowsTruncated: nil,
+    fallbackText: [title, subtitle, workRestingCiUpdateText(card, now: now)].compactMap { $0 }.joined(separator: " · "),
+    turnId: card.turnId,
+    timestamp: card.timestamp,
+    lastUpdateAt: card.lastUpdateAt
+  )
 }
 
 func workAdeCardToneColor(_ tone: WorkAdeCardTone) -> Color {

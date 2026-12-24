@@ -2163,7 +2163,8 @@ extension WorkSessionDestinationContent {
         lane: resolvedLane,
         pullRequests: localItems,
         remoteSummary: nil,
-        githubPrs: cachedGithubItems
+        githubPrs: cachedGithubItems,
+        savedPr: savedCloudLanePr
       )
       if let cachedTag = cachedResolution.tag {
         lanePrTag = cachedTag
@@ -2192,7 +2193,8 @@ extension WorkSessionDestinationContent {
       lane: resolvedLane,
       pullRequests: localItems,
       remoteSummary: remoteSummary,
-      githubPrs: latestGithubItems
+      githubPrs: latestGithubItems,
+      savedPr: savedCloudLanePr
     )
 
     let stillCurrent = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
@@ -2209,7 +2211,11 @@ extension WorkSessionDestinationContent {
       && (lanePrSummary != nil || resolution.tag == nil)
     if !keepsShownPr {
       if lanePrSummary != resolution.summary { lanePrSummary = resolution.summary }
-      if lanePrTag != resolution.tag { lanePrTag = resolution.tag }
+      // Nothing here is live while the computer rests: GitHub's own answer,
+      // read before, stays over an older row.
+      let keepsNewerTag = savedCloudCopyAccountKey != nil && !laneChanged
+        && workChatPrTagIsNewer(lanePrTag, than: resolution.tag)
+      if !keepsNewerTag, lanePrTag != resolution.tag { lanePrTag = resolution.tag }
       if laneOpenPr != resolution.mappedPr { laneOpenPr = resolution.mappedPr }
     }
 
@@ -2225,6 +2231,48 @@ extension WorkSessionDestinationContent {
     // back to the primary rather than blanking the badge.
     if let picked = selectedChatPrId, !chatPrs.contains(where: { $0.id == picked }) {
       selectedChatPrId = nil
+    }
+    rememberLanePr()
+    await refreshRestingLanePr(laneId: trimmed, force: forceGithubRefresh, ownershipToken: ownershipToken)
+  }
+
+  /// The pull request the account saved for this chat's lane, while its DAEX
+  /// Cloud computer has no live link; nil for every other chat.
+  @MainActor
+  var savedCloudLanePr: CloudLanePr? {
+    guard !personalChat, let accountKey = savedCloudCopyAccountKey,
+          let laneId = (session ?? initialSession)?.laneId else { return nil }
+    return workChatSavedLanePr(workSavedCloudLanePrs(accountKey: accountKey, laneId: laneId), sessionId: sessionId)
+  }
+
+  /// GitHub's own state of the pull request on screen while the chat's
+  /// computer rests, read from the phone: no request goes to the computer, so
+  /// none wakes it. With no answer the saved state stays. A merge is final; a
+  /// closed one is read again only when the person asks (`force`).
+  @MainActor
+  private func refreshRestingLanePr(laneId: String, force: Bool, ownershipToken: Int?) async {
+    guard !personalChat, savedCloudCopyAccountKey != nil,
+          let shown = lanePrTag, shown.state != "merged", force || shown.state != "closed",
+          let ref = prGitHubCoordinates(fromUrl: shown.githubUrl),
+          let repo = GitHubDirectRepoRef(owner: ref.repoOwner, name: ref.repoName)
+    else { return }
+    guard case .success(let detail) = await GitHubDirectClient.shared.getPull(repo, number: ref.githubPrNumber) else { return }
+    // The same claims as in `resolveLaneOpenPr`: the read suspended this task.
+    guard !Task.isCancelled,
+          headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == laneId,
+          ownershipToken == nil || ownershipToken == prDetailsRequestToken,
+          lanePrTag?.githubUrl == shown.githubUrl
+    else { return }
+    let fresh = workChatLanePrTag(shown, updatedFrom: detail.pull)
+    if lanePrTag != fresh { lanePrTag = fresh }
+    // The rows the tag came from say the same, or the next list puts it back.
+    if var row = laneOpenPr, row.githubPrNumber == fresh.githubPrNumber, row.state != fresh.state {
+      row.state = fresh.state
+      laneOpenPr = row
+    }
+    if var summary = lanePrSummary, summary.githubPrNumber == fresh.githubPrNumber, summary.state != fresh.state {
+      summary.state = fresh.state
+      lanePrSummary = summary
     }
     rememberLanePr()
   }
@@ -2751,21 +2799,25 @@ struct WorkChatPrResolution {
   var summary: PrSummary?
 }
 
+/// `savedPr`: the account's own record of a resting lane, for when no list
+/// this phone holds names a pull request.
 func workChatResolveLanePr(
   lane: LaneSummary?,
   pullRequests: [PullRequestListItem],
   remoteSummary: PrSummary?,
-  githubPrs: [GitHubPrListItem]
+  githubPrs: [GitHubPrListItem],
+  savedPr: CloudLanePr? = nil
 ) -> WorkChatPrResolution {
-  let tag: LanePrTag?
+  var tag: LanePrTag?
   if let remoteSummary {
     tag = workChatLanePrTag(from: remoteSummary)
   } else if let lane {
     tag = selectLaneTabPrTag(lane: lane, pullRequests: pullRequests, githubPrs: githubPrs)
   } else if let pr = pullRequests.sorted(by: lanePrTagPrecedes).first {
     tag = workChatLanePrTag(from: pr)
-  } else {
-    tag = nil
+  }
+  if tag == nil, let savedPr {
+    tag = workChatLanePrTag(from: savedPr)
   }
   return WorkChatPrResolution(
     tag: tag,
@@ -2800,6 +2852,68 @@ func workChatLanePrTag(from pr: PrSummary) -> LanePrTag {
     updatedAt: pr.updatedAt,
     stack: pr.stack
   )
+}
+
+extension CloudLanePr: LanePrComparable {
+  /// The lane index knows a number and no state: open until GitHub says more.
+  var lanePrState: String { state ?? "open" }
+  var lanePrUpdatedAt: String {
+    updatedAt.map { Date(timeIntervalSince1970: $0 / 1000).formatted(.iso8601) } ?? ""
+  }
+  var lanePrNumber: Int { number }
+}
+
+/// The pull requests the account saved for a lane, by the lane id of any machine.
+@MainActor
+func workSavedCloudLanePrs(accountKey: String, laneId: String) -> [CloudLanePr] {
+  CloudAtRestStore.shared.lanePrs(machineKey: accountKey, laneId: workParseRemoteLaneId(laneId)?.laneId ?? laneId)
+}
+
+/// The saved pull request one chat shows, by the rules of
+/// `scopeLaneChatPrsByLinks`: never one this chat unlinked or another chat on
+/// the lane claimed. One with no links at all (the lane index knows none) is
+/// every chat's of that lane.
+func workChatSavedLanePr(_ prs: [CloudLanePr], sessionId: String) -> CloudLanePr? {
+  prs.filter { pr in
+    if pr.dismissedChatSessionIds?.contains(sessionId) == true { return false }
+    let linked = Set(pr.chatSessionIds ?? [])
+    let crossLane = Set(pr.crossLaneChatSessionIds ?? [])
+    return linked.contains(sessionId) || crossLane.contains(sessionId) || linked.isSubset(of: crossLane)
+  }
+  .min(by: lanePrTagPrecedes)
+}
+
+func workChatLanePrTag(from pr: CloudLanePr) -> LanePrTag {
+  LanePrTag(
+    source: .github,
+    prId: nil,
+    githubPrNumber: pr.number,
+    githubUrl: prGitHubUrl(repoOwner: pr.repoOwner, repoName: pr.repoName, githubPrNumber: pr.number)?.absoluteString ?? "",
+    title: pr.title ?? "",
+    state: pr.lanePrState,
+    headBranch: pr.headBranch ?? "",
+    updatedAt: pr.lanePrUpdatedAt
+  )
+}
+
+/// `tag` with what GitHub answers about that pull request now.
+func workChatLanePrTag(_ tag: LanePrTag, updatedFrom pull: GitHubDirectPull) -> LanePrTag {
+  var next = tag
+  next.title = nonEmptyTrimmed(pull.title) ?? tag.title
+  next.state = pull.merged ? "merged" : pull.state == "open" && pull.draft ? "draft" : pull.state
+  next.headBranch = nonEmptyTrimmed(pull.headRef) ?? tag.headBranch
+  next.updatedAt = pull.updatedAt ?? tag.updatedAt
+  return next
+}
+
+/// Whether `shown` is a newer reading of the same pull request than `other`.
+/// A merge is final, whatever the times say.
+func workChatPrTagIsNewer(_ shown: LanePrTag?, than other: LanePrTag?) -> Bool {
+  guard let shown, let other,
+        shown.githubUrl.caseInsensitiveCompare(other.githubUrl) == .orderedSame else { return false }
+  if shown.state == "merged" || other.state == "merged" { return shown.state == "merged" }
+  guard let shownAt = workParsedDate(shown.updatedAt) else { return false }
+  return workParsedDate(other.updatedAt).map { shownAt > $0 } ?? true
 }
 
 func workChatMappedPullRequest(

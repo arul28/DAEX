@@ -166,6 +166,51 @@ struct CloudComputerTruth: Decodable, Equatable {
   }
 }
 
+/// One pull request of a cloud lane, known with no computer awake
+/// (`CloudLanePr`). It is a bookmark: GitHub has the live state, by repository
+/// and number. The account can know no more than those two, so the rest is
+/// optional, and nil means unknown.
+struct CloudLanePr: Decodable, Hashable {
+  let number: Int
+  let title: String?
+  /// `open`, `draft`, `merged` or `closed`.
+  let state: String?
+  /// The repository the pull request is in, not the fork its head can be in.
+  let repoOwner: String
+  let repoName: String
+  let headBranch: String?
+  let baseBranch: String?
+  /// `owner/name` of the head's repository; another one for a fork.
+  let headRepoFullName: String?
+  /// GitHub's own change time (ms), as last read.
+  let updatedAt: Double?
+  /// The chat links, as `PrSummary` has them; left out when there are none.
+  let chatSessionIds: [String]?
+  let crossLaneChatSessionIds: [String]?
+  let dismissedChatSessionIds: [String]?
+
+  private enum CodingKeys: String, CodingKey {
+    case number, title, state, repoOwner, repoName, headBranch, baseBranch, headRepoFullName, updatedAt
+    case chatSessionIds, crossLaneChatSessionIds, dismissedChatSessionIds
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    number = try c.decode(Int.self, forKey: .number)
+    title = c.lenient(String.self, forKey: .title)
+    state = c.lenient(String.self, forKey: .state)
+    repoOwner = try c.decode(String.self, forKey: .repoOwner)
+    repoName = try c.decode(String.self, forKey: .repoName)
+    headBranch = c.lenient(String.self, forKey: .headBranch)
+    baseBranch = c.lenient(String.self, forKey: .baseBranch)
+    headRepoFullName = c.lenient(String.self, forKey: .headRepoFullName)
+    updatedAt = c.lenient(Double.self, forKey: .updatedAt)
+    chatSessionIds = c.lenient([String].self, forKey: .chatSessionIds)
+    crossLaneChatSessionIds = c.lenient([String].self, forKey: .crossLaneChatSessionIds)
+    dismissedChatSessionIds = c.lenient([String].self, forKey: .dismissedChatSessionIds)
+  }
+}
+
 /// One cloud lane in the overview: on a computer, or without one.
 struct CloudLaneOverview: Decodable, Equatable {
   let laneId: String
@@ -179,8 +224,10 @@ struct CloudLaneOverview: Decodable, Equatable {
   /// Set when the lane has no computer now (`reason`: why it was freed).
   let withoutComputerReason: String?
   let prState: String?
+  /// The lane's pull requests; nil from an older server, which does not list them.
+  let prs: [CloudLanePr]?
 
-  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState }
+  private enum CodingKeys: String, CodingKey { case laneId, laneName, laneColor, branch, machineKey, computer, withoutComputer, prState, prs }
   private struct Without: Decodable { let reason: String? }
 
   init(from decoder: Decoder) throws {
@@ -193,6 +240,7 @@ struct CloudLaneOverview: Decodable, Equatable {
     computer = c.lenient(CloudComputerTruth.self, forKey: .computer)
     withoutComputerReason = c.lenient(Without.self, forKey: .withoutComputer).map { $0.reason ?? "other" }
     prState = c.lenient(String.self, forKey: .prState)
+    prs = c.lenient(ADELossyArray<CloudLanePr>.self, forKey: .prs)?.wrappedValue
   }
 }
 
@@ -1261,6 +1309,12 @@ final class CloudAtRestStore: ObservableObject {
       }) { return lane }
     }
     return nil
+  }
+
+  /// The pull requests saved for one lane: under this computer's key, else
+  /// under the key of the lane's other computer (a replaced one).
+  func lanePrs(machineKey: String, laneId: String) -> [CloudLanePr] {
+    (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
   }
 
   /// Reads one project's overview, unless it was read in the last 15 s. A

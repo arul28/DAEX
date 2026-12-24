@@ -1,11 +1,14 @@
 import {
   CLOUD_GIT_MAX_CHANGED,
   CLOUD_GIT_SUMMARY_MAX_BYTES,
+  CLOUD_LANE_MAX_PRS,
+  CLOUD_LANE_PR_MAX_CHATS,
   CLOUD_PATHS,
   type CloudGitChangedFile,
   type CloudGitSummary,
   type CloudGitSummaryCounts,
   type CloudGitSummaryInput,
+  type CloudLanePr,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json } from "./http";
 import { projectKeysOf } from "./repositoryAddresses";
@@ -18,11 +21,12 @@ import { logCloud, type CloudEnv } from "./store";
  * computer saves each lane's branch, ahead/behind and changed files at its
  * idle step and before a delete, so the Git panel reads while it sleeps or
  * after it is gone. One summary per (machine, lane); an older read never
- * replaces a newer one. File paths are the person's: the whole summary is
- * sealed, only the changed-file count is plain.
+ * replaces a newer one. File paths and pull request titles are the person's:
+ * the whole summary is sealed, only the changed-file count is plain.
  */
 
-const BODY_OVERHEAD_BYTES = 8 * 1024;
+/** Room beside the Git facts, with the most a full `prs` list takes: it never makes a summary too large. */
+const BODY_OVERHEAD_BYTES = 56 * 1024;
 const MAX_LIST = 200;
 
 const notFound = () => fail("not_found", "DAEX Cloud has no Git summary for that lane.", 404);
@@ -47,6 +51,45 @@ const count = (value: unknown, max = 1_000_000_000): number | null =>
   typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max ? value : null;
 const text = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
 
+const REPO_PART = /^[A-Za-z0-9._-]{1,100}$/;
+const REPO_FULL_NAME = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
+
+function readChatIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))].slice(-CLOUD_LANE_PR_MAX_CHATS);
+}
+
+/** The first `CLOUD_LANE_MAX_PRS` readable ones; undefined when the computer sent no list. A bad entry never costs the lane its summary. */
+function readPrs(value: unknown): CloudLanePr[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const prs: CloudLanePr[] = [];
+  for (const entry of value) {
+    if (prs.length >= CLOUD_LANE_MAX_PRS) break;
+    const pr = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
+    const number = count(pr.number);
+    const { repoOwner, repoName, state } = pr;
+    if (!number || typeof repoOwner !== "string" || !REPO_PART.test(repoOwner) || typeof repoName !== "string" || !REPO_PART.test(repoName)) continue;
+    const chats = readChatIds(pr.chatSessionIds);
+    const crossLaneChats = readChatIds(pr.crossLaneChatSessionIds);
+    const dismissedChats = readChatIds(pr.dismissedChatSessionIds);
+    prs.push({
+      number,
+      title: text(pr.title, 300),
+      state: state === "open" || state === "draft" || state === "merged" || state === "closed" ? state : null,
+      repoOwner,
+      repoName,
+      headBranch: text(pr.headBranch, 250),
+      baseBranch: text(pr.baseBranch, 250),
+      headRepoFullName: typeof pr.headRepoFullName === "string" && REPO_FULL_NAME.test(pr.headRepoFullName) ? pr.headRepoFullName : null,
+      updatedAt: count(pr.updatedAt, Number.MAX_SAFE_INTEGER),
+      ...(chats.length ? { chatSessionIds: chats } : {}),
+      ...(crossLaneChats.length ? { crossLaneChatSessionIds: crossLaneChats } : {}),
+      ...(dismissedChats.length ? { dismissedChatSessionIds: dismissedChats } : {}),
+    });
+  }
+  return prs;
+}
+
 function readSummaryInput(value: unknown): CloudGitSummaryInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
@@ -61,6 +104,7 @@ function readSummaryInput(value: unknown): CloudGitSummaryInput | null {
     if (!path) return null;
     changed.push({ path, status: text(file?.status, 20) ?? "M", added: count(file?.added) ?? 0, removed: count(file?.removed) ?? 0 });
   }
+  const prs = readPrs(record.prs);
   return {
     branch: text(record.branch, 250),
     upstream: text(record.upstream, 300),
@@ -70,6 +114,7 @@ function readSummaryInput(value: unknown): CloudGitSummaryInput | null {
     dirty: record.dirty === true || changed.length > 0,
     changed,
     truncated: record.truncated === true || record.changed.length > CLOUD_GIT_MAX_CHANGED,
+    ...(prs ? { prs } : {}),
     checkedAt,
   };
 }
@@ -84,7 +129,7 @@ async function summaryOf(keys: UserKeys, row: GitRow): Promise<CloudGitSummary |
   return { ...input, machineKey: row.machine_key, laneId: row.lane_id, instanceId: row.instance_id, projectKey: row.project_key, updatedAt: row.updated_at };
 }
 
-/** The overview's form: counts only, no file list. */
+/** The overview's form: counts and pull requests, no file list. */
 export function countsOf(summary: CloudGitSummary): CloudGitSummaryCounts {
   const { changed, ...rest } = summary;
   return {

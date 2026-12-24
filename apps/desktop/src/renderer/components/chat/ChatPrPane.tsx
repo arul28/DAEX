@@ -8,17 +8,23 @@ import {
 } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import type { OpenProjectBinding, PrCheck, PrReview, PrStatus, PrSummary, StackLinkOffer } from "../../../shared/types";
+import type { GitHubPrListItem, OpenProjectBinding, PrCheck, PrReview, PrStatus, PrSummary, StackLinkOffer } from "../../../shared/types";
 import { PrDetailPane, type PrDetailRuntime } from "../prs/detail/PrDetailPane";
 import { PrsProvider } from "../prs/state/PrsContext";
 import { PrSwitcherMenu, PrSwitcherStepper, type PrSwitcher } from "../prs/shared/PrSwitcher";
 import { subscribeChatPrSelections, takeChatPrSelection } from "./chatPrPaneRequests";
 import { ChatPrInlineCreator, inputBase } from "./ChatPrInlineCreator";
 import { refreshLinkedPrCoalesced } from "../../lib/prReadCache";
+import { useAccountGithubPull } from "../../lib/useAccountGithubReads";
 import { useWindowMachineGithubPrs } from "../../lib/useWindowMachineGithubPrs";
+import { formatClockTime } from "../../lib/format";
+import { usePaneOffScreen } from "../../lib/parkedSurface";
 import type { CloudMachine } from "../../../shared/adeCloud";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { useCloudComputerAsleep } from "../remoteTargets/useCloudComputer";
 import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
+import { sliceUpdatedAtMs } from "../../state/crossMachineLaneMemory";
+import { restingPr, samePullRequest } from "../../state/savedPullRequests";
 import { useChatRuntimeScopeForPin } from "./ChatRuntimeScope";
 import { pipelineStateOf } from "../../../shared/prPipelineState";
 import { openLanePr, pickChatLanePrs, pickPrimaryPr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
@@ -211,42 +217,91 @@ export type ChatPrPaneProps = {
   onPrChange?: (pr: PrSummary | null) => void;
 };
 
-/** A sleeping computer's PR, read from GitHub by the window's own machine; only actions that touch the lane's files wake it. */
+/**
+ * A resting computer's PR, read from GitHub by this window; only actions that
+ * touch the lane's files wake it. A computer this window has no connection to
+ * (asleep, or deleted: a `cloud-saved:` pin) can't be asked for its rows either.
+ */
 export const ChatPrPane = React.memo(function ChatPrPane(props: ChatPrPaneProps) {
   const asleep = useCloudComputerAsleep(props.runtimePin ?? null);
-  return asleep ? <ChatPrPaneAsleep {...props} /> : <ChatPrPaneLive {...props} />;
+  return asleep || isAccountAnsweredPin(props.runtimePin)
+    ? <ChatPrPaneAsleep {...props} />
+    : <ChatPrPaneLive {...props} />;
 });
 
-function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin }: ChatPrPaneProps) {
-  const pinMachine = useMachineEntryForBinding(runtimePin ?? null);
-  const scope = useChatRuntimeScopeForPin(runtimePin ?? null, laneId);
-  const { pullRequests: github, readFailed, retry } = useWindowMachineGithubPrs(!scope.isActiveBinding);
+function listedPr(pr: GitHubPrListItem): GitHubPrListItem {
+  return pr.isDraft && pr.state === "open" ? { ...pr, state: "draft" } : pr;
+}
 
+function RestingPrLink({ pr, note = null }: { pr: Pick<PrSummary, "githubPrNumber" | "githubUrl" | "title" | "state">; note?: string | null }) {
+  return (
+    <div className="min-w-0">
+      <a href={pr.githubUrl} target="_blank" rel="noreferrer" className="block truncate text-fg underline">
+        #{pr.githubPrNumber} {pr.title} ({pr.state})
+      </a>
+      {note ? <p className="text-[11px] text-muted-fg">{note}</p> : null}
+    </div>
+  );
+}
+
+/** A known PR: GitHub's own answer for its number, else the machine's list, else the saved row with its time. */
+function SavedPrLink({ pr, listed, savedAtMs, onScreen }: { pr: PrSummary; listed: GitHubPrListItem | null; savedAtMs: number | null; onScreen: boolean }) {
+  const { pull, error, supported } = useAccountGithubPull(
+    { owner: pr.repoOwner, name: pr.repoName },
+    pr.githubPrNumber,
+    onScreen && (pr.state === "open" || pr.state === "draft"),
+  );
+  // A merge is final: a machine's list from before it does not reopen it.
+  if (!pull && listed && pr.state !== "merged") return <RestingPrLink pr={listedPr(listed)} />;
+  const githubSilent = !pull && (error != null || !supported);
+  return <RestingPrLink pr={restingPr(pr, pull)} note={githubSilent && savedAtMs != null ? `Saved ${formatClockTime(savedAtMs)}` : null} />;
+}
+
+function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = null, visitingPrId = null }: ChatPrPaneProps) {
+  const pinMachine = useMachineEntryForBinding(runtimePin);
+  const scope = useChatRuntimeScopeForPin(runtimePin, laneId);
+  // A parked project or tab keeps this pane mounted: it asks GitHub nothing until it shows again.
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const onScreen = !usePaneOffScreen(paneRef, { parked: true });
   const lane = useMemo(() => ({
     id: laneId,
     laneType: scope.lane?.laneType ?? "worktree",
-    branchRef: scope.lane?.branchRef ?? branchName ?? "",
+    // A saved lane can name no branch: "" is not one.
+    branchRef: scope.lane?.branchRef || branchName || "",
     baseRef: scope.lane?.baseRef ?? "",
     branchDrift: null,
   }), [branchName, laneId, scope.lane?.baseRef, scope.lane?.branchRef, scope.lane?.laneType]);
-  const live = github ? selectGithubLanePrTags(lane, github) : [];
-  // The saved link: the PRs the last read of that computer's lanes carried,
-  // picked as the chat header picks them.
-  const saved = pickChatLanePrs(lane, selectPrsForChatInLane(pinMachine?.prs ?? [], laneId, sessionId), sessionId)?.prs ?? [];
-  const rows = live.length
-    ? live.map((pr) => ({ key: pr.githubUrl, title: pr.title, number: pr.githubPrNumber, url: pr.githubUrl, state: pr.state }))
-    : saved.map((pr) => ({ key: pr.githubUrl ?? pr.id, title: pr.title, number: pr.githubPrNumber, url: pr.githubUrl, state: pr.state }));
+  // The saved links: the PRs the last read of that computer's lanes or the
+  // account carried, picked as the chat header picks them. A PR known by its
+  // number wins over one that only shares the branch.
+  const savedPrs = pinMachine?.prs;
+  const saved = useMemo(() => {
+    const visiting = visitingPrId ? savedPrs?.find((pr) => pr.id === visitingPrId) : null;
+    if (visiting) return [visiting];
+    return pickChatLanePrs(lane, selectPrsForChatInLane(savedPrs ?? [], laneId, sessionId), sessionId)?.prs ?? [];
+  }, [lane, laneId, savedPrs, sessionId, visitingPrId]);
+  const { pullRequests: github, readFailed, readable, retry } = useWindowMachineGithubPrs(scope.binding, { findByBranch: onScreen && saved.length === 0 });
+  const found = saved.length === 0 && github ? selectGithubLanePrTags(lane, github) : [];
+  const hasRows = saved.length > 0 || found.length > 0;
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
-      {rows.map((row) => (
-        <a key={row.key} href={row.url ?? undefined} target="_blank" rel="noreferrer" className="truncate text-fg underline">
-          #{row.number} {row.title} ({row.state})
-        </a>
+    <div ref={paneRef} className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
+      {saved.map((pr) => (
+        <SavedPrLink
+          key={pr.id}
+          pr={pr}
+          listed={github?.find((item) => samePullRequest(item, pr)) ?? null}
+          onScreen={onScreen}
+          savedAtMs={pr.lastSyncedAt ? Date.parse(pr.lastSyncedAt) : sliceUpdatedAtMs(pinMachine)}
+        />
       ))}
-      {!rows.length && readFailed ? (
+      {found.map((pr) => <RestingPrLink key={pr.id} pr={listedPr(pr)} />)}
+      {hasRows ? null : github ? (
+        <p className="text-muted-fg">No pull request found for this lane.</p>
+      ) : readFailed ? (
         <Banner layout="inline" model={{ id: "chat-pr-asleep-read", tone: "error", title: "Couldn't read this lane's pull request", report: false, actions: [{ label: "Try again", onClick: retry }] }} />
-      ) : null}
-      {!rows.length && !readFailed ? <p className="text-muted-fg">No pull request found for this lane.</p> : null}
+      ) : (
+        <p className="text-muted-fg">{readable ? "Loading…" : "GitHub can't be read from here, so this lane's pull request isn't known."}</p>
+      )}
     </div>
   );
 }
@@ -280,7 +335,7 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
   const laneForPr = useMemo(() => ({
     id: laneId,
     laneType,
-    branchRef: laneBranchRef ?? branchName ?? "",
+    branchRef: laneBranchRef || branchName || "",
     baseRef: laneBaseRef ?? "",
     branchDrift: laneHeadBranchRef
       ? { expectedBranchRef: laneExpectedBranchRef, headBranchRef: laneHeadBranchRef }
@@ -700,6 +755,15 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laneId, navigate, pinMachineId, pinMachineName, runtimePinKey, scope.isActiveBinding]);
 
+  // A PR with no row on the chat's machine is read by its coordinates.
+  const prOwner = pr?.repoOwner ?? "";
+  const prRepo = pr?.repoName ?? "";
+  const prNumber = pr?.githubPrNumber ?? 0;
+  const prCoords = useMemo(
+    () => ({ repoOwner: prOwner, repoName: prRepo, githubPrNumber: prNumber }),
+    [prNumber, prOwner, prRepo],
+  );
+
   if (variant === "tools") {
     if (loading) {
       return <p className="px-3 py-6 text-center text-[12px] text-fg/40">Loading…</p>;
@@ -717,6 +781,8 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
                 reviews={reviews ?? undefined}
                 lanes={scope.lane ? [scope.lane] : []}
                 mergeMethod="squash"
+                unmapped={Boolean(pr.unmapped)}
+                githubCoords={prCoords}
                 runtime={detailRuntime}
                 prSwitcher={prSwitcher}
                 autoOpenMergeCard={false}

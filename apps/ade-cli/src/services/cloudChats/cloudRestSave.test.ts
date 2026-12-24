@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
 import { ROUTINE_EVENT_FILTERS_PER_TOPIC, ROUTINE_EVENT_NUMBERS_MAX, type RoutineEventFilter } from "../../../../desktop/src/shared/routineEventFilter";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
+import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 
 describe("splitCapsule", () => {
   const bytes = (length: number) => Uint8Array.from({ length }, (_, index) => index % 251);
@@ -362,6 +364,79 @@ describe("createCloudRestSave @ menu", () => {
     await createCloudRestSave({ ...options, adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-")) })
       .save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
     expect(saved.map((body) => (body as { partial?: boolean }).partial ?? false)).toEqual([false, false, false, true]);
+  });
+});
+
+describe("createCloudRestSave Git summaries", () => {
+  // The account shows this list while the computer sleeps. A list that never compares equal would send every lane at every rest.
+  it("saves each lane's pull requests with its Git summary, again only after one changes, and leaves the list out when it can't be read", async () => {
+    const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-git-"));
+    execFileSync("git", ["init", "--quiet", "--initial-branch=fix-1", worktree]);
+    const secret = `ghp_${"a1B2".repeat(9)}`;
+    const pr = (number: number, extra: Partial<LanePullRequest> = {}) => ({
+      id: `pr-${number}`, laneId: "lane-1", githubPrNumber: number, title: `Fix ${number}`, state: "merged", repoOwner: "acme", repoName: "widgets",
+      headBranch: "fix-1", baseBranch: "main", headRepoFullName: "acme/widgets", updatedAt: "2026-12-24T10:00:00Z", lastSyncedAt: "2026-12-24T11:00:00Z", ...extra,
+    }) as LanePullRequest;
+    let prs = [
+      ...Array.from({ length: 11 }, (_, at) => pr(at + 10)),
+      pr(5, { state: "open", title: `Use ${secret}`, headRepoFullName: "helper/widgets", chatSessionIds: ["chat-1", "chat-2"], crossLaneChatSessionIds: ["chat-2"], dismissedChatSessionIds: ["chat-3"] }),
+    ];
+    let unreadable = false;
+    const runtime = {
+      projectId: "project-1",
+      projectRoot: worktree,
+      sessionService: { list: () => [] },
+      laneService: { list: async () => [{ id: "lane-1", laneType: "worktree", worktreePath: worktree }] },
+      prService: {
+        listForLanes: (laneIds: string[]) => {
+          if (unreadable) throw new Error("database is locked");
+          return new Map(laneIds.map((laneId) => [laneId, prs]));
+        },
+      },
+    } as unknown as AdeRuntime;
+    const saved: Array<{ prs?: Array<{ number: number; title: string | null; state: string }> }> = [];
+    const api = {
+      putGitSummary: async (_machine: string, _lane: string, body: { summary: (typeof saved)[number] }) => {
+        saved.push(body.summary);
+        return { ok: true, kept: true };
+      },
+      putEventWakes: async () => null,
+    } as unknown as CloudApiClient;
+    const saver = createCloudRestSave({
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-")),
+      instanceId: "instance-1",
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => api,
+      machineKey: () => "machine-1",
+      openRuntimes: async () => [{ projectId: "project-1", runtime }],
+      flushChats: async () => ({}) as CloudChatUploadPendingResult,
+      accountUserId: () => null,
+    });
+    const save = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+
+    await save();
+    // The open one comes first, so the cap can only cost old history.
+    expect(saved.map((summary) => summary.prs?.map((row) => row.number))).toEqual([[5, 20, 19, 18, 17, 16, 15, 14, 13, 12]]);
+    expect(saved[0]!.prs![0]).toEqual({
+      number: 5, title: expect.not.stringContaining(secret), state: "open", repoOwner: "acme", repoName: "widgets", headBranch: "fix-1", baseBranch: "main",
+      headRepoFullName: "helper/widgets", updatedAt: Date.parse("2026-12-24T10:00:00Z"), chatSessionIds: ["chat-1", "chat-2"], crossLaneChatSessionIds: ["chat-2"], dismissedChatSessionIds: ["chat-3"],
+    });
+
+    // Read again since, in another order: nothing about the pull requests changed.
+    prs = [...prs].reverse().map((row) => ({ ...row, lastSyncedAt: "2026-12-24T12:00:00Z" }));
+    await save();
+    expect(saved).toHaveLength(1);
+
+    prs = prs.map((row) => (row.githubPrNumber === 5 ? { ...row, state: "merged" as const } : row));
+    await save();
+    expect(saved).toHaveLength(2);
+    // Merged, it is the oldest of twelve.
+    expect(saved[1]!.prs!.map((row) => row.number)).toEqual([20, 19, 18, 17, 16, 15, 14, 13, 12, 11]);
+
+    unreadable = true;
+    await save();
+    expect(saved).toHaveLength(3);
+    expect(saved[2]).not.toHaveProperty("prs");
   });
 });
 

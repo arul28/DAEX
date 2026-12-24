@@ -7,8 +7,8 @@
  *    last `CLOUD_SESSION_MAX_LINES` lines as text, a CLI's stored terminal
  *    screen (xterm), the `CLOUD_SESSION_MAX_PER_COMPUTER` newest. A copy
  *    whose terminal wrote nothing since the last save is not sent again.
- * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`), sent only when it
- *    changed.
+ * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`) with the lane's pull
+ *    requests, sent only when it changed.
  * 3b. The `@` menu per project (`PUT /cloud/mentions/:m`,
  *    `cloudMentionSnapshot.ts`): the rows the menu lists, the models it
  *    offers and each lane's file names, so a chat's menu reads the same while
@@ -51,6 +51,7 @@ import { gunzipSync, gzip as gzipCallback } from "node:zlib";
 import type {
   CloudGitChangedFile,
   CloudGitSummaryInput,
+  CloudLanePr,
   CloudSaveForRestReport,
   CloudSessionRowInput,
 } from "../../../../account-directory/src/cloud/contract";
@@ -58,6 +59,8 @@ import {
   CLOUD_CAPSULE_MAX_BYTES,
   CLOUD_CAPSULE_MAX_PART_BYTES,
   CLOUD_GIT_MAX_CHANGED,
+  CLOUD_LANE_MAX_PRS,
+  CLOUD_LANE_PR_MAX_CHATS,
   CLOUD_SESSION_MAX_BYTES,
   CLOUD_SESSION_MAX_LINES,
   CLOUD_SESSION_MAX_PER_COMPUTER,
@@ -78,6 +81,7 @@ import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/fi
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../../desktop/src/shared/types/sessions";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import type { LanePullRequest } from "../../../../desktop/src/main/services/prs/prService";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
 import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
@@ -358,6 +362,38 @@ function statusLetter(xy: string): string {
   const x = xy[0] ?? ".";
   const y = xy[1] ?? ".";
   return x !== "." ? x : y !== "." ? y : "M";
+}
+
+/**
+ * A lane's pull requests as its summary keeps them: open ones first, then the
+ * newest. Each field is what GitHub or the person last changed, never a time of
+ * this read, and the order is fixed: an unchanged list is never sent again.
+ */
+function cloudLanePrsOf(prs: readonly LanePullRequest[]): CloudLanePr[] {
+  const isOpen = (pr: LanePullRequest) => pr.state === "open" || pr.state === "draft";
+  const chats = (ids: readonly string[] | undefined) => (ids?.length ? ids.slice(-CLOUD_LANE_PR_MAX_CHATS) : null);
+  return [...prs]
+    .sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || b.githubPrNumber - a.githubPrNumber || a.id.localeCompare(b.id))
+    .slice(0, CLOUD_LANE_MAX_PRS)
+    .map((pr) => {
+      const linked = chats(pr.chatSessionIds);
+      const crossLane = chats(pr.crossLaneChatSessionIds);
+      const dismissed = chats(pr.dismissedChatSessionIds);
+      return {
+        number: pr.githubPrNumber,
+        title: redactSecrets(pr.title).slice(0, 300) || null,
+        state: pr.state,
+        repoOwner: pr.repoOwner,
+        repoName: pr.repoName,
+        headBranch: pr.headBranch || null,
+        baseBranch: pr.baseBranch || null,
+        headRepoFullName: pr.headRepoFullName,
+        updatedAt: Date.parse(pr.updatedAt) || null,
+        ...(linked ? { chatSessionIds: linked } : {}),
+        ...(crossLane ? { crossLaneChatSessionIds: crossLane } : {}),
+        ...(dismissed ? { dismissedChatSessionIds: dismissed } : {}),
+      };
+    });
 }
 
 /** A lane's Git summary from `git status --porcelain=v2 --branch -z` and `git diff --numstat -z HEAD`. */
@@ -1154,17 +1190,27 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       }
     });
 
-    // 3. A Git summary per lane, when it changed.
+    // 3. A Git summary per lane with its pull requests, when it changed.
     const gitTasks: Array<() => Promise<void>> = [];
     for (const runtime of runtimes) {
       const lanes = await runtimeLanes(runtime) ?? [];
+      // One read for every lane, from what the computer already stored. A list that could not be read is
+      // left out: "no list" makes the account fall back to its lane index, and an empty one says "none".
+      let prsOfLane: Map<string, LanePullRequest[]> | null = null;
+      try {
+        prsOfLane = runtime.prService?.listForLanes(lanes.map((lane) => lane.id)) ?? null;
+      } catch (error) {
+        logger.warn("cloud.rest_save_prs_read_failed", { error: errorText(error) });
+      }
       for (const lane of lanes) {
         if (!lane.worktreePath || !fs.existsSync(lane.worktreePath)) continue;
         gitTasks.push(async () => {
           if (!idle()) return;
           try {
-            const summary = await readLaneGitSummary(lane.worktreePath, Date.now());
-            if (!summary) return;
+            const git = await readLaneGitSummary(lane.worktreePath, Date.now());
+            if (!git) return;
+            const prs = prsOfLane?.get(lane.id);
+            const summary: CloudGitSummaryInput = prs ? { ...git, prs: cloudLanePrsOf(prs) } : git;
             const { checkedAt: _checkedAt, ...shape } = summary;
             const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
             if (state.git[lane.id] === hash) return;
