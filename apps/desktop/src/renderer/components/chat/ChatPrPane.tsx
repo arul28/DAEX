@@ -15,16 +15,16 @@ import { PrSwitcherMenu, PrSwitcherStepper, type PrSwitcher } from "../prs/share
 import { subscribeChatPrSelections, takeChatPrSelection } from "./chatPrPaneRequests";
 import { ChatPrInlineCreator, inputBase } from "./ChatPrInlineCreator";
 import { refreshLinkedPrCoalesced } from "../../lib/prReadCache";
-import { useAccountGithubPull } from "../../lib/useAccountGithubReads";
+import { useRestingPull } from "../../lib/useRestingPull";
 import { useWindowMachineGithubPrs } from "../../lib/useWindowMachineGithubPrs";
 import { formatClockTime } from "../../lib/format";
-import { usePaneOffScreen } from "../../lib/parkedSurface";
+import { useElementOffScreen } from "../../lib/parkedSurface";
 import type { CloudMachine } from "../../../shared/adeCloud";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { useCloudComputerAsleep } from "../remoteTargets/useCloudComputer";
 import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
 import { sliceUpdatedAtMs } from "../../state/crossMachineLaneMemory";
-import { restingPr, samePullRequest } from "../../state/savedPullRequests";
+import { restingPr, samePullRequest, withListedPr } from "../../state/savedPullRequests";
 import { useChatRuntimeScopeForPin } from "./ChatRuntimeScope";
 import { pipelineStateOf } from "../../../shared/prPipelineState";
 import { openLanePr, pickChatLanePrs, pickPrimaryPr, selectPrimaryLanePr } from "../../lib/lanePrBadge";
@@ -244,25 +244,24 @@ function RestingPrLink({ pr, note = null }: { pr: Pick<PrSummary, "githubPrNumbe
   );
 }
 
-/** A known PR: GitHub's own answer for its number, else the machine's list, else the saved row with its time. */
-function SavedPrLink({ pr, listed, savedAtMs, onScreen }: { pr: PrSummary; listed: GitHubPrListItem | null; savedAtMs: number | null; onScreen: boolean }) {
-  const { pull, error, supported } = useAccountGithubPull(
-    { owner: pr.repoOwner, name: pr.repoName },
-    pr.githubPrNumber,
-    onScreen && (pr.state === "open" || pr.state === "draft"),
-  );
-  // A merge is final: a machine's list from before it does not reopen it.
-  if (!pull && listed && pr.state !== "merged") return <RestingPrLink pr={listedPr(listed)} />;
+/** A known PR: GitHub's own answer for its number, else an online machine's list, else the saved row with its time. */
+function SavedPrLink({ pr, chatPin, savedAtMs, onScreen }: { pr: PrSummary; chatPin: OpenProjectBinding | null; savedAtMs: number | null; onScreen: boolean }) {
+  const { pull, error, supported } = useRestingPull(pr, onScreen && (pr.state === "open" || pr.state === "draft"));
   const githubSilent = !pull && (error != null || !supported);
-  return <RestingPrLink pr={restingPr(pr, pull)} note={githubSilent && savedAtMs != null ? `Saved ${formatClockTime(savedAtMs)}` : null} />;
+  const { pullRequests } = useWindowMachineGithubPrs(chatPin, { findByBranch: false, machineList: onScreen && githubSilent && pr.state !== "merged" });
+  const listed = githubSilent ? pullRequests?.find((item) => samePullRequest(item, pr)) : undefined;
+  // The list can be from before the save: it never opens a merged or closed one again by itself.
+  const shown = listed ? withListedPr(pr, listed) : restingPr(pr, pull);
+  const unconfirmed = githubSilent && (!listed || listedPr(listed).state !== shown.state);
+  return <RestingPrLink pr={shown} note={unconfirmed && savedAtMs != null ? `Saved ${formatClockTime(savedAtMs)}` : null} />;
 }
 
 function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = null, visitingPrId = null }: ChatPrPaneProps) {
   const pinMachine = useMachineEntryForBinding(runtimePin);
   const scope = useChatRuntimeScopeForPin(runtimePin, laneId);
   // A parked project or tab keeps this pane mounted: it asks GitHub nothing until it shows again.
-  const paneRef = useRef<HTMLDivElement | null>(null);
-  const onScreen = !usePaneOffScreen(paneRef, { parked: true });
+  const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
+  const onScreen = !useElementOffScreen(paneElement);
   const lane = useMemo(() => ({
     id: laneId,
     laneType: scope.lane?.laneType ?? "worktree",
@@ -275,28 +274,42 @@ function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = n
   // account carried, picked as the chat header picks them. A PR known by its
   // number wins over one that only shares the branch.
   const savedPrs = pinMachine?.prs;
-  const saved = useMemo(() => {
-    const visiting = visitingPrId ? savedPrs?.find((pr) => pr.id === visitingPrId) : null;
-    if (visiting) return [visiting];
-    return pickChatLanePrs(lane, selectPrsForChatInLane(savedPrs ?? [], laneId, sessionId), sessionId)?.prs ?? [];
+  const { saved, notThisChats } = useMemo(() => {
+    const rows = savedPrs ?? [];
+    const visiting = visitingPrId ? rows.find((pr) => pr.id === visitingPrId) : null;
+    if (visiting) return { saved: [visiting], notThisChats: [] };
+    const ofChat = selectPrsForChatInLane(rows, laneId, sessionId);
+    return {
+      saved: pickChatLanePrs(lane, ofChat, sessionId)?.prs ?? [],
+      // Unlinked from this chat, or another chat's: its branch must not bring it back.
+      notThisChats: rows.filter((pr) => pr.laneId === laneId && !ofChat.includes(pr)),
+    };
   }, [lane, laneId, savedPrs, sessionId, visitingPrId]);
-  const { pullRequests: github, readFailed, readable, retry } = useWindowMachineGithubPrs(scope.binding, { findByBranch: onScreen && saved.length === 0 });
-  const found = saved.length === 0 && github ? selectGithubLanePrTags(lane, github) : [];
+  const { pullRequests: github, truncated, readFailed, readable, retry } = useWindowMachineGithubPrs(scope.binding, { findByBranch: onScreen && saved.length === 0 });
+  const found = saved.length === 0 && github
+    ? selectGithubLanePrTags(lane, github).filter((item) => !notThisChats.some((pr) => samePullRequest(pr, item)))
+    : [];
   const hasRows = saved.length > 0 || found.length > 0;
   return (
-    <div ref={paneRef} className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
+    <div ref={setPaneElement} className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
       {saved.map((pr) => (
         <SavedPrLink
           key={pr.id}
           pr={pr}
-          listed={github?.find((item) => samePullRequest(item, pr)) ?? null}
+          chatPin={scope.binding}
           onScreen={onScreen}
           savedAtMs={pr.lastSyncedAt ? Date.parse(pr.lastSyncedAt) : sliceUpdatedAtMs(pinMachine)}
         />
       ))}
       {found.map((pr) => <RestingPrLink key={pr.id} pr={listedPr(pr)} />)}
       {hasRows ? null : github ? (
-        <p className="text-muted-fg">No pull request found for this lane.</p>
+        <p className="text-muted-fg">
+          {notThisChats.length > 0
+            ? "This chat has no pull request."
+            : truncated
+              ? "This lane's pull request isn't among the newest ones on GitHub. An older one can still exist."
+              : "No pull request found for this lane."}
+        </p>
       ) : readFailed ? (
         <Banner layout="inline" model={{ id: "chat-pr-asleep-read", tone: "error", title: "Couldn't read this lane's pull request", report: false, actions: [{ label: "Try again", onClick: retry }] }} />
       ) : (

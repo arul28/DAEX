@@ -1317,6 +1317,14 @@ final class CloudAtRestStore: ObservableObject {
     (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
   }
 
+  /// The branch one lane is on: the one its computer saved beside its pull
+  /// requests, else the account's own record of the lane.
+  func laneBranch(machineKey: String, laneId: String) -> String? {
+    let saved = overviews.values.flatMap(\.git).filter { $0.laneId == laneId }
+    return nonEmptyTrimmed((saved.first { $0.machineKey.lowercased() == machineKey.lowercased() } ?? saved.first)?.branch)
+      ?? nonEmptyTrimmed((lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.branch)
+  }
+
   /// Reads one project's overview, unless it was read in the last 15 s. A
   /// 404 (an older server) keeps the last answer and today's reads.
   func refreshOverview(origin: String, client: CloudServerClient, force: Bool = false) async {

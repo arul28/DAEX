@@ -29,11 +29,15 @@ const store = createAccountGithubReadStore({
 
 const IDLE: AccountGithubReadSnapshot<never> = { data: null, error: null, loading: false, refreshing: false, fetchedAt: null, truncated: false };
 
-/** One direct read, or nothing while `request` is null (no repository yet). */
-function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }> | null) {
+/**
+ * One direct read, or nothing while `request` is null (no repository yet).
+ * While `reads` is false it asks GitHub nothing and runs no timer, and still
+ * gives the answer the window already has.
+ */
+function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }> | null, reads = true) {
   const subscribe = useCallback(
-    (listener: () => void) => (request ? store.subscribe(request, listener) : () => undefined),
-    [request],
+    (listener: () => void) => (request && reads ? store.subscribe(request, listener) : () => undefined),
+    [request, reads],
   );
   const getSnapshot = useCallback(
     (): AccountGithubReadSnapshot<GithubDirectData[O]> => (request ? store.snapshot(request) : IDLE),
@@ -44,6 +48,8 @@ function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubD
   return {
     supported: Boolean(typeof window !== "undefined" && window.ade?.githubDirect),
     ...snapshot,
+    // Nobody waits for an answer that nothing asks for.
+    loading: reads && snapshot.loading,
     refresh,
   };
 }
@@ -64,16 +70,16 @@ export function useAccountGithubPulls(repo: GithubDirectRepoRef | null, options:
 
 /**
  * One pull request, read at most once a minute while it shows, and not again
- * once it is merged or closed. Off while `enabled` is false: no read, no timer.
+ * once it is merged or closed. While `enabled` is false: no read, no timer, the last answer stays.
  */
 export function useAccountGithubPull(repo: GithubDirectRepoRef | null, number: number | null, enabled: boolean) {
   const owner = repo?.owner ?? null;
   const name = repo?.name ?? null;
   const request = useMemo(
-    () => (enabled && owner && name && number ? { op: "getPull" as const, params: { owner, name, number } } : null),
-    [enabled, owner, name, number],
+    () => (owner && name && number ? { op: "getPull" as const, params: { owner, name, number } } : null),
+    [owner, name, number],
   );
-  const read = useAccountGithubRead<"getPull">(request);
+  const read = useAccountGithubRead<"getPull">(request, enabled);
   return { ...read, pull: read.data };
 }
 

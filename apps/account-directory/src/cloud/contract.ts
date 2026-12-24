@@ -3237,7 +3237,8 @@ export type CloudGitSummaryInput = {
   truncated: boolean;
   /**
    * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`; empty when it has
-   * none. Older computers leave the key out, which says nothing about them.
+   * none. A computer that is older, or that could not read them, leaves the
+   * key out: that says nothing about them, and the server keeps the saved list.
    */
   prs?: CloudLanePr[];
   /** When the computer read it (ms): an older read never replaces a newer one. */
@@ -3252,8 +3253,8 @@ export type CloudGitSummary = CloudGitSummaryInput & {
   updatedAt: number;
 };
 
-/** The overview's form: counts only, no file list. */
-export type CloudGitSummaryCounts = Omit<CloudGitSummary, "changed"> & { changedCount: number; added: number; removed: number };
+/** The overview's form: counts only, no file list. The lane's pull requests are in `CloudLaneOverview.prs`. */
+export type CloudGitSummaryCounts = Omit<CloudGitSummary, "changed" | "prs"> & { changedCount: number; added: number; removed: number };
 
 /** `PUT /cloud/git/:m/:lane`. */
 export type CloudGitSummaryUpload = { instanceId: string; projectKey: string | null; summary: CloudGitSummaryInput };
@@ -3327,10 +3328,10 @@ export type CloudLaneOverview = {
   withoutComputer: Pick<CloudLaneWithoutComputer, "reason" | "since" | "formerInstanceId" | "sizeId"> | null;
   prState: CloudLaneWork["prState"];
   /**
-   * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: what the computer
-   * saved, then the pull request of its Upstream task, then (for a computer
-   * that saves none yet) the number in the account's lane index. Older servers
-   * leave it out.
+   * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
+   * Upstream task when the computer saved no row for it, then what the computer
+   * saved, or (for a computer that saves none yet) the number in the account's
+   * lane index. Older servers leave it out.
    */
   prs?: CloudLanePr[];
 };

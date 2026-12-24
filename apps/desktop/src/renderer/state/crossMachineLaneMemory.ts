@@ -8,7 +8,7 @@ import { setBounded } from "../../shared/boundedMap";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { reconcileRowsByKey } from "../lib/stableIdentity";
 import type { CrossMachineLaneScope } from "./crossMachineLanes";
-import { decodeDiskPr, diskPrs, prRowKey } from "./savedPullRequests";
+import { decodeDiskPr, diskPrFacts, diskPrs, prRowKey } from "./savedPullRequests";
 
 /**
  * What the cross-machine union (`crossMachineLanes.ts`) remembers of other
@@ -42,7 +42,7 @@ const STORAGE_KEY = "ade.crossMachineLanes.v1";
 const MAX_SAVED_REPOS = 12;
 /** Lanes kept per machine in the saved copy. */
 const MAX_SAVED_LANES_PER_MACHINE = 200;
-/** The saved copy's whole JSON, at most (about 1 MB of UTF-16 in localStorage). */
+/** The saved repositories' JSON, at most (about 1 MB of UTF-16 in localStorage). */
 const MAX_SAVED_CHARS = 500_000;
 /** A saved machine list older than this is not shown. */
 const SAVED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -59,7 +59,7 @@ type SavedMachine = {
   binding: OpenProjectBinding | null;
   computerGone?: boolean;
   lanes: LaneSummary[];
-  /** Bookmarks (`savedPullRequests.ts`). */
+  /** Bookmarks (`savedPullRequests.ts`); the disk holds only their facts (`diskPrFacts`). */
   prs: PrSummary[];
   lanesSyncedAtMs: number | null;
 };
@@ -218,6 +218,12 @@ onAccountScope((_next, previous) => {
   writeSaved();
 });
 
+/** A repository as the disk copy holds it, and its share of the copy's length (its key and the marks around it included). */
+function diskRepo(repoKey: string, repo: SavedRepo, withPrs: boolean): { repoKey: string; value: unknown; chars: number } {
+  const value = { ...repo, machines: repo.machines.map((machine) => ({ ...machine, prs: withPrs ? machine.prs.map(diskPrFacts) : [] })) };
+  return { repoKey, value, chars: JSON.stringify(value).length + repoKey.length + 4 };
+}
+
 function writeSaved(): void {
   saveTimer = null;
   // Until the account is known, a save would stand in for that account's
@@ -226,27 +232,25 @@ function writeSaved(): void {
     saveWaitsForAccount = true;
     return;
   }
-  const repos = [...savedByRepo.entries()].sort((a, b) => b[1].savedAt - a[1].savedAt).slice(0, MAX_SAVED_REPOS);
-  let payload = { v: 1, repos: Object.fromEntries(repos) };
-  let json = JSON.stringify(payload);
-  // Over the bound: the oldest repositories go first.
-  while (json.length > MAX_SAVED_CHARS && repos.length > 1) {
-    repos.pop();
-    payload = { v: 1, repos: Object.fromEntries(repos) };
-    json = JSON.stringify(payload);
+  const repos = [...savedByRepo.entries()]
+    .sort((a, b) => b[1].savedAt - a[1].savedAt)
+    .slice(0, MAX_SAVED_REPOS)
+    .map(([repoKey, repo]) => diskRepo(repoKey, repo, true));
+  let chars = repos.reduce((sum, repo) => sum + repo.chars, 0);
+  // Over the bound, from the oldest repository on: first the pull requests of
+  // each, then whole repositories. A lane list is worth more than a badge.
+  for (let index = repos.length - 1; chars > MAX_SAVED_CHARS && index >= 0; index -= 1) {
+    const { repoKey, chars: before } = repos[index]!;
+    repos[index] = diskRepo(repoKey, savedByRepo.get(repoKey)!, false);
+    chars += repos[index]!.chars - before;
   }
-  // Still over with one repository: its pull requests go before its lanes.
-  if (json.length > MAX_SAVED_CHARS && repos[0]) {
-    const [repoKey, repo] = repos[0];
-    payload = { v: 1, repos: { [repoKey]: { ...repo, machines: repo.machines.map((machine) => ({ ...machine, prs: [] })) } } };
-    json = JSON.stringify(payload);
-  }
-  if (json.length > MAX_SAVED_CHARS) {
+  while (chars > MAX_SAVED_CHARS && repos.length > 0) chars -= repos.pop()!.chars;
+  if (repos.length === 0) {
     saved.clear();
     return;
   }
   // A full or blocked storage costs only the copy (`accountScopedCopy` swallows it).
-  saved.save(payload);
+  saved.save({ v: 1, repos: Object.fromEntries(repos.map(({ repoKey, value }) => [repoKey, value])) });
 }
 
 /**

@@ -50,17 +50,20 @@ function listItemOfPull(repo: PrsRepoRef, pull: GithubDirectPull): GitHubPrListI
  * chat's machine, which is never the one asked.
  *
  * `findByBranch`: no pull request number is known, so the lane's branch must
- * find one. Only then does the direct path list pull requests, one page of
- * them; a known number costs one small read instead (`useAccountGithubPull`).
+ * find one in a list. A known number costs one small read instead
+ * (`useAccountGithubPull`) and no list at all. `machineList`: that small read
+ * gave no answer, so the list of the machine is asked, never GitHub again.
  *
- * `pullRequests` is null until a read succeeds. `readable` is false when
- * nothing here can read GitHub.
+ * `pullRequests` is null until a read succeeds. `truncated`: more pull requests
+ * exist than the list has, so one it lacks can still exist. `readable` is false
+ * when nothing here can read GitHub.
  */
 export function useWindowMachineGithubPrs(
   chatPin: OpenProjectBinding | null,
-  { findByBranch }: { findByBranch: boolean },
+  { findByBranch, machineList = findByBranch }: { findByBranch: boolean; machineList?: boolean },
 ): {
   pullRequests: GitHubPrListItem[] | null;
+  truncated: boolean;
   readFailed: boolean;
   readable: boolean;
   retry: () => void;
@@ -72,17 +75,21 @@ export function useWindowMachineGithubPrs(
   const machinePinRef = useRef(machinePin);
   machinePinRef.current = machinePin;
   const machinePinKey = machinePin?.key ?? null;
-  const [snapshot, setSnapshot] = useState<{ key: string; pullRequests: GitHubPrListItem[] } | null>(null);
+  const [snapshot, setSnapshot] = useState<{ key: string; pullRequests: GitHubPrListItem[]; truncated: boolean } | null>(null);
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const pin = machinePinRef.current;
-    if (!pin) return;
+    if (!pin || !machineList) return;
     let cancelled = false;
     void getGitHubSnapshotCoalesced({}, { projectRoot, bindingKey, pin })
       .then((answer) => {
         if (cancelled) return;
-        setSnapshot({ key: pin.key, pullRequests: answer?.repoPullRequests ?? [] });
+        setSnapshot({
+          key: pin.key,
+          pullRequests: answer?.repoPullRequests ?? [],
+          truncated: answer?.history?.repoPullRequestsMayHaveMore === true,
+        });
         setFailedKey(null);
       })
       .catch((error: unknown) => {
@@ -90,7 +97,7 @@ export function useWindowMachineGithubPrs(
         if (!cancelled) setFailedKey(pin.key);
       });
     return () => { cancelled = true; };
-  }, [attempt, bindingKey, projectRoot, machinePinKey]);
+  }, [attempt, bindingKey, machineList, projectRoot, machinePinKey]);
 
   // The one online copy is the chat's own machine (it went to sleep a moment ago): GitHub itself answers.
   const directRepo = machinePin || reader.kind === "none" ? null : reader.repo;
@@ -107,8 +114,10 @@ export function useWindowMachineGithubPrs(
     setAttempt((value) => value + 1);
     void refreshDirect();
   }, [refreshDirect]);
+  const machineAnswer = snapshot?.key === machinePinKey ? snapshot : null;
   return {
-    pullRequests: machinePin ? (snapshot?.key === machinePinKey ? snapshot.pullRequests : null) : directPullRequests,
+    pullRequests: machinePin ? machineAnswer?.pullRequests ?? null : directPullRequests,
+    truncated: machinePin ? machineAnswer?.truncated === true : direct.truncated,
     readFailed: machinePin ? failedKey === machinePinKey : direct.error != null && !direct.data,
     readable: machinePin != null || directRepo != null,
     retry,

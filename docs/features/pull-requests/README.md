@@ -160,28 +160,43 @@ refreshes under 10 % rate limit, waits 5 minutes on a state only a person can
 fix, and drops stored data when the DAEX account changes.
 
 One pull request (`useAccountGithubPull`) uses the same store. A merged or
-closed one is read once and gets no timer.
+closed one is read once and gets no timer. A hidden pane asks nothing and still
+shows the last answer.
 
 **A resting lane's PR** comes from the account, never from the computer:
 
 - The project overview carries `prs` per lane. The saved-chats sync puts them on
   the resting computer's slice as `unmapped` rows (`state/savedPullRequests.ts`),
-  with checks and reviews `none`, and fills the lane's empty branch. A computer
-  that is live here keeps its own rows. A merge is never taken back, and a
-  server that sends no `prs` changes nothing.
-- `crossMachineLaneMemory.ts` keeps the rows on disk per account, at most 100
-  per machine, so the badge shows at once after a restart. A sign-out drops them.
+  with checks `none`, and fills the lane's empty branch. A computer that is live
+  here keeps its own rows. A merge is never taken back, and a server that sends
+  no `prs` changes nothing. A row the computer saved replaces the chat links; a
+  number-only one (Upstream task, lane index) keeps the links this window has,
+  and shows on its lane with no branch to match.
+- `crossMachineLaneMemory.ts` keeps the rows' facts on disk per account, at most
+  100 per machine, so the badge shows at once after a restart. When the copy is
+  too large, the pull requests of the oldest repositories go before any lane. A
+  sign-out drops them all.
+- One rule puts GitHub's word on a saved row (`savedPullRequests.ts`): an older
+  answer never replaces a later row, a merge is final, and a closed one opens
+  again only by a later answer. The Work row takes it from the GitHub list by
+  number, forks included, and from the chat's own read (`useRestingPull`).
 - `ChatGitToolbar` shows them when the live read fails or the machine is
   offline. For an open or draft one it asks GitHub for that number, at most once
   a minute and only while the header is on screen (`restingPr` puts the answer
   on top).
 - `ChatPrPane` uses its resting view for an asleep computer and for every
   account-answered pin (a deleted computer too). A PR known by number wins over
-  a branch match. Only a lane with no known number lists pull requests by branch
+  a branch match, and it asks an online machine for its list only when GitHub
+  gives no answer. Only a lane with no known number lists pull requests by branch
   (`useWindowMachineGithubPrs`): through the `machine` reader, else one direct
-  page, without those whose head repository GitHub no longer names. "No pull
-  request found" needs a read that worked; with GitHub silent the row says
-  "Saved" and when.
+  page, without those whose head repository GitHub no longer names, and without
+  those this chat unlinked or another chat claimed. "No pull request found"
+  needs a whole list; a cut one says an older pull request can still exist. With
+  GitHub silent the row says "Saved" and when.
+- iPhone: a resting chat's header asks GitHub directly for its open pull request
+  (`GitHubDirectClient.restingPull`), at most once in 60 s for each one. The read
+  has the `background` flag, so it is skipped while the rate limit is low. A pull
+  to refresh reads at once.
 
 **Lane chips** come from one read of the account lane index (`GET
 /account/lanes`, `useLaneMentionsByPr`) per list open. A lane on an online

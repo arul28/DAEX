@@ -6223,9 +6223,26 @@ private let workRestingCiGlyph = "pause.circle"
 /// it, so it rests while that computer does (`computerAtRest`).
 func workAdeCardIsAtRest(_ card: WorkAdeCardModel, computerAtRest: Bool, now: Date = Date()) -> Bool {
   guard card.variant == "pr_ci", !card.isTerminal else { return false }
-  if computerAtRest { return true }
-  guard let updatedAt = workParsedDate(card.lastUpdateAt) else { return false }
-  return now.timeIntervalSince(updatedAt) > workCiCardRestsAfter
+  return computerAtRest || workCiCardRestDate(card).map { now >= $0 } ?? false
+}
+
+/// When a live CI card goes to rest with no newer update.
+private func workCiCardRestDate(_ card: WorkAdeCardModel) -> Date? {
+  workParsedDate(card.lastUpdateAt)?.addingTimeInterval(workCiCardRestsAfter)
+}
+
+/// When the first of the live CI cards among these rows goes to rest by time
+/// alone, so the thread can draw it again then. Nil when none will: no such
+/// card, or each one already rests.
+func workNextCiCardRest(in rows: [WorkTimelineRenderEntry], computerAtRest: Bool, now: Date = Date()) -> Date? {
+  if computerAtRest { return nil }
+  return rows.lazy.compactMap { row -> Date? in
+    guard case .entry(let entry) = row.payload, case .adeCard(let card) = entry.payload,
+          card.variant == "pr_ci", !card.isTerminal,
+          let restsAt = workCiCardRestDate(card), restsAt > now
+    else { return nil }
+    return restsAt
+  }.min()
 }
 
 /// "last update 3:12 PM", with the day when it is not today's.

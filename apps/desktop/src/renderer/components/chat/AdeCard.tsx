@@ -24,6 +24,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { AdeQrCode } from "../ui/AdeQrCode";
+import { useTabCopyPin } from "../../state/repositoryScope";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { InfoTip } from "./ApplePlanCard";
 import "./applePlanCard.css";
@@ -432,8 +433,12 @@ function LiveCiCard({ card, onAction, runtimePin }: {
   runtimePin: OpenProjectBinding | null;
 }) {
   const scope = useChatRuntimeScope();
+  // `scope.online` says nothing of the tab's own computer: a remote one that is
+  // off (a person's own, not a cloud one) has no address left in the tab.
+  const tabCopyPin = useTabCopyPin();
   const computerAway = isAccountAnsweredPin(runtimePin)
     || !scope.online
+    || (scope.isActiveBinding && scope.isRemote && tabCopyPin == null)
     || scope.machineRests
     || scope.computerGone
     || scope.scoutRests === true;

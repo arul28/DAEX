@@ -214,6 +214,14 @@ export function lanePrRole(
   return lanePrMatchesCurrentBranch(lane, pr) ? "active" : "previous";
 }
 
+/**
+ * A bookmark of a resting lane that the account knows by its number alone
+ * (`savedPullRequests.ts`): it is that lane's pull request, with no branch to compare.
+ */
+function isNumberOnlyBookmark(pr: Pick<PrSummary, "unmapped" | "headBranch">): boolean {
+  return pr.unmapped === true && !normalizeLanePrBranch(pr.headBranch);
+}
+
 export function selectLanePrs(
   lane: LanePrMatchLane,
   prs: PrSummary[],
@@ -247,7 +255,7 @@ export function selectLanePrs(
       // stays visible even once the lane moves to another branch. Historical
       // rows with no link still fall back to the branch rule and stay hidden.
       if ((pr.chatSessionIds?.filter(Boolean).length ?? 0) > 0) return true;
-      if (lanePrMatchesCurrentBranch(lane, pr)) return true;
+      if (lanePrMatchesCurrentBranch(lane, pr) || isNumberOnlyBookmark(pr)) return true;
       // A drifted checkout did not move the lane: it still records its branch,
       // so that branch's PR is still the lane's work. Without this, an agent
       // cutting a follow-up branch hid the lane's own PR.
@@ -479,7 +487,7 @@ export function selectLaneTabPrTags(
     const githubPr = laneGithubPrs.find((candidate) => githubPrMatchesAdePr(mappedPr, candidate)) ?? null;
     // The PrSummary carries diff/checks/reviews; the matching GitHub item carries
     // labels/author. Merge so the popover card has the richest data available.
-    const role = lanePrRole(lane, mappedPr) ?? "previous";
+    const role = lanePrRole(lane, mappedPr) ?? (isNumberOnlyBookmark(mappedPr) ? "active" : "previous");
     const githubTag = githubPr ? toLaneTabPrTagFromGithubItem(githubPr, lane.id, role) : null;
     const terminalGithubPr = selectTerminalGithubUpdateForPr(mappedPr, githubPrs);
     if (terminalGithubPr) {

@@ -556,7 +556,7 @@ struct WorkSessionDestinationSyncInputs: Equatable {
       prsProjectionRevision: (showsLaneActions && !personalChat) ? syncService.prsProjectionRevision : 0,
       prsRemoteRevision: (showsLaneActions && !personalChat) ? syncService.prsRemoteRevision : 0,
       cloudLanePrsRevision: (showsLaneActions && !personalChat)
-        ? savedCloudCopyAccountKey.map { workSavedCloudLanePrs(accountKey: $0, laneId: trimmedLaneId).hashValue } ?? 0
+        ? savedCloudCopyAccountKey.map { WorkSavedLanePrs.read(accountKey: $0, laneId: trimmedLaneId, sessionId: sessionId).hashValue } ?? 0
         : 0,
       laneShareState: laneShareState,
       laneShareMenuTarget: laneShareMenuTarget,
@@ -722,7 +722,15 @@ struct WorkSessionDestinationOpening {
     // The open project's repo only: its saved list says nothing about another.
     guard !personalChat, !isRemoteOnly || inputs.isRemoteMachineChatOfOpenProject,
           let lane = lanes.first(where: { $0.id == laneId }),
-          let tag = selectLaneTabPrTag(lane: lane, pullRequests: [], githubPrs: syncService.cachedLaneGithubPrItems)
+          let tag = workChatResolveLanePr(
+            lane: lane,
+            pullRequests: [],
+            remoteSummary: nil,
+            githubPrs: syncService.cachedLaneGithubPrItems,
+            saved: inputs.savedCloudCopyAccountKey.map {
+              WorkSavedLanePrs.read(accountKey: $0, laneId: session.laneId, sessionId: sessionId, lane: lane)
+            }
+          ).tag
     else { return }
     lanePr = WorkChatLanePrMemory(laneId: laneId, tag: tag)
   }
@@ -3778,12 +3786,15 @@ struct WorkSessionDestinationContent: View {
     guard sharesActiveProjectRepo, resolvesLanePr else { return }
     let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
-    let resolvedTag = selectLaneTabPrTag(
+    let saved = restingLanePrs
+    let listedTag = workChatResolveLanePr(
       lane: lane,
       pullRequests: laneOpenPr.map { [$0] } ?? [],
-      githubPrs: newItems
-    )
-    if let resolvedTag {
+      remoteSummary: nil,
+      githubPrs: newItems,
+      saved: saved
+    ).tag
+    if let resolvedTag = saved == nil ? listedTag : workChatRestingPrTag(shown: lanePrTag, next: listedTag) {
       if lanePrTag != resolvedTag {
         lanePrTag = resolvedTag
       }
@@ -3792,8 +3803,7 @@ struct WorkSessionDestinationContent: View {
         lanePrSummary = nil
       }
     } else if lanePrSummary == nil && laneOpenPr == nil {
-      // The list of another machine says nothing about a saved one, a fork's least of all.
-      if lanePrTag != nil, savedCloudLanePr == nil { lanePrTag = nil }
+      if lanePrTag != nil { lanePrTag = nil }
     } else if let existingSummary = lanePrSummary {
       let summaryTag = workChatLanePrTag(from: existingSummary)
       if lanePrTag != summaryTag { lanePrTag = summaryTag }

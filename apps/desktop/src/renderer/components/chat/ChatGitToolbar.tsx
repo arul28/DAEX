@@ -37,9 +37,9 @@ import { PrWatchPill } from "./PrWatchPill";
 import { withChatPin } from "./chatMachinePin";
 import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
 import { restingPr } from "../../state/savedPullRequests";
-import { usePaneOffScreen } from "../../lib/parkedSurface";
+import { useElementOffScreen } from "../../lib/parkedSurface";
 import { keepEmptyArray, orKeepEmptyArray } from "../../lib/stableIdentity";
-import { useAccountGithubPull } from "../../lib/useAccountGithubReads";
+import { useRestingPull } from "../../lib/useRestingPull";
 import { NO_LANE_PRS } from "../terminals/useLanePrs";
 import { BRAND } from "../../../shared/brand";
 
@@ -217,16 +217,12 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const prRests = knownPr != null && (!liveLinkedPr || pinMachineOnline === false);
   const readsGithub = prRests && (knownPr.state === "open" || knownPr.state === "draft");
   const [toolbarElement, setToolbarElement] = useState<HTMLDivElement | null>(null);
-  const toolbarOffScreen = usePaneOffScreen(useMemo(() => ({ current: toolbarElement }), [toolbarElement]), { parked: true });
-  const { pull } = useAccountGithubPull(
-    readsGithub ? { owner: knownPr.repoOwner, name: knownPr.repoName } : null,
-    knownPr?.githubPrNumber ?? null,
-    readsGithub && !toolbarOffScreen,
-  );
+  const toolbarOffScreen = useElementOffScreen(toolbarElement);
+  const { pull } = useRestingPull(prRests ? knownPr : null, readsGithub && !toolbarOffScreen);
   const linkedPr = useMemo(() => (knownPr && prRests ? restingPr(knownPr, pull) : knownPr), [knownPr, prRests, pull]);
   const linkedPrs = useMemo(
-    () => (linkedPr && linkedPr !== knownPr ? knownPrs.map((pr) => (pr.id === linkedPr.id ? linkedPr : pr)) : knownPrs),
-    [knownPr, knownPrs, linkedPr],
+    () => (prRests ? knownPrs.map((pr) => (linkedPr && pr.id === linkedPr.id ? linkedPr : restingPr(pr, null))) : knownPrs),
+    [knownPrs, linkedPr, prRests],
   );
   const [prLoaded, setPrLoaded] = useState(false);
   const [prActionBusy, setPrActionBusy] = useState(false);
@@ -525,11 +521,16 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
 
   // Fetch live check details when the PR menu opens. Lazy: only fetched while
   // the menu is open so closed-state idles cost zero.
+  // Again only for another PR, a new commit or a new verdict: the row itself is
+  // a new object at every PR event. A computer that rests answers no read.
+  const checksPrId = linkedPr && !linkedPr.unmapped && !prRests ? linkedPr.id : null;
+  const linkedHeadSha = linkedPr?.headSha ?? null;
+  const linkedChecksStatus = linkedPr?.checksStatus ?? null;
   useEffect(() => {
-    if (!prMenuOpen || !linkedPr || linkedPr.unmapped) return;
+    if (!prMenuOpen || !checksPrId) return;
     let cancelled = false;
     setPrChecksLoading(true);
-    withChatPin(runtimePinRef.current, (chatPin) => window.ade.prs.getChecks(linkedPr.id, chatPin))
+    withChatPin(runtimePinRef.current, (chatPin) => window.ade.prs.getChecks(checksPrId, chatPin))
       .then((checks) => {
         if (!cancelled) setPrChecks(checks);
       })
@@ -541,8 +542,9 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       });
     return () => {
       cancelled = true;
+      setPrChecksLoading(false);
     };
-  }, [prMenuOpen, linkedPr, runtimePinKey]);
+  }, [checksPrId, linkedChecksStatus, linkedHeadSha, prMenuOpen, runtimePinKey]);
 
   // Reset the copy-confirmed checkmark a moment after it's shown.
   useEffect(() => {
@@ -709,7 +711,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   // Slide-out panel that appears to the right of the PR badge when toggled.
   const prMenu = useMemo(() => {
     if (!linkedPr) return null;
-    const summary = prChecks ? summarizeChecks(prChecks) : null;
+    const summary = prChecks && checksPrId ? summarizeChecks(prChecks) : null;
     const updatedRelative = formatRelativeTime(linkedPr.updatedAt);
     return (
       <motion.div
@@ -798,7 +800,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
               ) : null}
             </span>
           ) : (
-            <span className="text-fg/35">no checks</span>
+            <span className="text-fg/35">{checksPrId ? "no checks" : "checks not read"}</span>
           )}
           {linkedPr.additions > 0 || linkedPr.deletions > 0 ? (
             <>
@@ -818,7 +820,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
         </div>
       </motion.div>
     );
-  }, [linkedPr, prChecks, prChecksLoading, copyConfirmed, handleOpenInAde, handleOpenInGitHub, handleCopyLink]);
+  }, [checksPrId, linkedPr, prChecks, prChecksLoading, copyConfirmed, handleOpenInAde, handleOpenInGitHub, handleCopyLink]);
 
   // -----------------------------------------------------------------------
   // Render

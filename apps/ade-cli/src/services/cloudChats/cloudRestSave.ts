@@ -1194,8 +1194,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     const gitTasks: Array<() => Promise<void>> = [];
     for (const runtime of runtimes) {
       const lanes = await runtimeLanes(runtime) ?? [];
-      // One read for every lane, from what the computer already stored. A list that could not be read is
-      // left out: "no list" makes the account fall back to its lane index, and an empty one says "none".
+      // One read for every lane, from what the computer already stored. When it fails, the summaries go without
+      // `prs`: the account keeps the list it has. An empty list would say "none" and remove it.
       let prsOfLane: Map<string, LanePullRequest[]> | null = null;
       try {
         prsOfLane = runtime.prService?.listForLanes(lanes.map((lane) => lane.id)) ?? null;

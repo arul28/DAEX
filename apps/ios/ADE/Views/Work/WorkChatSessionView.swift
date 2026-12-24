@@ -1549,6 +1549,9 @@ struct WorkChatSessionView: View, Equatable {
   /// Bumped when an idle chat's prompt-cache expiry timer fires so the pill row
   /// surfaces `WorkCompactFirstPill` even when `.equatable()` skips parent renders.
   @State private var compactFirstExpiryTick: UInt64 = 0
+  /// Bumped when a live CI card goes to rest by time alone (`nextCiCardRest`):
+  /// no frame and no input changes then, so nothing else draws its row again.
+  @State private var ciCardRestTick: UInt64 = 0
   /// A thread link ("3 proof filed") opens the proof drawer narrowed to the
   /// records it counted. Dismissing the drawer clears it, so every other way
   /// in opens on everything.
@@ -2954,6 +2957,7 @@ struct WorkChatSessionView: View, Equatable {
   /// a row keeps its cell, and therefore its measured height and the reader's
   /// place, for as long as this id is in the list.
   var transcriptRows: [WorkChatTranscriptRow] {
+    _ = ciCardRestTick
     var rows: [WorkChatTranscriptRow] = []
     let sponsoredTurn = sponsoredSlotTurn
     let sponsoredInlineHost = sponsoredTurn.flatMap { self.sponsoredInlineHost(for: $0) }
@@ -4050,8 +4054,16 @@ struct WorkChatSessionView: View, Equatable {
     )
   }
 
+  private var nextCiCardRest: Date? {
+    _ = ciCardRestTick
+    return workNextCiCardRest(in: visibleTimelineRenderEntries, computerAtRest: cloudComputerAtRest)
+  }
+
   @ViewBuilder
   private var transcriptView: some View {
+    // Read before the rows: a card that rests between the two is then drawn
+    // twice, never missed.
+    let cardRestsAt = nextCiCardRest
     WorkChatTranscriptCollectionView(
       thread: thread,
       rows: transcriptRows,
@@ -4145,6 +4157,15 @@ struct WorkChatSessionView: View, Equatable {
       onMissedRowsBelow: { unreadBelowCount = max(unreadBelowCount, $0) }
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // One sleep to that moment, and none without a live card. It repeats only
+    // when the clock was set back meanwhile.
+    .task(id: cardRestsAt) {
+      guard let cardRestsAt else { return }
+      while cardRestsAt.timeIntervalSinceNow > 0 {
+        do { try await Task.sleep(for: .seconds(cardRestsAt.timeIntervalSinceNow)) } catch { return }
+      }
+      ciCardRestTick &+= 1
+    }
   }
 
   /// Product-level reactions to where the reader is. Never decides a scroll

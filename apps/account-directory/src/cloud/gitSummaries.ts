@@ -129,9 +129,9 @@ async function summaryOf(keys: UserKeys, row: GitRow): Promise<CloudGitSummary |
   return { ...input, machineKey: row.machine_key, laneId: row.lane_id, instanceId: row.instance_id, projectKey: row.project_key, updatedAt: row.updated_at };
 }
 
-/** The overview's form: counts and pull requests, no file list. */
+/** The overview's form: counts, no file list. The lane's pull requests are on its lane row (`CloudLaneOverview.prs`). */
 export function countsOf(summary: CloudGitSummary): CloudGitSummaryCounts {
-  const { changed, ...rest } = summary;
+  const { changed, prs: _prs, ...rest } = summary;
   return {
     ...rest,
     changedCount: changed.length,
@@ -161,6 +161,9 @@ export async function listGitSummaries(
   return opened.filter((summary): summary is CloudGitSummary => summary != null);
 }
 
+const summaryRow = (env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, laneId: string): Promise<GitRow | null> =>
+  env.DB.prepare("select * from cloud_git_summaries where user_id = ? and machine_key = ? and lane_id = ?").bind(userId, machineKey, laneId).first<GitRow>();
+
 async function handlePut(request: Request, env: CloudEnv, userId: string, machineKey: string, laneId: string, now: number): Promise<Response> {
   const body = await readCappedJson(request, CLOUD_GIT_SUMMARY_MAX_BYTES + BODY_OVERHEAD_BYTES);
   if (!body.ok) return body.tooLarge ? fail("summary_too_large", "That Git summary is too large to save.", 413) : unreadable();
@@ -173,6 +176,12 @@ async function handlePut(request: Request, env: CloudEnv, userId: string, machin
   if (!summary) return unreadable();
   const projectKey = text(body.value.projectKey, 300);
   if (!keys) return unavailable();
+  if (!summary.prs) {
+    // No list says nothing about the lane's pull requests (an older computer, or one that could not read them): the saved list stays.
+    const saved = await summaryRow(env, userId, machineKey, laneId);
+    const prs = saved ? (await summaryOf(keys, saved))?.prs : undefined;
+    if (prs) summary.prs = prs;
+  }
   const sealed = await sealJson(keys, summaryAad(userId, machineKey, laneId), summary);
   // An older read never replaces a newer one.
   const written = await env.DB.prepare(`
@@ -214,8 +223,7 @@ export async function routeGitSummaries(request: Request, url: URL, path: string
   if (request.method === "PUT") return handlePut(request, env, userId, machineKey, laneId, now);
   if (request.method !== "GET") return notFound();
   const [row, keys] = await Promise.all([
-    env.DB.prepare("select * from cloud_git_summaries where user_id = ? and machine_key = ? and lane_id = ?")
-      .bind(userId, machineKey, laneId).first<GitRow>(),
+    summaryRow(env, userId, machineKey, laneId),
     userKeys(env, userId, now),
   ]);
   if (!row) return notFound();

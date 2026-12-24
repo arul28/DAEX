@@ -17006,6 +17006,13 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     expect(prs.get(lanes.older)).toEqual([{ ...bare, number: 41, state: "draft" }]);
     expect(prs.get(lanes.none)).toEqual([]);
 
+    // A full saved list never costs the lane its Upstream task's own, and a save that names no list (a failed read) keeps the last one.
+    await save("fork", Array.from({ length: 10 }, (_, at) => pr(60 - at, { state: "merged" })));
+    await save("saved");
+    const later = await read();
+    expect(later.get(lanes.fork)!.map((row) => row.number)).toEqual([7, 60, 59, 58, 57, 56, 55, 54, 53, 52]);
+    expect(later.get(lanes.saved)).toEqual(prs.get(lanes.saved));
+
     // Nothing the account keeps in plain text names the pull request.
     for (const table of ["cloud_git_summaries", "cloud_computers", "account_lane_index"]) {
       expect(JSON.stringify(harness.rows(`select * from ${table}`))).not.toContain("Private title");

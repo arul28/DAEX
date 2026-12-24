@@ -136,7 +136,8 @@ async function withPrs(env: Pick<CloudEnv, "DB">, userId: string, origin: string
     if (task && taskRepo) {
       const pull = barePr(taskRepo, task.pr_number, { state: task.pr_state ?? "open", headBranch: task.branch, updatedAt: task.pr_closed_at });
       const known = prs.findIndex((pr) => samePr(pr, pull));
-      if (known < 0) prs.push(pull);
+      // First, so the cap only ever costs the oldest of a full saved list, never the task's own.
+      if (known < 0) prs.unshift(pull);
       // A merge is final, so it is the newer word whenever the computer saved another state.
       else if (pull.state === "merged") prs[known] = { ...prs[known]!, state: "merged" };
     }

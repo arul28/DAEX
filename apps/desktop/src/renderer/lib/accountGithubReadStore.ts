@@ -8,6 +8,7 @@ import type {
 } from "../../shared/types";
 import { GITHUB_DIRECT_ACCOUNT_CHANGED } from "../../shared/types";
 import { isGithubDirectUserState } from "../../shared/github/directClient";
+import { reuseStructurallyEqualValue } from "./stableIdentity";
 
 /**
  * Reads of one repository's pull requests and issues, straight from GitHub
@@ -21,7 +22,8 @@ import { isGithubDirectUserState } from "../../shared/github/directClient";
  *   window is visible. Hidden: no timer at all. Visible again after 60 s or
  *   more: one read at once.
  * - Every read is ETag'd by the client: an unchanged answer is a `304`, which
- *   GitHub does not count against the rate limit.
+ *   GitHub does not count against the rate limit. It keeps the stored data's
+ *   identity, so nothing that depends on it runs again.
  * - A timed refresh is a background read: the client skips it while the rate
  *   limit is below 10 %.
  * - One pull request (`getPull`) that is merged or closed is read once: no
@@ -145,7 +147,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
         }
         entry.scope = scope;
         entry.nextAt = now() + refreshMs;
-        emit(entry, { data: result.data, error: null, loading: false, refreshing: false, fetchedAt: result.meta.fetchedAt, truncated: result.meta.truncated });
+        emit(entry, { data: reuseStructurallyEqualValue(result.data, entry.snapshot.data), error: null, loading: false, refreshing: false, fetchedAt: result.meta.fetchedAt, truncated: result.meta.truncated });
         return;
       }
       const error = result.error;

@@ -304,6 +304,16 @@ describe("the pull requests the account knows of a resting lane", () => {
     await read([lane("key-deleted", [pull])]);
     const last = await read([lane("key-deleted")]);
     expect(last[DELETED_MACHINE_ID]!.prs.map((pr) => pr.state)).toEqual(["merged"]);
+
+    // A row read live before the sleep. The lane index knows only its number, so the chat links stay and no old check result does.
+    const live = { ...last[DELETED_MACHINE_ID]!.prs[0]!, id: "row-7", unmapped: undefined, state: "open" as const, checksStatus: "passing" as const, dismissedChatSessionIds: ["chat-unlinked"] };
+    useAppStore.getState().mergeCrossMachineLanes({ machineId: DELETED_MACHINE_ID, machineName: "DAEX Cloud", prs: [live] });
+    const bare = await read([lane("key-deleted", [{ number: 7, title: null, state: "draft", repoOwner: "up", repoName: "stream", headBranch: null, baseBranch: null, headRepoFullName: null, updatedAt: null }])]);
+    expect(bare[DELETED_MACHINE_ID]!.prs).toMatchObject([{ id: "row-7", state: "open", checksStatus: "none", chatSessionIds: ["chat-deleted"], dismissedChatSessionIds: ["chat-unlinked"] }]);
+    // The computer's own save names no unlink any more: the chat was linked again.
+    const relinked = await read([lane("key-deleted", [pull])]);
+    expect(relinked[DELETED_MACHINE_ID]!.prs).toMatchObject([{ id: "row-7", chatSessionIds: ["chat-deleted"] }]);
+    expect(relinked[DELETED_MACHINE_ID]!.prs[0]!.dismissedChatSessionIds).toBeUndefined();
   });
 });
 
