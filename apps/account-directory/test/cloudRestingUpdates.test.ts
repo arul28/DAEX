@@ -339,6 +339,25 @@ describe("a wake update whose computer went to rest", () => {
     expect(await computer()).toMatchObject({ status: "running", template_version: "ade@60" });
   });
 
+  it("keeps a pull request's change when another wake took the update after this one read the computer", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "sleeping" }));
+    let taken = false;
+    const DB = {
+      batch: (statements: Parameters<typeof env.DB.batch>[0]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        if (taken || !sql.includes("from cloud_settings where key in")) return statement;
+        return { bind: (...params: unknown[]) => ({ all: async () => {
+          taken = true;
+          await run("update cloud_computers set status = 'updating', update_state = 'updating', update_reason = 'wake', update_started_at = ?", NOW);
+          return await statement.bind(...params).all();
+        } }) };
+      },
+    } as unknown as CloudEnv["DB"];
+    const outcome = await prWakeComputer({ ...env, DB, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), NOW);
+    expect([taken, outcome]).toEqual([true, "refused:computer_updating"]);
+  });
+
   it("goes back first, then tries a newer image, and ends usable on the version before", async () => {
     await run(`insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at)
       values ('user_1', 'free', 100000, ?, ?, ?, ?)`, NOW - 60 * MINUTE, NOW + 30 * 24 * 60 * MINUTE, NOW, NOW);

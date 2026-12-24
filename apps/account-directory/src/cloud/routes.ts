@@ -844,7 +844,8 @@ async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, ho
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
   return async (row, now) => {
     const outcome = await wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
-    if (outcome !== "awake") return outcome;
+    // `woken` too: a wake that lost the update to another one only knows that the other still runs.
+    if (outcome !== "awake" && outcome !== "woken") return outcome;
     const status = (await ownedComputer(env, row.user_id, row.instance_id))?.status ?? "";
     return status === "updating" || isRestingStatus(status) ? "refused:computer_updating" : outcome;
   };
