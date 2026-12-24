@@ -1089,6 +1089,23 @@ describe.skipIf(!isCrsqliteAvailable())("openKvDb CRR repair", () => {
     expect(changes(reopened)).toEqual(before);
   });
 
+  it("repairs a chat that was deleted while cr-sqlite was off, so sync does not send it as alive", async () => {
+    const projectRoot = makeProjectRoot("ade-kvdb-dead-row-");
+    const dbPath = path.join(projectRoot, ".ade", "ade.db");
+    const first = await openKvDb(dbPath, createLogger() as any);
+    insertProjectGraph(first);
+    insertSessionAndPr(first);
+    for (const { name } of first.all<{ name: string }>(
+      "select name from sqlite_master where type = 'trigger' and tbl_name = 'terminal_sessions' and name like '%__crsql_%trig'",
+    )) first.run(`drop trigger "${name}"`);
+    first.run("delete from terminal_sessions");
+    first.close();
+
+    const reopened = await openKvDb(dbPath, createLogger() as any);
+    activeDisposers.push(async () => reopened.close());
+    expect(reopened.all("select cid from crsql_changes where [table] = 'terminal_sessions'")).toEqual([]);
+  });
+
   it("keeps CRR change capture enabled after failed runtime ALTER TABLE", async () => {
     const projectRoot = makeProjectRoot("ade-kvdb-crr-alter-failure-");
     const dbPath = path.join(projectRoot, ".ade", "ade.db");
