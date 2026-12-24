@@ -3,7 +3,7 @@ import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
 import type { CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, OAUTH_CLIENT_ID } from "./jwks";
-import { openMigratedMemoryDb } from "./sqliteD1";
+import { sqliteD1 } from "./sqliteD1";
 
 export const NOW = Date.UTC(2026, 10, 9, 12, 0, 0);
 export const MINUTE = 60_000;
@@ -22,63 +22,6 @@ export const RESEND = "https://api.resend.com";
 export const CLERK = "https://api.clerk.com/v1";
 
 export type Row = Record<string, unknown>;
-
-/** D1 over node:sqlite with every migration applied; a batch is one transaction, as on D1. */
-export function sqliteD1() {
-  const db = openMigratedMemoryDb();
-  let fault: ((sql: string, params: unknown[]) => boolean) | null = null;
-  const statement = (sql: string, params: unknown[] = []) => ({
-    bind: (...next: unknown[]) => statement(sql, next),
-    run: async () => {
-      if (fault?.(sql, params)) throw new Error("D1_ERROR: injected");
-      return { success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } };
-    },
-    first: async <T>() => {
-      if (fault?.(sql, params)) throw new Error("D1_ERROR: injected");
-      return (db.prepare(sql).get(...params) ?? null) as T | null;
-    },
-    all: async <T>() => {
-      if (fault?.(sql, params)) throw new Error("D1_ERROR: injected");
-      return { success: true, results: db.prepare(sql).all(...params) as T[] };
-    },
-    apply: () => {
-      if (fault?.(sql, params)) throw new Error("D1_ERROR: injected");
-      // As in D1, a read in a batch answers its rows.
-      if (/^\s*select\b/i.test(sql)) return { success: true, results: db.prepare(sql).all(...params), meta: { changes: 0 } };
-      // So does a write with `returning`, one row for each row it changed.
-      if (/\breturning\b/i.test(sql)) {
-        const results = db.prepare(sql).all(...params);
-        return { success: true, results, meta: { changes: results.length } };
-      }
-      return { success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } };
-    },
-  });
-  const DB = {
-    prepare: (sql: string) => statement(sql),
-    batch: async (statements: Array<ReturnType<typeof statement>>) => {
-      db.exec("begin");
-      try {
-        const results = statements.map((entry) => entry.apply());
-        db.exec("commit");
-        return results;
-      } catch (error) {
-        db.exec("rollback");
-        throw error;
-      }
-    },
-  } as unknown as D1Database;
-  return {
-    DB,
-    injectFault: (next: typeof fault) => { fault = next; },
-    insert: (table: string, row: Row) => {
-      const keys = Object.keys(row);
-      db.prepare(`insert into ${table} (${keys.join(", ")}) values (${keys.map(() => "?").join(", ")})`).run(...keys.map((key) => row[key]));
-    },
-    row: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params) as Row,
-    rows: (sql: string, ...params: unknown[]) => db.prepare(sql).all(...params),
-    exec: (sql: string, ...params: unknown[]) => { db.prepare(sql).run(...params); },
-  };
-}
 
 export type FakeInstance = { id: string; status: string; type: string; metadata: Record<string, string>; resources?: Record<string, number> };
 export type Call = { method: string; url: string; body: Record<string, unknown> | null; idempotencyKey: string | null };

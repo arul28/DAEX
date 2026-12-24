@@ -9,9 +9,10 @@ import {
 } from "../src/relay";
 import { MAX_HELD_REQUESTS_PER_HOOK, handleCustomHookEmail } from "../src/customHooks";
 import { RepoEventsDurableObject } from "../src/repoEventsDurableObject";
+import type { StoredRows } from "../../worker-common/test/sqliteD1";
+import { sqliteD1 } from "./sqliteD1";
 
 type StoredEvent = {
-  event_seq: number;
   project_id: string;
   event_id: string;
   github_event: string;
@@ -36,44 +37,8 @@ type StoredAppRepository = {
   source_event: string;
 };
 
-class FakeD1Statement {
-  private values: unknown[] = [];
-
-  constructor(
-    private readonly sql: string,
-    private readonly db: FakeD1Database,
-  ) {}
-
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    return this.db.first<T>(this.sql, this.values);
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    return { results: this.db.all<T>(this.sql, this.values) };
-  }
-
-  async run(): Promise<{ success: boolean; meta: { changes: number } }> {
-    const changes = this.db.run(this.sql, this.values);
-    return { success: true, meta: { changes } };
-  }
-}
-
-type StoredCustomHook = {
-  hook_id: string;
-  account_id: string;
-  token_hash: string;
-  label: string | null;
-  created_at: string;
-  updated_at: string;
-};
-
 type StoredCustomHookEvent = {
-  event_seq: number;
+  seq: number;
   event_id: string;
   hook_id: string;
   account_id: string;
@@ -96,325 +61,33 @@ type StoredRepoAuthVerdict = {
   stale_until: string;
 };
 
-class FakeD1Database {
-  events: StoredEvent[] = [];
-  appRepositories: StoredAppRepository[] = [];
-  repoAuthVerdicts = new Map<string, StoredRepoAuthVerdict>();
-  tokenRateLimits = new Map<string, { reset_at: string; observed_at: string }>();
-  customHooks: StoredCustomHook[] = [];
-  customHookEvents: StoredCustomHookEvent[] = [];
-  nextEventSeq = 1;
-  nextHookEventSeq = 1;
+/** The relay's D1 on the real schema, with the stored rows the assertions read as properties. */
+class RelayD1 {
+  private readonly data = sqliteD1();
 
-  prepare(sql: string): FakeD1Statement {
-    return new FakeD1Statement(sql, this);
+  readonly prepare = this.data.DB.prepare;
+  readonly batch = this.data.DB.batch;
+  readonly insert = this.data.insert;
+  readonly write = this.data.exec;
+
+  get events() {
+    return this.stored<StoredEvent>("github_events");
   }
 
-  first<T>(sql: string, values: unknown[]): T | null {
-    if (sql.includes("count(*) as owned from custom_hooks")) {
-      const accountId = String(values[0]);
-      return { owned: this.customHooks.filter((entry) => entry.account_id === accountId).length } as T;
-    }
-    if (sql.includes("count(*) as held from custom_hook_events")) {
-      const hookId = String(values[0]);
-      return { held: this.customHookEvents.filter((entry) => entry.hook_id === hookId).length } as T;
-    }
-    if (sql.includes("from custom_hooks")) {
-      const hookId = String(values[0]);
-      const row = this.customHooks.find((entry) => entry.hook_id === hookId);
-      return (row
-        ? { hook_id: row.hook_id, account_id: row.account_id, token_hash: row.token_hash }
-        : null) as T | null;
-    }
-    if (sql.includes("from github_repo_auth_cache")) {
-      return (this.repoAuthVerdicts.get(String(values[0])) ?? null) as T | null;
-    }
-    if (sql.includes("from github_token_rate_limits")) {
-      return (this.tokenRateLimits.get(String(values[0])) ?? null) as T | null;
-    }
-    if (sql.includes("json_extract(payload_json, '$.hook.events')")) {
-      const ping = [...this.events].reverse().find((event) => event.github_event === "ping");
-      if (!ping) return null;
-      const payload = JSON.parse(ping.payload_json) as { hook?: { events?: unknown } };
-      return {
-        hook_events_json: JSON.stringify(Array.isArray(payload.hook?.events) ? payload.hook.events : []),
-        received_at: ping.received_at,
-      } as T;
-    }
-    if (sql.includes("where github_event = 'meta'")) {
-      const meta = [...this.events].reverse().find((event) => event.github_event === "meta");
-      return meta
-        ? ({
-            payload_json: meta.payload_json,
-            received_at: meta.received_at,
-          } as T)
-        : null;
-    }
-    if (sql.includes("select event_id from github_events")) {
-      const [projectId, eventId] = values;
-      return (this.events.find((event) => event.project_id === projectId && event.event_id === eventId) ?? null) as T | null;
-    }
-    if (sql.includes("select rowid as event_seq, event_id from github_events")) {
-      const [scope, eventId] = values;
-      const scopeValue = String(scope);
-      const repoScoped = sql.includes("repository_full_name") && !sql.includes("project_id = ?");
-      const event = repoScoped
-        ? this.events.find((entry) => entry.repository_full_name?.toLowerCase() === scopeValue && entry.event_id === eventId)
-        : this.events.find((entry) => entry.project_id === scope && entry.event_id === eventId);
-      return event ? ({ event_seq: event.event_seq, event_id: event.event_id } as T) : null;
-    }
-    if (sql.includes("from github_app_repositories")) {
-      const [repositoryKey] = values;
-      const row = this.appRepositories.find((entry) => entry.repository_key === repositoryKey);
-      return row
-        ? ({
-            repository_full_name: row.repository_full_name,
-            installation_id: row.installation_id,
-            repository_selection: row.repository_selection,
-            installed: row.installed,
-            last_seen_at: row.last_seen_at,
-            removed_at: row.removed_at,
-          } as T)
-        : null;
-    }
-    return null;
+  get appRepositories() {
+    return this.stored<StoredAppRepository>("github_app_repositories");
   }
 
-  all<T>(sql: string, values: unknown[]): T[] {
-    if (sql.includes("from custom_hook_events") && sql.includes("event_id in")) {
-      const accountId = String(values[0]);
-      const eventIds = values.slice(1).map(String);
-      return this.customHookEvents
-        .filter((entry) => entry.account_id === accountId && eventIds.includes(entry.event_id))
-        .map((entry) => ({ ...entry } as T));
-    }
-    if (sql.includes("from custom_hook_events")) {
-      const accountId = String(values[0]);
-      const hookIds = values.slice(1, -1).map(String);
-      const limit = Number(values.at(-1));
-      return [...this.customHookEvents]
-        .filter((entry) => entry.account_id === accountId && hookIds.includes(entry.hook_id))
-        .sort((left, right) => left.event_seq - right.event_seq)
-        .slice(0, limit)
-        .map((entry) => ({
-          body_bytes: new TextEncoder().encode(entry.body).length,
-          event_seq: entry.event_seq,
-          event_id: entry.event_id,
-          hook_id: entry.hook_id,
-          method: entry.method,
-          query: entry.query,
-          headers_json: entry.headers_json,
-          body: entry.body,
-          body_encoding: entry.body_encoding,
-          received_at: entry.received_at,
-        } as T));
-    }
-    if (!sql.includes("from github_events")) return [];
-    const [scope] = values;
-    const repoScoped = sql.includes("repository_full_name") && !sql.includes("project_id = ?");
-    let rows = repoScoped
-      ? this.events.filter((event) => event.repository_full_name?.toLowerCase() === String(scope))
-      : this.events.filter((event) => event.project_id === scope);
-    let limit = Number(values.at(-1));
-    if (sql.includes("rowid >")) {
-      const eventSeq = values.at(-2);
-      rows = rows.filter((event) => event.event_seq > Number(eventSeq));
-    }
-    return [...rows]
-      .sort((left, right) => sql.includes("order by rowid asc")
-        ? left.event_seq - right.event_seq
-        : right.event_seq - left.event_seq)
-      .slice(0, limit)
-      .map((event) => ({
-        event_seq: event.event_seq,
-        event_id: event.event_id,
-        github_event: event.github_event,
-        github_delivery: event.github_delivery,
-        repository_full_name: event.repository_full_name,
-        summary: event.summary,
-        payload_json: event.payload_json,
-        received_at: event.received_at,
-      } as T));
+  get repoAuthVerdicts(): ReadonlyMap<string, Readonly<StoredRepoAuthVerdict>> {
+    return new Map(this.stored<StoredRepoAuthVerdict>("github_repo_auth_cache").map((row) => [row.cache_key, row]));
   }
 
-  run(sql: string, values: unknown[]): number {
-    if (sql.includes("insert into custom_hooks")) {
-      const [hookId, accountId, tokenHash, label, createdAt, updatedAt] = values;
-      const existing = this.customHooks.find((entry) => entry.hook_id === hookId);
-      if (existing) {
-        existing.token_hash = String(tokenHash);
-        existing.label = label == null ? existing.label : String(label);
-        existing.updated_at = String(updatedAt);
-      } else {
-        this.customHooks.push({
-          hook_id: String(hookId),
-          account_id: String(accountId),
-          token_hash: String(tokenHash),
-          label: label == null ? null : String(label),
-          created_at: String(createdAt),
-          updated_at: String(updatedAt),
-        });
-      }
-      return 1;
-    }
-    if (sql.includes("insert into custom_hook_events")) {
-      const [eventId, hookId, accountId, method, query, headersJson, body, bodyEncoding, receivedAt] = values;
-      this.customHookEvents.push({
-        event_seq: this.nextHookEventSeq++,
-        event_id: String(eventId),
-        hook_id: String(hookId),
-        account_id: String(accountId),
-        method: String(method),
-        query: String(query),
-        headers_json: String(headersJson),
-        body: String(body),
-        body_encoding: String(bodyEncoding),
-        received_at: String(receivedAt),
-      });
-      return 1;
-    }
-    if (sql.includes("delete from custom_hook_events") && sql.includes("hook_id = ? and received_at <")) {
-      const [hookId, cutoff] = values.map(String);
-      const before = this.customHookEvents.length;
-      this.customHookEvents = this.customHookEvents.filter((entry) => entry.hook_id !== hookId || entry.received_at >= cutoff);
-      return before - this.customHookEvents.length;
-    }
-    if (sql.includes("delete from custom_hook_events") && sql.includes("received_at <")) {
-      const cutoff = String(values[0]);
-      const before = this.customHookEvents.length;
-      this.customHookEvents = this.customHookEvents.filter((entry) => entry.received_at >= cutoff);
-      return before - this.customHookEvents.length;
-    }
-    if (sql.includes("delete from custom_hook_events") && sql.includes("hook_id = ? and account_id = ?")) {
-      const [hookId, accountId] = values;
-      const before = this.customHookEvents.length;
-      this.customHookEvents = this.customHookEvents.filter(
-        (entry) => !(entry.hook_id === String(hookId) && entry.account_id === String(accountId)),
-      );
-      return before - this.customHookEvents.length;
-    }
-    if (sql.includes("delete from custom_hook_events") && sql.includes("account_id = ? and event_id in")) {
-      const accountId = String(values[0]);
-      const eventIds = values.slice(1).map(String);
-      const before = this.customHookEvents.length;
-      this.customHookEvents = this.customHookEvents.filter(
-        (entry) => !(entry.account_id === accountId && eventIds.includes(entry.event_id)),
-      );
-      return before - this.customHookEvents.length;
-    }
-    if (sql.includes("delete from custom_hooks")) {
-      const before = this.customHooks.length;
-      if (sql.includes("account_id = ?") && !sql.includes("hook_id = ?")) {
-        const accountId = String(values[0]);
-        this.customHooks = this.customHooks.filter((entry) => entry.account_id !== accountId);
-      } else {
-        const [hookId, accountId] = values;
-        this.customHooks = this.customHooks.filter(
-          (entry) => !(entry.hook_id === String(hookId) && entry.account_id === String(accountId)),
-        );
-      }
-      return before - this.customHooks.length;
-    }
-    if (sql.includes("insert into github_repo_auth_cache")) {
-      this.repoAuthVerdicts.set(String(values[0]), {
-        cache_key: String(values[0]),
-        token_hash: String(values[1]),
-        repository_key: String(values[2]),
-        access_level: String(values[3]),
-        repository_id: values[4] == null ? null : Number(values[4]),
-        verified_at: String(values[5]),
-        fresh_until: String(values[6]),
-        stale_until: String(values[7]),
-      });
-    }
-    if (sql.includes("delete from github_repo_auth_cache where token_hash")) {
-      for (const [key, row] of this.repoAuthVerdicts) {
-        if (row.token_hash === String(values[0])) this.repoAuthVerdicts.delete(key);
-      }
-    }
-    if (sql.includes("delete from github_repo_auth_cache where stale_until")) {
-      for (const [key, row] of this.repoAuthVerdicts) {
-        if (row.stale_until < String(values[0])) this.repoAuthVerdicts.delete(key);
-      }
-    }
-    if (sql.includes("insert into github_token_rate_limits")) {
-      this.tokenRateLimits.set(String(values[0]), {
-        reset_at: String(values[1]),
-        observed_at: String(values[2]),
-      });
-    }
-    if (sql.includes("delete from github_token_rate_limits where reset_at")) {
-      for (const [key, row] of this.tokenRateLimits) {
-        if (row.reset_at < String(values[0])) this.tokenRateLimits.delete(key);
-      }
-    }
-    if (sql.includes("insert into github_events") || sql.includes("insert or ignore into github_events")) {
-      const projectId = String(values[0]);
-      const eventId = String(values[1]);
-      if (
-        sql.includes("insert or ignore")
-        && this.events.some((event) => event.project_id === projectId && event.event_id === eventId)
-      ) {
-        return 0;
-      }
-      this.events.push({
-        event_seq: this.nextEventSeq++,
-        project_id: projectId,
-        event_id: eventId,
-        github_event: String(values[2]),
-        github_delivery: values[3] == null ? null : String(values[3]),
-        repository_full_name: values[4] == null ? null : String(values[4]),
-        installation_id: values[5] == null ? null : Number(values[5]),
-        summary: String(values[6]),
-        payload_json: String(values[7]),
-        received_at: String(values[8]),
-      });
-      return 1;
-    }
-    if (sql.includes("delete from github_events")) {
-      const cutoff = String(values[0]);
-      this.events = this.events.filter((event) => event.received_at >= cutoff);
-    }
-    if (sql.includes("insert into github_app_repositories")) {
-      const row: StoredAppRepository = {
-        repository_key: String(values[0]),
-        repository_full_name: String(values[1]),
-        owner: String(values[2]),
-        name: String(values[3]),
-        installation_id: values[4] == null ? null : Number(values[4]),
-        repository_selection: values[5] == null ? null : String(values[5]),
-        installed: sql.includes("values (?, ?, ?, ?, ?, ?, 0") ? 0 : 1,
-        last_seen_at: String(values[6]),
-        removed_at: sql.includes("values (?, ?, ?, ?, ?, ?, 0") ? String(values[7]) : null,
-        source_event: String(sql.includes("values (?, ?, ?, ?, ?, ?, 0") ? values[8] : values[7]),
-      };
-      const index = this.appRepositories.findIndex((entry) => entry.repository_key === row.repository_key);
-      if (index >= 0) {
-        const previous = this.appRepositories[index]!;
-        this.appRepositories[index] = {
-          ...previous,
-          ...row,
-          installation_id: row.installation_id ?? previous.installation_id,
-        };
-      } else {
-        this.appRepositories.push(row);
-      }
-    }
-    if (sql.includes("update github_app_repositories")) {
-      const [lastSeenAt, removedAt, sourceEvent, installationId] = values;
-      this.appRepositories = this.appRepositories.map((entry) =>
-        entry.installation_id === Number(installationId)
-          ? {
-              ...entry,
-              installed: 0,
-              last_seen_at: String(lastSeenAt),
-              removed_at: String(removedAt),
-              source_event: String(sourceEvent),
-            }
-          : entry
-      );
-    }
-    return 0;
+  get customHookEvents() {
+    return this.stored<StoredCustomHookEvent>("custom_hook_events");
+  }
+
+  private stored<T>(table: string): StoredRows<T> {
+    return this.data.rows<T>(`select * from ${table} order by rowid`);
   }
 }
 
@@ -430,9 +103,9 @@ function githubAuthHeaders(token = "ghp_repo_token"): Record<string, string> {
   };
 }
 
-function makeEnv(): RelayEnv & { DB: FakeD1Database } {
+function makeEnv(): RelayEnv & { DB: RelayD1 } {
   return {
-    DB: new FakeD1Database(),
+    DB: new RelayD1(),
     REPO_EVENTS: {
       idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
       get: () => ({
@@ -441,7 +114,7 @@ function makeEnv(): RelayEnv & { DB: FakeD1Database } {
     } as unknown as DurableObjectNamespace,
     GITHUB_WEBHOOK_SECRET: "github-secret",
     RELAY_ACCESS_TOKEN: "relay-token",
-  } as unknown as RelayEnv & { DB: FakeD1Database };
+  } as unknown as RelayEnv & { DB: RelayD1 };
 }
 
 afterEach(() => {
@@ -742,21 +415,21 @@ describe("webhook relay", () => {
   it("drains a 150-event repo burst in ascending cursor pages without gaps", async () => {
     const env = makeEnv();
     for (let index = 1; index <= 150; index += 1) {
-      env.DB.run("insert into github_events", [
-        "github-app",
-        `delivery-${index}`,
-        "check_run",
-        `delivery-${index}`,
-        "owner/repo",
-        123,
-        `GitHub check_run ${index}`,
-        JSON.stringify({
+      env.DB.insert("github_events", {
+        project_id: "github-app",
+        event_id: `delivery-${index}`,
+        github_event: "check_run",
+        github_delivery: `delivery-${index}`,
+        repository_full_name: "owner/repo",
+        installation_id: 123,
+        summary: `GitHub check_run ${index}`,
+        payload_json: JSON.stringify({
           action: "completed",
           repository: { full_name: "owner/repo" },
           check_run: { id: index, name: "build", head_sha: `sha-${index}`, pull_requests: [] },
         }),
-        new Date(1_750_000_000_000 + index).toISOString(),
-      ]);
+        received_at: new Date(1_750_000_000_000 + index).toISOString(),
+      });
     }
     const fetchMock = stubRepoAccess();
     vi.stubGlobal("fetch", fetchMock);
@@ -859,7 +532,7 @@ describe("webhook relay", () => {
       repositoryKey = "owner/repo",
     ): Promise<void> {
       const cacheKey = await durableCacheKey(token, repositoryKey);
-      env.DB.repoAuthVerdicts.set(cacheKey, {
+      env.DB.insert("github_repo_auth_cache", {
         cache_key: cacheKey,
         token_hash: cacheKey.split(":")[0]!,
         repository_key: repositoryKey,
@@ -995,9 +668,7 @@ describe("webhook relay", () => {
       // the repository being requested.
       await seedDurableAllow(env, "ghp_repo_token", "owner/repo");
       await seedDurableAllow(env, "ghp_repo_token", "other/repo");
-      env.DB.repoAuthVerdicts.forEach((row) => {
-        row.fresh_until = "2020-01-01T00:00:00.000Z";
-      });
+      env.DB.write("update github_repo_auth_cache set fresh_until = '2020-01-01T00:00:00.000Z'");
       expect(env.DB.repoAuthVerdicts.size).toBe(2);
 
       // No `permissions` block forces the collaborator fallback, and GitHub then
@@ -1289,9 +960,7 @@ describe("webhook relay", () => {
       }));
       vi.stubGlobal("fetch", revoked);
       // Force a re-verification the way a durable-window expiry would.
-      env.DB.repoAuthVerdicts.forEach((row) => {
-        row.fresh_until = "2020-01-01T00:00:00.000Z";
-      });
+      env.DB.write("update github_repo_auth_cache set fresh_until = '2020-01-01T00:00:00.000Z'");
       recycleIsolate();
 
       expect((await handleRequest(repoEventsRequest(), env)).status).toBe(403);
@@ -1486,7 +1155,7 @@ describe("webhook relay", () => {
 
   it("refuses repo status when the token only has read access to the repo", async () => {
     const env = makeEnv();
-    env.DB.appRepositories.push({
+    env.DB.insert("github_app_repositories", {
       repository_key: "owner/repo",
       repository_full_name: "owner/repo",
       owner: "owner",
@@ -1631,7 +1300,7 @@ describe("webhook relay", () => {
 
   it("reports repo installation status through GitHub-token auth", async () => {
     const env = makeEnv();
-    env.DB.appRepositories.push({
+    env.DB.insert("github_app_repositories", {
       repository_key: "owner/repo",
       repository_full_name: "owner/repo",
       owner: "owner",
@@ -1665,7 +1334,7 @@ describe("webhook relay", () => {
 
   it("reports repo installation status for an admin token", async () => {
     const env = makeEnv();
-    env.DB.appRepositories.push({
+    env.DB.insert("github_app_repositories", {
       repository_key: "owner/repo",
       repository_full_name: "owner/repo",
       owner: "owner",
@@ -2381,7 +2050,7 @@ describe("custom webhook URLs", () => {
     // cleared and takes the delivery, even when no sweep ran since.
     const held = env.DB.customHookEvents[0]!;
     for (let index = 1; index < MAX_HELD_REQUESTS_PER_HOOK; index += 1) {
-      env.DB.customHookEvents.push({ ...held, event_id: `held-${index}`, event_seq: held.event_seq + index });
+      env.DB.insert("custom_hook_events", { ...held, event_id: `held-${index}`, seq: held.seq + index });
     }
     const deliver = async (): Promise<Response> => await handleRequest(new Request(hookDeliveryUrl(), {
       method: "POST",
@@ -2390,7 +2059,7 @@ describe("custom webhook URLs", () => {
     const full = await deliver();
     expect(full.status).toBe(503);
     expect(await full.json()).toEqual(expect.objectContaining({ error: "inbox_full" }));
-    for (const entry of env.DB.customHookEvents) entry.received_at = "2020-01-01T00:00:00.000Z";
+    env.DB.write("update custom_hook_events set received_at = '2020-01-01T00:00:00.000Z'");
     const cleared = await deliver();
     expect(cleared.status).toBe(202);
     expect(env.DB.customHookEvents).toHaveLength(1);
