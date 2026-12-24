@@ -566,7 +566,6 @@ final class PrDiffPlaces {
 /// Everything outside the PR's own data that its page draws from `SyncService`.
 /// A field the page reads and this does not carry goes stale on screen.
 struct PrDetailInputs: Equatable {
-  var isActive: Bool
   var isLive: Bool
   var showsLive: Bool
   var isConnecting: Bool
@@ -574,6 +573,9 @@ struct PrDetailInputs: Equatable {
   var availableLanes: [LaneSummary]
   var remoteLaneLink: PrRemoteLaneLink?
   var machineContext: PrMachineContext
+  /// The computer of the PR's lane while it is off: merge and the lane's
+  /// actions wait for it.
+  var offlineMachineName: String?
   var embedded: Bool
   var busyLabel: String?
   var projectKey: String?
@@ -595,13 +597,11 @@ struct PrDetailInputs: Equatable {
   init(
     sync: SyncService,
     data: PrDetailData,
-    isActive: Bool,
     availableLanes: [LaneSummary],
     remoteLaneLink: PrRemoteLaneLink?,
     machineContext: PrMachineContext,
     embedded: Bool
   ) {
-    self.isActive = isActive
     isLive = sync.connectionState == .connected && sync.projectHostIsLive
     showsLive = sync.presentedLink.showsLive && sync.projectHostIsLive
     isConnecting = sync.presentedConnectionState == .connecting
@@ -622,5 +622,11 @@ struct PrDetailInputs: Equatable {
     let laneId = nonEmptyTrimmed(data.pr?.laneId) ?? remoteLaneLink?.laneId
     laneRestsOnCloud = laneId.map { ADE.laneRestsOnCloud($0, sync: sync) } ?? false
     deletesCloudLane = laneId.map { cloudLaneDeleteTarget(laneId: $0, laneName: "", sync: sync) != nil } ?? false
+    offlineMachineName = machineContext.offlineMachineName(forLaneId: laneId)
+    // A PR in a chat's pane comes with no list of machines.
+    if offlineMachineName == nil, let remoteLaneLink,
+       sync.machineFleet?.machine(for: remoteLaneLink.machineKey)?.showsOffline == true {
+      offlineMachineName = remoteLaneLink.machineName
+    }
   }
 }

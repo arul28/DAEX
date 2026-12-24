@@ -548,7 +548,7 @@ struct SettingsDictationSection: View {
   /// supports none.
   var previewLanguages: [Locale]?
   #endif
-  @AppStorage(DictationLanguage.storageKey) private var choice = ""
+  @SavedSetting(DictationLanguage.storageKey) private var choice = ""
   @State private var languages: [Locale] = []
   @State private var automatic: Locale?
 

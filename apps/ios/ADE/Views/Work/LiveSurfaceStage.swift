@@ -85,7 +85,7 @@ struct LiveSurfaceViewRows: View {
   @ObservedObject private var turns = LiveStageTurns.shared
   /// One switch for all live viewers: the person asked for the readout, not
   /// for one kind of picture.
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {

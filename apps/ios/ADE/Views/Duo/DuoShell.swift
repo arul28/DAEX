@@ -126,17 +126,9 @@ enum DuoBarHandover {
   private static func currentTab() -> UIViewController? {
     for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
       for window in scene.windows {
-        guard let root = window.rootViewController, let tabs = tabController(in: root) else { continue }
+        guard let root = window.rootViewController, let tabs = UITabBarController.first(in: root) else { continue }
         return tabs.selectedViewController
       }
-    }
-    return nil
-  }
-
-  private static func tabController(in controller: UIViewController) -> UITabBarController? {
-    if let tabs = controller as? UITabBarController { return tabs }
-    for child in controller.children {
-      if let tabs = tabController(in: child) { return tabs }
     }
     return nil
   }
@@ -321,6 +313,13 @@ struct DuoAppTabItem: Identifiable, Equatable {
   }
 }
 
+/// The current destination, apart from `DuoAppNavigation`: a switch then only
+/// moves the mark, and no mounted screen builds its toolbar again.
+@MainActor
+final class DuoAppSelection: ObservableObject {
+  @Published fileprivate(set) var id: String?
+}
+
 /// The app's root destinations, for the edge bar.
 ///
 /// `ContentView` owns the selection and keeps this in sync; screens only add
@@ -330,7 +329,10 @@ final class DuoAppNavigation: ObservableObject {
   static let shared = DuoAppNavigation()
 
   @Published private(set) var items: [DuoAppTabItem] = []
-  @Published private(set) var selectedId: String?
+  /// What draws the selection observes this, not the whole navigation.
+  let selection = DuoAppSelection()
+  /// The Hub is the current destination.
+  @Published private(set) var isHome = false
   /// The window's family, published by `.duoAppNavigationRoot()`.
   @Published private(set) var family: DuoFamily = .compact
   /// The window shows the Duo's edge bar (inner display, held landscape).
@@ -340,7 +342,9 @@ final class DuoAppNavigation: ObservableObject {
 
   func configure(items: [DuoAppTabItem], selectedId: String?, onSelect: @escaping (String) -> Void) {
     if self.items != items { self.items = items }
-    if self.selectedId != selectedId { self.selectedId = selectedId }
+    if selection.id != selectedId { selection.id = selectedId }
+    let isHome = selectedId == "home"
+    if self.isHome != isHome { self.isHome = isHome }
     self.onSelect = onSelect
   }
 
@@ -360,10 +364,6 @@ final class DuoAppNavigation: ObservableObject {
 
   var utilities: [DuoAppTabItem] {
     items.filter { $0.role == .utility }
-  }
-
-  var selectedItem: DuoAppTabItem? {
-    items.first { $0.id == selectedId }
   }
 }
 
@@ -399,7 +399,7 @@ struct DuoAppTabsToolbar: ToolbarContent {
       // Never on the Hub (Activity's rail beside it): the tabs belong to a
       // project. A Hub column's stack is its own and never enters a project,
       // so its rail never has to take the group back.
-      if !duo.edgeBarYielded, navigation.selectedId != "home" {
+      if !duo.edgeBarYielded, !navigation.isHome {
         DuoAppDestinationsToolbarGroup(navigation: navigation)
       }
     } else if navigation.family != .compact {
@@ -433,7 +433,7 @@ private struct DuoAppTabsMenuItem: ToolbarContent {
 
   private var item: some ToolbarContent {
     ToolbarItem(placement: .topBarLeading) {
-      DuoAppTabsMenu(navigation: navigation, includesUtilities: includesUtilities)
+      DuoAppTabsMenu(navigation: navigation, selection: navigation.selection, includesUtilities: includesUtilities)
     }
   }
 }
@@ -498,7 +498,7 @@ private struct DuoAppDestinationsToolbarGroup: ToolbarContent {
       // The five tabs only: inside a project the way back to the Hub is the
       // ‹ project logo at the top of each screen, as on the phone.
       ForEach(navigation.destinations.filter { $0.role != .home }) { item in
-        DuoAppTabButton(item: item, isSelected: navigation.selectedId == item.id) {
+        DuoAppTabButton(item: item, selection: navigation.selection) {
           navigation.select(item.id)
         }
       }
@@ -522,8 +522,10 @@ private struct DuoAppTabGlyph: View {
 
 private struct DuoAppTabButton: View {
   let item: DuoAppTabItem
-  let isSelected: Bool
+  @ObservedObject var selection: DuoAppSelection
   let action: () -> Void
+
+  private var isSelected: Bool { selection.id == item.id }
 
   var body: some View {
     Button(action: {
@@ -549,14 +551,19 @@ private struct DuoAppTabButton: View {
 /// destination with its count, then Activity and Settings.
 private struct DuoAppTabsMenu: View {
   @ObservedObject var navigation: DuoAppNavigation
+  @ObservedObject var selection: DuoAppSelection
   let includesUtilities: Bool
+
+  private var selectedItem: DuoAppTabItem? {
+    navigation.items.first { $0.id == selection.id }
+  }
 
   /// What waits on another destination: the badge on the menu's label, so a
   /// question on Work still shows while you read Files. Activity's count is
   /// its own bell's, wherever the screen shows one, so it is not added here.
   private var elsewhereCount: Int {
     navigation.destinations
-      .filter { $0.id != navigation.selectedId }
+      .filter { $0.id != selection.id }
       .reduce(0) { $0 + $1.badge }
   }
 
@@ -564,7 +571,7 @@ private struct DuoAppTabsMenu: View {
     ADEMenu {
       Section {
         ForEach(navigation.destinations) { item in
-          menuButton(item, isSelected: item.id == navigation.selectedId)
+          menuButton(item, isSelected: item.id == selection.id)
         }
       }
       if includesUtilities {
@@ -575,7 +582,7 @@ private struct DuoAppTabsMenu: View {
         }
       }
     } label: {
-      if let current = navigation.selectedItem {
+      if let current = selectedItem {
         DuoAppTabGlyph(item: current)
           .symbolVariant(current.selectedSymbolVariant)
       } else {
@@ -591,7 +598,7 @@ private struct DuoAppTabsMenu: View {
   }
 
   private var menuSpokenLabel: String {
-    let current = navigation.selectedItem?.title ?? "Go to"
+    let current = selectedItem?.title ?? "Go to"
     return elsewhereCount > 0 ? "\(current), \(elsewhereCount) waiting elsewhere" : current
   }
 

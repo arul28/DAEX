@@ -9,19 +9,47 @@ extension LanesTabView {
     remoteLanes.machines.contains(where: \.isLive)
   }
 
+  /// The open computer is off past its window and no other one lists lanes.
+  var showsNoComputerOnline: Bool {
+    !syncService.focusedMachineListsWork
+      && !syncService.isAccountProjectScope
+      && remoteLanes.machines.isEmpty
+      && inputs.keptCloudLanes.isEmpty
+      && machineFilter == .all
+  }
+
+  var noComputerOnlinePresentation: LaneEmptyStatePresentation {
+    // A phone with no computer pairs one first.
+    if syncService.activeHostProfile == nil, let emptyStatePresentation { return emptyStatePresentation }
+    return laneNoComputerOnlineState(projectName: inputs.projectName)
+  }
+
+  /// Why the open computer's lanes are gone from a list that shows others.
+  var focusedOfflineLine: String? {
+    guard !syncService.focusedMachineListsWork,
+          !syncService.isAccountProjectScope,
+          !inputs.focusedIsCloud,
+          syncService.activeHostProfile != nil,
+          !showsNoComputerOnline else { return nil }
+    if case .machine = machineFilter { return nil }
+    return "\(focusedMachineName) is offline. Its lanes show when it is on."
+  }
+
   var emptyStatePresentation: LaneEmptyStatePresentation? {
-    // Connected and the lanes' first read is about to start: that is a wait.
+    // Connected, or dialing, and the lanes' first read is still to start: that
+    // is a wait.
     guard !laneFirstReadIsDue else { return nil }
     return laneRootEmptyState(
       connectionState: syncService.presentedConnectionState,
       laneStatus: laneStatus,
       hasHostProfile: syncService.activeHostProfile != nil,
-      hasLiveFleetMachines: hasLiveFleetLaneMachines
+      hasLiveFleetMachines: hasLiveFleetLaneMachines,
+      projectName: inputs.projectName
     )
   }
 
   private var laneFirstReadIsDue: Bool {
-    syncService.presentedConnectionState == .connected && laneStatus.phase == .disconnected
+    !syncService.presentedConnectionState.isHostUnreachable && laneStatus.phase == .disconnected
   }
 
   var liveActionNoticePresentation: LaneEmptyStatePresentation? {
@@ -123,12 +151,20 @@ extension LanesTabView {
       tint: ADEColor.warning,
       centered: true
     ) {
-      if let actionTitle = presentation.actionTitle, let action = presentation.action {
-        Button(actionTitle) {
-          handleNoticeAction(action)
+      // With no computer on, a new lane comes first and dialing it again second.
+      let offersNewLane = presentation.action == .reconnect
+      HStack(spacing: 10) {
+        if offersNewLane {
+          Button("New lane") { addLaneSheetPresented = true }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .tint(ADEColor.accent)
+        if let actionTitle = presentation.actionTitle, let action = presentation.action {
+          Button(actionTitle) {
+            handleNoticeAction(action)
+          }
+          .buttonStyle(ADEKitButtonStyle(prominent: !offersNewLane))
+          .tint(ADEColor.accent)
+        }
       }
     }
   }

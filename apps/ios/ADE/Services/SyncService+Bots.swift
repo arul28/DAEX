@@ -1832,6 +1832,8 @@ final class BotsStore: ObservableObject {
   /// Bumped synchronously in `reset()` (and checked on `cacheQueue` before any
   /// write) so an in-flight save is dropped before touching disk.
   private static let cacheEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+  /// The file this launch opens with, by account (`preloadCache`).
+  private static let launchRead = LaunchRead<[String: Any]>()
 
   private static var cacheURL: URL? {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -1842,6 +1844,43 @@ final class BotsStore: ObservableObject {
     let nsError = error as NSError
     return nsError.domain == NSCocoaErrorDomain
       && (nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError)
+  }
+
+  /// A launch reads the file ahead of `restoreCache`, off the main thread. Makes
+  /// no store and shows nothing.
+  static func preloadCache(owner: String) {
+    #if DEBUG
+    if ADEPreviewScreen.requested != nil { return }
+    #endif
+    guard let url = cacheURL else { return }
+    launchRead.start(owner) {
+      guard let data = try? Data(contentsOf: url) else { return nil }
+      return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+  }
+
+  private static func readCache(at url: URL) -> [String: Any]? {
+    let data: Data
+    do {
+      data = try cacheQueue.sync { try Data(contentsOf: url) }
+    } catch {
+      if !isFileNotFound(error) {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache read failed", data: [
+          "domain": (error as NSError).domain,
+          "code": String((error as NSError).code),
+        ])
+      }
+      return nil
+    }
+    do {
+      return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    } catch {
+      CrashReporting.breadcrumb("scouts.cache", message: "cache decode failed", data: [
+        "domain": (error as NSError).domain,
+        "code": String((error as NSError).code),
+      ])
+      return nil
+    }
   }
 
   /// The last list this account read on this phone, so the Scouts list and a
@@ -1856,30 +1895,8 @@ final class BotsStore: ObservableObject {
     let owner = AccountService.shared.identity?.userId
       ?? UserDefaults.standard.string(forKey: AccountService.localDataOwnerKey)
     guard rows.isEmpty, !loaded, let owner, !owner.isEmpty,
-          let url = Self.cacheURL else { return }
-    let data: Data
-    do {
-      data = try Self.cacheQueue.sync { try Data(contentsOf: url) }
-    } catch {
-      if !Self.isFileNotFound(error) {
-        CrashReporting.breadcrumb("scouts.cache", message: "cache read failed", data: [
-          "domain": (error as NSError).domain,
-          "code": String((error as NSError).code),
-        ])
-      }
-      return
-    }
-    let decoded: Any
-    do {
-      decoded = try JSONSerialization.jsonObject(with: data)
-    } catch {
-      CrashReporting.breadcrumb("scouts.cache", message: "cache decode failed", data: [
-        "domain": (error as NSError).domain,
-        "code": String((error as NSError).code),
-      ])
-      return
-    }
-    guard let object = decoded as? [String: Any],
+          let url = Self.cacheURL,
+          let object = Self.launchRead.take(owner) ?? Self.readCache(at: url),
           object["owner"] as? String == owner,
           let raw = object["rows"] as? [[String: Any]] else { return }
     let cached: [BotRegistryRowInput] = raw.compactMap { row in
@@ -1948,6 +1965,7 @@ final class BotsStore: ObservableObject {
   }
 
   private static func removeCache() {
+    launchRead.drop()
     cacheEpoch.withLock { $0 &+= 1 }
     guard let url = cacheURL else { return }
     cacheQueue.async {

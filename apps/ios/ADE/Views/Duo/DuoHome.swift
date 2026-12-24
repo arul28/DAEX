@@ -547,7 +547,9 @@ private extension FocusedValues {
 /// display puts beside the list.
 struct ScoutsRoot: View {
   var isActive: Bool = true
-  let onClose: () -> Void
+  /// Nil in the Scouts tab, which closes to the Hub: a closure from the tab bar
+  /// is new on each switch and ran this for nothing.
+  var onClose: (() -> Void)?
   /// The Hub hands in its own, which outlives this view on a fold.
   @StateObject var place = ScoutsPlace(.tab)
   #if DEBUG
@@ -685,7 +687,7 @@ struct ScoutsRoot: View {
   private func list(isColumn: Bool) -> PersonalChatsScreen {
     // Put away by the sidebar button, it reads nothing until it is back.
     let isRead = isActive && (!isColumn || listShown)
-    var screen = PersonalChatsScreen(isActive: isRead, isColumn: isColumn, place: place, onClose: onClose)
+    var screen = PersonalChatsScreen(isActive: isRead, isColumn: isColumn, place: place, onClose: onClose ?? { SyncService.shared?.showProjectHub() })
     #if DEBUG
     screen.fixtureChats = fixtureChats
     screen.fixtureOwnComputerOff = fixtureOwnComputerOff

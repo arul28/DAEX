@@ -544,28 +544,26 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(frame?.resumePoint?.sinceSequence, 4)
   }
 
-  // MARK: - 20. Scopes
+  // MARK: - 20. One thread per chat
 
-  func testScopesKeepSeparateEnginesAndRouting() async throws {
+  func testAChatIsOneThreadWhereverItIsOpened() async throws {
     let registry = ChatThreadRegistry(store: nil)
-    let projectKey = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .project("p1"))
-    let personalKey = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .personal)
-    XCTAssertNotEqual(projectKey.logKey, personalKey.logKey)
-    let projectModel = registry.model(for: projectKey)
-    let personalModel = registry.model(for: personalKey)
-    XCTAssertFalse(projectModel === personalModel)
+    let work = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .project("p1"))
+    let hub = ChatThreadKey(machineKey: "m", sessionId: sessionId, scope: .crossProject(projectId: "p1", rootPath: "/p1"))
+    XCTAssertEqual(work.logKey, hub.logKey)
+    XCTAssertNotEqual(work, ChatThreadKey(machineKey: "other", sessionId: sessionId, scope: .project("p1")))
+    let model = registry.model(for: work)
+    XCTAssertTrue(model === registry.model(for: hub))
 
-    registry.routeLive(user(1, "only in project"), key: projectKey)
+    registry.routeLive(user(1, "arrived through the hub"), key: hub)
     let deadline = Date().addingTimeInterval(3)
-    var projectFrame: ChatThreadFrame?
+    var frame: ChatThreadFrame?
     while Date() < deadline {
       try await Task.sleep(nanoseconds: 20_000_000)
-      projectFrame = await projectModel.engine.flush()
-      if !texts(projectFrame).isEmpty { break }
+      frame = await model.engine.flush()
+      if !texts(frame).isEmpty { break }
     }
-    XCTAssertEqual(texts(projectFrame), ["user:only in project"])
-    let personalFrame = await personalModel.engine.flush()
-    XCTAssertEqual(texts(personalFrame), [])
+    XCTAssertEqual(texts(frame), ["user:arrived through the hub"])
   }
 
   // MARK: - 22. Host without chatLogV2

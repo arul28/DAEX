@@ -54,7 +54,7 @@ struct AndroidDeviceViewer: View {
   @FocusState private var keyboardFocused: Bool
   /// One switch for both viewers: the person asked for the readout, not for
   /// one kind of device.
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// stream. The simulator viewer's Live Inspect, on the emulator's UI tree.
   @State private var inspect: LiveInspectMarkupModel?

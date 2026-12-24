@@ -66,11 +66,13 @@ final class LanesRootModel: ObservableObject {
   private(set) var place = ListPlace()
   /// The open lane comes from an earlier visit, so it may be gone by now.
   private var laneIsRestored = false
+  /// The roster revision the badge counts were last taken from.
+  private var countedRoster: Int?
   private var searchText = ""
   private var pinnedLaneIds: Set<String> = []
   private var subscriptions: Set<AnyCancellable> = []
 
-  init(sync: SyncService, fleet: MachineFleet, isActive: Bool, pinnedLaneIds: Set<String>) {
+  init(sync: SyncService, fleet: MachineFleet, pinnedLaneIds: Set<String>) {
     self.sync = sync
     self.fleet = fleet
     self.pinnedLaneIds = pinnedLaneIds
@@ -83,7 +85,7 @@ final class LanesRootModel: ObservableObject {
     LaneEdits.shared.changed
       .sink { [weak self] in self?.drawEdits() }
       .store(in: &subscriptions)
-    showScope(isActive: isActive)
+    showScope(isActive: true)
   }
 
   /// Another project is open: its rows as they were last shown, never the ones
@@ -104,15 +106,24 @@ final class LanesRootModel: ObservableObject {
     hasAllLanes = false
     place = shown?.place ?? ListPlace()
     place.keep(as: .lanesList, scope: scope)
-    // The saved route first: it moves with the project when a computer's copy
-    // of it opens, and the rows kept in memory do not.
-    let kept = AppRestorationStore.shared.route(.lanes, scope: scope) ?? shown?.route ?? LanesTabRoute()
-    route = ownIds(kept)
+    route = ownIds(Self.keptRoute(scope: scope, shown: shown))
     laneIsRestored = route.laneId != nil
     remoteLanes.reset(scope: scope)
     remoteLanes.showKnown(sync: sync, fleet: fleet)
     if isActive { readPhoneForFirstFrame() }
     rebuildPresentation()
+  }
+
+  /// The saved route first: it moves with the project when a computer's copy
+  /// of it opens, and the rows kept in memory do not.
+  private static func keptRoute(scope: String, shown: Shown?) -> LanesTabRoute {
+    AppRestorationStore.shared.route(.lanes, scope: scope) ?? shown?.route ?? LanesTabRoute()
+  }
+
+  /// The tab opens on a lane, not on its list.
+  static func opensOnPage(_ sync: SyncService) -> Bool {
+    let scope = sync.screenScope
+    return keptRoute(scope: scope, shown: ScreenMemory.shared.value(memoryKey, scope: scope)).laneId != nil
   }
 
   /// A lane opened from another computer's rows names that computer. Once the
@@ -175,8 +186,9 @@ final class LanesRootModel: ObservableObject {
   }
 
   /// The badge counts follow the focused roster (the Hub's rule) between reads.
-  func recountFromRoster() {
-    guard hasRead else { return }
+  func recountFromRoster(revision: Int) {
+    guard hasRead, countedRoster != revision else { return }
+    countedRoster = revision
     readLanes = laneSnapshotsByHubRule(readLanes, roster: sync.activeProject.flatMap { sync.rosterProject(for: $0) })
     drawEdits()
     forgetRestoredLaneIfGone()

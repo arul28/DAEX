@@ -47,8 +47,21 @@ final class MachineConnection {
   private(set) var phase: Phase = .idle
   /// What the screens draw for this link. `phase` and `isLive` are the socket.
   private(set) var presentedLink: SyncPresentedLink = .offline {
-    didSet { if presentedLink != .resuming { resumingWaiters.releaseAll() } }
+    didSet {
+      if presentedLink == .live { linkDroppedAt = nil }
+      guard presentedLink != .resuming else { return }
+      endLinkHold()
+      resumingWaiters.releaseAll()
+    }
   }
+  /// When the live link went down. Nil while it is up.
+  private(set) var linkDroppedAt: Date?
+  /// Runs while a dropped link keeps its place on the screens (`SyncLinkHold`).
+  private var linkHoldTask: Task<Void, Never>?
+  /// Waits, in seconds, before the first dials after a link that held dropped.
+  /// They come before `machineConnectionBackoffNanoseconds` and do not count
+  /// as its failures.
+  private var quickRedials: [Double] = []
   private let resumingWaiters = SyncResumingWaiters()
   private(set) var rosterProjects: [RemoteRosterProject]
   private(set) var rosterRevision = 0
@@ -230,6 +243,8 @@ final class MachineConnection {
     return BotChatLink(machineKey: machineKey, generation: generation, chatStreaming: supportsChatStreaming, chatLogV2: supportsChatLogV2)
   }
   var isRunning: Bool { runTask != nil }
+  /// A dial runs or follows by itself.
+  var redials: Bool { isRunning && !gaveUp && !isAttentionPhase }
 
   func updateProfile(_ profile: HostConnectionProfile) {
     if self.profile.port != profile.port {
@@ -260,13 +275,23 @@ final class MachineConnection {
   /// sign-out and machine removal pass `discardPendingRoster: true`.
   /// `resumes` is for an app that leaves the screen: a link that was live keeps
   /// its place on the screens until the fleet dials it again.
-  func stop(reason: String, clearAttention: Bool = false, discardPendingRoster: Bool = false, resumes: Bool = false) {
+  /// `keepsWaiters`: the same link is dialed again at once, so a tap that waits
+  /// for it goes on waiting.
+  func stop(
+    reason: String,
+    clearAttention: Bool = false,
+    discardPendingRoster: Bool = false,
+    resumes: Bool = false,
+    keepsWaiters: Bool = false
+  ) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
     presentedLink = resumes && presentedLink.showsLive ? .resuming : .offline
+    endLinkHold()
+    quickRedials = []
     // What a person asked for before they left the app does not run later.
-    resumingWaiters.releaseAll()
+    if !keepsWaiters { resumingWaiters.releaseAll() }
     if discardPendingRoster {
       discardPendingRosterSave()
       rosterOlderChatsGeneration &+= 1
@@ -335,6 +360,8 @@ final class MachineConnection {
   func stopForBackground() {
     if isRunning || isLive {
       stop(reason: "App in background.", resumes: true)
+      // The return's own dial says how long the link is away.
+      linkDroppedAt = nil
     } else {
       flushPendingRosterSave()
     }
@@ -351,7 +378,7 @@ final class MachineConnection {
 
   /// Something says the machine may answer now (the user tapped Connect, the
   /// account shows it online, the network changed): a connection sleeping
-  /// out its backoff (up to 5 minutes) or one that gave up is stopped with a
+  /// out its backoff (up to 2 minutes) or one that gave up is stopped with a
   /// fresh retry budget, so the caller's `start()` dials at once. A dial in
   /// progress or a live link is left alone.
   func dialSoonerIfWaiting() {
@@ -361,7 +388,10 @@ final class MachineConnection {
     }
     guard waitingToRetry else { return }
     consecutiveFailures = 0
-    stop(reason: "Retrying now.")
+    let held = linkHoldTask != nil
+    let droppedAt = linkDroppedAt
+    stop(reason: "Retrying now.", resumes: held, keepsWaiters: held)
+    if held, let droppedAt { holdDroppedLink(since: droppedAt) }
   }
 
   private var isAttentionPhase: Bool {
@@ -435,7 +465,10 @@ final class MachineConnection {
           consecutiveFailures = 0
           await receiveLoop(for: result.task, generation: dialGeneration)
           guard generation == dialGeneration, !Task.isCancelled else { return }
+          let liveFor = liveSinceUptime.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+          if liveFor >= 10 { quickRedials = [1, 3, 5] }
           closeSocket(reason: "Connection closed.")
+          holdDroppedLink()
           setPhase(.offline(message: nil))
         }
       } catch is CancellationError {
@@ -458,9 +491,15 @@ final class MachineConnection {
         }
         setPhase(.offline(message: SyncUserFacingError.message(for: error)))
       }
-      if presentedLink != .offline {
+      if presentedLink != .offline, linkHoldTask == nil {
         presentedLink = .offline
         onChange?()
+      }
+      if let wait = nextQuickRedial() {
+        waitingToRetry = true
+        try? await Task.sleep(for: .seconds(wait))
+        if generation == runGeneration { waitingToRetry = false }
+        continue
       }
       consecutiveFailures += 1
       guard let delay = machineConnectionBackoffNanoseconds(failures: consecutiveFailures) else {
@@ -474,6 +513,18 @@ final class MachineConnection {
       try? await Task.sleep(nanoseconds: delay)
       if generation == runGeneration { waitingToRetry = false }
     }
+  }
+
+  /// The wait before the next dial of a link that dropped a moment ago. The
+  /// screens say "Reconnecting…" all that time, so a computer that is on again
+  /// is back within seconds, as on the desktop.
+  private func nextQuickRedial() -> Double? {
+    if !quickRedials.isEmpty { return quickRedials.removeFirst() }
+    guard let droppedAt = linkDroppedAt ?? syncService?.machineFleet?.dropTime(of: machineKey),
+          SyncLinkHold.applies(after: hostLiveGoingAway),
+          Date().timeIntervalSince(droppedAt) < MachineRowState.redialingWindow
+    else { return nil }
+    return 5
   }
 
   private func mayDial(_ syncService: SyncService) -> Bool {
@@ -617,9 +668,45 @@ final class MachineConnection {
     case .live: presentedLink = .live
     // A dial after a return to the app keeps `.resuming` until it ends.
     case .idle, .connecting: break
+    case .offline where linkHoldTask != nil: break
     case .offline, .needsUpdate, .needsAttention: presentedLink = .offline
     }
     onChange?()
+  }
+
+  /// The live link dropped and is dialed again: the screens keep it for a
+  /// moment.
+  private func holdDroppedLink(since droppedAt: Date = Date()) {
+    guard presentedLink.showsLive else { return }
+    linkDroppedAt = droppedAt
+    guard SyncLinkHold.applies(after: hostLiveGoingAway) else { return }
+    let isCloud = syncService?.machineFleet?.cloudMachineKeys.contains(machineKey) == true
+    let left = SyncLinkHold.duration(isCloud: isCloud) - Date().timeIntervalSince(droppedAt)
+    guard left > 0 else {
+      presentedLink = .offline
+      return
+    }
+    presentedLink = .resuming
+    linkHoldTask?.cancel()
+    linkHoldTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(left))
+      guard !Task.isCancelled, let self else { return }
+      self.linkHoldTask = nil
+      guard self.presentedLink == .resuming, self.phase != .live else { return }
+      self.presentedLink = .offline
+      self.onChange?()
+    }
+  }
+
+  /// This computer was live over the focused link since.
+  func forgetDrop() {
+    guard linkHoldTask == nil else { return }
+    linkDroppedAt = nil
+  }
+
+  private func endLinkHold() {
+    linkHoldTask?.cancel()
+    linkHoldTask = nil
   }
 
   // MARK: - Receive
@@ -937,6 +1024,7 @@ final class MachineConnection {
         Task { @MainActor [weak self] in
           guard let self, self.generation == sendGeneration, self.socket === socket else { return }
           self.closeSocket(reason: "Send failed.")
+          self.holdDroppedLink()
           self.setPhase(.offline(message: nil))
         }
       }
@@ -945,10 +1033,11 @@ final class MachineConnection {
   }
 
   /// Holds what is asked for while the link dials again after a return to the
-  /// app. It is then sent once, over that dial, or fails as with no link.
+  /// app or a drop. It is then sent once, over that dial, or fails as with no
+  /// link.
   func waitForResumingLink() async throws {
     guard presentedLink == .resuming else { return }
-    await resumingWaiters.wait()
+    await resumingWaiters.wait(atMost: linkHoldTask == nil ? nil : SyncLinkHold.requestWait)
     try Task.checkCancellation()
   }
 
@@ -2058,10 +2147,11 @@ final class MachineConnection {
 // MARK: - Pure helpers
 
 /// Waits before each retry of a machine that does not answer.
-private let machineConnectionRetryDelaysSeconds: [Double] = [5, 15, 60, 300]
+private let machineConnectionRetryDelaysSeconds: [Double] = [5, 15, 60, 120, 120, 120]
 
 /// The wait before the next dial after `failures` failures in a row, with
-/// jitter: 5 s, 15 s, 1 min, 5 min. Nil once those run out: the machine then
+/// jitter: 5 s, 15 s, 1 min, then 2 min (the desktop's longest wait), for about
+/// the desktop's 10 minutes. Nil once those run out: the machine then
 /// shows "Offline · Tap to retry" and is not dialed again until a retry
 /// trigger. A switched-off machine used to cost a dial every 5 minutes for as
 /// long as the app was open.

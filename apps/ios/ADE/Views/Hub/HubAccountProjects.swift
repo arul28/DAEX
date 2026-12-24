@@ -269,6 +269,8 @@ func hubAccountProjectNote(hasOwnComputer: Bool = true) -> String {
 enum HubAccountNotice: Equatable {
   /// The account list could not be read; the saved list shows.
   case savedProjects
+  /// The computer the phone is on installs an update. `line` names it.
+  case updating(line: String)
   /// The phone has a computer, but none is reachable. `byUser`: the user
   /// disconnected it. `failed`: the last attempt to reach it failed.
   case noComputerOnline(machineName: String?, lastSeen: String?, failed: Bool, byUser: Bool, cloud: Bool = false)
@@ -277,6 +279,7 @@ enum HubAccountNotice: Equatable {
   var title: String {
     switch self {
     case .savedProjects: return "Saved list"
+    case .updating(let line): return line
     case .noComputerOnline(let name, _, let failed, let byUser, _):
       if failed { return name.map { "Can’t reach \($0)" } ?? "Can’t reach your computer" }
       if byUser { return "Disconnected" }
@@ -288,6 +291,8 @@ enum HubAccountNotice: Equatable {
     switch self {
     case .savedProjects:
       return "\(Brand.name) could not reach your account. The list may be out of date."
+    case .updating:
+      return "Actions work again when the update finishes."
     case .noComputerOnline(_, let lastSeen, let failed, let byUser, let cloud):
       // An ADE Cloud computer sleeps and wakes on its own: nobody starts ADE on it.
       if cloud {
@@ -303,7 +308,7 @@ enum HubAccountNotice: Equatable {
 
   var tone: ADEKitTone {
     switch self {
-    case .savedProjects: return .warn
+    case .savedProjects, .updating: return .warn
     case .noComputerOnline(_, _, let failed, _, _): return failed ? .crit : .neutral
     }
   }
@@ -331,6 +336,8 @@ struct HubAccountStatusInputs: Equatable {
   var listHasSavedCopy: Bool
   var focusedState: RemoteConnectionState
   var focusedDisconnectedByUser: Bool
+  /// "Updating Studio…" while it installs an update.
+  var focusedUpdatingLine: String? = nil
   var focusedMachineName: String?
   var focusedLastSeen: String?
   /// The focused machine is one of the account's ADE Cloud computers: it
@@ -353,6 +360,7 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
     return .savedProjects
   }
   if inputs.focusedState == .connected || inputs.anyFleetMachineLive { return nil }
+  if let line = inputs.focusedUpdatingLine { return .updating(line: line) }
   // Connections establish quietly in the background while project cards stay
   // immediately tappable.
   if inputs.focusedState == .connecting || inputs.anyFleetMachineConnecting {
@@ -428,6 +436,8 @@ struct HubAccountNoticeMenu: View {
         switch notice {
         case .savedProjects:
           Button(action: onRetryList) { Label("Try again", systemImage: "arrow.clockwise") }
+        case .updating:
+          Button(action: onOpenSettings) { Label("Connection settings", systemImage: "gearshape") }
         case .noComputerOnline:
           Button(action: onReconnect) { Label("Reconnect", systemImage: "arrow.clockwise") }
           Button(action: onOpenSettings) { Label("Connection settings", systemImage: "gearshape") }

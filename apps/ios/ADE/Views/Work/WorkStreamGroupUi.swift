@@ -493,6 +493,8 @@ struct WorkStreamGroupItemCell<Row: View>: View {
   let wide: Bool
   /// Flip a persisted open marker (a quiet tail's).
   let onToggleMarker: (String) -> Void
+  /// How a lane's computer draws its heading: dimmed while it does not answer.
+  var laneComputer: (String) -> WorkRowComputer = { _ in WorkRowComputer() }
   @ViewBuilder let row: (TerminalSessionSummary, WorkStreamGroupRowLayout) -> Row
 
   var body: some View {
@@ -506,13 +508,14 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         isFirst: isFirst,
         isLast: isLast
       ))
-    case .laneHeader(_, let name, let colorHex, let count):
+    case .laneHeader(let laneId, let name, let colorHex, let count):
       WorkStreamLaneClusterHeader(
         name: name,
         color: LaneColorPalette.displayColor(forHex: colorHex),
         count: count,
         cardPadding: WorkSessionRow.cardHorizontalPadding(wide: wide)
       )
+      .opacity(laneComputer(laneId).headerOpacity)
       .workStreamClusterSurface(.top)
       .workLaneAccentRail(
         railColor,

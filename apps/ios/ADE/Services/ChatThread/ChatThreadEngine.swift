@@ -188,6 +188,7 @@ actor ChatThreadEngine {
   var lastFoldEndedAt: CFTimeInterval = 0
   static let liveCoalesceWindow: CFTimeInterval = 0.016
   var frameRevision = 0
+  var warmedEntityStructureRevision = -1
   /// Monotonic per-engine metadata revision bumped on every log/resume-state
   /// update so delayed display-link frame application cannot roll back newer
   /// detached resume points or live-turn protection in `ChatThreadRegistry`.
@@ -473,6 +474,24 @@ actor ChatThreadEngine {
     // that first has data (disk slice or snapshot) picks these up.
     if lastFrame != nil { scheduleFold() }
     return nil
+  }
+
+  /// Re-warms the rows near the reader off the main thread when the entity
+  /// directory's structure revision has moved since this engine last warmed.
+  func rewarmForEntityStructureIfNeeded(readerRowId: String?) {
+    guard let frame = lastFrame else { return }
+    let current = WorkThreadEntityDirectory.current.structureRevision
+    guard warmedEntityStructureRevision != current else { return }
+    warmedEntityStructureRevision = current
+    let entries = frame.presentation.renderEntries
+    guard !entries.isEmpty else { return }
+    let shown: Range<Int>
+    if let readerRowId, let index = entries.firstIndex(where: { $0.id == readerRowId }) {
+      shown = max(0, index - 4)..<min(entries.count, index + 16)
+    } else {
+      shown = max(0, entries.count - 16)..<entries.count
+    }
+    chatThreadWarmMarkdownCaches(entries[shown])
   }
 
   /// Fold anything pending now and return the newest frame.
@@ -949,13 +968,19 @@ actor ChatThreadEngine {
     if lastFrame == nil {
       // The rows of the first layout come ready with the frame. The others
       // follow by themselves, so they do not hold up the opening of the chat.
+      warmedEntityStructureRevision = WorkThreadEntityDirectory.current.structureRevision
       let entries = next.renderEntries
-      let opening = entries.firstIndex { $0.id == openingRowId } ?? entries.count
-      let shown = max(0, opening - 16)..<min(entries.count, opening + 16)
+      let shown: Range<Int>
+      if let openingRowId, let opening = entries.firstIndex(where: { $0.id == openingRowId }) {
+        shown = max(0, opening - 4)..<min(entries.count, opening + 16)
+      } else {
+        shown = max(0, entries.count - 16)..<entries.count
+      }
       chatThreadWarmMarkdownCaches(entries[shown])
       let rest = Array(entries[..<shown.lowerBound]) + Array(entries[shown.upperBound...])
       Task.detached(priority: .userInitiated) { chatThreadWarmMarkdownCaches(rest.reversed()) }
     } else if !changed.isEmpty {
+      warmedEntityStructureRevision = WorkThreadEntityDirectory.current.structureRevision
       // Warm only changed tail entries so streaming deltas do not re-hash and
       // re-lookup all 48 unchanged tail blocks on every token batch.
       chatThreadWarmMarkdownCaches(
@@ -964,10 +989,17 @@ actor ChatThreadEngine {
     }
     // New rows outside the tail: an older page prepends block rows the
     // collection view measures on the main thread as they come into view.
+    // Warm the 96 nearest the reader first, and the rest newest-first off-band.
     if lastFrame != nil, tailStart > 0, !changed.isEmpty {
-      chatThreadWarmMarkdownCaches(
-        next.renderEntries[..<tailStart].lazy.filter { changed.contains($0.id) }.prefix(96)
-      )
+      let olderChanged = next.renderEntries[..<tailStart].filter { changed.contains($0.id) }
+      if !olderChanged.isEmpty {
+        let syncStart = max(0, olderChanged.count - 96)
+        chatThreadWarmMarkdownCaches(olderChanged[syncStart...])
+        if syncStart > 0 {
+          let rest = Array(olderChanged[..<syncStart])
+          Task.detached(priority: .userInitiated) { chatThreadWarmMarkdownCaches(rest.reversed()) }
+        }
+      }
     }
 
     let canonicalPending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
@@ -1173,7 +1205,7 @@ func chatThreadActivityPresentation(_ transcript: [WorkChatEnvelope]) -> WorkAct
 func chatThreadWarmMarkdownCaches<S: Sequence>(_ entries: S) where S.Element == WorkTimelineRenderEntry {
   let directory = WorkThreadEntityDirectory.current
 
-  func warm(_ text: String, isGrowing: Bool) {
+  func warm(_ text: String, isGrowing: Bool, tintChips: Bool = true) {
     if isGrowing {
       // Only the plain text of a growing block is cached; its chips are not.
       _ = markdownAttributedString(text, intermediate: true)
@@ -1183,22 +1215,24 @@ func chatThreadWarmMarkdownCaches<S: Sequence>(_ entries: S) where S.Element == 
         intermediate: false,
         lookup: directory.lookup,
         lookupRevision: directory.structureRevision,
-        revealedTimes: []
+        revealedTimes: [],
+        tintChips: tintChips
       )
     }
   }
 
-  func warm(_ block: WorkMarkdownBlock, isGrowing: Bool) {
+  func warm(_ block: WorkMarkdownBlock, isGrowing: Bool, tintChips: Bool = true) {
     switch block.kind {
     case .paragraph(let text), .heading(_, let text):
-      warm(text, isGrowing: isGrowing)
+      warm(text, isGrowing: isGrowing, tintChips: tintChips)
     case .list(let items):
-      for item in items { warm(item.text, isGrowing: isGrowing) }
+      for item in items { warm(item.text, isGrowing: isGrowing, tintChips: tintChips) }
     case .blockquote(let lines):
-      for line in lines { warm(line, isGrowing: isGrowing) }
+      for line in lines { warm(line, isGrowing: isGrowing, tintChips: tintChips) }
     case .table(let headers, let rows, _):
-      for cell in headers { warm(cell, isGrowing: isGrowing) }
-      for cell in rows.joined() { warm(cell, isGrowing: isGrowing) }
+      // Tables reset `workMarkdownForeground` to nil even inside a user bubble.
+      for cell in headers { warm(cell, isGrowing: isGrowing, tintChips: true) }
+      for cell in rows.joined() { warm(cell, isGrowing: isGrowing, tintChips: true) }
     case .code(let language, let code):
       guard !workIsSceneFenceLanguage(language) else { return }
       let detected = workCodeBlockLanguage(language)
@@ -1214,17 +1248,41 @@ func chatThreadWarmMarkdownCaches<S: Sequence>(_ entries: S) where S.Element == 
     }
   }
 
+  func warmUserBubble(_ text: String, fullMarkdown: String, digest: String?) {
+    guard workUserTextLooksLikeMarkdown(fullMarkdown, digest: digest) else { return }
+    let blockDigest = text.utf8.count == fullMarkdown.utf8.count ? digest : nil
+    for block in parseMarkdownBlocks(text, digest: blockDigest) {
+      warm(block, isGrowing: false, tintChips: false)
+    }
+  }
+
   for entry in entries {
     switch entry.payload {
     case .assistantMarkdownBlock(let model):
       warm(model.block, isGrowing: model.isStreamingTail)
+    case .userSegment(let model):
+      warmUserBubble(model.segment.text, fullMarkdown: model.message.markdown, digest: model.message.markdownDigest)
     case .entry(let timelineEntry):
-      // A short finished answer draws whole, in one row.
-      guard case .message(let message) = timelineEntry.payload, message.role == "assistant",
-            let preview = message.assistantPreview, !preview.usesMonospacedRendering
-      else { continue }
-      for block in parseMarkdownBlocks(preview.text) { warm(block, isGrowing: false) }
-    case .userSegment, .assistantMonospaced:
+      if case .turnEndMarker(let marker) = timelineEntry.payload {
+        _ = workTurnSeparatorTimeLabel(marker.time)
+        continue
+      }
+      guard case .message(let message) = timelineEntry.payload else { continue }
+      if message.role == "assistant" {
+        // A short finished answer draws whole, in one row.
+        guard let preview = message.assistantPreview, !preview.usesMonospacedRendering else { continue }
+        for block in parseMarkdownBlocks(preview.text) { warm(block, isGrowing: false) }
+      } else if message.role == "user" {
+        // Skip folded rows (other agents, schedules, DAEX messages) and structured comment/quote cards.
+        guard message.provenance.map({ $0.source == .cto }) ?? true,
+              message.botAuthor == nil,
+              message.adeReason == nil,
+              message.scheduledWakeLine == nil,
+              !workUserMessageHasStructuredBlocks(message.markdown)
+        else { continue }
+        warmUserBubble(message.markdown, fullMarkdown: message.markdown, digest: message.markdownDigest)
+      }
+    case .assistantMonospaced:
       continue
     }
   }

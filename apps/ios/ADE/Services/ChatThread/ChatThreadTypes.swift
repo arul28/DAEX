@@ -21,26 +21,8 @@ enum ChatThreadScope: Hashable, Sendable {
   case personal
   case crossProject(projectId: String, rootPath: String)
 
-  /// Inverse of `storageKey`, for keys read back from `ChatLogStore`.
-  init?(storageKey: String) {
-    if storageKey == "personal" {
-      self = .personal
-    } else if storageKey.hasPrefix("project:") {
-      self = .project(String(storageKey.dropFirst("project:".count)))
-    } else if storageKey.hasPrefix("cross:") {
-      let rest = storageKey.dropFirst("cross:".count)
-      guard let separator = rest.firstIndex(of: "|") else { return nil }
-      self = .crossProject(
-        projectId: String(rest[..<separator]),
-        rootPath: String(rest[rest.index(after: separator)...])
-      )
-    } else {
-      return nil
-    }
-  }
-
-  /// `ChatLogKey.scopeKey`.
-  var storageKey: String {
+  /// For diagnostics.
+  var label: String {
     switch self {
     case .project(let id):
       return "project:\(id)"
@@ -52,17 +34,29 @@ enum ChatThreadScope: Hashable, Sendable {
   }
 }
 
+/// One chat of one computer. `scope` says how to ask the computer for it from
+/// where it was opened (the Hub, its project), and is not part of what it is:
+/// a chat read in one place is there in every other, at the same line.
 struct ChatThreadKey: Hashable, Sendable, CustomStringConvertible {
   /// `SyncService` profile storage key of the host ("machine:<identity>").
   let machineKey: String
   let sessionId: String
   let scope: ChatThreadScope
 
-  var logKey: ChatLogKey {
-    ChatLogKey(machineKey: machineKey, sessionId: sessionId, scopeKey: scope.storageKey)
+  static func == (lhs: ChatThreadKey, rhs: ChatThreadKey) -> Bool {
+    lhs.sessionId == rhs.sessionId && lhs.machineKey == rhs.machineKey
   }
 
-  var description: String { "\(machineKey)|\(scope.storageKey)|\(sessionId)" }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(machineKey)
+    hasher.combine(sessionId)
+  }
+
+  var logKey: ChatLogKey {
+    ChatLogKey(machineKey: machineKey, sessionId: sessionId, scopeKey: ChatLogKey.everyPlace)
+  }
+
+  var description: String { "\(machineKey)|\(ChatLogKey.everyPlace)|\(sessionId)" }
 }
 
 // MARK: - Ingest

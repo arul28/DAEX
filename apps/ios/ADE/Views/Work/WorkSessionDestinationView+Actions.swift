@@ -201,6 +201,7 @@ extension WorkSessionDestinationContent {
     // with the held message (the computer has no live link to upload to).
     var cloudFiles: [CloudQueuedFile] = []
     let sendsThroughCloudAccount = !useSteer && syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    let computerWasLive = showsHostLive
     do {
       if sendsThroughCloudAccount {
         attachmentRefs = []
@@ -217,7 +218,9 @@ extension WorkSessionDestinationContent {
       WorkPendingUploadPreviewStore.shared.release(pendingUploadRefs)
       localEchoMessages.removeAll { $0.id == echoId }
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
     // Swap placeholders for host paths before the send: the echo's dedupe key
@@ -426,9 +429,23 @@ extension WorkSessionDestinationContent {
       localEchoMessages.removeAll { echo in
         echo.id == echoId
       }
-      errorMessage = error.localizedDescription
+      errorMessage = sendsThroughCloudAccount
+        ? error.localizedDescription
+        : unsentMessageText(error, computerWasLive: computerWasLive)
       return false
     }
+  }
+
+  /// A computer out of reach is said by name, as the desktop does. Any other
+  /// failure keeps its own words, a link lost in the middle of the send too:
+  /// the computer may have the message.
+  private func unsentMessageText(_ error: Error, computerWasLive: Bool) -> String {
+    let neverSent = (error as NSError).userInfo["ADEErrorCode"] as? String == "not_connected"
+    guard neverSent || !computerWasLive else { return error.localizedDescription }
+    let name = syncService.isCloudFleetKey(sessionCloudMachineKey)
+      ? ADECloudMachine.name
+      : syncService.chatMachineName(sessionId: sessionId) ?? "this computer"
+    return "Can’t reach \(name), so the message was not sent. It is back in the composer."
   }
 
   /// The chat's deleted ADE Cloud computer was replaced, and the new one
@@ -2650,6 +2667,11 @@ extension WorkSessionDestinationContent {
     do {
       let snapshot = try await syncService.fetchPrMobileSnapshot()
       guard !Task.isCancelled else { return }
+      ScreenMemory.shared.store(
+        snapshot.createCapabilities,
+        WorkSessionDestinationOpening.prCreateScreen,
+        scope: syncService.screenScope
+      )
       if prCreateCapabilities != snapshot.createCapabilities {
         prCreateCapabilities = snapshot.createCapabilities
       }

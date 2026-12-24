@@ -4,7 +4,6 @@ import UIKit
 struct PRsTabView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duoLayout
-  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
@@ -14,17 +13,15 @@ struct PRsTabView: View, Equatable {
   @StateObject private var remotePrs = PrRemoteMachinesModel()
   /// Open PRs read straight from GitHub while the computer is not reachable.
   @StateObject private var directPrs = PrDirectPullsModel()
-  let isActive: Bool
   let inputs: PrsRootInputs
 
   nonisolated static func == (lhs: PRsTabView, rhs: PRsTabView) -> Bool {
-    lhs.isActive == rhs.isActive && lhs.inputs == rhs.inputs
+    lhs.inputs == rhs.inputs
   }
 
-  init(syncService: SyncService, machineFleet: MachineFleet, isActive: Bool, inputs: PrsRootInputs) {
+  init(syncService: SyncService, machineFleet: MachineFleet, inputs: PrsRootInputs) {
     self.syncService = syncService
     self.machineFleet = machineFleet
-    self.isActive = isActive
     self.inputs = inputs
     _model = StateObject(wrappedValue: PrsListModel(sync: syncService))
   }
@@ -105,6 +102,7 @@ struct PRsTabView: View, Equatable {
   var isLoadingSkeleton: Bool {
     prs.isEmpty && githubSnapshot == nil && (
       !model.hasRead
+        || inputs.isReachingComputer
         || prsStatus.phase == .hydrating
         || prsStatus.phase == .syncingInitialData
         || (showsLive && lastHandledPrsProjectionKey == nil)
@@ -251,24 +249,16 @@ struct PRsTabView: View, Equatable {
     showsLive && !isRootActionInFlight
   }
 
-  private var prsProjectionReloadKey: String? {
-    guard isActive else { return nil }
-    return "\(inputs.activeProjectId ?? "")|\(syncService.prsProjectionRevision)|\(isLive)"
-  }
-
-  private var prsRemoteReloadKey: Int? {
-    isActive ? syncService.prsRemoteRevision : nil
+  private var prsProjectionReloadKey: String {
+    "\(inputs.activeProjectId ?? "")|\(syncService.prsProjectionRevision)|\(isLive)"
   }
 
   private var prNavigationRequestKey: String? {
-    guard isActive else { return nil }
-    return syncService.requestedPrNavigation?.id
+    syncService.requestedPrNavigation?.id
   }
 
   private var remotePrsPollKey: String? {
-    guard isActive,
-          scenePhase == .active,
-          let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
+    guard let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
     return "\(projectId)|\(inputs.liveMachineKeys.joined(separator: ","))"
   }
 
@@ -303,7 +293,9 @@ struct PRsTabView: View, Equatable {
         remotePrs.machines.map { ($0.machineKey, $0.name) },
         uniquingKeysWith: { first, _ in first }
       ),
-      createMachines: createMachines
+      createMachines: createMachines,
+      offlineKeys: Set(inputs.offlineMachineKeys),
+      focusedIsOffline: inputs.focusedMachineIsOffline
     )
   }
 
@@ -331,7 +323,8 @@ struct PRsTabView: View, Equatable {
 
   /// Only while the list itself is showing: a pushed PR reads its own.
   private var rateLimitWatchKey: String? {
-    guard isActive, isLive, duoLayout.isWide || model.stack(tabRepo: directRepo).isEmpty else { return nil }
+    guard inputs.isConnected, inputs.projectHostIsLive,
+          duoLayout.isWide || model.stack(tabRepo: directRepo).isEmpty else { return nil }
     return inputs.scope
   }
 
@@ -348,8 +341,7 @@ struct PRsTabView: View, Equatable {
       }
     }
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
-    .task(id: prsProjectionReloadKey) {
-      guard let reloadKey = prsProjectionReloadKey else { return }
+    .activeTabTask(synced: { prsProjectionReloadKey }) { reloadKey in
       guard lastHandledPrsProjectionKey != reloadKey || (prs.isEmpty && githubSnapshot == nil) else { return }
       let now = Date()
       if !prs.isEmpty || githubSnapshot != nil || mobileSnapshot != nil {
@@ -364,25 +356,23 @@ struct PRsTabView: View, Equatable {
       guard !Task.isCancelled, prsProjectionReloadKey == reloadKey else { return }
       lastHandledPrsProjectionKey = reloadKey
     }
-    .task(id: prsRemoteReloadKey) {
-      guard let revision = prsRemoteReloadKey, revision > 0 else { return }
+    .activeTabTask(synced: { syncService.prsRemoteRevision }) { revision in
+      guard revision > 0 else { return }
       // Webhook bursts can contain several related deliveries. Coalesce them
       // into one bounded snapshot read instead of turning each event into a
       // GitHub request from the phone.
       try? await Task.sleep(for: .milliseconds(300))
-      guard !Task.isCancelled, prsRemoteReloadKey == revision else { return }
+      guard !Task.isCancelled, syncService.prsRemoteRevision == revision else { return }
       await reloadGitHubProjection()
     }
-    .task(id: prNavigationRequestKey) {
-      guard prNavigationRequestKey != nil, !Task.isCancelled else { return }
+    .activeTabTask(id: prNavigationRequestKey) { _ in
+      guard !Task.isCancelled else { return }
       await handleRequestedPrNavigation()
     }
-    .task(id: rateLimitWatchKey) {
-      guard rateLimitWatchKey != nil else { return }
+    .activeTabTask(id: rateLimitWatchKey) { _ in
       await watchGitHubRateLimitNotice(syncService) { githubRateLimitNotice = $0 }
     }
-    .task(id: remotePrsPollKey) {
-      guard remotePrsPollKey != nil else { return }
+    .activeTabTask(id: remotePrsPollKey, inForegroundOnly: true) { _ in
       while !Task.isCancelled {
         await refreshRemotePrs()
         try? await Task.sleep(nanoseconds: PrRemoteMachinesModel.refreshIntervalNanoseconds)
@@ -403,8 +393,7 @@ struct PRsTabView: View, Equatable {
     }
     // A computer came online (or the repository/project changed): run deferred
     // cellular hydration for the active project.
-    .onChange(of: "\(isActive)|\(inputs.activeProjectId ?? "")|\(directRepo?.fullName ?? "")", initial: true) { _, _ in
-      guard isActive else { return }
+    .onActiveTabChange(of: "\(inputs.activeProjectId ?? "")|\(directRepo?.fullName ?? "")") { _ in
       syncService.notePrsTabBecameActive()
       // A tab switch or project open checks the connection the way
       // Settings used to by accident; it never blocks the list.
@@ -417,7 +406,7 @@ struct PRsTabView: View, Equatable {
       if repo == nil { model.directListRepo = nil }
     }
     // Present a deferred paste after both project and direct-repository resets.
-    .onChange(of: prNavigationRequestKey, initial: true) { _, id in
+    .onActiveTabChange(of: prNavigationRequestKey) { id in
       guard let request = syncService.requestedPrNavigation, request.id == id, request.isSearchPaste,
             case .githubNumber(let number, let owner?, let name?) = request.target else { return }
       openPastedLink(owner: owner, name: name, number: number)
@@ -511,7 +500,6 @@ struct PRsTabView: View, Equatable {
       remoteLaneLink: remoteLaneLink(forRouteId: prId),
       machineContext: machineContext,
       onRemoteLinksChanged: { await refreshRemotePrs() },
-      isActive: isActive,
       onTabChange: { model.noteTab($0, of: prId) }
     )
     // A link can put another PR in the place of an open one.
@@ -594,7 +582,7 @@ struct PRsTabView: View, Equatable {
     }
     // The direct reads run only while the tab shows them.
     .background {
-      if let directRepo, isActive {
+      if let directRepo {
         Color.clear.prDirectPolling(directRepo, model: directPrs)
       }
     }
@@ -650,9 +638,7 @@ struct PRsTabView: View, Equatable {
   }
 
   /// The project the tab belongs to, for the header's ‹ logo.
-  private var duoProjectIconDataUrl: String? {
-    syncService.projects.first { $0.id == syncService.activeProjectId }?.iconDataUrl
-  }
+  private var duoProjectIconDataUrl: String? { inputs.projectIconDataUrl }
 
   /// PR list refresh menu.
   private var duoTitleMenu: some View {
@@ -840,7 +826,7 @@ struct PRsTabView: View, Equatable {
   // Direct GitHub reads have their own states. Never cover cached rows or
   // confuse an empty search over the cache with a missing connection.
   private var showsDisconnectedPrState: Bool {
-    guard listedDirectRepo == nil, model.hasRead, filteredGitHubPrs.isEmpty,
+    guard listedDirectRepo == nil, model.hasRead, filteredGitHubPrs.isEmpty, !inputs.isReachingComputer,
           inputs.connectionState.isHostUnreachable || (!showsLive && prsStatus.phase == .disconnected)
     else { return false }
     let filtering = !searchText.isEmpty || selectedGitHubScopeFilter.wrappedValue != .all
@@ -848,26 +834,21 @@ struct PRsTabView: View, Equatable {
   }
 
   private var disconnectedPrState: some View {
-    let paired = syncService.activeHostProfile != nil
+    let paired = inputs.hasHostProfile
     return ZStack {
       Color.clear
         .containerRelativeFrame(.vertical) { height, _ in max(0, height - 48) }
         .allowsHitTesting(false)
       ADEEmptyStateView(
         symbol: "wifi.slash",
-        title: "Pull requests unavailable",
-        message: paired
-          ? "Reconnect to your computer to load pull requests for this view."
-          : "Pair a computer in Settings to see this project’s pull requests.",
+        title: paired ? "No computer is online" : "Pull requests unavailable",
+        message: paired ? "" : "Pair a computer in Settings to see this project’s pull requests.",
         tint: ADEColor.warning,
         centered: true
       ) {
-        Button(paired ? "Reconnect" : "Open Settings") {
+        Button(paired ? "Machines" : "Open Settings") {
           if paired {
-            Task {
-              await syncService.reconnectIfPossible(userInitiated: true)
-              await reload(refreshRemote: true)
-            }
+            syncService.presentSettings(.machines)
           } else {
             syncService.settingsPresented = true
           }
@@ -1008,12 +989,15 @@ struct PRsTabView: View, Equatable {
 
   /// The machine a row's lane is on, only when that is not the primary
   /// (focused) machine. Lanes of other machines have namespaced ids.
-  private func laneMachineName(for item: GitHubPrListItem) -> String? {
+  private func laneMachine(for item: GitHubPrListItem) -> (name: String, isOffline: Bool)? {
     guard let laneId = item.linkedLaneId ?? linkedPullRequest(for: item)?.laneId,
       let remote = workParseRemoteLaneId(laneId),
       remote.machineKey != inputs.focusedMachineKey
     else { return nil }
-    return remotePrs.machines.first { $0.machineKey == remote.machineKey }?.name ?? "another machine"
+    return (
+      remotePrs.machines.first { $0.machineKey == remote.machineKey }?.name ?? "another machine",
+      inputs.offlineMachineKeys.contains(remote.machineKey)
+    )
   }
 
   private func openDirectPr(_ repo: GitHubDirectRepoRef, number: Int, tab: PrDetailTab = .overview) {
@@ -1075,7 +1059,13 @@ struct PRsTabView: View, Equatable {
 
   private func githubRow(for item: GitHubPrListItem, _ onScreen: ListRowsOnScreen) -> some View {
     let linkedPr = linkedPullRequest(for: item)
-    let row = PrRowCard(item: item, linkedPr: linkedPr, laneMachineName: laneMachineName(for: item))
+    let machine = laneMachine(for: item)
+    let row = PrRowCard(
+      item: item,
+      linkedPr: linkedPr,
+      laneMachineName: machine?.name,
+      laneMachineIsOffline: machine?.isOffline ?? false
+    )
     let hasLane = row.data.laneId != nil
     return Button {
       openRow(item)
@@ -1093,6 +1083,9 @@ struct PRsTabView: View, Equatable {
     )
     .adeFlatRow(insets: EdgeInsets(top: 11, leading: 16, bottom: 11, trailing: 16))
     .adeContextMenu {
+      if let machine, machine.isOffline {
+        Text(prMachineOfflineMessage(machine.name))
+      }
       if hasLane {
         Button { openLane(for: item) } label: { Label("Open lane", systemImage: "arrow.triangle.branch") }
       } else if item.scope != "external" {

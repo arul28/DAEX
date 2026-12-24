@@ -144,8 +144,8 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
   @ViewBuilder var scouts: (ListRowsOnScreen) -> Scouts
   @ViewBuilder var chats: (ListRowsOnScreen) -> Chats
 
-  @AppStorage("ade.bots.scoutsCollapsed") private var scoutsCollapsed = false
-  @AppStorage("ade.bots.chatsCollapsed") private var chatsCollapsed = false
+  @SavedSetting("ade.bots.scoutsCollapsed") private var scoutsCollapsed = false
+  @SavedSetting("ade.bots.chatsCollapsed") private var chatsCollapsed = false
   @ScaledMetric(relativeTo: .caption) private var headerHeight: CGFloat = ScoutsRailStyle.sectionHeaderHeight
   @State private var contentHeight = ScoutsPartHeights.saved()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

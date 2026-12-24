@@ -16,6 +16,8 @@ struct LaneDetailInputs: Equatable {
   var canAskComputer = false
   /// Why there may be nothing to show: offline, unpaired, or a failed sync.
   var problem: LaneEmptyStatePresentation?
+  /// The lane's own computer is another one, and it is away.
+  var offlineLine: String?
   var supportsBranchDiff = false
   /// The lane's share sheet target, when the phone may share it: any lane
   /// (the main checkout too, marked `isPrimary`), not archived, on a
@@ -47,6 +49,16 @@ struct LaneDetailInputs: Equatable {
       hasHostProfile: sync.activeHostProfile != nil,
       hasLiveFleetMachine: isOnLiveFleetMachine
     )
+    if let name = laneOfflineComputerName(lane.id, sync: sync) {
+      offlineLine = "\(name) is offline. Its lane is shown as last reported and cannot be acted on."
+      problem = LaneEmptyStatePresentation(
+        symbol: "wifi.slash",
+        title: "\(name) is offline",
+        message: "This phone has no saved Git state for the lane yet.",
+        actionTitle: nil,
+        action: nil
+      )
+    }
     supportsBranchDiff = sync.supportsBranchDiff
     if sync.canShareLane(lane, focusedLive: canRunLiveActions),
        let target = sync.laneShareTarget(laneId: lane.id, laneName: lane.displayName, isPrimary: lane.laneType == "primary") {
@@ -56,11 +68,38 @@ struct LaneDetailInputs: Equatable {
   }
 }
 
+/// The other computer a lane is on, once it no longer counts as online. Nil for
+/// a DAEX Cloud computer: its lines say what it does.
+@MainActor
+private func laneOfflineComputerName(_ laneId: String, sync: SyncService) -> String? {
+  guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
+        machineKey != sync.focusedMachineKey, !sync.isCloudFleetKey(machineKey),
+        // The machines load just after the first frame.
+        let fleet = sync.machineFleet, fleet.pairedMachineCount > 0 else { return nil }
+  let machine = fleet.machine(for: machineKey)
+  guard machine?.rowState.countsOnline != true else { return nil }
+  return machine?.name ?? "This computer"
+}
+
 /// One lane's page: a thin shell that turns `SyncService`'s publishes into
-/// `LaneDetailInputs`; the page behind it is `.equatable()` on them (the Lanes
-/// tab's pattern).
+/// `LaneDetailInputs`; the page behind it is a `SteadyView` on them (the Lanes
+/// tab's pattern). Behind another tab it stays on what it drew last.
 struct LaneDetailScreen: View {
+  private struct Shown {
+    let snapshot: LaneListSnapshot
+    let siblings: [LaneListSnapshot]
+    let inputs: LaneDetailInputs
+  }
+
+  @MainActor
+  private final class LastDrawn {
+    var shown: Shown?
+  }
+
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @Environment(\.tabIsActive) private var tabIsActive
+  @State private var lastDrawn = LastDrawn()
+  @State private var steady = SteadyViewHolder<LaneDetailContent>()
 
   let laneId: String
   let initialSnapshot: LaneListSnapshot
@@ -78,8 +117,6 @@ struct LaneDetailScreen: View {
   /// Set by the host after "Wake and move" on the lane at rest: the move
   /// sheet opens once the lane's chats are read.
   @Binding var moveAfterWake: Bool
-  /// False while its tab is hidden: it reads nothing then.
-  let isActive: Bool
   /// Which page shows and which file is open, when the host remembers them.
   let page: Binding<LaneDetailPage>?
   let openDiff: Binding<LaneDiffRequest?>?
@@ -97,7 +134,6 @@ struct LaneDetailScreen: View {
     embedded: Bool = false,
     machineName: String? = nil,
     moveAfterWake: Binding<Bool> = .constant(false),
-    isActive: Bool = true,
     page: Binding<LaneDetailPage>? = nil,
     openDiff: Binding<LaneDiffRequest?>? = nil,
     pushesDiff: Bool = false,
@@ -112,35 +148,44 @@ struct LaneDetailScreen: View {
     self.embedded = embedded
     self.machineName = machineName
     _moveAfterWake = moveAfterWake
-    self.isActive = isActive
     self.page = page
     self.openDiff = openDiff
     self.pushesDiff = pushesDiff
     self.onRefreshRoot = onRefreshRoot
   }
 
+  private var shown: Shown {
+    if !tabIsActive, let last = lastDrawn.shown, last.snapshot.lane.id == laneId { return last }
+    let snapshot = allLaneSnapshots.first { $0.lane.id == laneId } ?? initialSnapshot
+    let next = Shown(
+      snapshot: snapshot,
+      siblings: allLaneSnapshots,
+      inputs: LaneDetailInputs(lane: snapshot.lane, sync: syncPublishes.service)
+    )
+    lastDrawn.shown = next
+    return next
+  }
+
   var body: some View {
     let sync = syncPublishes.service
-    let snapshot = allLaneSnapshots.first { $0.lane.id == laneId } ?? initialSnapshot
-    LaneDetailContent(
+    let shown = self.shown
+    steady(LaneDetailContent(
       sync: sync,
-      snapshot: snapshot,
-      allLaneSnapshots: allLaneSnapshots,
+      snapshot: shown.snapshot,
+      allLaneSnapshots: shown.siblings,
       transitionNamespace: transitionNamespace,
       startsOnGit: embedded || initialSection == .git,
       embedded: embedded,
       machineName: machineName,
       moveAfterWake: $moveAfterWake,
-      isActive: isActive,
       page: page,
       openDiff: openDiff,
       pushesDiff: pushesDiff,
       onRefreshRoot: onRefreshRoot,
-      inputs: LaneDetailInputs(lane: snapshot.lane, sync: sync)
-    )
-    .equatable()
+      inputs: shown.inputs
+    ))
     // The page's state belongs to one lane.
-    .id(snapshot.lane.id)
+    .id(shown.snapshot.lane.id)
     .modifier(LanePresence(laneId: openDiff == nil ? laneId : nil, sync: sync))
   }
 }
@@ -165,7 +210,7 @@ private struct LanePresence: ViewModifier {
 
 private struct LaneDetailContent: View, Equatable {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   /// Deliberately not observed: what the page draws arrives in `inputs`.
   let sync: SyncService
   let snapshot: LaneListSnapshot
@@ -174,7 +219,6 @@ private struct LaneDetailContent: View, Equatable {
   let embedded: Bool
   let machineName: String?
   @Binding var moveAfterWake: Bool
-  let isActive: Bool
   let page: Binding<LaneDetailPage>?
   let openDiff: Binding<LaneDiffRequest?>?
   let pushesDiff: Bool
@@ -209,7 +253,6 @@ private struct LaneDetailContent: View, Equatable {
     embedded: Bool,
     machineName: String?,
     moveAfterWake: Binding<Bool>,
-    isActive: Bool,
     page: Binding<LaneDetailPage>?,
     openDiff: Binding<LaneDiffRequest?>?,
     pushesDiff: Bool,
@@ -223,7 +266,6 @@ private struct LaneDetailContent: View, Equatable {
     self.embedded = embedded
     self.machineName = machineName
     _moveAfterWake = moveAfterWake
-    self.isActive = isActive
     self.page = page
     self.openDiff = openDiff
     self.pushesDiff = pushesDiff
@@ -241,10 +283,7 @@ private struct LaneDetailContent: View, Equatable {
   }
 
   nonisolated static func == (lhs: LaneDetailContent, rhs: LaneDetailContent) -> Bool {
-    // A hidden tab's page is not drawn again; it catches up when it shows.
-    if !lhs.isActive, !rhs.isActive { return true }
-    return lhs.isActive == rhs.isActive
-      && lhs.inputs == rhs.inputs
+    lhs.inputs == rhs.inputs
       && lhs.snapshot == rhs.snapshot
       && lhs.allLaneSnapshots == rhs.allLaneSnapshots
       && lhs.machineName == rhs.machineName
@@ -295,6 +334,15 @@ private struct LaneDetailContent: View, Equatable {
     // navigation bar on a phone), pushed on a phone and a split's detail on
     // the inner display and an iPad.
     layout
+      .fills(dismiss)
+      .safeAreaInset(edge: .top, spacing: 0) {
+        if let line = inputs.offlineLine, !embedded {
+          ADESettingsNotice(message: line, tone: .neutral)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(ADEColor.pageBackground)
+        }
+      }
       .adeNavigationZoomTransition(id: transitionNamespace == nil ? nil : "lane-container-\(laneId)", in: transitionNamespace)
       .adeAnalyticsScreen(.laneDetail)
       .adeToast($model.toast)
@@ -307,25 +355,40 @@ private struct LaneDetailContent: View, Equatable {
       .onChange(of: model.detail != nil) { _, loaded in
         if loaded { openTiming.mark("laneDetail.content") }
       }
-      // "Share lane…" or "Manage sharing…": the lane machine's list, read at most once a minute.
-      .laneShareStatusRefresh(laneId: isActive ? laneId : nil, sync: sync)
-      // On opening, on coming back to the tab, and when the computer can be
-      // asked again.
-      .task(id: [isActive, inputs.canAskComputer]) {
-        guard isActive else { return }
-        await model.readPhone()
-        guard inputs.canAskComputer, !Task.isCancelled else { return }
-        await model.refresh()
+      .modifier(LaneDetailReads(laneId: laneId, sync: sync, model: model, inputs: inputs) {
         openTiming.mark("laneDetail.fresh")
-      }
-      .onChange(of: inputs.revision) { _, _ in
-        if isActive { model.phoneCopyChanged() }
-      }
-      .task(id: isActive && inputs.canAskComputer && inputs.supportsBranchDiff && model.detail != nil ? model.branchKey : nil) {
-        guard isActive, inputs.canAskComputer, inputs.supportsBranchDiff, model.detail != nil else { return }
-        await model.readBranchChanges()
-      }
+      })
       .modifier(LaneDetailPresentations(content: self))
+  }
+
+  /// The page's reads, only in the tab on screen. The tab is read here, so a
+  /// switch runs these and does not draw the page again.
+  private struct LaneDetailReads: ViewModifier {
+    let laneId: String
+    let sync: SyncService
+    let model: LaneDetailModel
+    let inputs: LaneDetailInputs
+    let onFresh: () -> Void
+    @Environment(\.tabIsActive) private var tabIsActive
+
+    func body(content: Content) -> some View {
+      let readsBranch = inputs.canAskComputer && inputs.supportsBranchDiff && model.detail != nil
+      content
+        // "Share lane…" or "Manage sharing…": the lane machine's list, read at most once a minute.
+        .laneShareStatusRefresh(laneId: tabIsActive ? laneId : nil, sync: sync)
+        // On opening, on coming back to the tab, and when the computer can be
+        // asked again.
+        .activeTabTask(id: inputs.canAskComputer) { canAsk in
+          await model.readPhone()
+          guard canAsk, !Task.isCancelled else { return }
+          await model.refresh()
+          onFresh()
+        }
+        .onChange(of: inputs.revision) { _, _ in model.phoneCopyChanged() }
+        .activeTabTask(id: readsBranch ? model.branchKey : nil) { _ in
+          await model.readBranchChanges()
+        }
+    }
   }
 
   /// The sheets and alerts. A modifier so the body's type stays small enough
@@ -480,7 +543,7 @@ private struct LaneDetailContent: View, Equatable {
           .allowsHitTesting(inlineDiff == nil)
           .accessibilityHidden(inlineDiff != nil)
         if let inlineDiff {
-          LaneDiffScreen(request: inlineDiff, inline: true, isActive: isActive) {
+          LaneDiffScreen(request: inlineDiff, inline: true) {
             withAnimation(diffAnimation) { shownDiff.wrappedValue = nil }
             LaneDiffModel.forget(inlineDiff, scope: sync.screenScope)
           }

@@ -6,27 +6,6 @@ import SwiftUI
 /// six files and one copy had already lost its full stop.
 let noCIReasonText = "No CI has run on this commit."
 
-
-private let prIsoFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let prIsoFallbackFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
-
-private let prDateFormatterLock = NSLock()
-
-private let prParsedDateCache: NSCache<NSString, NSDate> = {
-  let cache = NSCache<NSString, NSDate>()
-  cache.countLimit = 512
-  return cache
-}()
-
 private let prRelativeFormatter = RelativeDateTimeFormatter()
 
 private let prAbsoluteFormatter: DateFormatter = {
@@ -994,20 +973,7 @@ func titleCase(_ raw: String) -> String {
 }
 
 func prParsedDate(_ iso: String?) -> Date? {
-  guard let iso, !iso.isEmpty else { return nil }
-  let key = iso as NSString
-  if let cached = prParsedDateCache.object(forKey: key) {
-    return cached as Date
-  }
-
-  prDateFormatterLock.lock()
-  let parsed = prIsoFormatter.date(from: iso) ?? prIsoFallbackFormatter.date(from: iso)
-  prDateFormatterLock.unlock()
-
-  if let parsed {
-    prParsedDateCache.setObject(parsed as NSDate, forKey: key)
-  }
-  return parsed
+  RemoteRosterTimestamp.parseDate(iso)
 }
 
 /// Compact "12m" / "2h" / "3d" style relative string for mono-typed trailing

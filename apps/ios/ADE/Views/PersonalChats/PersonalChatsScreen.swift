@@ -35,6 +35,7 @@ struct PersonalChatsScreen: View {
   @Environment(\.scenePhase) private var scenePhase
   /// What the list drew last: a hidden page keeps it and reads nothing.
   @State private var drawn = DrawnInputs()
+  @State private var steady = SteadyViewHolder<PersonalChatsList>()
   #if DEBUG
   /// The preview screens' plain chats; nil reads the machines.
   var fixtureChats: [AgentChatSessionSummary]? = nil
@@ -48,9 +49,8 @@ struct PersonalChatsScreen: View {
   }
 
   var body: some View {
-    list(currentInputs)
-      .equatable()
-      .task { await bots.reload() }
+    steady(list(currentInputs))
+      .activeTabTask(id: true) { _ in await bots.reload() }
       .onChange(of: scenePhase) { _, phase in
         guard phase == .active else { return }
         Task { await bots.reload() }
@@ -230,7 +230,7 @@ struct PersonalChatsList: View, Equatable {
   @StateObject private var scoutRows = ScoutsRestingRows<BotsListSection.ListEntry>()
   @StateObject private var chatRows = ScoutsRestingRows<PersonalChatsModel.Row>()
   @Environment(\.duoLayout) private var duo
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   @FocusState private var scoutSearchFocused: Bool
   @State private var actionError: String?
 
@@ -262,6 +262,7 @@ struct PersonalChatsList: View, Equatable {
 
   var body: some View {
     sections
+    .fills(dismiss)
     .adeAtmosphericBackground(.subtle)
     // A refresh must not drop a row (or swap in the empty state) while
     // that row's menu is open; the list catches up when the menu closes.

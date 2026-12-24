@@ -29,6 +29,7 @@ struct HubScreen: View {
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var account = AccountService.shared
   @State private var presence = HubPresence()
+  @State private var steady = SteadyViewHolder<HubRootView>()
 
   /// Set after the one automatic connect a launch makes.
   static var autoConnectAttempted = false
@@ -40,13 +41,12 @@ struct HubScreen: View {
 
   var body: some View {
     let sync = syncPublishes.service
-    HubRootView(
+    steady(HubRootView(
       inputs: HubInputs(sync: sync, fleet: machineFleet, openChat: presence.openChat),
       syncService: sync,
       machineFleet: machineFleet,
       presence: presence
-    )
-    .equatable()
+    ))
   }
 }
 
@@ -82,8 +82,9 @@ struct HubRootView: View, Equatable {
   @State private var heldHubNoticeId: UUID?
   /// The What's new pages that opened by themselves.
   @State private var whatsNew: WhatsNewShowing?
-  /// A chat open that waits on a connection. A newer open, or any change of
-  /// the open chat, clears it, so a late connect never replaces that choice.
+  /// A chat or folder open that waits on a connection. A newer open, or any
+  /// change of the open chat, clears it, so a late connect never replaces that
+  /// choice.
   @State private var pendingHubChatOpen: UUID?
   // "Created in <project> · <lane>" toast shown after a drawer send (the chat is
   // created in place and does NOT auto-open; the toast offers an Open shortcut).
@@ -108,7 +109,7 @@ struct HubRootView: View, Equatable {
   @State var selecting = false
   @State var selectedIds: Set<String> = []
   @State var removalTarget: HubRemovalSheetTarget?
-  @Environment(\.scenePhase) private var scenePhase
+  @State private var steadyTiles = SteadyRowsHolder<String, HubProjectTile>()
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The inner display is wide enough for the two-page Home.
   @Environment(\.duoLayout) private var duo
@@ -173,8 +174,9 @@ struct HubRootView: View, Equatable {
   }
 
   /// The Hub is in front and the person is not in the middle of something.
+  /// Asked while the app is active (`activeSceneTask`).
   private var whatsNewCanOpen: Bool {
-    inputs.isInFront && scenePhase == .active && inputs.hasIdentity && !reopensChat
+    inputs.isInFront && inputs.hasIdentity && !reopensChat
       && !inputs.isCoveredBySheet && !inputs.isCoveredByDrawerOrSettings
       && !composerExpanded && !selecting && !addProjectSheetPresented && !machinesSheet && !personalChatsPresented
       && locationTarget == nil && publishTarget == nil && removalTarget == nil
@@ -267,7 +269,7 @@ struct HubRootView: View, Equatable {
         HubMachinesSheet(syncService: syncService)
       }
       .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
-      .task(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
+      .activeSceneTask(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
       .hubAccountProjectSheets(location: $locationTarget, publish: $publishTarget)
       .sheet(item: $removalTarget) { target in
         HubRemoveProjectsSheet(items: target.items, fleet: machineFleet, onFinished: handleRemovalFinish)
@@ -378,8 +380,8 @@ struct HubRootView: View, Equatable {
       // Launches set up in other projects get no pushes. While the Hub is on
       // screen and one is still moving, pull those projects every few seconds;
       // the loop ends as soon as nothing is pending.
-      .task(id: inputs.hasForeignLaunches && scenePhase == .active) {
-        guard inputs.hasForeignLaunches, scenePhase == .active else { return }
+      .activeSceneTask(id: inputs.hasForeignLaunches) {
+        guard inputs.hasForeignLaunches else { return }
         while !Task.isCancelled {
           await syncService.refreshForeignProjectChatLaunches()
           guard !syncService.foreignChatLaunchRefreshScopes().isEmpty else { return }
@@ -635,6 +637,8 @@ struct HubRootView: View, Equatable {
     // transition. Hub only consumes requests assigned to Hub by the shared
     // decision table; active-project rows remain for Work to open.
     guard syncService.navigationDestination(request) == .hub else {
+      // The app root is asking the computer where this chat is.
+      if request.origin == .external, !syncService.listsChat(of: request) { return }
       // Hub is also the cold-launch root. An active/legacy request may already
       // exist before ContentView installs its onChange observer, so hand it to
       // the newly mounted Work root instead of leaving both surfaces waiting.
@@ -646,11 +650,8 @@ struct HubRootView: View, Equatable {
         requestedRosterLookupRequestId = nil
       } else if requestedRosterLookupRequestId != request.id {
         requestedRosterLookupRequestId = request.id
-        syncService.requestRosterSnapshot()
-        // A paged roster may hold the chat only on the host: ask for it by id.
         // Its arrival moves the roster revision, which runs this again.
-        let sessionId = request.sessionId
-        Task { await syncService.loadOlderRosterChatForNavigation(sessionId: sessionId) }
+        Task { await syncService.findUnlistedChat(for: request) }
       }
       return
     }
@@ -717,6 +718,7 @@ struct HubRootView: View, Equatable {
       projects: { rosterList.adeAtmosphericBackground(.ambient) },
       composer: { composerBar }
     )
+    .environment(\.hubAwayMachines, inputs.awayMachines)
   }
 
   private var computerIsConnecting: Bool {
@@ -956,10 +958,11 @@ struct HubRootView: View, Equatable {
     let accountOnly = accountOnlyProjects[project.id]
     let accountId = accountProjectId(ofCard: project.id)
     let accountProject = accountId.flatMap { accountProjectById[$0] } ?? accountOnly
-    return HubProjectTile(
+    return steadyTiles(project.id, HubProjectTile(
       presentation: presentation,
       subtitle: hubTileSubtitle(project, accountId: accountId),
       selection: selecting ? selectedIds.contains(project.id) : nil,
+      offlineAction: offlineAction(ofCard: project.id),
       canChangeIcon: accountId != nil || hubCanChangeIcon(for: project),
       canMoveToTop: model.order.first != orderKey,
       canPublish: accountProject?.storageKind == "daex",
@@ -980,8 +983,7 @@ struct HubRootView: View, Equatable {
         locationTarget = HubAccountHomeTarget(id: accountId)
       },
       onPublish: { publishTarget = accountProjectId(ofCard: project.id).flatMap { accountProjectById[$0] } }
-    )
-    .equatable()
+    ))
     .draggable(orderKey)
     .dropDestination(for: String.self) { items, _ in
       guard let draggedId = items.first else { return false }
@@ -993,6 +995,24 @@ struct HubRootView: View, Equatable {
 
   private func card(_ id: String) -> HubProjectPresentation? {
     hubProjectPresentations.first { $0.project.id == id }
+  }
+
+  /// Not nil while no computer that has this folder answers.
+  private func offlineAction(ofCard id: String) -> HubFolderOfflineAction? {
+    switch model.folderWaits[id] {
+    case nil: return nil
+    case .other: return .reconnecting
+    case .focused:
+      // Also while a project switch dials it again.
+      if inputs.status.focusedState == .connected { return nil }
+      if inputs.status.focusedDisconnectedByUser { return .resume }
+      // Its row state is steady between two dials.
+      let isDialed = switch inputs.focusedRowState {
+      case .holding, .redialing, .updating: inputs.status.focusedState != .error
+      case .connected, .off: inputs.status.focusedState == .connecting
+      }
+      return isDialed ? .reconnecting : .reconnect
+    }
   }
 
   private func accountProjectId(ofCard id: String) -> String? {
@@ -1047,17 +1067,57 @@ struct HubRootView: View, Equatable {
   private func openCard(_ id: String) {
     if selecting {
       toggleSelection(id)
-    } else if let accountOnly = accountOnlyProjects[id] {
+      return
+    }
+    // Whatever opens now, a folder still waiting for its computer does not.
+    pendingHubChatOpen = nil
+    if let accountOnly = accountOnlyProjects[id] {
       // No computer shows this project: its tabs open with ADE Cloud
       // and GitHub, the same tabs as with a computer.
       syncService.openAccountProjectScope(accountOnly.id)
     } else if let project = card(id)?.project {
-      if accountProjectId(ofCard: id) == nil, accountProjects.governsHub {
-        openLocalFolder(project)
+      if offlineAction(ofCard: id) != nil {
+        connectThenOpenFolder(project)
       } else {
-        openHubProject(project)
+        openFolderOrProject(project)
       }
     }
+  }
+
+  private func openFolderOrProject(_ project: MobileProjectSummary) {
+    if accountProjectId(ofCard: project.id) == nil, accountProjects.governsHub {
+      openLocalFolder(project)
+    } else {
+      openHubProject(project)
+    }
+  }
+
+  /// A folder on no computer that answers opens once one does, as on the
+  /// desktop's Home. The card says "Reconnecting…" meanwhile.
+  private func connectThenOpenFolder(_ project: MobileProjectSummary) {
+    let request = UUID()
+    pendingHubChatOpen = request
+    Task { @MainActor in
+      let connected = await connectComputer(ofFolder: project.id)
+      // Another open took over, or the person is somewhere else by now.
+      guard pendingHubChatOpen == request, syncService.shouldShowProjectHub, !personalChatsPresented else { return }
+      pendingHubChatOpen = nil
+      if connected {
+        openFolderOrProject(card(project.id)?.project ?? project)
+      } else {
+        projectOpenFailureToast = ADEToastMessage(text: "No computer with this project is online.", kind: .failure)
+      }
+    }
+  }
+
+  private func connectComputer(ofFolder id: String) async -> Bool {
+    if model.folderWaits[id] == .focused, await syncService.reconnectForTap() { return true }
+    for copy in fleetMerge.projectLocations[id] ?? [] where copy.machineKey != syncService.focusedMachineKey {
+      // One that is off is not dialed, and one the person disconnected stays so.
+      guard let machine = machineFleet.machine(for: copy.machineKey), machine.rowState != .off else { continue }
+      if await machineFleet.connect(machineKey: copy.machineKey, timeout: .seconds(8)) { return true }
+    }
+    return false
   }
 
   private func openFolder(_ folder: HubTileFolder, ofCard id: String) {
@@ -1281,19 +1341,22 @@ struct HubRootView: View, Equatable {
     // The chat's own lane id on its machine, not the Hub's namespaced one.
     var ownChat = chat
     if let ownLane = owner.lane { ownChat.laneId = ownLane.id }
-    let state = machineFleet.machine(for: owner.machineKey)?.state
+    let machine = machineFleet.machine(for: owner.machineKey)
+    let state = machine?.state
     // An ADE Cloud chat opens at once, also while its computer is asleep or
     // deleted: it reads its saved copy, and reading never wakes the computer.
-    if state == .live || state == .connecting
-        || syncService.isCloudFleetKey(owner.machineKey)
-        || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil {
+    let isCloud = syncService.isCloudFleetKey(owner.machineKey)
+      || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil
+    // Its row says that the computer is being dialed or updates, as in Work.
+    if !isCloud, machine?.rowState == .redialing || machine?.rowState == .updating { return }
+    if isCloud || state == .live || state == .connecting || machine?.rowState == .holding {
       presence.openChat = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
       return
     }
-    // No live roster connection to that machine (paused or offline): connect
-    // it next to the others and open the chat there. Only when that fails (an
-    // older ADE there, or it stays unreachable) does the phone make it the
-    // home machine, keeping the previous one connected.
+    // No live roster connection to that machine (paused, or past the limit of
+    // live ones): connect it next to the others and open the chat there. Only
+    // when that fails (an older ADE there, or it stays unreachable) does the
+    // phone make it the home machine, keeping the previous one connected.
     let request = UUID()
     pendingHubChatOpen = request
     Task { @MainActor in

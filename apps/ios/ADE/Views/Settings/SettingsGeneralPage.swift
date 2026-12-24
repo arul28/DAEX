@@ -14,7 +14,7 @@ private let settingsGeneralLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// The page. `ConnectionSettingsView` owns the connection state and the pages
 /// the rows open, and hands them in.
 struct SettingsGeneralPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let machines: [SettingsMachine]
   let onSignIn: () -> Void

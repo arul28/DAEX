@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 
 /// Where the fold of an iPhone Duo's inner display sits right now, in the
@@ -30,43 +31,91 @@ enum DuoFold: Equatable {
 /// The large-screen layout facts every Duo-aware view reads from the
 /// environment: is there room for desktop-style panes, and is the screen
 /// folded. Set once at the root with `.duoLayoutRoot()`.
+///
+/// Held by reference, one per layout. For a while after a launch SwiftUI
+/// compares this value's raw memory, and an empty fold and hinge angle leave
+/// whatever was there before: every tab was drawn again on each open and Back.
+@dynamicMemberLookup
 struct DuoLayout: Equatable {
-  /// Room for panes: the Duo's inner display, or an iPad. The outer display
-  /// and every other iPhone keep the phone layout, in both orientations. iOS
-  /// calls the largest iPhones regular width while they are held sideways
-  /// (with a compact height), and following that rebuilt the whole app as the
-  /// iPad layout on every turn.
-  var isWide = false
-  /// The fold, in the root view's coordinate space.
-  var fold: DuoFold = .none
-  /// The hinge angle in degrees, or nil on a device without a hinge.
-  var hingeAngle: Double?
-  /// The display has a fold at all (the Duo's inner display), folded or flat.
-  /// False on an iPad, the outer display and every other iPhone.
-  var hasFold = false
-  /// The window is wider than tall.
-  var isLandscape = false
-  /// The Duo's closed outer display, held upright: a camera and clock column
-  /// along the trailing edge, with the tab bar and a screen's controls in it.
-  var hasEdgeRail = false
-  /// That display in either orientation. Both are facts of the display, read
-  /// here once so a screen's first frame already has its controls in place.
-  var hasSideRail = false
+  struct Facts: Equatable {
+    /// Room for panes: the Duo's inner display, or an iPad. The outer display
+    /// and every other iPhone keep the phone layout, in both orientations. iOS
+    /// calls the largest iPhones regular width while they are held sideways
+    /// (with a compact height), and following that rebuilt the whole app as the
+    /// iPad layout on every turn.
+    var isWide = false
+    /// The fold, in the root view's coordinate space.
+    var fold: DuoFold = .none
+    /// The hinge angle in degrees, or nil on a device without a hinge.
+    var hingeAngle: Double?
+    /// The display has a fold at all (the Duo's inner display), folded or flat.
+    /// False on an iPad, the outer display and every other iPhone.
+    var hasFold = false
+    /// A wide window that is wider than tall. False on a phone held sideways:
+    /// this whole value goes to every screen of every tab, and nothing in a
+    /// phone's layout turns with it. What does reads `\.windowIsLandscape`.
+    var isLandscape = false
+    /// The Duo's closed outer display, held upright: a camera and clock column
+    /// along the trailing edge, with the tab bar and a screen's controls in it.
+    var hasEdgeRail = false
+    /// That display in either orientation. Both are facts of the display, read
+    /// here once so a screen's first frame already has its controls in place.
+    var hasSideRail = false
 
-  /// Something else stands along the curved edge (Activity's column), so
-  /// the screen under it does not reach the edge and gets no edge bar.
-  var edgeBarYielded = false
+    /// Something else stands along the curved edge (Activity's column), so
+    /// the screen under it does not reach the edge and gets no edge bar.
+    var edgeBarYielded = false
+  }
+
+  private final class Held: Sendable {
+    let facts: Facts
+    init(_ facts: Facts) { self.facts = facts }
+  }
+
+  /// The last few layouts: a fold passes through many, and the tabs keep two.
+  private static let recent = OSAllocatedUnfairLock(initialState: [Held]())
+
+  private static func held(_ facts: Facts) -> Held {
+    recent.withLock { recent in
+      if let same = recent.last(where: { $0.facts == facts }) { return same }
+      let new = Held(facts)
+      recent.append(new)
+      if recent.count > 8 { recent.removeFirst() }
+      return new
+    }
+  }
+
+  private var held: Held
+
+  init(_ facts: Facts = Facts()) { held = Self.held(facts) }
+
+  subscript<Fact>(dynamicMember fact: WritableKeyPath<Facts, Fact>) -> Fact {
+    get { held.facts[keyPath: fact] }
+    set {
+      var facts = held.facts
+      facts[keyPath: fact] = newValue
+      held = Self.held(facts)
+    }
+  }
+
+  static func == (lhs: DuoLayout, rhs: DuoLayout) -> Bool {
+    lhs.held === rhs.held || lhs.held.facts == rhs.held.facts
+  }
 
   /// iOS draws the trailing column's toolbar as the vertical bar on the
   /// display's curved right edge: the Duo's inner display, held landscape.
   /// Never on an iPad (same size class, no fold), never held upright, and not
   /// for a screen a column beside it has pushed off the edge.
-  var hasEdgeBar: Bool { isWide && hasFold && isLandscape && !edgeBarYielded }
+  var hasEdgeBar: Bool { self.isWide && self.hasFold && self.isLandscape && !self.edgeBarYielded }
+
+  /// The phone is a Duo, whichever of its displays is in use.
+  @MainActor
+  var isDuo: Bool { self.hasFold || self.hasSideRail || DuoFoldMemory.isKnown }
 
   /// How far the hinge is bent away from flat, 0 (flat or closed) to 1
   /// (folded to a right angle). Drives the fold's depth effects.
   var bend: Double {
-    guard let hingeAngle, hingeAngle > 0, hingeAngle < 180 else { return 0 }
+    guard let hingeAngle = self.hingeAngle, hingeAngle > 0, hingeAngle < 180 else { return 0 }
     return min(1, max(0, (180 - hingeAngle) / 90))
   }
 }
@@ -75,10 +124,32 @@ private struct DuoLayoutKey: EnvironmentKey {
   static let defaultValue = DuoLayout()
 }
 
+private struct WindowIsLandscapeKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+private struct TabIsActiveKey: EnvironmentKey {
+  static let defaultValue = true
+}
+
 extension EnvironmentValues {
   var duoLayout: DuoLayout {
     get { self[DuoLayoutKey.self] }
     set { self[DuoLayoutKey.self] = newValue }
+  }
+
+  /// The window is wider than tall, on any device.
+  var windowIsLandscape: Bool {
+    get { self[WindowIsLandscapeKey.self] }
+    set { self[WindowIsLandscapeKey.self] = newValue }
+  }
+
+  /// The tab this view is in is the selected one. Read it in the smallest view
+  /// or modifier that starts and stops work with it: passed down as a value it
+  /// redraws both whole tabs on every switch.
+  var tabIsActive: Bool {
+    get { self[TabIsActiveKey.self] }
+    set { self[TabIsActiveKey.self] = newValue }
   }
 }
 
@@ -128,6 +199,50 @@ struct DuoLayoutSwitch<Content: View>: View {
   }
 }
 
+extension View {
+  /// For a root tab's content: while another tab is on screen it keeps the
+  /// layout it was left in, and takes the new one once the fold or turn is
+  /// over, in `turn` order. Every visited tab stays mounted, and laid out
+  /// together they froze the unfold for as long as all of them took.
+  func duoLayoutOfTab(isActive: Bool, turn: Int) -> some View {
+    modifier(DuoTabLayout(isActive: isActive, turn: turn))
+  }
+}
+
+private struct DuoTabLayout: ViewModifier {
+  private final class Shown { var layout: DuoLayout? }
+
+  let isActive: Bool
+  let turn: Int
+  @Environment(\.duoLayout) private var duo
+  @State private var shown = Shown()
+  @State private var caughtUp = 0
+
+  private struct Wait: Equatable {
+    let layout: DuoLayout
+    let isActive: Bool
+  }
+
+  func body(content: Content) -> some View {
+    let _ = caughtUp
+    let layout = isActive ? duo : shown.layout ?? duo
+    let _ = shown.layout = layout
+    content
+      .environment(\.duoLayout, layout)
+      .task(id: Wait(layout: duo, isActive: isActive)) {
+        guard !isActive, shown.layout != duo else { return }
+        try? await Task.sleep(for: .milliseconds(600 + 150 * turn))
+        // Only between touches: this mode does not run while a list scrolls.
+        await withCheckedContinuation { next in
+          RunLoop.main.perform(inModes: [.default]) { next.resume() }
+        }
+        guard !Task.isCancelled else { return }
+        shown.layout = duo
+        adeWithoutAnimation { caughtUp += 1 }
+      }
+  }
+}
+
 private struct DuoLayoutRootModifier: ViewModifier {
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -145,19 +260,22 @@ private struct DuoLayoutRootModifier: ViewModifier {
     GeometryReader { proxy in
       let reportsFold = DuoFoldReading.hasFold(in: proxy)
       let hasFold = reportsFold || DuoFoldMemory.hasFold(windowOf: proxy.sizeWithSafeAreas)
+      let isWide = horizontalSizeClass == .regular && (verticalSizeClass == .regular || hasFold)
+      let isLandscape = proxy.isLandscapeIgnoringKeyboard
       content
-        .environment(\.duoLayout, DuoLayout(
-          isWide: horizontalSizeClass == .regular && (verticalSizeClass == .regular || hasFold),
+        .environment(\.windowIsLandscape, isLandscape)
+        .environment(\.duoLayout, DuoLayout(DuoLayout.Facts(
+          isWide: isWide,
           fold: fold,
           hingeAngle: hingeAngle,
           // Read live: both are stable (a display either has a fold or does
           // not; landscape flips once), and the edge bar depends on them, so
           // holding them would cost a frame of the wrong chrome at launch.
           hasFold: hasFold,
-          isLandscape: proxy.isLandscapeIgnoringKeyboard,
+          isLandscape: isWide && isLandscape,
           hasEdgeRail: workDisplayHasEdgeRail(proxy),
           hasSideRail: workDisplayHasSideRail(proxy)
-        ))
+        )))
         .onGeometryChange(for: DuoFold.self) { proxy in
           DuoFoldReading.fold(in: proxy)
         } action: { next in
@@ -241,6 +359,9 @@ private enum DuoFoldMemory {
     known = sides
     UserDefaults.standard.set(sides, forKey: defaultsKey)
   }
+
+  /// This phone has shown a display with a fold.
+  static var isKnown: Bool { known != nil }
 
   /// The same held upright and on its side.
   private static func sides(_ size: CGSize) -> [Double] {
@@ -389,7 +510,7 @@ extension DuoLayout {
   /// The family for the area a caller lays out (not the screen), from
   /// whether that area is landscape (`isLandscapeIgnoringKeyboard`).
   func family(landscape: Bool) -> DuoFamily {
-    guard isWide else { return .compact }
+    guard self.isWide else { return .compact }
     return landscape ? .wide : .tall
   }
 }

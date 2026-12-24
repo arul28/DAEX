@@ -43,6 +43,7 @@ struct PrFlatDetailHeader: View {
   var deletions: Int? = nil
   /// Compact styling inside a chat tools pane.
   var compact = false
+  var machineIsOffline = false
 
   private var diffStat: (additions: Int, deletions: Int)? {
     guard let additions, let deletions, additions > 0 || deletions > 0 else { return nil }
@@ -125,7 +126,12 @@ struct PrFlatDetailHeader: View {
           .disabled(onOpenLane == nil)
           .accessibilityHint("Opens the lane")
           if let machineName {
-            ADEKitChip(symbol: "desktopcomputer", text: machineName)
+            ADEKitChip(
+              symbol: "desktopcomputer",
+              text: machineName,
+              tint: machineIsOffline ? ADEColor.textMuted : ADEColor.textSecondary
+            )
+            .accessibilityLabel(machineIsOffline ? prMachineOfflineMessage(machineName) : machineName)
           }
         } else {
           if let ghostLaneName, !ghostLaneName.isEmpty {
@@ -512,8 +518,11 @@ struct PrDuoMergeCard: View {
   let onArchiveLane: () -> Void
   let onChip: (PrRequirementChip) -> Void
   var cleanupLabel = "Delete lane and branch…"
+  /// Why no merge can start: the merge buttons stay and are off.
+  var mergeBlockedReason: String? = nil
 
   private var isBusy: Bool { busyLabel != nil }
+  private var isMergeOff: Bool { isBusy || mergeBlockedReason != nil }
   private var tone: Color {
     mergeStatus == .known ? prNextStepColor(step.tone) : ADEColor.textMuted
   }
@@ -608,6 +617,13 @@ struct PrDuoMergeCard: View {
           Text(busyLabel).font(.footnote).foregroundStyle(ADEColor.textSecondary)
         }
       }
+
+      if let mergeBlockedReason {
+        Text(mergeBlockedReason)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
     }
   }
 
@@ -635,7 +651,7 @@ struct PrDuoMergeCard: View {
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .tint(primary == .merge ? ADEColor.success : tone)
-      .disabled(isBusy)
+      .disabled(primary == .merge ? isMergeOff : isBusy)
     }
     if let secondary {
       Button {
@@ -657,7 +673,7 @@ struct PrDuoMergeCard: View {
       .buttonStyle(.bordered)
       .controlSize(.large)
       .tint(anyway.bypass ? ADEColor.danger : nil)
-      .disabled(anyway.blocked || isBusy)
+      .disabled(anyway.blocked || isMergeOff)
       if anyway.blocked, let reason = anyway.blockedReason {
         Text(reason).font(.caption).foregroundStyle(ADEColor.textMuted)
           .fixedSize(horizontal: false, vertical: true)
@@ -700,7 +716,7 @@ struct PrDuoMergeCard: View {
       .buttonStyle(.borderedProminent)
       .controlSize(.large)
       .tint(ADEColor.success)
-      .disabled(isBusy)
+      .disabled(isMergeOff)
     }
   }
 

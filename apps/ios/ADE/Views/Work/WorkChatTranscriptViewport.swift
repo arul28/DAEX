@@ -289,10 +289,15 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       // Not gated on a non-negative offset: a transcript that fits rests at
       // `-contentInset.top`, and skipping the fallback there leaves
       // `animatingToLatest` set, which suppresses follow pinning indefinitely.
-      let work = DispatchWorkItem { [weak self] in self?.animatingToLatest = false }
+      let work = DispatchWorkItem { [weak self] in
+        self?.animatingToLatest = false
+        self?.schedulePremeasure()
+      }
       settleWorkItem?.cancel()
       settleWorkItem = work
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    } else {
+      schedulePremeasure()
     }
   }
 
@@ -319,6 +324,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     liveAnchor = captureAnchor()
     saveReaderPlace()
     publishGeometry()
+    schedulePremeasure()
   }
 
   func noteDisclosureSettled() {
@@ -666,6 +672,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       liveAnchor = captureAnchor()
       saveReaderPlace()
     }
+    schedulePremeasure()
   }
 
   /// A tap on the status bar. The reader leaves the tail and the place they

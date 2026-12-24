@@ -100,8 +100,9 @@ struct WorkToolsBrowserLiveCard: View {
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
   @ObservedObject private var turns = LiveStageTurns.shared
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
   @State private var zoom = MacDesktopZoom.identity
@@ -111,7 +112,7 @@ struct WorkToolsBrowserLiveCard: View {
   @State private var editingAddress = false
 
   private var isFullScreen: Bool { host.presentation.isFullScreen }
-  private var turnKey: String { LiveStageTurns.key("browser", context: stageContext, layout: duo) }
+  private var turnKey: String { LiveStageTurns.key("browser", context: stageContext, isLandscape: windowIsLandscape) }
   private var turned: Bool { turns.isTurned(turnKey) }
 
   private var pictureAspect: CGFloat? {

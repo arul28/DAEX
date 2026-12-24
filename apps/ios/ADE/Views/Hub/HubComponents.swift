@@ -295,7 +295,7 @@ struct HubActivityToolbarButton: View {
 
 /// The signed-in account's picture. Opens Settings, where the account lives.
 struct HubAccountButton: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let action: () -> Void
 
@@ -1238,6 +1238,37 @@ enum HubProjectGridMetrics {
   }
 }
 
+/// What a card says in place of its chevron while no computer that has its
+/// folder answers.
+enum HubFolderOfflineAction: Equatable {
+  case reconnect
+  /// The person disconnected the computer.
+  case resume
+  case reconnecting
+
+  var title: String {
+    switch self {
+    case .reconnect: return "Reconnect"
+    case .resume: return "Resume"
+    case .reconnecting: return "Reconnecting\u{2026}"
+    }
+  }
+}
+
+private struct HubFolderOfflineLabel: View {
+  let action: HubFolderOfflineAction
+
+  var body: some View {
+    HStack(spacing: 4) {
+      if action == .reconnecting { ProgressView().controlSize(.mini) }
+      Text(action.title)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+    }
+  }
+}
+
 /// One project as a grid tile, modelled on desktop's project cards: its icon,
 /// its name and address, agent counts by state, lane count, and the open
 /// chevron. A tile never counts computers: a project is one thing wherever its
@@ -1254,6 +1285,9 @@ struct HubProjectTile: View, Equatable {
   /// While selecting, a tap ticks (the caller's `onOpenProject`) and the
   /// long-press menu is off.
   var selection: Bool? = nil
+  /// Dims a folder's card while its computer does not answer. Nil for every
+  /// account project: it always opens.
+  var offlineAction: HubFolderOfflineAction? = nil
   /// The project's machines can store a new icon (`projectIcon` feature).
   var canChangeIcon = false
   var canMoveToTop = true
@@ -1334,12 +1368,13 @@ struct HubProjectTile: View, Equatable {
             .strokeBorder(ADEColor.accent.opacity(0.45), lineWidth: 1)
         }
       }
+      .opacity(offlineAction == nil ? 1 : 0.6)
       .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
       .contentShape(RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
     }
     .buttonStyle(ADEPressableCardStyle())
     .accessibilityLabel(tileSpokenLabel(counts: counts))
-    .accessibilityHint(selection == nil ? "Opens the project." : "Selects the project.")
+    .accessibilityHint(tileHint)
     .accessibilityAddTraits(selection == true ? .isSelected : [])
     .adeContextMenu {
       if selection == nil {
@@ -1503,20 +1538,41 @@ struct HubProjectTile: View, Equatable {
           .foregroundStyle(ADEColor.textMuted)
       }
 
-      HStack(alignment: .lastTextBaseline, spacing: 6) {
-        Text(presentation.metaLine)
-          .font(.caption2)
-          .foregroundStyle(ADEColor.textMuted)
-          .multilineTextAlignment(.leading)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-        if presentation.isSwitching {
-          ProgressView().controlSize(.small)
-        } else if selection == nil {
-          ADESettingsChevron()
+      if let offlineAction, selection == nil, !presentation.isSwitching {
+        // Wider than the chevron: on a narrow tile it takes the whole line.
+        ViewThatFits(in: .horizontal) {
+          HStack(alignment: .lastTextBaseline, spacing: 6) {
+            Text(presentation.metaLine)
+              .font(.caption2)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+            Spacer(minLength: 0)
+            HubFolderOfflineLabel(action: offlineAction)
+          }
+          HubFolderOfflineLabel(action: offlineAction)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+      } else {
+        HStack(alignment: .lastTextBaseline, spacing: 6) {
+          Text(presentation.metaLine)
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          if presentation.isSwitching {
+            ProgressView().controlSize(.small)
+          } else if selection == nil {
+            ADESettingsChevron()
+          }
         }
       }
     }
+  }
+
+  private var tileHint: String {
+    if selection != nil { return "Selects the project." }
+    return offlineAction == nil ? "Opens the project." : "Connects its computer, then opens the project."
   }
 
   private func tileSpokenLabel(counts: [HubStateCount]) -> String {
@@ -1524,6 +1580,7 @@ struct HubProjectTile: View, Equatable {
     if let subtitle { parts.append(subtitle) }
     if !counts.isEmpty { parts.append(hubStateSummaryLabel(counts)) }
     parts.append(presentation.metaLine)
+    if let offlineAction { parts.append(offlineAction == .reconnecting ? offlineAction.title : "Offline") }
     return parts.joined(separator: ", ")
   }
 
@@ -1539,6 +1596,7 @@ struct HubProjectTile: View, Equatable {
       && (lhs.onHide == nil) == (rhs.onHide == nil)
       && lhs.subtitle == rhs.subtitle
       && lhs.selection == rhs.selection
+      && lhs.offlineAction == rhs.offlineAction
       && lhs.accountProjectId == rhs.accountProjectId
       && lhs.otherFolders == rhs.otherFolders
   }

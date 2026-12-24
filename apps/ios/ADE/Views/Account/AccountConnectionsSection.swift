@@ -94,7 +94,7 @@ struct AccountSignInPromptCard: View {
 // MARK: - Identity card (signed in)
 
 struct AccountIdentityCard: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   var onSignOut: (() -> Void)?
 
@@ -144,7 +144,7 @@ struct AccountIdentityCard: View {
 }
 
 struct AccountAvatar: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
 
   private var initials: String {

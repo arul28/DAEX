@@ -188,7 +188,7 @@ struct SettingsUsagePage: View {
   let syncService: SyncService
 
   @ObservedObject private var store = MobileUsageQuotaStore.shared
-  @AppStorage("ade.settings.usageRange.v1") private var rangeRaw = "30d"
+  @SavedSetting("ade.settings.usageRange.v1") private var rangeRaw = "30d"
 
   @State private var finishedStatsRange: String?
   @State private var estimationSheetPresented = false

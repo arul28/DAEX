@@ -139,7 +139,7 @@ struct WorkToolsSheet: View {
   @State private var answeredHttpAuthId: String?
   /// Lay the watched page out at Phone size (the default) or Desktop layout.
   /// Kept across launches.
-  @AppStorage("ade.workTools.browserPhoneSize") private var browserPhoneSize = true
+  @SavedSetting("ade.workTools.browserPhoneSize") private var browserPhoneSize = true
   /// The width and height of the live page's stage in points: what the remote
   /// viewport is sized from.
   @State private var contentWidth: CGFloat = 0
@@ -200,7 +200,7 @@ struct WorkToolsSheet: View {
   /// DEBUG fixture: the live tab's page failed to load, with this reason.
   var previewLiveLoadError: String? = nil
   /// DEBUG fixture: initial Phone (`true`) or Desktop (`false`) layout without
-  /// touching persisted `@AppStorage`.
+  /// touching persisted `@SavedSetting`.
   var previewInitialPhoneSize: Bool? = nil
   /// DEBUG fixture: simulates a host viewport blocker note.
   var previewViewportNote: String? = nil
@@ -254,7 +254,7 @@ struct WorkToolsSheet: View {
   }
 
   /// Current Phone (`true`) vs Desktop (`false`) selection (isolated from
-  /// `@AppStorage` in DEBUG preview fixtures).
+  /// `@SavedSetting` in DEBUG preview fixtures).
   private var activeBrowserPhoneSize: Bool {
     #if DEBUG
     if previewLiveBrowser {

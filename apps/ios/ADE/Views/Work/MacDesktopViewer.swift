@@ -53,6 +53,7 @@ struct MacDesktopViewer: View {
   @Environment(\.liveStageClose) private var stageClose
   @Environment(\.liveStageContext) private var stageContext
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
 
   /// Seeded with the caller's last snapshot so the ribbon and the picture's
   /// geometry are right on the first frame rather than after the first poll.
@@ -91,7 +92,7 @@ struct MacDesktopViewer: View {
   @State private var controlTurnKey: String?
   @State private var menuOpen = false
   /// Trackpad (the deck drives a pointer) or Touch (the finger is the pointer).
-  @AppStorage(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
+  @SavedSetting(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
   @State private var hint: String?
   @State private var hintTask: Task<Void, Never>?
   #if DEBUG
@@ -900,7 +901,7 @@ struct MacDesktopViewer: View {
   }
 
   private var turnKey: String {
-    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, layout: duo)
+    controlTurnKey ?? LiveStageTurns.key("macDesktop", context: stageContext, isLandscape: windowIsLandscape)
   }
   private var turned: Bool { turns.isTurned(turnKey) }
 

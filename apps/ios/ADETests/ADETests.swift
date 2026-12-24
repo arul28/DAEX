@@ -515,16 +515,18 @@ final class ADETests: XCTestCase {
   }
 
   func testMachineConnectionBackoffStopsAfterSlowRetry() {
-    let retryDelays = (1...4).map {
+    let retryDelays = (1...6).map {
       machineConnectionBackoffNanoseconds(failures: $0, jitter: 1)
     }
     XCTAssertEqual(retryDelays, [
       5_000_000_000,
       15_000_000_000,
       60_000_000_000,
-      300_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
+      120_000_000_000,
     ])
-    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 5, jitter: 1))
+    XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 7, jitter: 1))
     XCTAssertNil(machineConnectionBackoffNanoseconds(failures: 9, jitter: 1))
     XCTAssertEqual(machineConnectionBackoffNanoseconds(failures: 0, jitter: 1), 5_000_000_000)
   }

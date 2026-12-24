@@ -937,6 +937,22 @@ final class AccountService: ObservableObject {
     return rememberedFleetKeys(ownerId: ownerId)[fleetKey]
   }
 
+  /// The fleet key of an account machine key, which is how a notification or
+  /// a link names a computer: from the loaded list, else from the last list
+  /// this account loaded. A tap that starts the app knows the computer at
+  /// once, before the account answers.
+  func fleetKey(forAccountMachineKey machineKey: String?) -> String? {
+    guard let machineKey = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines), !machineKey.isEmpty else { return nil }
+    if let machine = machines.first(where: { $0.machineKey == machineKey }) {
+      guard let deviceId = machine.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else { return nil }
+      return HiddenMachineStore.fleetKey(deviceId: deviceId)
+    }
+    guard machinesState != .loaded,
+          let ownerId = identity?.userId ?? (phase == .loading ? Self.storedLaunchOwner() : nil)
+    else { return nil }
+    return rememberedFleetKeys(ownerId: ownerId).first { $0.value == machineKey }?.key
+  }
+
   private static func fleetKeyMapDefaultsKey(ownerId: String) -> String {
     "ade.account.fleetKeyMap.v1.\(ownerId)"
   }
@@ -1082,6 +1098,33 @@ final class AccountService: ObservableObject {
     }
   }
 
+  /// The account a launch opens as (`accountLaunchOwner`), from preferences only.
+  private static func storedLaunchOwner() -> String? {
+    // Unit tests make many services in one process; none of them is a launch.
+    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+          AccountConfig.clerkPublishableKey != nil
+    else { return nil }
+    return accountLaunchOwner(
+      ownerId: ADESharedContainer.readAccountDeviceOwnershipState()?.ownerId,
+      dataOwnerId: UserDefaults.standard.string(forKey: localDataOwnerKey),
+      signOutPending: AccountSignOutProgress().pendingOwnerId != nil,
+      signOutSuppressed: AccountLocalSignOutState().isSuppressed
+    )
+  }
+
+  /// One of the first steps of a launch: the lists that `openStoredOwnerAtLaunch`
+  /// and the first screen need are read off the main thread, while SyncService's
+  /// init opens the database. Writes nothing. A sign-out, finished or not, has
+  /// no launch owner, so it starts no read.
+  static func preloadStoredOwnerAtLaunch() {
+#if DEBUG
+    if HubAccountPreviewData.liveFixtureState != nil { return }
+#endif
+    guard let ownerId = storedLaunchOwner() else { return }
+    AccountProjectStore.shared.preloadCache(userId: ownerId)
+    BotsStore.preloadCache(owner: ownerId)
+  }
+
   /// Decides, before the first screen, whether this launch opens as the
   /// account the phone already holds, and loads that account's saved project
   /// list. Called by SyncService's init after an interrupted sign-out finished.
@@ -1095,17 +1138,7 @@ final class AccountService: ObservableObject {
       return
     }
 #endif
-    // Unit tests make many services in one process; none of them is a launch.
-    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-          phase == .loading,
-          AccountConfig.clerkPublishableKey != nil,
-          let ownerId = accountLaunchOwner(
-            ownerId: ADESharedContainer.readAccountDeviceOwnershipState()?.ownerId,
-            dataOwnerId: UserDefaults.standard.string(forKey: Self.localDataOwnerKey),
-            signOutPending: signOutProgress.pendingOwnerId != nil,
-            signOutSuppressed: localSignOutState.isSuppressed
-          )
-    else { return }
+    guard phase == .loading, let ownerId = Self.storedLaunchOwner() else { return }
     openedAsStoredOwner = true
     AccountProjectStore.shared.activate(userId: ownerId, beforeSession: true)
   }

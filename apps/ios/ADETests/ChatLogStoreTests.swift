@@ -370,6 +370,32 @@ final class ChatLogStoreTests: XCTestCase {
     _ = store
   }
 
+  /// Before a chat had one copy, each place it was opened from kept its own.
+  func testCopiesPerPlaceBecomeOneWithTheNewestMessages() async {
+    let work = ChatLogKey(machineKey: "mac-1", sessionId: "chat-a", scopeKey: "project:p1")
+    let hub = ChatLogKey(machineKey: "mac-1", sessionId: "chat-a", scopeKey: "cross:p1|/p1")
+    let old = makeStore()
+    await old.append(work, events: [event(1), event(2)], generation: 1)
+    await old.append(hub, events: [event(1), event(2), event(3)], generation: 1)
+    await old.append(chatB, events: [event(9)], generation: 1)
+    await old.flush()
+
+    let chat = ChatLogKey(machineKey: "mac-1", sessionId: "chat-a", scopeKey: ChatLogKey.everyPlace)
+    let store = makeStore()
+    let tail = await store.loadTail(chat, maxEvents: 100, maxBytes: 1_000_000)
+    XCTAssertEqual(sequences(tail.events), [1, 2, 3])
+    await store.append(chat, events: [event(4)], generation: 1)
+    await store.flush()
+
+    let reopened = makeStore()
+    let later = await reopened.loadTail(chat, maxEvents: 100, maxBytes: 1_000_000)
+    XCTAssertEqual(sequences(later.events), [1, 2, 3, 4])
+    let left = await reopened.loadTail(work, maxEvents: 100, maxBytes: 1_000_000)
+    XCTAssertEqual(sequences(left.events), [], "the old copies are gone")
+    let other = await reopened.loadTail(chatB, maxEvents: 100, maxBytes: 1_000_000)
+    XCTAssertEqual(sequences(other.events), [9], "another chat keeps its own")
+  }
+
   func testDatabaseFileIsExcludedFromBackup() async throws {
     let store = makeStore()
     await store.append(chatA, events: [event(1)], generation: 1)

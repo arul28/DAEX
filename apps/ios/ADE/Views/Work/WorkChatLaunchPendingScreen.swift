@@ -393,7 +393,7 @@ func workChatLaunchGateCanHandOver(launch: ChatLaunchSnapshot?, launchesHydrated
 struct WorkChatLaunchGate<Content: View>: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   let sessionId: String
   var navigationChrome: WorkSessionNavigationChrome = .pushedDetail
   @ViewBuilder let content: (_ phoneHandOver: WorkPhoneLaunchHandOver?) -> Content
@@ -404,6 +404,11 @@ struct WorkChatLaunchGate<Content: View>: View {
   @State private var phoneHandOver: WorkPhoneLaunchHandOver?
 
   var body: some View {
+    page.fills(dismiss)
+  }
+
+  @ViewBuilder
+  private var page: some View {
     if deleted {
       ADEEmptyStateView(
         symbol: "trash",

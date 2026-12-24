@@ -106,6 +106,13 @@ enum WorkLaunchChat {
   private static var isDecided = false
   private static var restored: Restored?
 
+  /// Work was not opened yet, and has a chat to reopen.
+  static func isWaiting(_ sync: SyncService) -> Bool {
+    guard !isDecided else { return false }
+    return sync.hasRestoredWorkSession
+      || AppRestorationStore.shared.route(.work, scope: sync.openProjectScope, as: WorkSavedRemoteChat.self) != nil
+  }
+
   static func current() -> Restored? {
     guard !isDecided else { return restored }
     guard let sync = SyncService.shared else { return nil }
@@ -139,7 +146,7 @@ enum WorkLaunchChat {
     // Another computer's chat, only from what the phone already lists: a launch
     // changes no computer and wakes none.
     guard let saved: WorkSavedRemoteChat = AppRestorationStore.shared.route(.work, scope: sync.openProjectScope),
-          let found = sync.listedRemoteChat(sessionId: saved.sessionId),
+          let found = sync.workShownRemoteChat(sessionId: saved.sessionId),
           found.repo.machineKey == saved.machineKey
     else { return nil }
     let rootPath = found.repo.rootPath.flatMap { $0.isEmpty ? nil : $0 }
@@ -177,8 +184,13 @@ final class WorkListStart: ObservableObject {
   let openRoute: WorkSessionRoute?
   /// The row the list was left on before a launch.
   let listRow: SavedListRow?
+  /// Work is the tab on screen. For work that runs on its own time; what draws
+  /// or restarts with the tab reads `\.tabIsActive`.
+  var tabIsActive = true
   private let openSession: TerminalSessionSummary?
-  private var shownInputs: WorkRootSyncInputs?
+  private var shownInputs: WorkHeapBoxed<WorkRootSyncInputs>?
+  /// The newest, which a row's actions read: they keep the list that made them.
+  private(set) var lastInputs: WorkHeapBoxed<WorkRootSyncInputs>?
 
   init() {
     let sync = SyncService.shared
@@ -201,14 +213,20 @@ final class WorkListStart: ObservableObject {
     openSession?.id == sessionId ? openSession : nil
   }
 
-  func inputs(_ sync: SyncService, fleet: MachineFleet, listVisible: Bool) -> WorkRootSyncInputs {
-    guard listVisible else {
-      let held = shownInputs?.openScope == sync.openProjectScope ? shownInputs : nil
-      return WorkRootSyncInputs(sync, fleet: fleet, listVisible: false, held: held)
-    }
-    let next = WorkRootSyncInputs(sync, fleet: fleet, listVisible: true)
-    shownInputs = next
-    return next
+  /// The same box while nothing in it changed.
+  func inputs(_ sync: SyncService, fleet: MachineFleet, listVisible: Bool) -> WorkHeapBoxed<WorkRootSyncInputs> {
+    let held = shownInputs?.wrappedValue
+    let next = WorkRootSyncInputs(
+      sync,
+      fleet: fleet,
+      listVisible: listVisible,
+      held: held?.openScope == sync.openProjectScope ? held : nil
+    )
+    let box = [lastInputs, shownInputs].lazy.compactMap { $0 }.first { $0.wrappedValue == next }
+      ?? WorkHeapBoxed(wrappedValue: next)
+    lastInputs = box
+    if listVisible { shownInputs = box }
+    return box
   }
 }
 
@@ -220,6 +238,15 @@ extension SyncService {
       hostIdentity: activeProjectHostIdentity,
       openScope: openProjectScope
     )
+  }
+
+  /// `listedRemoteChat` for the rows Work shows, which stay longer after their
+  /// computer's link drops.
+  func workShownRemoteChat(sessionId: String) -> (repo: WorkRemoteMachineRepo, chat: RemoteRosterChat)? {
+    for repo in shownRemoteReposForActiveProject() {
+      if let chat = repo.chats.first(where: { $0.id == sessionId }) { return (repo, chat) }
+    }
+    return nil
   }
 }
 

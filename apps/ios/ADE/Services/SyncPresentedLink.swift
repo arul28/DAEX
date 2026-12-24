@@ -9,14 +9,29 @@ import Foundation
 enum SyncPresentedLink: Equatable {
   /// Connected.
   case live
-  /// Was live when the app left the screen, and is dialing again: on a return
-  /// to the app, or on its next launch. Draws as `live`; a tapped command
-  /// waits for the dial (or fails with it).
+  /// Was live and is dialing again: on a return to the app, on its next
+  /// launch, or for a short while after the link dropped (`SyncLinkHold`).
+  /// Draws as `live`; a tapped command waits for the dial (or fails with it).
   case resuming
   /// Really not connected: never was, gave up, was refused, or has no network.
   case offline
 
   var showsLive: Bool { self != .offline }
+}
+
+/// A link that drops with the app open is mostly back within seconds, so the
+/// screens keep the computer as it was for this long. The same numbers as the
+/// desktop's `RECONNECT_HOLD_MS`, `CLOUD_RECONNECT_HOLD_MS` and
+/// `RECONNECT_CALL_WAIT_MS`.
+enum SyncLinkHold {
+  static func duration(isCloud: Bool) -> TimeInterval { isCloud ? 6 : 20 }
+  /// How long something tapped meanwhile waits before it fails.
+  static let requestWait: TimeInterval = 8
+
+  /// A computer that said it goes to sleep is not back in seconds.
+  static func applies(after goingAway: SyncHostLiveGoingAway?) -> Bool {
+    goingAway?.reason != .sleep && goingAway?.reason != .cloudRest
+  }
 }
 
 /// Requests asked for while a link is `.resuming`. Each waits for the dial that
@@ -25,9 +40,17 @@ enum SyncPresentedLink: Equatable {
 final class SyncResumingWaiters {
   private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
 
-  /// Returns when the link leaves `.resuming`, or when the asking task ends.
-  func wait() async {
+  /// Returns when the link leaves `.resuming`, after `limit`, or when the
+  /// asking task ends.
+  func wait(atMost limit: TimeInterval? = nil) async {
     let id = UUID()
+    let timeout = limit.map { limit in
+      Task { @MainActor in
+        try? await Task.sleep(for: .seconds(limit))
+        if !Task.isCancelled { self.release(id) }
+      }
+    }
+    defer { timeout?.cancel() }
     await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         if Task.isCancelled {

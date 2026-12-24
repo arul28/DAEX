@@ -34,8 +34,9 @@ enum ChatReaderPlaceStore {
       if let loaded { return loaded }
       let stored = UserDefaults.standard.data(forKey: defaultsKey)
         .flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
-      loaded = stored
-      return stored
+      let places = onePerChat(stored)
+      loaded = places
+      return places
     }
     set {
       loaded = newValue
@@ -44,6 +45,17 @@ enum ChatReaderPlaceStore {
       } else if let data = try? JSONEncoder().encode(newValue) {
         UserDefaults.standard.set(data, forKey: defaultsKey)
       }
+    }
+  }
+
+  /// A chat had one place for each scope it was opened in, with the scope in
+  /// the middle of its key. The newest is its place now.
+  nonisolated static func onePerChat(_ entries: [Entry]) -> [Entry] {
+    entries.reduce(into: []) { places, entry in
+      guard let machineEnd = entry.key.firstIndex(of: "|"), let chatStart = entry.key.lastIndex(of: "|"),
+            machineEnd < chatStart else { return }
+      let key = "\(entry.key[..<machineEnd])|\(ChatLogKey.everyPlace)|\(entry.key[entry.key.index(after: chatStart)...])"
+      places = updating(places, key: key, place: entry.place)
     }
   }
 

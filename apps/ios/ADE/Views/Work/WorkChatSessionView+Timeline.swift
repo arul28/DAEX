@@ -505,10 +505,13 @@ extension WorkChatSessionView {
       // The CTO thread draws its state changes as chips; every other tool
       // call stays behind the working line and the activity sheet. A group
       // with no chip is not a row at all (`ctoThreadEntries`).
-      let suppressed = group.turnId.flatMap { ctoTurnTrackedSpawns.suppressedSessionIdsByTurn[$0] }
-      let tracked = group.turnId.flatMap { ctoTurnTrackedSpawns.trackedByTurnAndSession[$0] } ?? [:]
+      let spawns = ctoTurnTrackedSpawns
+      let suppressed = group.turnId.flatMap { spawns.suppressedSessionIdsByTurn[$0] }
+      let tracked = group.turnId.flatMap { spawns.trackedByTurnAndSession[$0] } ?? [:]
       // A turn line holds its tools: its chips come with the turn's end, not twice.
-      let chips = group.toolsOnTurnLine ? [] : ctoChips(for: group.members, suppressedTrackedSessionIds: suppressed)
+      let chips = group.toolsOnTurnLine
+        ? []
+        : ctoVisibleEntriesCache.chips(forGroupId: group.id, members: group.members, suppressedTrackedSessionIds: suppressed)
       VStack(alignment: .leading, spacing: 8) {
         if !chips.isEmpty {
           CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
@@ -523,9 +526,14 @@ extension WorkChatSessionView {
       timelineProof(artifacts)
     case .turnEndMarker(let marker) where ctoLive != nil:
       // The CTO thread: no time or token line, only what changed.
-      let suppressed = ctoTurnTrackedSpawns.suppressedSessionIdsByTurn[marker.turnId]
-      let tracked = ctoTurnTrackedSpawns.trackedByTurnAndSession[marker.turnId] ?? [:]
-      let chips = ctoChips(for: turnToolActivity.completedByTurnId[marker.turnId]?.members ?? [], suppressedTrackedSessionIds: suppressed)
+      let spawns = ctoTurnTrackedSpawns
+      let suppressed = spawns.suppressedSessionIdsByTurn[marker.turnId]
+      let tracked = spawns.trackedByTurnAndSession[marker.turnId] ?? [:]
+      let chips = ctoVisibleEntriesCache.chips(
+        forTurnId: marker.turnId,
+        members: turnToolActivity.completedByTurnId[marker.turnId]?.members ?? [],
+        suppressedTrackedSessionIds: suppressed
+      )
       if !chips.isEmpty {
         CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
       }

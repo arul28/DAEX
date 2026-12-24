@@ -344,10 +344,17 @@ struct WorkSidebarSectionHeader: View {
   /// The Duo's sessions column: the lane's name, its branch under it and one
   /// count. Git state, focus and the PR are the Lanes tab's to show there.
   var minimal = false
+  /// The computer the lane is on, while it is away.
+  var computer = WorkRowComputer()
 
   /// Collapsed and holding only settled work: render one thin muted row with the
   /// count folded in, instead of a full-weight header over nothing.
   private var isQuietRow: Bool { group.isQuiet && collapsed }
+
+  private var shownBranch: String? {
+    guard let branch, !branch.isEmpty, !isQuietRow, branch != group.label else { return nil }
+    return branch
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -360,6 +367,7 @@ struct WorkSidebarSectionHeader: View {
           .accessibilityHidden(true)
       }
       headerRow
+        .opacity(computer.headerOpacity)
     }
   }
 
@@ -396,12 +404,22 @@ struct WorkSidebarSectionHeader: View {
                 .font(isQuietRow ? .caption2.weight(.medium) : .caption.weight(.semibold))
                 .foregroundStyle(quietAwareLabelColor)
                 .lineLimit(1)
-              if let branch, !branch.isEmpty, !isQuietRow, branch != group.label {
-                Text(branch)
-                  .font(.caption2.monospaced())
-                  .foregroundStyle(ADEColor.textMuted)
-                  .lineLimit(1)
-                  .truncationMode(.middle)
+              // One line for both: the button is taller than two lines, so
+              // the note moves no row.
+              if shownBranch != nil || computer.note != nil {
+                HStack(spacing: 6) {
+                  if let shownBranch {
+                    Text(shownBranch)
+                      .font(.caption2.monospaced())
+                      .foregroundStyle(ADEColor.textMuted)
+                      .lineLimit(1)
+                      .truncationMode(.middle)
+                  }
+                  if let note = computer.note {
+                    WorkComputerNoteText(note: note)
+                      .layoutPriority(1)
+                  }
+                }
               }
             }
           }
@@ -419,6 +437,7 @@ struct WorkSidebarSectionHeader: View {
       .buttonStyle(.plain)
       .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .accessibilityLabel(accessibilityLabelText)
+      .accessibilityHint(computer.hint ?? "")
 
       if group.isOrphaned, let onRefreshOrphanedSessions {
         Button("Refresh", systemImage: "arrow.clockwise", action: onRefreshOrphanedSessions)
@@ -503,7 +522,7 @@ struct WorkSidebarSectionHeader: View {
     .adeContextMenu {
       if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
         WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
-        WorkLaneContextMenuContent(lane: lane, actions: laneMenu)
+        WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isBlocked: computer.blockedLine != nil)
       }
     }
   }
@@ -559,6 +578,11 @@ struct WorkSidebarSectionHeader: View {
   }
 
   private var accessibilityLabelText: String {
+    guard let note = computer.note else { return sectionAccessibilityText }
+    return "\(sectionAccessibilityText) \(note.spoken(now: Date()))"
+  }
+
+  private var sectionAccessibilityText: String {
     let count = group.displayCount
     let noun = "session\(count == 1 ? "" : "s")"
     let action = collapsed ? "expand" : "collapse"
@@ -700,12 +724,16 @@ struct WorkWakeComputerMenuItem: View {
 struct WorkLaneContextMenuContent: View {
   let lane: LaneSummary
   let actions: WorkSessionLaneMenuActions
+  /// Its computer takes nothing now: only what needs no computer stays.
+  var isBlocked = false
 
   var body: some View {
-    Button {
-      actions.onStartChat(lane)
-    } label: {
-      Label("Start chat in lane", systemImage: "plus.bubble")
+    if !isBlocked {
+      Button {
+        actions.onStartChat(lane)
+      } label: {
+        Label("Start chat in lane", systemImage: "plus.bubble")
+      }
     }
     Button {
       actions.onToggleWorkPin(lane)
@@ -746,6 +774,12 @@ struct WorkLaneContextMenuContent: View {
     } label: {
       Label("Copy", systemImage: "doc.on.doc")
     }
+    if !isBlocked { computerItems }
+  }
+
+  /// What the lane's computer, or the account for it, has to do.
+  @ViewBuilder
+  private var computerItems: some View {
     let resting = actions.restsOnCloud(lane)
     if actions.isColorAvailable?(lane) ?? actions.colorAvailable, !resting {
       ADEMenu {
@@ -798,6 +832,57 @@ struct WorkLaneContextMenuContent: View {
 /// Single-row renderer for the session list that carries the swipe + context-menu action set.
 /// Used inside the sidebar's grouped loop so the Work root screen can drive the section
 /// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
+/// A list row that is built again only when it shows or offers something else.
+/// The list is drawn again for much that is not in its rows (a page pushed over
+/// it, the way back, the Hub), and a row with its menu and swipes is its
+/// dearest part.
+struct WorkSteadySessionRow: View, Equatable {
+  /// What the row's actions copied from the list that made them, and what its
+  /// menu asks the app as it is built. The list's state and inputs an action
+  /// reads live, so nothing else of it can grow old.
+  struct ListKey: Equatable {
+    let layout: DuoLayout
+    let reduceMotion: Bool
+    let isLive: Bool
+    let liveMachineKeys: Set<String>
+    let cloudRowFacts: WorkCloudRowFacts
+    let laneColorAvailable: Bool
+    let laneManageAvailable: Bool
+
+    init(_ inputs: WorkRootSyncInputs, layout: DuoLayout, reduceMotion: Bool) {
+      self.layout = layout
+      self.reduceMotion = reduceMotion
+      isLive = inputs.isLive
+      liveMachineKeys = inputs.liveMachineKeys
+      cloudRowFacts = inputs.cloudRowFacts
+      laneColorAvailable = inputs.laneColorAvailable
+      laneManageAvailable = inputs.laneManageAvailable
+    }
+  }
+
+  private let row: WorkSessionListRow
+  private let list: ListKey
+  /// Taken when the list is drawn: both read the clock.
+  private let card: WorkSessionRow
+  private let isSnoozed: Bool
+
+  init(_ row: WorkSessionListRow, list: ListKey) {
+    self.row = row
+    self.list = list
+    card = row.card(row.session, status: normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary))
+    isSnoozed = row.isSnoozed
+  }
+
+  static func == (lhs: WorkSteadySessionRow, rhs: WorkSteadySessionRow) -> Bool {
+    lhs.list == rhs.list
+      && lhs.isSnoozed == rhs.isSnoozed
+      && lhs.card == rhs.card
+      && lhs.row.offersTheSame(as: rhs.row)
+  }
+
+  var body: some View { row }
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
   let lane: LaneSummary?
@@ -909,6 +994,8 @@ struct WorkSessionListRow: View {
   /// service's other published state (permission, relay status, diagnostics)
   /// never invalidates every row. Only chats can be muted.
   var isMuted: Bool = false
+  /// The computer it runs on: what the row shows and allows while that is away.
+  var computer = WorkRowComputer()
 
   fileprivate var canonicalPhase: CanonicalSessionPhase {
     workCanonicalSessionState(session: session, summary: chatSummary).phase
@@ -1033,7 +1120,8 @@ struct WorkSessionListRow: View {
     workSnoozeOptions()
   }
 
-  private func rowContent(_ rowSession: TerminalSessionSummary, status rowStatus: String) -> some View {
+  /// What the row draws. Its comparison covers what the clock changes too.
+  fileprivate func card(_ rowSession: TerminalSessionSummary, status rowStatus: String) -> WorkSessionRow {
     WorkSessionRow(
       session: rowSession,
       lane: lane,
@@ -1049,17 +1137,71 @@ struct WorkSessionListRow: View {
       showsLaneIdentity: showsLaneIdentity,
       waitingOnSubagent: waitingOnSubagent,
       boardCard: boardCard,
-      duoRow: duoRow
+      duoRow: duoRow,
+      computerNote: computer.note,
+      computerStatus: computer.statusWord
     )
-    .equatable()
+  }
+
+  private func rowContent(_ rowSession: TerminalSessionSummary, status rowStatus: String) -> some View {
+    card(rowSession, status: rowStatus)
+      .equatable()
+      // On the card alone, so the line over a blocked one stays clear.
+      .opacity(computer.rowOpacity)
+  }
+
+  /// Every field but the actions: a new field belongs in here too.
+  fileprivate func offersTheSame(as other: WorkSessionListRow) -> Bool {
+    guard session == other.session,
+          lane == other.lane,
+          chatSummary == other.chatSummary,
+          pullRequest == other.pullRequest,
+          savedModel == other.savedModel,
+          computer == other.computer,
+          workGroups == other.workGroups,
+          subagentMark == other.subagentMark
+    else { return false }
+    guard isArchived == other.isArchived,
+          machineName == other.machineName,
+          compact == other.compact,
+          showsLaneIdentity == other.showsLaneIdentity,
+          waitingOnSubagent == other.waitingOnSubagent,
+          boardCard == other.boardCard,
+          duoRow == other.duoRow,
+          isLaneDeleting == other.isLaneDeleting,
+          selectedSessionId == other.selectedSessionId,
+          isSelecting == other.isSelecting,
+          isChecked == other.isChecked,
+          isMuted == other.isMuted
+    else { return false }
+    guard cloudRest == other.cloudRest,
+          lifecycleAvailable == other.lifecycleAvailable,
+          snoozeAvailable == other.snoozeAvailable,
+          parentChatTitle == other.parentChatTitle,
+          spawnKindUpdateAvailable == other.spawnKindUpdateAvailable,
+          deleteSessionAvailable == other.deleteSessionAvailable,
+          generateNamesAvailable == other.generateNamesAvailable,
+          tagAvailable == other.tagAvailable,
+          restartAvailable == other.restartAvailable
+    else { return false }
+    return localHandoffAvailable == other.localHandoffAvailable
+      && crossMachineHandoffAvailable == other.crossMachineHandoffAvailable
+      && crossMachineCancelAvailable == other.crossMachineCancelAvailable
+      && crossMachineRetryAvailable == other.crossMachineRetryAvailable
+      && autoHandoffAvailable == other.autoHandoffAvailable
+      && autoHandoffRuleCount == other.autoHandoffRuleCount
+      && (laneMenu == nil) == (other.laneMenu == nil)
+      && (onAssignWorkGroup == nil) == (other.onAssignWorkGroup == nil)
+      && (onCreateWorkGroup == nil) == (other.onCreateWorkGroup == nil)
   }
 
   var body: some View {
     let rowStatus = normalizedWorkChatSessionStatus(session: session, summary: chatSummary)
     Button {
       if isSelecting {
-        onToggleSelect(session)
-      } else {
+        // A blocked row can only leave the selection.
+        if computer.blockedLine == nil || isChecked { onToggleSelect(session) }
+      } else if computer.blockedLine == nil {
         onOpen(session)
       }
     } label: {
@@ -1095,7 +1237,7 @@ struct WorkSessionListRow: View {
           onDelete(session)
         }
         .tint(ADEColor.danger)
-      } else {
+      } else if computer.blockedLine == nil {
         if canStopRuntime(status: rowStatus) {
           Button("Stop runtime", role: .destructive) {
             onStopRuntime(session)
@@ -1165,19 +1307,34 @@ struct WorkSessionListRow: View {
     }
     .overlay {
       if isLaneDeleting {
-        HStack(spacing: 6) {
-          ProgressView().controlSize(.small)
-          Text("Updating lane…")
-            .font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(ADEColor.textSecondary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(ADEColor.pageBackground.opacity(0.94), in: Capsule())
+        overlayCapsule("Updating lane…", spins: true)
+      } else if let blockedLine = computer.blockedLine {
+        // No spinner: a computer's whole list wears this.
+        overlayCapsule(blockedLine, spins: false)
+          // The tap and the long press stay the row's.
+          .allowsHitTesting(false)
       }
     }
     .disabled(isLaneDeleting)
-    .accessibilityHint(isLaneDeleting ? "This lane is being deleted" : "")
+    .accessibilityHint(isLaneDeleting ? "This lane is being deleted" : computer.hint ?? "")
+  }
+
+  private func overlayCapsule(_ text: String, spins: Bool) -> some View {
+    HStack(spacing: 6) {
+      if spins {
+        ProgressView().controlSize(.small)
+      } else {
+        Image(systemName: "desktopcomputer")
+          .font(.caption2)
+      }
+      Text(text)
+        .font(.caption.weight(.semibold))
+        .lineLimit(1)
+    }
+    .foregroundStyle(ADEColor.textSecondary)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(ADEColor.pageBackground.opacity(0.94), in: Capsule())
   }
 
   fileprivate var shouldShowDeleteAction: Bool {
@@ -1547,6 +1704,32 @@ struct WorkSessionListRow: View {
     }
   }
 
+  /// The whole menu of a row whose computer takes nothing now. In an open
+  /// chat's ⋯ no line over a row says why, so the menu does.
+  @ViewBuilder
+  fileprivate func blockedMenu(_ line: String, saysWhy: Bool) -> some View {
+    if saysWhy {
+      Section { Label(line, systemImage: "desktopcomputer") }
+    }
+    Section {
+      Button {
+        onPin(session)
+      } label: {
+        Label(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin")
+      }
+    }
+    copyMenuSection
+    if let lane, let laneMenu {
+      Section {
+        Button {
+          laneMenu.onOpenInWeb(lane)
+        } label: {
+          Label("Open in web", systemImage: "safari")
+        }
+      }
+    }
+  }
+
   /// Destructive, last, and behind a divider — the whole point of the reorder.
   @ViewBuilder
   fileprivate func destructiveMenuSection(status: String) -> some View {
@@ -1612,6 +1795,8 @@ struct WorkSessionActionsMenuContent: View {
           Label("Discard", systemImage: "trash")
         }
       }
+    } else if let blockedLine = row.computer.blockedLine {
+      row.blockedMenu(blockedLine, saysWhy: !includesSelect)
     } else {
       let status = normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary)
       if let machineName = row.machineName {
@@ -2326,6 +2511,59 @@ struct WorkRootHeader: View {
       .ignoresSafeArea(edges: [.top, .horizontal])
       .allowsHitTesting(false)
     }
+  }
+}
+
+/// Over the list while the open project's own computer is away: its rows are
+/// the last ones it sent.
+struct WorkAwayComputerLine: View {
+  let title: String
+  /// Nil while no rows are listed.
+  let detail: String?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 1) {
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textPrimary)
+      if let detail {
+        Text(detail)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 20)
+    .padding(.bottom, 8)
+    .background(ADEColor.pageBackground)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("Work.AwayComputer")
+  }
+}
+
+/// A computer's note. Its age counts in a leaf `TimelineView`: a minute
+/// redraws this one line and no row.
+struct WorkComputerNoteText: View {
+  let note: WorkComputerNote
+  var lineLimit = 1
+
+  var body: some View {
+    if case .reconnecting(updatedAt: let updatedAt?) = note {
+      TimelineView(.periodic(from: updatedAt, by: 60)) { _ in
+        text(now: Date())
+      }
+    } else {
+      text(now: Date())
+    }
+  }
+
+  private func text(now: Date) -> some View {
+    Text(note.text(now: now))
+      .font(.caption2)
+      .foregroundStyle(ADEColor.textMuted)
+      .lineLimit(lineLimit)
+      .truncationMode(.tail)
   }
 }
 

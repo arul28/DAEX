@@ -75,7 +75,7 @@ func overlayActiveProjectRoster(
 }
 
 /// Mirrors the desktop `WorkSessionListOrganization` union (byLane / byStatus / byTime) so users
-/// can reshape the Work session list the same way on mobile. Persisted via `@AppStorage`.
+/// can reshape the Work session list the same way on mobile. Persisted via `@SavedSetting`.
 enum WorkSessionOrganization: String, CaseIterable, Identifiable {
   case byLane
   case byStatus
@@ -1528,7 +1528,7 @@ func workSessionGroupsByTime(sessions: [TerminalSessionSummary]) -> [WorkSession
   return groups
 }
 
-/// Persistence helper for the comma-separated collapsed-section-ids string stored in AppStorage.
+/// Persistence helper for the comma-separated collapsed-section-ids string in `UserDefaults`.
 func workParseCollapsedSectionIds(_ raw: String) -> Set<String> {
   Set(raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
 }

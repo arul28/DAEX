@@ -424,6 +424,15 @@ enum WorkThreadEntityRules {
     return nil
   }
 
+  /// True when plain prose contains a shape whose chipping depends on the
+  /// directory's known ids or Linear team keys (UUID or issue key).
+  static func proseMayDependOnLookup(_ text: String) -> Bool {
+    guard text.contains("-") else { return false }
+    let full = NSRange(location: 0, length: (text as NSString).length)
+    return proseUuidRegex.firstMatch(in: text, range: full) != nil
+      || proseLinearRegex.firstMatch(in: text, range: full) != nil
+  }
+
   /// Entities in plain prose (text outside code), in document order, with no
   /// overlaps. Mirrors `findProseEntities`.
   static func findProse(_ text: String, lookup: WorkThreadEntityLookup) -> [WorkThreadEntityMatch] {

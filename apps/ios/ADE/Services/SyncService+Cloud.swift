@@ -1585,6 +1585,7 @@ extension SyncService {
       resolveCloudMachineKeys()
     }
     machineFleet?.cloudServerChanged()
+    updateFocusedMachineListing()
     probeFocusedLinkIfCloudComputerRests()
     leaveDeletedFocusedCloudComputer()
   }

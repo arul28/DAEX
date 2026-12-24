@@ -9,7 +9,8 @@ import Foundation
 /// `lanes.refreshSnapshots` over its roster link (the same rows the focused
 /// machine's list shows, with namespaced lane ids), and its rows take that in
 /// place, without waiting for the other machines. A machine with no live link
-/// (reconnecting, or an ADE Cloud computer that is asleep) has no actions.
+/// (reconnecting, or an ADE Cloud computer that is asleep) has no actions; one
+/// that dropped keeps its rows, dimmed, while it is dialed (`MachineRowState`).
 /// Reads run only while the tab is visible, at most one per machine at a time,
 /// each bounded, and never hold up the focused list.
 @MainActor
@@ -21,10 +22,20 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let projectId: String
     let rootPath: String?
     let isLive: Bool
-    let snapshots: [LaneListSnapshot]
+    let isCloud: Bool
+    /// A DAEX Cloud computer that is not up: its lanes come last in the list.
+    let isAtRest: Bool
+    /// How its rows are drawn.
+    let rowState: MachineRowState
+    /// When it last sent something. Nil while its rows are plain, so that a
+    /// computer that answers does not change the list with every frame.
+    let lastUpdateAt: Date?
+    var snapshots: [LaneListSnapshot]
     /// Why the last read failed, when the rows are older than the last attempt.
     let error: String?
     var id: String { machineKey }
+    /// Live, or dropped a moment ago.
+    var countsOnline: Bool { isLive || rowState == .holding }
     /// The project id a command for this checkout carries.
     var markedProjectId: String { syncFleetMarkedProjectId(machineKey: machineKey, projectId: projectId) }
   }
@@ -39,6 +50,9 @@ final class LaneRemoteMachinesModel: ObservableObject {
   @Published private(set) var hasRead = false
   /// `machines` without the changes in `LaneEdits`.
   private var readMachines: [MachineLanes] = []
+  /// A computer that left the list, as it was last listed: its lane page that
+  /// is open stays as it is.
+  private var leftMachines: [String: MachineLanes] = [:]
   /// The last answer of each machine: shown while a read runs, after it fails,
   /// and while the machine's link is down.
   /// Keyed by `laneRemoteReadKey`: a read belongs to one machine's checkout.
@@ -73,8 +87,9 @@ final class LaneRemoteMachinesModel: ObservableObject {
   }
 
   private func performRefresh(sync: SyncService, fleet: MachineFleet, runGeneration: Int) async {
-    let repos = sync.listedRemoteReposForActiveProject()
+    let repos = shownRepos(sync: sync, fleet: fleet)
     var failures: [String: String] = [:]
+    var hasShown = false
     await withTaskGroup(of: (String, Result<[LaneListSnapshot], Error>).self) { group in
       for repo in repos where fleet.isLive(repo.machineKey) {
         group.addTask { @MainActor in
@@ -99,10 +114,12 @@ final class LaneRemoteMachinesModel: ObservableObject {
           failures[key] = SyncUserFacingError.message(for: failure)
         }
         show(sync: sync, fleet: fleet, failures: failures)
+        hasShown = true
       }
     }
     guard runGeneration == generation else { return }
-    show(sync: sync, fleet: fleet, failures: failures)
+    // The last answer drew every computer already.
+    if !hasShown { show(sync: sync, fleet: fleet, failures: failures) }
     if !hasRead { hasRead = true }
   }
 
@@ -126,14 +143,37 @@ final class LaneRemoteMachinesModel: ObservableObject {
     show(sync: sync, fleet: fleet, failures: failures)
   }
 
+  /// The computers whose lanes show. Lanes never says that one is updating, so
+  /// that one goes when a computer that is only dialed again would.
+  private func shownRepos(sync: SyncService, fleet: MachineFleet) -> [WorkRemoteMachineRepo] {
+    let now = Date()
+    return sync.shownRemoteReposForActiveProject().filter { repo in
+      guard let machine = fleet.machine(for: repo.machineKey), machine.rowState == .updating, !machine.isCloud,
+            let lastUpdateAt = machine.lastUpdateAt else { return true }
+      return now.timeIntervalSince(lastUpdateAt) < MachineRowState.redialingWindow
+    }
+  }
+
+  /// A lane's row and its computer: also of a computer that left the list.
+  func lane(_ laneId: String) -> (machine: MachineLanes, snapshot: LaneListSnapshot)? {
+    for machine in machines + Array(leftMachines.values) {
+      if let snapshot = machine.snapshots.first(where: { $0.lane.id == laneId }) { return (machine, snapshot) }
+    }
+    return nil
+  }
+
   /// Built from the machines as they are now: the project or the fleet may
   /// have changed while the reads ran, and a read of another checkout matches
   /// no listed one.
   private func show(sync: SyncService, fleet: MachineFleet, failures: [String: String]) {
     var next: [MachineLanes] = []
-    for repo in sync.listedRemoteReposForActiveProject() {
+    for repo in shownRepos(sync: sync, fleet: fleet) {
       let key = laneRemoteReadKey(repo)
-      let isLive = fleet.isLive(repo.machineKey)
+      let machine = fleet.machine(for: repo.machineKey)
+      let isLive = machine?.state == .live
+      let rowState = machine?.rowState ?? .connected
+      let isCloud = sync.isCloudFleetKey(repo.machineKey)
+      let chats = Dictionary(grouping: repo.chats, by: \.laneId)
       let read = laneRemoteKnownSnapshots(repo, lastRead: lastRead[key], isLive: isLive)
       // Badge counts by the Hub's rule, from that machine's roster. An ADE
       // Cloud lane computer's main checkout is only its lane's clone: left out,
@@ -141,7 +181,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
       let snapshots = laneSnapshotsWithoutCloudMainCheckout(read, machineKey: repo.machineKey, sync: sync).map { snapshot -> LaneListSnapshot in
         guard let rosterLaneId = workParseRemoteLaneId(snapshot.lane.id)?.laneId else { return snapshot }
         var next = snapshot
-        next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: rosterLaneId, chats: repo.chats)
+        next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: rosterLaneId, chats: chats[rosterLaneId] ?? [])
         return next
       }
       LaneEdits.shared.settle(with: snapshots)
@@ -151,9 +191,14 @@ final class LaneRemoteMachinesModel: ObservableObject {
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
+        isCloud: isCloud,
+        isAtRest: isCloud && !isLive && sync.cloudServerInstance(fleetKey: repo.machineKey)?.isAwake != true,
+        rowState: rowState,
+        lastUpdateAt: rowState == .connected ? nil : machine?.lastUpdateAt,
         snapshots: snapshots,
         error: failures[key]
       ))
+      leftMachines[repo.machineKey] = nil
     }
     // Opening the project on one of these computers makes it the main one, and
     // its own lanes show only after the dial: its rows stay until then.
@@ -162,21 +207,19 @@ final class LaneRemoteMachinesModel: ObservableObject {
        let index = readMachines.firstIndex(where: { $0.machineKey == computer }) {
       next.insert(readMachines[index], at: min(index, next.count))
     }
+    // A deleted DAEX Cloud computer's lane has a page of its own.
+    for machine in readMachines where !machine.isCloud && !next.contains(where: { $0.machineKey == machine.machineKey }) {
+      leftMachines[machine.machineKey] = machine
+    }
     readMachines = next
     drawEdits()
   }
 
   func drawEdits() {
     let shown = readMachines.map { machine in
-      MachineLanes(
-        machineKey: machine.machineKey,
-        name: machine.name,
-        projectId: machine.projectId,
-        rootPath: machine.rootPath,
-        isLive: machine.isLive,
-        snapshots: LaneEdits.shared.applied(to: machine.snapshots),
-        error: machine.error
-      )
+      var next = machine
+      next.snapshots = LaneEdits.shared.applied(to: machine.snapshots)
+      return next
     }
     if shown != machines { machines = shown }
   }
@@ -189,6 +232,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     self.scope = scope
     lastRead = ScreenMemory.shared.value(Self.memoryKey, scope: scope) ?? [:]
     readMachines = []
+    leftMachines = [:]
     if !machines.isEmpty { machines = [] }
     if hasRead { hasRead = false }
   }
@@ -286,9 +330,10 @@ func laneSnapshotsWithoutCloudMainCheckout(_ snapshots: [LaneListSnapshot], mach
 /// its live roster of the open project.
 func laneSnapshotsByHubRule(_ snapshots: [LaneListSnapshot], roster: RemoteRosterProject?) -> [LaneListSnapshot] {
   guard let roster else { return snapshots }
+  let chats = Dictionary(grouping: roster.chats, by: \.laneId)
   return snapshots.map { snapshot in
     var next = snapshot
-    next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: snapshot.lane.id, chats: roster.chats)
+    next.runtime = laneRuntimeByHubRule(snapshot.runtime, rosterLaneId: snapshot.lane.id, chats: chats[snapshot.lane.id] ?? [])
     return next
   }
 }

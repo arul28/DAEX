@@ -30,6 +30,45 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    // MARK: - Started by a notification
+
+    /// The chat this launch opened on, until its notification is handled.
+    private var launchChatId: String?
+
+    /// A tap that started the app arrives before the first screen is made: that
+    /// screen is the chat then, not what the last session left.
+    @MainActor
+    private func openLaunch(on userInfo: [AnyHashable: Any]) {
+        guard !LaunchGateState.isOpen, !ClientUpdateGateStore.shared.isPhoneBlocked,
+              let sessionId = Self.sessionId(from: userInfo),
+              AppServices.sync.openLaunch(
+                  onTappedChat: sessionId, accountMachineKey: Self.accountMachineKey(from: userInfo)
+              )
+        else { return }
+        UserDefaults.standard.set("work", forKey: "ade.navigation.lastRootTab")
+        launchChatId = sessionId
+    }
+
+    /// The tap's own request follows once Work shows the chat: before that it
+    /// would take the chat's place in the first screen.
+    @MainActor
+    private func launchShows(_ userInfo: [AnyHashable: Any]) async {
+        guard let sessionId = launchChatId, sessionId == Self.sessionId(from: userInfo) else { return }
+        launchChatId = nil
+        for _ in 0..<60 where AppServices.sync.hasRestoredWorkSession {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// The computer a push is about: its own key, or the one in its link.
+    static func accountMachineKey(from userInfo: [AnyHashable: Any]) -> String? {
+        let link = (userInfo["deepLink"] as? String).flatMap { URLComponents(string: $0) }
+        let named = userInfo["accountMachineKey"] as? String
+            ?? link?.queryItems?.first { $0.name == "accountMachineKey" || $0.name == "machine" }?.value
+        guard let key = named?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        return key
+    }
+
     /// Transcript render caches (parsed Markdown blocks, inline attributed
     /// strings, syntax highlighting) are all derived state — a long chat can
     /// hold megabytes of it, and every entry can be rebuilt on demand. When the
@@ -240,6 +279,7 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         // (idempotent when already configured) so `refreshAttentionSnapshot`
         // sees the signed-in session instead of returning early.
         await AccountService.shared.bootstrap()
+        async let chat: Void = Self.readChat(of: userInfo)
         let previousRevision = await MainActor.run {
             AccountService.shared.attentionSnapshotRevision
         }
@@ -252,7 +292,18 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         if refreshedRevision == previousRevision {
             WidgetCenter.shared.reloadAllTimelines()
         }
+        await chat
         return refreshedRevision != previousRevision ? .newData : .noData
+    }
+
+    @MainActor
+    private static func readChat(of userInfo: [AnyHashable: Any]) async {
+        guard let sessionId = sessionId(from: userInfo) else { return }
+        // Made here when the push started the app: it has no screen then.
+        _ = AppServices.fleet
+        await AppServices.sync.readPushedChat(
+            sessionId: sessionId, accountMachineKey: accountMachineKey(from: userInfo)
+        )
     }
 }
 
@@ -277,6 +328,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                 await LaneShareGuestStore.shared.refreshAll(force: true)
             }
         }
+        Task { await Self.readChat(of: userInfo) }
         return await MainActor.run {
             PushNotificationService.shared.notePushReceived()
             if let sessionId = ADEAppDelegate.sessionId(from: userInfo),
@@ -292,8 +344,20 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
     /// keys and flip navigation (or pop a "send to Mac" card).
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        // At once, not in the task: that one runs after the first screen.
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            openLaunch(on: response.notification.request.content.userInfo)
+        }
+        Task {
+            await handle(response)
+            completionHandler()
+        }
+    }
+
+    private func handle(_ response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
         let sessionId = (userInfo["sessionId"] as? String) ?? ""
         let itemId = (userInfo["itemId"] as? String) ?? ""
@@ -387,6 +451,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
         default:
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.
+            await launchShows(userInfo)
             await MainActor.run {
                 PushNotificationService.shared.notePushReceived()
                 ProductAnalytics.shared.captureFeature(
@@ -394,7 +459,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                     outcome: .opened,
                     source: .notification
                 )
-                DeepLinkRouter.shared.handleNotificationUserInfo(userInfo)
+                LaunchGateState.whenShown { DeepLinkRouter.shared.handleNotificationUserInfo(userInfo) }
             }
         }
     }

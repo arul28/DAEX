@@ -739,12 +739,12 @@ enum WorkNewChatHeaderTier: Int, Comparable {
 /// The welcome and usage panel yield space to the pinned start pills and
 /// composer as the keyboard opens or the draft grows.
 struct WorkNewChatScreen: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   /// Where a start this page runs gets its machine (`WorkPhoneLaunchSource`).
   @Environment(\.workPhoneLaunchSource) var phoneLaunchSource
 
@@ -1222,6 +1222,7 @@ struct WorkNewChatScreen: View {
 
   var body: some View {
     screenBody
+      .fills(dismiss)
       // Pricing v3: starting an agent CLI on a DAEX Cloud computer while ads are on.
       .alert(
         cliPriceNotice ?? "",

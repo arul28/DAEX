@@ -17,11 +17,10 @@ struct FilesDetailScreen: View {
   private let onBack: (() -> Void)?
   private let navigateToDirectory: (String) -> Void
   private let duoChrome: FilesDuoEditorChrome?
-  private let isActive: Bool
+  private let computerIsOff: Bool
   @StateObject private var model: FilesDetailModel
 
-  /// `isActive` is false while the tab the file is in is not the one on
-  /// screen: it reads nothing then.
+  /// `computerIsOff`: the file is on another computer, and that one is off.
   init(
     workspace: FilesWorkspace,
     relativePath: String,
@@ -31,7 +30,7 @@ struct FilesDetailScreen: View {
     navigateToDirectory: @escaping (String) -> Void,
     duoChrome: FilesDuoEditorChrome? = nil,
     slot: FilesEditorSlot = .main,
-    isActive: Bool = true
+    computerIsOff: Bool = false
   ) {
     self.workspace = workspace
     self.focusLine = focusLine
@@ -39,7 +38,7 @@ struct FilesDetailScreen: View {
     self.onBack = onBack
     self.navigateToDirectory = navigateToDirectory
     self.duoChrome = duoChrome
-    self.isActive = isActive
+    self.computerIsOff = computerIsOff
     _model = StateObject(wrappedValue: FilesDetailModel.opening(
       relativePath,
       in: workspace,
@@ -49,9 +48,23 @@ struct FilesDetailScreen: View {
     ))
   }
 
+  private struct FileRead: Equatable {
+    let revision: Int
+    /// The workspace's computer: the file is read again when it is back.
+    let link: LaneComputerLink
+  }
+
+  private struct DiffRead: Equatable {
+    let mode: FilesDiffMode
+    let link: LaneComputerLink
+  }
+
+  @State private var steady = SteadyViewHolder<FilesDetailPage>()
+
   var body: some View {
     let syncService = syncPublishes.service
-    FilesDetailPage(
+    let link = syncService.laneComputerLink(workspace.id)
+    steady(FilesDetailPage(
       syncService: syncService,
       model: model,
       workspace: workspace,
@@ -60,10 +73,16 @@ struct FilesDetailScreen: View {
       onBack: onBack,
       navigateToDirectory: navigateToDirectory,
       duoChrome: duoChrome,
-      projectionRevision: isActive ? syncService.filesProjectionRevision : nil,
-      link: syncService.laneComputerLink(workspace.id)
-    )
-    .equatable()
+      computerIsOff: computerIsOff
+    ))
+    // What the file is read for is no part of the page, which draws none of it.
+    .activeTabTask(id: FileRead(revision: syncService.filesProjectionRevision, link: link)) { read in
+      await model.refresh(read.link)
+    }
+    // Only while a diff is on screen.
+    .activeTabTask(id: model.mode == .diff ? DiffRead(mode: model.diffMode, link: link) : nil) { read in
+      await model.refreshDiff(read.link)
+    }
   }
 }
 
@@ -74,7 +93,7 @@ struct FilesDetailPage: View, Equatable {
   /// Held landscape on a phone (the Duo's closed display included) the
   /// rail has little height: Changes moves into ⋯ so the tabs keep room.
   @Environment(\.verticalSizeClass) var verticalSizeClass
-  @Environment(\.dismiss) var dismissViewer
+  @State var dismissViewer = SteadyDismiss()
 
   let workspace: FilesWorkspace
   let focusLine: Int?
@@ -85,10 +104,8 @@ struct FilesDetailPage: View, Equatable {
   /// toolbar (the edge bar held landscape) and the breadcrumb becomes the
   /// subtitle. Nil keeps the phone's in-content strip.
   let duoChrome: FilesDuoEditorChrome?
-  /// Nil while the file's tab is not on screen.
-  let projectionRevision: Int?
-  /// The workspace's computer: the file is read again when it is back.
-  let link: LaneComputerLink
+  /// Says so above the file, and shows no load error under it.
+  let computerIsOff: Bool
 
   nonisolated static func == (lhs: FilesDetailPage, rhs: FilesDetailPage) -> Bool {
     // The closures only act: they do the same thing for the same file.
@@ -97,8 +114,7 @@ struct FilesDetailPage: View, Equatable {
       && lhs.transitionNamespace == rhs.transitionNamespace
       && (lhs.onBack == nil) == (rhs.onBack == nil)
       && lhs.duoChrome?.slots == rhs.duoChrome?.slots
-      && lhs.projectionRevision == rhs.projectionRevision
-      && lhs.link == rhs.link
+      && lhs.computerIsOff == rhs.computerIsOff
   }
 
   @State var isDetailsSheetPresented = false
@@ -115,26 +131,6 @@ struct FilesDetailPage: View, Equatable {
   var markdownViewMode: FilesMarkdownViewMode { model.markdownViewMode }
   var diffMode: FilesDiffMode { model.diffMode }
   var codeLayoutMode: FilesCodeLayoutMode { model.codeLayoutMode }
-
-  private struct FileRead: Equatable {
-    let revision: Int
-    let link: LaneComputerLink
-  }
-
-  /// What the file is read for. Nil while its tab is not on screen.
-  private var fileRead: FileRead? {
-    projectionRevision.map { FileRead(revision: $0, link: link) }
-  }
-
-  private struct DiffRead: Equatable {
-    let mode: FilesDiffMode
-    let link: LaneComputerLink
-  }
-
-  /// What the diff is read for. Nil while no diff is on screen.
-  private var diffRead: DiffRead? {
-    projectionRevision != nil && mode == .diff ? DiffRead(mode: diffMode, link: link) : nil
-  }
 
   private var metadata: FilesFileMetadata? {
     guard let blob, model.hasLoadedHistory else { return nil }
@@ -180,7 +176,7 @@ struct FilesDetailPage: View, Equatable {
       if let blob {
         filesContentHero(blob: blob)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-      } else if model.errorMessage == nil {
+      } else if model.errorMessage == nil, !computerIsOff {
         ADECardSkeleton(rows: 4)
           .padding(16)
         Spacer(minLength: 0)
@@ -188,6 +184,7 @@ struct FilesDetailPage: View, Equatable {
         Spacer(minLength: 0)
       }
     }
+    .fills(dismissViewer)
     .adeScreenBackground()
     .adeNavigationGlass()
     .adeRootTabBarHidden()
@@ -207,7 +204,13 @@ struct FilesDetailPage: View, Equatable {
         viewerHeader
           .padding(.horizontal, 12)
           .padding(.top, 6)
-        if let errorMessage = model.errorMessage {
+        if computerIsOff {
+          FilesMachineOfflineBanner()
+            .padding(.horizontal, 16)
+            .background(ADEColor.pageBackground.opacity(0.94))
+        }
+        // With a copy on screen it is a failed export, not the load.
+        if let errorMessage = model.errorMessage, !computerIsOff || blob != nil {
           FilesCompactBanner(
             symbol: "exclamationmark.triangle.fill",
             tint: ADEColor.danger,
@@ -252,12 +255,6 @@ struct FilesDetailPage: View, Equatable {
       exportTask?.cancel()
       exportTask = nil
       cleanupExportedFile()
-    }
-    .task(id: fileRead) {
-      if fileRead != nil { await model.refresh(link) }
-    }
-    .task(id: diffRead) {
-      if diffRead != nil { await model.refreshDiff(link) }
     }
   }
 
@@ -390,6 +387,8 @@ struct FilesDetailPage: View, Equatable {
         message: "Open this file from a lane-backed workspace to compare working tree or staged changes."
       )
       .padding(16)
+    } else if computerIsOff, model.diff == nil {
+      Color.clear
     } else if let diffErrorMessage = model.diffErrorMessage {
       FilesCompactBanner(
         symbol: "exclamationmark.triangle.fill",

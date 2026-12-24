@@ -226,6 +226,9 @@ struct WorkChatScrollBenchOptions {
   var chips: Bool = false
   /// Render the composer the way the CTO session does (`compactComposer`).
   var compactComposer: Bool = false
+  /// The open composer's row with all it can hold: an effort, Fast and the
+  /// chat's computer.
+  var fullControls: Bool = false
   /// Synthetic proof: one screenshot artifact inside each of the last N
   /// finished turns, with a generated thumbnail, so the "N proof filed" links
   /// can be seen without a brain.
@@ -253,6 +256,7 @@ struct WorkChatScrollBenchOptions {
     options.streamIntervalMs = value("-adeBenchStreamIntervalMs").flatMap(Int.init) ?? 120
     options.chips = value("-adeBenchChips") == "1"
     options.compactComposer = arguments.contains("-adeBenchCompactComposer")
+    options.fullControls = arguments.contains("-adeBenchFullControls")
     options.proofTurns = value("-adeBenchProof").flatMap(Int.init) ?? 0
     options.openLastTurn = value("-adeBenchOpenLastTurn")
     options.expandCardId = value("-adeBenchExpandCard")
@@ -381,7 +385,9 @@ struct WorkChatScrollBenchScreen: View {
     )
     var view = WorkChatSessionView(
       session: WorkChatSessionRenderContext(benchTerminalSession(sessionId: sessionId)),
-      chatSummaryContext: WorkChatSummaryRenderContext(benchChatSummary(sessionId: sessionId)),
+      chatSummaryContext: WorkChatSummaryRenderContext(
+        benchChatSummary(sessionId: sessionId, effort: options.fullControls ? "high" : nil, fast: options.fullControls)
+      ),
       thread: thread,
       artifacts: benchArtifacts,
       cardExpansionSnapshot: cardExpansion,
@@ -420,7 +426,9 @@ struct WorkChatScrollBenchScreen: View {
     view.compactComposer = options.compactComposer
     // The real thread header, so the bench measures the transcript under the
     // same top chrome the app draws.
-    return view.workSessionNavigationChrome(
+    return view
+      .environment(\.workChatComposerMachineName, options.fullControls ? "MacBook Pro" : nil)
+      .workSessionNavigationChrome(
       mode: .pushedDetail,
       title: "Scroll bench",
       subtitle: workChatHeaderSubtitle(machineName: "MacBook Pro")
@@ -607,7 +615,7 @@ private func benchProofArtifacts(
 /// (which is `private`) so the bench owns its own file and does not collide
 /// with edits to the preview fixtures.
 @MainActor
-func benchChatSummary(sessionId: String) -> AgentChatSessionSummary {
+func benchChatSummary(sessionId: String, effort: String? = nil, fast: Bool = false) -> AgentChatSessionSummary {
   let now = ISO8601DateFormatter().string(from: Date())
   return AgentChatSessionSummary(
     sessionId: sessionId,
@@ -618,9 +626,9 @@ func benchChatSummary(sessionId: String) -> AgentChatSessionSummary {
     sessionProfile: nil,
     title: "Scroll bench",
     goal: "Reproduce transcript scroll jumps",
-    reasoningEffort: nil,
+    reasoningEffort: effort,
     codexFastMode: nil,
-    fastMode: nil,
+    fastMode: fast ? true : nil,
     executionMode: nil,
     permissionMode: "edit",
     interactionMode: "default",

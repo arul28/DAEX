@@ -11,7 +11,7 @@ private let settingsAccountLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// card. The desktop's "This computer" panel and its update-other-machines
 /// block have no phone counterpart and are left out.
 struct SettingsAccountPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var machineController: SettingsMachineController
@@ -30,7 +30,7 @@ struct SettingsAccountPage: View {
   @State private var githubRevokeURL: URL?
   @EnvironmentObject private var fleet: MachineFleet
   /// The desktop's "hide this suggestion" for the GitHub row, by the same key.
-  @AppStorage("ade.account.repoBridgeDismissed.v1") private var repoBridgeDismissed = false
+  @SavedSetting("ade.account.repoBridgeDismissed.v1") private var repoBridgeDismissed = false
   @State private var githubNotConnected = false
   @State private var showIntegrations = false
   @State private var confirmSignOut = false
@@ -630,7 +630,7 @@ private struct SettingsProfilePill: View {
 /// sidebar row, so on the Duo's two columns it fills the right column
 /// instead of pushing.
 struct SettingsAccountHeaderLink<Destination: View>: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   let plan: String?
   @ViewBuilder var destination: () -> Destination

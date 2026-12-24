@@ -238,7 +238,7 @@ extension FilesRootContent {
             transitionNamespace: nil,
             navigateToDirectory: { path in openDirectory(path, in: workspace) },
             duoChrome: chrome,
-            isActive: isTabActive
+            computerIsOff: isOnOfflineMachine(workspace)
           )
           .environmentObject(syncService)
         } else if let message = missingWorkspaceMessage(ref.workspaceId) {

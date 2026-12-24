@@ -132,11 +132,16 @@ extension FilesRootContent {
     shown.localWorkspaces = local
     if let nextLocalLanes { shown.localLanes = nextLocalLanes }
     if let remote {
-      shown.takeRemote(
-        remote,
-        listed: syncService.listedRemoteReposForActiveProject().map(\.machineKey),
-        inUse: browser.workspacesInUse
-      )
+      let repos = workspaceRepos()
+      var answers = remote
+      for repo in repos where answers[repo.machineKey] == nil {
+        // Dropped before it was asked here: its lanes as it last sent them.
+        guard syncService.machineFleet?.machine(for: repo.machineKey)?.answeredRecently() == true,
+          !shown.remoteLanes.contains(where: { $0.machineKey == repo.machineKey })
+        else { continue }
+        answers[repo.machineKey] = filesRosterLanes(repo)
+      }
+      shown.takeRemote(answers, listed: repos.map(\.machineKey), inUse: browser.workspacesInUse)
     }
     shown.merge()
     if final { shown.hasLoadedWorkspaces = true }
@@ -157,6 +162,45 @@ extension FilesRootContent {
       shown.selectedWorkspaceId = next
     }
     if browser.shown != shown { browser.shown = shown }
+  }
+
+  /// The other computers whose lanes stay listed without an answer: for a day
+  /// after they last sent something (`answeredRecently`). DAEX Cloud computers
+  /// only while they are awake: see `cloudLanesAtRest`.
+  @MainActor
+  private func workspaceRepos() -> [WorkRemoteMachineRepo] {
+    syncService.remoteReposForActiveProject().filter { repo in
+      guard let machine = syncService.machineFleet?.machine(for: repo.machineKey) else { return false }
+      if machine.isCloud { return isAwakeCloudMachine(repo.machineKey) }
+      return machine.listsWork || machine.answeredRecently()
+    }
+  }
+
+  @MainActor
+  private func isAwakeCloudMachine(_ machineKey: String) -> Bool {
+    syncService.machineFleet?.isLive(machineKey) == true
+      || syncService.cloudServerInstance(fleetKey: machineKey)?.isAwake == true
+  }
+
+  /// The project's lanes on DAEX Cloud while none of its computers there is
+  /// awake: the picker lists them and opens none. A deleted computer has none.
+  @MainActor
+  func cloudLanesAtRest() -> [FilesRemoteLane] {
+    if syncService.isCloudFleetKey(syncService.focusedMachineKey), inputs.connectionState == .connected { return [] }
+    let repos = syncService.listedRemoteReposForActiveProject().filter { repo in
+      syncService.isCloudFleetKey(repo.machineKey)
+        && !repo.machineKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix)
+        && !syncService.cloudComputerLeftAccount(fleetKey: repo.machineKey)
+    }
+    guard !repos.contains(where: { isAwakeCloudMachine($0.machineKey) }) else { return [] }
+    let lanes = repos.flatMap(filesRosterLanes)
+    let listed = Set(lanes.map(\.lane.id))
+    let machineKeys = Set(repos.map(\.machineKey))
+    // One with an open file is listed on its own account.
+    return lanes + browser.shown.remoteLanes.filter { kept in
+      guard let machineKey = kept.machineKey else { return false }
+      return machineKeys.contains(machineKey) && !listed.contains(kept.lane.id)
+    }
   }
 
   @MainActor
@@ -255,6 +299,13 @@ extension FilesRootContent {
     treeModel.reveal(relativePath, isDirectory: false, in: workspace.id)
     treeModel.noteOpened(relativePath, in: workspace.id)
     navigationPath = [.editor(workspaceId: workspace.id, relativePath: relativePath, focusLine: focusLine)]
+  }
+}
+
+/// A computer's lanes as its roster names them, for one that cannot be asked.
+private func filesRosterLanes(_ repo: WorkRemoteMachineRepo) -> [FilesRemoteLane] {
+  laneRemoteRosterSnapshots(repo).map(\.lane).filter { $0.archivedAt == nil }.map {
+    FilesRemoteLane(lane: $0, machineName: repo.machineName)
   }
 }
 

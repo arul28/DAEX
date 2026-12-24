@@ -13,6 +13,7 @@ struct DuoAgentList: View {
   /// Reads these chats from the phone's own copy before a tap opens one: the
   /// first rows, and at once the row under a finger.
   var onWarm: ([DuoNeedsYouItem], TaskPriority) -> Void = { _, _ in }
+  @Environment(\.hubAwayMachines) private var awayMachines
 
   var body: some View {
     Group {
@@ -24,11 +25,17 @@ struct DuoAgentList: View {
           tint: filter == .needsYou ? ADEColor.success : (filter.tone.map(activityToneColor) ?? ADEColor.textMuted)
         )
       } else {
+        let computers = hubAgentRowComputers(items, away: awayMachines)
         DuoWidgetList {
           LazyVStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
               VStack(spacing: 0) {
-                DuoWidgetChatRow(item: item, action: { onOpen(item) }, onTouchDown: { onWarm([item], .userInitiated) })
+                DuoWidgetChatRow(
+                  item: item,
+                  computer: computers[item.id],
+                  action: { onOpen(item) },
+                  onTouchDown: { onWarm([item], .userInitiated) }
+                )
                 if index < items.count - 1 {
                   Divider()
                     .padding(.leading, DuoWidgetRowMetrics.textInset)
@@ -291,6 +298,8 @@ enum DuoWidgetRowMetrics {
 /// red triangle is a failure); the row speaks the word. Taps open the chat.
 struct DuoWidgetChatRow: View {
   let item: DuoNeedsYouItem
+  /// Its computer does not answer (`hubAgentRowComputers`).
+  var computer: WorkRowComputer?
   let action: () -> Void
   var onTouchDown: () -> Void = {}
 
@@ -328,17 +337,19 @@ struct DuoWidgetChatRow: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
+          if let note = computer?.note { WorkComputerNoteText(note: note) }
         }
       }
       .padding(.leading, 16)
       .padding(.trailing, 16)
       .padding(.vertical, 9)
       .frame(minHeight: 44)
+      .opacity(computer?.rowOpacity ?? 1)
       .contentShape(Rectangle())
     }
     .buttonStyle(DuoWidgetRowButtonStyle(onTouchDown: onTouchDown))
     .accessibilityLabel("\(item.row.title), \(item.stateLabel ?? item.boardState.accessibilityLabel), \(context)")
-    .accessibilityHint("Opens the chat.")
+    .accessibilityHint(computer?.hint ?? "Opens the chat.")
   }
 }
 

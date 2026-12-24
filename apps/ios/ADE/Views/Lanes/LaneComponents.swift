@@ -217,12 +217,16 @@ struct LaneMachineChip: Equatable {
   let name: String
   /// False for a machine the phone has no live link to right now.
   let isLive: Bool
+  var isCloud = false
+  var rowState = MachineRowState.connected
 }
 
 /// The machine of every lane in a list that spans machines, by lane id.
 struct LaneMachineChips: Equatable {
   var focused: LaneMachineChip?
   var byMachineKey: [String: LaneMachineChip] = [:]
+  /// By lane id: the first shown row of each computer that is dialed again.
+  var reconnectNotes: [String: LaneReconnectNote] = [:]
 
   static let none = LaneMachineChips(focused: nil)
 
@@ -234,6 +238,43 @@ struct LaneMachineChips: Equatable {
   }
 }
 
+/// "Reconnecting… · updated 3 min ago": when a computer that dropped last sent
+/// something. It stands once per computer.
+struct LaneReconnectNote: Equatable {
+  let updatedAt: Date?
+
+  func text(now: Date) -> String {
+    guard let updatedAt else { return "Reconnecting… · not updated yet" }
+    return "Reconnecting… · updated \(cloudAgo(updatedAt.timeIntervalSince1970 * 1000, now: now))"
+  }
+}
+
+/// What a lane's row shows and allows because of its computer.
+struct LaneRowComputer: Equatable {
+  var name = ""
+  var isCloud = false
+  var rowState = MachineRowState.connected
+  var reconnectNote: LaneReconnectNote?
+  /// Why DAEX Cloud deletes the lane's computer soon. It takes the note's place.
+  var deletingSoon: String?
+
+  /// Nothing opens or runs there, so the whole row is dimmed.
+  private var isAway: Bool { !rowState.countsOnline }
+  var rowOpacity: Double { isAway ? 0.45 : 1 }
+  /// A drop of a moment ago dims only what is no longer current.
+  var factsOpacity: Double { rowState == .holding ? 0.5 : 1 }
+  /// A DAEX Cloud lane can be managed without its computer.
+  var showsMenu: Bool { isCloud || !isAway }
+
+  /// The desktop's hover text.
+  var hint: String {
+    if reconnectNote != nil {
+      return "Reconnecting to \(name). These are the lanes it last sent. Actions work again when it is back."
+    }
+    return isAway ? "Reconnecting to \(name)…" : ""
+  }
+}
+
 struct LaneStackCard: View, Equatable {
   let snapshot: LaneListSnapshot
   let isPinned: Bool
@@ -242,9 +283,12 @@ struct LaneStackCard: View, Equatable {
   var transitionNamespace: Namespace.ID? = nil
   /// The lane's ADE Cloud computer was deleted: "Computer deleted" leads the facts line.
   var computerDeleted = false
+  var computer = LaneRowComputer()
 
   static func == (lhs: LaneStackCard, rhs: LaneStackCard) -> Bool {
-    lhs.renderSignature == rhs.renderSignature && lhs.computerDeleted == rhs.computerDeleted
+    lhs.renderSignature == rhs.renderSignature
+      && lhs.computerDeleted == rhs.computerDeleted
+      && lhs.computer == rhs.computer
   }
 
   /// Cheap render-relevant equality key (mirrors the Hub row-signature pattern in
@@ -290,6 +334,7 @@ struct LaneStackCard: View, Equatable {
           runtimeMark
         }
         metaLine
+          .opacity(computer.factsOpacity)
       }
     }
     .padding(.leading, ADEKit.inset)
@@ -311,7 +356,14 @@ struct LaneStackCard: View, Equatable {
     // row again as its page began to move.
     .adeMatchedTransitionSource(id: "lane-container-\(snapshot.lane.id)", in: transitionNamespace)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(computerDeleted ? "\(stackCardAccessibilityLabel), computer deleted" : stackCardAccessibilityLabel)
+    .accessibilityLabel(spokenLabel)
+    .accessibilityHint(computer.hint)
+  }
+
+  private var spokenLabel: String {
+    if computerDeleted { return "\(stackCardAccessibilityLabel), computer deleted" }
+    if let why = computer.deletingSoon { return "\(stackCardAccessibilityLabel). \(why)" }
+    return stackCardAccessibilityLabel
   }
 
   private var laneGlyphTile: some View {
@@ -343,13 +395,29 @@ struct LaneStackCard: View, Equatable {
   /// One line of muted facts, joined with dots: Archived/Primary,
   /// the PR ("Merged #1601", in its state's colour), ahead/behind, "edited"
   /// for uncommitted changes, and the branch when there is no PR. Truncates as
-  /// one line, at the branch.
+  /// one line, at the branch. First what there is to say about the computer.
+  @ViewBuilder
   private var metaLine: some View {
-    let status = snapshot.lane.status
-    var parts: [Text] = []
     if computerDeleted {
       // Quiet, no pill: the lane and its chats are all still there.
-      parts.append(Text("Computer deleted").foregroundStyle(ADEColor.textSecondary))
+      factsLine(after: "Computer deleted")
+    } else if computer.deletingSoon != nil {
+      factsLine(after: "Deleting soon")
+    } else if let note = computer.reconnectNote, let updatedAt = note.updatedAt {
+      // Only this line counts the minutes.
+      TimelineView(.periodic(from: updatedAt, by: 60)) { context in
+        factsLine(after: note.text(now: context.date))
+      }
+    } else {
+      factsLine(after: computer.reconnectNote?.text(now: .now))
+    }
+  }
+
+  private func factsLine(after computerWords: String?) -> some View {
+    let status = snapshot.lane.status
+    var parts: [Text] = []
+    if let computerWords {
+      parts.append(Text(verbatim: computerWords).foregroundStyle(ADEColor.textSecondary))
     }
     if snapshot.lane.archivedAt != nil {
       parts.append(Text("Archived"))

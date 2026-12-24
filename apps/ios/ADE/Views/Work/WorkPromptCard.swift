@@ -91,7 +91,7 @@ struct WorkPromptScene<Art: View>: View {
   @ViewBuilder let art: Art
 
   var body: some View {
-    TextingSky()
+    TextingSky(image: "TextingSkyStrip")
       .frame(height: WorkPromptCard.sceneHeight)
       .overlay(alignment: .trailing) {
         art

@@ -27,6 +27,10 @@ private struct HubChatCoverModifier: ViewModifier {
     let syncService = SyncMenuSafePublisher.shared.service
     content.fullScreenCover(item: $target) { target in
       HubChatCover(target: target, syncService: syncService) { self.target = nil }
+        .machineVersionGate(machineKey: target.machineKey)
+        .overlay {
+          if target.machineKey == nil { FocusedMachineUpdateGate(coversHubChat: true) }
+        }
         .environmentObject(syncService)
         .environmentObject(dictationController)
         .onAppear(perform: onShown)

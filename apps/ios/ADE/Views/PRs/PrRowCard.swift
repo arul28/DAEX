@@ -160,15 +160,17 @@ struct PrLaneChip: View {
   var ghostLaneName: String? = nil
   /// Set only for a lane on a machine other than the primary one.
   var machineName: String? = nil
+  var machineIsOffline = false
 
   var body: some View {
     if let laneName, !laneName.isEmpty {
       ADEKitChip(
         symbol: machineName == nil ? "arrow.triangle.branch" : "desktopcomputer",
         text: laneName,
-        tint: ADEColor.textSecondary
+        tint: machineIsOffline ? ADEColor.textMuted : ADEColor.textSecondary
       )
       .accessibilityLabel(machineName.map { "Lane \(laneName) on \($0)" } ?? "Lane \(laneName)")
+      .accessibilityHint(machineIsOffline ? prMachineOfflineMessage(machineName ?? "This machine") : "")
     } else if let ghostLaneName, !ghostLaneName.isEmpty {
       ADEKitChip(symbol: nil, text: "was: \(ghostLaneName)", tint: ADEColor.textMuted)
         .accessibilityLabel("Built in lane \(ghostLaneName), now deleted")
@@ -223,9 +225,15 @@ struct PrRowCard: View {
     self.data = Data(pr: pr)
   }
 
-  init(item: GitHubPrListItem, linkedPr: PullRequestListItem? = nil, laneMachineName: String? = nil) {
+  init(
+    item: GitHubPrListItem,
+    linkedPr: PullRequestListItem? = nil,
+    laneMachineName: String? = nil,
+    laneMachineIsOffline: Bool = false
+  ) {
     var data = Data(item: item, linkedPr: linkedPr)
     data.laneMachineName = laneMachineName
+    data.laneMachineIsOffline = laneMachineIsOffline
     self.data = data
   }
 
@@ -247,6 +255,7 @@ struct PrRowCard: View {
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
     .accessibilityLabel(accessibilitySummary)
+    .accessibilityHint(data.laneMachineIsOffline ? prMachineOfflineMessage(data.laneMachineName ?? "This machine") : "")
     .adeInspectable(
       "PR.List.Row",
       metadata: [
@@ -280,7 +289,8 @@ struct PrRowCard: View {
         PrLaneChip(
           laneName: data.laneLabel,
           ghostLaneName: data.detached?.laneName,
-          machineName: data.laneMachineName
+          machineName: data.laneMachineName,
+          machineIsOffline: data.laneMachineIsOffline
         )
       } else if !data.isTerminal, let branch = data.headBranch, !branch.isEmpty {
         ADEKitChip(symbol: nil, text: branch, mono: true)
@@ -455,7 +465,12 @@ struct PrRowContextPreview: View {
             .foregroundStyle(checks.tint)
         }
         Spacer(minLength: 0)
-        PrLaneChip(laneName: data.laneLabel, ghostLaneName: data.detached?.laneName, machineName: data.laneMachineName)
+        PrLaneChip(
+          laneName: data.laneLabel,
+          ghostLaneName: data.detached?.laneName,
+          machineName: data.laneMachineName,
+          machineIsOffline: data.laneMachineIsOffline
+        )
       }
     }
     .padding(16)
@@ -519,6 +534,8 @@ extension PrRowCard {
     var needsBranchCleanup: Bool = false
     /// The lane's machine, only when it is not the primary machine.
     var laneMachineName: String? = nil
+    /// That machine is off: its chip is grey.
+    var laneMachineIsOffline = false
 
     /// `head → base` for an open PR, `→ base` once it merged or closed.
     var branchLine: String? {

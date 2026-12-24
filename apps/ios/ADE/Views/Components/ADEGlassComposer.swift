@@ -94,6 +94,9 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
           }
           trailing()
         }
+        // As wide as its place, whatever stands in it: a row wider than the
+        // screen pushed the whole chat out to both sides while the box was open.
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
         .transition(.opacity)
       }
     }

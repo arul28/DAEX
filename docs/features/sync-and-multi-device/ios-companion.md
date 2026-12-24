@@ -485,10 +485,31 @@ frame, with nothing sliding, blanking or reloading.
   chat's details (`ChatLogStore.saveOpenChat`), an agent with no login there
   (`WorkSignedOutAgents`), the project's icon and the transcript's first layout. Add to these when a first frame needs a new fact;
   a row that fills in or moves a second after launch is the sign of one missing.
+- **Files a first frame waits for** are read ahead, off the main thread: the
+  account's project list and scouts (`AccountService.preloadStoredOwnerAtLaunch`),
+  the Hub's cards (`LaunchRead`) and each roster (`RosterCacheStore`). Each is
+  keyed by its owner and dropped by a sign-out.
 - **The link.** A launch starts as `.resuming` when the open project's computer
-  was connected as the app left, so nothing says "offline" while it dials.
+  was connected as the app left, so nothing says "offline" while it dials. A
+  link that drops while in use reads the same for its first 20 s (a cloud
+  computer 6 s), as on desktop: `SyncLinkHold`, for the open project's computer
+  and every other one. A call made in that time waits up to 8 s for the link. A
+  computer that went to sleep, or was told to, is not held.
 - **What was open** (tab, chat, lane, PR, file, page) is in `AppRestorationStore`
   for 24 h and is cleared at sign-out.
+- **A tapped notification or link.** iOS names it about 30 ms after the first
+  frame and before the app turns active. `LaunchGate` shows the launch picture
+  for that long, so the first screen is the tapped chat and never what the last
+  run left. A tap calls `openLaunch(onTappedChat:)`; a link waits in
+  `LaunchGateState.whenShown`. `UIScene.ConnectionOptions` has no response for
+  a tap, and `applicationState` is `.background` while a scene connects.
+- **A chat opens as it is, from anywhere.** One chat has one thread, one saved
+  copy and one reading place, by computer and session id; the page that opens it
+  does not count (`ChatThreadKey`, `ChatLogKey.everyPlace`). A push about a chat
+  carries `content-available`, and `readPushedChat` reads the chat's newest
+  messages then, in the background too (never from a computer that rests). A chat
+  that isn't in the phone's list, new or old, is looked up on its computer before
+  a tap opens it (`findUnlistedChat`). A simulator never wakes an app for a push.
 - **Where a list was** is kept by `ListPlaceKeeper` (a `List`),
   `WorkListPlaceKeeper`, or `ScrollViewFinder` for a page that needs its exact
   offset. New data changes what rows say at once; rows only change places while
@@ -506,6 +527,51 @@ frame, with nothing sliding, blanking or reloading.
   tab picks its one-column or split body with `DuoLayoutSwitch`: the old stack
   needs one update in the new layout before it goes, or the next page's bar
   buttons stay dead.
+- **Tabs that are not shown** stay mounted. Work that starts and stops with the
+  shown tab reads `\.tabIsActive` in its own small modifier; passed into a
+  screen as a value it redraws two whole tabs on every switch. A hidden tab takes
+  a new `\.duoLayout` only after the fold is over (`duoLayoutOfTab`). What turns
+  with a phone held sideways reads `\.windowIsLandscape`: `DuoLayout.isLandscape`
+  is for wide windows only. Tabs nobody opened yet are built while the phone is
+  idle (`TabsAhead`), so a first tap shows a tab at once. SwiftUI counts that as
+  "appeared", so what a tab's first page starts must follow `\.tabIsActive`
+  (`activeTabTask`, `onActiveTabChange`). A tab that would open on a page (a
+  chat, a lane, a PR, a file) waits for its first visit: such a page clears
+  notifications and tells the computer it is open. iPhone only. A Duo keeps the
+  buttons of such tabs on its edge bar after a fold, and an iPad was not measured.
+- **What redraws a screen by accident.** Eight things did, on every tap:
+  - `@AppStorage`: SwiftUI can't watch a key with a dot in its name, so any
+    write of any setting redrew every view that had one. Use `@SavedSetting`
+    (`check-repo-invariants.mjs` checks this).
+  - `@Environment(\.dismiss)` gets a new value on each push and pop. A whole
+    screen takes `SteadyDismiss` and `.fills(dismiss)` instead.
+  - A data revision among a screen's inputs draws it before the read it starts
+    has anything new. Start reads with `activeTabTask(synced:)`.
+  - A list row that takes closures is never equal to the last one. Compare what
+    it shows and offers, as `WorkSteadySessionRow` does.
+  - `.equatable()` alone. SwiftUI gets a type's `==` ready in the background and
+    compares raw memory until then, so a view with a closure or a `StateObject`
+    is drawn again. A screen behind compared inputs, and a row, goes through
+    `SteadyViewHolder` or `SteadyRowsHolder` (`SteadyView.swift`).
+  - A `@Published` value of `SyncService` that no screen draws. Each publish asks
+    every mounted tab, so a tap must not cause one (`subscribedChatSessionIds`).
+  - An environment value with an empty optional or enum in it. The same memory
+    comparison sees what was there before, for the first seconds after a launch.
+    `DuoLayout`, which every screen reads, is one reference per layout.
+  - A `@State` that its owner reads and also passes on as a binding: everything
+    that gets the binding is drawn again, whether it reads it or not. The Work
+    list's owner follows `listIsOpen` and leaves `path` to small modifiers.
+- **Measuring.** Launched with `-adeScrollDiagnostics 1`, the app writes
+  `Documents/scroll-diagnostics.jsonl`. In the simulator `frame.work` is the main
+  thread's work in one frame, in millions of instructions (10 is about 1 ms), and
+  `work` is the same for each second: other load on the Mac hardly changes them, so
+  compare builds by these. `frame.busy` is the CPU time (from 8 ms). Turn
+  accessibility off in the simulator first (any tool that reads the screen's
+  elements turns it on, and SwiftUI then builds the VoiceOver tree too), and leave
+  out `swift_conformsToProtocol`, which only a simulator pays, on a first open.
+  Getting every type's `==` ready takes a simulator 10 to 50 s after a launch,
+  and taps cost up to twice as much until then:
+  `SIMCTL_CHILD_AG_ASYNC_LAYOUTS=0` has them ready first.
 
 ### Switching machines
 
@@ -616,7 +682,9 @@ the last 12 s; otherwise the phone probes liveness (ping, then 5–12 s by path)
 
 `ContentView.rootTabs`: Work, Lanes, PRs, Files, CTO; Settings is a sheet. The
 CTO tab badges from `cto.getAttention`, because the CTO chat is in no roster.
-A screen hides the tab bar with `.adeRootTabBarHidden()`.
+A screen hides the tab bar with `.adeRootTabBarHidden()`. iOS reads that only
+when the tab's own `.toolbar` changes, and shows the bar again when it gets new
+tabs or a tab gets new content.
 
 ### Hub and machines
 
@@ -644,10 +712,17 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
   `command_result` arrives (a fleet link refreshes that machine's roster; the
   focused link refreshes the affected tabs) or drops the waiter on socket
   teardown. A `bots.call` decides from its inner `method`.
-- **One list.** Lanes and Work list every machine's rows together; a dropped
-  machine's rows stay 20 s on Wi-Fi and 45 s on cellular/expensive links, and
-  automatic failover waits until fast reconnect retries exhaust. DAEX Cloud rows
-  always list and never wake. Older remote roster chats load on demand when
+- **One list.** Lanes, Work and the Hub list every machine's rows together. A
+  dropped machine's rows follow `MachineRowState`, desktop's steps: nothing for
+  20 s, dimmed and open until 40 s, dimmed and blocked until 180 s from the drop
+  (or while it installs an update), then not listed. The open project's own
+  machine stays listed up to 600 s, not dimmed, under one line that says so; when
+  it is off for good and no other machine has the project,
+  `FocusedProjectOfflineGate` covers its tabs. A Hub folder that only a machine
+  that is off has stays dimmed with Reconnect, and a tap connects before it opens.
+  PRs and the Files picker keep an off machine's items for a day, not to be
+  acted on. Activity, widgets and automatic failover keep the 20 s window (45 s on
+  cellular/expensive links). DAEX Cloud rows always list and never wake. Older remote roster chats load on demand when
   searching or filtering instead of downloading all historical chats on open.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
@@ -855,7 +930,7 @@ video is kept in `WorkProofMediaCache` (Caches, keyed by artifact id and `uri`,
 | **Work** | Chats, CLIs and shells of every connected machine. |
 | **Lanes** | Lane list and detail. |
 | **PRs** | `prs.getMobileSnapshot` list and detail. |
-| **Files** | Workspace picker, tree, editable files; one search for names and contents; cloud lanes read GitHub. |
+| **Files** | Workspace picker, tree, editable files; one search for names and contents; cloud lanes read GitHub. A computer that is off stays in the picker for a day, greyed and not to pick. |
 | **CTO** | The CTO thread. |
 | **Settings** | A sheet. |
 

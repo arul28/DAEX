@@ -287,7 +287,7 @@ struct ProviderCloudPlace: View {
 /// account or where the sign-in came from, and its state. Replaces the
 /// two-column card grid, which cut both the email and the source line.
 struct ProviderCloudProviderRow: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let tile: ProviderCloudTile
 
   var body: some View {
@@ -320,7 +320,7 @@ struct ProviderCloudProviderRow: View {
 /// One provider on ADE Cloud: its sign-in cards, "In use on ADE Cloud" or
 /// "Use on ADE Cloud", and each card's switch.
 struct ProviderCloudProviderPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   @ObservedObject var model: ProviderLoginsModel
   let provider: String
   @State private var confirming: (card: ProviderLoginsPhoneStatus.SignIn, number: Int)?
@@ -431,7 +431,7 @@ struct ProviderCloudProviderPage: View {
 /// the passes. A person who opens Claude should not look in a second place for
 /// the pass that runs Claude on a cloud computer.
 struct ProviderClaudePassesSection: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let status: ProviderLoginsPhoneStatus
 
   var body: some View {
@@ -539,7 +539,7 @@ struct ProviderMachineSignIns: View {
 /// One sign-in in the ADE account (`SignInAccountCard`): its name, where it
 /// came from, who renewed it, the place's mark or button, and its switch.
 struct ProviderSignInCardView: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   enum Badge: Equatable {
     case none
     case inUse(String)

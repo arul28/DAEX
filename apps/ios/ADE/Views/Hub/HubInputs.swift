@@ -23,6 +23,8 @@ struct HubInputs: Equatable {
     let activeProjectId: String?
     let focusedKey: String?
     let focusedListsWork: Bool
+    /// Its chats and lanes are on the cards (`MachineRowState`).
+    let focusedShowsWork: Bool
     let link: SyncPresentedLink
     let rosterIsLive: Bool
     let dialFailed: Bool
@@ -81,6 +83,9 @@ struct HubInputs: Equatable {
   let isUnreachable: Bool
   let hasProjects: Bool
   let status: HubAccountStatusInputs
+  let focusedRowState: MachineRowState
+  /// The other computers whose agents show dimmed.
+  let awayMachines: [String: WorkAwayMachine]
   let chatsAvailable: Bool
   let chatsAttentionCount: Int
   let activityPresented: Bool
@@ -153,6 +158,8 @@ struct HubInputs: Equatable {
       // The account list adds a GitHub project with no computer connected.
       canAddProject: showsLive || accountProjects.governsHub
     )
+    focusedRowState = sync.focusedRowState
+    awayMachines = hubAwayMachines(fleet.machines)
     // Scouts live on the account, so the entry shows with or without a machine
     // that has personal chats.
     chatsAvailable = sync.supportsPersonalChats || account.showsSignedIn
@@ -202,6 +209,7 @@ struct HubInputs: Equatable {
       activeProjectId: sync.activeProjectId,
       focusedKey: sync.focusedMachineKey,
       focusedListsWork: sync.focusedMachineListsWork,
+      focusedShowsWork: sync.focusedRowState != .off,
       link: sync.presentedLink,
       rosterIsLive: sync.rosterLiveOnConnection,
       dialFailed: !showsLive && (sync.lastError != nil || sync.connectionState == .error)
@@ -253,6 +261,7 @@ struct HubFleetMachineTaskToken: Equatable {
   let rosterAnswered: Bool
   let usesSavedProjects: Bool
   let listsWork: Bool
+  let rowState: MachineRowState
   let isWanted: Bool
   let isParked: Bool
   let isCloud: Bool
@@ -275,6 +284,7 @@ struct HubFleetMachineTaskToken: Equatable {
         rosterAnswered: machine.rosterAnswered,
         usesSavedProjects: machine.usesSavedProjects,
         listsWork: machine.listsWork,
+        rowState: machine.rowState,
         isWanted: machine.isWanted,
         isParked: machine.isParked,
         isCloud: machine.isCloud,

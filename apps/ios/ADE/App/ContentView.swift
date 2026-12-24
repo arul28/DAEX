@@ -117,7 +117,7 @@ private struct RootSyncInputs: Equatable {
 }
 
 /// The app root: a thin shell that turns what the stores publish into
-/// `RootSyncInputs`; the root behind it is `.equatable()` on them (the Work
+/// `RootSyncInputs`; the root behind it is a `SteadyView` on them (the Work
 /// tab's pattern). Built in the publish's own update, never a turn later, so a
 /// deep link's Hub close and tab change still land in one frame.
 struct ContentView: View {
@@ -127,11 +127,11 @@ struct ContentView: View {
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var bots = BotsStore.shared
+  @State private var steady = SteadyViewHolder<RootContentView>()
 
   var body: some View {
     let syncService = syncPublishes.service
-    RootContentView(syncService: syncService, inputs: RootSyncInputs(syncService))
-      .equatable()
+    steady(RootContentView(syncService: syncService, inputs: RootSyncInputs(syncService)))
   }
 }
 
@@ -217,7 +217,8 @@ private struct RootLayers<Hub: View, Tabs: View>: View {
           .accessibilityHidden(hubShown)
       }
       if hubShown {
-        hub()
+        // No transition: SwiftUI drew all of the Hub again to animate it away.
+        hub().transition(.identity)
       }
     }
     .onChange(of: hubShown) { _, shown in
@@ -390,9 +391,8 @@ private struct RootContentView: View, Equatable {
   )
   /// The result of the invite held at sign-in, shown over whatever screen the person landed on.
   @State private var inviteToast: ADEToastMessage?
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.scenePhase) private var scenePhase
 
   private var colorSchemeChoice: ADEColorSchemeChoice {
     ADEColorSchemeChoice(rawValue: colorSchemeRaw) ?? .system
@@ -405,8 +405,8 @@ private struct RootContentView: View, Equatable {
     rootWithChrome
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
       // and tried again each time the app comes back to the front while one is still held (no answer before).
-      .task(id: "\(inputs.accountPhase == .signedIn):\(scenePhase == .active)") {
-        guard inputs.accountPhase == .signedIn, scenePhase == .active else { return }
+      .activeSceneTask(id: inputs.accountPhase == .signedIn) {
+        guard inputs.accountPhase == .signedIn else { return }
         await syncService.redeemPendingInviteAfterSignIn()
         await syncService.announcePromoCode()
       }
@@ -660,8 +660,15 @@ private struct RootContentView: View, Equatable {
       filesTab
       ctoTab
     }
+    // Again when the PRs tab comes or goes: iOS makes the tabs anew.
+    .modifier(TabsBuiltAhead(tabs: RootTab.allCases.filter { $0 != .prs || showsPullRequests }) { tab in
+      opensOnPage(tab)
+    })
     .onChange(of: showsPullRequests, initial: true) { _, visible in
       if !visible && selectedTab == .prs { selectedTab = .work }
+    }
+    .overlay {
+      FocusedProjectOfflineGate()
     }
     .overlay {
       if syncService.shouldShowProjectHostRecovery {
@@ -676,6 +683,17 @@ private struct RootContentView: View, Equatable {
     }
   }
 
+  /// The tab was left on a page over its list, and would open on that.
+  private func opensOnPage(_ tab: RootTab) -> Bool {
+    switch tab {
+    case .work: WorkLaunchChat.isWaiting(syncService)
+    case .lanes: LanesRootModel.opensOnPage(syncService)
+    case .prs: PrsListModel.opensOnPage(syncService)
+    case .files: FilesBrowserModel.opensOnPage(syncService)
+    case .cto: ScoutsPlace.tabOpensOnPage
+    }
+  }
+
   // The root tabs are declared with `Tab`, the API Apple's adaptable sidebar
   // needs: `.tabItem` inside a `.sidebarAdaptable` tab view silently drops the
   // sidebar. The compact bar these draw is the same bar as before — same order,
@@ -683,6 +701,8 @@ private struct RootContentView: View, Equatable {
   private var workTab: some TabContent<RootTab> {
     Tab(value: RootTab.work) {
       WorkTabView(isActive: isActive(.work))
+        .duoLayoutOfTab(isActive: isActive(.work), turn: 0)
+        .environment(\.tabIsActive, isActive(.work))
         .modifier(rootTabChrome(.work))
     } label: {
       Label("Work", systemImage: "terminal")
@@ -695,6 +715,8 @@ private struct RootContentView: View, Equatable {
   private var lanesTab: some TabContent<RootTab> {
     Tab(value: RootTab.lanes) {
       LanesTabShell(isActive: isActive(.lanes))
+        .duoLayoutOfTab(isActive: isActive(.lanes), turn: 1)
+        .environment(\.tabIsActive, isActive(.lanes))
         .modifier(rootTabChrome(.lanes))
     } label: {
       Label("Lanes", systemImage: "square.stack.3d.up")
@@ -704,6 +726,8 @@ private struct RootContentView: View, Equatable {
   private var prsTab: some TabContent<RootTab> {
     Tab(value: RootTab.prs) {
       PRsTabShell(isActive: isActive(.prs))
+        .duoLayoutOfTab(isActive: isActive(.prs), turn: 2)
+        .environment(\.tabIsActive, isActive(.prs))
         .modifier(rootTabChrome(.prs))
     } label: {
       Label("PRs", systemImage: "arrow.triangle.pull")
@@ -713,6 +737,8 @@ private struct RootContentView: View, Equatable {
   private var filesTab: some TabContent<RootTab> {
     Tab(value: RootTab.files) {
       FilesTabView(isActive: isActive(.files))
+        .duoLayoutOfTab(isActive: isActive(.files), turn: 3)
+        .environment(\.tabIsActive, isActive(.files))
         .modifier(rootTabChrome(.files))
     } label: {
       Label("Files", systemImage: "doc.text")
@@ -723,7 +749,9 @@ private struct RootContentView: View, Equatable {
   private var ctoTab: some TabContent<RootTab> {
     let badgeCount = inputs.scoutsBadge
     return Tab(value: RootTab.cto) {
-      ScoutsRoot(isActive: isActive(.cto), onClose: { syncService.showProjectHub() })
+      ScoutsRoot(isActive: isActive(.cto))
+        .duoLayoutOfTab(isActive: isActive(.cto), turn: 4)
+        .environment(\.tabIsActive, isActive(.cto))
         .modifier(rootTabChrome(.cto))
     } label: {
       Label { Text(Brand.botsTabLabel) } icon: { Image(uiImage: BotsIconArt.cluster(size: 16)) }
@@ -743,7 +771,8 @@ private struct RootContentView: View, Equatable {
     RootTabChromeModifier(
       hostIsStarting: inputs.projectHostContentMayBeStale,
       staleContentNoun: tab.syncDomain?.contentNoun,
-      onRetryHost: { [syncService] in Task { await syncService.retryProjectHost() } }
+      showsPullRequests: inputs.showsPullRequests,
+      syncService: syncService
     )
   }
 }
@@ -1047,7 +1076,10 @@ private struct DuoAppNavigationSync: ViewModifier {
 private struct RootTabChromeModifier: ViewModifier {
   let hostIsStarting: Bool
   let staleContentNoun: String?
-  let onRetryHost: () -> Void
+  /// iOS makes the tabs anew when it changes, and shows the bar with them.
+  let showsPullRequests: Bool
+  /// Not a closure: a new one on each switch ran this for every tab.
+  let syncService: SyncService
 
   @Environment(\.duoLayout) private var duo
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1061,12 +1093,17 @@ private struct RootTabChromeModifier: ViewModifier {
         if detailHidesTabBar != hidden { detailHidesTabBar = hidden }
       }
       .toolbar(duo.isWide || detailHidesTabBar ? .hidden : .automatic, for: .tabBar)
-      .background(RootTabBarHiddenAtOnce(isHidden: duo.isWide || detailHidesTabBar).accessibilityHidden(true))
+      .background(
+        RootTabBarHiddenAtOnce(isHidden: duo.isWide || detailHidesTabBar, tabs: showsPullRequests)
+          .accessibilityHidden(true)
+      )
       .toolbar(duo.isWide ? .automatic : .hidden, for: .bottomBar)
       .overlay(alignment: pillSitsAtTop ? .top : .bottom) {
         ZStack {
           if hostIsStarting {
-            ProjectHostStartingPill(staleContentNoun: staleContentNoun, onRetry: onRetryHost)
+            ProjectHostStartingPill(staleContentNoun: staleContentNoun, onRetry: {
+              Task { await syncService.retryProjectHost() }
+            })
               .transition(.opacity)
           }
         }
@@ -1082,23 +1119,39 @@ private struct RootTabChromeModifier: ViewModifier {
 /// from the launch screen: the bar shows, and the prompt box sits above it and
 /// then drops. This hides the bar before the first layout; the toolbar
 /// visibility on the same tab says the same from the next update on.
+///
+/// It hides it again after `tabs` changed: iOS shows the bar with the new tabs
+/// and does not ask the open one again.
 private struct RootTabBarHiddenAtOnce: UIViewRepresentable {
   let isHidden: Bool
+  let tabs: Bool
 
   func makeUIView(context: Context) -> Probe {
     let probe = Probe()
     probe.isUserInteractionEnabled = false
     probe.hidesBar = isHidden
+    probe.tabs = tabs
     return probe
   }
 
-  func updateUIView(_ probe: Probe, context: Context) { probe.hidesBar = isHidden }
+  func updateUIView(_ probe: Probe, context: Context) {
+    probe.hidesBar = isHidden
+    guard probe.tabs != tabs else { return }
+    probe.tabs = tabs
+    // After this update: iOS sets the new tabs at its end.
+    DispatchQueue.main.async { probe.hideBarNow() }
+  }
 
   final class Probe: UIView {
     var hidesBar = false
+    var tabs = false
 
     override func didMoveToWindow() {
       super.didMoveToWindow()
+      hideBarNow()
+    }
+
+    func hideBarNow() {
       guard window != nil, hidesBar else { return }
       var responder: UIResponder? = self
       while let current = responder, !(current is UIViewController) { responder = current.next }
@@ -1181,7 +1234,14 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       // A scoped or roster-resolved session may belong to any project. Keep
       // the machine-wide Hub mounted so it can activate and hydrate the target.
       if syncService.navigationDestination(request) == .hub {
-        adeWithoutAnimation { syncService.showProjectHub() }
+        adeWithoutAnimation {
+          if request.origin == .external, syncService.connectionState == .connected,
+             !syncService.listsChat(of: request) {
+            syncService.landOnHub(notice: syncService.unresolvedNavigationNotice(for: request))
+          } else {
+            syncService.showProjectHub()
+          }
+        }
         return
       }
       // One transaction, no motion: the root leaves the Hub and the Work tab
@@ -1193,6 +1253,38 @@ private struct WorkSessionNavigationModifier: ViewModifier {
           selectedTab = .work
         }
       }
+    }
+  }
+}
+
+// MARK: - Work that waits for the app to be in front
+
+extension View {
+  /// `.task(id:)` for work that runs only while the app is active: it starts
+  /// again on each return and is cancelled when the app leaves.
+  func activeSceneTask<Key: Equatable>(
+    id key: Key, _ action: @escaping @MainActor () async -> Void
+  ) -> some View {
+    modifier(ActiveSceneTask(key: key, action: action))
+  }
+}
+
+/// Reads the scene phase itself: read in the body of the root or the Hub, each
+/// step of it drew that whole screen again.
+private struct ActiveSceneTask<Key: Equatable>: ViewModifier {
+  let key: Key
+  let action: @MainActor () async -> Void
+  @Environment(\.scenePhase) private var scenePhase
+
+  private struct TaskID: Equatable {
+    let key: Key
+    let isActive: Bool
+  }
+
+  func body(content: Content) -> some View {
+    let isActive = scenePhase == .active
+    content.task(id: TaskID(key: key, isActive: isActive)) {
+      if isActive { await action() }
     }
   }
 }

@@ -271,7 +271,7 @@ struct WorkDestinationRemoteRosterMeta: Equatable {
 ///
 /// `WorkSessionDestinationView` observes `SyncMenuSafePublisher.shared`, builds
 /// this lightweight snapshot, and passes it into `WorkSessionDestinationContent`
-/// gated by `.equatable()`. Background publishes from other machines, other
+/// gated by `SteadyView`. Background publishes from other machines, other
 /// projects, or other streaming chats leave every field equal and stop before
 /// `WorkSessionDestinationContent.body` or `WorkChatSessionView.body` runs.
 struct WorkSessionDestinationSyncInputs: Equatable {
@@ -467,7 +467,8 @@ struct WorkSessionDestinationSyncInputs: Equatable {
     }
     if syncService.supportsChatRemoteAction("chat.clearGoal", sessionId: sessionId) { caps |= 1 << 12 }
     if syncService.supportsChatRemoteAction("chat.moveSteer", sessionId: sessionId) { caps |= 1 << 13 }
-    if syncService.supportsSubscribedChatHistory(sessionId: sessionId) { caps |= 1 << 14 }
+    // Only these ask it before they offer older messages.
+    if isCrossProject, syncService.supportsSubscribedChatHistory(sessionId: sessionId) { caps |= 1 << 14 }
     if syncService.supportsChatRemoteAction("chat.recoverTurn", sessionId: sessionId)
       || syncService.supportsChatRemoteAction("chat.recoverCodexTurn", sessionId: sessionId) {
       caps |= 1 << 15
@@ -653,6 +654,10 @@ struct WorkSessionDestinationOpening {
   /// The chat's proof as this phone last listed it.
   var artifacts: [ComputerUseArtifactSummary] = []
 
+  /// What the open project's computer last said about new pull requests.
+  var prCreateCapabilities: PrCreateCapabilities?
+
+  static let prCreateScreen = "chat-pr-create"
   static func artifactsScreen(sessionId: String) -> String { "chat-proof:\(sessionId)" }
 
   /// Kept by the view for its life. Not observed: it is filled while the body
@@ -689,6 +694,9 @@ struct WorkSessionDestinationOpening {
       Self.artifactsScreen(sessionId: sessionId),
       scope: syncService.screenScope
     ) ?? []
+    if inputs.showsHostLive {
+      prCreateCapabilities = ScreenMemory.shared.value(Self.prCreateScreen, scope: syncService.screenScope)
+    }
     guard let session, WorkChatLanePrPolicy(showsLaneActions: showsLaneActions).resolvesLanePr else { return }
     let laneId = workChatHeaderLaneId(
       session: session,
@@ -729,6 +737,8 @@ func workChatHeaderLaneId(
 private final class WorkDestinationRefreshTimestamps {
   var lastSessionRowRefreshAt = Date.distantPast
   var lastArtifactRefreshAt = Date.distantPast
+  /// The chat's proof is being read (`artifactRefreshInFlight` is what shows it).
+  var isReadingArtifacts = false
   /// See `WorkSessionDestinationContent.firstLinkAttemptRuns`.
   var linkAttemptEnded = false
   /// The chat's computer has answered for its details since this page opened.
@@ -740,7 +750,7 @@ private final class WorkDestinationRefreshTimestamps {
 /// Subscribes to `SyncMenuSafePublisher.shared`, the account's cloud store and
 /// the mute list, distills ONLY the narrow state slices relevant to
 /// `sessionId`/`laneId` into `WorkSessionDestinationSyncInputs`, and hands them
-/// to `WorkSessionDestinationContent(...).equatable()`. Unrelated background
+/// to a steady `WorkSessionDestinationContent`. Unrelated background
 /// publishes from other machines, projects, or streaming sessions short-circuit
 /// at `WorkSessionDestinationContent.==` without re-evaluating the chat
 /// hierarchy.
@@ -778,6 +788,7 @@ struct WorkSessionDestinationView: View {
   /// Mirrors cloud computer handoff (`followMovedCloudChat`) so the shell builds
   /// `WorkSessionDestinationSyncInputs` against the chat's current computer.
   @State private var followedCloudChat: WorkChatCrossProjectContext?
+  @State private var steady = SteadyViewHolder<WorkSessionDestinationContent>()
   /// Mirrors the loaded session's `laneId` when `initialSession` starts nil.
   @State private var observedLaneId: String
   /// Synchronously attached warm thread model seeded once on destination init.
@@ -897,7 +908,7 @@ struct WorkSessionDestinationView: View {
       sideChatParentSessionId: sideChatParentSessionId,
       observedLaneId: observedLaneId
     )
-    WorkSessionDestinationContent(
+    steady(WorkSessionDestinationContent(
       syncService: syncService,
       syncInputs: syncInputs,
       opening: opening.value {
@@ -943,8 +954,7 @@ struct WorkSessionDestinationView: View {
       duoShowsSidebar: duoShowsSidebar,
       onDuoToggleSidebar: onDuoToggleSidebar,
       onDuoBack: onDuoBack
-    )
-    .equatable()
+    ))
   }
 
   /// A fixture chat's stand-in stream; nil outside a fixture (and always in
@@ -1009,14 +1019,14 @@ struct WorkBoxedState<Value>: DynamicProperty {
 
 struct WorkSessionDestinationContent: View {
   /// Non-observed reference: `WorkSessionDestinationView` owns the subscription
-  /// and gates re-evaluation through `syncInputs` + `.equatable()`.
+  /// and gates re-evaluation through `syncInputs` + `SteadyView`.
   let syncService: SyncService
   /// Boxed, like the two `initial…` rows below: together they are 8 KB of every
   /// copy of this view.
   @WorkHeapBoxed var syncInputs: WorkSessionDestinationSyncInputs
   /// Not observed here: what the chat draws of it is in `syncInputs.account`.
   private var accountCloud: AccountCloudStore { .shared }
-  @Environment(\.dismiss) var dismiss
+  @State var dismiss = SteadyDismiss()
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duoLayout
   @Environment(\.duoWorkFamily) private var duoWorkFamily
@@ -1215,6 +1225,7 @@ struct WorkSessionDestinationContent: View {
     _threadKey = State(initialValue: initialThreadKey)
     _threadModel = State(initialValue: initialThreadModel)
     _artifacts = State(initialValue: initialArtifacts.isEmpty ? opening.artifacts : initialArtifacts)
+    _prCreateCapabilities = State(initialValue: opening.prCreateCapabilities)
   }
 
   /// Whether this view is a cross-project "quick look" (see `crossProjectContext`).
@@ -1342,7 +1353,7 @@ struct WorkSessionDestinationContent: View {
   /// change on an existing artifact ID (including citations loaded via DB
   /// fallback) always invalidates stale cached content.
   @State var artifactContentURIs: [String: String] = [:]
-  @State var artifactContentRenderSignature = 0
+  @State var artifactContentRenderSignature = workLoadedArtifactContentRenderSignature([:])
   /// Active artifact load tasks keyed by artifact id, so a tile that reappears
   /// while a previous cancelled load is still unwinding awaits its teardown
   /// and retries cleanly instead of staying stuck on a spinner.
@@ -1356,6 +1367,8 @@ struct WorkSessionDestinationContent: View {
   @State var localReplicaCitedProofIds: Set<String> = []
   /// Cited ids already asked about, so a row that reappears does not ask again.
   @State var askedMissingProofIds: Set<String> = []
+  /// Shown for a read that takes a while. A quick one stays unseen: it runs on
+  /// every open, and drew the whole chat twice.
   @State var artifactRefreshInFlight = false
   @State var artifactRefreshError: String?
   @State var fullscreenImage: WorkFullscreenImage?
@@ -1468,7 +1481,8 @@ struct WorkSessionDestinationContent: View {
 
   @MainActor
   func refreshArtifactContentRenderSignature() {
-    artifactContentRenderSignature = workLoadedArtifactContentRenderSignature(artifactContent)
+    let signature = workLoadedArtifactContentRenderSignature(artifactContent)
+    if artifactContentRenderSignature != signature { artifactContentRenderSignature = signature }
   }
 
   @MainActor
@@ -3302,6 +3316,7 @@ struct WorkSessionDestinationContent: View {
         chatColumnBody
       }
     }
+    .fills(dismiss)
     .task(id: duoPanePreviewKey) { openDuoPreviewTabIfNeeded() }
     // The shell folds its sidebar away while the tools column is up, and only
     // while this chat is the one on screen. The destination's own lifetime is
@@ -4845,7 +4860,7 @@ struct WorkSessionDestinationContent: View {
         openThreadSubscriptionIfNeeded()
       }
       if !isRemoteOnlyChat, let fetchedSession = try await syncService.fetchSession(id: sessionId) {
-        session = fetchedSession
+        if session != fetchedSession { session = fetchedSession }
       } else if !isRemoteOnlyChat, session == nil, initialSession == nil, isLive, hostReachable {
         // A chat opened straight from the hub — e.g. just created into a
         // project activated in place — may not have its local session row yet
@@ -4859,7 +4874,7 @@ struct WorkSessionDestinationContent: View {
       }
       lastSessionRowRefreshAt = Date()
       openThreadSubscriptionIfNeeded()
-      errorMessage = nil
+      if errorMessage != nil { errorMessage = nil }
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -5129,7 +5144,7 @@ struct WorkSessionDestinationContent: View {
       await refreshArtifacts(force: true)
     }
     await refreshChatSummaryFromHost()
-    if !isRemoteOnlyChat, let refreshedSession = try? await syncService.fetchSession(id: sessionId) {
+    if !isRemoteOnlyChat, let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != session {
       session = refreshedSession
     }
   }
@@ -5225,11 +5240,19 @@ struct WorkSessionDestinationContent: View {
     // A remote list is a round trip to the chat's host, not a replica read.
     let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsRemotely ? 4.0 : 0.8
     guard force || now.timeIntervalSince(lastArtifactRefreshAt) >= minimumRefreshInterval else { return }
-    guard !artifactRefreshInFlight else { return }
+    guard !refreshTimestamps.isReadingArtifacts else { return }
 
-    artifactRefreshInFlight = true
+    refreshTimestamps.isReadingArtifacts = true
     lastArtifactRefreshAt = now
-    defer { artifactRefreshInFlight = false }
+    let showsRead = Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(250))
+      if !Task.isCancelled { artifactRefreshInFlight = true }
+    }
+    defer {
+      showsRead.cancel()
+      refreshTimestamps.isReadingArtifacts = false
+      if artifactRefreshInFlight { artifactRefreshInFlight = false }
+    }
 
     do {
       let previousURIs = Dictionary(uniqueKeysWithValues: artifacts.map { ($0.id, $0.uri) })
@@ -5255,8 +5278,12 @@ struct WorkSessionDestinationContent: View {
       for (artifactId, content) in artifactContent where !validArtifactIds.contains(artifactId) {
         workRemoveLoadedArtifactTempFile(content)
       }
-      artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
-      artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
+      if artifactContent.keys.contains(where: { !validArtifactIds.contains($0) }) {
+        artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
+      }
+      if artifactContentURIs.keys.contains(where: { !validArtifactIds.contains($0) }) {
+        artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
+      }
       refreshArtifactContentRenderSignature()
       for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
         entry.task.cancel()
@@ -5276,7 +5303,7 @@ struct WorkSessionDestinationContent: View {
       if artifacts != refreshed {
         setArtifacts(refreshed)
       }
-      artifactRefreshError = nil
+      if artifactRefreshError != nil { artifactRefreshError = nil }
     } catch {
       artifactRefreshError = error.localizedDescription
     }
@@ -5736,7 +5763,7 @@ struct WorkSessionDestinationContent: View {
       if now.timeIntervalSince(lastSessionRowRefreshAt) >= sessionRefreshInterval {
         lastSessionRowRefreshAt = now
         await refreshChatSummaryFromHost()
-        if let refreshedSession = try? await syncService.fetchSession(id: sessionId) {
+        if let refreshedSession = try? await syncService.fetchSession(id: sessionId), refreshedSession != self.session {
           self.session = refreshedSession
         }
       }
@@ -6713,7 +6740,7 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
             size: 6,
             pulsing: isReconnecting
           )
-          Text(isReconnecting ? "Reconnecting…" : "Offline")
+          Text(isReconnecting ? "Reconnecting…" : "Not connected")
             .font(.caption2.weight(.medium))
             .foregroundStyle(isReconnecting ? ADEColor.warningText : ADEColor.textSecondary)
             .lineLimit(1)

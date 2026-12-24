@@ -118,7 +118,7 @@ final class PrsListModel: ObservableObject {
     hasRead = false
     place = shown?.place ?? ListPlace()
     place.keep(as: .prsList, scope: scope)
-    route = shown?.route ?? AppRestorationStore.shared.route(.prs, scope: scope) ?? PrsTabRoute()
+    route = Self.keptRoute(scope: scope, shown: shown)
     externalHistoryLoaded = shown?.externalHistoryLoaded ?? false
     historyPageLimit = shown?.historyPageLimit ?? Self.firstHistoryPageLimit
     isLoadingExternalHistory = false
@@ -131,6 +131,17 @@ final class PrsListModel: ObservableObject {
     lanes = saved?.1 ?? []
     hasRead = saved != nil
     remember()
+  }
+
+  private static func keptRoute(scope: String, shown: Shown?) -> PrsTabRoute {
+    shown?.route ?? AppRestorationStore.shared.route(.prs, scope: scope) ?? PrsTabRoute()
+  }
+
+  /// The tab opens on a PR, not on its list.
+  static func opensOnPage(_ sync: SyncService) -> Bool {
+    let scope = sync.screenScope
+    let route = keptRoute(scope: scope, shown: ScreenMemory.shared.value(memoryKey, scope: scope))
+    return route.prId != nil || route.directNumber != nil
   }
 
   /// Fresh rows from the phone's database.

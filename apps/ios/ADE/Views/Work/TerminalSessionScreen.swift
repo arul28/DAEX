@@ -8,7 +8,7 @@ import UIKit
 struct TerminalSessionScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
 
   let session: TerminalSessionSummary
   /// The lane's shown name (`workSessionLaneDisplayName`): "Main checkout",
@@ -43,7 +43,7 @@ struct TerminalSessionScreen: View {
   @State private var statusDotFlash = false
   /// The message bar for an agent CLI: write a whole message and send it,
   /// instead of typing key by key. One choice for every CLI; off by default.
-  @AppStorage("ade.work.cliMessageBar") private var messageBarOn = false
+  @SavedSetting("ade.work.cliMessageBar") private var messageBarOn = false
   /// The bar's draft. Held here so the text outlives the bar (the toggle, a
   /// resume), but only the bar observes it: a key press re-renders the bar,
   /// never this screen. Deliberately `@State`, not `@StateObject`: a state
@@ -67,6 +67,7 @@ struct TerminalSessionScreen: View {
 
   var body: some View {
     lifecycleDecorated
+      .fills(dismiss)
       .adeAnalyticsScreen(.terminal)
       .onReceive(keyboardShowPublisher) { _ in handleKeyboardWillShow() }
       .onReceive(keyboardHidePublisher) { _ in keyboardVisible = false }
@@ -554,7 +555,7 @@ struct TerminalSessionScreen: View {
         // is showing, or an earlier queued message going first.
         return .sent("Queued. It's typed when \(runtimeLabel) is free.")
       case .queuedOffline:
-        return .sent("You're offline. It's sent when the computer reconnects.")
+        return .sent("\(syncService.focusedMachineDisplayName) is offline. What you send goes out when it reconnects.")
       case .ended:
         return .kept("This CLI has ended. Resume it to continue.")
       }

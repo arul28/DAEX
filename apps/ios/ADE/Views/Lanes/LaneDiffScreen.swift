@@ -151,6 +151,7 @@ final class LaneDiffModel {
 /// the one thing the page draws from them.
 struct LaneDiffScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @State private var steady = SteadyViewHolder<LaneDiffContent>()
 
   let request: LaneDiffRequest
   /// Over the git list of a lane shown beside other columns or in a sheet,
@@ -158,19 +159,16 @@ struct LaneDiffScreen: View {
   var inline = false
   /// A page of the phone's Lanes stack: the system's Back closes it.
   var pushed = false
-  /// False while the page is kept off screen, where it reads nothing.
-  var isActive = true
   /// A diff already in hand (fixture screens); skips the read.
   var initialDiff: FileDiff? = nil
   var onClose: (() -> Void)? = nil
 
   var body: some View {
     let sync = syncPublishes.service
-    LaneDiffContent(
+    steady(LaneDiffContent(
       request: request,
       inline: inline,
       pushed: pushed,
-      isActive: isActive,
       initialDiff: initialDiff,
       onClose: onClose,
       sync: sync,
@@ -183,8 +181,23 @@ struct LaneDiffScreen: View {
           focusedMachineKey: sync.focusedMachineKey,
           isFleetMachineLive: { sync.machineFleet?.isLive($0) == true }
         )
-    )
-    .equatable()
+    ))
+  }
+}
+
+/// Reads the file while its page is on screen. A return to the page or to the
+/// app reads again: agents write these files.
+private struct LaneDiffReads: ViewModifier {
+  let link: LaneComputerLink?
+  let model: LaneDiffModel
+  @Environment(\.tabIsActive) private var tabIsActive
+  @Environment(\.scenePhase) private var scenePhase
+
+  func body(content: Content) -> some View {
+    let readsFrom = tabIsActive && scenePhase != .background ? link : nil
+    content.task(id: readsFrom) {
+      if let readsFrom { await model.linkChanged(readsFrom) }
+    }
   }
 }
 
@@ -192,12 +205,10 @@ private struct LaneDiffContent: View, Equatable {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.duoLayout) private var duoLayout
   @Environment(\.verticalSizeClass) private var verticalSizeClass
-  @Environment(\.scenePhase) private var scenePhase
 
   let request: LaneDiffRequest
   let inline: Bool
   let pushed: Bool
-  let isActive: Bool
   let initialDiff: FileDiff?
   let onClose: (() -> Void)?
   let sync: SyncService
@@ -209,7 +220,6 @@ private struct LaneDiffContent: View, Equatable {
     request: LaneDiffRequest,
     inline: Bool,
     pushed: Bool,
-    isActive: Bool,
     initialDiff: FileDiff?,
     onClose: (() -> Void)?,
     sync: SyncService,
@@ -219,7 +229,6 @@ private struct LaneDiffContent: View, Equatable {
     self.request = request
     self.inline = inline
     self.pushed = pushed
-    self.isActive = isActive
     self.initialDiff = initialDiff
     self.onClose = onClose
     self.sync = sync
@@ -232,13 +241,7 @@ private struct LaneDiffContent: View, Equatable {
 
   nonisolated static func == (lhs: LaneDiffContent, rhs: LaneDiffContent) -> Bool {
     lhs.request == rhs.request && lhs.inline == rhs.inline && lhs.pushed == rhs.pushed
-      && lhs.isActive == rhs.isActive && lhs.link == rhs.link && lhs.canEdit == rhs.canEdit
-  }
-
-  /// The computer to read from, or nil while the page is not on screen. A
-  /// return to the page or to the app reads again: agents write these files.
-  private var readsFrom: LaneComputerLink? {
-    initialDiff == nil && isActive && scenePhase != .background ? link : nil
+      && lhs.link == rhs.link && lhs.canEdit == rhs.canEdit
   }
 
   /// The phone holds only the start of a very large file, so saving it would
@@ -276,9 +279,7 @@ private struct LaneDiffContent: View, Equatable {
         }
       }
     }
-    .task(id: readsFrom) {
-      if let readsFrom { await model.linkChanged(readsFrom) }
-    }
+    .modifier(LaneDiffReads(link: initialDiff == nil ? link : nil, model: model))
   }
 
   @ViewBuilder

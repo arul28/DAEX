@@ -64,7 +64,7 @@ struct FilesRemoteLane: Codable, Equatable {
 @MainActor
 final class FilesBrowserModel: ObservableObject {
   struct Shown: Equatable {
-    /// This machine's workspaces and lanes, and the other live machines', kept
+    /// This machine's workspaces and lanes, and the other machines', kept
     /// apart so a cached repaint never drops the other machines' rows.
     var localWorkspaces: [FilesWorkspace] = []
     var localLanes: [LaneSummary] = []
@@ -153,7 +153,7 @@ final class FilesBrowserModel: ObservableObject {
     let isFixture = selectedWorkspaceId != nil || !navigationPath.isEmpty
     self.sync = sync
     self.preferredLaneId = preferredLaneId
-    screen = isFixture ? nil : embeddedInPane ? "files-pane:\(preferredLaneId ?? "")" : "files-tab"
+    screen = isFixture ? nil : embeddedInPane ? "files-pane:\(preferredLaneId ?? "")" : Self.tabScreen
     isTab = !isFixture && !embeddedInPane
     scope = sync.screenScope
     folder = sync.openFolderKey
@@ -254,6 +254,16 @@ final class FilesBrowserModel: ObservableObject {
       tree.reveal(path, isDirectory: false, in: workspaceId)
     }
     shown = next
+  }
+
+  private static let tabScreen = "files-tab"
+
+  /// The tab opens on a file, not on its list.
+  static func opensOnPage(_ sync: SyncService) -> Bool {
+    let scope = sync.screenScope
+    if AppRestorationStore.shared.route(.files, scope: scope, as: FilesTabRoute.self)?.path != nil { return true }
+    let kept: Shown? = ScreenMemory.shared.value(tabScreen, scope: scope)
+    return kept?.navigationPath.isEmpty == false
   }
 
   private func isOpen(_ route: FilesTabRoute, in shown: Shown) -> Bool {

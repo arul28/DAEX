@@ -403,6 +403,7 @@ struct CloudLaneStateLinesContent: View {
         CloudComputerWakeBanner(
           machineName: isStartingReplacement ? "a new \(Brand.cloudName) computer" : "your \(Brand.cloudName) computer",
           titleOverride: isStartingReplacement ? "Starting a new \(Brand.cloudName) computer…" : nil,
+          subtitleOverride: context == .lane && !computer.updating ? "The lane opens when it is connected." : nil,
           updating: computer.updating,
           onCheckStatus: onCheckStatus
         )
@@ -415,6 +416,12 @@ struct CloudLaneStateLinesContent: View {
         CloudComputerWakeFailedBanner(
           message: message,
           action: onOpenCloudPage.map { .custom(title: "Open \(Brand.cloudName)", run: $0) } ?? .none
+        )
+      case .asleep? where showsRestingState && context == .lane:
+        line(
+          symbol: "moon.zzz",
+          title: "Your \(Brand.cloudName) computer is asleep.",
+          detail: "This is the lane as it was last saved."
         )
       case .asleep? where showsRestingState:
         line(

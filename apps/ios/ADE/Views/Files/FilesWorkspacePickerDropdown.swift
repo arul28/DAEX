@@ -6,7 +6,11 @@ struct FilesWorkspacePickerDropdown: View {
   let workspaces: [FilesWorkspace]
   let lanes: [LaneSummary]
   @Binding var selectedWorkspaceId: String
-  var isLive = true
+  /// The other computers that are off: listed, and not to pick.
+  var offlineMachineKeys: Set<String> = []
+  /// The DAEX Cloud lanes while none of their computers is awake. Asked only
+  /// while the sheet is open.
+  var cloudLanesAtRest: () -> [FilesRemoteLane] = { [] }
 
   @State private var menuPresented = false
   @State private var searchQuery = ""
@@ -15,7 +19,7 @@ struct FilesWorkspacePickerDropdown: View {
     workspaces.first(where: { $0.id == selectedWorkspaceId })
   }
 
-  private var filteredWorkspaces: [FilesWorkspace] {
+  private func matching(_ workspaces: [FilesWorkspace]) -> [FilesWorkspace] {
     let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !trimmed.isEmpty else { return workspaces }
     return workspaces.filter { workspace in
@@ -37,10 +41,14 @@ struct FilesWorkspacePickerDropdown: View {
     // A sheet, not a popover: a popover is squeezed into whatever space is
     // left and cut the list to a few tiny rows.
     .sheet(isPresented: $menuPresented) {
+      let atRest = cloudLanesAtRest()
+      let atRestIds = Set(atRest.map(\.lane.id))
       FilesWorkspacePickerSheet(
-        workspaces: filteredWorkspaces,
-        allWorkspacesEmpty: workspaces.isEmpty,
-        lanes: lanes,
+        workspaces: matching(workspaces.filter { !atRestIds.contains($0.id) }),
+        cloudAtRest: matching(atRest.map(\.workspace)),
+        allWorkspacesEmpty: workspaces.isEmpty && atRest.isEmpty,
+        lanes: lanes + atRest.map(\.lane),
+        offlineMachineKeys: offlineMachineKeys,
         selectedWorkspaceId: selectedWorkspaceId,
         searchQuery: $searchQuery,
         onSelect: { workspaceId in
@@ -67,9 +75,6 @@ struct FilesWorkspacePickerDropdown: View {
     // shows when it adds something.
     if let workspace, subtitle.caseInsensitiveCompare(workspace.name) == .orderedSame {
       subtitle = ""
-    }
-    if workspace != nil, !isLive {
-      subtitle = subtitle.isEmpty ? "Offline" : "\(subtitle) · Offline"
     }
     // Before the first workspace: the height it will have.
     if workspace == nil { subtitle = " " }
@@ -148,16 +153,28 @@ func filesWorkspaceLaneSummary(_ workspace: FilesWorkspace, lanes: [LaneSummary]
 /// machine (this machine first), rows at normal size.
 private struct FilesWorkspacePickerSheet: View {
   let workspaces: [FilesWorkspace]
+  var cloudAtRest: [FilesWorkspace] = []
   let allWorkspacesEmpty: Bool
   let lanes: [LaneSummary]
+  var offlineMachineKeys: Set<String> = []
   let selectedWorkspaceId: String
   @Binding var searchQuery: String
   let onSelect: (String) -> Void
 
+  private struct WorkspaceGroup: Identifiable {
+    let id: String
+    let title: String
+    let items: [FilesWorkspace]
+    /// Why its rows cannot be picked. Nil while they can.
+    var unavailable: String?
+    /// Said under the rows: a phone has no hover.
+    var note: String?
+  }
+
   /// Workspaces grouped by machine: this machine first, then each other
-  /// machine by name. Keyed by machine key, so two machines with one name stay
-  /// apart.
-  private var groups: [(id: String, title: String, items: [FilesWorkspace])] {
+  /// machine by name, then DAEX Cloud at rest. Keyed by machine key, so two
+  /// machines with one name stay apart.
+  private var groups: [WorkspaceGroup] {
     var local: [FilesWorkspace] = []
     var remote: [String: (name: String, items: [FilesWorkspace])] = [:]
     for workspace in workspaces {
@@ -167,12 +184,29 @@ private struct FilesWorkspacePickerSheet: View {
       }
       remote[key, default: (workspace.machineName ?? "Other machine", [])].items.append(workspace)
     }
-    var result: [(id: String, title: String, items: [FilesWorkspace])] = []
+    var result: [WorkspaceGroup] = []
     if !local.isEmpty {
-      result.append(("local", remote.isEmpty ? "Workspaces" : "This machine", local))
+      let isOnly = remote.isEmpty && cloudAtRest.isEmpty
+      result.append(WorkspaceGroup(id: "local", title: isOnly ? "Workspaces" : "This machine", items: local))
     }
     for (key, entry) in remote.sorted(by: { $0.value.name.localizedCaseInsensitiveCompare($1.value.name) == .orderedAscending }) {
-      result.append((key, entry.name, entry.items))
+      let isOff = offlineMachineKeys.contains(key)
+      result.append(WorkspaceGroup(
+        id: key,
+        title: isOff ? "\(entry.name) · offline" : entry.name,
+        items: entry.items,
+        unavailable: isOff ? "\(entry.name) is offline" : nil
+      ))
+    }
+    if !cloudAtRest.isEmpty {
+      let note = "\(ADECloudMachine.name) lanes are asleep. A message in a lane’s chat wakes it."
+      result.append(WorkspaceGroup(
+        id: ADECloudMachine.id,
+        title: "\(ADECloudMachine.name) · offline",
+        items: cloudAtRest,
+        unavailable: note,
+        note: note
+      ))
     }
     return result
   }
@@ -180,16 +214,22 @@ private struct FilesWorkspacePickerSheet: View {
   var body: some View {
     NavigationStack {
       List {
-        if workspaces.isEmpty {
+        if workspaces.isEmpty, cloudAtRest.isEmpty {
           Text(allWorkspacesEmpty ? "No workspaces available" : "No workspaces found")
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
             .adeFlatRow()
         }
-        ForEach(groups, id: \.id) { group in
+        ForEach(groups) { group in
           Section {
             ForEach(group.items) { workspace in
-              row(workspace)
+              row(workspace, unavailable: group.unavailable)
+            }
+            if let note = group.note {
+              Text(note)
+                .font(.footnote)
+                .foregroundStyle(ADEColor.textSecondary)
+                .adeFlatRow(separator: .hidden)
             }
           } header: {
             ADEFlatSectionHeader(group.title, detail: "\(group.items.count)")
@@ -203,7 +243,7 @@ private struct FilesWorkspacePickerSheet: View {
     }
   }
 
-  private func row(_ workspace: FilesWorkspace) -> some View {
+  private func row(_ workspace: FilesWorkspace, unavailable: String?) -> some View {
     let isSelected = workspace.id == selectedWorkspaceId
     // The section header names the machine.
     let subtitle = filesWorkspaceBranchLabel(workspace)
@@ -229,7 +269,7 @@ private struct FilesWorkspacePickerSheet: View {
         VStack(alignment: .leading, spacing: 2) {
           Text(workspace.name)
             .font(.body.weight(isSelected ? .semibold : .regular))
-            .foregroundStyle(ADEColor.textPrimary)
+            .foregroundStyle(unavailable == nil ? ADEColor.textPrimary : ADEColor.textSecondary)
             .lineLimit(1)
           if !subtitle.isEmpty {
             Text(subtitle)
@@ -249,6 +289,8 @@ private struct FilesWorkspacePickerSheet: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .disabled(unavailable != nil)
+    .accessibilityHint(unavailable ?? "")
     .adeFlatRow()
   }
 }

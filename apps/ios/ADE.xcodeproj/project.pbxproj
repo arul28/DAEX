@@ -218,6 +218,8 @@
 		26C8992F8D661707E9360503 /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51942BAC0965C7D0CCE6E8B8 /* Database.swift */; };
 		E20000000000000000000C10 /* ChatLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000C10 /* ChatLogStore.swift */; };
 		E2000000000000000000C9F1 /* ScrollDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000C9F1 /* ScrollDiagnostics.swift */; };
+		E5EBC31CA16945860FC24A7A /* SavedSetting.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5EBC31CA16945860FC24A7A /* SavedSetting.swift */; };
+		E5834EFFFBA03994F0317195 /* LastTouch.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5834EFFFBA03994F0317195 /* LastTouch.swift */; };
 		E5BA3485FE503C2B606A58BD /* SyncPresentedLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5BA3485FE503C2B606A58BD /* SyncPresentedLink.swift */; };
 		E599149B98089C0590468BFF /* RosterCacheStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D599149B98089C0590468BFF /* RosterCacheStore.swift */; };
 		E5215872F57C6570C8956277 /* ScreenMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5215872F57C6570C8956277 /* ScreenMemory.swift */; };
@@ -291,6 +293,8 @@
 		A1E700000000000000000002 /* ClientUpdateGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000001 /* ClientUpdateGate.swift */; };
 		A1D000000000000000000004 /* SettingsMachineUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D000000000000000000003 /* SettingsMachineUpdates.swift */; };
 		4DC17C7C8E82D387043B01FD /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73B17472FAC08845853BC6B4 /* ContentView.swift */; };
+		E5B7C494695F23F1CCBB6244 /* TabsAhead.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B7C494695F23F1CCBB6244 /* TabsAhead.swift */; };
+		E5E2E546E5D5D82BE0C8A6AE /* LaunchGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E2E546E5D5D82BE0C8A6AE /* LaunchGate.swift */; };
 		B2B52EED21B04E9700000002 /* RemoteProjectAddSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B52EED21B04E9700000001 /* RemoteProjectAddSheet.swift */; };
 		E2000000000000000000DE0D /* RemoteProjectAddSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE0D /* RemoteProjectAddSteps.swift */; };
 		56223CC3AF5A01B710CDC4CF /* WorkTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C6ECFA9D57E70E57A60E8AB /* WorkTabView.swift */; };
@@ -447,6 +451,7 @@
 		H10000000000000000000005 /* CtoAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = H10000000000000000000014 /* CtoAvatarView.swift */; };
 		B07A00000000000000000001 /* BotAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000002 /* BotAvatarView.swift */; };
 		B07A0000000000000000001B /* SyncService+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001C /* SyncService+Bots.swift */; };
+		E57FF1579C5F98EC869ED524 /* SyncService+PushedChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = D57FF1579C5F98EC869ED524 /* SyncService+PushedChat.swift */; };
 		E25F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */; };
 		B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E5 /* SyncService+BotTools.swift */; };
 		B07A00000000000000000019 /* BotsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001A /* BotsPreviews.swift */; };
@@ -653,6 +658,8 @@
 		E57E3A46D5CAFC6B9257FF5E /* ListPlace.swift in Sources */ = {isa = PBXBuildFile; fileRef = D57E3A46D5CAFC6B9257FF5E /* ListPlace.swift */; };
 		E539BC15A06AE5EF290A0964 /* StackOpensWithPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = D539BC15A06AE5EF290A0964 /* StackOpensWithPages.swift */; };
 		E55FF8C76B939A87541DF2F0 /* ListCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55FF8C76B939A87541DF2F0 /* ListCell.swift */; };
+		E56625D5888C8983B7E12C3B /* SteadyDismiss.swift in Sources */ = {isa = PBXBuildFile; fileRef = D56625D5888C8983B7E12C3B /* SteadyDismiss.swift */; };
+		E5C11657A1FEBF7DA01FC731 /* SteadyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C11657A1FEBF7DA01FC731 /* SteadyView.swift */; };
 		E5C8F95DEA221A9B46BE09A7 /* ADERefreshNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C8F95DEA221A9B46BE09A7 /* ADERefreshNotice.swift */; };
 		C10000000000000000000002 /* ADECodeRenderingCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10000000000000000000012 /* ADECodeRenderingCache.swift */; };
 		E1000000000000000000003E /* WorkContextCompactDivider.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000003E /* WorkContextCompactDivider.swift */; };
@@ -1196,6 +1203,7 @@
 		H10000000000000000000011 /* CtoSessionDestinationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CtoSessionDestinationView.swift; path = ADE/Views/Cto/CtoSessionDestinationView.swift; sourceTree = "<group>"; };
 		B07A00000000000000000002 /* BotAvatarView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAvatarView.swift; path = ADE/Views/Bots/BotAvatarView.swift; sourceTree = "<group>"; };
 		B07A0000000000000000001C /* SyncService+Bots.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Bots.swift"; path = "ADE/Services/SyncService+Bots.swift"; sourceTree = "<group>"; };
+		D57FF1579C5F98EC869ED524 /* SyncService+PushedChat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+PushedChat.swift"; path = "ADE/Services/SyncService+PushedChat.swift"; sourceTree = "<group>"; };
 		A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+LiveSurface.swift"; path = "ADE/Services/SyncService+LiveSurface.swift"; sourceTree = "<group>"; };
 		B07A5C0000000000000000E5 /* SyncService+BotTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+BotTools.swift"; path = "ADE/Services/SyncService+BotTools.swift"; sourceTree = "<group>"; };
 		B07A0000000000000000001A /* BotsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsPreviews.swift; path = ADE/Views/Bots/BotsPreviews.swift; sourceTree = "<group>"; };
@@ -1301,6 +1309,8 @@
 		51942BAC0965C7D0CCE6E8B8 /* Database.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = Database.swift; path = ADE/Services/Database.swift; sourceTree = "<group>"; };
 		D20000000000000000000C10 /* ChatLogStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatLogStore.swift; path = ADE/Services/ChatLogStore.swift; sourceTree = "<group>"; };
 		D2000000000000000000C9F1 /* ScrollDiagnostics.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ScrollDiagnostics.swift; path = ADE/Services/ScrollDiagnostics.swift; sourceTree = "<group>"; };
+		D5EBC31CA16945860FC24A7A /* SavedSetting.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SavedSetting.swift; path = ADE/Services/SavedSetting.swift; sourceTree = "<group>"; };
+		D5834EFFFBA03994F0317195 /* LastTouch.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LastTouch.swift; path = ADE/Services/LastTouch.swift; sourceTree = "<group>"; };
 		D5BA3485FE503C2B606A58BD /* SyncPresentedLink.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncPresentedLink.swift; path = ADE/Services/SyncPresentedLink.swift; sourceTree = "<group>"; };
 		D599149B98089C0590468BFF /* RosterCacheStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RosterCacheStore.swift; path = ADE/Services/RosterCacheStore.swift; sourceTree = "<group>"; };
 		D5215872F57C6570C8956277 /* ScreenMemory.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ScreenMemory.swift; path = ADE/Services/ScreenMemory.swift; sourceTree = "<group>"; };
@@ -1375,6 +1385,8 @@
 		A1E700000000000000000001 /* ClientUpdateGate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ClientUpdateGate.swift; path = ADE/Services/ClientUpdateGate.swift; sourceTree = "<group>"; };
 		A1D000000000000000000003 /* SettingsMachineUpdates.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineUpdates.swift; path = ADE/Views/Settings/SettingsMachineUpdates.swift; sourceTree = "<group>"; };
 		73B17472FAC08845853BC6B4 /* ContentView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ContentView.swift; path = ADE/App/ContentView.swift; sourceTree = "<group>"; };
+		D5B7C494695F23F1CCBB6244 /* TabsAhead.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TabsAhead.swift; path = ADE/App/TabsAhead.swift; sourceTree = "<group>"; };
+		D5E2E546E5D5D82BE0C8A6AE /* LaunchGate.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaunchGate.swift; path = ADE/App/LaunchGate.swift; sourceTree = "<group>"; };
 		B2B52EED21B04E9700000001 /* RemoteProjectAddSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RemoteProjectAddSheet.swift; path = ADE/App/RemoteProjectAddSheet.swift; sourceTree = "<group>"; };
 		D2000000000000000000DE0D /* RemoteProjectAddSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RemoteProjectAddSteps.swift; path = ADE/App/RemoteProjectAddSteps.swift; sourceTree = "<group>"; };
 		8943C47805A871A4E4A4BF68 /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = ADE/Assets.xcassets; sourceTree = "<group>"; };
@@ -1493,6 +1505,8 @@
 		D57E3A46D5CAFC6B9257FF5E /* ListPlace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ListPlace.swift; path = ADE/Views/Components/ListPlace.swift; sourceTree = "<group>"; };
 		D539BC15A06AE5EF290A0964 /* StackOpensWithPages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StackOpensWithPages.swift; path = ADE/Views/Components/StackOpensWithPages.swift; sourceTree = "<group>"; };
 		D55FF8C76B939A87541DF2F0 /* ListCell.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ListCell.swift; path = ADE/Views/Components/ListCell.swift; sourceTree = "<group>"; };
+		D56625D5888C8983B7E12C3B /* SteadyDismiss.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SteadyDismiss.swift; path = ADE/Views/Components/SteadyDismiss.swift; sourceTree = "<group>"; };
+		D5C11657A1FEBF7DA01FC731 /* SteadyView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SteadyView.swift; path = ADE/Views/Components/SteadyView.swift; sourceTree = "<group>"; };
 		D5C8F95DEA221A9B46BE09A7 /* ADERefreshNotice.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADERefreshNotice.swift; path = ADE/Views/Components/ADERefreshNotice.swift; sourceTree = "<group>"; };
 		C10000000000000000000012 /* ADECodeRenderingCache.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ADECodeRenderingCache.swift; path = ADE/Views/Components/ADECodeRenderingCache.swift; sourceTree = "<group>"; };
 		CCAB2414C359E971B780BF99 /* PreviewHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PreviewHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -1729,6 +1743,8 @@
 				D57E3A46D5CAFC6B9257FF5E /* ListPlace.swift */,
 				D539BC15A06AE5EF290A0964 /* StackOpensWithPages.swift */,
 				D55FF8C76B939A87541DF2F0 /* ListCell.swift */,
+				D56625D5888C8983B7E12C3B /* SteadyDismiss.swift */,
+				D5C11657A1FEBF7DA01FC731 /* SteadyView.swift */,
 				D5C8F95DEA221A9B46BE09A7 /* ADERefreshNotice.swift */,
 				50F12DAB52A9A64E2D3D4D03 /* DictationMicButton.swift */,
 				1C7F48CB9D3EBD80F1FDBD9F /* RecordingPill.swift */,
@@ -2309,6 +2325,8 @@
 				51942BAC0965C7D0CCE6E8B8 /* Database.swift */,
 				D20000000000000000000C10 /* ChatLogStore.swift */,
 				D2000000000000000000C9F1 /* ScrollDiagnostics.swift */,
+				D5EBC31CA16945860FC24A7A /* SavedSetting.swift */,
+				D5834EFFFBA03994F0317195 /* LastTouch.swift */,
 				D5BA3485FE503C2B606A58BD /* SyncPresentedLink.swift */,
 				D599149B98089C0590468BFF /* RosterCacheStore.swift */,
 				D5215872F57C6570C8956277 /* ScreenMemory.swift */,
@@ -2344,6 +2362,7 @@
 				D2000000000000000000AD03 /* SyncService+AndroidDevice.swift */,
 				D20000000000000000000F33 /* SyncService+CtoHome.swift */,
 				B07A0000000000000000001C /* SyncService+Bots.swift */,
+				D57FF1579C5F98EC869ED524 /* SyncService+PushedChat.swift */,
 				A75F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift */,
 				B07A5C0000000000000000E5 /* SyncService+BotTools.swift */,
 				B70000000000000000000001 /* SyncRecoveryPolicy.swift */,
@@ -2455,6 +2474,8 @@
 				BE00000000000000000000A1 /* WhatsNew.swift */,
 				BE00000000000000000000A2 /* InstallHistory.swift */,
 				73B17472FAC08845853BC6B4 /* ContentView.swift */,
+				D5B7C494695F23F1CCBB6244 /* TabsAhead.swift */,
+				D5E2E546E5D5D82BE0C8A6AE /* LaunchGate.swift */,
 				B2B52EED21B04E9700000001 /* RemoteProjectAddSheet.swift */,
 				D2000000000000000000DE0D /* RemoteProjectAddSteps.swift */,
 				AA5300000000000000000012 /* DeepLinkRouter.swift */,
@@ -3004,12 +3025,16 @@
 				E57E3A46D5CAFC6B9257FF5E /* ListPlace.swift in Sources */,
 				E539BC15A06AE5EF290A0964 /* StackOpensWithPages.swift in Sources */,
 				E55FF8C76B939A87541DF2F0 /* ListCell.swift in Sources */,
+				E56625D5888C8983B7E12C3B /* SteadyDismiss.swift in Sources */,
+				E5C11657A1FEBF7DA01FC731 /* SteadyView.swift in Sources */,
 				E5C8F95DEA221A9B46BE09A7 /* ADERefreshNotice.swift in Sources */,
 				F2A1C9D8456E7B3C1D2E4F90 /* FilesCodeSupport.swift in Sources */,
 				1558E44876BBE931C02D5640 /* ADEApp.swift in Sources */,
 				BE00000000000000000000B1 /* WhatsNew.swift in Sources */,
 				BE00000000000000000000B2 /* InstallHistory.swift in Sources */,
 				4DC17C7C8E82D387043B01FD /* ContentView.swift in Sources */,
+				E5B7C494695F23F1CCBB6244 /* TabsAhead.swift in Sources */,
+				E5E2E546E5D5D82BE0C8A6AE /* LaunchGate.swift in Sources */,
 				B2B52EED21B04E9700000002 /* RemoteProjectAddSheet.swift in Sources */,
 				E2000000000000000000DE0D /* RemoteProjectAddSteps.swift in Sources */,
 				FBEEF09EFB4911FEAC6A7E87 /* RemoteModels.swift in Sources */,
@@ -3019,6 +3044,8 @@
 				26C8992F8D661707E9360503 /* Database.swift in Sources */,
 				E20000000000000000000C10 /* ChatLogStore.swift in Sources */,
 				E2000000000000000000C9F1 /* ScrollDiagnostics.swift in Sources */,
+				E5EBC31CA16945860FC24A7A /* SavedSetting.swift in Sources */,
+				E5834EFFFBA03994F0317195 /* LastTouch.swift in Sources */,
 				E5BA3485FE503C2B606A58BD /* SyncPresentedLink.swift in Sources */,
 				E599149B98089C0590468BFF /* RosterCacheStore.swift in Sources */,
 				E5215872F57C6570C8956277 /* ScreenMemory.swift in Sources */,
@@ -3054,6 +3081,7 @@
 				E2000000000000000000AD03 /* SyncService+AndroidDevice.swift in Sources */,
 				E20000000000000000000F33 /* SyncService+CtoHome.swift in Sources */,
 				B07A0000000000000000001B /* SyncService+Bots.swift in Sources */,
+				E57FF1579C5F98EC869ED524 /* SyncService+PushedChat.swift in Sources */,
 				E25F2C4E9B1D40638E52F0A3 /* SyncService+LiveSurface.swift in Sources */,
 				B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */,
 				F10000000000000000000101 /* ChatToolResultCache.swift in Sources */,

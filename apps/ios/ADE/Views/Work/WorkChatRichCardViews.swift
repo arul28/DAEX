@@ -3885,8 +3885,8 @@ struct WorkChatInfoDetailsSheet: View {
   var setGoalLockedReason: String? = nil
   /// The chat's team board entry (`WorkTeamBoardEntry`); draws nothing when the chat runs no team.
   var teamEntry: AnyView? = nil
-  @AppStorage private var paneUiRaw: String
-  @AppStorage private var paneClearedRaw: String
+  @SavedSetting private var paneUiRaw: String
+  @SavedSetting private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
   @State private var schedulePauseMutationInFlight = false
   @State private var showAllSources = false
@@ -3957,11 +3957,11 @@ struct WorkChatInfoDetailsSheet: View {
     self.onCancelScheduledWork = onCancelScheduledWork
     self.onSetScheduledWorkPaused = onSetScheduledWorkPaused
     self.onStopTask = onStopTask
-    self._paneUiRaw = AppStorage(
+    self._paneUiRaw = SavedSetting(
       wrappedValue: #"{"collapsed":{},"earlier":{}}"#,
       "ade.chat.paneUi.v1:\(sessionId)"
     )
-    self._paneClearedRaw = AppStorage(
+    self._paneClearedRaw = SavedSetting(
       wrappedValue: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#,
       "ade.chat.paneCleared.v1:\(sessionId)"
     )

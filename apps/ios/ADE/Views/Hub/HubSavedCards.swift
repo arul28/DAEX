@@ -180,8 +180,24 @@ enum HubSavedCardsStore {
       .appendingPathComponent("hub-cards", isDirectory: true)
   }
 
-  /// Read once, on the main thread, before the Hub's first frame.
+  /// The cards this launch opens the Hub on, by scope (`preload`).
+  private static let launchRead = LaunchRead<HubSavedCards>()
+
+  /// A launch that lands on the Hub reads its cards while the scene is built.
+  static func preload(scope: String) {
+    #if DEBUG
+    // A fixture screen never opens on a real owner's cards.
+    if ADEPreviewScreen.requested != nil { return }
+    #endif
+    launchRead.start(scope) { readFile(scope: scope) }
+  }
+
+  /// For the Hub's first frame: it waits here for what is left of the read.
   static func read(scope: String) -> HubSavedCards? {
+    launchRead.take(scope) ?? readFile(scope: scope)
+  }
+
+  private static func readFile(scope: String) -> HubSavedCards? {
     guard let url = url(for: scope), let data = try? Data(contentsOf: url),
           let saved = try? JSONDecoder().decode(HubSavedCards.self, from: data),
           saved.version == HubSavedCards.currentVersion
@@ -197,6 +213,7 @@ enum HubSavedCardsStore {
       UIApplication.shared.endBackgroundTask(taskId)
       taskId = .invalid
     }
+    launchRead.drop()
     queue.async { write(saved, scope: scope) }
     Task { @MainActor in
       await withCheckedContinuation { written in
@@ -209,8 +226,9 @@ enum HubSavedCardsStore {
     }
   }
 
-  /// Nothing is on disk when this returns.
+  /// Nothing is on disk, or on its way from it, when this returns.
   static func removeAll() {
+    launchRead.drop()
     queue.sync {
       guard let directory else { return }
       try? FileManager.default.removeItem(at: directory)

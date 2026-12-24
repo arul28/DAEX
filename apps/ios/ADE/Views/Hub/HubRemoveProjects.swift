@@ -262,7 +262,7 @@ private enum HubAccountStep: Equatable {
 /// "Also delete the folders" needs `projects.inspectRemoval`, which a phone
 /// cannot send, so it is not offered here.
 struct HubRemoveProjectsSheet: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let items: [HubRemovalItem]
   let fleet: MachineFleet?
   /// The line the Hub's toast shows when the sheet is done.

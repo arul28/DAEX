@@ -70,11 +70,23 @@ func laneAllowsDiffInspection(
   hasCachedTargets || laneAllowsLiveActions(connectionState: connectionState, laneStatus: laneStatus)
 }
 
+/// No computer that has the project is on, in the desktop's words.
+func laneNoComputerOnlineState(projectName: String?) -> LaneEmptyStatePresentation {
+  LaneEmptyStatePresentation(
+    symbol: "wifi.slash",
+    title: "No computer is online for \(projectName ?? "this project")",
+    message: "Start a lane on \(Brand.cloudName), or open \(Brand.name) on a computer that has it.",
+    actionTitle: "Reconnect",
+    action: .reconnect
+  )
+}
+
 func laneRootEmptyState(
   connectionState: RemoteConnectionState,
   laneStatus: SyncDomainStatus,
   hasHostProfile: Bool,
-  hasLiveFleetMachines: Bool = false
+  hasLiveFleetMachines: Bool = false,
+  projectName: String? = nil
 ) -> LaneEmptyStatePresentation? {
   if hasLiveFleetMachines {
     return nil
@@ -91,13 +103,12 @@ func laneRootEmptyState(
   }
 
   if connectionState == .disconnected || connectionState == .error || laneStatus.phase == .disconnected {
-    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile)
+    guard !hasHostProfile else { return laneNoComputerOnlineState(projectName: projectName) }
+    let offlineAction = laneOfflineAction(hasHostProfile: false)
     return LaneEmptyStatePresentation(
       symbol: "square.stack.3d.up",
-      title: hasHostProfile ? "Reconnect to load lanes" : "Pair to load lanes",
-      message: hasHostProfile
-        ? "Reconnect to the machine before triaging or creating lanes from iPhone."
-        : "Pair with a machine from Settings to load the current lane graph.",
+      title: "Pair to load lanes",
+      message: "Pair with a machine from Settings to load the current lane graph.",
       actionTitle: offlineAction?.title,
       action: offlineAction?.action
     )

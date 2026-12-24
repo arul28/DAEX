@@ -24,11 +24,6 @@ extension LanesTabView {
     .adeScreenBackground()
   }
 
-  /// The project the tab belongs to, for the header's ‹ logo.
-  private var duoProjectIconDataUrl: String? {
-    syncService.projects.first { $0.id == syncService.activeProjectId }?.iconDataUrl
-  }
-
   /// The lane list in its own stack, the split's left column.
   var duoLanesListColumn: some View {
     NavigationStack {
@@ -112,7 +107,7 @@ extension LanesTabView {
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
         HStack(spacing: 6) {
-          WorkHeaderProjectButton(iconDataUrl: duoProjectIconDataUrl) { syncService.showProjectHub() }
+          WorkHeaderProjectButton(iconDataUrl: inputs.projectIconDataUrl) { syncService.showProjectHub() }
           Text("Lanes")
             .font(.system(size: 22, weight: .heavy, design: .rounded))
             .foregroundStyle(ADEColor.textPrimary)
@@ -268,6 +263,7 @@ extension LanesTabView {
   /// lane ADE Cloud kept without a computer (its kept-lane page).
   func duoLaneIsAvailable(_ laneId: String) -> Bool {
     model.knowsLane(laneId)
+      || remoteLanes.lane(laneId) != nil
       // A kept lane opens under its namespaced id (`fleet|<machine>|<lane>`); its record has the plain one.
       || inputs.keptCloudLanes.contains { $0.laneId == (workParseRemoteLaneId(laneId)?.laneId ?? laneId) }
   }

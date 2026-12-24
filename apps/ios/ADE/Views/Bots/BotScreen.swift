@@ -152,7 +152,7 @@ struct BotScreen: View {
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
   @ObservedObject private var store = BotsStore.shared
-  @Environment(\.dismiss) private var dismiss
+  @State private var dismiss = SteadyDismiss()
   @StateObject private var live = CtoLiveModel()
   @StateObject private var state: ScoutPageState
   @StateObject private var opening: BotOpeningChat
@@ -220,6 +220,7 @@ struct BotScreen: View {
         .toolbar { if onCloseColumn != nil { ScoutsRailToolbar() } }
       }
     }
+    .fills(dismiss)
     .adeAtmosphericBackground(.ambient, accent: bot?.look.tintColor)
     .environment(\.workPageBotId, botId)
     .background {

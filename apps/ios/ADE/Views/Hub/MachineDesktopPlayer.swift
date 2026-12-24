@@ -39,7 +39,7 @@ struct MachineDesktopPlayer: View {
   @Environment(\.scenePhase) private var phase
   @Environment(\.duoLayout) private var duo
   @EnvironmentObject private var fleet: MachineFleet
-  @AppStorage(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
+  @SavedSetting(MachineDesktopInputPreference.storageKey) private var inputModeRaw = ""
 
   @State private var playing = false
   @State private var controlAvailable = false

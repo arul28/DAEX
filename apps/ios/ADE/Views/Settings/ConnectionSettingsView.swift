@@ -34,7 +34,7 @@ struct ConnectionSettingsView: View {
   let pairingOnly: Bool
 
   @Environment(\.dismiss) private var dismiss
-  @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
+  @SavedSetting("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
 
   @StateObject private var presentationModel = SettingsConnectionPresentationModel()
   @StateObject private var machineController = SettingsMachineController()

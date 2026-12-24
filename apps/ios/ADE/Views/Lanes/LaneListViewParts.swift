@@ -158,20 +158,68 @@ extension LanesTabView {
       // its link reconnects.
       focused: LaneMachineChip(name: focusedMachineName, isLive: true),
       byMachineKey: Dictionary(
-        remoteLanes.machines.map { ($0.machineKey, LaneMachineChip(name: $0.name, isLive: $0.isLive)) },
+        remoteLanes.machines.map { machine in
+          (machine.machineKey, LaneMachineChip(
+            name: machine.name, isLive: machine.isLive, isCloud: machine.isCloud, rowState: machine.rowState
+          ))
+        },
         uniquingKeysWith: { first, _ in first }
       )
     )
   }
 
+  /// Each computer that is dialed again says so once, on its first shown row.
+  private var laneReconnectNotes: [String: LaneReconnectNote] {
+    var waiting: [String: LaneReconnectNote] = [:]
+    for machine in remoteLanes.machines where machine.rowState != .connected {
+      waiting[machine.machineKey] = LaneReconnectNote(updatedAt: machine.lastUpdateAt)
+    }
+    guard !waiting.isEmpty else { return [:] }
+    var notes: [String: LaneReconnectNote] = [:]
+    for laneId in listedLaneIds {
+      guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
+            let note = waiting.removeValue(forKey: machineKey) else { continue }
+      notes[laneId] = note
+      if waiting.isEmpty { break }
+    }
+    return notes
+  }
+
+  /// What a lane's row says about its computer.
+  private func laneRowComputer(_ laneId: String, chips: LaneMachineChips) -> LaneRowComputer {
+    var computer = LaneRowComputer(deletingSoon: laneDeletingSoon(laneId))
+    guard let machine = chips.chip(forLaneId: laneId) else { return computer }
+    computer.name = machine.isCloud ? ADECloudMachine.name : machine.name
+    computer.isCloud = machine.isCloud
+    computer.rowState = machine.rowState
+    computer.reconnectNote = chips.reconnectNotes[laneId]
+    return computer
+  }
+
+  /// Why DAEX Cloud deletes the lane's computer soon; nil when it does not.
+  private func laneDeletingSoon(_ laneId: String) -> String? {
+    guard !inputs.cloudDeletions.isEmpty,
+          let instanceId = cloudLaneComputer(laneId, sync: syncService)?.id,
+          let deletesAt = inputs.cloudDeletions[instanceId] else { return nil }
+    let day = deletesAt > 0 ? "on \(cloudDate(deletesAt))" : "soon"
+    return "\(Brand.cloudName) deletes this lane's computer \(day) because it is unused."
+  }
+
+  /// The chips with what only the list draws.
+  private var laneListChips: LaneMachineChips {
+    var chips = laneMachineChips
+    chips.reconnectNotes = laneReconnectNotes
+    return chips
+  }
+
   var showsFocusedMachineLanes: Bool { model.showsFocusedMachineLanes }
 
   /// The other machines the filter shows, each with its rows filtered and
-  /// ordered the same way as the focused list. Live computers come first,
-  /// then the ones the phone has no live link to (Start on's order).
+  /// ordered the same way as the focused list. DAEX Cloud computers at rest
+  /// come last. A link that drops moves no rows.
   var visibleRemoteMachineLanes: [(machine: LaneRemoteMachinesModel.MachineLanes, snapshots: [LaneListSnapshot])] {
-    let liveFirst = remoteLanes.machines.filter(\.isLive) + remoteLanes.machines.filter { !$0.isLive }
-    return liveFirst.compactMap { machine in
+    let machines = remoteLanes.machines.filter { !$0.isAtRest } + remoteLanes.machines.filter(\.isAtRest)
+    return machines.compactMap { machine in
       guard machineFilterKeeps(machine.machineKey) else { return nil }
       let filtered = laneListFilteredSnapshots(
         machine.snapshots.filter(quickFilter.matches),
@@ -211,7 +259,7 @@ extension LanesTabView {
           LaneMachineFilterChip(
             title: machine.name,
             symbol: machineSymbol(machineKey: machine.machineKey, name: machine.name),
-            liveDot: machine.isLive,
+            liveDot: machine.countsOnline,
             selected: machineFilter == .machine(machine.machineKey)
           ) {
             machineFilter = machineFilter == .machine(machine.machineKey) ? .all : .machine(machine.machineKey)
@@ -225,7 +273,7 @@ extension LanesTabView {
           LaneMachineFilterChip(
             title: ADECloudMachine.name,
             symbol: ADECloudMachine.symbol,
-            liveDot: (focusedIsCloud && syncService.presentedConnectionState == .connected) || cloudMachines.contains(where: \.isLive),
+            liveDot: (focusedIsCloud && syncService.presentedConnectionState == .connected) || cloudMachines.contains(where: \.countsOnline),
             selected: machineFilter == cloudFilter
           ) {
             machineFilter = machineFilter == cloudFilter ? .all : cloudFilter
@@ -284,9 +332,7 @@ extension LanesTabView {
           onAwake: { await reload(refreshRemote: true) }
         )
       }
-    } else if let machine = remoteLanes.machines.first(where: { $0.snapshots.contains { $0.lane.id == laneId } }),
-      let snapshot = machine.snapshots.first(where: { $0.lane.id == laneId })
-    {
+    } else if let (machine, snapshot) = remoteLanes.lane(laneId) {
       if cloudLaneShowsAtRest(fleetKey: machine.machineKey, sync: syncService),
          let subject = cloudLaneAtRestSubject(fleetKey: machine.machineKey, lane: snapshot.lane, sync: syncService) {
         // A lane on an ADE Cloud computer that is not up: its saved Git state
@@ -314,6 +360,7 @@ extension LanesTabView {
           context: .lane,
           onAwake: { await remoteLanes.refresh(sync: syncService, fleet: machineFleet) }
         )
+        .machineVersionGate(laneId: laneId)
       }
     } else if model.isWaiting(forLane: laneId) {
       ADEColor.pageBackground.ignoresSafeArea()
@@ -337,7 +384,6 @@ extension LanesTabView {
       showsBackButton: showsBackButton,
       machineName: machineName,
       moveAfterWake: moveAfterWake(snapshot.lane.id),
-      isActive: isActive,
       page: $model.lanePage,
       openDiff: Binding(
         get: { model.route.diff },
@@ -389,6 +435,7 @@ extension LanesTabView {
       isOpen: openLaneIds.contains(laneId),
       transitionNamespace: transitionNamespace,
       computerDeleted: computerDeleted,
+      computer: laneRowComputer(laneId, chips: chips),
       onContextMenu: { snapshot in AnyView(laneContextMenu(snapshot: snapshot)) },
       onOpen: { computerDeleted ? openDeletedComputerLane(laneId) : openLane(laneId) }
     )
@@ -519,13 +566,13 @@ extension LanesTabView {
 
   /// The lane rows of every listed machine with a copy, in one list: the
   /// focused machine's lanes (primary first, then the rest oldest first),
-  /// then each other machine's lanes, live machines first. A row never names
-  /// its machine; an offline, parked or disconnected computer's lanes are not
-  /// listed (`fleetMachineListsWork`).
+  /// then each other machine's lanes. A row never names its machine. Which
+  /// computers' lanes are listed, and which are dimmed, is
+  /// `MachineFleet.Machine.rowState`'s to say.
   @ViewBuilder
   func laneListSections(onScreen: ListRowsOnScreen) -> some View {
     // Built once per pass, not once per row.
-    let chips = laneMachineChips
+    let chips = laneListChips
     let remoteSections = visibleRemoteMachineLanes
     let accountHasNoLanes = syncService.isAccountProjectScope
       // A failed read did not show there are none: its machine row says so.
@@ -550,21 +597,10 @@ extension LanesTabView {
         message: "A chat you start on \(Brand.cloudName) in Work makes its own lane."
       )
       .laneStateRow()
-    } else if !hasKept, !syncService.focusedMachineListsWork, remoteLanes.machines.isEmpty, machineFilter == .all {
+    } else if showsNoComputerOnline {
       // Nothing to list until a computer is back: say so, not "No lanes".
-      ADEEmptyStateView(
-        symbol: "wifi.slash",
-        title: "\(focusedMachineName) is offline",
-        message: "Reconnect to see this computer’s lanes.",
-        tint: ADEColor.warning
-      ) {
-        let needsPairing = syncService.activeHostProfile == nil
-        Button(needsPairing ? "Open Settings" : "Reconnect") {
-          handleNoticeAction(needsPairing ? .openSettings : .reconnect)
-        }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-      }
-      .laneStateRow()
+      emptyStateCard(noComputerOnlinePresentation)
+        .laneStateRow()
     } else if !hasKept, showsFocusedMachineLanes, laneSnapshots.isEmpty, remoteLanes.machines.isEmpty {
       if let emptyStatePresentation {
         emptyStateCard(emptyStatePresentation)
@@ -815,6 +851,10 @@ extension LanesTabView {
       ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
         .adeFlatRow(separator: .hidden)
     }
+    if let focusedOfflineLine {
+      ADEFlatInlineNotice(message: focusedOfflineLine, tint: ADEColor.textMuted)
+        .adeFlatRow(separator: .hidden)
+    }
     // With no computer connected too: this read goes to the account server.
     if cloudReadFailed {
       ADEFlatInlineNotice(message: "\(Brand.name) couldn't read your machines and \(Brand.cloudName) computers, so a new one may be missing.", tint: ADEColor.danger, retry: { Task { await refreshFromPullGesture() } })
@@ -848,7 +888,8 @@ extension LanesTabView {
       ADEFlatInlineNotice(message: primaryBranchError, tint: ADEColor.danger, retry: { Task { await refreshPrimaryBranches(force: true) } })
         .adeFlatRow(separator: .hidden)
     }
-    if hostReachable, let liveActionNoticePresentation {
+    // It speaks of the open computer's lanes, so not once they are gone.
+    if hostReachable, syncService.focusedMachineListsWork, let liveActionNoticePresentation {
       ADENoticeCard(
         title: liveActionNoticePresentation.title,
         message: liveActionNoticePresentation.message,
@@ -1277,7 +1318,7 @@ extension LanesTabView {
 struct LaneMachineFilterChip: View {
   let title: String
   let symbol: String
-  /// Nil for "All"; true when the phone has a live link to the machine.
+  /// Nil for "All"; true while the machine counts as online.
   let liveDot: Bool?
   let selected: Bool
   let action: () -> Void

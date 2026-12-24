@@ -221,6 +221,8 @@ private struct WorkSessionRowRenderSignature: Equatable {
   let laneAhead: Int
   let laneBehind: Int
   let activityTimestamp: String
+  /// Its age as drawn ("5m"): it moves with the clock alone.
+  let activityAge: String
   /// The whole preview line, not just its text: `linkify` and `source` are part
   /// of what gets rendered, so equality has to cover them or a note that becomes
   /// terminal output with identical text would keep its tappable ranges.
@@ -298,6 +300,10 @@ private struct WorkSessionRowRenderSignature: Equatable {
   /// The live tool-use marks (`liveSessionToolUse`). No clock in it: the rule
   /// reads only the row's turn state, so it is safe in this signature.
   let toolUse: [SessionToolUse]
+  /// The age in it is drawn by a leaf `TimelineView`, like the elapsed time.
+  let computerNote: WorkComputerNote?
+  /// "Waking": the row's DAEX Cloud computer is on its way.
+  let computerStatus: String?
 
   init(
     session: TerminalSessionSummary,
@@ -312,7 +318,9 @@ private struct WorkSessionRowRenderSignature: Equatable {
     compact: Bool,
     subagentMark: WorkNestedSubagentMark?,
     showsLaneIdentity: Bool,
-    waitingOnSubagent: Bool
+    waitingOnSubagent: Bool,
+    computerNote: WorkComputerNote?,
+    computerStatus: String?
   ) {
     self.sessionId = session.id
     self.title = chatSummary?.title ?? session.title
@@ -342,6 +350,7 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.laneAhead = 0
     self.laneBehind = 0
     self.activityTimestamp = workSessionActivityTimestamp(session: session, summary: chatSummary)
+    self.activityAge = relativeTimestampCompact(activityTimestamp)
     // One derivation, one clock. The phase, the capsule, the dot hue and the
     // status slot all fall out of a single canonical state; reaching for the
     // thin wrappers instead meant four passes AND four `Date()` values per row
@@ -425,6 +434,10 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.launchRail = compact ? nil : session.launchRail
     // A compact row has no line 1: it draws the marks on its one line (desktop parity).
     self.toolUse = liveSessionToolUse(session.toolUse, runtimeState: session.runtimeState, currentTurnStartedAt: session.currentTurnStartedAt)
+    self.computerNote = computerNote
+    // Not over a word that asks for the person, nor on a row that is put away.
+    let isPutAway = row.phase == .settled || isArchived || session.isSnoozed(now: now)
+    self.computerStatus = isPutAway || row.phase == .needsYou ? nil : computerStatus
   }
 
   var previewText: String? { previewLine?.text }
@@ -472,7 +485,9 @@ struct WorkSessionRow: View, Equatable {
     showsLaneIdentity: Bool = true,
     waitingOnSubagent: Bool = false,
     boardCard: Bool = false,
-    duoRow: Bool = false
+    duoRow: Bool = false,
+    computerNote: WorkComputerNote? = nil,
+    computerStatus: String? = nil
   ) {
     self.boardCard = boardCard
     self.duoRow = duoRow
@@ -501,7 +516,9 @@ struct WorkSessionRow: View, Equatable {
       compact: compact,
       subagentMark: subagentMark,
       showsLaneIdentity: showsLaneIdentity,
-      waitingOnSubagent: waitingOnSubagent
+      waitingOnSubagent: waitingOnSubagent,
+      computerNote: computerNote,
+      computerStatus: computerStatus
     )
   }
 
@@ -582,6 +599,10 @@ struct WorkSessionRow: View, Equatable {
         .truncationMode(.tail)
         .layoutPriority(-2)
     }
+    if let note = renderSignature.computerNote {
+      WorkComputerNoteText(note: note)
+        .layoutPriority(-2)
+    }
     // Settled rows sit under a Settled header that already says it, so a
     // "Done" capsule on each one repeats the section (desktop draws none).
     if let badge = capsuleBadge, !isSettled {
@@ -595,7 +616,7 @@ struct WorkSessionRow: View, Equatable {
     if isPendingSyncCreation {
       compactPendingSyncLabel
     } else {
-      Text(relativeTimestampCompact(workSessionActivityTimestamp(session: session, summary: chatSummary)))
+      Text(renderSignature.activityAge)
         .font(.caption2.monospacedDigit())
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
@@ -650,9 +671,9 @@ struct WorkSessionRow: View, Equatable {
 
   @ViewBuilder
   private var lineOneTrailingSlot: some View {
-    if boardCard {
+    if boardCard, renderSignature.computerStatus == nil {
       // The board's column is the status; the card says when.
-      Text(relativeTimestampCompact(renderSignature.activityTimestamp))
+      Text(renderSignature.activityAge)
         .font(.caption2.monospacedDigit())
         .foregroundStyle(ADEColor.textMuted)
         .fixedSize()
@@ -689,6 +710,10 @@ struct WorkSessionRow: View, Equatable {
         if showsLaneIdentity {
           laneChip
           laneGitState
+          if let laneNote {
+            WorkComputerNoteText(note: laneNote)
+              .fixedSize()
+          }
         }
         lineageMark(font: .caption2)
         subagentMarkView
@@ -834,9 +859,27 @@ struct WorkSessionRow: View, Equatable {
     .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
   }
 
+  /// What became of the lane's computer stands beside the lane's name.
+  private var laneNote: WorkComputerNote? {
+    renderSignature.computerNote.flatMap { $0.isAboutLink ? nil : $0 }
+  }
+
+  /// The link's note takes the latest word's line: it needs the width, and the
+  /// row keeps its height when the note comes and goes.
+  private var linkNote: WorkComputerNote? {
+    renderSignature.computerNote.flatMap { $0.isAboutLink ? $0 : nil }
+  }
+
+  private func linkNoteLine(_ note: WorkComputerNote, lineLimit: Int) -> some View {
+    WorkComputerNoteText(note: note, lineLimit: lineLimit)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
   private var lineThree: some View {
     HStack(spacing: 6) {
-      if renderSignature.previewText != nil {
+      if let linkNote {
+        linkNoteLine(linkNote, lineLimit: 1)
+      } else if renderSignature.previewText != nil {
         previewView(lineLimit: 1)
       } else {
         quietPreview(lineLimit: 1)
@@ -919,7 +962,9 @@ struct WorkSessionRow: View, Equatable {
 
         titleView(lineLimit: 2)
 
-        if renderSignature.previewText != nil {
+        if let linkNote {
+          linkNoteLine(linkNote, lineLimit: 2)
+        } else if renderSignature.previewText != nil {
           previewView(lineLimit: 2)
         } else {
           quietPreview(lineLimit: 2)
@@ -933,6 +978,9 @@ struct WorkSessionRow: View, Equatable {
         if showsLaneIdentity && !compact {
           laneChip
           laneGitState
+          if let laneNote {
+            WorkComputerNoteText(note: laneNote)
+          }
           if let pullRequest {
             WorkLanePrIndicator(tag: pullRequest)
           }
@@ -984,7 +1032,9 @@ struct WorkSessionRow: View, Equatable {
 
   /// Only filed rows with a timestamp alone recede. A usage limit can own
   /// the status slot even when its underlying session is idle.
-  private var shouldRecede: Bool { renderSignature.statusLabel == nil }
+  private var shouldRecede: Bool {
+    renderSignature.statusLabel == nil && renderSignature.computerStatus == nil
+  }
 
   /// The lane, stated once and only where nothing above the row states it.
   ///
@@ -1094,7 +1144,16 @@ struct WorkSessionRow: View, Equatable {
   /// worth reading.
   @ViewBuilder
   private func statusSlot(wraps: Bool) -> some View {
-    if let label = renderSignature.statusLabel, let tone = renderSignature.statusTone {
+    if let word = renderSignature.computerStatus {
+      WorkSessionRowStatusSlot(
+        label: word,
+        tone: .blue,
+        glyph: .working,
+        showsElapsed: false,
+        elapsedSince: nil,
+        wraps: wraps
+      )
+    } else if let label = renderSignature.statusLabel, let tone = renderSignature.statusTone {
       WorkSessionRowStatusSlot(
         label: label,
         tone: tone,
@@ -1119,7 +1178,7 @@ struct WorkSessionRow: View, Equatable {
             .strokeBorder(rowTint.opacity(0.7), lineWidth: 1)
             .frame(width: 6, height: 6)
         }
-        Text(relativeTimestampCompact(renderSignature.activityTimestamp))
+        Text(renderSignature.activityAge)
           .font(.caption2.monospacedDigit())
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
@@ -1212,7 +1271,9 @@ struct WorkSessionRow: View, Equatable {
   /// fact that leaves the VISUAL row must not leave VoiceOver with it. Every
   /// clause below reads a model field, not a view.
   var accessibilityLabel: String {
-    let effectiveStatus = renderSignature.statusLabel ?? sessionStatusLabel(for: status)
+    let effectiveStatus = renderSignature.computerStatus
+      ?? renderSignature.statusLabel
+      ?? sessionStatusLabel(for: status)
     var parts = [chatSummary?.title ?? session.title, renderSignature.laneName, effectiveStatus]
     if renderSignature.steeringInput && renderSignature.statusGlyph == .working {
       parts.append("has a question")
@@ -1268,6 +1329,9 @@ struct WorkSessionRow: View, Equatable {
     // drawn: under a header the header says it.
     if showsLaneIdentity && laneGitStateIsNoteworthy {
       parts.append(laneGitStateAccessibilityLabel)
+    }
+    if let note = renderSignature.computerNote {
+      parts.append(note.spoken(now: Date()))
     }
     if isSettled {
       parts.append("settled")

@@ -807,6 +807,15 @@ extension WorkRootListScreen {
   }
 
   func togglePin(_ session: TerminalSessionSummary) {
+    // Another computer keeps its chats' pins, and one that does not reach it
+    // fails without a word.
+    if let machineKey = workParseRemoteLaneId(session.laneId)?.machineKey,
+       let machine = syncService.machineFleet?.machine(for: machineKey),
+       let away = WorkAwayMachine(machine), away.blockedLine != nil {
+      ADEHaptics.error()
+      actionErrorMessage = away.hint
+      return
+    }
     Task {
       do {
         try await syncService.setSessionPinned(sessionId: session.id, pinned: !session.pinned)
@@ -1021,7 +1030,7 @@ extension WorkRootListScreen {
   @MainActor
   private func currentRow(_ session: TerminalSessionSummary) -> TerminalSessionSummary {
     guard presented.scope != syncService.screenScope else { return session }
-    if let found = syncService.listedRemoteChat(sessionId: session.id) {
+    if let found = syncService.workShownRemoteChat(sessionId: session.id) {
       syncService.setRemoteMachineChatScope(
         sessionId: session.id,
         machineKey: found.repo.machineKey,

@@ -66,7 +66,7 @@ struct AppleDeviceViewer: View {
   @State private var showsKeyboard = false
   @State private var typed = ""
   @FocusState private var keyboardFocused: Bool
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// stream.
   @State private var inspect: LiveInspectMarkupModel?

@@ -57,6 +57,9 @@ final class HubCardsModel {
   /// Card id -> "Local folder" or "Only on <computer>", for a project that
   /// lives in a folder only.
   private(set) var placeLines: [String: String] = [:]
+  /// Card id -> the computer its folder needs. Not kept on disk: at a launch
+  /// nothing is known to be off yet.
+  private(set) var folderWaits: [String: HubFolderWait] = [:]
   /// What this phone hides that the Hub would otherwise show, by name, for
   /// the header's "N hidden" menu.
   private(set) var hiddenEntries: [HubHiddenEntry] = []
@@ -219,6 +222,7 @@ final class HubCardsModel {
     accountProjectById = [:]
     identities = [:]
     placeLines = [:]
+    folderWaits = [:]
     hiddenEntries = []
     merge = HubFleetMerge()
     filterCounts = [:]
@@ -328,10 +332,10 @@ final class HubCardsModel {
     throttle.didRebuild()
     let account = AccountService.shared
     let accountProjects = AccountProjectStore.shared
-    // A machine whose work is not listed (offline past its reconnect window,
-    // parked, disconnected) keeps its project cards but adds no chats or
-    // lanes: the counts follow what the lists show.
-    let focusedListed = sync.focusedMachineListsWork
+    // A machine whose rows do not show (off, parked, disconnected) keeps its
+    // project cards but adds no chats or lanes: the counts follow what the
+    // lists show.
+    let focusedListed = sync.focusedRowState != .off
     let focusedRosters = orderedProjects(sync.projects).map { project in
       let roster = rosterEntry(for: project, sync: sync)
       guard !focusedListed else { return (project: project, roster: roster) }
@@ -420,6 +424,7 @@ final class HubCardsModel {
     change(\.accountProjectById, to: byId)
     change(\.identities, to: result.identities)
     change(\.placeLines, to: result.placeLines)
+    change(\.folderWaits, to: result.folderWaits)
     change(\.hiddenEntries, to: result.hidden)
     change(\.duplicates, to: nextDuplicates)
     change(\.presentations, to: nextCards)
@@ -533,10 +538,11 @@ final class HubCardsModel {
       index[key] = HubBuildComputer(
         accountKey: machine?.machineKey,
         name: name,
-        // Drawn ("offline" on a folder's line), so as the screens present it.
+        // Drawn (a folder's line and dim), so as the screens present it.
         reachable: isFocused ? sync.presentedLink.showsLive : fleet.machine(for: key)?.state == .live,
         online: machine?.online == true,
-        isCloud: sync.isCloudFleetKey(key)
+        isCloud: sync.isCloudFleetKey(key),
+        isListed: isFocused || (fleet.machine(for: key)?.rowState ?? .off) != .off
       )
     }
     return index
@@ -741,7 +747,11 @@ final class HubCardsModel {
     for entry in input.focusedRosters {
       visit(entry.project.id, roster: result.merge.mergedRosters[entry.project.id] ?? entry.roster, isFocused: true)
     }
-    for extra in result.merge.extraProjects { visit(extra.summary.id, roster: extra.roster, isFocused: false) }
+    // A folder of a computer that is off is back in Activity with that computer,
+    // also while the Hub is not on screen to say so.
+    for extra in result.merge.extraProjects where !result.awayCardIds.contains(extra.summary.id) {
+      visit(extra.summary.id, roster: extra.roster, isFocused: false)
+    }
     sync.setActivityHidden(chatIds: hiddenChats, projectKeys: hiddenProjects)
   }
 

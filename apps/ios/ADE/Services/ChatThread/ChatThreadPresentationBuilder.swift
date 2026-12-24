@@ -253,7 +253,8 @@ private func workCombineAssistantReactionSignature(_ reaction: WorkAssistantReac
 private func workCombineTimelineEntryRowSignature(_ timelineEntry: WorkTimelineEntry, into hasher: inout Hasher) {
   hasher.combine(timelineEntry.id)
   hasher.combine(timelineEntry.timestamp)
-  hasher.combine(timelineEntry.rank)
+  // `rank` is a sort tie-breaker derived from array index and shifts for every
+  // existing entry when an older page prepends; no row view reads it.
   // Messages take the digest-based fast path below; every other card kind
   // hashes its whole model, so an in-place update (a tool card gaining its
   // result, a subagent card gaining a summary, a pending-input card gaining

@@ -508,59 +508,27 @@ struct WorkComposerControlsRow: View {
       .contentShape(Rectangle())
   }
 
-  @ViewBuilder
   private func modelPill(tight: Bool) -> some View {
     let reasoning = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-    let reasoningLabel = tight ? nil : workReasoningChipLabel(reasoning)
     // The largest text sizes: the name wraps instead of being cut, and the
     // capsule becomes a rounded box around its lines.
     let large = dynamicTypeSize.isAccessibilitySize
     let shape = RoundedRectangle(cornerRadius: large ? 12 : 999, style: .continuous)
-    Button {
+    return Button {
       onOpenModelPicker?()
     } label: {
-      HStack(spacing: 6) {
-        if let preset {
-          WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 16)
+      Group {
+        if startMode != nil || large {
+          modelPillContent(tight: tight, large: large)
         } else {
-          WorkProviderLogo(
-            provider: modelBrandKey ?? provider,
-            fallbackSymbol: providerIcon(modelBrandKey ?? provider),
-            tint: providerTint(modelBrandKey ?? provider),
-            size: 16
-          )
+          // Beside Stop, Send and the context ring a name can be left with room
+          // for a letter: it goes whole then, and after it the effort.
+          ViewThatFits(in: .horizontal) {
+            modelPillContent(nameRoom: 44)
+            modelPillContent(showsName: false)
+            modelPillContent(tight: true, showsName: false)
+          }
         }
-        Text(modelDisplayName)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(large ? 3 : 1)
-          .minimumScaleFactor(tight ? 0.85 : 1)
-          .truncationMode(.tail)
-          .fixedSize(horizontal: false, vertical: large)
-        if let reasoningLabel {
-          Text("·")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted.opacity(0.5))
-          // Short ("High"): the model name gives way first.
-          Text(reasoningLabel)
-            .font(.system(size: markSize, weight: .medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-            .fixedSize()
-        }
-        if fastModeEnabled {
-          Image(systemName: "bolt.fill")
-            .font(.system(size: markSize, weight: .bold))
-            .foregroundStyle(ADEColor.warning)
-        } else if !fastModeAllowed {
-          // Locked for this account: a muted, slashed bolt. No text, no banner.
-          Image(systemName: "bolt.slash.fill")
-            .font(.system(size: markSize, weight: .semibold))
-            .foregroundStyle(ADEColor.textMuted.opacity(0.45))
-        }
-        Image(systemName: "chevron.down")
-          .font(.system(size: chevronSize, weight: .bold))
-          .foregroundStyle(ADEColor.textMuted)
       }
       .padding(.horizontal, 8)
       .padding(.vertical, 5)
@@ -570,6 +538,64 @@ struct WorkComposerControlsRow: View {
     .buttonStyle(.plain)
     .disabled(onOpenModelPicker == nil)
     .accessibilityLabel("Model: \(modelDisplayName)\(reasoning.isEmpty ? "" : ", reasoning \(reasoning)"). Tap to switch.")
+  }
+
+  /// `nameRoom`: the least of the name worth showing, for `ViewThatFits`.
+  private func modelPillContent(
+    tight: Bool = false,
+    large: Bool = false,
+    showsName: Bool = true,
+    nameRoom: CGFloat? = nil
+  ) -> some View {
+    let reasoningLabel = tight ? nil : workReasoningChipLabel(reasoningEffort)
+    return HStack(spacing: 6) {
+      if let preset {
+        WorkHarnessPresetMark(logo: preset.logo, accentColor: preset.accentColor, size: 16)
+      } else {
+        WorkProviderLogo(
+          provider: modelBrandKey ?? provider,
+          fallbackSymbol: providerIcon(modelBrandKey ?? provider),
+          tint: providerTint(modelBrandKey ?? provider),
+          size: 16
+        )
+      }
+      if showsName {
+        Text(modelDisplayName)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(large ? 3 : 1)
+          .minimumScaleFactor(tight ? 0.85 : 1)
+          .truncationMode(.tail)
+          .fixedSize(horizontal: false, vertical: large)
+          .frame(idealWidth: nameRoom)
+      }
+      if let reasoningLabel {
+        if showsName {
+          Text("·")
+            .font(.caption2)
+            .foregroundStyle(ADEColor.textMuted.opacity(0.5))
+        }
+        // Short ("HI"): the model name gives way first.
+        Text(reasoningLabel)
+          .font(.system(size: markSize, weight: .medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .fixedSize()
+      }
+      if fastModeEnabled {
+        Image(systemName: "bolt.fill")
+          .font(.system(size: markSize, weight: .bold))
+          .foregroundStyle(ADEColor.warning)
+      } else if !fastModeAllowed {
+        // Locked for this account: a muted, slashed bolt. No text, no banner.
+        Image(systemName: "bolt.slash.fill")
+          .font(.system(size: markSize, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted.opacity(0.45))
+      }
+      Image(systemName: "chevron.down")
+        .font(.system(size: chevronSize, weight: .bold))
+        .foregroundStyle(ADEColor.textMuted)
+    }
   }
 }
 

@@ -28,8 +28,6 @@ struct PrDetailView: View {
   /// Embedded only: the host's own control beside the ⋯ in the pane header
   /// (the chat's PR watch).
   let embeddedHeaderAccessory: AnyView?
-  /// False while the tab it is in is not the one on screen: it reads nothing.
-  let isActive: Bool
   let onTabChange: ((PrDetailTab) -> Void)?
 
   @StateObject private var data: PrDetailData
@@ -47,7 +45,6 @@ struct PrDetailView: View {
     onRemoteLinksChanged: (@MainActor () async -> Void)? = nil,
     embedded: Bool = false,
     embeddedHeaderAccessory: AnyView? = nil,
-    isActive: Bool = true,
     onTabChange: ((PrDetailTab) -> Void)? = nil
   ) {
     self.prId = prId
@@ -58,7 +55,6 @@ struct PrDetailView: View {
     self.onRemoteLinksChanged = onRemoteLinksChanged
     self.embedded = embedded
     self.embeddedHeaderAccessory = embeddedHeaderAccessory
-    self.isActive = isActive
     self.onTabChange = onTabChange
     _data = StateObject(wrappedValue: PrDetailData.opening(
       prId: prId,
@@ -74,12 +70,13 @@ struct PrDetailView: View {
     ))
   }
 
+  @State private var steady = SteadyViewHolder<PrDetailPage>()
+
   var body: some View {
-    PrDetailPage(
+    steady(PrDetailPage(
       inputs: PrDetailInputs(
         sync: syncService,
         data: data,
-        isActive: isActive,
         availableLanes: availableLanes,
         remoteLaneLink: remoteLaneLink,
         machineContext: machineContext,
@@ -90,16 +87,13 @@ struct PrDetailView: View {
       place: place,
       onRemoteLinksChanged: onRemoteLinksChanged,
       embeddedHeaderAccessory: embeddedHeaderAccessory
-    )
-    .equatable()
+    ))
     .onChange(of: place.tab) { _, tab in onTabChange?(tab) }
   }
 }
 
 private struct PrDetailPage: View, Equatable {
-  @Environment(\.dismiss) private var dismiss
   @Environment(\.duoLayout) private var duoLayout
-  @Environment(\.scenePhase) private var scenePhase
   let inputs: PrDetailInputs
   /// Not observed: what `body` reads from it is in `inputs`.
   let syncService: SyncService
@@ -191,6 +185,16 @@ private struct PrDetailPage: View, Equatable {
 
   private var canRunPrActions: Bool {
     showsLive && !isDetailBusy && hasActionablePrId
+  }
+
+  /// The computer of the PR's lane while it is off. As on desktop, merging and
+  /// what runs on the lane then wait for it; the rest of GitHub does not.
+  private var offlineMachineName: String? {
+    currentPr.laneId.isEmpty ? nil : inputs.offlineMachineName
+  }
+
+  private var canRunLaneActions: Bool {
+    canRunPrActions && offlineMachineName == nil
   }
 
   private var canOpenCurrentPrInGitHub: Bool {
@@ -485,23 +489,22 @@ private struct PrDetailPage: View, Equatable {
     .onDisappear { isOnScreen = false }
     // Live checks: re-read only the checks while some are still running. The
     // key goes nil (and the loop stops) when CI settles, the PR closes, the
-    // app leaves the foreground, the screen is covered, or the link drops.
-    .task(id: liveChecksPollKey) {
-      guard liveChecksPollKey != nil else { return }
+    // screen is covered, or the link drops.
+    .activeTabTask(id: liveChecksPollKey, inForegroundOnly: true) { _ in
       await pollChecksWhileRunning()
     }
-    .task(id: rateLimitWatchKey) {
+    .activeTabTask(id: rateLimitWatchKey) { _ in
       guard showsLive else {
         githubRateLimitNotice = nil
         return
       }
-      guard isOnScreen, inputs.isActive else { return }
+      guard isOnScreen else { return }
       await watchGitHubRateLimitNotice(syncService) { githubRateLimitNotice = $0 }
     }
     // Reactions and comment edits need to know which account is "you". The
     // PRs list learns it; a PR opened straight from a link asks once.
-    .task(id: isLive && inputs.isActive) {
-      guard isLive, inputs.isActive, syncService.githubWriteLogin == nil,
+    .activeTabTask(id: isLive) { isLive in
+      guard isLive, syncService.githubWriteLogin == nil,
         syncService.supportsPullRequestReactions || syncService.supportsPullRequestCommentEdit
       else { return }
       _ = try? await syncService.fetchGitHubPullRequestSnapshot(revalidate: false)
@@ -521,8 +524,7 @@ private struct PrDetailPage: View, Equatable {
     .adeToast($toast)
     // `isLive` is in the key so a reconnect reads the detail again. Behind
     // another tab nothing is read; coming back is one more key.
-    .task(id: "\(syncService.prsProjectionRevision):\(syncService.prsRemoteRevision):\(isLive):\(inputs.isActive)") {
-      guard inputs.isActive else { return }
+    .activeTabTask(id: "\(syncService.prsProjectionRevision):\(syncService.prsRemoteRevision):\(isLive)") { _ in
       #if DEBUG
       // `duo-work-pr` fixture: the seeded cache is all there is; no host to
       // reload from, and a reload would replace it with "unavailable".
@@ -563,7 +565,7 @@ private struct PrDetailPage: View, Equatable {
     .modifier(PrDetailPresentations(view: self))
   }
 
-  private var rateLimitWatchKey: String { "\(showsLive):\(isOnScreen):\(inputs.isActive)" }
+  private var rateLimitWatchKey: String { "\(showsLive):\(isOnScreen)" }
 
   /// The detail inside a pane: its title and ⋯ go to the pane's header row.
   private var embeddedDetail: some View {
@@ -770,6 +772,9 @@ private struct PrDetailPage: View, Equatable {
     let step = nextStep
     let canDraft = canRunPrActions && syncService.supportsRemoteAction("prs.setDraft")
     let canAutoMerge = canRunPrActions && syncService.supportsRemoteAction("prs.setAutoMerge")
+      if let offlineMachineName {
+        Section { Text(prMachineOfflineMessage(offlineMachineName)) }
+      }
       if isOpen {
         Section {
           Button { place.edit(.comment) } label: { Label("Comment", systemImage: "text.bubble") }
@@ -805,7 +810,7 @@ private struct PrDetailPage: View, Equatable {
             } label: {
               Label(step.mergeAnyway.bypass ? "Bypass rules and merge…" : "Merge anyway…", systemImage: "arrow.triangle.merge")
             }
-            .disabled(!canRunPrActions)
+            .disabled(!canRunLaneActions)
           }
           if canRerunChecks {
             Button { rerunChecks() } label: { Label("Re-run checks", systemImage: "arrow.clockwise") }
@@ -813,7 +818,7 @@ private struct PrDetailPage: View, Equatable {
           }
           if !currentPr.laneId.isEmpty {
             Button { triggerRebase() } label: { Label("Rebase lane", systemImage: "arrow.triangle.2.circlepath") }
-              .disabled(!canRunPrActions)
+              .disabled(!canRunLaneActions)
           }
         }
       }
@@ -833,7 +838,7 @@ private struct PrDetailPage: View, Equatable {
               cleanupChoice = .archive
               cleanupConfirmationPresented = true
             } label: { Label("Archive lane…", systemImage: "archivebox") }
-            .disabled(!canRunPrActions)
+            .disabled(!canRunLaneActions)
           }
         }
       }
@@ -958,11 +963,12 @@ private struct PrDetailPage: View, Equatable {
     switch action {
     case .readyForReview: return canRunPrActions && syncService.supportsRemoteAction("prs.setDraft")
     case .enableAutoMerge, .disableAutoMerge: return canRunPrActions && syncService.supportsRemoteAction("prs.setAutoMerge")
-    case .updateBranch: return canRunPrActions && !currentPr.laneId.isEmpty
+    case .updateBranch: return canRunLaneActions && !currentPr.laneId.isEmpty
+    case .resolveConflicts: return offlineMachineName == nil
     case .rerunChecks: return canRerunChecks
     case .merge: return canRunPrActions && (capabilities?.canMerge ?? actionAvailability.mergeEnabled)
     case .reopen: return canRunPrActions && shouldShowReopenAction
-    case .deleteBranch: return !currentPr.laneId.isEmpty && !waitingForRouteVerification
+    case .deleteBranch: return !currentPr.laneId.isEmpty && !waitingForRouteVerification && offlineMachineName == nil
     default: return true
     }
   }
@@ -1475,7 +1481,7 @@ private struct PrDetailPage: View, Equatable {
   /// PR in the same view starts its own loop.
   private var liveChecksPollKey: String? {
     let state = displayedState
-    guard isLive, isOnScreen, inputs.isActive, scenePhase == .active,
+    guard isLive, isOnScreen,
       state == "open" || state == "draft",
       hasAttemptedInitialLoad, checksAreRunning,
       liveChecksTarget != nil
@@ -1679,6 +1685,11 @@ private struct PrDetailPage: View, Equatable {
     commitTitle: String? = nil,
     commitBody: String? = nil
   ) {
+    // The computer can go off while a confirmation is open.
+    if let offlineMachineName {
+      toast = ADEToastMessage(text: "\(offlineMachineName) is offline", kind: .failure)
+      return
+    }
     // Stale-head guard: pass the SHA the status was computed against so GitHub
     // rejects (409) if the head advanced while the sheet was open.
     let expectedHeadSha = snapshot?.status?.headSha
@@ -1915,7 +1926,8 @@ private struct PrDetailPage: View, Equatable {
           state: context == .pane ? displayedState : nil,
           additions: currentPr.additions,
           deletions: currentPr.deletions,
-          compact: context == .pane
+          compact: context == .pane,
+          machineIsOffline: offlineMachineName != nil
         )
       },
       overflow: { moreMenuItems }
@@ -1992,12 +2004,13 @@ private struct PrDetailPage: View, Equatable {
       stack: nativeStackMembership.map { PrDuoStackMerge(position: $0.position, size: $0.size, count: stackMergeCount) },
       isDraft: isCurrentPrDraft,
       mergedSummary: mergedSummary,
-      canArchiveLane: !currentPr.laneId.isEmpty && canRunPrActions && !laneRestsOnCloud(currentPr.laneId, sync: syncService),
+      canArchiveLane: !currentPr.laneId.isEmpty && canRunLaneActions && !laneRestsOnCloud(currentPr.laneId, sync: syncService),
       canMergeAnyway: canRunPrActions
         && (nativeStackMembership == nil || stackMergeCount == 1 || syncService.supportsStackLayeredBypass),
       canOpenGitHub: canOpenCurrentPrInGitHub,
       conversation: conversationControls,
-      phase: detailPhase
+      phase: detailPhase,
+      mergeBlockedReason: offlineMachineName.map { "\($0) is offline" }
     )
   }
 
@@ -2309,6 +2322,8 @@ struct PrDuoDetailModel {
   /// Loading and unavailable draw inside the same view, so its chrome (the
   /// edge bar above all) is the same from the first frame.
   var phase: PrDuoPhase = .ready
+  /// Why no merge can start, whatever GitHub says of the PR.
+  var mergeBlockedReason: String? = nil
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
@@ -3401,7 +3416,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           default: break
           }
         },
-        cleanupLabel: actions.cleanupLabel
+        cleanupLabel: actions.cleanupLabel,
+        mergeBlockedReason: model.mergeBlockedReason
       )
     case .comment:
       PrDuoCommentCard(

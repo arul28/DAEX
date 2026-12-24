@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 
@@ -27,6 +28,7 @@ final class ChatThreadRegistry {
   private enum EngineQueueCommand: @unchecked Sendable {
     case ingest(ChatThreadIngest)
     case setAttached(Bool, generation: UInt64)
+    case barrier(CheckedContinuation<Void, Never>)
   }
 
   private var models: [ChatThreadKey: ChatThreadModel] = [:]
@@ -55,6 +57,7 @@ final class ChatThreadRegistry {
   private var metadataRevisionByKey: [ChatThreadKey: UInt64] = [:]
   private var liveBatches: [ChatThreadKey: [ChatThreadLiveEvent]] = [:]
   private var liveFlushScheduled = false
+  private var snapshotCounts: [ChatThreadKey: Int] = [:]
   /// Chats replaying missed events after a resumed subscribe. The host sends
   /// that replay as individual live frames (866 of them in one round-4 open);
   /// applied per run-loop turn they "stream in" and lose the bottom pin. They
@@ -67,6 +70,7 @@ final class ChatThreadRegistry {
   /// attach/detach transitions reach the engine in exact FIFO order.
   private var ingestQueues: [ChatThreadKey: AsyncStream<EngineQueueCommand>.Continuation] = [:]
   private var memoryWarningObserver: NSObjectProtocol?
+  private var entityStructureCancellable: AnyCancellable?
 
   init(store: ChatLogStore?, transport: ChatThreadTransport? = nil) {
     self.store = store
@@ -78,6 +82,20 @@ final class ChatThreadRegistry {
     ) { [weak self] _ in
       MainActor.assumeIsolated {
         self?.evictForMemoryWarning()
+      }
+    }
+    entityStructureCancellable = WorkThreadEntityDirectory.shared.structurePublisher.sink { [weak self] _ in
+      self?.rewarmAttachedForEntityStructure()
+    }
+  }
+
+  private func rewarmAttachedForEntityStructure() {
+    for key in attachCounts.keys {
+      guard let model = models[key] else { continue }
+      let engine = model.engine
+      let rowId = model.readerPlace?.rowId
+      Task.detached(priority: .userInitiated) {
+        await engine.rewarmForEntityStructureIfNeeded(readerRowId: rowId)
       }
     }
   }
@@ -132,6 +150,7 @@ final class ChatThreadRegistry {
 
   /// Reads the chat this launch opens on, before anything is drawn.
   func openAtLaunch(_ key: ChatThreadKey) {
+    WorkChatFirstOpenPrewarm.cancel()
     openedByLaunch = key
     model(for: key)
   }
@@ -163,6 +182,7 @@ final class ChatThreadRegistry {
   /// A view is showing this chat: never evict it while attached, and flush any
   /// deferred background log work synchronously on the engine before first paint.
   func attach(_ key: ChatThreadKey) -> ChatThreadModel {
+    WorkChatFirstOpenPrewarm.cancel()
     let previousCount = attachCounts[key] ?? 0
     attachCounts[key] = previousCount + 1
     var transitionGeneration: UInt64?
@@ -179,6 +199,13 @@ final class ChatThreadRegistry {
       // Route attach through the ordered engine queue so any flushed live batch
       // lands in the engine before the urgent attach fold builds the first frame.
       ingestQueues[key]?.yield(.setAttached(true, generation: generation))
+      if attachedModel.untrackedFrame != nil {
+        let engine = attachedModel.engine
+        let rowId = attachedModel.readerPlace?.rowId
+        Task.detached(priority: .userInitiated) {
+          await engine.rewarmForEntityStructureIfNeeded(readerRowId: rowId)
+        }
+      }
     }
     return attachedModel
   }
@@ -204,6 +231,9 @@ final class ChatThreadRegistry {
       loadSavedLog(of: model, priority: priority)
     }
     trimToWarmLimit()
+    if attachCounts.isEmpty, openedByLaunch == nil {
+      WorkChatFirstOpenPrewarm.scheduleIfNeeded()
+    }
   }
 
   /// Keep the attached chats and every live turn; drop the rest.
@@ -221,6 +251,7 @@ final class ChatThreadRegistry {
 
   func routeSnapshot(_ input: ChatThreadSnapshotInput, key: ChatThreadKey) {
     guard models[key] != nil else { return }
+    snapshotCounts[key, default: 0] += 1
     if pendingRecoveryKeys.contains(key) {
       recoverySnapshotRoutedKeys.insert(key)
     }
@@ -254,6 +285,30 @@ final class ChatThreadRegistry {
         self?.flushLiveBatches()
       }
     }
+  }
+
+  /// How many answers to a subscribe reached this chat, for `saveAnswer`.
+  func snapshotCount(for key: ChatThreadKey) -> Int {
+    snapshotCounts[key] ?? 0
+  }
+
+  /// Waits for the computer's next answer about a chat with no page, and for
+  /// it to be on disk with what the computer replayed after it.
+  func saveAnswer(for key: ChatThreadKey, after count: Int, within limit: Duration) async -> Bool {
+    let clock = ContinuousClock()
+    let end = clock.now + limit
+    while snapshotCount(for: key) == count || catchUps[key] != nil {
+      guard clock.now < end, !Task.isCancelled, models[key] != nil else { return false }
+      try? await Task.sleep(for: .milliseconds(80))
+    }
+    guard let engine = models[key]?.engine else { return false }
+    // Behind the answer in the chat's own queue.
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+      guard let queue = ingestQueues[key] else { return done.resume() }
+      if case .terminated = queue.yield(.barrier(done)) { done.resume() }
+    }
+    await engine.flushPersistence()
+    return true
   }
 
   func routeOlderPage(_ page: ChatThreadOlderPageInput, key: ChatThreadKey) {
@@ -542,7 +597,7 @@ final class ChatThreadRegistry {
     func record(_ result: String, attempt: Int) {
       ScrollDiagnostics.shared.event("thread.olderPage", [
         "machine": key.machineKey,
-        "scope": key.scope.storageKey,
+        "scope": key.scope.label,
         "request": requestKind,
         "attempt": attempt,
         "ms": Int((CACurrentMediaTime() - started) * 1000),
@@ -610,6 +665,8 @@ final class ChatThreadRegistry {
           await engine.ingest(input)
         case .setAttached(let attached, let generation):
           await engine.setAttached(attached, generation: generation)
+        case .barrier(let done):
+          done.resume()
         }
       }
     }
@@ -703,6 +760,7 @@ final class ChatThreadRegistry {
     models.removeValue(forKey: key)
     engineInstanceIdByKey.removeValue(forKey: key)
     olderLoads.removeValue(forKey: key)
+    snapshotCounts.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
     metadataRevisionByKey.removeValue(forKey: key)

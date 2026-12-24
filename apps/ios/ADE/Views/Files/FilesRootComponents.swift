@@ -19,8 +19,7 @@ struct FilesTreeHeaderRow: View {
       FilesWorkspacePickerDropdown(
         workspaces: workspaces,
         lanes: lanes,
-        selectedWorkspaceId: $selectedWorkspaceId,
-        isLive: isLive
+        selectedWorkspaceId: $selectedWorkspaceId
       )
       if showsSearch {
         Button(action: onSearch) {

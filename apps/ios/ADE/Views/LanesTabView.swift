@@ -4,9 +4,9 @@ import SwiftUI
 /// narrowed so a publish that changes none of it does not re-render the tab.
 /// While the tab is hidden only navigation requests and the project are
 /// tracked: a hidden tab used to re-render on every sync publish (~190 body
-/// passes in a minute on the PRs tab).
+/// passes in a minute on the PRs tab). The rest stays as last drawn, so a tab
+/// switch redraws nothing.
 struct LanesRootInputs: Equatable {
-  var isActive = false
   /// The open project, as the rows and the tab's place are keyed.
   var scope = ""
   var activeProjectId: String?
@@ -20,15 +20,17 @@ struct LanesRootInputs: Equatable {
   var suppressHydrationNotices = false
   var activeLaneDeletionError: String?
   var laneDeletionsKeptIds: [String] = []
-  var lanesProjectionRevision = 0
-  var rosterRevision = 0
   var laneGithubPrItems: [GitHubPrListItem] = []
   var pendingLaneDeletionIds: Set<String> = []
   var focusedMachineKey: String?
   var focusedMachineName = ""
+  /// The open computer is a DAEX Cloud one, which never says it is offline.
+  var focusedIsCloud = false
   var hasHostProfile = false
-  /// Each machine's row state ("parked", "offline"; "live" while live): a
-  /// change redraws the other machines' rows at once.
+  /// The other machines that can be read: a change reads them again.
+  var liveMachineKeys: [String] = []
+  /// The other machines whose lanes show, each with how its rows are drawn: a
+  /// change redraws them at once.
   var machineStateKeys: [String] = []
   /// False while the focused machine is off past its reconnect window.
   var focusedListsWork = true
@@ -38,32 +40,44 @@ struct LanesRootInputs: Equatable {
   var keptCloudLanes: [CloudLaneWithoutComputer] = []
   /// Lane launches ("New computer") of this project the phone still shows.
   var keptCloudLaneLaunchCount = 0
+  /// Each DAEX Cloud computer and whether it is up: a lane's page, its menu
+  /// and "Computer deleted" follow that.
+  var cloudComputersUp: [String: Bool] = [:]
+  /// The ones the idle cleanup deletes soon, and when (ms).
+  var cloudDeletions: [String: Double] = [:]
+  var projectName: String?
+  /// The project's logo, in the header.
+  var projectIconDataUrl: String?
 
   @MainActor
-  init(_ sync: SyncService, fleet: MachineFleet, isActive: Bool) {
-    self.isActive = isActive
-    scope = sync.screenScope
+  init(_ sync: SyncService, fleet: MachineFleet, isActive: Bool, lastDrawn: LanesRootInputs? = nil) {
+    let scope = sync.screenScope
+    let kept = lastDrawn?.scope == scope ? lastDrawn : nil
+    if !isActive, let kept { self = kept }
+    self.scope = scope
     // The account view (no computer's copy open) is a project too: its ADE
     // Cloud lanes poll and reset on a switch like a computer's project.
     activeProjectId = sync.activeProjectId ?? sync.activeAccountProjectId.map { "account:\($0)" }
     requestedLaneNavigationId = sync.requestedLaneNavigation?.id
-    guard isActive else { return }
+    // A hidden tab reads once, for its first frame (`TabsAhead`).
+    guard isActive || kept == nil else { return }
     isConnected = sync.connectionState == .connected
     presentedConnectionState = sync.presentedConnectionState
     laneStatus = sync.status(for: .lanes)
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     activeLaneDeletionError = sync.activeLaneDeletionError
     laneDeletionsKeptIds = sync.activeLaneDeletionsKept.map(\.id)
-    lanesProjectionRevision = sync.lanesProjectionRevision
-    rosterRevision = sync.rosterRevision
     laneGithubPrItems = sync.laneGithubPrItems
     pendingLaneDeletionIds = sync.pendingLaneDeletionIds
     focusedMachineKey = sync.focusedMachineKey
     focusedMachineName = sync.focusedMachineDisplayName
+    focusedIsCloud = sync.isCloudFleetKey(sync.focusedMachineKey)
     hasHostProfile = sync.activeHostProfile != nil
-    // Which machines list their lanes, and which have a live link to read
-    // them through.
-    machineStateKeys = fleet.listedMachines.map { "\($0.machineKey)=\($0.state == .live ? "live" : "listed")" }
+    liveMachineKeys = fleet.liveMachineKeys
+    machineStateKeys = fleet.shownMachines.map { machine in
+      let state = machine.state == .live ? "live" : String(describing: machine.rowState)
+      return "\(machine.machineKey)=\(state)"
+    }
     focusedListsWork = sync.focusedMachineListsWork
     let origin = sync.cloudProjectOrigin
     cloudProjectOrigin = origin
@@ -73,11 +87,24 @@ struct LanesRootInputs: Equatable {
         .sorted { ($0.since ?? 0) > ($1.since ?? 0) }
     } ?? []
     keptCloudLaneLaunchCount = origin.map { AccountCloudLaunchStore.shared.openLaneLaunches(origin: $0).count } ?? 0
+    cloudComputersUp = Dictionary(
+      sync.cloudServerInstances.map { ($0.id, $0.isAwake) }, uniquingKeysWith: { first, _ in first }
+    )
+    // A held one was not deleted, because its work could not be saved.
+    cloudDeletions = Dictionary(
+      (AccountCloudStore.shared.account?.dueForDeletion ?? [])
+        .filter { $0.held == nil && AccountCloudStore.shared.deletingSoon(instanceId: $0.instanceId) != nil }
+        .map { ($0.instanceId, $0.deletesAt) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    let project = sync.projects.first { $0.id == sync.activeProjectId }
+    projectName = project?.displayName ?? sync.activeProject?.displayName
+    projectIconDataUrl = project?.iconDataUrl
   }
 }
 
 /// The Lanes tab: a thin shell that turns `SyncService`'s publishes into
-/// `LanesRootInputs`; the screen behind it is `.equatable()` on them (the
+/// `LanesRootInputs`; the screen behind it is a `SteadyView` on them (the
 /// Work tab's pattern).
 struct LanesTabShell: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -88,32 +115,40 @@ struct LanesTabShell: View {
   @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
   var isActive = true
 
+  @MainActor
+  private final class LastDrawn {
+    var inputs: LanesRootInputs?
+  }
+  @State private var lastDrawn = LastDrawn()
+  @State private var steady = SteadyViewHolder<LanesTabView>()
+
+  private var inputs: LanesRootInputs {
+    let next = LanesRootInputs(syncService, fleet: machineFleet, isActive: isActive, lastDrawn: lastDrawn.inputs)
+    lastDrawn.inputs = next
+    return next
+  }
+
   var body: some View {
-    LanesTabView(
-      syncService: syncService,
-      machineFleet: machineFleet,
-      isActive: isActive,
-      inputs: LanesRootInputs(syncService, fleet: machineFleet, isActive: isActive)
-    )
-    .equatable()
+    steady(LanesTabView(syncService: syncService, machineFleet: machineFleet, isActive: isActive, inputs: inputs))
   }
 }
 
 struct LanesTabView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.duoLayout) var duoLayout
-  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
   /// The rows, what is open, and the other machines' lanes.
   @StateObject var model: LanesRootModel
   @Namespace private var laneTransitionNamespace
-  let isActive: Bool
+  /// Only for the first frame of a project's rows. What runs with the tab
+  /// reads `\.tabIsActive`, so a switch does not draw the screen again.
+  private let isActive: Bool
   let inputs: LanesRootInputs
 
   nonisolated static func == (lhs: LanesTabView, rhs: LanesTabView) -> Bool {
-    lhs.isActive == rhs.isActive && lhs.inputs == rhs.inputs
+    lhs.inputs == rhs.inputs
   }
 
   init(syncService: SyncService, machineFleet: MachineFleet, isActive: Bool, inputs: LanesRootInputs) {
@@ -124,7 +159,6 @@ struct LanesTabView: View, Equatable {
     _model = StateObject(wrappedValue: LanesRootModel(
       sync: syncService,
       fleet: machineFleet,
-      isActive: isActive,
       pinnedLaneIds: Self.pinnedLaneIds(UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
     ))
   }
@@ -147,12 +181,12 @@ struct LanesTabView: View, Equatable {
   @State var addLaneSheetPresented = false
   @State var openLaneIds: [String] = []
   private static let pinnedLaneIdsKey = "ade.lanes.pinnedIds"
-  @AppStorage(LanesTabView.pinnedLaneIdsKey) private var pinnedLaneIdsStorage: String = ""
+  @SavedSetting(LanesTabView.pinnedLaneIdsKey) private var pinnedLaneIdsStorage: String = ""
   /// How the list is cut (desktop's Group by State / List).
-  @AppStorage("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
+  @SavedSetting("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
   /// State-group collapse markers. Groups that start folded record an explicit
   /// open (`open:<id>`); groups that start open record an explicit close.
-  @AppStorage("ade.lanes.collapsedStateGroups") var laneStateGroupMarkersStorage = ""
+  @SavedSetting("ade.lanes.collapsedStateGroups") var laneStateGroupMarkersStorage = ""
   @State var primaryBranches: [GitBranchSummary] = []
   @State var primaryBranchLaneId: String?
   @State var primaryBranchError: String?
@@ -214,6 +248,24 @@ struct LanesTabView: View, Equatable {
     laneAllowsLiveActions(connectionState: syncService.presentedConnectionState, laneStatus: laneStatus)
   }
 
+  /// The link as a pass draws it. One behind another tab (a fold, a turn of an
+  /// iPad) can draw a link that `inputs`, still as last shown, says nothing of.
+  private struct DrawnLink: Equatable {
+    let state: RemoteConnectionState
+    let lanes: SyncDomainStatus
+    let listsWork: Bool
+  }
+
+  private var link: DrawnLink {
+    DrawnLink(
+      state: syncService.presentedConnectionState,
+      lanes: laneStatus,
+      listsWork: syncService.focusedMachineListsWork
+    )
+  }
+
+  @State private var linkRedraws = 0
+
   /// Fleet-aware live-action check for a specific lane row: remote lanes on a
   /// live fleet machine remain actionable even while the focused machine is offline.
   func canRunLiveActions(for laneId: String) -> Bool {
@@ -241,45 +293,31 @@ struct LanesTabView: View, Equatable {
     ADEMotion.allowsMatchedGeometry(reduceMotion: reduceMotion) ? laneTransitionNamespace : nil
   }
 
-  var lanesProjectionReloadKey: String? {
-    guard isActive else { return nil }
-    return "\(inputs.scope)|\(syncService.lanesProjectionRevision)|\(syncService.presentedConnectionState == .connected)"
+  var lanesProjectionReloadKey: String {
+    "\(inputs.scope)|\(syncService.lanesProjectionRevision)|\(syncService.presentedConnectionState == .connected)"
   }
 
-  var primaryBranchReloadKey: String? {
-    guard isActive else { return nil }
-    return "\(primaryLane?.id ?? "none")-\(canRunLiveActions)"
+  var primaryBranchReloadKey: String {
+    "\(primaryLane?.id ?? "none")-\(canRunLiveActions)"
   }
 
-  /// Re-read the other machines while the tab is visible and active in the
-  /// foreground, for the focused or account-scoped project, and again when a
-  /// machine's live link comes or goes.
+  /// Reads the other machines while the tab is on screen, for the focused or
+  /// account-scoped project, and again when a machine's live link comes or goes.
   var remoteLanesPollKey: String? {
-    guard isActive,
-          scenePhase == .active,
-          let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
+    guard let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
+    return "\(projectId)|\(inputs.liveMachineKeys.joined(separator: ","))"
+  }
+
+  /// Which other machines show, and how: their rows change with it at once.
+  private var remoteLanesShownKey: String? {
+    guard let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
     return "\(projectId)|\(inputs.machineStateKeys.joined(separator: ","))"
-  }
-
-  var laneNavigationRequestKey: String? {
-    guard isActive else { return nil }
-    return syncService.requestedLaneNavigation?.id
-  }
-
-  var lanesRecoveryKey: String? {
-    guard isActive else { return nil }
-    return inputs.activeProjectId ?? ""
-  }
-
-  /// Nil while the tab is hidden, so it regroups nothing there.
-  private var laneRegroupTime: Date? {
-    isActive ? laneListPresentation.stateGrouping.nextBoundary : nil
   }
 
   /// The lane other devices see as open here. A lane whose ADE Cloud computer
   /// is not up has nobody to tell.
   private var presenceLaneId: String? {
-    guard isActive, let laneId = openLaneId, model.knowsLane(laneId) else { return nil }
+    guard let laneId = openLaneId, model.knowsLane(laneId) else { return nil }
     if let fleetKey = workParseRemoteLaneId(laneId)?.machineKey ?? syncService.focusedMachineKey,
        cloudLaneShowsAtRest(fleetKey: fleetKey, sync: syncService) { return nil }
     return laneId
@@ -298,68 +336,68 @@ struct LanesTabView: View, Equatable {
     }
     .adeToast($model.toast)
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
-    .onChange(of: presenceLaneId, initial: true) { previous, laneId in
-      if let previous, previous != laneId { syncService.releaseLaneOpen(laneId: previous) }
-      if let laneId { syncService.announceLaneOpen(laneId: laneId) }
-    }
+    .modifier(LanesTabPresence(laneId: presenceLaneId, sync: syncService))
     // Times the "Waiting for live lane actions" notice: shown only if the wait
-    // outlasts the routine re-sync a visit starts.
-    .task(id: isActive && laneLiveActionsWaiting) {
-      laneLiveActionWaitIsLong = false
-      guard isActive, laneLiveActionsWaiting else { return }
-      try? await Task.sleep(for: .seconds(4))
-      guard !Task.isCancelled else { return }
-      laneLiveActionWaitIsLong = true
+    // outlasts the routine re-sync a visit starts. A wait that goes on over a
+    // tab switch keeps its notice.
+    .activeTabTask(id: laneLiveActionsWaiting) { waiting in
+      if waiting { try? await Task.sleep(for: .seconds(4)) }
+      guard !Task.isCancelled, laneLiveActionWaitIsLong != waiting else { return }
+      laneLiveActionWaitIsLong = waiting
     }
     // Showing Lanes (a tab switch or a project open) checks the connection the
     // way Settings used to by accident; it never blocks the list.
-    .task(id: lanesRecoveryKey) {
-      guard lanesRecoveryKey != nil else { return }
+    .activeTabTask(id: inputs.activeProjectId ?? "") { _ in
       syncService.recoverConnectionsIfStale(reason: "lanes.appear")
     }
   }
 
+  private func reloadProjection(_ reloadKey: String) async {
+    guard lastHandledLanesProjectionKey != reloadKey || laneSnapshots.isEmpty else { return }
+    let now = Date()
+    if !laneSnapshots.isEmpty {
+      let elapsed = now.timeIntervalSince(lastLanesLocalProjectionReload)
+      if elapsed < 0.35 {
+        try? await Task.sleep(for: .milliseconds(max(1, Int((0.35 - elapsed) * 1_000))))
+        guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
+      }
+    }
+    lastLanesLocalProjectionReload = Date()
+    let needsInitialRemoteHydration = laneSnapshots.isEmpty
+      && syncService.presentedConnectionState == .connected
+      && laneStatus.phase != .ready
+    await reload(refreshRemote: needsInitialRemoteHydration)
+    guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
+    lastHandledLanesProjectionKey = reloadKey
+  }
+
+  /// Hidden, the tab draws nothing for a link that changes: it draws again when
+  /// it comes forward on another link than it drew.
+  private var lanesOnCurrentLink: some View {
+    let _ = linkRedraws
+    let drawn = link
+    return lanesRootContent
+      .onActiveTabChange(synced: { link }) { if $0 != drawn { linkRedraws += 1 } }
+  }
+
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.lanesBody)
-    lanesRootContent
-    .task(id: primaryBranchReloadKey) {
-      guard primaryBranchReloadKey != nil else { return }
+    lanesOnCurrentLink
+    .activeTabTask(id: primaryBranchReloadKey) { _ in
       await refreshPrimaryBranches(force: false)
     }
-    .task(id: lanesProjectionReloadKey) {
-      guard let reloadKey = lanesProjectionReloadKey else { return }
-      guard lastHandledLanesProjectionKey != reloadKey || laneSnapshots.isEmpty else { return }
-      let now = Date()
-      if !laneSnapshots.isEmpty {
-        let elapsed = now.timeIntervalSince(lastLanesLocalProjectionReload)
-        if elapsed < 0.35 {
-          try? await Task.sleep(for: .milliseconds(max(1, Int((0.35 - elapsed) * 1_000))))
-          guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
-        }
-      }
-      lastLanesLocalProjectionReload = Date()
-      let needsInitialRemoteHydration = laneSnapshots.isEmpty
-        && syncService.presentedConnectionState == .connected
-        && laneStatus.phase != .ready
-      await reload(refreshRemote: needsInitialRemoteHydration)
-      guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
-      lastHandledLanesProjectionKey = reloadKey
-    }
+    .activeTabTask(synced: { lanesProjectionReloadKey }, reloadProjection)
     // Their lanes are listed from what this phone holds, before any answer.
-    .onChange(of: remoteLanesPollKey, initial: true) { _, key in
-      guard key != nil else { return }
+    .onActiveTabChange(of: remoteLanesShownKey) { _ in
       remoteLanes.showKnown(sync: syncService, fleet: machineFleet)
     }
-    .task(id: remoteLanesPollKey) {
-      guard remoteLanesPollKey != nil else { return }
+    .activeTabTask(id: remoteLanesPollKey, inForegroundOnly: true) { _ in
       while !Task.isCancelled {
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         try? await Task.sleep(nanoseconds: LaneRemoteMachinesModel.refreshIntervalNanoseconds)
       }
     }
-    .onChange(of: isActive) { _, active in
-      if active { model.readPhoneForFirstFrame() }
-    }
+    .onActiveTabChange(of: true) { _ in model.readPhoneForFirstFrame() }
     .onChange(of: inputs.scope) { _, scope in
       // The tab stays mounted across a project switch: the new project's own
       // rows take the place of the previous one's in this same frame.
@@ -370,14 +408,10 @@ struct LanesTabView: View, Equatable {
       primaryBranchLaneId = nil
       errorMessage = nil
     }
-    // Keyed on the tab being active and the request id, so it runs on
-    // appear, when the tab comes forward, and for each new request. A lane
-    // this phone knows opens in the frame the tab appears in.
-    .onChange(of: laneNavigationRequestKey, initial: true) { _, key in
-      if key != nil { openRequestedLaneIfKnown() }
-    }
-    .task(id: laneNavigationRequestKey) {
-      guard laneNavigationRequestKey != nil else { return }
+    // Runs on appear, when the tab comes forward, and for each new request. A
+    // lane this phone knows opens in the frame the tab appears in.
+    .onActiveTabChange(of: inputs.requestedLaneNavigationId) { _ in openRequestedLaneIfKnown() }
+    .activeTabTask(id: inputs.requestedLaneNavigationId) { _ in
       await handleRequestedLaneNavigation()
     }
     .onChange(of: searchText) { _, _ in refreshLaneListPresentation() }
@@ -388,8 +422,7 @@ struct LanesTabView: View, Equatable {
     // A lane leaves Active (or turns Stale) when its window ends, with no new
     // data to say so: regroup at that moment. Replaced whenever the grouping
     // changes, and cancelled while the tab is off screen.
-    .task(id: laneRegroupTime) {
-      guard let boundary = laneRegroupTime else { return }
+    .activeTabTask(id: laneListPresentation.stateGrouping.nextBoundary) { boundary in
       let wait = boundary.timeIntervalSinceNow + 1
       if wait > 0 {
         try? await Task.sleep(for: .seconds(wait))
@@ -398,11 +431,9 @@ struct LanesTabView: View, Equatable {
       refreshLaneListPresentation()
     }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
-    .onChange(of: syncService.rosterRevision) { _, _ in model.recountFromRoster() }
+    .onActiveTabChange(synced: { syncService.rosterRevision }) { model.recountFromRoster(revision: $0) }
     .onChange(of: remoteLanes.hasRead) { _, _ in model.forgetRestoredLaneIfGone() }
-    .task(id: isActive && model.needsRowsForRestoredLane) {
-      if isActive, model.needsRowsForRestoredLane { await reload() }
-    }
+    .activeTabTask(id: model.needsRowsForRestoredLane ? true : nil) { _ in await reload() }
     .onChange(of: remoteLanes.machines) { _, machines in
       // A machine that left the list cannot stay the filter: it would hide
       // every row, this machine's too.
@@ -500,7 +531,7 @@ struct LanesTabView: View, Equatable {
           case .lane(let laneId):
             laneDestination(laneId)
           case .diff(let request):
-            LaneDiffScreen(request: request, pushed: true, isActive: isActive) { model.closeDiff() }
+            LaneDiffScreen(request: request, pushed: true) { model.closeDiff() }
           }
         }
     }
@@ -619,6 +650,21 @@ struct LanesTabView: View, Equatable {
       } else {
         handleBlockedLiveAction()
       }
+    }
+  }
+}
+
+/// Tells other devices which lane is open here, for as long as the tab is on
+/// screen.
+private struct LanesTabPresence: ViewModifier {
+  let laneId: String?
+  let sync: SyncService
+  @Environment(\.tabIsActive) private var tabIsActive
+
+  func body(content: Content) -> some View {
+    content.onChange(of: tabIsActive ? laneId : nil, initial: true) { previous, laneId in
+      if let previous, previous != laneId { sync.releaseLaneOpen(laneId: previous) }
+      if let laneId { sync.announceLaneOpen(laneId: laneId) }
     }
   }
 }

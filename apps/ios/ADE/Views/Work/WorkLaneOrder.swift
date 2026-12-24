@@ -250,21 +250,6 @@ func workHeaderlessLaneIds(
 
 // MARK: - Shared date parsing
 
-private let workLaneOrderISO8601: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let workLaneOrderISO8601NoFractional: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
-
 func workLaneOrderParsedDate(_ value: String?) -> Date? {
-  guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-    return nil
-  }
-  return workLaneOrderISO8601.date(from: trimmed) ?? workLaneOrderISO8601NoFractional.date(from: trimmed)
+  RemoteRosterTimestamp.parseDate(value)
 }

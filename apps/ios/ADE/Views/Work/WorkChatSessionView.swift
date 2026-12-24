@@ -1337,6 +1337,8 @@ struct WorkChatSessionView: View, Equatable {
   @StateObject var textSelection = WorkMessageTextSelectionModel()
   /// The skill chip sheet: one per chat surface, asked for by chips in cells.
   @StateObject var skillInstructions = WorkSkillInstructionsModel()
+  /// The team board sheet: one per chat surface, asked for by Swarm links in cells.
+  @StateObject var teamBoard = WorkTeamBoardPresenter()
   @State var composerSettingMutationInFlight = false
   @State var composerSettingMutationGeneration = 0
   @State var pendingCodexFastMode: Bool?
@@ -2528,9 +2530,18 @@ struct WorkChatSessionView: View, Equatable {
     timelinePresentation.visibleEntries
   }
 
+  private var ctoVisibleSnapshot: (entries: [WorkTimelineRenderEntry], spawns: CtoTurnTrackedSpawns) {
+    ctoVisibleEntriesCache.snapshot(
+      key: frame.map { "\(session.id)#\($0.revision)" },
+      visibleEntries: visibleTimeline,
+      renderEntries: timelinePresentation.renderEntries,
+      activity: turnToolActivity
+    )
+  }
+
   var ctoTurnTrackedSpawns: CtoTurnTrackedSpawns {
     guard ctoLive != nil else { return .empty }
-    return ctoDeriveTurnTrackedSpawns(entries: visibleTimeline, activity: turnToolActivity)
+    return ctoVisibleSnapshot.spawns
   }
 
   var visibleTimelineRenderEntries: [WorkTimelineRenderEntry] {
@@ -2538,9 +2549,7 @@ struct WorkChatSessionView: View, Equatable {
     guard ctoLive != nil else { return entries }
     // The CTO thread shows its replies, not its work: drop the rows here, not
     // in the row view, so they leave no empty row (and its spacing) behind.
-    return ctoVisibleEntriesCache.entries(key: frame.map { "\(session.id)#\($0.revision)" }) {
-      ctoThreadEntries(entries, activity: turnToolActivity, spawns: ctoTurnTrackedSpawns)
-    }
+    return ctoVisibleSnapshot.entries
   }
 
   var latestScrollTargetId: String {
@@ -4086,6 +4095,7 @@ struct WorkChatSessionView: View, Equatable {
             .environment(\.workMessageTextSelection, textSelection)
             .environment(\.workSkillInstructions, skillInstructions)
             .environment(\.workTeamBoardSessionId, session.id)
+            .environment(\.workTeamBoard, teamBoard)
             .environment(\.workProofCitations, proofCitationContext)
             .environment(\.workSceneBridge, sceneBridge)
             .environment(\.workHeldTools, heldTools)
@@ -4707,6 +4717,7 @@ struct WorkChatSessionView: View, Equatable {
         }
         .environment(\.workSkillInstructions, skillInstructions)
         .environment(\.workTeamBoardSessionId, session.id)
+        .environment(\.workTeamBoard, teamBoard)
         .adeToast($reactionToast)
         .onChange(of: timelinePresentation.signature) { _, _ in
           pruneAssistantReactionOverrides()
@@ -4729,6 +4740,9 @@ struct WorkChatSessionView: View, Equatable {
           )
           .presentationDetents([.medium, .large])
           .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $teamBoard.isPresented) {
+          WorkTeamBoardView(sessionId: session.id, syncService: SyncMenuSafePublisher.shared.service)
         }
         .sheet(isPresented: $artifactDrawerPresented, onDismiss: { proofDrawerFocus = nil }) {
           WorkProofSheet(
@@ -7046,7 +7060,8 @@ struct WorkComposerMachineTag: View {
 
   private func label(movable: Bool) -> some View {
     // The model chip keeps its room first. A narrow composer shows only the
-    // computer icon; its label still names the computer.
+    // computer icon, and none where not even that fits (Stop and Send both
+    // there on a small screen): the chat's header names the computer too.
     ViewThatFits(in: .horizontal) {
       HStack(spacing: 4) {
         icon
@@ -7060,6 +7075,7 @@ struct WorkComposerMachineTag: View {
         }
       }
       icon
+      Color.clear.frame(width: 0, height: 0)
     }
     .foregroundStyle(ADEColor.textMuted)
     .padding(.horizontal, 4)

@@ -1,4 +1,3 @@
-import ActivityKit
 import Foundation
 import UIKit
 import UserNotifications
@@ -161,6 +160,7 @@ final class PushNotificationService: ObservableObject {
     private let prefsKey = ADESharedContainer.pushPreferencesKey
     private let diagnosticsKey = "ade.push.diagnostics"
     private let accountMutesKey = "ade.push.accountMutedSessions.v1"
+    private let liveActivitiesAuthorizedKey = "ade.push.liveActivitiesAuthorized.v1"
 
     private init() {
         let loadedPrefs = Self.loadPrefs(from: defaults, key: prefsKey)
@@ -176,7 +176,9 @@ final class PushNotificationService: ObservableObject {
         let cachedMutes = defaults.dictionary(forKey: accountMutesKey)
         self.accountMutedOwnerId = cachedMutes?["ownerId"] as? String
         self.accountMutedSessionIds = Set(cachedMutes?["sessionIds"] as? [String] ?? [])
-        self.liveActivitiesAuthorized = ActivityAuthorizationInfo().areActivitiesEnabled
+        // The last answer, not a new question: this runs at launch and asking
+        // waits for the system. `LiveActivityService.start` brings the new one.
+        self.liveActivitiesAuthorized = defaults.object(forKey: liveActivitiesAuthorizedKey) as? Bool ?? true
         self.registrationState = PushRegistrationState(rawValue: loadedDiagnostics.registrationStateRaw) ?? .notDetermined
         if migratedTransientFailure {
             persistDiagnostics()
@@ -200,9 +202,7 @@ final class PushNotificationService: ObservableObject {
     func refreshNotificationSettings() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         publishIfChanged(\.permissionStatus, settings.authorizationStatus)
-        updateLiveActivitiesAuthorization(
-            ActivityAuthorizationInfo().areActivitiesEnabled
-        )
+        updateLiveActivitiesAuthorization(await LiveActivitySystem.areActivitiesEnabled())
     }
 
     /// Request notification authorization (full prompt, not provisional) and
@@ -410,7 +410,13 @@ final class PushNotificationService: ObservableObject {
     }
 
     func updateLiveActivitiesAuthorization(_ enabled: Bool) {
-        publishIfChanged(\.liveActivitiesAuthorized, enabled)
+        if liveActivitiesAuthorized != enabled {
+            liveActivitiesAuthorized = enabled
+            // Off the main thread, as `persistDiagnostics`.
+            let defaults = self.defaults
+            let key = liveActivitiesAuthorizedKey
+            Self.diagnosticsWriteQueue.async { defaults.set(enabled, forKey: key) }
+        }
         if enabled {
             didRequestAuthorizationOffTokenClear = false
             return

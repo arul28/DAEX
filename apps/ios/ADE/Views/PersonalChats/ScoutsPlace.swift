@@ -178,6 +178,9 @@ final class ScoutsPlace: ObservableObject {
     AppRestorationStore.shared.setRoute(isEmpty ? nil : routes, for: .scouts, scope: scope)
   }
 
+  /// The tab opens on a scout or a chat, not on its list.
+  static var tabOpensOnPage: Bool { restored(.tab) != nil }
+
   private static func restored(_ page: Page) -> ScoutsSelection? {
     // The Hub's page starts at its list, but for the one a launch reopens.
     guard !isPreview, page == .tab || HubCardsModel.shared.reopensScouts,

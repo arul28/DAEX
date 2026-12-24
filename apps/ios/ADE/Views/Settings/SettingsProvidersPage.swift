@@ -1433,7 +1433,7 @@ struct SettingsCustomProviderRow: View {
 /// the provider, and the computers are rows inside it. The maker's banner
 /// (`ProviderHero`) carries the name, so the bar carries no second copy of it.
 struct SettingsProviderDetailPage: View {
-  @AppStorage(StreamerMode.key) private var streamerMode = false
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let syncService: SyncService
   let provider: SettingsEverywhereProvider
   @ObservedObject var logins: ProviderLoginsModel

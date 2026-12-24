@@ -412,7 +412,7 @@ final class DatabaseService {
       openedPrepared = openPreparedDatabase()
       if !openedPrepared {
         try resetDisposableDatabaseIfNeeded(at: dbURL)
-        try openConnection(at: dbURL)
+        if db == nil { try openConnection(at: dbURL) }
         try migrateAndPrepare()
       }
     } catch {
@@ -3560,10 +3560,11 @@ final class DatabaseService {
 
   /// Opens a file this build already prepared, without the bootstrap, the
   /// table scans or a write: they held the first frame of every launch.
-  /// False leaves nothing open and the caller takes the full path. That is the
-  /// answer for a new, upgraded or legacy file, for one whose schema anything
-  /// changed since (SQLite moves `schema_version` on every schema change), and
-  /// for one that cannot be read.
+  /// False sends the caller down the full path. That is the answer for a new,
+  /// upgraded or legacy file, for one whose schema anything changed since
+  /// (SQLite moves `schema_version` on every schema change), and for one that
+  /// cannot be read. A file that only lacks this build's stamp stays open, so
+  /// the full path goes on with that connection.
   private func openPreparedDatabase() -> Bool {
     guard fileManager.fileExists(atPath: dbURL.path) else { return false }
     do {
@@ -3579,6 +3580,7 @@ final class DatabaseService {
         try applyWriterPragmas()
         return true
       }
+      return false
     } catch {
       // The full path reports what is wrong with the file.
     }
@@ -4122,9 +4124,10 @@ final class DatabaseService {
       currentStatement.append(contentsOf: line)
       currentStatement.append("\n")
 
+      // Only a semicolon ends a statement, so the other lines need no look at
+      // the whole of it.
+      guard line.utf8.contains(UInt8(ascii: ";")) else { continue }
       let trimmed = currentStatement.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { continue }
-
       let isComplete = trimmed.withCString { sqlite3_complete($0) == 1 }
       guard isComplete else { continue }
 
@@ -4440,36 +4443,37 @@ final class DatabaseService {
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(legacyURL.path)-wal"))
   }
 
+  /// Checks the file through the connection `openPreparedDatabase` left open,
+  /// or through one of its own. The file is closed before it is copied away.
   private func resetDisposableDatabaseIfNeeded(at url: URL) throws {
     guard fileManager.fileExists(atPath: url.path) else { return }
-    var scratch: OpaquePointer?
-    guard sqlite3_open_v2(url.path, &scratch, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+    if db != nil {
+      guard isDisposableDatabase(db) else { return }
+      closeLocked()
+    } else {
+      var scratch: OpaquePointer?
+      let openCode = sqlite3_open_v2(url.path, &scratch, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+      let isDisposable = openCode == SQLITE_OK && isDisposableDatabase(scratch)
       sqlite3_close(scratch)
-      return
+      guard isDisposable else { return }
     }
-    defer {
-      if let scratch {
-        sqlite3_close(scratch)
-      }
-    }
-
-    let tableNames = query(with: scratch, "select name from sqlite_master where type = 'table'") { statement in
-      stringValue(statement, index: 0) ?? ""
-    }
-    let hasCrrMetadata = tableNames.contains(where: { $0 == "crsql_master" || $0 == "crsql_site_id" || $0.hasSuffix("__crsql_clock") })
-    let isLegacyCacheOnly = Set(tableNames).isSubset(of: ["cached_json", "sync_metadata", "sqlite_sequence"])
-    let hasMalformedReplicaRows = hasMalformedTextPrimaryKeys(in: scratch)
-    guard isLegacyCacheOnly || !hasCrrMetadata || hasMalformedReplicaRows else { return }
 
     let backupURL = url.appendingPathExtension("phase6-backup")
     if !fileManager.fileExists(atPath: backupURL.path) {
       try? fileManager.copyItem(at: url, to: backupURL)
     }
-    sqlite3_close(scratch)
-    scratch = nil
     try? fileManager.removeItem(at: url)
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(url.path)-shm"))
     try? fileManager.removeItem(at: URL(fileURLWithPath: "\(url.path)-wal"))
+  }
+
+  private func isDisposableDatabase(_ handle: OpaquePointer?) -> Bool {
+    let tableNames = query(with: handle, "select name from sqlite_master where type = 'table'") { statement in
+      stringValue(statement, index: 0) ?? ""
+    }
+    let hasCrrMetadata = tableNames.contains(where: { $0 == "crsql_master" || $0 == "crsql_site_id" || $0.hasSuffix("__crsql_clock") })
+    let isLegacyCacheOnly = Set(tableNames).isSubset(of: ["cached_json", "sync_metadata", "sqlite_sequence"])
+    return isLegacyCacheOnly || !hasCrrMetadata || hasMalformedTextPrimaryKeys(in: handle)
   }
 
   private func hasMalformedTextPrimaryKeys(in handle: OpaquePointer?) -> Bool {

@@ -225,8 +225,8 @@ struct WorkUsageActivityCarousel: View {
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @AppStorage("ade.work.activityTab.v1") private var tabRaw = WorkUsageTab.activity.rawValue
-  @AppStorage("ade.work.usageRange.v1") private var rangeRaw = WorkUsageRange.all.rawValue
+  @SavedSetting("ade.work.activityTab.v1") private var tabRaw = WorkUsageTab.activity.rawValue
+  @SavedSetting("ade.work.usageRange.v1") private var rangeRaw = WorkUsageRange.all.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   /// The card's small text (11 pt at the default size) follows the text size
   /// up to 17 pt, the cap the New Chat pills keep; its charts keep their size.

@@ -157,3 +157,49 @@ final class RosterCacheStore: @unchecked Sendable {
     "\(DpopKeyService.sha256Hex(key)).json"
   }
 }
+
+/// A saved file that a launch needs on the main thread, read and decoded ahead
+/// of that moment. `take` waits only for what is left of the read.
+///
+/// What was read belongs to its key (an account, the owner of a Hub). It is
+/// handed over once, and asking for another key throws it away, so nothing of a
+/// former account comes out of here. A read that found nothing hands over nil,
+/// and the caller reads the file itself.
+final class LaunchRead<Value>: @unchecked Sendable {
+  /// Written by the read, and looked at only after waiting for it.
+  private final class Box: @unchecked Sendable {
+    var value: Value?
+  }
+
+  private struct Load {
+    let key: String
+    let work: DispatchWorkItem
+    let box: Box
+  }
+
+  /// Guards `load`.
+  private let lock = NSLock()
+  private var load: Load?
+
+  func start(_ key: String, read: @escaping @Sendable () -> Value?) {
+    let box = Box()
+    let work = DispatchWorkItem { box.value = read() }
+    lock.withLock { load = Load(key: key, work: work, box: box) }
+    DispatchQueue.global(qos: .userInitiated).async(execute: work)
+  }
+
+  func take(_ key: String) -> Value? {
+    let taken: Load? = lock.withLock {
+      defer { load = nil }
+      return load
+    }
+    guard let taken, taken.key == key else { return nil }
+    taken.work.wait()
+    return taken.box.value
+  }
+
+  /// A read in flight ends in a box nobody holds.
+  func drop() {
+    lock.withLock { load = nil }
+  }
+}

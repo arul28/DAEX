@@ -289,18 +289,33 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
   /// safe area.
   override var safeAreaInsets: UIEdgeInsets { .zero }
 
-  /// True from a configure until the run loop turns: the hosting view
-  /// invalidates its size while it renders freshly configured content, and
-  /// that content is exactly what the cache entry for this key measured. In a
-  /// bench run every one of those re-measures (135 of 135) returned the cached
-  /// height; tripling the measure count for nothing.
+  /// True from a configure until the cell's first layout pass finishes (and
+  /// the run loop turns), with a short fallback: `UIHostingConfiguration`
+  /// invalidates its intrinsic size while laying out freshly configured content
+  /// that was already measured into `heightCache`. Releasing on the first
+  /// `DispatchQueue.main.async` after configure fired before prefetched cells
+  /// laid out, causing ~75 redundant mid-scroll re-measures per fling.
   private var settlingConfiguration = false
+  private var hasLaidOutSinceConfigure = false
+  private var settleGeneration = 0
 
   override func invalidateIntrinsicContentSize() {
     if !settlingConfiguration {
       contentSizeInvalidated = true
     }
     super.invalidateIntrinsicContentSize()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if settlingConfiguration, !hasLaidOutSinceConfigure, bounds.width > 0 {
+      hasLaidOutSinceConfigure = true
+      let gen = settleGeneration
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.settleGeneration == gen else { return }
+        self.settlingConfiguration = false
+      }
+    }
   }
 
   /// See `WorkChatTranscriptCellTurnMeasures`: the cap that keeps a re-ask
@@ -323,10 +338,14 @@ final class WorkChatTranscriptCell: UICollectionViewCell {
   func didConfigure() {
     contentSizeInvalidated = false
     turnMeasures.configured()
-    guard !settlingConfiguration else { return }
     settlingConfiguration = true
-    DispatchQueue.main.async { [weak self] in
-      self?.settlingConfiguration = false
+    hasLaidOutSinceConfigure = false
+    settleGeneration &+= 1
+    let gen = settleGeneration
+    // Safety fallback if a configured cell never runs `layoutSubviews`.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+      guard let self, self.settleGeneration == gen else { return }
+      self.settlingConfiguration = false
     }
   }
 
@@ -879,6 +898,7 @@ final class WorkChatTranscriptController: UIViewController {
     if follow.following { applyFollowEvent(.jumpToRow, reason: "place-taken-back") }
     heldPlace = place
     if hasAppliedFirstNonEmptySnapshot { assertHeldPlace(reason: "place-taken-back") }
+    schedulePremeasure()
   }
 
   private func leaveThread() {
@@ -915,7 +935,7 @@ final class WorkChatTranscriptController: UIViewController {
   var sizingCell: WorkChatTranscriptCell?
   private let premeasureTicker = WorkChatPremeasureTicker()
   private var hasAppeared = false
-  static let premeasureBudget: CFTimeInterval = 0.003
+  static let premeasureBudget: CFTimeInterval = 0.002
   /// Rows whose content did not resolve for the sizing cell; retried after the
   /// next apply.
   var premeasureSkipped = Set<String>()
@@ -966,7 +986,26 @@ final class WorkChatTranscriptController: UIViewController {
     } while CACurrentMediaTime() - started < Self.premeasureBudget
     // The layout pass this asks for keeps the reader where they are.
     if moved { layout.invalidateLayout(with: UICollectionViewLayoutInvalidationContext()) }
+    if !left { revealBufferedHistoryIfNeeded() }
     return left
+  }
+
+  /// Reveals one buffered page while idle so pre-measuring can prepare it
+  /// before a fling reaches it. Only edits the overlay: never triggers host
+  /// loads or `olderRevealRequested`, and never grows the window at the tail
+  /// while a turn streams.
+  private func revealBufferedHistoryIfNeeded() {
+    guard hasAppliedFirstNonEmptySnapshot, heldPlace == nil, !awaitsRows,
+          let thread, let frame = thread.untrackedFrame,
+          frame.presentation.hiddenCount > 0,
+          !frame.isStreamingTurn || !follow.following,
+          !follow.following || !currentGeometry.contentFitsViewport,
+          thread.overlays.visibleTimelineCount <= frame.visibleTimelineCount
+    else { return }
+    let visible = collectionView.indexPathsForVisibleItems.map(\.item)
+    guard let firstVisible = visible.min(), firstVisible < premeasureRadiusAbove else { return }
+    let nextVisibleCount = frame.visibleTimelineCount + workTimelinePageSize
+    thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
   }
 
   /// The rows the collection view holds now. `orderedRowIds` is a step ahead
@@ -1393,6 +1432,9 @@ final class WorkChatTranscriptController: UIViewController {
     // reader can see, and resolving it after the list is replaced would map
     // its index onto whatever the insert put there.
     var anchor = heldPlace == nil && !follow.following && !isGoingToTop ? captureAnchor() : nil
+    let followAnchor = heldPlace == nil && follow.following && !isGoingToTop
+      && hasAppliedFirstNonEmptySnapshot && !currentGeometry.contentFitsViewport
+      ? captureAnchor() : nil
     let previousContentHeight = collectionView.contentSize.height
     // Not among the next rows (a turn that folded, a rewritten history): the
     // first row under it that is still there keeps the place, or else the
@@ -1455,9 +1497,10 @@ final class WorkChatTranscriptController: UIViewController {
         for _ in reconfigure { ScrollDiagnostics.shared.count(.transcriptReconfigure) }
       }
     }
+    let heldAnchor = anchor ?? (!change.incremental ? followAnchor.flatMap { rowsById[$0.rowId] != nil ? $0 : nil } : nil)
     ScrollDiagnostics.shared.measure(.transcriptSnapshotApply) {
       isCommittingRows = true
-      layout.heldRow = anchor.map { ($0.rowId, $0.offsetFromViewportTop) }
+      layout.heldRow = heldAnchor.map { ($0.rowId, $0.offsetFromViewportTop) }
       dataSource.apply(snapshot, animatingDifferences: false)
       layout.heldRow = nil
       isCommittingRows = false
@@ -1661,5 +1704,154 @@ final class WorkChatPremeasureTicker {
     weak var owner: WorkChatPremeasureTicker?
     init(owner: WorkChatPremeasureTicker) { self.owner = owner }
     @objc func tick() { owner?.tick() }
+  }
+}
+
+// MARK: - Idle first-open pre-warm
+
+/// Prepares first-time chat transcript and chrome view/font metadata in small
+/// `.default`-mode slices while the Work list sits idle after launch. Starts
+/// no subscriptions, reads, or focus and retains nothing after each slice.
+@MainActor
+enum WorkChatFirstOpenPrewarm {
+  private static var started = false
+  private static var cancelled = false
+  private static var task: Task<Void, Never>?
+
+  static func scheduleIfNeeded() {
+    guard !started, !cancelled else { return }
+    started = true
+    task = Task { @MainActor in
+      // Let the Work list settle before doing any idle work.
+      try? await Task.sleep(for: .milliseconds(1_000))
+      guard !cancelled, !Task.isCancelled else { return }
+      let steps: [@MainActor () -> Void] = [
+        warmCellAndLayout,
+        warmMarkdownParse,
+        warmInlineMarkdown,
+        warmMarkdownView,
+        warmCodeBlock,
+        warmTable,
+        warmUserAndTurnEnd,
+        warmHeaderAndChrome,
+      ]
+      for work in steps {
+        guard !cancelled, !Task.isCancelled else { break }
+        await runInDefaultRunLoopMode {
+          guard !cancelled else { return }
+          work()
+        }
+        try? await Task.sleep(for: .milliseconds(40))
+      }
+      task = nil
+    }
+  }
+
+  static func cancel() {
+    cancelled = true
+    task?.cancel()
+    task = nil
+  }
+
+  private static func runInDefaultRunLoopMode(_ block: @escaping @MainActor () -> Void) async {
+    await withCheckedContinuation { continuation in
+      let rl = CFRunLoopGetMain()
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) {
+        MainActor.assumeIsolated {
+          block()
+        }
+        continuation.resume()
+      }
+      CFRunLoopWakeUp(rl)
+    }
+  }
+
+  private static func measureTemporaryCell<Content: View>(width: CGFloat = 370, @ViewBuilder _ content: () -> Content) {
+    let cell = WorkChatTranscriptCell(frame: CGRect(x: 0, y: 0, width: width, height: 44))
+    cell.contentConfiguration = UIHostingConfiguration { content().ignoresSafeArea() }
+      .margins(.horizontal, 16)
+      .margins(.vertical, WorkChatTranscriptController.rowSpacing / 2)
+    _ = cell.height(atWidth: width)
+    cell.contentConfiguration = nil
+  }
+
+  private static func warmCellAndLayout() {
+    let layout = WorkChatTranscriptLayout()
+    let cv = WorkChatTranscriptCollectionViewBody(frame: CGRect(x: 0, y: 0, width: 370, height: 600), collectionViewLayout: layout)
+    cv.layoutIfNeeded()
+    measureTemporaryCell {
+      Text("Warm").font(WorkChatTypography.body)
+    }
+  }
+
+  private static func warmMarkdownParse() {
+    _ = parseMarkdownBlocks("Warm **bold** text.")
+    _ = markdownAttributedString("Warm **bold** and *italic* prose.", intermediate: false)
+  }
+
+  private static func warmInlineMarkdown() {
+    measureTemporaryCell {
+      WorkInlineMarkdownText(text: "Warm **bold** prose.")
+    }
+  }
+
+  private static func warmMarkdownView() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "Warm **bold** and *italic* prose.")
+    }
+  }
+
+  private static func warmCodeBlock() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "```swift\nlet x = 1\n```")
+    }
+  }
+
+  private static func warmTable() {
+    measureTemporaryCell {
+      WorkMarkdownRenderer(markdown: "| A | B |\n| - | - |\n| 1 | 2 |")
+    }
+  }
+
+  private static func warmUserAndTurnEnd() {
+    let marker = WorkTurnEndMarker(
+      turnId: "warm",
+      time: "2026-01-01T00:00:00Z",
+      workedDurationLabel: "2s",
+      status: "completed",
+      terminalReasonLabel: nil,
+      provider: "claude",
+      modelLabel: "Claude",
+      modelId: nil
+    )
+    measureTemporaryCell {
+      VStack(alignment: .leading, spacing: 8) {
+        WorkUserMessageRowLayout {
+          Text("Warm").font(WorkChatTypography.body).padding(12)
+        }
+        WorkTurnEndMarkerView(marker: marker)
+      }
+    }
+  }
+
+  private static func warmHeaderAndChrome() {
+    measureTemporaryCell {
+      VStack(spacing: 8) {
+        WorkChatGlassHeader(title: "Warm", subtitle: "Studio", onBack: {}) {
+          EmptyView()
+        }
+        HStack {
+          ADEComposerSendButton(
+            enabled: false,
+            sending: false,
+            accessibilityLabelText: "Send",
+            systemImageName: "arrow.up",
+            minimumTapTargetSize: 40,
+            diameter: 34
+          ) {}
+          WorkJumpToLatestPill(count: 1) {}
+        }
+      }
+    }
   }
 }

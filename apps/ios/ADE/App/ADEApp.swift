@@ -36,15 +36,17 @@ struct ADEApp: App {
     WhatsNewSeen.seedIfNeeded()
     ADEColorSchemeChoice.seedDefaultIfNeeded()
   }()
+  /// Before `syncService`: its init opens the database and then needs these.
+  private let accountListsPreloaded: Void = AccountService.preloadStoredOwnerAtLaunch()
   @UIApplicationDelegateAdaptor(ADEAppDelegate.self) private var appDelegate
   @Environment(\.scenePhase) private var scenePhase
   // Owned here, not observed: the app's body only hands these to the
   // environment, and an observing root re-evaluated the whole scene on every
   // publish (a live machine publishes several times a second), which also
   // rebuilt any open menu under it. The screens observe what they read.
-  @State private var syncService = SyncService()
+  @State private var syncService = AppServices.sync
   /// Roster connections to every paired machine other than the focused one.
-  @State private var machineFleet = MachineFleet()
+  @State private var machineFleet = AppServices.fleet
   /// App-level dictation singleton. Owning the single `SpeechDictationService`
   /// here (rather than per-composer) lets recording survive navigation and
   /// drive the global in-app recording pill.
@@ -129,59 +131,61 @@ struct ADEApp: App {
 
   @ViewBuilder
   private var mainContent: some View {
-    ContentView()
-        .environmentObject(syncService)
-        .environmentObject(machineFleet)
-        .environmentObject(dictationController)
-        .environmentObject(accountService)
-        .environmentObject(appUpdateAdvisor)
-        .task {
-          // Configure ClerkKit and restore any cached session as early as
-          // possible so the account surface has determinate state. No-op when
-          // no publishable key is wired into the build.
-          await accountService.bootstrap()
-        }
-        .task {
-          await appUpdateAdvisor.checkForUpdates()
-        }
-        .task {
-          // The first read of the minimum, then every 3 hours in front.
-          ClientUpdateGateStore.shared.appBecameActive()
-        }
-        .task {
-          guard !didBootstrapSync else { return }
-          didBootstrapSync = true
-          // A hang report names what kept publishing (`ADEHangContext`).
-          CrashReporting.watchPublishes(of: syncService.objectWillChange, source: "sync")
-          CrashReporting.watchPublishes(of: machineFleet.objectWillChange, source: "fleet")
-          CrashReporting.watchPublishes(of: accountService.objectWillChange, source: "account")
-          CrashReporting.breadcrumb("launch", message: "sync bootstrap started")
-          // The first keychain read can take seconds; start it now, off the
-          // main thread, so the first connection finds the key ready.
-          Task { await DpopKeyService.shared.warmKey() }
-          lastActivationSyncAt = Date()
-          await PushNotificationService.shared.clearAppBadge()
-          PushNotificationService.shared.sendMachineRemovals()
-          // App Clip → full app handoff: adopt clip-scanned pairing
-          // credentials before the first connect so a fresh install lands
-          // already paired.
-          await syncService.adoptClipPairingHandoffIfPresent()
-          // Fold the most recently opened chats from disk while the socket
-          // comes up, so reopening any of them paints on the first frame.
-          syncService.warmRecentChatThreads()
-          CrashReporting.breadcrumb("launch", message: "recent chats warmed")
-          // Every other paired machine gets its light roster connection.
-          machineFleet.attach(syncService)
-          // Lane moves the last app run left unfinished go on: their reads,
-          // and the ADE Cloud computer's delete once a move is checked.
-          LaneMoveRuns.shared.resume(sync: syncService)
-          // The live state, not `scenePhase`: this task captured the phase it
-          // started with (inactive at launch), and the move to active usually
-          // lands during the awaits above. The stale read paused every roster
-          // connection until the next background/foreground.
-          machineFleet.setAppActive(UIApplication.shared.applicationState == .active)
-          await syncService.handleForegroundTransition()
-        }
+    LaunchGate {
+      ContentView()
+          .environmentObject(syncService)
+          .environmentObject(machineFleet)
+          .environmentObject(dictationController)
+          .environmentObject(accountService)
+          .environmentObject(appUpdateAdvisor)
+          .task {
+            // Configure ClerkKit and restore any cached session as early as
+            // possible so the account surface has determinate state. No-op when
+            // no publishable key is wired into the build.
+            await accountService.bootstrap()
+          }
+          .task {
+            await appUpdateAdvisor.checkForUpdates()
+          }
+          .task {
+            // The first read of the minimum, then every 3 hours in front.
+            ClientUpdateGateStore.shared.appBecameActive()
+          }
+          .task {
+            guard !didBootstrapSync else { return }
+            didBootstrapSync = true
+            // A hang report names what kept publishing (`ADEHangContext`).
+            CrashReporting.watchPublishes(of: syncService.objectWillChange, source: "sync")
+            CrashReporting.watchPublishes(of: machineFleet.objectWillChange, source: "fleet")
+            CrashReporting.watchPublishes(of: accountService.objectWillChange, source: "account")
+            CrashReporting.breadcrumb("launch", message: "sync bootstrap started")
+            // The first keychain read can take seconds; start it now, off the
+            // main thread, so the first connection finds the key ready.
+            Task { await DpopKeyService.shared.warmKey() }
+            lastActivationSyncAt = Date()
+            await PushNotificationService.shared.clearAppBadge()
+            PushNotificationService.shared.sendMachineRemovals()
+            // App Clip → full app handoff: adopt clip-scanned pairing
+            // credentials before the first connect so a fresh install lands
+            // already paired.
+            await syncService.adoptClipPairingHandoffIfPresent()
+            // Fold the most recently opened chats from disk while the socket
+            // comes up, so reopening any of them paints on the first frame.
+            syncService.warmRecentChatThreads()
+            CrashReporting.breadcrumb("launch", message: "recent chats warmed")
+            // Every other paired machine gets its light roster connection.
+            machineFleet.attach(syncService)
+            // Lane moves the last app run left unfinished go on: their reads,
+            // and the ADE Cloud computer's delete once a move is checked.
+            LaneMoveRuns.shared.resume(sync: syncService)
+            // The live state, not `scenePhase`: this task captured the phase it
+            // started with (inactive at launch), and the move to active usually
+            // lands during the awaits above. The stale read paused every roster
+            // connection until the next background/foreground.
+            machineFleet.setAppActive(UIApplication.shared.applicationState == .active)
+            await syncService.handleForegroundTransition()
+          }
+    }
         .onChange(of: scenePhase) { oldPhase, newPhase in
           // A launch in the background (a silent push) never reports a move to
           // .background: stamp leaving it, so a socket iOS suspended meanwhile
@@ -252,11 +256,11 @@ struct ADEApp: App {
         }
         .onOpenURL { url in
           if accountService.handleOAuthCallbackURL(url) { return }
-          DeepLinkRouter.shared.handle(url)
+          LaunchGateState.whenShown { DeepLinkRouter.shared.handle(url) }
         }
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
           guard let url = activity.webpageURL else { return }
-          DeepLinkRouter.shared.handle(url)
+          LaunchGateState.whenShown { DeepLinkRouter.shared.handle(url) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .adeSendToMacRequested)) { note in
           // Parse the URL out of the payload posted by `DeepLinkRouter`. We

@@ -431,14 +431,15 @@ final class PrDirectPullsModel: ObservableObject {
   }
 }
 
-/// Runs the list's reads while the view is on screen and the app is in
-/// front: one at once, then one every 60 s. A new sign-in or an App install
-/// starts over.
+/// Runs the list's reads while the view is on screen, in the tab that shows,
+/// and the app is in front: one at once, then one every 60 s. A new sign-in or
+/// an App install starts over.
 private struct PrDirectPollModifier: ViewModifier {
   let repo: GitHubDirectRepoRef
   @ObservedObject var model: PrDirectPullsModel
   @ObservedObject private var connection = GitHubAccountConnection.shared
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.tabIsActive) private var tabIsActive
 
   private struct Key: Equatable {
     let repo: String
@@ -448,8 +449,9 @@ private struct PrDirectPollModifier: ViewModifier {
   }
 
   func body(content: Content) -> some View {
-    content.task(id: Key(repo: repo.key, active: scenePhase == .active, login: connection.state.login, installations: connection.installationsRevision)) {
-      guard scenePhase == .active else { return }
+    let active = scenePhase == .active && tabIsActive
+    content.task(id: Key(repo: repo.key, active: active, login: connection.state.login, installations: connection.installationsRevision)) {
+      guard active else { return }
       await model.load(repo, background: false)
       while !Task.isCancelled {
         try? await Task.sleep(for: PrDirectPullsModel.refreshInterval)

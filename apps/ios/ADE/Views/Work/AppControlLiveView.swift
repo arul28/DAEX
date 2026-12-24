@@ -51,6 +51,7 @@ struct AppControlViewer: View {
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duo
+  @Environment(\.windowIsLandscape) private var windowIsLandscape
 
   @State private var appControl: WorkToolsAppControlState?
   @State private var loaded: Bool
@@ -69,7 +70,7 @@ struct AppControlViewer: View {
   @StateObject private var hint = LiveSurfaceHint()
   @State private var zoom = MacDesktopZoom.identity
   @State private var stageSize = CGSize.zero
-  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @SavedSetting("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// live view.
   @State private var inspect: LiveInspectMarkupModel?
@@ -153,7 +154,7 @@ struct AppControlViewer: View {
     return name.isEmpty ? "App" : name
   }
   private var machineName: String { syncService.laneMachineName(laneId: laneId) }
-  private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, layout: duo) }
+  private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, isLandscape: windowIsLandscape) }
   private var turned: Bool { turns.isTurned(turnKey) }
   private var primaryModifier: String { appControlPrimaryModifier(platform: hostPlatform) }
 
