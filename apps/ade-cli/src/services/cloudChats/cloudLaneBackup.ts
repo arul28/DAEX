@@ -1176,7 +1176,9 @@ export async function restoreUnownedBranches(args: {
     ].filter((key): key is string => Boolean(key) && key !== args.machineKey));
     const projectKeys = new Set([normalizeGitRemoteIdentity(readGitOriginUrl(cwd)) || null, former?.projectKey ?? null].filter(Boolean));
     for (const oldKey of oldKeys) {
-      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey && isBranchCopy(entry.laneId) && projectKeys.has(entry.projectKey));
+      // The lane's own staged version is known by its id, also when its save couldn't read the project's address.
+      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey && isBranchCopy(entry.laneId)
+        && (projectKeys.has(entry.projectKey) || entry.laneId === stagedVersionId(laneId)));
       for (const backup of copies) {
         try {
           const branch = backup.branchRef;
