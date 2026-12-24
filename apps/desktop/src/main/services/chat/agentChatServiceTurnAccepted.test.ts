@@ -213,7 +213,12 @@ describe("a cold send whose provider is still starting", () => {
 // Mac Studio, 2026-12-22: a drive that stalled for a second ended agents, lost
 // messages, and gave one failed turn two cards.
 describe("a project drive that does not answer", () => {
-  const openCodeChat = async (overrides: Record<string, unknown> = {}) => {
+  const openCodeChat = (overrides: Record<string, unknown> = {}) =>
+    chatOn({ provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" }, overrides);
+  const chatOn = async (
+    agent: { provider: "opencode" | "codex"; model: string; modelId?: string },
+    overrides: Record<string, unknown> = {},
+  ) => {
     const events: AgentChatEventEnvelope[] = [];
     const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event), ...overrides });
     // The database is on the drive, so each read of it fails at once.
@@ -233,9 +238,7 @@ describe("a project drive that does not answer", () => {
     };
     const session = await harness.service.createSession({
       laneId: "lane-1",
-      provider: "opencode",
-      model: "",
-      modelId: "opencode/anthropic/claude-sonnet-5",
+      ...agent,
     });
     const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
       .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
@@ -268,10 +271,12 @@ describe("a project drive that does not answer", () => {
     });
     return failSetup;
   };
-  /** A Claude turn with a message on DAEX's own queue behind it. */
-  const claudeWithQueue = async ({ service, events }: StopChat) => {
+  /** A Claude turn with a message on DAEX's own queue behind it, or one whose Claude stays and begins a turn by itself later. */
+  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { sessionEnds = true, cto = false } = {}) => {
     let releaseTurn!: () => void;
     const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    let beginOwnTurn!: () => void;
+    const ownTurn = new Promise<void>((resolve) => { beginOwnTurn = resolve; });
     let streams = 0;
     vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
       send: vi.fn().mockResolvedValue(undefined),
@@ -283,6 +288,12 @@ describe("a project drive that does not answer", () => {
         }
         yield { type: "assistant", message: { id: "m", content: [{ type: "text", text: "Working." }], usage: { input_tokens: 1, output_tokens: 1 } } };
         await turn;
+        if (sessionEnds) return;
+        yield { type: "result", subtype: "error_during_execution", is_error: true, errors: [], usage: { input_tokens: 1, output_tokens: 1 } };
+        await ownTurn;
+        yield { type: "stream_event", event: { type: "message_start", message: { id: "own" } } };
+        yield { type: "assistant", message: { id: "own", content: [{ type: "text", text: "By itself." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+        await new Promise(() => {});
       })()),
       close: vi.fn(() => releaseTurn()),
       interrupt: vi.fn(async () => {
@@ -292,12 +303,12 @@ describe("a project drive that does not answer", () => {
       sessionId: "sdk-queue",
       setPermissionMode: vi.fn().mockResolvedValue(undefined),
     } as never);
-    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5", ...(cto ? { identityKey: "cto" as const } : {}) });
     void service.runSessionTurn({ sessionId: id, text: "work" }).catch(() => undefined);
     await vi.waitFor(() => expect(events.some((entry) => entry.sessionId === id && entry.event.type === "text")).toBe(true));
-    await service.steer({ sessionId: id, text: "queued" });
+    if (sessionEnds) await service.steer({ sessionId: id, text: "queued" });
     const delivered = () => events.filter(({ event }) => event.type === "system_notice" && /Delivering your queued/.test(event.message)).length;
-    return { id, delivered };
+    return { id, delivered, beginOwnTurn };
   };
   const stopRows: Array<[string, (chat: StopChat) => Promise<void>]> = [
     ["an idle chat: nothing to stop, and no read of the drive", async ({ service, sessionId, setDrive }) => {
@@ -516,4 +527,157 @@ describe("a project drive that does not answer", () => {
     expect(written("done")).toEqual([expect.objectContaining({ turnId, status: "failed" })]);
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
+
+  it("lets no callback of Claude act after a Stop, except a background agent's that the Stop spared", async () => {
+    const chat = await openCodeChat();
+    const { id, beginOwnTurn } = await claudeWithQueue(chat, { sessionEnds: false });
+    const { canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+      canUseTool: (tool: string, input: object, options: object) => Promise<{ behavior: string }>;
+      hooks: Record<string, Array<{ hooks: Array<(input: object, toolUseId: string, options: object) => Promise<object>> }>>;
+    };
+    const live = new AbortController().signal;
+    const plan = (options: object) => canUseTool("EnterPlanMode", {}, { signal: live, toolUseID: "tool", ...options });
+    const hook = (event: string, input: object) =>
+      hooks[event]![0]!.hooks[0]!({ hook_event_name: event, tool_name: "Bash", tool_input: { command: "ls" }, ...input }, "tool", { signal: live });
+    const inPlanMode = () => chat.events.filter(({ event }) => event.type === "system_notice" && /entered plan mode/.test(event.message)).length;
+    chat.setDrive(false);
+    const main = [plan({}), plan({ agentID: "agent-1", signal: AbortSignal.abort() })];
+    const spared = plan({ agentID: "agent-1" });
+    const before = hook("PreToolUse", {});
+    const records = hook("PostCompact", { compact_summary: "Summary." });
+    await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+    // Claude can still ask before it hears the Stop.
+    main.push(plan({}));
+    // The Stop opened the line, so Claude's own next turn starts before the late request goes on.
+    await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
+    beginOwnTurn();
+    await vi.waitFor(() => expect(chat.written("status").filter((event) => event.turnStatus === "started")).toHaveLength(2));
+    chat.setDrive(true);
+    for (const answer of main) await expect(answer).resolves.toMatchObject({ behavior: "deny" });
+    await expect(before).resolves.toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    await expect(records).resolves.toEqual({ continue: true });
+    await expect(spared).resolves.toMatchObject({ behavior: "allow" });
+    expect(inPlanMode()).toBe(1);
+  });
+
+  it.each([
+    { stop: "before the silence", runs: true },
+    { stop: "in the silence", runs: false },
+  ])("after a Stop $stop, a DAEX tool of an agent that the call does not name runs: $runs", async ({ runs }) => {
+    const chat = await openCodeChat();
+    const { id } = await claudeWithQueue(chat, { sessionEnds: false, cto: true });
+    const { mcpServers } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as unknown as {
+      mcpServers: Record<string, { instance: { _registeredTools: Record<string, { handler: (args: object, extra: object) => Promise<object> }> } }>;
+    };
+    const tool = mcpServers["daex-cto"]!.instance._registeredTools.spawnChat!;
+    chat.setDrive(runs);
+    await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+    if (runs) await vi.waitFor(() => expect(chat.logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything()));
+    chat.setDrive(false);
+    const call = tool.handler({}, { signal: new AbortController().signal }).then(() => "ran", (error: Error) => error.message);
+    chat.setDrive(true);
+    await expect(call).resolves.toBe(runs ? "ran" : "Stopped before this tool ran.");
+  });
+
+  it("unsubscribes a Codex thread whose answer waited for the drive while its chat closed", async () => {
+    const { service, sessionId } = await chatOn({ provider: "codex", model: "gpt-5.4" });
+    // It keeps the shared process alive.
+    await service.sendMessage({ sessionId, text: "Stay." }, { awaitDispatch: true });
+    const leaving = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+    mockState.delayedCodexMethods.add("thread/start");
+    void service.sendMessage({ sessionId: leaving.id, text: "Start." }).catch(() => undefined);
+    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+    setUnansweringRoots([tmpRoot]);
+    mockState.flushCodexResponses();
+    await new Promise((resolve) => setImmediate(resolve));
+    await service.dispose({ sessionId: leaving.id });
+    setUnansweringRoots([]);
+    const unsubscribed = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/unsubscribe").map((payload) => payload.params);
+    await vi.waitFor(() => expect(unsubscribed()).toEqual([{ threadId: `thread-${mockState.codexThreadCounter}` }]));
+  });
+
+  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id", "the limit, for a turn that Codex began"])(
+    "holds what a running Codex agent sends: %s",
+    async (end) => {
+      const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
+      const notify = (method: string, params: Record<string, unknown>) =>
+        mockState.emitCodexPayload({ jsonrpc: "2.0", method, params });
+      const say = (text: string) => notify("item/agentMessage/delta", { turnId: "turn-1", itemId: `item-${text}`, delta: text });
+      const interrupts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/interrupt");
+      const limit = end.startsWith("the limit");
+      const named = end !== "the limit, for a turn with no id";
+      const own = end === "the limit, for a turn that Codex began";
+      const start = (id = "turn-1") => notify("turn/started", { threadId: `thread-${mockState.codexThreadCounter}`, turn: { id } });
+      const asks = (id: number) => mockState.emitCodexPayload({
+        jsonrpc: "2.0", id, method: "item/commandExecution/requestApproval", params: { turnId: "turn-1", itemId: `item-${id}`, command: "ls" },
+      });
+      if (!named) mockState.codexResponseOverrides.set("turn/start", { turn: {} });
+      await service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true });
+      if (named) {
+        start();
+        say("one ");
+        if (own) notify("turn/completed", { turn: { id: "turn-1", status: "completed" } });
+      }
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
+      try {
+        await vi.advanceTimersByTimeAsync(1_000);
+        setDrive(false);
+        if (!named || own) start(own ? "turn-2" : "turn-1");
+        const stop = end.startsWith("a Stop");
+        const loses = /a (lost )?step$/.test(end);
+        // Its handler reads the chat's row on the drive, so it fails while the gate is open.
+        const rename = () => notify("thread/name/updated", { name: "A name", title: "A name" });
+        say("two ");
+        if (end === "a Stop that loses a step") rename();
+        say("three");
+        if (stop) {
+          asks(901);
+          // The person gets the answer now, and Codex hears it now.
+          const stopping = service.interrupt({ sessionId });
+          await vi.advanceTimersByTimeAsync(100);
+          await stopping;
+          asks(902);
+          // Nothing may run because the person pressed Stop, and nothing asks them.
+          expect(mockState.codexRequestPayloads.filter((payload) => payload.id === 901 || payload.id === 902).map((payload) => payload.result))
+            .toEqual([{ decision: "decline" }, { decision: "decline" }]);
+          expect(written("approval_request")).toEqual([]);
+          if (end === "a Stop before a lost step") rename();
+        }
+        expect(interrupts()).toHaveLength(stop ? 1 : 0);
+        if (!own) notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
+        await vi.advanceTimersByTimeAsync(limit ? 120_000 : 60_000);
+        if (!limit) expect(written("done")).toHaveLength(stop ? 1 : 0);
+        // It waits behind the held events, not beside them.
+        const next = limit ? null : service.sendMessage({ sessionId, text: "next" }, { awaitDispatch: true });
+        setDrive(true);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await next;
+        const text = written("text").map((event) => event.text).join("");
+        if (limit) {
+          expect(text).toBe(named ? "one " : "");
+          expect(written("error")).toEqual([expect.objectContaining({
+            errorInfo: expect.objectContaining({
+              code: "storage_read_failed",
+              presentation: expect.objectContaining({ title: "The drive didn't answer. Part of this turn is missing." }),
+            }),
+          })]);
+          expect(written("done")).toEqual([
+            ...(own ? [expect.objectContaining({ status: "completed", turnId: "turn-1" })] : []),
+            expect.objectContaining({ status: "failed", turnId: own ? "turn-2" : "turn-1" }),
+          ]);
+          expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+          return;
+        }
+        expect(written("system_notice").filter((event) => /part of this turn is missing/.test(event.message))).toHaveLength(loses ? 1 : 0);
+        expect(text).toBe("one two three");
+        expect(written("error")).toEqual([]);
+        expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: stop ? "interrupted" : "completed" })]);
+        expect(interrupts()).toHaveLength(stop ? 1 : 0);
+        expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(2);
+      } finally {
+        service.forceDisposeAll();
+        vi.useRealTimers();
+      }
+    },
+  );
 });
