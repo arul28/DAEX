@@ -172,9 +172,16 @@ export function getRuntimeCatalogModelDescriptor(
 export function resolveModelDescriptorWithRuntimeCatalog(
   modelId: string | null | undefined,
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
+  if (preferAccount) {
+    return accountModelDescriptor(scopeKey, id)
+      ?? accountModelDescriptor(null, id)
+      ?? getRuntimeCatalogModelDescriptor(id, scopeKey)
+      ?? resolveModelDescriptor(id);
+  }
   return getRuntimeCatalogModelDescriptor(id, scopeKey)
     ?? accountModelDescriptor(scopeKey, id)
     ?? accountModelDescriptor(null, id)
@@ -328,6 +335,7 @@ export function mergeSelectorModels(
   filter?: (model: ModelDescriptor) => boolean,
   catalogMode: "all" | "available-only" = "all",
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
 ): ModelDescriptor[] {
   const merged = new Map<string, ModelDescriptor>();
   const selectedId = String(selectedModelId ?? "").trim();
@@ -345,7 +353,7 @@ export function mergeSelectorModels(
   }
 
   for (const rawId of availableIdSet) {
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(rawId, scopeKey);
+    const descriptor = resolveModelDescriptorWithRuntimeCatalog(rawId, scopeKey, preferAccount);
     if (descriptor) {
       if (descriptor.deprecated) continue;
       if (filter && !filter(descriptor)) continue;
@@ -358,7 +366,7 @@ export function mergeSelectorModels(
   }
 
   if (selectedId && !merged.has(selectedId)) {
-    const selectedDescriptor = resolveModelDescriptorWithRuntimeCatalog(selectedId, scopeKey);
+    const selectedDescriptor = resolveModelDescriptorWithRuntimeCatalog(selectedId, scopeKey, preferAccount);
     if (selectedDescriptor && !selectedDescriptor.deprecated && (!filter || filter(selectedDescriptor))) {
       merged.set(selectedDescriptor.id, rebucketOpenCodeFamily(selectedDescriptor));
     } else if (!selectedDescriptor) {

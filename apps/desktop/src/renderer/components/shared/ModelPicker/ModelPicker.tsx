@@ -585,6 +585,7 @@ export const ModelPicker = memo(function ModelPicker({
       filter,
       constrainToAvailableModelIds ? "available-only" : catalogMode,
       catalogScopeKey,
+      accountOnly,
     );
     if (constrainToAvailableModelIds && skipRuntimeCatalogFilter) return selectorModels;
     const fallbackModels = filterFallbackModelsToRuntimeCatalog(
@@ -599,7 +600,7 @@ export const ModelPicker = memo(function ModelPicker({
     return withCopilotCatalogOrder([...merged.values()], catalogModels.models);
     // sharedCatalogVersion: the names come from module state, which the account's lists also fill.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter]);
+  }, [models, availableModelIds, value, filter, catalogMode, catalogModels.models, catalogScopeKey, constrainToAvailableModelIds, sharedCatalogVersion, skipRuntimeCatalogFilter, accountOnly]);
 
   const effectiveValue = useMemo<string>(() => {
     if (value && value.length > 0) return value;
@@ -617,10 +618,10 @@ export const ModelPicker = memo(function ModelPicker({
   // label and Fast/tier support.
   const selectedModel = useMemo<ModelDescriptor | undefined>(() => {
     if (!value) return undefined;
-    return resolveModelDescriptorWithRuntimeCatalog(value, catalogScopeKey)
+    return resolveModelDescriptorWithRuntimeCatalog(value, catalogScopeKey, accountOnly)
       ?? createUnknownModelPlaceholder(value);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the versions say when the lookup's module state changed
-  }, [catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
+  }, [accountOnly, catalogScopeKey, runtimeCatalog, sharedCatalogVersion, value]);
 
   const availableSet = useMemo(() => {
     const ids = constrainToAvailableModelIds || !runtimeCatalog
