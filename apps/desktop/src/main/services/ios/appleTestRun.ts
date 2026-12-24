@@ -785,9 +785,15 @@ export async function runXcodebuildTests(input: {
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
     log.on("error", readOn).on("drain", readOn);
+    // Once xcodebuild has exited, a pause would read as "no more output" and cut the end of the log off.
+    let exited = false;
+    child.once("exit", () => {
+      exited = true;
+      readOn();
+    });
     // A slow disk holds xcodebuild up instead of filling the brain's memory.
     const keep = (chunk: Buffer): void => {
-      if (log.write(chunk) || log.destroyed) return;
+      if (log.write(chunk) || log.destroyed || exited) return;
       child.stdout?.pause();
       child.stderr?.pause();
     };
