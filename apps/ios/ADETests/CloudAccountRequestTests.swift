@@ -33,6 +33,14 @@ import XCTest
 ///   whole copy read the same, and the merge with DAEX Cloud's list never hides
 ///   a model the person pays for or drops the chat's own. The phone's copy goes
 ///   with the account.
+/// - The pull request of a lane whose computer sleeps: the overview lists it
+///   (an older server does not, and still reads), the chat links and the lane's
+///   branch decide which chat shows it, also over another one that used the same
+///   branch name, and GitHub's newer answer is not put back by the saved one.
+/// - GitHub's reads for that pull request: a busy sync asks at each change, and
+///   a read at each would use up the person's GitHub limit.
+/// - A CI card that its computer left "running": it must not run forever, and
+///   the cached row and the card must both see the change, or it never redraws.
 final class CloudAccountRequestTests: XCTestCase {
   private struct Case {
     let name: String
@@ -1243,5 +1251,224 @@ extension CloudAccountRequestTests {
     file.removeAll()
     let after = await file.load(account: "user-a")
     XCTAssertEqual(after, [], "a sign-out leaves none")
+  }
+
+  private func overviewLanes(_ lanes: String) throws -> [CloudLaneOverview] {
+    try JSONDecoder().decode(CloudProjectOverview.self, from: Data(#"{"origin":"github.com/acme/app","lanes":[\#(lanes)],"checkedAt":9}"#.utf8)).lanes
+  }
+
+  func testARestingLanesPullRequestsReadFromNewerAndOlderServers() throws {
+    let lanes = try overviewLanes(#"""
+    {"laneId":"lane-old","branch":"fix/a","prState":"open"},
+    {"laneId":"lane-none","prs":[]},
+    {"laneId":"lane-1","prState":"open","prs":[
+      {"number":41,"title":"Fix wake","state":"open","repoOwner":"acme","repoName":"app","headBranch":"fix/wake","baseBranch":"main",
+       "headRepoFullName":"fork/app","updatedAt":1766600000000,
+       "chatSessionIds":["chat-1","chat-lead"],"crossLaneChatSessionIds":["chat-lead"],"dismissedChatSessionIds":["chat-2"]},
+      {"title":"no number","repoOwner":"acme","repoName":"app"},
+      {"number":40,"title":null,"state":null,"repoOwner":"acme","repoName":"app","headBranch":null,"baseBranch":null,"headRepoFullName":null,"updatedAt":null}
+    ]}
+    """#)
+    XCTAssertEqual(lanes.map(\.laneId), ["lane-old", "lane-none", "lane-1"])
+    XCTAssertNil(lanes[0].prs, "an older server says nothing about them")
+    XCTAssertEqual(lanes[0].prState, "open")
+    XCTAssertEqual(lanes[1].prs, [])
+
+    let prs = try XCTUnwrap(lanes[2].prs)
+    XCTAssertEqual(prs.map(\.number), [41, 40], "a bad entry drops alone")
+    XCTAssertEqual(prs[0].updatedAt, 1_766_600_000_000)
+    XCTAssertEqual(prs[0].headRepoFullName, "fork/app")
+    XCTAssertEqual(prs[0].chatSessionIds, ["chat-1", "chat-lead"])
+    XCTAssertEqual(prs[0].crossLaneChatSessionIds, ["chat-lead"])
+    XCTAssertEqual(prs[0].dismissedChatSessionIds, ["chat-2"])
+    XCTAssertNil(prs[1].state)
+    XCTAssertNil(prs[1].chatSessionIds)
+
+    // Chat 1 opened #41, and the lead of another lane follows it; chat 2
+    // unlinked it and chat 3 never had it. #40 has no links: the whole lane's.
+    let shown = ["chat-1", "chat-lead", "chat-2", "chat-3"].map { workChatSavedLanePr(prs, sessionId: $0, laneBranch: "fix/wake")?.number }
+    XCTAssertEqual(shown, [41, 41, 40, 40])
+    XCTAssertNil(workChatSavedLanePr([prs[0]], sessionId: "chat-3", laneBranch: "fix/wake"), "claimed by another chat")
+  }
+
+  func testTheSavedPullRequestFillsAnEmptyHeaderAndGitHubsNewerAnswerStays() throws {
+    let saved = try XCTUnwrap(try overviewLanes(#"{"laneId":"lane-1","prs":[{"number":40,"state":null,"repoOwner":"acme","repoName":"app","updatedAt":null}]}"#).first?.prs?.first)
+    let tag = try XCTUnwrap(workChatResolveLanePr(
+      lane: nil, pullRequests: [], remoteSummary: nil, githubPrs: [],
+      saved: WorkSavedLanePrs(prs: [saved], laneBranch: nil, sessionId: "chat-1")
+    ).tag)
+    XCTAssertEqual(tag.githubUrl, "https://github.com/acme/app/pull/40")
+    XCTAssertEqual(tag.state, "open")
+    XCTAssertNil(tag.prId, "no row on this phone: it opens by its address")
+
+    func pull(state: String, draft: Bool = false, merged: Bool = false) -> GitHubDirectPull {
+      GitHubDirectPull(
+        number: 40, title: "Fix wake", state: state, draft: draft, merged: merged, author: nil, authorAvatarUrl: nil,
+        headRef: "fix/wake", headSha: "", baseRef: "main", labels: [], createdAt: nil, updatedAt: "2026-12-24T18:00:00Z", htmlUrl: nil
+      )
+    }
+    XCTAssertEqual(workChatLanePrTag(tag, updatedFrom: pull(state: "open", draft: true)).state, "draft")
+    XCTAssertEqual(workChatLanePrTag(tag, updatedFrom: pull(state: "closed", draft: true)).state, "closed")
+    let merged = workChatLanePrTag(tag, updatedFrom: pull(state: "closed", merged: true))
+    XCTAssertEqual(merged.state, "merged")
+    XCTAssertEqual(merged.title, "Fix wake")
+
+    let open = workChatLanePrTag(tag, updatedFrom: pull(state: "open"))
+    XCTAssertTrue(workChatPrTagIsNewer(open, than: tag))
+    XCTAssertTrue(workChatPrTagIsNewer(merged, than: open), "a merge is final")
+    XCTAssertFalse(workChatPrTagIsNewer(open, than: merged), "the account heard of the merge")
+    var other = tag
+    other.githubUrl = "https://github.com/acme/app/pull/41"
+    XCTAssertFalse(workChatPrTagIsNewer(merged, than: other), "another pull request takes the header")
+    XCTAssertEqual(workChatRestingPrTag(shown: open, next: tag), open, "an older saved row does not come back")
+    XCTAssertEqual(workChatRestingPrTag(shown: open, next: other), other)
+    XCTAssertNil(workChatRestingPrTag(shown: open, next: nil))
+  }
+
+  func testARestingChatShowsItsSavedPullRequestAndNotAnotherOneOnTheBranch() throws {
+    let lane = LaneSummary(
+      id: "lane-1", name: "Wake", description: nil, laneType: "worktree", baseRef: "main", branchRef: "refs/heads/fix/wake",
+      worktreePath: "", attachedRootPath: nil, isEditProtected: false,
+      status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+      color: nil, icon: nil, tags: [], folder: nil, createdAt: "", archivedAt: nil
+    )
+    func listed(_ number: Int) -> GitHubPrListItem {
+      GitHubPrListItem(
+        id: "node-\(number)", scope: "repo", repoOwner: "Acme", repoName: "app", githubPrNumber: number,
+        githubUrl: "https://github.com/Acme/app/pull/\(number)", title: "Listed \(number)", state: "open", isDraft: false,
+        baseBranch: "main", headBranch: "fix/wake", author: nil, createdAt: "", updatedAt: "2026-12-24T18:00:00Z",
+        linkedPrId: nil, linkedGroupId: nil, linkedLaneId: nil, linkedLaneName: nil, adeKind: nil, workflowDisplayState: nil,
+        cleanupState: nil, labels: [], isBot: false, commentCount: 0
+      )
+    }
+    func saved(_ prs: String, chat: String) throws -> WorkSavedLanePrs {
+      let row = try XCTUnwrap(try overviewLanes(#"{"laneId":"lane-1","branch":"fix/wake","prs":[\#(prs)]}"#).first)
+      return WorkSavedLanePrs(prs: try XCTUnwrap(row.prs), laneBranch: row.branch, sessionId: chat)
+    }
+    func number(_ githubPrs: [GitHubPrListItem], _ saved: WorkSavedLanePrs?) -> Int? {
+      workChatResolveLanePr(lane: lane, pullRequests: [], remoteSummary: nil, githubPrs: githubPrs, saved: saved).tag?.githubPrNumber
+    }
+
+    // #41 is chat 1's; chat 2 unlinked it. #77 used the same branch name.
+    let linked = #"{"number":41,"title":"Fix wake","state":"closed","repoOwner":"acme","repoName":"app","headBranch":"fix/wake","chatSessionIds":["chat-1"],"dismissedChatSessionIds":["chat-2"]}"#
+    XCTAssertEqual(number([listed(77)], nil), 77, "awake, the live list decides")
+    XCTAssertEqual(number([listed(77)], try saved(linked, chat: "chat-1")), 41)
+    XCTAssertEqual(number([listed(77), listed(41)], try saved(linked, chat: "chat-1")), 41)
+    for chat in ["chat-2", "chat-3"] {
+      let hidden = try saved(linked, chat: chat)
+      XCTAssertNil(number([listed(41)], hidden), "\(chat): unlinked, or another chat's")
+      XCTAssertTrue(hidden.hides(address: "https://github.com/acme/app/pull/41"), "one already on screen goes too")
+    }
+    XCTAssertFalse(try saved(linked, chat: "chat-1").hides(address: "https://github.com/acme/app/pull/41"))
+
+    // The lane moved from fix/old to fix/wake, and nothing links #30 or #31.
+    let old = #"{"number":30,"state":"open","repoOwner":"acme","repoName":"app","headBranch":"fix/old"}"#
+    let current = #"{"number":31,"state":"merged","repoOwner":"acme","repoName":"app","headBranch":"fix/wake"}"#
+    let indexOnly = #"{"number":29,"repoOwner":"acme","repoName":"app"}"#
+    XCTAssertEqual(number([], try saved("\(old),\(current)", chat: "chat-1")), 31)
+    XCTAssertNil(number([], try saved(old, chat: "chat-1")))
+    XCTAssertEqual(number([], try saved("\(old),\(indexOnly)", chat: "chat-1")), 29, "the lane index knows no branch")
+    let oldLinked = #"{"number":30,"state":"open","repoOwner":"acme","repoName":"app","headBranch":"fix/old","chatSessionIds":["chat-1"]}"#
+    XCTAssertEqual(number([], try saved(oldLinked, chat: "chat-1")), 30, "a link outlives the branch")
+  }
+
+  @MainActor func testARestingPullRequestIsReadFromGitHubOnceAMinute() async throws {
+    let client = GitHubDirectClient()
+    let repo = try XCTUnwrap(GitHubDirectRepoRef(owner: "acme", name: "app"))
+    // The title says which GitHub answer the client gave back.
+    func onGitHub(_ title: String) {
+      client.preview = GitHubDirectPreviewAnswers(
+        error: nil,
+        pulls: [40, 41].map { GitHubDirectPull(
+          number: $0, title: title, state: "open", draft: false, merged: false, author: nil, authorAvatarUrl: nil,
+          headRef: "fix/wake", headSha: "", baseRef: "main", labels: [], createdAt: nil, updatedAt: nil, htmlUrl: nil
+        ) },
+        checks: GitHubDirectChecks(runs: [], statuses: [], combinedState: nil), reviews: [], comments: []
+      )
+    }
+    func title(_ number: Int = 40, force: Bool = false, after seconds: TimeInterval) async throws -> String {
+      try await client.restingPull(repo, number: number, force: force, now: Date(timeIntervalSince1970: seconds)).get().pull.title
+    }
+
+    onGitHub("first")
+    var answer = try await title(after: 0)
+    XCTAssertEqual(answer, "first")
+    onGitHub("second")
+    answer = try await title(after: 59)
+    XCTAssertEqual(answer, "first", "no second read")
+    answer = try await title(41, after: 59)
+    XCTAssertEqual(answer, "second", "another pull request has its own minute")
+    answer = try await title(force: true, after: 59)
+    XCTAssertEqual(answer, "second", "the person asked")
+    onGitHub("third")
+    answer = try await title(after: 118)
+    XCTAssertEqual(answer, "second", "a forced read starts the minute again")
+    answer = try await title(after: 119)
+    XCTAssertEqual(answer, "third")
+    onGitHub("fourth")
+    client.clear()
+    answer = try await title(after: 120)
+    XCTAssertEqual(answer, "fourth", "a new sign-in reads for itself")
+  }
+
+  @MainActor func testALiveCICardRestsWithItsComputerOrAfterSixHours() throws {
+    func card(_ json: String) throws -> WorkAdeCardModel {
+      makeWorkAdeCardModel(from: try JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8)))
+    }
+    let live = try card(#"{"cardId":"pr-ci:1","variant":"pr_ci","state":"live","title":"CI is running","subtitle":"PR #490 · build","metrics":[{"label":"passed","value":"3","tone":"success"},{"label":"failed","value":"1","tone":"warning"}],"rows":[{"icon":"fail","text":"lint","tone":"warning"}],"progress":{"passed":3,"failed":1,"running":2,"queued":0},"fallbackText":"PR #490 ci is running."}"#)
+    let ended = try card(#"{"cardId":"pr-ci:2","variant":"pr_ci","state":"terminal","title":"CI passed"}"#)
+    let review = try card(#"{"cardId":"pr-review:1","variant":"pr_review","state":"live","title":"Review"}"#)
+
+    let cards = buildWorkAdeCards(from: [
+      WorkChatEnvelope(sessionId: "chat-1", timestamp: "2026-12-24T08:00:00.000Z", sequence: 1, event: .adeCard(live)),
+      WorkChatEnvelope(sessionId: "chat-1", timestamp: "2026-12-24T12:00:00.000Z", sequence: 2, event: .adeCard(live)),
+    ])
+    let shown = try XCTUnwrap(cards.first)
+    XCTAssertEqual(cards.count, 1)
+    XCTAssertEqual(shown.timestamp, "2026-12-24T08:00:00.000Z", "the card stays where it entered the chat")
+
+    let updatedAt = try XCTUnwrap(workParsedDate("2026-12-24T12:00:00.000Z"))
+    let soon = updatedAt.addingTimeInterval(5 * 3600)
+    let late = updatedAt.addingTimeInterval(6 * 3600 + 1)
+    XCTAssertFalse(workAdeCardIsAtRest(shown, computerAtRest: false, now: soon), "awake, and updated less than 6 hours ago")
+    XCTAssertTrue(workAdeCardIsAtRest(shown, computerAtRest: true, now: soon))
+    XCTAssertTrue(workAdeCardIsAtRest(shown, computerAtRest: false, now: late))
+    XCTAssertFalse(workAdeCardIsAtRest(ended, computerAtRest: true, now: late), "a result stays a result")
+    XCTAssertFalse(workAdeCardIsAtRest(review, computerAtRest: true, now: late))
+
+    let resting = workRestingCiCard(shown, now: soon)
+    XCTAssertEqual(resting.title, "CI was running")
+    XCTAssertTrue(resting.fallbackText.hasPrefix("CI was running · PR #490 · last update "), resting.fallbackText)
+    XCTAssertEqual(Set(resting.metrics.map(\.tone)), [.neutral])
+    XCTAssertTrue(resting.rows.isEmpty)
+    XCTAssertNil(resting.progress)
+
+    XCTAssertNotEqual(WorkAdeCardView(card: shown), WorkAdeCardView(card: shown, isAtRest: true))
+    XCTAssertEqual(WorkAdeCardView(card: shown, isAtRest: true), WorkAdeCardView(card: shown, isAtRest: true))
+
+    // The transcript keeps a row until its revision changes.
+    let row = WorkTimelineRenderEntry(
+      id: "row", sourceEntryId: "row", timestamp: shown.timestamp,
+      payload: .entry(WorkTimelineEntry(id: "row", timestamp: shown.timestamp, rank: 0, payload: .adeCard(ended)))
+    )
+    let liveRow = WorkTimelineRenderEntry(
+      id: "row", sourceEntryId: "row", timestamp: shown.timestamp,
+      payload: .entry(WorkTimelineEntry(id: "row", timestamp: shown.timestamp, rank: 0, payload: .adeCard(shown)))
+    )
+    func revision(_ entry: WorkTimelineRenderEntry, atRest: Bool) -> Int {
+      workChatTranscriptRowRevision(entry, base: 7, inputs: WorkChatTranscriptRowInputs(
+        isStreamingTurn: false, liveTurnEntryIds: [], viewportHeightBucket: 0, cloudComputerAtRest: atRest
+      ))
+    }
+    XCTAssertNotEqual(revision(liveRow, atRest: true), 7)
+    XCTAssertEqual(revision(row, atRest: true), 7, "no other row is drawn again")
+
+    // An open chat wakes once, at the moment the card rests, and then no more.
+    let restsAt = try XCTUnwrap(workNextCiCardRest(in: [row, liveRow], computerAtRest: false, now: soon))
+    XCTAssertEqual(restsAt, updatedAt.addingTimeInterval(6 * 3600))
+    XCTAssertTrue(workAdeCardIsAtRest(shown, computerAtRest: false, now: restsAt))
+    XCTAssertNil(workNextCiCardRest(in: [row, liveRow], computerAtRest: false, now: restsAt))
+    XCTAssertNil(workNextCiCardRest(in: [row, liveRow], computerAtRest: true, now: soon))
+    XCTAssertNil(workNextCiCardRest(in: [row], computerAtRest: false, now: soon))
   }
 }

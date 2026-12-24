@@ -748,6 +748,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       supportsSideChat: true,
       prsProjectionRevision: 1,
       prsRemoteRevision: 1,
+      cloudLanePrsRevision: 0,
       laneShareState: nil,
       laneShareMenuTarget: nil,
       composer: WorkComposerSyncInputs(),

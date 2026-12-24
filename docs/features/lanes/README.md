@@ -61,7 +61,7 @@ Renderer (`apps/desktop/src/renderer/`):
 | `components/lanes/LanesPage.tsx` | Page, selection, deep links, branch switch dialog. |
 | `components/lanes/useLanesPageMachines.ts`, `state/laneMachineRouting.ts`, `state/projectMachines.ts` | One lane list across machines; fail-closed routing (`resolveLaneTarget`). |
 | `state/crossMachineLanes.ts` | The cross-machine union: other machines' lanes, sessions and PRs; reachability, the "reconnecting" set. |
-| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch; the "Reconnecting... - updated N min ago" line. |
+| `state/crossMachineLaneMemory.ts` | Other machines' slices kept in memory per repository (a project switch back) and saved per account for the next launch (lanes, and their pull requests as bookmarks); the "Reconnecting... - updated N min ago" line. |
 | `state/crossMachineSessionFeeds.ts` | Other machines' session and chat events, the narrow session reads they trigger, and feed health. |
 | `state/persistedLaneCache.ts` | Each tab's lane list saved for the next launch; another machine's list carries its account. None on the web client. |
 | `components/lanes/lanePinKeyedState.ts`, `laneAgents.ts`, `overview/useLaneOverviewData.ts`, `laneGitListCache.ts` | Per-copy caches (by pin key) for PR chips, the agent roster, lane detail and the Git pane's lists, so a remount paints at once. |

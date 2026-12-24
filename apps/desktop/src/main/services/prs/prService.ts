@@ -314,6 +314,9 @@ type PrAutoLinkIgnoreRow = {
   created_at: string;
 };
 
+/** `headRepoFullName`: `owner/name` of the head's repository, a fork's differs from the PR's; null when unknown. */
+export type LanePullRequest = PrSummary & { headRepoFullName: string | null };
+
 /** One open PR on the repo, lane-linked or not (`listOpenRepoPullRequests`). */
 export type OpenRepoPullRequest = {
   repoOwner: string;
@@ -2627,11 +2630,20 @@ export function createPrService({
     return { sessionId, lane, repo, sameRepo };
   };
 
-  /** Why a PR is not the lane's own branch PR in this repository, or null when it is. */
-  const shellPullMismatch = (pull: any, lane: LaneSummary, sameRepo: (owner: unknown, name: unknown) => boolean): string | null => {
+  /**
+   * Why a PR is not the lane's own branch PR in this repository, or null when it
+   * is. Only a caller with other proof that the lane made the PR sets
+   * `forkHeadAllowed`: anyone can name a branch in their fork like the lane's.
+   */
+  const shellPullMismatch = (
+    pull: any,
+    lane: LaneSummary,
+    sameRepo: (owner: unknown, name: unknown) => boolean,
+    forkHeadAllowed = false,
+  ): string | null => {
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
     if (!sameRepo(pull?.base?.repo?.owner?.login, pull?.base?.repo?.name)) return "other_repo";
-    if (!sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
+    if (!forkHeadAllowed && !sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
     if (!headRef || headRef !== normalizeBranchName(branchNameFromRef(lane.branchRef))) return "head_not_lane_branch";
     if (headRef === normalizeBranchName(asString(pull?.base?.ref))) return "head_is_base";
     return null;
@@ -2656,7 +2668,9 @@ export function createPrService({
       logger.warn("prs.shell_link_github_read_failed", { prNumber: args.prNumber, error: getErrorMessage(error) });
       return { status: "skipped", reason: "github_unreadable" };
     }
-    const mismatch = shellPullMismatch(pull, lane, sameRepo);
+    // Who cannot push to the project opens the PR from a fork. The chat's own
+    // `gh pr create` is the proof that such a PR is this lane's.
+    const mismatch = shellPullMismatch(pull, lane, sameRepo, args.kind === "create");
     if (mismatch) return skip(mismatch);
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
 
@@ -2720,7 +2734,7 @@ export function createPrService({
     logger,
     projectRoot,
     resolveChatLane: resolveShellChatLane,
-    pullMismatch: shellPullMismatch,
+    pullMismatch: (pull, lane, sameRepo) => shellPullMismatch(pull, lane, sameRepo),
     lanePrNumber: (lane) => getRowForLaneBranch(lane.id, normalizeBranchName(branchNameFromRef(lane.branchRef)))?.github_pr_number ?? null,
     fetchPull: (repo, prNumber) => fetchPr(repo, prNumber, { fresh: true }),
     stampBody: (text, lane, repo, prNumber) => {
@@ -3256,6 +3270,13 @@ export function createPrService({
     const previousBranch = normalizeBranchName(branchNameFromRef(previous?.head_branch ?? ""));
     if (!previous || !previousBranch || previousBranch === laneBranch) return null;
     return withGithubStackMembership(rowToSummary(previous));
+  };
+
+  /** `getForLane` for many lanes, with one read of the GitHub PR list. */
+  const getForLanes = (laneIds: readonly string[]): Map<string, PrSummary | null> => {
+    let projectionRows: GitHubPrProjectionRow[] | null = null;
+    const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
+    return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
   };
 
   const getActiveRowForCurrentLaneBranch = (laneId: string): PullRequestRow | null => {
@@ -9852,10 +9873,9 @@ export function createPrService({
   };
 
   const cleanupBranch = async (args: CleanupPrBranchArgs): Promise<CleanupPrBranchResult> => {
-    // Works without a local row: state and head branch come from GitHub when
-    // ADE has no row of its own. The local half of the cleanup is already
-    // guarded by a `show-ref` check, so a PR with no local branch simply
-    // deletes nothing locally.
+    // Works without a local row: state and head branch come from GitHub. The
+    // local half of the cleanup is already guarded by a `show-ref` check, so a
+    // PR with no local branch simply deletes nothing locally.
     const target = await resolvePrTarget(args.prId);
     const row = target.row;
     // Everything below runs `git` inside `projectRoot` and against its `origin`,
@@ -9866,17 +9886,18 @@ export function createPrService({
     if (!(await isSameRepoAfterRenames(target.repo, projectRepo))) {
       throw new Error("Branch cleanup only works on pull requests in this project's repository.");
     }
+    const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
+    if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
+    // A fork PR's head branch lives in someone else's repository. `target.repo`
+    // is the *base* repo, so deleting that branch name here would delete an
+    // unrelated same-named branch out of this repository instead. A lane's row
+    // has the branch name but not its repository, so it is asked about too.
+    if (!sameRepoHeadBranch(pull, target.repo)) {
+      throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
+    }
     let state = row?.state ?? "";
     let headBranchRef = row?.head_branch ?? "";
     if (!row) {
-      const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
-      if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
-      // A fork PR's head branch lives in someone else's repository. `target.repo`
-      // is the *base* repo, so deleting that branch name here would delete an
-      // unrelated same-named branch out of this repository instead.
-      if (!rawPullHasSameRepoHead(pull, target.repo)) {
-        throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
-      }
       state = toPrState({
         state: asString(pull?.state) || "open",
         draft: Boolean(pull?.draft),
@@ -9976,6 +9997,8 @@ export function createPrService({
      * the caller now has to ask.
      */
     deleteRemoteBranch?: boolean;
+    /** The PR as GitHub gave it, when the caller has it; read here otherwise. */
+    latestPull?: unknown;
     operationId?: string | null;
   }): Promise<{
     branchDeleted: boolean;
@@ -9988,7 +10011,6 @@ export function createPrService({
     }
     const repo: GitHubRepoRef = { owner: row.repo_owner, name: row.repo_name };
     const baseBranch = args.baseBranch ?? row.base_branch;
-    const headBranch = row.head_branch;
     let branchDeleted = false;
     let laneArchived = false;
 
@@ -10022,22 +10044,7 @@ export function createPrService({
       }
 
       if (args.deleteRemoteBranch) {
-        try {
-          await githubService.apiRequest({
-            method: "DELETE",
-            path: `/repos/${repo.owner}/${repo.name}/git/refs/heads/${headBranch}`
-          });
-          branchDeleted = true;
-        } catch (error) {
-          // 404-tolerant: if the branch was already deleted (e.g. by gh pr
-          // merge --delete-branch on a previous attempt), treat as success.
-          const msg = getErrorMessage(error);
-          if (msg.includes("404") || msg.toLowerCase().includes("not found")) {
-            branchDeleted = true;
-          } else {
-            logger.warn("prs.delete_branch_failed", { prId: row.id, headBranch, error: msg });
-          }
-        }
+        branchDeleted = await deleteMergedHeadBranchByCoords(repo, Number(row.github_pr_number), args.latestPull);
       }
 
       if (args.archiveLane) {
@@ -10222,9 +10229,13 @@ export function createPrService({
     return { success: true, mergeCommitSha: null };
   };
 
-  /** A fetched PR's head branch when it lives in `repo` itself; null for a fork. */
+  /**
+   * The head branch of a PR read from `repo`, when it lives in that repository
+   * itself; null for a fork, and for a head GitHub no longer names. The PR's own
+   * base is compared, so an origin with a renamed repo's old name still matches.
+   */
   const sameRepoHeadBranch = (pull: any, repo: GitHubRepoRef): string | null => {
-    if (!pull || !rawPullHasSameRepoHead(pull, repo)) return null;
+    if (!pull || !rawPullHasSameRepoHead(pull, rawPullBaseRepo(pull, repo) ?? repo)) return null;
     const headBranch = branchNameFromRef(asString(pull?.head?.ref));
     return headBranch && headBranch !== "HEAD" ? headBranch : null;
   };
@@ -10247,18 +10258,21 @@ export function createPrService({
   };
 
   /**
-   * Delete a just-merged PR's head branch on the remote, for a PR ADE holds no
-   * row for. Guarded on a same-repo head: a fork PR's branch name belongs to
-   * someone else's repository, and deleting it here would delete an unrelated
-   * same-named branch out of the base repo.
+   * Delete a just-merged PR's head branch on the remote. Guarded on a same-repo
+   * head: a fork PR's branch name belongs to someone else's repository, and
+   * deleting it here would delete an unrelated same-named branch out of the
+   * base repo. A PR GitHub does not answer for keeps its branch.
    */
   const deleteMergedHeadBranchByCoords = async (
     repo: GitHubRepoRef,
     prNumber: number,
+    latestPull?: unknown,
   ): Promise<boolean> => {
-    const pull = await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
+    const pull = latestPull ?? await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
     const headBranch = sameRepoHeadBranch(pull, repo);
-    return headBranch ? await deleteRemoteHeadBranch(repo, prNumber, headBranch) : false;
+    if (headBranch) return await deleteRemoteHeadBranch(repo, prNumber, headBranch);
+    logger.info("prs.delete_branch_skipped", { prNumber, reason: pull ? "fork_head" : "github_unreadable" });
+    return false;
   };
 
   /**
@@ -10275,6 +10289,7 @@ export function createPrService({
     mergeCommitSha: string | null,
     operationId: string,
     baseBranch: string,
+    latestPull: unknown,
   ): Promise<{ branchDeleted: boolean; laneArchived: boolean }> => {
     if (!target.row) {
       forgetActivityInputs(target.repo, target.prNumber);
@@ -10293,7 +10308,7 @@ export function createPrService({
       // `branchDeleted: false` unconditionally made that opt-in a silent no-op
       // for exactly the PRs this branch exists to support.
       const branchDeleted = args.deleteRemoteBranch
-        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber)
+        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber, latestPull)
         : false;
       try {
         operationService.finish({
@@ -10322,6 +10337,7 @@ export function createPrService({
       mergeCommitSha,
       archiveLane: Boolean(args.archiveLane),
       deleteRemoteBranch: Boolean(args.deleteRemoteBranch),
+      latestPull,
       operationId,
     });
     // GitHub merged the PR: this is the one point both merge paths reach.
@@ -10415,8 +10431,9 @@ export function createPrService({
     });
 
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
+    let latestPull: any = null;
     try {
-      const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
       const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
       if (liveStackNumber) {
         return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
@@ -10473,7 +10490,7 @@ export function createPrService({
       });
 
       const mergeCommitSha = asString(merge.data?.sha) || null;
-      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch);
+      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch, latestPull);
 
       return {
         prId: args.prId,
@@ -10505,6 +10522,7 @@ export function createPrService({
             adminAttempt.mergeCommitSha,
             op.operationId,
             mergeBaseBranch,
+            latestPull,
           );
           return {
             prId: args.prId,
@@ -12774,11 +12792,36 @@ export function createPrService({
       return getForLane(laneId);
     },
 
-    /** `getForLane` for many lanes, with one read of the GitHub PR list. */
     getForLanes(laneIds: readonly string[]): Map<string, PrSummary | null> {
-      let projectionRows: GitHubPrProjectionRow[] | null = null;
-      const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
-      return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
+      return getForLanes(laneIds);
+    },
+
+    /**
+     * Each lane's PRs with their chat links, for a computer that saves them
+     * before it rests: the PRs linked to the lane, and its current branch's PR
+     * when no lane holds that one. Stored rows only, no network.
+     */
+    listForLanes(laneIds: readonly string[]): Map<string, LanePullRequest[]> {
+      const lanes = new Map(laneIds.map((laneId) => [laneId, [] as PrSummary[]] as const));
+      for (const row of listRows()) {
+        if (!row.detached_at) lanes.get(row.lane_id)?.push(rowToSummary(row));
+      }
+      for (const [laneId, shown] of getForLanes(laneIds)) {
+        const prs = lanes.get(laneId);
+        if (shown && prs && !prs.some((pr) => pr.id === shown.id)) prs.push(shown);
+      }
+      // A seeded row copies the base repository as its head's, so it says nothing about a fork.
+      const headRepos = new Map(db.all<{ key: string; head: string | null }>(
+        `select ${GITHUB_PR_KEY_SQL} as key, head_repo_owner || '/' || head_repo_name as head
+           from github_pr_projections
+          where project_id = ? and coalesce(last_event_name, '') <> 'local_pull_request_row'
+            and github_pr_number in (select value from json_each(?))`,
+        [projectId, JSON.stringify([...lanes.values()].flat().map((pr) => pr.githubPrNumber))],
+      ).map((row) => [row.key, row.head]));
+      return new Map([...lanes].map(([laneId, prs]) => [laneId, withChatSessionLinks(prs).map((pr) => ({
+        ...pr,
+        headRepoFullName: headRepos.get(repoPrKey(pr.repoOwner, pr.repoName, pr.githubPrNumber)) ?? null,
+      }))]));
     },
 
     listAll(args: { laneId?: string } = {}): PrSummary[] {
@@ -13240,8 +13283,9 @@ export function createPrService({
      * action: the session id comes from the chat event, never from a caller.
      *
      * Nothing is linked on the command's word alone. GitHub must confirm the PR
-     * is in this project's repository, comes from that repository (no fork),
-     * and has the chat lane's current branch as its head. A PR the user
+     * is in this project's repository and has the chat lane's current branch as
+     * its head. A PR from a fork is linked only by the command that created it,
+     * never by a merge. A PR the user
      * unlinked from this chat, or unmapped from this lane, stays unlinked.
      * `github.autoMapByBranch` does not apply: that setting stops ADE guessing
      * a PR's lane from its branch, and this is the chat's own verified PR,

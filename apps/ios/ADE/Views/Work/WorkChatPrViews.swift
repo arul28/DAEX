@@ -397,7 +397,8 @@ struct WorkChatPrDetailsSheet: View {
       }
 
       WorkChatPrSummaryHeader(
-        title: tag.title,
+        // A resting lane's index can know the number alone.
+        title: nonEmptyTrimmed(tag.title) ?? "Pull request #\(tag.githubPrNumber)",
         updatedText: "Updated \(prRelativeTime(tag.updatedAt))",
         symbol: workChatPrStateSymbol(tag.state),
         tint: stateTint

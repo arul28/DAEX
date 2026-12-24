@@ -455,7 +455,8 @@ extension WorkChatSessionView {
                 Task { await onForkChatInLane?() }
               }
             }
-            : nil
+            : nil,
+          isAtRest: workAdeCardIsAtRest(card, computerAtRest: cloudComputerAtRest)
         )
         .equatable()
       }

@@ -125,10 +125,10 @@ machine. No surface shows these computers as machines.
 | Chats, after each turn (encrypted per user, R2) | the cloud computer (`cloudChatUploader.ts`) | Work, saved chat panes |
 | CLI sessions, shells (last 5,000 lines) and subagents | the computer at rest (`cloudRestSave.ts`; server `sessionCopies.ts`) | Work, read-only copies |
 | Private Git repository for an unpublished project | Git pushes and automatic saves through `src/artifacts/gitProxy.ts` | Clones on demand and account reads of refs, trees, files and commits |
-| Git summary: branch, ahead/behind, changed files | the computer at rest (server `gitSummaries.ts`) | Files, Git, History, resting lane detail |
+| Git summary: branch, ahead/behind, changed files, pull requests | the computer at rest (server `gitSummaries.ts`) | Files, Git, History, resting lane detail |
 | Fork capsules of each chat | idle cleanup's prepare step (server `forkCapsules.ts`) | the continue on a new computer |
 | Messages for an asleep or deleted chat or CLI | clients (`POST /cloud/chats/:m/:c/messages`, server `chatMessages.ts`) | the computer, which claims and reports each once (`cloudChatMessageQueue.ts`) |
-| Account lane index: name, branch, machine, PR number | every machine (`accountLaneIndexPublisher.ts`; server `src/accountLanes/`) | mentions of a lane only (PR rows, notifications, CTO, search); never the Lanes tab |
+| Account lane index: name, branch, machine, PR number | every machine (`accountLaneIndexPublisher.ts`; server `src/accountLanes/`) | mentions of a lane (PR rows, notifications, CTO, search), and the project overview for the PR number of a lane whose Git summary has no PR list; never the Lanes tab |
 | CTO copy, automations, limits, sign-in status | brains and Settings | the CTO page, Automations, Settings with no computer |
 
 Only cloud computers upload chats and sessions. Own computers never do. Proof
@@ -1007,8 +1007,8 @@ read. Two modules own this:
   which stay).
 - Saved copies follow the same rule: `persistedLaneCache.ts` saves another
   machine's lane list with the account it was read under and reads it back only
-  for that account; `crossMachineLaneMemory.ts` saves other machines' lanes per
-  account. The hosted web client saves neither.
+  for that account; `crossMachineLaneMemory.ts` saves other machines' lanes and
+  their pull requests per account. The hosted web client saves neither.
 
 `renderer/lib/pendingRequestChannel.ts` is the one way a surface asks another
 surface to open something it owns (`createPendingRequestChannel`,
