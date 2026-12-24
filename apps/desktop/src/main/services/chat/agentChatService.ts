@@ -4563,6 +4563,9 @@ type ClaudeRuntime = {
   stopSeq: number;
   /** Whether the latest Stop cleared queued messages. */
   stopClearedQueue: boolean;
+  /** Both armed by a Stop that keeps the queue of a turn whose message is not sent yet (`keepQueueThroughStop`). */
+  preserveQueuedSteersOnInterrupt?: boolean;
+  runQueueAfterStop?: boolean;
   /**
    * Stash for Task-tool inputs captured at the assistant tool_use boundary,
    * keyed by the Task tool_use_id. Lets the `system:task_*` system-message
@@ -43839,6 +43842,7 @@ export function createAgentChatService(args: {
     };
     closeEventGate(managed);
     runtime.interrupted = false;
+    runtime.preserveQueuedSteersOnInterrupt = runtime.runQueueAfterStop = false;
     runtime.interruptEventsEmitted = false;
     runtime.spareBackgroundOnInterrupt = false;
     runtime.resolvedToolUseIds.clear();
@@ -44092,6 +44096,7 @@ export function createAgentChatService(args: {
     runtime.resumeIdleWatchdog = () => {};
     /** The staged context this turn took, until Claude has the message: a failure before then restages it. */
     let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
+    let messageSent = false;
 
     try {
       const providerSlashCommand = args.providerSlashCommand === true;
@@ -44210,7 +44215,10 @@ export function createAgentChatService(args: {
       if (!runtime.inputPump) {
         throw new Error("Claude's live input stream closed before the turn could be dispatched.");
       }
+      // Read after the last wait: a turn that a Stop ended must not reach Claude.
+      if (runtime.interrupted) throw new Error("Claude turn interrupted during start.");
       pushClaudeMessage(managed, runtime, runtime.inputPump, messageToSend);
+      messageSent = true;
       undispatchedTurnContext = null;
       chatSendTiming.mark(managed.session.id, "promptWritten");
       captureTurnBeforeSha(managed);
@@ -46654,7 +46662,20 @@ export function createAgentChatService(args: {
         claudeReplayOverflow.reportRetryFailed(managed, runtime, turnId);
       }
       persistChatState(managed);
+      const stoppedBeforeSend = !messageSent && runtime.interrupted && managed.runtime === runtime;
+      const runsKeptQueue = takeQueueKeptByStop(runtime) && stoppedBeforeSend;
+      if (!runsKeptQueue) runtime.preserveQueuedSteersOnInterrupt = false;
       cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
+      // As the end of a turn that was sent does: the kept queue runs next, else a query that lives on is read.
+      if (stoppedBeforeSend) {
+        void (async () => {
+          if (runsKeptQueue && await deliverNextQueuedSteer(managed, runtime)) return;
+          if (managed.runtime === runtime) startClaudeIdleReader(managed, runtime, "turn_completed");
+        })().catch((deliverError) => {
+          logger.warn("agent_chat.claude_kept_queue_failed", { sessionId: managed.session.id, error: getErrorMessage(deliverError) });
+          emitManagedSendFailure(managed, deliverError);
+        });
+      }
       if (failedBeforeBackendDispatch) throw effectiveError;
       return;
     }
@@ -91223,6 +91244,7 @@ export function createAgentChatService(args: {
       // The stopped turn kept its queue, and this Stop clears it before it runs.
       if (stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue && runtime.pendingSteers.length) {
         const rows = [...runtime.pendingSteers];
+        runtime.preserveQueuedSteersOnInterrupt = runtime.runQueueAfterStop = false;
         cancelQueuedSteers(managed, runtime, "interrupted");
         result.cancelledQueuedCount = rows.length;
         const recovery = createCancelledQueueRecovery(managed, rows, mode);
@@ -91293,6 +91315,9 @@ export function createAgentChatService(args: {
       interruptResponse = await requestClaudeInterrupt();
       emitClaudeInterruptReceipt(managed, runtime, interruptResponse, mode);
     }
+    // A turn whose message is not sent yet cancels its queue when it ends. Not with the
+    // background: the reset below would close Claude while it works on the kept message.
+    if (!stopModeClearsQueue(mode) && !stopModeStopsBackground(mode) && runtime.initialInputDispatchGate) keepQueueThroughStop(runtime);
     // Set interrupted before touching the runtime so the streaming loop can
     // break cleanly while the underlying SDK stream is aborted below.
     runtime.interrupted = true;
