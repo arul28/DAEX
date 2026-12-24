@@ -101,6 +101,7 @@ jobs:
             account-directory:
               - "apps/account-directory/**"
               - "apps/worker-common/**"
+              - "apps/desktop/src/shared/routerRegistry.ts"
               - "apps/desktop/src/shared/routineEventFilter.ts"
               - "apps/desktop/src/shared/automationWebhooks.ts"
               - "package-lock.json"

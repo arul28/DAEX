@@ -15,7 +15,7 @@ import {
   type ModelRegistryPrice,
   type ModelRegistrySnapshot,
   type ModelRegistrySourceStatus,
-} from "./modelRegistryContract";
+} from "../../desktop/src/shared/routerRegistry";
 import { sha256Hex } from "../../worker-common/src/crypto";
 
 /**

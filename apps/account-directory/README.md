@@ -333,10 +333,8 @@ D1 refuses every write, so the route can never fill it.
 ADE machines. ADE's model router reads it to rate each route (harness × model
 × effort). The Worker builds a new snapshot once a day.
 
-The contract is `src/modelRegistryContract.ts`. Its desktop copy is
-`apps/desktop/src/shared/routerRegistry.ts`, and
-`test/modelRegistryContract.test.ts` fails when the two disagree. The contract
-names each field and its units.
+The contract is `apps/desktop/src/shared/routerRegistry.ts`, which the desktop
+app and this Worker both import. It names each field and its units.
 
 | | |
 |---|---|
