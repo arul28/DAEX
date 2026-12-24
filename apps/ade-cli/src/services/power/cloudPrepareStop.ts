@@ -47,10 +47,9 @@ function prepareConfirmed(result: Pick<CloudPrepareStopResult, "stillRunning" | 
   return result.stillRunning === 0 && result.chatsNotUploaded === 0 && !result.timedOut;
 }
 
-const chatFacts = (runtimes: readonly AdeRuntime[]) => runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? []);
-
 function stillBusy(runtimes: readonly AdeRuntime[], keepCards: boolean): number {
-  return chatFacts(runtimes).filter((fact) => !(keepCards && fact.waitingOnPerson)).length;
+  return runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? [])
+    .filter((fact) => !(keepCards && fact.waitingOnPerson)).length;
 }
 
 export async function prepareCloudComputerToStop(args: {
@@ -98,9 +97,12 @@ export async function prepareCloudComputerToStop(args: {
 async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): Promise<CloudPrepareStopResult> {
   const deadline = Date.now() + Math.max(1_000, args.timeoutMs);
   const keepCards = args.forSleep === true;
+  // Noted when a chat is left alone, not read later: its card can be answered while the backups are saved,
+  // and work behind it (a dev server) can go on writing.
+  let keptCard = false;
   const counts: Array<{ chats: number; clis: number }> = args.keepTurns ? [] : await Promise.all(args.runtimes.map(async (runtime) => {
     // Each chat is marked before its stop, so the upload its end starts already reads Stopped.
-    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest, keepWaitingOnPerson: keepCards }).catch((error: unknown) => {
+    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest, ...(keepCards ? { keepWaitingOnPerson: () => { keptCard = true; } } : {}) }).catch((error: unknown) => {
       args.logger?.warn("cloud.prepare_stop_chats_failed", { error: error instanceof Error ? error.message : String(error) });
       return 0;
     }) ?? 0;
@@ -108,9 +110,6 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
   }));
   const interruptedChats = counts.reduce((total, count) => total + count.chats, 0);
   const interruptedClis = counts.reduce((total, count) => total + count.clis, 0);
-
-  // A kept card can be answered while the backups are saved, or work behind it (a dev server) can go on writing.
-  const keptCard = keepCards && chatFacts(args.runtimes).some((fact) => fact.waitingOnPerson);
 
   // Turns take a moment to wind down and record that they were stopped.
   const waitUntil = deadline - FLUSH_RESERVE_MS;

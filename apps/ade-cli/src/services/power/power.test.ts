@@ -2317,8 +2317,9 @@ describe("cloud prepare-stop before a delete", () => {
   function runtimeWith(args: { busy: () => number; waiting?: boolean; onInterrupt?: () => void }) {
     return {
       agentChatService: {
-        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void }) => {
+        interruptRunningTurns: async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: (sessionId: string) => void }) => {
           options?.onStopping?.("chat-1");
+          if (args.waiting) options?.keepWaitingOnPerson?.("chat-2");
           args.onInterrupt?.();
           return 1;
         },

@@ -890,7 +890,9 @@ describe("createAgentChatService", () => {
         subagent("item/started", { id: "spawn", tool: "spawnAgent", status: "inProgress", prompt: "Look into it", agentsStates: {} });
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: true }]);
         // The person's Sleep stops running turns, and never answers an open question for them.
-        expect(await service.interruptRunningTurns({ keepWaitingOnPerson: true })).toBe(0);
+        const kept: string[] = [];
+        expect(await service.interruptRunningTurns({ keepWaitingOnPerson: (sessionId) => kept.push(sessionId) })).toBe(0);
+        expect(kept).toEqual([session.id]);
         expect(service.hasKeepAwakeWorkloads()).toBe(true);
         subagent("item/completed", { id: "wait", tool: "wait", status: "completed", prompt: null, agentsStates: { "child-1": { status: "completed", message: "Done." } } });
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: false }]);
