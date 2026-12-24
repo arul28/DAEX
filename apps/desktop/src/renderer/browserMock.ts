@@ -1798,7 +1798,10 @@ function browserMockBotRows(): BotRegistryRowInput[] {
 
   bot(research, "bot", "Research Scout", { animal: "penguin", color: "teal", skin: "hue180" }, 60 * 5);
   add("project", research, null);
-  add("home", research, { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
+  // `?mockScoutUnmade`: its cloud computer isn't made yet, so its size can still be picked.
+  add("home", research, browserMockFlag("mockScoutUnmade")
+    ? { kind: "cloud", instanceId: null, deviceId: null, machineKey: null, name: null, chosenAt: at(5) }
+    : { kind: "cloud", instanceId: "i-mockscout01", deviceId: "dev_scout_cloud", machineKey: "mk_scout_cloud", name: null, chosenAt: at(60 * 5) });
   add("brain", research, { modelId: "anthropic/claude-sonnet-5-5", reasoningEffort: "medium" });
   status(research, "dev_scout_cloud", { lastReplySeq: 2 });
   add("read", research, { seq: 2 });
@@ -8148,9 +8151,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     ];
   }
 
-  // First-run preview: a realistic mix on "Connect your agents" (Claude and
-  // Copilot connected, Codex and Cursor waiting for a sign-in, Droid and Kimi
-  // installed but signed out, the rest not set up), so every tile shape shows.
+  // First-run preview: a realistic mix of agents (Claude and Copilot connected;
+  // Codex, Droid and Kimi installed but signed out; the rest not set up).
   if (browserMockFirstRun() && !BROWSER_MOCK_DEMO) {
     const connection = (provider: string, state: "connected" | "signed-out" | "missing", extra = {}) => ({
       ...BROWSER_MOCK_PROVIDER_CONNECTION("droid"),

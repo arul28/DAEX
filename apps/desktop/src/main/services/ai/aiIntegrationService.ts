@@ -1090,7 +1090,7 @@ export function createAiIntegrationService(args: {
   // A sign-in after launch downloads its provider's tool (once per process).
   installAgentToolSignInFetch();
 
-  // Non-blocking: fetch models.dev data and enrich pricing + registry. The
+  // Non-blocking: fetch models.dev data and enrich the registry. The
   // enrichment step lives inside modelsDevService.initialize() so the periodic
   // 6h refresh and explicit refreshNow() re-apply it too. Headless CLI readiness
   // commands disable this so default doctor/auth runs remain local-only and do

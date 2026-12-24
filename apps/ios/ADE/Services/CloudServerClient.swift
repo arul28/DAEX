@@ -112,6 +112,8 @@ struct CloudServerInstance: Decodable, Equatable {
   let usedMilli: Int?
   /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`signedOut`). False from an older server.
   let signedOut: Bool
+  /// The scout this computer was made for (`botId`); nil for any other.
+  let botId: String?
 
   struct StatusReason: Decodable, Equatable {
     let code: String?
@@ -147,7 +149,7 @@ struct CloudServerInstance: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case id, name, status, pastDue, idleSaving, metadata, laneWork, type, resources, lastActiveAt, created, diskUsage
     case templateVersion, targetTemplate, updateState, ignoredFiles
-    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut
+    case os, mac, unsupported, statusReason, backups, usedMilli, signedOut, botId
   }
 
   init(id: String, name: String?, status: String, pastDue: Bool, idleSaving: Bool = false, metadata: [String: String], laneWork: CloudPhoneMachine.LaneWork? = nil) {
@@ -174,6 +176,7 @@ struct CloudServerInstance: Decodable, Equatable {
     backups = nil
     usedMilli = nil
     signedOut = false
+    botId = nil
   }
 
   init(from decoder: Decoder) throws {
@@ -201,6 +204,7 @@ struct CloudServerInstance: Decodable, Equatable {
     backups = c.lenient(Backups.self, forKey: .backups)
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
+    botId = c.lenient(String.self, forKey: .botId)
   }
 
   var isMac: Bool { os == "mac" }
@@ -235,6 +239,8 @@ struct CloudServerInstance: Decodable, Equatable {
   /// The lane's project (`github.com/owner/repo`).
   var projectOrigin: String? { fact("ade_project_origin")?.lowercased() }
   var isAwake: Bool { status == "running" && !idleSaving }
+  /// It uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops.
+  var isCharged: Bool { status == "running" || status == "restarting" || status == "updating" }
   /// Already starting or updating: its ADE answers soon, with no wake of its own.
   var isComingUp: Bool { status == "starting" || status == "waking" || status == "updating" }
   /// Updating its image (manual, idle, or on wake).

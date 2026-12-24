@@ -26,24 +26,6 @@ export function getPrStateBadge(state: PrState): PrBadgeSpec {
   return { label: "Closed", ...colorBadge(COLORS.textSecondary) };
 }
 
-export function getPrChecksBadge(status: PrChecksStatus): PrBadgeSpec {
-  if (status === "passing") return { label: "CI", ...colorBadge(COLORS.success) };
-  if (status === "failing") return { label: "CI", ...colorBadge(COLORS.danger) };
-  if (status === "pending") return { label: "CI", ...colorBadge(COLORS.warning) };
-  // ADE-135: `not_run` and `none` both land here. Absence is not failure —
-  // nothing verified the commit, so it reads muted rather than borrowing the
-  // danger colour. Anything that is not explicitly green above must fall here;
-  // a new state reaching the success branch by accident is this ticket's bug.
-  return { label: "CI", ...colorBadge(COLORS.textMuted) };
-}
-
-export function getPrReviewsBadge(status: PrReviewStatus): PrBadgeSpec {
-  if (status === "approved") return { label: "Approved", ...colorBadge(COLORS.success) };
-  if (status === "changes_requested") return { label: "Changes", ...colorBadge(COLORS.danger) };
-  if (status === "requested") return { label: "Review", ...colorBadge(COLORS.warning) };
-  return { label: "None", ...colorBadge(COLORS.textMuted) };
-}
-
 export function getPrCiDotColor(args: {
   checksStatus: PrChecksStatus;
   ciRunning?: boolean;
@@ -61,11 +43,6 @@ export function getPrReviewDotColor(args: { reviewStatus: PrReviewStatus }): str
   if (args.reviewStatus === "approved") return COLORS.success;
   if (args.reviewStatus === "requested") return COLORS.warning;
   return COLORS.textMuted;
-}
-
-export function formatCompactCount(value: number): string {
-  if (value >= 1000) return `${Math.round(value / 100) / 10}k`;
-  return String(value);
 }
 
 export function InlinePrBadge(props: { label: string; color: string; bg: string; border: string }) {

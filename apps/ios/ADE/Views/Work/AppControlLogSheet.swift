@@ -82,10 +82,7 @@ final class AppControlLogModel: ObservableObject {
 
   /// `HH:mm:ss` from an ISO timestamp, or the raw value when it is not one.
   private static func clock(_ iso: String) -> String {
-    let parser = ISO8601DateFormatter()
-    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
-    guard let date else { return iso }
+    guard let date = workParsedDate(iso) else { return iso }
     return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
   }
 }

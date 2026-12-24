@@ -74,13 +74,6 @@ func ctoFixtureModelCatalog(isFixture: Bool) -> CloudModelCatalog? {
   #endif
 }
 
-private func ctoChainDate(_ value: String?) -> Date? {
-  guard let value else { return nil }
-  let fractional = ISO8601DateFormatter()
-  fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-}
-
 @ViewBuilder
 func ctoChainNoteRow(_ text: String, systemImage: String) -> some View {
   HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -134,7 +127,7 @@ struct CtoFallbackChainStatus: View {
       let name = origin.label ?? origin.modelId.map(ctoChainModelName) ?? origin.model
       if let name { parts.append("Moved from \(name)") }
     }
-    if view.fallbackChain?.returnWhenReset == true, let back = ctoChainDate(view.fallbackChainState?.returnAt) {
+    if view.fallbackChain?.returnWhenReset == true, let back = workParsedDate(view.fallbackChainState?.returnAt) {
       parts.append("goes back \(back.formatted(.relative(presentation: .named)))")
     }
     return parts.isEmpty ? nil : parts.joined(separator: "; ")

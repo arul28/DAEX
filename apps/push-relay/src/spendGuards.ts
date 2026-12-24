@@ -3,7 +3,7 @@
 // path. They run before any route, so each must stay cheap: none writes D1 per
 // request except the rare claim gate.
 
-import { withCloudflareRetry } from "./cloudflareTransient";
+import { withCloudflareRetry } from "../../worker-common/src/cloudflareTransient";
 
 export type SpendGuardEnv = {
   DB: D1Database;

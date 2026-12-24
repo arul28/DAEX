@@ -93,7 +93,7 @@ import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 
 /* ---- Numbers ---- */
 
@@ -265,7 +265,7 @@ export function macStateForClient(row: MacFactsRow, personStopped = false, now =
 }
 
 /** The row as a `CloudInstance`, as the rest of the server reads any computer. */
-export function macInstanceOf(row: ComputerRow): CloudInstance {
+export function macInstanceOf(row: Pick<ComputerRow, "instance_id" | "name" | "status" | "created_at" | "mac_metadata_json">): CloudInstance {
   return {
     id: row.instance_id,
     name: row.name,
@@ -996,12 +996,18 @@ export async function createMac(env: CloudEnv, input: CloudCreateInput): Promise
  * session is listed by its own id and request tag, so the tick adopts it.
  */
 export async function listMacInstances(env: CloudEnv): Promise<CloudInstance[]> {
-  const rows = await env.DB.prepare("select * from cloud_computers where provider = 'nomac' and deleted_at is null").all<ComputerRow>();
+  const rows = await env.DB.prepare(`
+    select instance_id, name, status, created_at, deleted_at, provider, mac_state, mac_session_id, mac_metadata_json
+    from cloud_computers where provider = 'nomac' and deleted_at is null
+  `).all<MacListRow>();
   return macInstancesOf(rows.results ?? []);
 }
 
+/** What `macInstancesOf` reads of a row. */
+type MacListRow = Pick<ComputerRow, "instance_id" | "name" | "status" | "created_at" | "deleted_at" | "provider" | "mac_state" | "mac_session_id" | "mac_metadata_json">;
+
 /** The Macs among rows the caller read already (one account's, for its list), as `listMacInstances` lists them. */
-export function macInstancesOf(rows: readonly ComputerRow[]): CloudInstance[] {
+export function macInstancesOf(rows: readonly MacListRow[]): CloudInstance[] {
   const out: CloudInstance[] = [];
   for (const row of rows) {
     if (!isMacRow(row) || row.deleted_at != null) continue;

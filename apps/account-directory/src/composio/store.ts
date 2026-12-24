@@ -6,7 +6,7 @@
  */
 
 import { reportCloudFailure } from "../cloud/store";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import {
   composioApiKey,
   MAX_SEARCH_QUERIES,

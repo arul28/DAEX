@@ -2644,8 +2644,9 @@ email a day per rule). See [automations](../automations/README.md).
 
 ### A scout's computer
 
-A [scout](../bots/README.md) whose home is DAEX Cloud has its own Small
-computer, on every plan including Free (Free pays for unattended time from its
+A [scout](../bots/README.md) whose home is DAEX Cloud has its own
+computer, Small unless the person picked another size (`sizeId`), on every plan
+including Free (Free pays for unattended time from its
 credits by the normal price rules). `POST /cloud/launches` with
 `kind: "bot"`, `bot: { botId }` makes it: no repository, lane or chat. One
 live computer per scout (409 `bot_has_computer`, `botComputers.ts`); it counts

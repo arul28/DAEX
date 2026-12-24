@@ -40,7 +40,7 @@
  * the account id. `WELCOME_EMAILS=0` (a Worker var) stops every send.
  */
 
-import { constantTimeEqual } from "./githubApp/seal";
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 import { sendAnalyticsEvent } from "./cloud/analytics";
 import { workerKeyedHash } from "./cloud/freePlan";
 import {
