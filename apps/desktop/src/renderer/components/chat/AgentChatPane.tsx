@@ -16658,6 +16658,7 @@ function AgentChatPaneContent({
       restoredComposerRef.current = saved.restoredFor
         ? {
           clientSendId: saved.restoredFor,
+          text: saved.text,
           attachments: saved.attachments,
           contextAttachments: saved.contextAttachments,
           iosContextItems: saved.iosContextItems,
