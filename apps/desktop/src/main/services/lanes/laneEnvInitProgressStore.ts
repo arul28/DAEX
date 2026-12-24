@@ -93,6 +93,9 @@ export function createLaneEnvInitProgressStore({ adeDir, logger }: { adeDir: str
           if (step.status === "running") {
             step.status = "failed";
             step.error = INTERRUPTED_STEP_ERROR;
+            for (const command of step.commands ?? []) {
+              if (command.status === "running") command.status = "failed";
+            }
           } else if (step.status === "pending") {
             step.status = "skipped";
           }

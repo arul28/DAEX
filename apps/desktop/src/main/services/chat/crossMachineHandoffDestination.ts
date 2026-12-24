@@ -25,6 +25,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity, isSameGitRepository, peerGitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineScheduledWorkId } from "../../../shared/deterministicChatSessionId";
+import { laneSetupFailure } from "../../../shared/laneSetupBackground";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import type {
   AgentChatAcceptCrossMachineHandoffResult,
@@ -36,6 +37,7 @@ import type {
   AgentChatEventEnvelope,
   AgentChatSendArgs,
   AgentChatSession,
+  LaneEnvInitProgress,
   LaneSummary,
 } from "../../../shared/types";
 import type { GitRunOptions, GitRunResult } from "../git/git";
@@ -209,7 +211,8 @@ export type CrossMachineHandoffDestinationDeps<TManaged extends { session: Agent
   gitEnv: () => Promise<NodeJS.ProcessEnv>;
   fastForwardLane: (args: { laneId: string; expectedHead: string }) => Promise<unknown>;
   /** A lane's environment setup; absent means this host cannot run it. */
-  runLaneSetup: ((laneId: string) => Promise<void>) | null | undefined;
+  /** A failed step ends in the progress it returns, not in a throw. */
+  runLaneSetup: ((laneId: string) => Promise<LaneEnvInitProgress>) | null | undefined;
   /** The scheduler once it has loaded; null when this host has none. */
   scheduledWork: () => Promise<Pick<ChatScheduledWorkScheduler, "upsert"> | null>;
   chat: {
@@ -386,10 +389,14 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       return "failed";
     }
     void (async () => {
-      let status: "completed" | "failed" = "completed";
+      let status: "completed" | "failed" | "not_needed" = "completed";
       let message: string | null = null;
       try {
-        await setup(laneId);
+        const progress = await setup(laneId);
+        const failure = laneSetupFailure(progress);
+        if (failure) throw new Error(failure);
+        // Stopped without a failure: the lane is being deleted or archived.
+        if (progress.overallStatus === "failed") status = "not_needed";
       } catch (error) {
         status = "failed";
         message = error instanceof Error ? error.message : String(error);

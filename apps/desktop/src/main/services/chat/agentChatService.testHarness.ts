@@ -606,18 +606,26 @@ vi.mock("@opencode/client", () => ({
         integration: { list: vi.fn(async () => ({ data: [] })) },
         plugin: { list: vi.fn(async () => ({ data: [{ id: "builtin" }] })) },
         event: {
-          subscribe: vi.fn(async function* ({ signal }: { signal?: AbortSignal } = {}) {
+          subscribe: vi.fn(async function* ({ signal, onActivity }: { signal?: AbortSignal; onActivity?: () => void } = {}) {
+            // Like the real client: a stream that never reports activity is
+            // reconnected after 10 s, which a slow run of a test file reaches.
+            onActivity?.();
             yield { type: "server.connected", data: {} };
             while (!signal?.aborted) {
               const event = eventQueue.length > 0
                 ? eventQueue.shift()
                 : await new Promise<any>((resolve) => {
-                  const onAbort = () => resolve(null);
-                  signal?.addEventListener("abort", onAbort, { once: true });
-                  eventWaiters.push((next) => {
+                  const waiter = (next: any) => {
                     signal?.removeEventListener("abort", onAbort);
                     resolve(next);
-                  });
+                  };
+                  // A closed stream must not take an event the next one needs.
+                  const onAbort = () => {
+                    eventWaiters.splice(eventWaiters.indexOf(waiter), 1);
+                    resolve(null);
+                  };
+                  signal?.addEventListener("abort", onAbort, { once: true });
+                  eventWaiters.push(waiter);
                 });
               if (!event) return;
               yield event;

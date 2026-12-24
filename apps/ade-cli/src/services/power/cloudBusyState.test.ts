@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { cloudKeepAwakePaths, createCloudKeepAwake } from "./cloudKeepAwake";
+import { freezeCloudComputerForSleep, liftCloudSleepFreeze } from "./cloudDeleteFreeze";
+import { createCloudComputerRest } from "../cloudChats/cloudComputerRest";
+import * as rules from "./cloudKeepAwake";
+import { createSyncRemoteUse } from "./syncRemoteUse";
+
+const { cloudKeepAwakePaths, createCloudKeepAwake } = rules;
 
 describe("cloud busy-state freshness & live RPC", () => {
   it("persists keep-awake.json before maintenance awaits and refreshes updatedAt on steady ticks", async () => {
@@ -245,6 +250,54 @@ describe("the steps before the idle sleep", () => {
     }
   });
 
+  it("the save after a wake with no work gets its pings, also long after the last work", async () => {
+    let long = true;
+    const computer = idleComputer({ save: (pass) => { if (long) pass(60 * minute); long = false; } });
+    try {
+      await computer.checks(4);
+      computer.seen.pings.length = 0;
+      await computer.checks(5);
+      expect(computer.seen).toMatchObject({ saves: 2, asks: 1 });
+      expect(computer.seen.pings.length).toBeGreaterThan(0);
+    } finally {
+      computer.end();
+    }
+  });
+
+  // Data contract with the provider: any request to the wake address wakes the computer.
+  it("the person's Sleep waits for a ping that is out, and no check sends another", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-sleep-ping-"));
+    const { dir, wakeUrl } = cloudKeepAwakePaths(home);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(wakeUrl, JSON.stringify({ instanceId: "thisbox001", url: "https://wake-abc.agent37.app" }));
+    const pings: Array<() => void> = [];
+    const keepAwake = createCloudKeepAwake({
+      env: { ADE_CLOUD_INSTANCE_ID: "thisbox001" },
+      adeHome: home,
+      fetch: () => new Promise((resolve) => pings.push(() => resolve(new Response(null, { status: 502 })))),
+      readBusy: async () => ({ busy: true, reasons: ["chat"] }),
+    });
+    try {
+      const check = keepAwake.tick();
+      await vi.waitFor(() => expect(pings).toHaveLength(1));
+      freezeCloudComputerForSleep();
+      let landed = false;
+      const wait = keepAwake.holdPings(60_000).then(() => { landed = true; });
+      await Promise.resolve();
+      expect(landed).toBe(false);
+      pings[0]!();
+      await Promise.all([wait, check]);
+      // A prepare that failed lifts the freeze, and the server sleeps the computer all the same.
+      liftCloudSleepFreeze();
+      await keepAwake.tick();
+      expect(pings).toHaveLength(1);
+    } finally {
+      liftCloudSleepFreeze();
+      keepAwake.dispose();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   // Each ping holds back the provider's own sleep: all that ends a paid computer whose sleep the server keeps refusing.
   it("pings while the save runs, but never later than ten minutes after the last work", async () => {
     const computer = idleComputer({ save: () => {}, answer: async () => { throw new Error("server away"); } });
@@ -269,4 +322,61 @@ describe("the steps before the idle sleep", () => {
       computer.end();
     }
   });
+});
+
+// Money: a launch's sign-in wait is free until a person uses the computer. A file saved from the
+// phone or the web ends it once, and only while the wait runs; what the server hears elsewhere does not.
+// Data: a wait the server thinks unused can end with the delete of the computer, so a lost report goes again.
+it("a file saved from the phone or the web ends the free sign-in wait, once, and only during the wait", async () => {
+  const recordComputerUse = vi.fn(async () => ({}));
+  recordComputerUse.mockRejectedValueOnce(new Error("offline"));
+  const rest = createCloudComputerRest({
+    instanceId: "thisbox001",
+    api: async () => ({ recordComputerUse }) as never,
+    logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never,
+    holdFor: () => null,
+  });
+  const use = createSyncRemoteUse({ keepAwake: null, rest, rules, noteInteraction: () => {} });
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+  use.onRemoteFileWrite();
+  await settled();
+  expect(recordComputerUse).not.toHaveBeenCalled();
+
+  rest.noteSignInWait(true);
+  use.onRemoteUse({ action: "git.getChanges", args: {} });
+  use.onRemoteUse({ action: "chat.prewarmDraft", args: {} });
+  use.onRemoteUse({ action: "workTools.noteWatching", args: { tool: "files" } });
+  await settled();
+  expect(recordComputerUse).not.toHaveBeenCalled();
+
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  try {
+    // The second save while the first one's report is under way.
+    use.onRemoteFileWrite();
+    use.onRemoteFileWrite();
+    await settled();
+    expect(recordComputerUse).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    use.onRemoteFileWrite();
+    await settled();
+    expect(recordComputerUse).toHaveBeenCalledTimes(2);
+
+    // A report that failed is not sent again into a newer wait, which nobody used yet.
+    rest.noteSignInWait(true);
+    recordComputerUse.mockRejectedValueOnce(new Error("offline"));
+    use.onRemoteFileWrite();
+    await settled();
+    rest.noteSignInWait(false);
+    rest.noteSignInWait(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recordComputerUse).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  rest.noteSignInWait(false);
+  use.onRemoteFileWrite();
+  await settled();
+  expect(recordComputerUse).toHaveBeenCalledTimes(3);
 });

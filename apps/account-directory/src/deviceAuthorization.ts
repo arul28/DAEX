@@ -896,7 +896,9 @@ async function handleDeviceCallback(
     }
     return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   }
-  return approvalMessage("You're signed in", "Go back to DAEX.");
+  // DAEX fetches and saves the sign-in only after this page, and that can fail.
+  // Released versions read "signed in" in the title as the approval (`cloudHeadlessApproval.ts`), so the words stay.
+  return approvalMessage("Almost signed in", "Go back to DAEX. It finishes signing in there.");
 }
 
 async function handleDeviceToken(

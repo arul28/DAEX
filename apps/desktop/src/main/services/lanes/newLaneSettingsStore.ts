@@ -36,6 +36,7 @@ import type {
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import type { Logger } from "../logging/logger";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { LANE_TEMPLATES_KEY as TEMPLATES_KEY } from "./laneTemplateRow";
 import type { LaneTemplateSecrets } from "./laneTemplateSecrets";
 import { readGitOriginUrlAsync, readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { pathKey } from "../shared/pathCompare";
@@ -67,6 +68,8 @@ export type NewLaneAccountStore = {
   /** Only an account store has these: they hold what differs per computer. */
   list?(scope: string): ReadonlyArray<{ key: string; value: unknown }>;
   remove?(scope: string, key: string): unknown;
+  /** What the account held last, without this computer's waiting change. */
+  lastOnAccount?(scope: string, key: string): unknown;
 };
 
 type FileNewLaneStore = NewLaneAccountStore & {
@@ -159,7 +162,6 @@ const BRANCH_PATTERN_KEY = "lanes.newLaneBranchPattern";
 // choice, and reads as "no pattern" (the default). Filed beside the pattern,
 // so every machine on the account reads the same answer.
 const BRANCH_PATTERN_CHOSEN_KEY = "lanes.newLaneBranchPatternChosen";
-const TEMPLATES_KEY = "lanes.templates";
 // The pattern's custom variables and the empty-variable fallback, each under
 // its own key for the same reason as the pattern: an older brain rewrites
 // `DEFAULTS_KEY` in its own shape and would drop them.
@@ -185,7 +187,7 @@ export const PROJECT_NEW_LANE_KEYS = [
   [BRANCH_PATTERN_KEY, BRANCH_PATTERN_CHOSEN_KEY, BRANCH_VARS_KEY, BRANCH_FALLBACK_KEY, BRANCH_NAMES_COPY_KEY],
   [TEMPLATES_KEY],
 ] as const;
-export { DEFAULTS_KEY as NEW_LANE_DEFAULTS_KEY, TEMPLATES_KEY as LANE_TEMPLATES_KEY };
+export { DEFAULTS_KEY as NEW_LANE_DEFAULTS_KEY };
 
 /** The scopes of a store in a file on this computer: what a person saved here, then what the account said last. */
 export const HERE_SCOPE = "here";
