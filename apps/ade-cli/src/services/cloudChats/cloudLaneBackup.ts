@@ -646,8 +646,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     try {
       const seen = new Set<string>();
       for (const cwd of [...folders, lane.worktreePath]) {
-        const common = await commonDirOf(cwd);
-        if (seen.has(common)) continue;
+        // Another project's folder that git can't read keeps the round incomplete already; it does not stop this save.
+        const common = cwd === lane.worktreePath ? await commonDirOf(cwd) : await commonDirOf(cwd).catch(() => null);
+        if (!common || seen.has(common)) continue;
         seen.add(common);
         const types = (await git(cwd, ["cat-file", "--batch-check=%(objecttype)"], GIT_NO_LAZY_FETCH_ENV, undefined, `${copies.map((copy) => copy.headSha).join("\n")}\n`)).split("\n");
         const heads = copies.filter((_, index) => types[index] === "commit").map((copy) => copy.headSha);
@@ -811,7 +812,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     // A lane's staged version stays too, until the lane was read without one.
     const here = new Set([...lanesHere, ...lanesHere.map(stagedVersionId).filter((id) => !noStaged.has(id))]);
     for (const laneId of new Set([...own.keys(), ...[...restoredHere.keys()].filter(isBranchCopy)])) {
-      if (here.has(laneId)) continue;
+      // With a lane's folder gone, its project's may be too, and then nobody could list the branches.
+      if (here.has(laneId) || (isBranchCopy(laneId) && listed.missing?.length)) continue;
       await twice(() => api.deleteLaneBackup(machineKey, laneId, instanceId)).catch((error: unknown) => {
         logger.warn("cloud.lane_backup_prune_failed", { laneId, error: errorText(error) });
       });
