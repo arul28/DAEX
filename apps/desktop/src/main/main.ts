@@ -341,6 +341,7 @@ import {
   upsertProjectRow,
 } from "./services/projects/projectService";
 import {
+  checkoutRepositoryIdentity,
   inspectRecentProject,
   readGitOriginUrlWithoutGit,
   readGitOriginUrl,
@@ -365,7 +366,6 @@ import {
 import { IPC, type DesktopStartupStep } from "../shared/ipc";
 import { readRuntimeActionRequest } from "./services/ipc/ipcTimeouts";
 import { resolveAdeLayout } from "../shared/adeLayout";
-import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobileProjectIdentity";
 import type {
   OpenProjectBinding,
   RemoteOpenProjectBinding,
@@ -10200,7 +10200,10 @@ app.whenReady().then(async () => {
         laneCount = 0;
       }
     }
-    let repositoryIdentity = mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl);
+    let repositoryIdentity = checkoutRepositoryIdentity(
+      ctx.project.rootPath,
+      gitOriginUrl ?? recent?.summary.gitOriginUrl ?? readGitOriginUrl(ctx.project.rootPath),
+    );
     if (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName) {
       try {
         const remote = await ctx.githubService.getRemoteStatus();
@@ -10211,7 +10214,7 @@ app.whenReady().then(async () => {
           };
         }
       } catch {
-        // Repository identity is optional. Keep the paired null fallback so a
+        // Repository identity is optional. Keep what the config said, so a
         // client never guesses ownership from the project display name.
       }
     }
@@ -10239,7 +10242,7 @@ app.whenReady().then(async () => {
       id: recent.projectId ?? `root:${normalizedRoot}`,
       displayName: recent.summary.displayName,
       rootPath: recent.summary.rootPath,
-      ...mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl),
+      ...checkoutRepositoryIdentity(recent.summary.rootPath, gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
       ...mobileProjectMetadata(recent.summary.rootPath),
@@ -10276,9 +10279,8 @@ app.whenReady().then(async () => {
     );
     // Do not start or repair the machine runtime just to decorate a desktop
     // fallback catalog. When it is already connected, its registry is the
-    // canonical and cheap source of git origins; otherwise current hosts send
-    // paired null coordinates and mobile treats repository-scoped links as
-    // unverified instead of guessing from a same-named folder.
+    // canonical and cheap source of git origins; otherwise each project's own
+    // Git config names it.
     const runtimeProjects = localRuntimePool.getStatus().connectionState === "connected"
       ? await localRuntimePool.projects().catch(() => [])
       : [];
@@ -10291,7 +10293,7 @@ app.whenReady().then(async () => {
       const root = normalizeProjectRoot(recent.summary.rootPath);
       byRoot.set(
         root,
-        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl),
+        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl),
       );
     }
     const contextSummaries = await Promise.all(

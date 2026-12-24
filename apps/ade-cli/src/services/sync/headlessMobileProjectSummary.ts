@@ -1,4 +1,4 @@
-import { mobileProjectRepositoryIdentityFromGitOrigin } from "../../../../desktop/src/shared/syncMobileProjectIdentity";
+import { checkoutRepositoryIdentity } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import type { SyncMobileProjectSummary } from "../../../../desktop/src/shared/types/sync";
 import type { ProjectRecord } from "../projects/projectRegistry";
 
@@ -16,7 +16,8 @@ export function headlessMobileProjectSummary(
     id: record.projectId,
     displayName: record.displayName,
     rootPath: record.rootPath,
-    ...mobileProjectRepositoryIdentityFromGitOrigin(record.gitOriginUrl),
+    // The caller names it itself for a folder that must not be read.
+    ...("repoOwner" in overrides ? {} : checkoutRepositoryIdentity(record.rootPath, record.gitOriginUrl)),
     defaultBaseRef: null,
     lastOpenedAt:
       record.lastOpenedAt > 0
