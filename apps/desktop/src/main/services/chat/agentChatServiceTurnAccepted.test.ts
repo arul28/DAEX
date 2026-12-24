@@ -9,6 +9,7 @@ import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
 import { setUnansweringRoots, StorageNotAnsweringError } from "../state/unansweringRoots";
 import { TURN_ACCEPTED_START_TIMEOUT_MS } from "./agentChatService";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 type ChatService = ReturnType<typeof createService>["service"];
@@ -700,6 +701,7 @@ describe("a Stop, and the next message at once", () => {
     { moment: "with a shell command that waits for the skill list", text: "!first", waitsIn: "skills/list" },
     { moment: "while it takes a shell command", text: "!first", waitsIn: "thread/shellCommand", stops: "shell-1" },
     { moment: "while it takes a review", text: "/review prompt first", waitsIn: "review/start", stops: "turn-1" },
+    { moment: "in a turn that it ends a moment after it accepts the interrupt", text: "first", stops: "turn-1" },
   ])("Codex, stopped $moment: only the next message is answered", async ({ text, waitsIn, stops }) => {
     mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" });
     const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
@@ -724,10 +726,10 @@ describe("a Stop, and the next message at once", () => {
     });
     // A real Codex answers a shell command with nothing, and names its turn right after.
     mockState.codexResponseOverrides.set("thread/shellCommand", {});
-    mockState.delayedCodexMethods.add(waitsIn);
-    await service.sendMessage({ sessionId, text });
+    if (waitsIn) mockState.delayedCodexMethods.add(waitsIn);
+    await service.sendMessage({ sessionId, text }, { awaitDispatch: !waitsIn });
     // Codex is asked for its skills twice: as it starts, and for this message once the thread exists.
-    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(waitsIn === "skills/list" ? 2 : 1));
+    if (waitsIn) await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(waitsIn === "skills/list" ? 2 : 1));
     const stopping = service.interrupt({ sessionId });
     const next = service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
     await stopping;
@@ -738,12 +740,47 @@ describe("a Stop, and the next message at once", () => {
     }
     await next;
 
-    expect(asked()).toEqual([...(stops ? [`${waitsIn} first`] : []), "turn/start second"]);
+    expect(asked()).toEqual([...(stops ? [`${waitsIn ?? "turn/start"} first`] : []), "turn/start second"]);
     // The stopped turn has ended before the next one starts, on the same thread.
     expect(order).toEqual(stops ? [`${stops} ended after 1 request`] : []);
     expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/start")).toHaveLength(1);
     expect(ends()).toEqual(["interrupted"]);
     expect(written("error")).toEqual([]);
+  });
+
+  it.each([
+    { codex: "never ends the turn", sender: "message", waitMs: 10_000, end: "interrupted" },
+    { codex: "never ends the turn", sender: "automation", waitMs: 10_000, end: "interrupted" },
+    { codex: "goes", sender: "message", waitMs: 0, end: "failed" },
+  ])("Codex accepts the Stop and $codex: the next $sender is answered after $waitMs ms", async ({ codex, sender, waitMs, end }) => {
+    const { service, sessionId, written, ends } = await stopChat({ provider: "codex", model: "gpt-5.4" });
+    const started = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+    mockState.codexResponseOverrides.set("turn/interrupt", {});
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+    const process = vi.mocked(spawn).mock.results.at(-1)!.value as { on: ReturnType<typeof vi.fn> };
+    await service.interrupt({ sessionId });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const next = sender === "message"
+        ? service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true })
+        : new Promise<void>((resolve, reject) => {
+          service.runSessionTurn({ sessionId, text: "second", onDispatched: resolve }).catch(reject);
+        });
+      if (codex === "goes") {
+        for (const [event, listener] of process.on.mock.calls) if (event === "exit") listener(1, null);
+      } else {
+        await vi.advanceTimersByTimeAsync(waitMs - 100);
+        expect(started()).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(200);
+      await next;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(started().map((payload) => JSON.stringify(payload.params).includes("second"))).toEqual([false, true]);
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-2", status: "completed" } } });
+    await vi.waitFor(() => expect(ends()).toEqual([end, "completed"]));
+    expect(written("error").map((event) => event.message)).toEqual(codex === "goes" ? [expect.stringContaining("exited")] : []);
   });
 
   it.each([
