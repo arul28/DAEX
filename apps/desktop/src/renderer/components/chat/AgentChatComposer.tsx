@@ -2670,6 +2670,7 @@ function AgentChatComposerImpl({
   pendingInput,
   pendingInputQueue,
   onSelectPendingInput,
+  pendingInputLoading = null,
   approvalResponding,
   pendingInputError,
   pendingInputRestoredDraft,
@@ -3010,6 +3011,12 @@ function AgentChatComposerImpl({
    */
   pendingInputQueue?: readonly PendingInputStackEntry[];
   onSelectPendingInput?: (itemId: string) => void;
+  /**
+   * This chat is still loading, so a card may be open that `pendingInput` does
+   * not show yet: nothing of it is read ("unread"), or only what arrived before
+   * its history ("partial").
+   */
+  pendingInputLoading?: "unread" | "partial" | null;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -8405,6 +8412,7 @@ function AgentChatComposerImpl({
   const stableOnAddAttachment = useLatestCallback(onAddAttachment);
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
+  const questionSeenOpenRef = useRef(false);
   useLayoutEffect(() => {
     if (!questionOwnerId) return;
     // The first pass for a chat that just came into this composer: the pane
@@ -8413,7 +8421,9 @@ function AgentChatComposerImpl({
     // old behaviour for that one visit.
     const cameIntoView = questionOwnerSeenRef.current !== questionOwnerId;
     questionOwnerSeenRef.current = questionOwnerId;
+    if (cameIntoView) questionSeenOpenRef.current = false;
     if (askQuestionActive) {
+      questionSeenOpenRef.current = true;
       // Several questions in a row keep the first set-aside text.
       if (draftsSetAsideForQuestion.has(questionOwnerId)) return;
       if (cameIntoView) {
@@ -8427,11 +8437,16 @@ function AgentChatComposerImpl({
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
     if (saved === undefined) return;
+    // Back in a chat whose question may still be open: the text in the editor is
+    // the answer left there. Letting go now would set that aside as a message.
+    // A card seen open on this visit and gone from a partial read did close.
+    if (pendingInputLoading === "unread") return;
+    if (pendingInputLoading === "partial" && !questionSeenOpenRef.current) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
     if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
+  }, [askQuestionActive, getComposerDraft, pendingInputLoading, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.

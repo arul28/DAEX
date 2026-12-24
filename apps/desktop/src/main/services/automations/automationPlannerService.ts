@@ -1620,7 +1620,7 @@ export function createAutomationPlannerService({
         ...(execution.kind === "built-in" && normalized.actions.length ? { actions: normalized.actions } : {}),
       };
       // Filed in the account when the rule can follow it (keeping its home
-      // unless the draft names one), else in `.ade/local.yaml`.
+      // unless the draft names one), else in `local.yaml`.
       const homeBefore = idRaw ? projectConfigService.get().effective.automations.find((r) => r.id === id)?.home?.deviceId ?? null : null;
       projectConfigService.saveAutomationRule(nextRule as ConfigAutomationRule, {
         home: req.draft.home,

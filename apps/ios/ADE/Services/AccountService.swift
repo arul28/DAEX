@@ -1497,10 +1497,17 @@ final class AccountService: ObservableObject {
 
   /// Called only after an explicit sign-in operation completes and Clerk has
   /// published a real user. Merely receiving a cached auth event never clears
-  /// the local sign-out boundary.
-  private func finishInteractiveSignIn() {
-    guard accountSessionStatusAllowsAccess(Clerk.shared.session?.status),
-          Clerk.shared.user != nil else { return }
+  /// the local sign-out boundary. Clerk can publish the session a moment after
+  /// the operation returns; one that never becomes active is a failed sign-in
+  /// with a message, not a screen that stays as it was.
+  private func finishInteractiveSignIn() async throws {
+    let giveUpAt = ContinuousClock.now.advanced(by: .seconds(3))
+    while !accountSessionStatusAllowsAccess(Clerk.shared.session?.status) || Clerk.shared.user == nil {
+      guard ContinuousClock.now < giveUpAt else {
+        throw AccountError.message("The sign-in didn't finish. Try again.")
+      }
+      try await Task.sleep(for: .milliseconds(100))
+    }
     lastError = nil
     isEndingAccountOwnership = false
     localSignOutState.clearAfterInteractiveSignIn()
@@ -1542,8 +1549,8 @@ final class AccountService: ObservableObject {
         actions: emailAuthActions()
       )
       authenticationOutcome = emailVerificationKind == .signUp ? .newAccount : .returningUser
+      try await finishInteractiveSignIn()
       Self.saveLastSignInProvider(.email)
-      finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: ADEAnalyticsSignInProvider.email.rawValue
@@ -1566,8 +1573,8 @@ final class AccountService: ObservableObject {
         ))
       }
       authenticationOutcome = Self.outcome(from: result)
+      try await finishInteractiveSignIn()
       Self.saveLastSignInProvider(analyticsProvider(provider))
-      finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: analyticsProvider(provider).rawValue
@@ -1633,8 +1640,8 @@ final class AccountService: ObservableObject {
         return try await Self.finishSignUp(in: transferResult)
       }
       authenticationOutcome = Self.outcome(from: result)
+      try await finishInteractiveSignIn()
       Self.saveLastSignInProvider(.apple)
-      finishInteractiveSignIn()
       ProductAnalytics.shared.captureSignInOutcome(
         authenticationOutcome == .newAccount ? .newAccount : .returningUser,
         provider: ADEAnalyticsSignInProvider.apple.rawValue
@@ -1838,13 +1845,9 @@ final class AccountService: ObservableObject {
     if Clerk.shared.session?.id != sessionId {
       try await Clerk.shared.auth.setActive(sessionId: sessionId)
     }
-    guard accountSessionStatusAllowsAccess(Clerk.shared.session?.status),
-          Clerk.shared.user != nil else {
-      throw AccountError.message("GitHub sign-in didn't finish. Try again.")
-    }
     authenticationOutcome = redeemed.isNewAccount == true ? .newAccount : .returningUser
+    try await finishInteractiveSignIn()
     Self.saveLastSignInProvider(.github)
-    finishInteractiveSignIn()
     ProductAnalytics.shared.captureSignInOutcome(
       authenticationOutcome == .newAccount ? .newAccount : .returningUser,
       provider: ADEAnalyticsSignInProvider.github.rawValue

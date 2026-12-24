@@ -4,6 +4,7 @@ import path from "node:path";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
 import {
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
+  cloudLaunchAgentBegan,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
   cloudLaunchOnSignIn,
@@ -465,7 +466,7 @@ export function createCloudLaneComputerStages(
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
         showServerRecord(record, server, desktopApproval);
-        if (server.state === "failed" && record.snapshot.cloud.instanceId && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending")) {
+        if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
           // of a server that leaves a started launch as it is.
@@ -591,7 +592,10 @@ export function createCloudLaneComputerStages(
     options: { deleteComputer?: boolean } = {},
   ): Promise<"cancelled" | "kept" | "started" | "unreached" | "owed"> => {
     try {
-      const answer = await launcher().cancelLaunch(record.snapshot.launchId, { deleteComputer: options.deleteComputer === true });
+      const answer = await launcher().cancelLaunch(record.snapshot.launchId, {
+        deleteComputer: options.deleteComputer === true,
+        computerId: record.snapshot.cloud.instanceId,
+      });
       // A launch cancelled in its sign-in step: the card says what the wait cost (none from an earlier try).
       record.snapshot.cloud.endNote = answer?.endNote ?? null;
       if (answer?.keptComputerId) {

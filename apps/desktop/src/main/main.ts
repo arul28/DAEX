@@ -326,6 +326,7 @@ import { pathKey, pathsEqual } from "./services/shared/pathCompare";
 import {
   assertLocalProjectDataAvailable,
   deriveProjectId,
+  openLocalProjectHome,
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
 } from "../../../ade-cli/src/services/projects/projectRegistry";
@@ -6153,6 +6154,9 @@ app.whenReady().then(async () => {
     await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
+    // Before the database opens: an older DAEX's settings come over only when
+    // the database already names this folder.
+    const settingsDir = openLocalProjectHome(projectRoot, logger);
     const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
@@ -6524,7 +6528,7 @@ app.whenReady().then(async () => {
     const diffService = createDiffService({ laneService });
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -6548,18 +6552,16 @@ app.whenReady().then(async () => {
       // shared config, so the executor gets the same trust gate test suites use.
     });
 
-    // The in-process host has no account store: new-lane settings stay in a
-    // file in this project's `.ade` folder (the brain files them under the
-    // account).
+    // The in-process host has no account store: new-lane settings stay in this
+    // project's folder in DAEX's home (the brain files them under the account).
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectConfigService,
       logger,
       readOriginUrl: () => readGitOriginUrl(projectRoot),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -7127,7 +7129,7 @@ app.whenReady().then(async () => {
     });
 
     const automationSecretService = createAutomationSecretService({
-      adeDir: adePaths.adeDir,
+      settingsDir,
       logger,
     });
     githubRelaySecretService = automationSecretService;
@@ -7231,6 +7233,7 @@ app.whenReady().then(async () => {
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
     const agentChatService = createAgentChatService({
+      projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),
       museQuota,
       freeModelsRelay: processFreeModelsRelay(() => freeModelsRelayDepsFor({
@@ -8674,9 +8677,8 @@ app.whenReady().then(async () => {
 
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,

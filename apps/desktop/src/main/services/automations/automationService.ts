@@ -3896,7 +3896,7 @@ export function createAutomationService({
    * do) or is preserved by re-reading the latest snapshot.
    *
    * A shared rule is never deleted — that boundary is `deleteRule`'s and it is
-   * deliberate: `.ade/ade.yaml` belongs to the repo, not to this process. It
+   * deliberate: this process never rewrites the shared layer (`ade.yaml`). It
    * still has to STOP. Its counter is pinned at the ceiling instead, and
    * `reserveRunBudget` refuses every later trigger against it, so the rule goes
    * quiet at exactly the bound the user configured without this process

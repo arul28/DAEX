@@ -723,6 +723,8 @@ describe("createAgentChatService", () => {
         refreshGlobalPause: vi.fn(async () => undefined),
         list: vi.fn(() => []),
         isSessionPaused: vi.fn(() => false),
+        waitingForResume: vi.fn(() => []),
+        takeUntoldWaiting: vi.fn(() => []),
         nextWakeAt: vi.fn((sessionId: string) => {
           if (sessionId === brokenSessionId) throw new Error("malformed scheduled-work row");
           return null;

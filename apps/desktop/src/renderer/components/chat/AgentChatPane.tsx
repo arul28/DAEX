@@ -25631,7 +25631,7 @@ function AgentChatPaneContent({
   const currentLiveHistoryKey = selectedSessionId
     ? `${selectedSessionId}\0${chatRuntimePinKey ?? ""}\0${chatConnectionMark}`
     : null;
-  const awaitingLiveHistoryForCutShort = Boolean(
+  const awaitingLiveHistory = Boolean(
     !chatComputerResting
     && selectedSessionId
     && (
@@ -25664,10 +25664,10 @@ function AgentChatPaneContent({
     computerResting: chatComputerResting,
     computerOn: chatCloudComputerAwake,
     changing: chatComputerChange != null || chatComputerChangeSettling,
-    awaitingLiveHistory: awaitingLiveHistoryForCutShort,
+    awaitingLiveHistory,
     events: selectedEvents,
   }), [
-    awaitingLiveHistoryForCutShort,
+    awaitingLiveHistory,
     chatScope?.busy,
     chatCloudComputer,
     chatCloudComputerAwake,
@@ -26754,6 +26754,7 @@ function AgentChatPaneContent({
             scheduledWorkPaused: result.paused,
             nextWakeAt: result.nextWakeAt,
           });
+          scheduleSessionsRefresh(); // The rows of a chat that is not loaded send no event of their own.
         }).catch((pauseError) => {
           setError(plainErrorText(pauseError, `${BRAND.NAME} couldn't pause the scheduled work.`));
         });
@@ -28456,6 +28457,9 @@ function AgentChatPaneContent({
             pendingInput={composerPendingInput}
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
+            pendingInputLoading={composerSessionId == null ? null
+              : !pendingInputsBySession[composerSessionId] ? "unread"
+              : awaitingLiveHistory ? "partial" : null}
             approvalResponding={pendingInput ? respondingApprovalIds.has(pendingInput.itemId) : false}
             pendingInputError={pendingInput ? pendingInputInlineErrorFor(pendingInput.itemId) : null}
             pendingInputRestoredDraft={pendingInput

@@ -83,6 +83,11 @@
 .ups-end .ups-scene img { object-position: 62% 78%; animation: none; }
 .ups-end .ups-scene::after { background: linear-gradient(180deg, var(--ups-pine) 0%, rgba(14, 28, 32, 0.35) 34%, transparent 60%, #0b0919 100%), linear-gradient(90deg, rgba(10, 21, 26, 0.6), transparent 60%); }
 
+/* The otter stands above the form's right column. The words stay over the left one. */
+@media (min-width: 900px) and (max-width: 1120px) {
+  .ups #add .dx-lead { max-width: 42%; }
+  .ups #add .dx-lead > span { white-space: normal; }
+}
 @media (max-width: 1023px) { .ups-label ~ .ups-label { display: none; } }
 @media (max-width: 767px) {
   .ups-scene img { object-position: 78% 20%; }

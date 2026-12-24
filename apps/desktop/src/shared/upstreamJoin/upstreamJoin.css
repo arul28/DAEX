@@ -116,7 +116,7 @@
 .uj-slots > i { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: rgb(94 231 168 / 13%); color: #7fe3b4; animation: uj-pop 0.32s cubic-bezier(0.22, 1.5, 0.36, 1) both; }
 
 @container uj (max-width: 460px) {
-  .uj-otter { gap: 8px; height: 88px; padding-right: 14px; }
+  .uj-otter { gap: 8px; height: auto; min-height: 88px; padding-right: 14px; }
   .uj-otter > :last-child { width: 82px; height: auto; margin-bottom: -20px; }
   .uj-panel > header, .uj-panel li, .uj-panel > footer { padding-inline: 18px; }
   .uj-panel > header p > span { display: none; }
