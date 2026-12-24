@@ -83,16 +83,20 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
             .frame(maxWidth: .infinity, alignment: .leading)
         }
 
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 0) {
           if !isDictating {
-            menu()
-            controls()
-            // Below every control: a control that gives way first (priority
-            // -1) still gets the free room before the gap does.
-            Spacer(minLength: 0)
-              .layoutPriority(-2)
+            // On their own, so a control that gives way first (priority -1)
+            // still gets the free room before the gap does.
+            HStack(alignment: .center, spacing: 8) {
+              menu()
+              controls()
+            }
+            Spacer(minLength: 8)
+              .layoutPriority(-1)
           }
-          trailing()
+          HStack(alignment: .center, spacing: 8) {
+            trailing()
+          }
         }
         // As wide as its place, whatever stands in it: a row wider than the
         // screen pushed the whole chat out to both sides while the box was open.

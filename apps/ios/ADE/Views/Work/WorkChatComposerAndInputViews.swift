@@ -836,11 +836,11 @@ struct WorkComposerChipStrip: View {
   var body: some View {
     // Its own width when it fits, so the controls after it (the computer
     // tag) get the free room on a wide composer. When narrow (or at a large
-    // text size) the model name ends in "…" instead of scrolling out of view.
+    // text size) the model name ends in "…" or goes, and what that frees is
+    // for the controls after it too.
     ViewThatFits(in: .horizontal) {
       chips.fixedSize(horizontal: true, vertical: false)
       chips
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
     .disabled(settingsMutationInFlight)
     .opacity(settingsMutationInFlight ? 0.72 : 1)

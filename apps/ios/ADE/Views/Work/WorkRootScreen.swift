@@ -1793,7 +1793,8 @@ struct WorkRootListScreen: View, Equatable {
       // update that uncovers it, so the list is not seen on the way.
       .onWorkTabChange(of: true) { active in
         guard active != nil, path.isEmpty, duoComposeRoute == nil,
-              let chat = WorkLaunchChat.linked(syncService), openRoute != chat.route else { return }
+              let chat = WorkLaunchChat.linked(syncService),
+              openRoute?.sessionId != chat.route.sessionId else { return }
         showLinkedPage(chat.route)
       }
       // A chat a launch reopened keeps the list from ever appearing, and the
