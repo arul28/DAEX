@@ -134,6 +134,9 @@ export function d1Over(db: SqliteDb) {
     },
   } as unknown as D1Database;
 
+  const rows = <T = SqliteRow>(sql: string, ...params: unknown[]) =>
+    db.prepare(sql).all(...params).map((row) => ({ ...row })) as T[];
+
   return {
     DB,
     /** The database itself, for prepared bulk seeds and schema changes. */
@@ -168,8 +171,8 @@ export function d1Over(db: SqliteDb) {
     },
     exec: (sql: string, ...params: unknown[]) => { db.prepare(sql).run(...params); },
     row: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params) as SqliteRow,
-    rows: <T = SqliteRow>(sql: string, ...params: unknown[]) => db.prepare(sql).all(...params).map((row) => ({ ...row })) as T[],
+    rows,
     /** Every row of `table`, in insert order. It is a copy, so its type is read-only: a test changes a row with `exec` or `insert`. */
-    stored: <T>(table: string) => db.prepare(`select * from ${table} order by rowid`).all().map((row) => ({ ...row })) as ReadonlyArray<Readonly<T>>,
+    stored: <T>(table: string): ReadonlyArray<Readonly<T>> => rows<T>(`select * from ${table} order by rowid`),
   };
 }
