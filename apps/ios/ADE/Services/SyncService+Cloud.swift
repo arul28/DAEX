@@ -1334,8 +1334,10 @@ extension SyncService {
       && focusedAccountKey?.lowercased() == machineKey.lowercased()
       && connectionState == .connected
     if hasLiveHost { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
+    try requireStillSignedIn(as: owner)
     if result.chatIds.contains(sessionId) {
       showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
       showAccountEdit(.settled(settled), for: sessionId)
@@ -1373,10 +1375,12 @@ extension SyncService {
   /// session's own computer takes the change (it is live, or not a cloud one).
   func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
     guard let saved = savedCloudSession(rowId) else { return false }
+    let owner = AccountService.shared.currentPairingAuthorization
     guard let client = await cloudServerClient() else {
       throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }
     let changed = try await client.editSavedSessions(machineKey: saved.accountKey, sessionIds: [saved.sessionId], edit: edit)
+    try requireStillSignedIn(as: owner)
     // A delete the server found nothing for is already done.
     guard edit.isDelete || changed.contains(saved.sessionId) else {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
@@ -1384,6 +1388,14 @@ extension SyncService {
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
     showAccountEdit(edit, for: saved.sessionId)
     return true
+  }
+
+  /// For an answer that came after a wait. Signed out or another account since
+  /// `owner`: nothing of it may show or stay on this phone, so it throws, and
+  /// the screen that asked stops there too.
+  private func requireStillSignedIn(as owner: AccountPairingAuthorization?) throws {
+    if let owner, AccountService.shared.isPairingCommitAuthorized(owner) { return }
+    throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "The account changed before this finished."])
   }
 
   /// Why this phone can't ask the account server itself. A sign-in it has but
@@ -1491,8 +1503,8 @@ extension SyncService {
   }
 
   private func readCloudServer(force: Bool) async {
-    guard let client = await cloudServerClient(),
-          let owner = AccountService.shared.currentPairingAuthorization else { return }
+    guard let owner = AccountService.shared.currentPairingAuthorization,
+          let client = await cloudServerClient() else { return }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
     let instancesReadStartedAt = Date()
