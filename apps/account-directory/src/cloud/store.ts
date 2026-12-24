@@ -1450,10 +1450,11 @@ export function closedComputerStatements(
     ...(args.reason === "account_deleted" ? [] : [keepLaneStatement(env, computer.instance_id, now)]),
     ...markDeletedStatements(env, computer, now),
     ...forgetMachineStatements(env, computer, now),
-    // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`): it can be sent again now.
+    // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
+    // or not: it never reached the chat, so it can be sent again now.
     env.DB.prepare(`
       update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?
-      where user_id = ? and instance_id = ? and via_launch = 0 and state = 'queued' and exists (
+      where user_id = ? and instance_id = ? and via_launch = 0 and state in ('queued', 'sending', 'waiting_for_sign_in') and exists (
         select 1 from cloud_chat_copies c where c.user_id = cloud_chat_messages.user_id and c.machine_key = cloud_chat_messages.machine_key
           and c.chat_id = cloud_chat_messages.chat_id and c.instance_id is not cloud_chat_messages.instance_id)
     `).bind(COMPUTER_DELETED_MESSAGE_ERROR, now, computer.user_id, computer.instance_id),

@@ -3,6 +3,7 @@ import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import {
   CLOUD_CHAT_MESSAGE_MAX_CHARS,
+  CLOUD_CHAT_NOT_RESTORED_ERROR,
   CLOUD_CHAT_MESSAGE_PRUNE_MS,
   CLOUD_CHAT_MESSAGE_TTL_MS,
   CLOUD_CHAT_MESSAGES_LIST_MAX,
@@ -657,7 +658,8 @@ async function queueComputerOf(
  * only the index counts: a lane deleted there leaves it, but never the
  * computer's row or its launch's stages. Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
  * Never while a launch continues this chat (it takes the message), never a
- * CLI, and never a scout's computer, which has one chat. The answer is the
+ * CLI, never a computer where a message of this chat already failed (it would
+ * fail there each time: the next one gets a new computer), and never a scout's computer, which has one chat. The answer is the
  * address to route by: that computer's, so a move of it holds the message too.
  */
 async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, now: number): Promise<QueueTarget | null> {
@@ -666,6 +668,7 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
     select c.* from cloud_computers c
     where c.user_id = ? and c.lane_id = ? and c.deleted_at is null and c.mac_delete_after_save_at is null
       and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.launched = 1)
+      and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state = 'failed' and m.user_id = c.user_id and m.chat_id = ?)
       and (
         exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
         or exists (
@@ -675,11 +678,24 @@ async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, no
         )
       )
     order by c.created_at desc
-  `).bind(userId, chat.lane_id, now - LANE_INDEX_LAG_MS).all<ComputerRow>();
+  `).bind(userId, chat.lane_id, chat.chat_id, now - LANE_INDEX_LAG_MS).all<ComputerRow>();
   const holder = (found.results ?? []).find((computer) => namesFeature(computer.ade_features, CHAT_RESTORE_FEATURE));
   if (!holder || await activeContinueLaunch(env, userId, chat.lane_id, chat.chat_id)) return null;
   if (await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) return null;
   return { ...chat, machine_key: holder.machine_key ?? chat.machine_key, instance_id: holder.instance_id };
+}
+
+/**
+ * Whether the chat's saved copy is filed under a computer that could not
+ * restore the chat (its restore moves the copy first): the chat is not there,
+ * so for a message its computer is gone. Its newest settled message says so.
+ */
+async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
+  const last = await env.DB.prepare(`
+    select error from cloud_chat_messages where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
+    order by updated_at desc limit 1
+  `).bind(instanceId, userId, chatId).first<{ error: string | null }>();
+  return last?.error === CLOUD_CHAT_NOT_RESTORED_ERROR;
 }
 
 export async function routeChatMessages(
@@ -1005,7 +1021,8 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     restoresLastSize: knowsPricingV3(request), botAsk,
   };
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
-  const own = botTarget ?? await queueComputerOf(env, userId, chat);
+  let own = botTarget ?? await queueComputerOf(env, userId, chat);
+  if (own.computer && !own.held && !botAsk && await notRestoredOn(env, userId, chat.chat_id, own.computer.instance_id)) own = { computer: null, held: false, landsOn: null };
   // Its own is gone: the live computer that has its lane, before a new one is made.
   const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat, now);
   const { computer, held, landsOn } = onLane ? await queueComputerOf(env, userId, onLane) : own;

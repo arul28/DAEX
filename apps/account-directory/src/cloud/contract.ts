@@ -2863,6 +2863,13 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   remoteWake?: CloudRemoteWakeEnvelope | null;
 };
 
+/**
+ * The `error` of a queued message whose chat the computer has the lane for but
+ * could not restore: the chat is not there, though its saved copy may have
+ * moved to that computer. The server reads it: the next message gets a new one.
+ */
+export const CLOUD_CHAT_NOT_RESTORED_ERROR = "DAEX couldn't bring this chat back on this computer. Send the message again to go on with it on a new computer.";
+
 /** `PUT /cloud/instances/:id/messages/:msg`, from the computer that claimed it. */
 export type CloudChatMessageReport = {
   claimId: string;

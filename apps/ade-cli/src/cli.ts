@@ -39735,18 +39735,22 @@ async function runServe(
       restoreChat: async (message) => {
         const laneId = message.laneId;
         if (!laneId) return null;
+        const { chatRestoreSettled, restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
         for (const record of projectRegistry.list()) {
           const scope = await scopeRegistry.get(record.projectId).catch(() => null);
           if (!scope) continue;
           const found = { projectId: record.projectId, rootPath: record.rootPath };
           // Its project didn't open a moment ago (`locateChat`) and does now: the chat is here after all.
+          // One being restored has its row before its history, and loses it when that fails.
+          await chatRestoreSettled(message.chatId);
           if (scope.runtime.sessionService.get(message.chatId)) return found;
           try {
             scope.runtime.laneService.getLaneBaseAndBranch(laneId);
           } catch {
             continue;
           }
-          const { restoreCloudChat } = await import("./services/cloudChats/cloudChatRestore");
+          const { cloudChatDeletePending } = await import("./services/cloudChats/cloudChatUploader");
+          if (cloudChatDeletePending(message.chatId)) return null;
           // Chats only: a CLI restore would type the message itself.
           const { restoreCli: _cli, ...deps } = await cloudChatRestoreDeps(record.projectId);
           await restoreCloudChat(deps, {

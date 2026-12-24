@@ -291,6 +291,13 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
 
 /** The chats being restored now, by id. */
 const restoring = new Map<string, Promise<CloudChatRestoreResult>>();
+/** The chats this process restored: a lane's list read before that must not restore one again over its new turns. */
+const restoredHere = new Set<string>();
+
+/** Resolves once no restore of the chat runs here, however it ended. */
+export async function chatRestoreSettled(chatId: string): Promise<void> {
+  await restoring.get(chatId)?.catch(() => undefined);
+}
 
 /**
  * Restores one chat or CLI here. A second call for a chat being restored (two
@@ -311,7 +318,9 @@ export async function restoreCloudChat(
     if (restoring.get(args.chatId) === own) restoring.delete(args.chatId);
   });
   restoring.set(args.chatId, own);
-  return await own;
+  const result = await own;
+  restoredHere.add(args.chatId);
+  return result;
 }
 
 async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreArgs): Promise<CloudChatRestoreResult> {
@@ -449,6 +458,7 @@ export async function restoreLaneChats(
   const { restoreCli: _cliRestore, ...chatOnly } = deps;
   let restored = 0;
   await runWithConcurrency(lost, 3, async (row) => {
+    if (restoredHere.has(row.chatId)) return;
     try {
       await restoreCloudChat(chatOnly, {
         fromMachineKey: row.machineKey,
