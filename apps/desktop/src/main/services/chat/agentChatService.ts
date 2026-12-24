@@ -8550,6 +8550,13 @@ class CodexResumeStoppedError extends Error {
   }
 }
 
+/** The chat was closed, or its agent restarted, while a start prepared its MCP servers. */
+class McpLaunchCancelledError extends Error {
+  constructor() {
+    super("Stopped before the turn started. Send again to continue.");
+  }
+}
+
 function codexResumeStoppedError(cause?: unknown): CodexResumeStoppedError {
   return markExpected(new CodexResumeStoppedError({ codexRequestTimeout: isCodexRequestTimeoutError(cause) }), "user");
 }
@@ -15963,7 +15970,7 @@ export function createAgentChatService(args: {
       void pending.catch(() => leases.delete(key));
     }
     const lease = await pending;
-    if (bridgeLeases.get(managed) !== leases) throw new Error("MCP launch cancelled");
+    if (bridgeLeases.get(managed) !== leases) throw new McpLaunchCancelledError();
     // Include both the header and bare bearer value in provider diagnostics redaction.
     const credentials = bridgeCredentials.get(managed) ?? {};
     credentials["\u0000" + key] = lease.config;
@@ -16032,7 +16039,12 @@ export function createAgentChatService(args: {
           }),
         ])
       : null;
-    return Promise.all([renewAll, appsWarm]).then(() => attachApps());
+    const epoch = runtimeTeardownEpoch(managed);
+    return Promise.all([renewAll, appsWarm]).then(() => {
+      // Closed or restarted meanwhile: a bridge opened now would have nobody to close it.
+      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new McpLaunchCancelledError();
+      return attachApps();
+    });
   };
 
   const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
@@ -47591,7 +47603,7 @@ export function createAgentChatService(args: {
     const pipe = args.pipeMcp;
     const epoch = runtimeTeardownEpoch(managed);
     const assertLive = () => {
-      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new Error("MCP launch cancelled");
+      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new McpLaunchCancelledError();
     };
     const daexHttpMcpLeases = local.map((lease) => ({
       name: lease.serverName,
@@ -47668,7 +47680,8 @@ export function createAgentChatService(args: {
       // and its runtime was released, not adopted. Its senders take the
       // chat's current start (joined, or a fresh one) once, unless the chat
       // itself is gone.
-      if (!(error instanceof AcpRuntimeSupersededError) || retried || managedSessions.get(managed.session.id) !== managed) {
+      const superseded = error instanceof AcpRuntimeSupersededError || error instanceof McpLaunchCancelledError;
+      if (!superseded || retried || managedSessions.get(managed.session.id) !== managed) {
         throw error;
       }
       return ensureAcpSessionRuntime(managed, true);
@@ -48075,6 +48088,8 @@ export function createAgentChatService(args: {
           closeHttpMcpServers(managed);
         },
         onOpenFailed: (error) => {
+          // The teardown closed this start's servers; a newer start may own the ones open now.
+          if (error instanceof McpLaunchCancelledError) return;
           closeHttpMcpServers(managed);
           settleParkedAcpPermissions(managed, null);
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
@@ -100937,6 +100952,8 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const managed = ensureManagedSession(sessionId);
     heldSends.stop(sessionId);
+    // A turn whose agent still starts ends here, as with Stop, not with that start's error.
+    stopTurnShownBeforeRuntime(managed);
     abortActiveBashControllers(managed, "Session disposed.");
     codexVoice.endForChat(managed, "The chat closed.");
     geminiVoice.endForChat(managed, "The chat closed.");

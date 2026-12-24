@@ -170,15 +170,17 @@ export function createProjectNewLaneSettings(args: {
   /** The address whose templates are in use. */
   const templatesScope = (): string | undefined =>
     repositoryKeysOf(readOriginUrl())?.read.find((scope) => accountRows?.get(scope, LANE_TEMPLATES_KEY) !== undefined);
-  /** Room can come or go: another computer's templates joined the list, or left it. */
-  const splitAgain = (): void => {
+  /** Room can come or go: another computer's templates joined the list, or left it. True when the account's list changed. */
+  const splitAgain = (): boolean => {
     const scope = templatesScope();
-    if (!scope) return;
+    if (!scope) return false;
     const list = accountStore!.get(scope, LANE_TEMPLATES_KEY);
-    if (accountSettingSize(list) <= MAX_ACCOUNT_SETTING_CHARS && largeBeside(scope, list).length === 0) return;
+    if (accountSettingSize(list) <= MAX_ACCOUNT_SETTING_CHARS && largeBeside(scope, list).length === 0) return false;
     if (accountRows!.set(scope, LANE_TEMPLATES_KEY, accountRows!.get(scope, LANE_TEMPLATES_KEY)) === false) {
       logger.warn("lanes.new_lane_settings.split_failed", { scope });
+      return false;
     }
+    return !isDeepStrictEqual(list, accountStore!.get(scope, LANE_TEMPLATES_KEY));
   };
 
   const rowsWithout = (scope: string): Record<string, unknown> =>
@@ -419,6 +421,21 @@ export function createProjectNewLaneSettings(args: {
 
   return {
     ...settings,
+    /**
+     * Call after each sync, also one that left something behind: templates that joined past the account's limit are
+     * refused there until this list is split. True when there is a new list to send. Never throws.
+     */
+    splitTemplates(): boolean {
+      try {
+        const user = accountUser();
+        if (!account || !user) return false;
+        giveRowsTo(user);
+        return splitAgain();
+      } catch (error) {
+        logger.warn("lanes.new_lane_settings.split_failed", { error: error instanceof Error ? error.name : "unknown" });
+        return false;
+      }
+    },
     /**
      * For Settings, with the project config's own (`projectConfigAccountLayer.ts`).
      * Every read of the project config asks for these, so nothing here may ask for a choice: that reads the project config (`legacy`).

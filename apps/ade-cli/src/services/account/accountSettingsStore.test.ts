@@ -6,6 +6,8 @@ import {
   createAccountSettingsStore,
   type AccountSettingsRelay,
 } from "./accountSettingsStore";
+import type { ProjectConfigSnapshot } from "../../../../desktop/src/shared/types";
+import { createProjectNewLaneSettings } from "../../../../desktop/src/main/services/lanes/projectNewLaneSettings";
 import { takeLaneTemplateTimes } from "../../../../desktop/src/main/services/lanes/laneTemplateRow";
 import { PushRelayRequestError, type AccountSettingRecord } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
@@ -17,6 +19,9 @@ import { recordAccountChangeMarks } from "./accountChangeMarks";
  */
 
 const USER = "user_ada";
+vi.mock("./sharedAccountAuthService", () => ({
+  getSharedAccountAuthService: () => ({ getStatus: () => ({ signedIn: true, userId: "user_ada" }) }),
+}));
 
 function record(
   scope: string,
@@ -214,10 +219,23 @@ describe("account settings store", () => {
       await laptop.sync();
       expect((laptop.templates() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "laptop"]);
       expect(laptop.store.lastOnAccount(REPO, KEY)).toEqual(onAccount());
-      // The project splits it: what fits goes up at once.
-      laptop.save(template("desk", "x".repeat(9_000)), template("small"));
+      // The account refuses that list, so its sync is not a clean one. The project splits it all the same.
+      expect(laptop.store.health()).toMatchObject({ state: "failing", parked: 1 });
+      const project = createProjectNewLaneSettings({
+        projectRoot: path.join(adeDir, "app"),
+        settingsDir: path.join(adeDir, "app-home"),
+        accountStore: laptop.store,
+        projectConfigService: { get: () => ({ effective: {}, local: {} }) as unknown as ProjectConfigSnapshot },
+        logger: { info: () => {}, warn: () => {} },
+        readOriginUrl: () => "https://github.com/acme/app.git",
+      });
+      expect(project.splitTemplates()).toBe(true);
       await laptop.sync();
-      expect((row!.value as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk", "small"]);
+      expect(laptop.store.health()).toMatchObject({ state: "ok", parked: 0, pendingChanges: 0 });
+      expect((onAccount() as Array<{ id: string }>).map(({ id }) => id)).toEqual(["desk"]);
+      expect(project.getTemplates().map(({ id }) => id)).toEqual(["desk", "laptop"]);
+      expect(project.notices().map(({ kind }) => kind)).toEqual(["kept_here"]);
+      expect(project.splitTemplates()).toBe(false);
     });
   });
 

@@ -2098,6 +2098,7 @@ export async function createAdeRuntime(args: {
             ruleSyncAgain = false;
             const confirmed = await ruleStore.syncedEverything({ sync: options.sync || !first });
             first = false;
+            if (newLaneSettings.splitTemplates()) ruleSyncAgain = true;
             if (confirmed) {
               // The account answered, so another computer's rows are known:
               // move this project's settings that follow the account
