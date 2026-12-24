@@ -49,7 +49,7 @@ const KEY_STATUS = /(?:key|token|secret|password|cookie|authorization)[ \t]*[:=]
  * `password: "token: verified winter meadow"`: a secret in quotes goes whole,
  * also when words inside it read as a status. An open quote ends with its line.
  */
-const QUOTED_SECRET = /(?:(?:key|token|secret|passw(?:or)?d|cookie|authorization|credentials?)\\?["']?\s*[:=]\s*|--[\w-]{0,64}(?:key|token|secret|passw(?:or)?d|credentials?)\s+)\\?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)/i;
+const QUOTED_SECRET = /((?:key|token|secret|passw(?:or)?d|cookie|authorization|credentials?)\\?["']?\s*[:=]\s*|--[\w-]{0,64}(?:key|token|secret|passw(?:or)?d|credentials?)\s+)(\\?(?:"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?))/i;
 const STATUS_OUTSIDE_QUOTED_SECRET = new RegExp(`${QUOTED_SECRET.source}|(${KEY_STATUS.source})`, "gi");
 
 function scrubSecrets(text: string): string {
@@ -58,15 +58,16 @@ function scrubSecrets(text: string): string {
   return scrubString(redactCommandLine(text), { maxLength: Infinity }).replace(LABELLED_KEY, "$1[redacted]");
 }
 
-/** `text` without secrets, with each {@link KEY_STATUS} kept as it is. */
+/** `text` without secrets, with each {@link KEY_STATUS} kept as it is, but none inside a quoted secret: that goes whole. */
 function scrubSecretsAroundStatus(text: string): string {
   let out = "";
   let from = 0;
   for (const match of text.matchAll(STATUS_OUTSIDE_QUOTED_SECRET)) {
-    const status = match[1];
-    if (status === undefined) continue;
-    out += scrubSecrets(text.slice(from, match.index)) + status;
-    from = match.index + status.length;
+    const [whole, label, quoted, status] = match;
+    // A quoted value with no status in it is the secret rules' to read.
+    if (status === undefined && !KEY_STATUS.test(quoted!)) continue;
+    out += scrubSecrets(text.slice(from, match.index)) + (status ?? `${label}[redacted]`);
+    from = match.index + whole.length;
   }
   return out + scrubSecrets(text.slice(from));
 }
