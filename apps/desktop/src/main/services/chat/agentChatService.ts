@@ -18814,8 +18814,23 @@ export function createAgentChatService(args: {
   const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => void>();
   /** Chats whose drive card, or whose Stop, says that a part of the turn is missing. */
   const chatsWithLostEvents = new WeakSet<ManagedChatSession>();
-  /** Stopped chats that say it when the drive answers. A new turn or a teardown leaves their mark. */
+  /** Chats that say it when the drive answers. A new turn or a teardown leaves their mark. */
   const lostEventsToTell = new WeakSet<ManagedChatSession>();
+  /** For lost events that no card names: when the drive answers, the chat says once that a part of the turn is missing. */
+  const tellLostEvents = (managed: ManagedChatSession, turnId: string | null): void => {
+    lostEventsToTell.add(managed);
+    storageOwed.run(() => {
+      lostEventsToTell.delete(managed);
+      if (!chatsWithLostEvents.delete(managed) || managed.deleted) return;
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: "The drive did not answer, so part of this turn is missing.",
+        ...(turnId ? { turnId } : {}),
+      });
+    });
+  };
   const forgetLostEvents = (managed: ManagedChatSession): void => {
     if (!lostEventsToTell.has(managed)) chatsWithLostEvents.delete(managed);
   };
@@ -18861,19 +18876,7 @@ export function createAgentChatService(args: {
     if (claudeTurnId && gate.isHolding()) chatsWithLostEvents.add(managed);
     gate.open();
     await new Promise<void>((resolve) => setImmediate(resolve));
-    const turnId = claudeTurnId ?? activeTurnId();
-    lostEventsToTell.add(managed);
-    storageOwed.run(() => {
-      lostEventsToTell.delete(managed);
-      if (!chatsWithLostEvents.delete(managed)) return;
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "warning",
-        severity: "warning",
-        message: "The drive did not answer, so part of this turn is missing.",
-        ...(turnId ? { turnId } : {}),
-      });
-    });
+    tellLostEvents(managed, claudeTurnId ?? activeTurnId());
   };
   /** A new turn: what its agent sends waits for the drive, also after a Stop opened the gate. */
   const closeEventGate = (managed: ManagedChatSession): void => {
@@ -38498,9 +38501,11 @@ export function createAgentChatService(args: {
           if (hold) {
             const stops = (): number | null => managed.runtime?.kind === "claude" ? managed.runtime.stopSeq : null;
             const before = stops();
-            await hold;
+            const stopped = managed.runtime?.kind === "claude" && managed.runtime.interrupted;
+            if (stopped) hold.catch(() => {});
+            else await hold;
             // A Stop does not end the wait, and the tool must not act after it.
-            if (stops() !== before) throw new Error("Stopped before this tool ran.");
+            if (stopped || stops() !== before) throw new Error("Stopped before this tool ran.");
           }
           const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
           if (!parsed.success) {
@@ -39296,7 +39301,10 @@ export function createAgentChatService(args: {
     },
   ): void => {
     runtimeTeardownEpochs.set(managed, runtimeTeardownEpoch(managed) + 1);
-    eventGates.get(managed)?.clear();
+    if (eventGates.get(managed)?.clear() && (runtimeMidTurn(managed) || managed.session.status === "active")) {
+      chatsWithLostEvents.add(managed);
+      tellLostEvents(managed, null);
+    }
     forgetLostEvents(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed);
@@ -60053,7 +60061,9 @@ export function createAgentChatService(args: {
         failThisRuntime(error.message);
         return;
       }
-      // No turn is open. A send that waits on a request reports its failure itself.
+      // No turn is open. A send that waits on a request reports its failure
+      // itself. A turn that Codex began by itself has only this line.
+      if (chatsWithLostEvents.has(managed)) tellLostEvents(managed, null);
       runtime.suppressExitError = true;
       rejectPendingCodexRequests(pending, error.message);
       teardownRuntime(managed, "handle_close");

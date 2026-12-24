@@ -133,8 +133,8 @@ export type CodexAppServerPool = {
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
 const UNCLAIMED_THREAD_LINE_TTL_MS = 10_000;
 const UNCLAIMED_THREAD_LINE_MAX = 500;
-/** While a client waits for its drive, up to two minutes. */
-const UNCLAIMED_THREAD_LINE_MAX_HELD = 10_000;
+/** While a client waits for its drive, up to two minutes: as many as its own gate holds. */
+const UNCLAIMED_THREAD_LINE_MAX_HELD = 100_000;
 const ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS = 10_000;
 /** Enough for a panic or a config error and the lines before it. */
 const CODEX_STDERR_TAIL_CHARS = 4_000;

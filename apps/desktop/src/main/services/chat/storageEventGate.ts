@@ -63,9 +63,9 @@ export type StorageEventGate = {
   /**
    * Drops the held events: their agent is gone. Waiting readers go on and find
    * that out. Requests settle after the caller's own teardown: one of a runtime
-   * that still starts is not known to it.
+   * that still starts is not known to it. Answers how many events it dropped.
    */
-  clear(): void;
+  clear(): number;
 };
 
 export function createStorageEventGate(options: {
@@ -225,12 +225,14 @@ export function createStorageEventGate(options: {
       opened = false;
     },
     clear() {
-      if (!pump) return;
-      for (const step of takeLine()) {
+      if (!pump) return 0;
+      const dropped = takeLine();
+      for (const step of dropped) {
         if (!step.isEvent) setImmediate(() => runCaught(step.run));
         else if (step.atLimit) step.run();
       }
       announceEmpty();
+      return dropped.filter((step) => step.isEvent).length;
     },
   };
 }

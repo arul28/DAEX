@@ -165,7 +165,7 @@ describe("the events of a running agent while its drive does not answer", () => 
     event("a");
     gate.run(() => ran.push("answer"));
     const reader = gate.ready()!;
-    gate.clear();
+    expect(gate.clear()).toBe(2);
     expect(ran).toEqual([]);
     await reader;
     setUnansweringRoots([]);
