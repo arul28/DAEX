@@ -26,6 +26,7 @@ import {
   openCodeAuthMethodsFromIntegrations,
   type OpenCodeIntegrationInfo,
 } from "./openCodeAuthMethods";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { buildOpenCodeConfig, type DiscoveredLocalModelEntry, sharedOpenCodeProfileFor } from "./openCodeConfig";
 import { acquireOpenCodeServer, waitForOpenCodeCatalog } from "./openCodeServer";
@@ -956,6 +957,10 @@ export async function probeOpenCodeProviderInventory(args: {
         // Providers are built from the same inputs a chat uses, so a new key or
         // local model reaches a running server; its skills and agents stay.
         configMode: "providers",
+        // A cloud computer has little memory, and most of its lanes never run
+        // OpenCode: a server started only for this list goes soon. Elsewhere it
+        // stays warm for the chat that usually follows the model picker.
+        oneOff: isAdeCloudComputer(),
         ownerKind: "inventory",
         ownerId: args.projectRoot,
         logger: args.logger,

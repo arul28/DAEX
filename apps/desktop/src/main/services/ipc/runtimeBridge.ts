@@ -433,6 +433,7 @@ function remoteConnectErrorKind(failure: RemoteRuntimeConnectionAttemptFailure |
     case "authentication":
     case "pairing":
     case "identity":
+    case "clock_skew":
       return "permission";
     default: return "other";
   }

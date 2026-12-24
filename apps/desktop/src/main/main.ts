@@ -432,6 +432,7 @@ import {
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
 } from "../../../ade-cli/src/services/projects/machineLayout";
+import { screenSharingStatus, showScreenSharing } from "./screenSharing";
 import { takeMachineResetReceipt } from "./services/runtime/machineResetLauncher";
 import { localIpcListenOptions } from "../../../ade-cli/src/services/runtime/localIpcListenOptions";
 import { readSavedUpdateTrack, writeSavedUpdateTrack } from "../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -12427,6 +12428,14 @@ app.whenReady().then(async () => {
   const sharedAccountAuth = getSharedAccountAuthService({
     secretsDir: machineAdeLayout.secretsDir,
   });
+  const screenSharingAccount = () => {
+    const status = sharedAccountAuth.getStatus();
+    return status.signedIn ? status.userId ?? null : null;
+  };
+  const manageScreenSharing = () => showScreenSharing(resolveMachineAdeDir(), screenSharingAccount());
+  createTrustedIpcHandle(updateLogger)(IPC.appScreenSharingStatus, () =>
+    screenSharingStatus(resolveMachineAdeDir(), screenSharingAccount()));
+  createTrustedIpcHandle(updateLogger)(IPC.appManageScreenSharing, manageScreenSharing);
   const refreshUpdatePolicyOnAuthChange = (event: "signed_in" | "signed_out") => {
     void autoUpdateService.refreshPolicy().catch((error) => {
       updateLogger.warn("autoUpdate.auth_change_policy_refresh_failed", {
@@ -13218,6 +13227,7 @@ app.whenReady().then(async () => {
             submenu: [
               { role: "about" as const, label: `About ${menuProductName}` },
               nativeUpdateMenuItem(autoUpdateService.getSnapshot(), runUpdateFromNativeUi),
+              { label: "Screen Sharing…", click: () => { void manageScreenSharing(); } },
               { type: "separator" as const },
               { role: "hide" as const, label: `Hide ${menuProductName}` },
               { role: "hideOthers" as const },
@@ -13237,6 +13247,11 @@ app.whenReady().then(async () => {
               void openAdeWindow();
             },
           },
+          ...(process.platform === "win32" ? [{
+            label: "Screen Sharing…",
+            accelerator: "Ctrl+Shift+F12",
+            click: () => { void manageScreenSharing(); },
+          }] : []),
           { type: "separator" },
           {
             // Not `role: "close"`: inside the built-in browser ⌘W has to close

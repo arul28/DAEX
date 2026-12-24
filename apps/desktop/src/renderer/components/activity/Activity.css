@@ -224,19 +224,6 @@ button.activity-pane-freshness {
   to { transform: rotate(360deg); }
 }
 
-.activity-pane-alert {
-  display: flex;
-  flex-shrink: 0;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--activity-hairline);
-  background: color-mix(in srgb, var(--color-error, #ef4444) 10%, transparent);
-  color: var(--color-error, #ef4444);
-  font-size: var(--activity-fs-xs);
-  line-height: 1.45;
-}
-
 /* ── Filters ────────────────────────────────────────────────────────── */
 
 .activity-filters {

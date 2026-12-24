@@ -1,6 +1,8 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
 import { listModelDescriptorsForProvider } from "../../shared/modelRegistry";
+import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
+import { clearAccountModelDescriptors } from "../components/shared/ModelPicker/runtimeCatalogCache";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { BRAND } from "../../shared/brand";
 import { accountReadStamp, accountScopedKey, isAccountReadCurrent } from "./accountScopedStorage";
@@ -26,6 +28,7 @@ function set(next: CatalogState): void {
 }
 
 registerAccountOwnedCache("cloud: model catalog", () => {
+  clearAccountModelDescriptors();
   set({ catalog: null, error: null, loading: false });
 });
 
@@ -47,6 +50,8 @@ async function load(): Promise<void> {
     const catalog = await read();
     if (!isAccountReadCurrent(stamp)) return;
     if (!catalog) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
+    // The lists below carry ids only: a model this build does not know keeps the server's name and effort levels.
+    rememberAccountModels(null, catalog.providers.flatMap(({ provider, models }) => models.map((model) => ({ ...model, provider }))));
     set({ catalog, error: null, loading: false });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;

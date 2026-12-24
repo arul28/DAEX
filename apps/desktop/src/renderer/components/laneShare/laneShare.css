@@ -39,10 +39,6 @@
 /* A pick row under its row's title, wrapping as one control rather than a row of tokens. */
 .ade-ls-multipick { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; }
 
-/* The access level: one segmented control, full width of its column. */
-.ade-ls-preset { width: 100%; }
-.ade-ls-preset > button { flex: 1 1 0; }
-
 /* Risk: a dot, the level in its tone, then one concise sentence. */
 .ade-ls-risk { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; line-height: 1.45; }
 .ade-ls-risk > .kit-dot { flex: none; transform: translateY(-1px); }
@@ -653,7 +649,6 @@
 .ade-ls-section-title { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; padding: 0 2px; font-size: 12px; font-weight: 500; color: var(--kit-text-2); }
 /* A count in the UI face, tabular, never mono. */
 .ade-ls-tally { font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--kit-text-3); }
-.ade-ls-section-meta { font-variant-numeric: tabular-nums; color: var(--kit-text-3); }
 .ade-ls-count {
   display: inline-flex;
   min-width: 16px;

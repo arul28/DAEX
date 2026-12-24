@@ -29,13 +29,17 @@ final class RealInput {
     /// HID source with suppression 0. A warp/post otherwise eats the next
     /// ~250ms of events — including the viewer's real mouse over ADE.
     private let hidSource: CGEventSource?
+    // A physical share sends complete shortcuts. A subsequent tap or Unicode
+    // packet must never pick up modifier flags from an earlier shortcut.
+    private let atomicShortcuts: Bool
     /// Cancels a stale delayed restore when a later post starts its own.
     private var restoreGeneration: UInt64 = 0
     /// A button a person pressed with `mouseDown` and has not lifted yet.
     let heldButtons = HeldPointerButtons()
     private var idleCheckScheduled = false
 
-    init(leases: InputLeaseStore, log: @escaping (String) -> Void) {
+    init(leases: InputLeaseStore, atomicShortcuts: Bool = false, log: @escaping (String) -> Void) {
+        self.atomicShortcuts = atomicShortcuts
         self.leases = leases
         self.log = log
         let source = CGEventSource(stateID: .hidSystemState)
@@ -60,6 +64,9 @@ final class RealInput {
     /// this feature actually has: a click that works and a pointer that is
     /// warped back within the same turn of the main queue.
     private func postMouse(_ event: CGEvent) {
+        // Physical shares allow only unmodified pointer events. Private seats still
+        // send explicit flags for modified clicks and held drags.
+        if atomicShortcuts { event.flags = [] }
         event.setIntegerValueField(.eventSourceUserData, value: DriverPointerEventMarker.sourceUserData)
         event.post(tap: .cghidEventTap)
     }
@@ -557,7 +564,9 @@ final class RealInput {
             throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a key event.")
         }
         down.flags = flags
-        up.flags = flags
+        // The phone releases the whole chord at once. Do not send synthetic
+        // modifier key-ups that might release the local user's actual keys.
+        up.flags = atomicShortcuts ? [] : flags
         // To the lane's frontmost window's process when it has one: the HID
         // tap would hand the keystroke to whatever is frontmost on the user's
         // own screen, mid-sentence.
@@ -580,6 +589,10 @@ final class RealInput {
             guard let down = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: false)
             else { continue }
+            if atomicShortcuts {
+                down.flags = []
+                up.flags = []
+            }
             down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
             up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
             postKey(down, to: targetPid)

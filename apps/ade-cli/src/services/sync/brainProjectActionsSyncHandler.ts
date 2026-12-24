@@ -61,10 +61,10 @@ import { nowIso } from "../../../../desktop/src/main/services/shared/utils";
 import type { SharedSyncListenerConnectionHandler } from "./sharedSyncListener";
 import { detachSocketForHandoff, SYNC_HOST_BIND_LOOPBACK_ONLY, syncUpgradeHelloEnvelope } from "./sharedSyncListener";
 import type { SyncCredentialStore } from "../credentials/credentialStore";
-import { isValidDpopPublicKey, type SyncPairingRecord } from "./syncPairingStore";
+import { commitPeerPairing, isValidDpopPublicKey, type SyncPairingCommitState, type SyncPairingRecord } from "./syncPairingStore";
 import { resolveBrainMachineSyncStores } from "./brainMachineSyncStores";
 import { readOrCreateLocalDeviceId } from "./deviceRegistryService";
-import { createSyncDpopNonceCache, evaluatePairedHelloDpop, syncDpopFailureMessage } from "./syncDpop";
+import { createSyncDpopNonceCache, evaluatePairedHelloDpop, syncDpopFailureCode, syncDpopFailureMessage } from "./syncDpop";
 import {
   authenticateSyncAccountHello,
   SYNC_REPAIR_REQUIRED_MESSAGE,
@@ -332,7 +332,7 @@ type BrainProjectActionsSyncHandlerArgs = {
 
 export type { BrainProjectCommandRouter };
 
-type BrainPeerState = SyncRosterPeerState & {
+type BrainPeerState = SyncRosterPeerState & SyncPairingCommitState & {
   ws: WebSocket;
   /** This socket's id for the scouts' screen streams it holds (`bots.screenSubscribe`); never off the wire. */
   screenConnectionId: string;
@@ -1155,6 +1155,11 @@ export function createBrainProjectActionsSyncHandler(
       return;
     }
     switch (envelope.type) {
+      case "pairing_commit": {
+        const deviceId = optionalString((envelope.payload as { deviceId?: unknown } | null)?.deviceId);
+        send(peer.ws, "pairing_commit_result", commitPeerPairing(pairingStore, peer, deviceId), envelope.requestId);
+        break;
+      }
       case "project_catalog_request": {
         const catalog = await projectCatalog(args.projectCatalogProvider, args.logger);
         if (!isCurrent()) return;
@@ -1989,6 +1994,9 @@ export function createBrainProjectActionsSyncHandler(
       chatSubscriptions: new Map(),
       kickChatPump: () => {},
       pairingRecord: null,
+      pairingCommitOfferedForDeviceId: null,
+      pendingPairingCommitDeviceId: null,
+      pendingPairingCommitSecret: null,
       relayAuthorization: null,
       messageQueue: Promise.resolve(),
       commandChain: Promise.resolve(),
@@ -2214,6 +2222,10 @@ export function createBrainProjectActionsSyncHandler(
                 dpopPublicKey: payload.dpopPublicKey ?? null,
                 runtimeHostGrant: payload.runtimeHostGrant ?? null,
               });
+              peer.pairingCommitOfferedForDeviceId =
+                paired.pendingRotationExpiresAtMs != null && payload.pairingCommitVersion === 1
+                  ? paired.deviceId
+                  : null;
               pairFailures.clearAfterSuccess(pairFailureSubject);
               send(ws, "pairing_result", {
                 ok: true,
@@ -2432,6 +2444,7 @@ export function createBrainProjectActionsSyncHandler(
           }
           const auth = unsealedAuth ?? hello.auth;
           let authenticatedPairingRecord: SyncPairingRecord | null = null;
+          let pendingPairingCommitDeviceId: string | null = null;
           let relayAccountOwnerUserId: string | null = null;
           let relayAccountExpiresAtMs: number | null = null;
           // Fresh secret handed back only on first-time verified account
@@ -2511,7 +2524,9 @@ export function createBrainProjectActionsSyncHandler(
                 relayAccountExpiresAtMs = attestation.expiresAtMs;
               }
               const knownRecord = pairingStore.getPairingRecord(auth.deviceId);
-              if (!pairingStore.authenticate(auth.deviceId, auth.secret)) {
+              const deferPendingCommit = peer.pairingCommitOfferedForDeviceId === auth.deviceId
+                && pairingStore.verifySecret(auth.deviceId, auth.secret) === "pending";
+              if (!pairingStore.authenticate(auth.deviceId, auth.secret, { deferPendingCommit })) {
                 // Deliberately identical for both cases. This machine knows
                 // which it is and logs it, but telling an UNAUTHENTICATED
                 // caller whether a device id exists here turns the handshake
@@ -2532,7 +2547,7 @@ export function createBrainProjectActionsSyncHandler(
                 if (!isPeerCurrent(lifecycleGeneration)) return true;
                 return authFail(SYNC_REPAIR_REQUIRED_MESSAGE, "repair_required");
               }
-              authenticatedPairingRecord = pairingStore.getPairingRecord(auth.deviceId);
+              authenticatedPairingRecord = pairingStore.getPairingRecordForSecret(auth.deviceId, auth.secret);
               if (!authenticatedPairingRecord) {
                 return authFail(SYNC_REPAIR_REQUIRED_MESSAGE, "repair_required");
               }
@@ -2569,8 +2584,9 @@ export function createBrainProjectActionsSyncHandler(
               });
               if (dpopFailure) {
                 args.logger.warn("sync_ingress.dpop_rejected", { deviceId: auth.deviceId, reason: dpopFailure });
-                return true;
+                return authFail(syncDpopFailureMessage(dpopFailure), syncDpopFailureCode(dpopFailure));
               }
+              pendingPairingCommitDeviceId = deferPendingCommit ? auth.deviceId : null;
               return false;
             }
             if (auth?.kind === "account") {
@@ -2674,6 +2690,8 @@ export function createBrainProjectActionsSyncHandler(
           clearAuthTimeout();
           peer.metadata = hello.peer;
           peer.pairingRecord = recordBackedAuth ? authenticatedPairingRecord : null;
+          peer.pendingPairingCommitDeviceId = pendingPairingCommitDeviceId;
+          peer.pendingPairingCommitSecret = pendingPairingCommitDeviceId && auth?.kind === "paired" ? auth.secret : null;
           installRelayAuthorization(
             transportOrigin === "relay-bridge"
               && relayAccountOwnerUserId
@@ -3024,6 +3042,7 @@ export function createBrainProjectActionsSyncHandler(
       peer.authKind = null;
       peer.metadata = null;
       peer.pairingRecord = null;
+      peer.pendingPairingCommitSecret = null;
       clearInterval(chatSubscriptionPump);
       clearInterval(chatTailTimer);
       routedCommands.releasePeer(peer);

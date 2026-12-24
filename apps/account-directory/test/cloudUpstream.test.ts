@@ -426,6 +426,23 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
     expect(ids).toContain("opencode/opencode-go/deepseek-v4.1-flash");
     expect(ids).toContain("opencode/opencode/claude-sonnet-5");
     expect(ids).not.toContain("opencode/opencode/deepseek-v4.1-flash-free");
+
+    // A snapshot that lists what OpenCode sells now: a model with only a price is gone, and the rows have OpenCode's own names and efforts.
+    const listings = {
+      "opencode-go": { "glm-5.3": { name: "GLM-5.3", efforts: ["low", "high", "max"] }, "glm-5.3-fast": { name: "GLM-5.3 Fast" }, "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true } },
+      opencode: { "claude-sonnet-5": { name: "Claude Sonnet 5" }, "iceman-free": { name: "Iceman Free" } },
+    };
+    sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings }));
+    resetCloudModelCatalogCache();
+    const rows = (await cloudModelCatalog(env, "zen", NOW)).providers.find((provider) => provider.provider === "opencode")!;
+    expect(rows.models.map((model) => [model.id, model.displayName, model.reasoningTiers])).toEqual([
+      ["opencode/opencode-go/glm-5.3", "GLM-5.3", ["low", "high", "max"]],
+      ["opencode/opencode-go/glm-5.3-fast", "GLM-5.3 Fast", []],
+      ["opencode/opencode-go/subq-savant-1.5", "SubQ Savant 1.5", []],
+      ["opencode/opencode/claude-sonnet-5", "Claude Sonnet 5", []],
+      ["opencode/opencode/iceman-free", "Iceman Free", []],
+    ]);
+    expect(rows.defaultModelId).toBe("opencode/opencode/iceman-free");
   } finally {
     resetCloudModelCatalogCache();
   }

@@ -1032,8 +1032,9 @@ describe("sync host account authentication", () => {
     publicKeyX963: string;
     deviceId: string;
     secret: string;
+    timestamp?: number;
   }) {
-    const timestamp = Math.floor(Date.now() / 1000);
+    const timestamp = args.timestamp ?? Math.floor(Date.now() / 1000);
     const nonce = `paired-${args.deviceId}-${Math.random()}`;
     const challenge = buildSyncDpopChallenge({
       deviceId: args.deviceId,
@@ -4865,6 +4866,28 @@ describe("sync host account authentication", () => {
       expect(paired.payload).toMatchObject({ ok: true, deviceId: phonePeer.deviceId });
       const secret = (paired.payload as { secret: string }).secret;
 
+      // A fresh lab VM can start hours ahead. Reject the stale proof without
+      // telling iOS to discard the PIN pairing, then retry with the same key.
+      const key = makeDpopKeyPair();
+      const sign = (secret: string, timestamp?: number) => signPairedDpop({
+        privateKey: key.privateKey, publicKeyX963: key.publicKeyX963,
+        deviceId: phonePeer.deviceId, secret, timestamp,
+      });
+      const skewed = await openAccountClient((server.address() as AddressInfo).port);
+      try {
+        sendPairedHello({
+          ws: skewed.ws, peer: phonePeer, secret,
+          dpop: sign(secret, Math.floor(Date.now() / 1000) - 8 * 3600),
+        });
+        const rejected = await waitForValue(
+          () => skewed.envelopes.find((envelope) => envelope.type === "hello_error"),
+          "projectless clock rejection",
+        );
+        expect(rejected.payload).toMatchObject({ code: "clock_skew" });
+      } finally {
+        skewed.ws.close();
+      }
+
       client.close();
       client = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}`);
       const second = trackClientEnvelopes(client);
@@ -4877,14 +4900,42 @@ describe("sync host account authentication", () => {
         requestId: "projectless-hello",
         payload: {
           peer: phonePeer,
-          auth: { kind: "paired", deviceId: phonePeer.deviceId, secret },
+          auth: { kind: "paired", deviceId: phonePeer.deviceId, secret, dpop: sign(secret) },
         },
       }));
       // An empty roster is legitimate here — transport, auth and pairing are
       // what a projectless machine owes its phone.
       await expect(waitForEnvelope(second.envelopes, "hello_ok", "projectless-hello"))
         .resolves.toBeTruthy();
-      await run(client, second.envelopes);
+      // Repeat the PIN flow on a new socket, as iOS does when reconnecting
+      // after the initial setup failed. It waits for an explicit commit reply.
+      client.close();
+      const retry = await openAccountClient((server.address() as AddressInfo).port);
+      client = retry.ws;
+      client.send(encodeSyncEnvelope({
+        type: "pairing_request",
+        requestId: "pair-again",
+        payload: { code: pin, peer: phonePeer, dpopPublicKey: key.publicKeyX963, pairingCommitVersion: 1 },
+      }));
+      const rotation = await waitForEnvelope(retry.envelopes, "pairing_result", "pair-again");
+      expect(rotation.payload).toMatchObject({ ok: true, rotation: { pendingCommit: true } });
+      const replacement = (rotation.payload as { secret: string }).secret;
+      sendPairedHello({ ws: client, peer: phonePeer, secret: replacement, dpop: sign(replacement) });
+      await waitForValue(() => retry.envelopes.find(e => e.type === "hello_ok"), "re-pair hello");
+      const verify = (value: string) => stores.pairingStore.verifySecret(phonePeer.deviceId, value);
+      expect(verify(secret)).toBe("committed");
+      expect(verify(replacement)).toBe("pending");
+      const commit = async (requestId: string, deviceId: string) => {
+        retry.ws.send(encodeSyncEnvelope({ type: "pairing_commit", requestId, payload: { deviceId } }));
+        return (await waitForEnvelope(retry.envelopes, "pairing_commit_result", requestId)).payload;
+      };
+      expect(await commit("other", "unrelated-device")).toMatchObject({ ok: false });
+      expect(verify(replacement)).toBe("pending");
+      expect(await commit("confirm", phonePeer.deviceId)).toMatchObject({ ok: true });
+      expect(verify(replacement)).toBe("committed");
+      expect(verify(secret)).not.toBe("committed");
+      expect(await commit("repeat", phonePeer.deviceId)).toMatchObject({ ok: false });
+      await run(client, retry.envelopes);
     } finally {
       client?.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));

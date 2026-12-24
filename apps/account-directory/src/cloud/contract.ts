@@ -3,6 +3,7 @@ import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
+import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
 import type { CloudPlanId } from "./billingPaths";
 
 /**
@@ -430,7 +431,18 @@ export const cloudInstanceMacViewPath = (instanceId: string): string => `${CLOUD
 /** `/cloud/sessions/:machine/:session`. */
 export const cloudSessionPath = (machineKey: string, sessionId: string): string =>
   `${CLOUD_PATHS.sessions}/${encodeURIComponent(machineKey)}/${encodeURIComponent(sessionId)}`;
-/** `/cloud/mentions/:machine`: `PUT` (the computer, at rest) or `GET ?project=&lane=&since=` (any of the person's clients). */
+/**
+ * The query field that asks `GET /cloud/mentions/:machine` for one part of the
+ * saved copy. `part=models`: `CloudMentionModelsAnswer`. A server from before
+ * it ignores the field and answers the whole copy (`{ snapshot }`), so a
+ * client reads both (`expandCloudSavedModels`).
+ */
+export const CLOUD_MENTIONS_PART_QUERY = "part";
+/** `models` is null when the computer saved no model list (an older DAEX). */
+export type CloudMentionModelsAnswer =
+  | { unchanged: true; savedAt: number }
+  | { unchanged?: false; savedAt: number; models: CloudSavedModelsCompact | null };
+/** `/cloud/mentions/:machine`: `PUT` (the computer, at rest) or `GET ?project=&lane=&since=&part=` (any of the person's clients). */
 export const cloudMentionsPath = (machineKey: string): string => `${CLOUD_PATHS.mentions}/${encodeURIComponent(machineKey)}`;
 /** `/cloud/git/:machine/:lane`. */
 export const cloudGitPath = (machineKey: string, laneId: string): string =>

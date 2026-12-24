@@ -132,7 +132,16 @@ private struct TabIsActiveKey: EnvironmentKey {
   static let defaultValue = true
 }
 
+/// The desktop needs the full window even when opened from a narrow Settings
+/// column. Keep continuous geometry changes out of the layout every tab reads.
+struct DesktopWindowGeometry: Equatable {
+  var size: CGSize = .zero
+  var insets = EdgeInsets()
+}
+
 extension EnvironmentValues {
+  @Entry var desktopWindowGeometry = DesktopWindowGeometry()
+
   var duoLayout: DuoLayout {
     get { self[DuoLayoutKey.self] }
     set { self[DuoLayoutKey.self] = newValue }
@@ -277,6 +286,9 @@ private struct DuoLayoutRootModifier: ViewModifier {
       let isLandscape = proxy.isLandscapeIgnoringKeyboard
       content
         .environment(\.windowIsLandscape, isLandscape)
+        .environment(\.desktopWindowGeometry, DesktopWindowGeometry(
+          size: proxy.sizeWithSafeAreas, insets: proxy.safeAreaInsets
+        ))
         .environment(\.duoLayout, DuoLayout(DuoLayout.Facts(
           isWide: isWide,
           fold: fold,

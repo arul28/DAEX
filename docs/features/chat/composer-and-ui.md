@@ -752,7 +752,7 @@ it.
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
-  `openCodeAssumed`, so the tab's machine is never probed, and the sign-in
+  `modelsFromAccount`, so the tab's machine is never probed, and the sign-in
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
@@ -1132,6 +1132,11 @@ what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
   navigation after its own first load.
 - **The real thing it names:** a color code becomes a swatch, a model or its
   maker that provider's logo, a known tool its own logo. Nothing is guessed.
+  Where every choice is something to do (Delete, Keep, Retry), each wears its
+  action's icon.
+- **On the iPhone** a tap on one answer sends it, except where there is more to
+  do first: several questions or picks, a preview to look at, or a choice that
+  deletes. There a tap marks and **Send** sends, as always on desktop.
 - **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
   `recommended` and shown as "Claude's pick".
 

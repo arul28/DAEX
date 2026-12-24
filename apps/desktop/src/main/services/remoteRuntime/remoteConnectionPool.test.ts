@@ -1016,7 +1016,7 @@ describe("RemoteConnectionPool", () => {
         action: "create",
         args: { name: "work" },
       },
-    }), { timeoutMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS, waitWhileRunning: true });
+    }), { timeoutMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS, waitWhileRunning: true, timeoutWithoutCheckMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS });
     expect(secondClient.call).not.toHaveBeenCalled();
   });
 
@@ -1089,7 +1089,7 @@ describe("RemoteConnectionPool", () => {
         action: "create",
         args: { name: "work" },
       },
-    }), { timeoutMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS, waitWhileRunning: true });
+    }), { timeoutMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS, waitWhileRunning: true, timeoutWithoutCheckMs: LANE_GIT_WRITE_ACTION_TIMEOUT_MS });
     expect(client.close).not.toHaveBeenCalled();
     expect(ssh.end).not.toHaveBeenCalled();
   });

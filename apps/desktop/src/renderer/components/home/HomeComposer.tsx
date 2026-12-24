@@ -1116,8 +1116,9 @@ export default function HomeComposer({
             modelId={effectiveModelId}
             modelEmptyLabel={modelEmptyLabel}
             availableModelIds={isCloudTarget ? cloudModels : aiStatus?.availableModelIds}
+            constrainModelSelection={isCloudTarget && cloudModels.length > 0}
             skipRuntimeCatalogFilter={isCloudTarget}
-            openCodeAssumed={isCloudTarget}
+            modelsFromAccount={isCloudTarget}
             offersAdeFreeModels
             providerAuthStatus={providerAuthStatus}
             providerRuntimeMissing={providerRuntimeMissing}

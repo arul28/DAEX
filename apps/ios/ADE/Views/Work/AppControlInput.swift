@@ -126,7 +126,7 @@ final class AppControlInputController: ObservableObject {
   }
 
   func begin(session: AppControlLiveSession, using service: SyncService) {
-    guard service.supportsAppControlInput, service.connectionState == .connected,
+    guard service.supportsAppControlInput(laneId: session.laneId), service.isLaneMachineConnected(laneId: session.laneId),
           session.phase == .live, let frame = session.shownFrame else { return }
     reset()
     live = nil
@@ -342,7 +342,7 @@ final class AppControlInputController: ObservableObject {
       if case .key(let key, let modifiers) = event { live.press(key, modifiers: modifiers) }
       return
     }
-    guard let session, let service, service.connectionState == .connected,
+    guard let session, let service, service.isLaneMachineConnected(laneId: session.laneId),
           session.phase == .live, let frame = session.shownFrame else {
       end(notice: "Control ended. The picture stopped.")
       return
@@ -366,7 +366,7 @@ final class AppControlInputController: ObservableObject {
   }
 
   private func deliver(_ next: Action) async throws {
-    guard let session, let service, service.connectionState == .connected else {
+    guard let session, let service, service.isLaneMachineConnected(laneId: session.laneId) else {
       end(notice: "Control ended. The connection dropped.")
       return
     }

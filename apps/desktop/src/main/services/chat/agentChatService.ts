@@ -8396,7 +8396,7 @@ const defaultClaudeModel = (): string => {
 };
 const DEFAULT_OPENCODE_MODEL_ID = DEFAULT_OPENCODE_DESCRIPTOR?.id ?? "anthropic/claude-sonnet-5";
 const DEFAULT_CURSOR_MODEL = DEFAULT_CURSOR_DESCRIPTOR?.providerModelId ?? "auto";
-const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-4-5-20250929";
+const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-5";
 const DEFAULT_MUSE_MODEL = getDefaultModelDescriptor("muse")?.providerModelId ?? "muse-spark-1.3";
 /**
  * Muse cuts a tool's transcript-visible output at its surface budget and keeps
@@ -112042,9 +112042,16 @@ ${schedule.prompt}`
   /** The menu's rows an ADE Cloud computer saves before it rests (`cloudMentionSnapshot.ts`). */
   const listMentionSnapshotRows = (): Promise<{ rows: ChatMentionSuggestion[]; complete: boolean }> => chatMentionService.listMentionSnapshotRows();
   /** The models that menu offers, from the list this computer last built: no agent is asked again just before it rests. */
-  const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean }> => {
+  const listMentionSnapshotModels = async (): Promise<{ groups: AgentChatModelCatalog["groups"]; mayLackSome: boolean; asked: string[] }> => {
     const { groups } = await getModelCatalog({ mode: "cached" });
-    return { groups, mayLackSome: !modelCatalogAskedAgents };
+    // Names only: with a time in it, the copy would change, and upload again, at every rest.
+    // Cursor by its SDK list, the one its chats run. Claude's list is whole without asking an agent.
+    const asked = [
+      ...modelCatalogProviderRefreshedAt.keys(),
+      ...(cursorCatalogSourceRefreshedAt.has("sdk") ? ["cursor"] : []),
+      ...(providerIsDisabled("claude") ? [] : ["claude"]),
+    ].sort();
+    return { groups, mayLackSome: !modelCatalogAskedAgents, asked };
   };
 
   /**

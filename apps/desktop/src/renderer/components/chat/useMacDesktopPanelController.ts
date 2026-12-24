@@ -16,7 +16,7 @@ import type {
 } from "../../../shared/types/macDesktop";
 import type { SystemSettingsPaneId } from "../../../shared/types/systemSettings";
 import { RECORDING_RECEIPT_MS, revealProofArtifactRow } from "../shared/recordingFormat";
-import { macDesktopApi } from "./macDesktopApi";
+import { macDesktopApi, requestLocalMacGrant } from "./macDesktopApi";
 import { macDesktopMissingPermissions, type MacDesktopPermissionCheck } from "./MacDesktopPermissionCard";
 import { useWorkToolsMaximize } from "../terminals/workToolsMaximize";
 import type { DesktopWorkTool } from "../terminals/workTools";
@@ -191,7 +191,7 @@ export function useMacDesktopPanelController({
     discardReadsInFlight,
     stop: stopDisplay,
     stopping,
-    start,
+    start: startDisplay,
     starting,
     gaveUp,
     cursor,
@@ -372,7 +372,7 @@ export function useMacDesktopPanelController({
    * display cannot start until it is on. Without Accessibility the picture
    * works and clicks do not, so Start stays possible and the card says so.
    */
-  const missingPermissions = macDesktopMissingPermissions(status?.permissions);
+  const missingPermissions = useMemo(() => macDesktopMissingPermissions(status?.permissions), [status?.permissions]);
   /**
    * No takeover while a grant is off; the host refuses it too. The permission
    * card is the way forward, and it opens System Settings on the real screen,
@@ -412,6 +412,44 @@ export function useMacDesktopPanelController({
    * again re-reads the status and Restart capture is not offered.
    */
   const canRecheckPermissions = isAdeAvailable(window.ade.macDesktop?.recheckPermissions);
+  const askOnUse = laneHostIsLocal && seatPlatform === "darwin" && owner !== "bot"
+    && isAdeAvailable(window.ade.macDesktop?.requestPermission);
+  const [grantAttempt, setGrantAttempt] = useState<MacDesktopPermissionKind | null>(null);
+  useEffect(() => { setGrantAttempt(null); }, [laneId, runtimePin?.key]);
+  // A handoff accepted in chat bypasses the picture's Take control button.
+  // Keep the grant steps visible until this window can drive the held screen.
+  const heldFromHere = useToolHoldTakenHere(sessionId, laneId, "screen");
+  const heldId = heldFromHere?.hold.holdId ?? null;
+  const showPermissionHelp = missingPermissions.length > 0 && (
+    !askOnUse || heldId !== null
+    || (Boolean(display) && missingPermissions.includes("screenRecording"))
+    || (grantAttempt !== null && missingPermissions.includes(grantAttempt))
+  );
+
+  // Start needs only a picture. Ask for Accessibility on Take control, even
+  // if the person has been watching for some time. Never restart a live display.
+  const askForGrant = useCallback(async (which: MacDesktopPermissionKind) => {
+    if (!askOnUse || checkingPermissions) return false;
+    const pin = pinRef.current;
+    setCheckingPermissions(true);
+    try {
+      const permissions = await requestLocalMacGrant(which, pin);
+      if (pinRef.current?.key !== pin?.key) return false;
+      if (permissions) setStatus(current => current ? { ...current, permissions } : current);
+      if (permissions?.[which] === "granted") return true;
+    } catch {
+      // An older helper can only open the settings page via the fallback.
+    } finally {
+      setCheckingPermissions(false);
+    }
+    setGrantAttempt(which);
+    return false;
+  }, [askOnUse, checkingPermissions, setStatus]);
+
+  const start = useCallback(async () => {
+    if (missingPermissions.includes("screenRecording") && !(await askForGrant("screenRecording"))) return null;
+    return await startDisplay();
+  }, [askForGrant, missingPermissions, startDisplay]);
 
   /**
    * Lane id → name, for "ADE · docs-fix" on a window parked somewhere else.
@@ -647,7 +685,11 @@ export function useMacDesktopPanelController({
    * viewer brings its own input and only needs the lease).
    */
   const acquireLease = useCallback(async (needsDriver = true): Promise<{ held: boolean; error: string | null }> => {
-    if (needsDriver && takeoverBlocked) return { held: false, error: null };
+    if (needsDriver && takeoverBlocked) {
+      if (missingPermissions.includes("screenRecording") || !(await askForGrant("accessibility"))) {
+        return { held: false, error: null };
+      }
+    }
     setBusy(true);
     try {
       const next = await macDesktopApi().takeControl(
@@ -673,7 +715,7 @@ export function useMacDesktopPanelController({
     } finally {
       setBusy(false);
     }
-  }, [discardReadsInFlight, errorText, laneId, setStatus, takeoverBlocked, webClient]);
+  }, [askForGrant, discardReadsInFlight, errorText, laneId, missingPermissions, setStatus, takeoverBlocked, webClient]);
 
   /** Resolves true when this view holds the lease afterwards. */
   const takeControl = useCallback(async (): Promise<boolean> => {
@@ -687,8 +729,6 @@ export function useMacDesktopPanelController({
    * (the row above the pane, or the chat's card) drives the picture too, once,
    * and its hand back ends that.
    */
-  const heldFromHere = useToolHoldTakenHere(sessionId, laneId, "screen");
-  const heldId = heldFromHere?.hold.holdId ?? null;
   const drivenHoldRef = useRef<string | null>(null);
   const canDrive = Boolean(display) && live.status === "playing" && !takeoverBlocked && !cloudMacScreen.active;
   useEffect(() => {
@@ -1195,7 +1235,14 @@ export function useMacDesktopPanelController({
    * itself. A refusal is reported rather than swallowed: a dead "Open System
    * Settings" button is exactly how this control broke the last time.
    */
-  const openSettingsPane = useCallback((paneId: SystemSettingsPaneId) => {
+  const openSettingsPane = useCallback(async (kind: MacDesktopPermissionKind) => {
+    if (!laneHostIsLocal || checkingPermissions) return;
+    // On a first handoff, Start or Take control may never have requested this
+    // permission. Only the local Settings click may prompt macOS here.
+    if (heldId !== null && askOnUse && grantAttempt !== kind) {
+      const pin = pinRef.current;
+      if (await askForGrant(kind) || pinRef.current?.key !== pin?.key) return;
+    }
     const failed = () => {
       setStatusError("Could not open System Settings. Open Privacy & Security yourself.");
     };
@@ -1204,10 +1251,10 @@ export function useMacDesktopPanelController({
       failed();
       return;
     }
-    void open(paneId).then((result) => {
+    void open(SETTINGS_PANE[kind]).then((result) => {
       if (!result?.opened) failed();
     }, failed);
-  }, [setStatusError]);
+  }, [askForGrant, askOnUse, checkingPermissions, grantAttempt, heldId, laneHostIsLocal, setStatusError]);
 
   /**
    * "Check again": re-probe the grants and say what it found. It never starts
@@ -1305,13 +1352,13 @@ export function useMacDesktopPanelController({
     captureError, setCaptureError, captureNotice, setCaptureNotice, receipt, setReceipt, screenshotPending,
     viewRect, selectedWindowId, setSelectedWindowId, lastObservation, surfaceNode, videoHost, canvasSlot,
     attachCanvasSlot, attachSurface, errorText, display, lease, windows, supported, iHaveControl, parkedWindows,
-    claimAppIcons, missingPermissions, takeoverBlocked, permissionCheck, setPermissionCheck, confirmStop, setConfirmStop,
+    claimAppIcons, missingPermissions, showPermissionHelp, takeoverBlocked: takeoverBlocked && (showPermissionHelp || checkingPermissions), permissionCheck, setPermissionCheck, confirmStop, setConfirmStop,
     restartingCapture, restartCapture, canRecheckPermissions, hostScreenIsLocal, webClient,
     connectSlow, setConnectSlow, videoDetailsOpen, setVideoDetailsOpen, laneHostIsLocal, laneNames, live, connecting,
     cloudMacEmbed,
     cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording,
     toggleRecording, saveScreenshot, openReceipt, nowTick, recordingRunning, present, refreshClaimable, claimWindow,
-    releaseWindow, releaseWindowById, openApp, closeWindowById, selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE,
+    releaseWindow, releaseWindowById, openApp, closeWindowById, selectWindow, openSettingsPane, checkAgain, readAgain, stopNow,
   };
 }
 

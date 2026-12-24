@@ -306,8 +306,8 @@ extension SyncService {
   /// One host-side hit-test on the lane's App Control frame.
   func appControlInspectPoint(laneId: String, x: Double, y: Double) async throws -> LiveInspectAppControlReply {
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard supportsViewerRemoteAction("appControl.inspectPoint") else {
-      throw liveInspectUnsupported("Update \(Brand.name) on your Mac to inspect its app from here.")
+    guard laneCommandDescriptor("appControl.inspectPoint", laneId: trimmed)?.policy.allowsPhone == true else {
+      throw liveInspectUnsupported("Update \(Brand.name) on the computer to inspect its app from here.")
     }
     return try decode(
       try await sendCommand(
