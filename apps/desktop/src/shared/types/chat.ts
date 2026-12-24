@@ -8425,8 +8425,8 @@ export type DaexVoiceUsageReportArgs = {
 /** Why the app hangs up a window's call from outside it. `switched`: a call in another window took over. */
 export type VoiceHangUpReason = "suspend" | "lock-screen" | "signed-out" | "switched";
 
-/** A window's live call, as the question before a second call names it. */
-export type VoiceWindowCall = { sessionId: string; who: string };
+/** A window's live or connecting call, as the question before a second call names it. */
+export type VoiceWindowCall = { sessionId: string; who: string; live?: boolean };
 
 export type DaexVoiceSampleResult = {
   audioBase64: string;

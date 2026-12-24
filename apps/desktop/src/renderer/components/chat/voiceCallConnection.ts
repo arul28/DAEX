@@ -298,9 +298,11 @@ const pendingDeferredSettlements = new Set<() => void>();
 
 export function registerPendingVoiceAttempt(attempt: PendingVoiceAttempt): () => void {
   pendingAttempts.add(attempt);
+  reportCallActive();
   const offSuspend = window.ade?.voice?.onSystemSuspend?.(attempt.cancel);
   return () => {
     pendingAttempts.delete(attempt);
+    reportCallActive();
     offSuspend?.();
   };
 }
@@ -414,27 +416,100 @@ export function callInTheWay(sessionId: string): { who: string; live: boolean } 
   return null;
 }
 
-/** The same for the app's other windows, which only main knows. */
-export async function callInOtherWindow(sessionId: string): Promise<{ sessionId: string; who: string; live: boolean } | null> {
-  if (isWebClientMode()) return null;
-  const call = await window.ade?.voice?.callInOtherWindow?.().catch(() => null);
-  // The same chat's call just moves here.
-  return call && call.sessionId !== sessionId ? { sessionId: call.sessionId, who: call.who, live: true } : null;
+const WEB_CALL_SYNC_CHANNEL = "daex:voice-calls:v1";
+const WEB_CALL_QUERY_TIMEOUT_MS = 80;
+let webCallSyncChannel: BroadcastChannel | null = null;
+const webCallQueryWaiters = new Map<string, {
+  excludeSessionId: string;
+  resolve: (call: { sessionId: string; who: string; live: boolean }) => void;
+}>();
+
+function currentWindowCall(): { sessionId: string; who: string; live: boolean } | null {
+  const [call] = activeConnections;
+  if (call) return { sessionId: call.sessionId, who: spokenCallName(call.name, Boolean(call.home?.page)), live: true };
+  const [attempt] = pendingAttempts;
+  if (attempt) return { sessionId: attempt.sessionId, who: spokenCallName(attempt.name, attempt.isScout), live: false };
+  return null;
 }
 
-/** Main holds an update's restart while a call runs. The web has no main, and its stand-in for this rejects. */
+function getWebCallSyncChannel(): BroadcastChannel | null {
+  if (!isWebClientMode() || typeof BroadcastChannel === "undefined") return null;
+  if (webCallSyncChannel) return webCallSyncChannel;
+  try {
+    const channel = new BroadcastChannel(WEB_CALL_SYNC_CHANNEL);
+    channel.onmessage = ({ data }) => {
+      if (!data || typeof data !== "object") return;
+      if (data.type === "query" && typeof data.id === "string") {
+        const active = currentWindowCall();
+        if (active) channel.postMessage({ type: "reply", id: data.id, ...active });
+      } else if (
+        data.type === "reply"
+        && typeof data.id === "string"
+        && typeof data.sessionId === "string"
+        && typeof data.who === "string"
+      ) {
+        const waiter = webCallQueryWaiters.get(data.id);
+        if (waiter && data.sessionId !== waiter.excludeSessionId) {
+          webCallQueryWaiters.delete(data.id);
+          waiter.resolve({ sessionId: data.sessionId, who: data.who, live: data.live !== false });
+        }
+      } else if (data.type === "end") {
+        cancelAllPendingAttempts();
+        for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
+          closeConnection(conn, true, "user", null, false);
+        }
+      }
+    };
+    webCallSyncChannel = channel;
+    return channel;
+  } catch {
+    return null;
+  }
+}
+
+/** The same for the app's other windows (desktop) or other browser tabs (web). */
+export async function callInOtherWindow(sessionId: string): Promise<{ sessionId: string; who: string; live: boolean } | null> {
+  if (isWebClientMode()) {
+    const channel = getWebCallSyncChannel();
+    if (!channel) return null;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const found = await new Promise<{ sessionId: string; who: string; live: boolean } | null>((resolve) => {
+      const timer = window.setTimeout(() => {
+        webCallQueryWaiters.delete(id);
+        resolve(null);
+      }, WEB_CALL_QUERY_TIMEOUT_MS);
+      webCallQueryWaiters.set(id, {
+        excludeSessionId: sessionId,
+        resolve: (call) => {
+          window.clearTimeout(timer);
+          resolve(call);
+        },
+      });
+      channel.postMessage({ type: "query", id });
+    });
+    return found;
+  }
+  const call = await window.ade?.voice?.callInOtherWindow?.().catch(() => null);
+  // The same chat's call just moves here.
+  return call && call.sessionId !== sessionId
+    ? { sessionId: call.sessionId, who: call.who, live: call.live !== false }
+    : null;
+}
+
+/** Main holds an update's restart while a call runs or connects. The web coordinates across tabs via BroadcastChannel. */
 function reportCallActive(): void {
-  if (isWebClientMode()) return;
-  const [call] = activeConnections;
-  window.ade?.app?.reportVoiceCallActive?.(
-    Boolean(call),
-    call ? { sessionId: call.sessionId, who: spokenCallName(call.name, Boolean(call.home?.page)) } : undefined,
-  );
+  if (isWebClientMode()) {
+    if (currentWindowCall()) getWebCallSyncChannel();
+    return;
+  }
+  const active = currentWindowCall();
+  window.ade?.app?.reportVoiceCallActive?.(Boolean(active), active ?? undefined);
 }
 
 globalVoiceRecorder.callInProgress = () => activeConnections.size > 0 || pendingAttempts.size > 0;
 
 export function cancelAllPendingAttempts(): void {
+  const hadAttempts = pendingAttempts.size > 0;
   for (const attempt of [...pendingAttempts]) {
     pendingAttempts.delete(attempt);
     try {
@@ -443,6 +518,7 @@ export function cancelAllPendingAttempts(): void {
       // Best-effort cancellation during sleep/pagehide.
     }
   }
+  if (hadAttempts) reportCallActive();
 }
 
 export function releaseMedia(media: VoiceMedia): void {
@@ -652,7 +728,8 @@ export function closeOtherLiveCalls(keep: VoiceConnection): void {
   for (const conn of new Set([...activeConnections, ...retainedInWindowCalls.values()])) {
     if (conn !== keep) closeConnection(conn, true, "user", null, false);
   }
-  if (!isWebClientMode()) window.ade?.voice?.endCallsInOtherWindows?.();
+  if (isWebClientMode()) getWebCallSyncChannel()?.postMessage({ type: "end" });
+  else window.ade?.voice?.endCallsInOtherWindows?.();
 }
 
 /** How to report a call the brain ended by itself. An older brain gives no cause. */

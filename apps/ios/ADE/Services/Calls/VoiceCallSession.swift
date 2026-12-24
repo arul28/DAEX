@@ -616,7 +616,11 @@ final class VoiceCallSession: ObservableObject, Identifiable {
     peer?.setMuted(true)
     if wasLive { tones.play(.disconnect, enabled: preferences.soundCues) }
     finish(reason, error: error, notifyBrain: notifyBrain, wasLive: wasLive, now: now)
-    onEnded?(reason, error)
+    let notifyEnded = onEnded
+    onLive = nil
+    onEnded = nil
+    onSettled = nil
+    notifyEnded?(reason, error)
   }
 
   private func finish(_ reason: VoiceEndReason, error: String?, notifyBrain: Bool, wasLive: Bool, now: Date) {

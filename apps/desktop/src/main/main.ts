@@ -3374,10 +3374,12 @@ app.whenReady().then(async () => {
       voiceCallByWebContents.delete(event.sender.id);
       return;
     }
-    const { sessionId, who } = (rawCall ?? {}) as Partial<VoiceWindowCall>;
+    const { sessionId, who, live } = (rawCall ?? {}) as Partial<VoiceWindowCall>;
     voiceCallByWebContents.set(
       event.sender.id,
-      typeof sessionId === "string" && typeof who === "string" ? { sessionId, who: who.slice(0, 200) } : null,
+      typeof sessionId === "string" && typeof who === "string"
+        ? { sessionId, who: who.slice(0, 200), live: live !== false }
+        : null,
     );
   });
   // One call at a time in the whole app: a window asks before it takes over

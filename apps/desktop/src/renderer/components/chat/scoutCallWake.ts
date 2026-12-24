@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { WOKEN_MACHINE_STILL_STARTING } from "../../../shared/wokenMachine";
 import { showToast } from "../app/toast/toastStore";
-import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall } from "./pendingVoiceCallRequests";
+import { PENDING_VOICE_CALL_TTL_MS, requestPendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
 
 /**
  * Calls that wait for a Scout's sleeping DAEX Cloud computer, by Scout id.
@@ -14,13 +14,17 @@ type ScoutCallWake = {
   name: string;
   awake: boolean;
   agreedOtherWindowSessionId?: string | null;
+  offSuspend?: () => void;
 };
 
 export const useScoutCallWakes = create<Record<string, ScoutCallWake | undefined>>(() => ({}));
 
 /** The call started, or the person no longer wants it. */
 export function endScoutCallWake(botId: string): void {
-  if (useScoutCallWakes.getState()[botId]) useScoutCallWakes.setState({ [botId]: undefined });
+  const existing = useScoutCallWakes.getState()[botId];
+  if (!existing) return;
+  existing.offSuspend?.();
+  useScoutCallWakes.setState({ [botId]: undefined });
 }
 
 export async function wakeScoutForCall(args: {
@@ -31,7 +35,13 @@ export async function wakeScoutForCall(args: {
 }): Promise<void> {
   const { botId, name, machineKey, agreedOtherWindowSessionId = null } = args;
   if (useScoutCallWakes.getState()[botId]) return;
-  const wake: ScoutCallWake = { name, awake: false, agreedOtherWindowSessionId };
+  // Screen lock, OS sleep or sign-out cancels the pending dialing intent while
+  // letting the cloud computer itself finish waking.
+  const offSuspend = window.ade?.voice?.onSystemSuspend?.(() => {
+    endScoutCallWake(botId);
+    takePendingVoiceCall({ kind: "bot", botId });
+  });
+  const wake: ScoutCallWake = { name, awake: false, agreedOtherWindowSessionId, offSuspend };
   useScoutCallWakes.setState({ [botId]: wake });
   const current = () => useScoutCallWakes.getState()[botId] === wake;
 
@@ -50,7 +60,7 @@ export async function wakeScoutForCall(args: {
     });
     return;
   }
-  const awake: ScoutCallWake = { name, awake: true, agreedOtherWindowSessionId };
+  const awake: ScoutCallWake = { name, awake: true, agreedOtherWindowSessionId, offSuspend };
   useScoutCallWakes.setState({ [botId]: awake });
   requestPendingVoiceCall({ kind: "bot", botId });
   window.setTimeout(() => {

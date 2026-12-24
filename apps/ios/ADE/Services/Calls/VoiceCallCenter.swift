@@ -215,8 +215,9 @@ final class VoiceCallCenter: NSObject, ObservableObject {
     if usesCallKit { _ = provider }
     let session = VoiceCallSession(target: party.target, preferences: VoicePreferencesStore.shared.value, patience: party.patience, sync: sync)
     let call = ActiveCall(party: party, session: session)
-    session.onLive = { [weak self] in self?.wentLive(call.id) }
-    session.onEnded = { [weak self] reason, error in self?.ended(call.id, reason: reason, error: error) }
+    let callId = call.id
+    session.onLive = { [weak self] in self?.wentLive(callId) }
+    session.onEnded = { [weak self] reason, error in self?.ended(callId, reason: reason, error: error) }
     session.onSettled = { [weak self] in self?.settled() }
     current = call
     endedBySystem = false

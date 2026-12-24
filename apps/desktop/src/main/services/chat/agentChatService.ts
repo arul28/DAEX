@@ -111761,18 +111761,21 @@ ${schedule.prompt}`
     pauseGoal,
     resumeGoal,
     clearGoal,
-    // One call per chat: starting one engine ends the other's, on any device.
+    // One call per chat: starting one engine ends the other's only after the
+    // new start succeeds, so a failed start never drops the running call.
     startCodexRealtime: async (voiceArgs: AgentChatCodexRealtimeStartArgs) => {
+      const result = await codexVoice.start(voiceArgs);
       const managed = managedSessions.get(voiceArgs.sessionId.trim());
       if (managed) geminiVoice.endReplaced(managed);
-      return await codexVoice.start(voiceArgs);
+      return result;
     },
     stopCodexRealtime: codexVoice.stop,
     getCodexRealtimeState: codexVoice.getState,
     startGeminiVoice: async (voiceArgs: AgentChatGeminiVoiceStartArgs) => {
+      const result = await geminiVoice.start(voiceArgs);
       const managed = managedSessions.get(voiceArgs.sessionId.trim());
       if (managed) codexVoice.endReplaced(managed);
-      return await geminiVoice.start(voiceArgs);
+      return result;
     },
     executeGeminiVoiceTool: geminiVoice.executeTool,
     syncGeminiVoiceState: geminiVoice.syncState,

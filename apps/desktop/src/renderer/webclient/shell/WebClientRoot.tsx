@@ -29,7 +29,7 @@ import { parseCloudCode } from "../../../../../account-directory/src/cloud/invit
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { WEB_CLIENT_SIGN_IN_PATH, WEB_CLIENT_SIGN_IN_RETURN_PATH } from "../../../shared/webClientUrl";
 import { parseOpenTarget, parseWebPath } from "./webRoutes";
-import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
+import { pendingTargetAtAge, pendingTargetSavedAtMs, readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage, stripExpiredCallParam } from "./pendingTarget";
 import {
   WEB_CLOUD_SETTINGS_PATH,
   cloudLinkFromSearch,
@@ -361,6 +361,9 @@ export function WebClientRoot({
       ? pendingTargetAtAge(pendingTargetRef.current, Date.now() - pendingTargetHeldAtRef.current)
       : readPendingTarget()
   ), []);
+  const readHeldTargetSavedAtMs = useCallback((): number | null => (
+    pendingTargetRef.current ? pendingTargetHeldAtRef.current : pendingTargetSavedAtMs()
+  ), []);
   // Set by the signed-in boot, before the workspace mounts.
   const targetPathRef = useRef<((target: DeeplinkTarget) => string) | null>(null);
   const workspaceSnapshotRef = useRef(workspaceSnapshot);
@@ -557,11 +560,13 @@ export function WebClientRoot({
    * or its project when only the item is gone), or null to stay where the
    * person was with the link still pending.
    */
-  const settleOwnedLink = useCallback((result: OwnedLinkResult): string | null => {
+  const settleOwnedLink = useCallback((result: OwnedLinkResult, savedAtMs: number | null = null): string | null => {
     if (result.ok) {
       setOwnedLink(null);
       clearPendingTarget();
-      return result.path;
+      const checked = stripExpiredCallParam(result.path, savedAtMs);
+      if (checked.expired) showCallNotStarted("slow");
+      return checked.path;
     }
     setOwnedLink({ status: "failed", failure: result.failure });
     if (!result.failure.projectPath) return null;
@@ -1020,6 +1025,7 @@ export function WebClientRoot({
       // This tab's strip of project tabs reopens only for the account that kept it.
       claimWindowStripForAccount(snapshot.userId);
       const linkTarget = readHeldTarget();
+      const linkSavedAtMs = readHeldTargetSavedAtMs();
       const ownedLinkTarget = isOwnedOrAccountLink(linkTarget) ? linkTarget : null;
       const targetPathsLoad = loadTargetPaths();
       // Awaited below; a failure there reaches the error screen with Retry.
@@ -1056,7 +1062,7 @@ export function WebClientRoot({
           setPhase({ kind: "booting", title: "Opening your link", message, done });
         });
         if (disposed) return;
-        const landing = result ? settleOwnedLink(result) : null;
+        const landing = result ? settleOwnedLink(result, linkSavedAtMs) : null;
         if (landing) {
           initialPath = landing;
         } else {
@@ -1135,6 +1141,7 @@ export function WebClientRoot({
     holdTarget,
     installFederatedAdapter,
     readHeldTarget,
+    readHeldTargetSavedAtMs,
     reconnectLastActiveMachine,
     resolveOwnedTarget,
     sessionManager,
@@ -1171,6 +1178,7 @@ export function WebClientRoot({
    */
   const retryOwnedLink = useCallback(() => {
     const target = readHeldTarget();
+    const savedAtMs = readHeldTargetSavedAtMs();
     const adapter = federatedAdapterRef.current;
     if (!target || !adapter || !isOwnedOrAccountLink(target)) {
       setOwnedLink(null);
@@ -1196,7 +1204,7 @@ export function WebClientRoot({
         if (current()) setOwnedLink({ status: "resolving", message });
       });
       if (!current() || !result) return;
-      const landing = settleOwnedLink(result);
+      const landing = settleOwnedLink(result, savedAtMs);
       if (!landing) return;
       if (landing.startsWith("/settings")) {
         // As a settings link does in the app: leave the new-tab page, and
@@ -1221,7 +1229,7 @@ export function WebClientRoot({
         },
       });
     });
-  }, [accountClient, readHeldTarget, resolveOwnedTarget, sessionManager, settleOwnedLink]);
+  }, [accountClient, readHeldTarget, readHeldTargetSavedAtMs, resolveOwnedTarget, sessionManager, settleOwnedLink]);
 
   // A link inside the app (a moved chat's "Open on …") takes the same route as
   // one the visitor arrived with; progress and failure ride the app banner.
