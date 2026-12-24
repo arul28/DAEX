@@ -61902,11 +61902,10 @@ export function createAgentChatService(args: {
       try {
         return discoverClaudeSlashCommands(laneWorktreePath)
           .filter(isDispatchableClaudeSdkSlashCommand)
-          // See the twin in `buildClaudeBackgroundSystemPrompt`: a skill that
-          // declares `disable-model-invocation` must not be advertised to the
-          // model as autonomously usable. The user can still invoke it — ADE
-          // expands `/<name>` before the message reaches the model, so that
-          // path does not need this list.
+          // A skill that declares `disable-model-invocation` must not be
+          // advertised to the model as autonomously usable. The user can still
+          // invoke it — ADE expands `/<name>` before the message reaches the
+          // model, so that path does not need this list.
           .filter((cmd) => cmd.modelInvocable !== false)
           // An assistant chat's catalog withholds the lane-only skills; the
           // listing walks the same bundled roots and must withhold them too.

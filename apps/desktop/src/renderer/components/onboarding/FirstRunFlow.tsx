@@ -112,8 +112,8 @@ export function FirstRunWelcome({
 
 /**
  * One discovery per setup run, started as early as the flow knows it will
- * need it (the agents step), so "Bring your projects in" usually opens with
- * its list already there. `fresh` starts over (a replay from the help menu).
+ * need it, so "Bring your projects in" usually opens with its list already
+ * there. `fresh` starts over (a replay from the help menu).
  */
 let discoveryPromise: Promise<OnboardingProjectDiscovery> | null = null;
 

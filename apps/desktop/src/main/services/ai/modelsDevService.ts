@@ -5,7 +5,7 @@
 import { writeFile, readFile, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { enrichModelRegistry, updateModelPricingInRegistry } from "../../../shared/modelRegistry";
+import { enrichModelRegistry } from "../../../shared/modelRegistry";
 import { MODELS_DEV_API_URL, pickModelsDevEntries } from "./modelsDevCatalog";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
@@ -14,7 +14,6 @@ import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 // ---------------------------------------------------------------------------
 
 export type ModelsDevModelData = {
-  cost?: { input: number; output: number };
   contextWindow?: number;
   maxOutputTokens?: number;
   reasoning?: boolean;
@@ -27,12 +26,6 @@ type ModelsDevApiEntry = {
   name?: string;
   context_length?: number;
   max_output?: number;
-  input_cost?: number;
-  output_cost?: number;
-  cost?: {
-    input?: number;
-    output?: number;
-  };
   limit?: {
     context?: number;
     output?: number;
@@ -100,20 +93,6 @@ function parseApiResponse(data: ModelsDevApiResponse): Map<string, ModelsDevMode
     if (!modelId.length) return;
 
     const parsed: ModelsDevModelData = {};
-
-    // New schema: cost.input/output are already per-million token prices.
-    if (typeof entry.cost?.input === "number" && typeof entry.cost?.output === "number") {
-      parsed.cost = {
-        input: entry.cost.input,
-        output: entry.cost.output,
-      };
-    } else if (typeof entry.input_cost === "number" && typeof entry.output_cost === "number") {
-      // Legacy schema: costs reported per token.
-      parsed.cost = {
-        input: entry.input_cost * 1_000_000,
-        output: entry.output_cost * 1_000_000,
-      };
-    }
 
     const contextWindow = typeof entry.limit?.context === "number"
       ? entry.limit.context
@@ -215,17 +194,13 @@ async function loadFromCache(): Promise<Map<string, ModelsDevModelData>> {
 }
 
 /**
- * Apply the current models.dev metadata to the pricing table and model registry.
+ * Apply the current models.dev metadata to the model registry.
  * Invoked after each successful fetch (init + 6h refresh) and on explicit refresh.
  */
-function applyEnrichment(): { pricingCount: number; enrichCount: number } {
-  if (modelDataMap.size === 0) return { pricingCount: 0, enrichCount: 0 };
-  const pricingUpdates: Record<string, { input: number; output: number }> = {};
+function applyEnrichment(): number {
+  if (modelDataMap.size === 0) return 0;
   const enrichments = new Map<string, { contextWindow?: number; maxOutputTokens?: number }>();
   for (const [modelId, data] of modelDataMap) {
-    if (data.cost) {
-      pricingUpdates[modelId] = data.cost;
-    }
     if (data.contextWindow || data.maxOutputTokens) {
       enrichments.set(modelId, {
         contextWindow: data.contextWindow,
@@ -233,9 +208,7 @@ function applyEnrichment(): { pricingCount: number; enrichCount: number } {
       });
     }
   }
-  const pricingCount = updateModelPricingInRegistry(pricingUpdates);
-  const enrichCount = enrichModelRegistry(enrichments);
-  return { pricingCount, enrichCount };
+  return enrichModelRegistry(enrichments);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,8 +235,7 @@ export async function initialize(): Promise<Map<string, ModelsDevModelData>> {
     }
   }
 
-  const { pricingCount, enrichCount } = applyEnrichment();
-  console.info(`[models.dev] Enriched ${pricingCount} prices, ${enrichCount} registry entries`);
+  console.info(`[models.dev] Enriched ${applyEnrichment()} registry entries`);
 
   // Schedule periodic refreshes (non-blocking)
   if (!refreshTimer) {
@@ -287,7 +259,7 @@ export async function initialize(): Promise<Map<string, ModelsDevModelData>> {
 /**
  * Force an immediate models.dev fetch, re-persist, and re-apply enrichment.
  * Throws if the fetch fails so callers can surface the error; on success the
- * in-memory map, cache, pricing table, and registry are all updated.
+ * in-memory map, cache, and registry are all updated.
  */
 export async function refreshNow(): Promise<Map<string, ModelsDevModelData>> {
   const fresh = await fetchFromApi();
@@ -306,11 +278,6 @@ export function getLastFetchedAt(): number | null {
 /** Get model data by providerModelId. Returns undefined if not found. */
 export function getModelData(providerModelId: string): ModelsDevModelData | undefined {
   return modelDataMap.get(providerModelId);
-}
-
-/** Get pricing for a model by providerModelId. Returns undefined if not available. */
-export function getPricing(providerModelId: string): { input: number; output: number } | undefined {
-  return modelDataMap.get(providerModelId)?.cost;
 }
 
 /** Whether the service has been initialized. */
