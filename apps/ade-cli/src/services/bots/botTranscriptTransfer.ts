@@ -184,10 +184,21 @@ async function pullLivePeerTranscript(
     return null;
   });
   if (!bridge) return null;
-  const machines = await bridge.listAccountMachines().catch((error: unknown) => {
-    deps.logger.warn("bots.transcript_transfer_step_failed", { step: "list_account_machines", botId: args.botId, error: errorText(error) });
-    return [] as AccountMachineLike[];
-  });
+  const machines = await (async (): Promise<AccountMachineLike[]> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await bridge.listAccountMachines();
+      } catch (error: unknown) {
+        if (attempt === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
+        deps.logger.warn("bots.transcript_transfer_step_failed", { step: "list_account_machines", botId: args.botId, error: errorText(error) });
+        return [];
+      }
+    }
+    return [];
+  })();
   const localKey = deps.localMachineKey();
   const localDev = deps.localDeviceId();
   const target = machines.find((machine) =>

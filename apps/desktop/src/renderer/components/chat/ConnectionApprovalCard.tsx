@@ -143,7 +143,7 @@ export function ConnectionApprovalComposer({
   };
 
   const openSettings = () => {
-    navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId(scope) });
+    navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId({ pin: scope.homePin }) });
   };
 
   const question = isSingle
@@ -315,7 +315,7 @@ export function ComposioConnectComposer({
       question={`Connect ${card.appName}?`}
       art={<PlugArt app={<AppCardLogo slug={card.toolkitSlug} source="composio" size={56} />} />}
       sky="60% 35%"
-      onOpenSettings={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId(scope) })}
+      onOpenSettings={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId({ pin: scope.homePin }) })}
       settingsTestId="composio-connect-settings"
       onClose={onDecline}
       closeTestId="composio-connect-decline"

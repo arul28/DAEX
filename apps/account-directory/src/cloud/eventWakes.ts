@@ -417,6 +417,14 @@ function wantsDelivery(filters: RoutineEventFilter[], facts: RoutineEventFacts[]
   }
 }
 
+/** Whether a `hooks-account:<user>` listener row wants a webhook delivery for `hookId`. */
+export function webhookListenerWantsHook(filterJson: string | null | undefined, hookId: string): boolean {
+  if (filterJson == null || filterJson === "") return true;
+  const filters = storedFiltersOf(filterJson);
+  if (!filters) return false;
+  return wantsDelivery(filters, [{ type: "webhook", webhook: { hookId: hookId.toLowerCase() } }]);
+}
+
 /** Whether a chat's one-time wait (not a saved rule) wants the delivery. */
 const waitWantsDelivery = (filters: RoutineEventFilter[] | null | undefined, facts: RoutineEventFacts[] | null): boolean => {
   const waits = filters?.filter((filter) => filter.waitUntil);
@@ -447,10 +455,41 @@ async function tryWake(wake: EventWakeComputer, computer: ComputerRow, now: numb
   }
 }
 
-type ClaimedWake = { computer: ComputerRow; claimAt: number };
+export type ClaimedWake = { computer: ComputerRow; claimAt: number };
+
+/**
+ * Claims one wake slot per computer per cooldown in `cloud_event_wake_state`,
+ * returning null when a concurrent wake or cooldown holds it. `newSleep` lets
+ * a new sleep after a prior `woken`/`awake` count as a fresh chance;
+ * `reclaimEarly` lets a chat wait retry a failed or cut-off wake early.
+ */
+export async function claimEventWakeSlot(
+  env: EventWakeEnv,
+  computer: ComputerRow,
+  now: number,
+  options: { newSleep?: boolean; reclaimEarly?: boolean } = {},
+): Promise<ClaimedWake | null> {
+  const newSleep = options.newSleep && isAsleep(computer) ? computer.status_changed_at : 0;
+  // The listener may have entered this sleep during our asynchronous reads.
+  // Never record a successful claim earlier than the sleep it consumed.
+  const claimAt = Math.max(now, computer.status_changed_at);
+  const claimed = await env.DB.prepare(`
+    insert into cloud_event_wake_state (instance_id, user_id, last_woken_at, last_status) values (?, ?, ?, 'waking')
+    on conflict (instance_id) do update set last_woken_at = excluded.last_woken_at, last_status = 'waking'
+    where cloud_event_wake_state.last_woken_at <= ?
+       or (cloud_event_wake_state.last_status in ('woken', 'awake') and cloud_event_wake_state.last_woken_at < ?)
+       or (cloud_event_wake_state.last_status in ('failed', 'refused:too_many_awake') and cloud_event_wake_state.last_woken_at <= ?)
+       or (cloud_event_wake_state.last_status = 'waking' and cloud_event_wake_state.last_woken_at <= ?)
+  `).bind(
+    computer.instance_id, computer.user_id, claimAt, claimAt - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep,
+    options.reclaimEarly ? claimAt - FAILED_WAKE_RECLAIM_MS : 0,
+    options.reclaimEarly ? claimAt - LOST_WAKE_RECLAIM_MS : 0,
+  ).run();
+  return (claimed.meta?.changes ?? 0) > 0 ? { computer, claimAt } : null;
+}
 
 /** Writes a claimed wake's outcome, unless a later delivery has taken the slot since. */
-async function settleWake(env: EventWakeEnv, { computer, claimAt }: ClaimedWake, topicKind: string, outcome: EventWakeOutcome): Promise<void> {
+export async function settleWake(env: EventWakeEnv, { computer, claimAt }: ClaimedWake, topicKind: string, outcome: EventWakeOutcome): Promise<void> {
   await env.DB.prepare("update cloud_event_wake_state set last_status = ? where instance_id = ? and last_woken_at = ?")
     .bind(outcome, computer.instance_id, claimAt).run();
   logCloud("cloud.event_wake", { userId: computer.user_id, instanceId: computer.instance_id, topicKind, outcome });
@@ -578,29 +617,14 @@ export async function handleInternalEventWake(request: Request, env: EventWakeEn
     // off. Keep the cooldown for replays during the same sleep, including
     // concurrent delivery claims, and for every saved rule (bound 0: never).
     const waitMatched = waitWantsDelivery(filters, facts);
-    const newSleep = waitMatched && isAsleep(computer) ? computer.status_changed_at : 0;
-    // The listener may have entered this sleep during our asynchronous reads.
-    // Never record a successful claim earlier than the sleep it consumed.
-    const claimAt = Math.max(clock(), computer.status_changed_at);
-    const claimed = await env.DB.prepare(`
-      insert into cloud_event_wake_state (instance_id, user_id, last_woken_at, last_status) values (?, ?, ?, 'waking')
-      on conflict (instance_id) do update set last_woken_at = excluded.last_woken_at, last_status = 'waking'
-      where cloud_event_wake_state.last_woken_at <= ?
-         or (cloud_event_wake_state.last_status in ('woken', 'awake') and cloud_event_wake_state.last_woken_at < ?)
-         or (cloud_event_wake_state.last_status in ('failed', 'refused:too_many_awake') and cloud_event_wake_state.last_woken_at <= ?)
-         or (cloud_event_wake_state.last_status = 'waking' and cloud_event_wake_state.last_woken_at <= ?)
-    `).bind(
-      computer.instance_id, computer.user_id, claimAt, claimAt - CLOUD_EVENT_WAKE_COOLDOWN_MS, newSleep,
-      waitMatched ? claimAt - FAILED_WAKE_RECLAIM_MS : 0,
-      waitMatched ? claimAt - LOST_WAKE_RECLAIM_MS : 0,
-    ).run();
-    if ((claimed.meta?.changes ?? 0) === 0) continue;
-    const outcome = await tryWake(wake, computer, claimAt);
+    const claimed = await claimEventWakeSlot(env, computer, clock(), { newSleep: waitMatched, reclaimEarly: waitMatched });
+    if (!claimed) continue;
+    const outcome = await tryWake(wake, computer, claimed.claimAt);
     if (outcome === "failed" && waitMatched && waitUntil) {
-      failedWaits.push({ computer, claimAt });
+      failedWaits.push(claimed);
       continue;
     }
-    await settleWake(env, { computer, claimAt }, topicKind, outcome);
+    await settleWake(env, claimed, topicKind, outcome);
     if (outcome === "woken") woken += 1;
   }
   if (failedWaits.length) waitUntil?.(retryFailedWakes(env, wake, failedWaits, { topic, topicKind, facts }, clock));

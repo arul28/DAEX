@@ -1356,6 +1356,8 @@ export type CloudBootLaunchHost = {
   holdCloudWork: HoldCloudWork | null;
   /** Told when the provider sign-in wait begins and ends (`CloudComputerRest.noteSignInWait`). */
   onSignInWait?: (waiting: boolean) => void;
+  /** Called once `recordCloudMachineKey` finishes (or boot launch exits early), so scout home claim can publish safely. */
+  onMachineKeyRecorded?: () => void;
   /** An automation's run (C9): resolves when the run's chat ends (`CloudBootLaunchDeps.waitForChatEnd`). */
   waitForChatEnd?: CloudBootLaunchDeps["waitForChatEnd"];
   /** A chat whose provider isn't signed in waits for the person's sign-in (`CloudBootLaunchDeps`). */
@@ -1414,12 +1416,23 @@ function readRelayMachineKey(secretsDir: string, logger: Logger): string {
  * then the computer's own launch goes on as after a plain restart.
  */
 export function startCloudBootLaunch(taken: TakenCloudLaunch, host: CloudBootLaunchHost): void {
-  const { logger } = host;
+  let machineKeyNotified = false;
+  // Told once: by the first of the two that records the key, or when both have ended.
+  const onMachineKeyRecorded = (): void => {
+    if (machineKeyNotified) return;
+    machineKeyNotified = true;
+    try {
+      host.onMachineKeyRecorded?.();
+    } catch {
+      // Best effort.
+    }
+  };
+  const bootHost: CloudBootLaunchHost = { ...host, onMachineKeyRecorded };
   void (async () => {
-    if (taken.signInOf) await bootCloudLaunch(taken, host, SIGN_IN_STATE_FILE);
+    if (taken.signInOf) await bootCloudLaunch(taken, bootHost, SIGN_IN_STATE_FILE);
     const launch = taken.signInOf ? taken.ownLaunch : taken;
-    if (launch) await bootCloudLaunch(launch, host, BOOT_STATE_FILE);
-  })();
+    if (launch) await bootCloudLaunch(launch, bootHost, BOOT_STATE_FILE);
+  })().finally(onMachineKeyRecorded);
 }
 
 async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string | null; signInOf?: string }, host: CloudBootLaunchHost, stateFile: string): Promise<void> {
@@ -1555,6 +1568,8 @@ async function bootCloudLaunch(launchEnv: { launchId: string; joinCode: string |
           else logger.warn("cloud_boot_launch.machine_key_missing", { launchId: launchEnv.launchId });
         })().catch((error: unknown) => {
           logger.warn("cloud_boot_launch.machine_key_record_failed", { error: errorText(error) });
+        }).finally(() => {
+          host.onMachineKeyRecorded?.();
         });
         await Promise.all([sleepSetup, recordKey]);
       },

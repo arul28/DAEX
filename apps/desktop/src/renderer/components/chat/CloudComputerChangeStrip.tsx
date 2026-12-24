@@ -27,7 +27,8 @@ export function useCloudComputerChange(args: {
   events: readonly AgentChatEventEnvelope[];
   /** The lane's change that this window knows (`useChatCloudLaneJob`). */
   job: CloudLaneJobSnapshot | null;
-  computer: AdeCloudLaneComputer | null;
+  /** A lane's computer, or a scout's, which has no lane. */
+  computer: Pick<AdeCloudLaneComputer, "instanceId" | "state" | "restart"> | null;
   /** The chat is on DAEX Cloud and no turn runs: only then can its grow card say anything new. */
   readCard: boolean;
   connected: boolean;

@@ -33,6 +33,16 @@ function cloudQueuedBubbleFacts(event: Extract<AgentChatEvent, { type: "user_mes
     : null;
 }
 
+/** The message a waiting bubble stands for, or null for any other bubble. */
+export function cloudQueuedBubbleMessageId(event: Extract<AgentChatEvent, { type: "user_message" }>): string | null {
+  return cloudQueuedBubbleFacts(event)?.messageId ?? null;
+}
+
+/** `user_message.metadata` that shows a kept message as waiting, with its Cancel. */
+export function cloudQueuedBubbleMetadata(facts: CloudQueuedBubbleFacts): Record<string, unknown> {
+  return { [CLOUD_QUEUED_METADATA_KEY]: facts };
+}
+
 /**
  * A message the account's queue holds for an ADE Cloud chat whose computer
  * is asleep or being set up, as the chat's own sent bubble. The real message
@@ -60,7 +70,7 @@ export function cloudQueuedMessageEnvelope(
       text,
       // Delivered to the computer, which this window does not show yet: sent, not waiting.
       deliveryState: message.state === "delivered" ? "accepted" : "queued",
-      metadata: { [CLOUD_QUEUED_METADATA_KEY]: { messageId: message.messageId, state: message.state, ...(heldBySignIn ? { heldBySignIn } : {}) } satisfies CloudQueuedBubbleFacts },
+      metadata: cloudQueuedBubbleMetadata({ messageId: message.messageId, state: message.state, ...(heldBySignIn ? { heldBySignIn } : {}) }),
     },
   };
 }
@@ -68,7 +78,7 @@ export function cloudQueuedMessageEnvelope(
 /** Takes a queued message back (the pane's `useAdeCloudChatQueue().cancel`). Null: the list shows no Cancel. */
 export const CloudQueuedBubbleContext = createContext<((messageId: string) => Promise<void>) | null>(null);
 
-/** A word under a waiting bubble for what it waits on ("On its way" for a scout's resting home). Null: none. */
+/** A word under a waiting bubble for what it waits on ("Computer is asleep — wake to send"). Null: none. */
 export const CloudQueuedBubbleNoteContext = createContext<string | null>(null);
 
 /**

@@ -873,6 +873,35 @@ extension SyncService {
     var args: [String: Any] = ["chatSessionId": chatSessionId, "requestId": requestId, "answer": answer]
     if let outcome { args["outcome"] = outcome }
     if let error, !error.isEmpty { args["error"] = error }
+    if let botId = botChatId(for: chatSessionId) {
+      try await wakeCloudComputerForChat(sessionId: chatSessionId)
+      let seatProjectId = botTierRequestScopeProjectId(for: botId)
+      let homeFleetKey = BotsStore.shared.bot(botId).flatMap { botHomeView($0).fleetKey }
+        ?? remoteChatMachineKey(sessionId: chatSessionId)
+      // A scout with a project's CTO seat keeps its chat in that project; any other has no project,
+      // so its home takes the answer as one of the scout's own commands.
+      let ownScope = seatProjectId == Self.botsScopeProjectId
+      let projectId = ownScope ? "" : seatProjectId
+      let targetProjectId: String?
+      if let homeFleetKey, homeFleetKey != focusedMachineKey {
+        targetProjectId = syncFleetMarkedProjectId(machineKey: homeFleetKey, projectId: projectId)
+      } else {
+        targetProjectId = nonEmptyTrimmed(projectId)
+      }
+      _ = try await sendDecodableCommand(
+        action: ownScope ? "bots.toolCall" : "cloud.write",
+        args: ownScope
+          ? ["botId": botId, "action": "cloud.answerTierRequest", "args": args]
+          : ["action": "tier_request_answer", "args": args],
+        timeoutNanoseconds: 30 * 1_000_000_000,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: nil,
+        fallbackToActiveProjectScope: false,
+        keepsProjectForRuntimeAction: true,
+        as: CloudPhoneAck.self
+      )
+      return
+    }
     let scope = chatCommandScope(for: chatSessionId)
     _ = try await sendDecodableCommand(
       action: "cloud.write",
@@ -894,6 +923,14 @@ extension SyncService {
   func cloudTierRequestChatPin(sessionId: String) -> [String: String]? {
     guard let key = chatThreadKey(for: sessionId), isCloudFleetKey(key.machineKey),
           let accountKey = cloudAccountMachineKey(fleetKey: key.machineKey).flatMap({ nonEmptyTrimmed($0) }) else { return nil }
+    if let botId = botChatId(for: sessionId) {
+      return [
+        "kind": "remote",
+        "targetId": "cloud-saved:\(accountKey)",
+        "projectId": botTierRequestScopeProjectId(for: botId),
+        "rootPath": "",
+      ]
+    }
     let projectId: String
     let rootPath: String?
     switch key.scope {
@@ -1477,7 +1514,11 @@ extension SyncService {
 
   private func readCloudServer(force: Bool) async {
     guard let client = await cloudServerClient(),
-          let owner = AccountService.shared.currentPairingAuthorization else { return }
+          let owner = AccountService.shared.currentPairingAuthorization else {
+      // Signed out there is nothing to read; signed in, the list was not read.
+      if AccountService.shared.isSignedIn { cloudServerLastReadFailed = true }
+      return
+    }
     // Lanes deleted and chats changed after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
     let instancesReadStartedAt = Date()

@@ -4065,6 +4065,8 @@ export type CloudBotLaunchRequest = {
   channel?: CloudUpdateChannel;
   /** Who asked: the person (default), or a bot making a bot (`BOTS_MADE_BY_BOTS_PER_DAY`). */
   madeBy?: { kind: "person" } | { kind: "bot"; botId: string };
+  /** Pricing v3: the person's first message for this scout (`adProof.ts`). */
+  adProof?: { chatId: string; messageId: string };
 };
 
 /** What a `bot` launch made. */
@@ -4457,7 +4459,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
