@@ -212,12 +212,15 @@ export function createStorageEventGate(options: {
     if (line.length > maxSteps || bytes > maxBytes) giveUp("size");
   };
 
-  /** An open gate ends with its silence, also when nothing comes before the next one. */
-  const closeWhenAnswered = (): void => {
-    if (markedRoot() !== null) return;
+  const endOpen = (): void => {
     opened = false;
     stopListening?.();
     stopListening = null;
+  };
+
+  /** An open gate ends with its silence, also when nothing comes before the next one. */
+  const closeWhenAnswered = (): void => {
+    if (markedRoot() === null) endOpen();
   };
 
   const mustWait = (): boolean => {
@@ -257,10 +260,10 @@ export function createStorageEventGate(options: {
       stopListening ??= onUnansweringRootsChange(closeWhenAnswered);
       closeWhenAnswered();
     },
-    close() {
-      opened = false;
-    },
+    close: endOpen,
     clear() {
+      // A listener would keep a closed chat in memory until the drive answers.
+      endOpen();
       if (!pump) return 0;
       const dropped = takeLine();
       for (const step of dropped) {

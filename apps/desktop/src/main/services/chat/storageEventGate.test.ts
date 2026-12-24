@@ -6,7 +6,7 @@ import { isStorageNotAnsweringFailure, setUnansweringRoots, STORAGE_ANSWER_LIMIT
 const DRIVE = path.resolve("/drive/project");
 
 /** A chat's gate, what its steps did in order, and what the limit reported. */
-function gateWith(options: { maxSteps?: number; maxBytes?: number; turnRunning?: () => boolean } = {}) {
+function gateWith(options: { roots?: () => string[]; maxSteps?: number; maxBytes?: number; turnRunning?: () => boolean } = {}) {
   const ran: string[] = [];
   const limits: Array<{ lostEvents: number; reason: string }> = [];
   const gate = createStorageEventGate({
@@ -199,7 +199,8 @@ describe("the events of a running agent while its drive does not answer", () => 
   });
 
   it("drops the events, and lets a reader and a request go on, when the agent is gone", async () => {
-    const { gate, ran, limits, event } = gateWith();
+    const roots = vi.fn(() => [DRIVE]);
+    const { gate, ran, limits, event } = gateWith({ roots });
     setUnansweringRoots([DRIVE]);
     event("a");
     gate.run(() => ran.push("answer"));
@@ -210,5 +211,12 @@ describe("the events of a running agent while its drive does not answer", () => 
     setUnansweringRoots([]);
     await vi.advanceTimersByTimeAsync(STORAGE_ANSWER_LIMIT_MS);
     expect([ran, limits]).toEqual([["answer"], []]);
+    // Nothing keeps a closed chat in memory after a Stop in the silence.
+    setUnansweringRoots([DRIVE]);
+    gate.open();
+    gate.clear();
+    roots.mockClear();
+    setUnansweringRoots([DRIVE, path.resolve("/other")]);
+    expect(roots).not.toHaveBeenCalled();
   });
 });
