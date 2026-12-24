@@ -66,6 +66,12 @@ export type CtoQuietTurnState = {
   replyTarget: AgentChatReplyTo | null;
   /** Explicitly chosen by the scout via `replyTo` tool for its next reply; cleared once attached. */
   explicitReplyTo: AgentChatReplyTo | null;
+  /**
+   * The person wrote again since the model's last step began, as far as the
+   * events tell: no tool result has come after it. A reaction the model was
+   * already making can't be its answer to that message (`reactToCtoMessage`).
+   */
+  personWroteSinceStep: boolean;
   /** Mid-task person messages received during the running turn (used by `replyNow` to auto-link). */
   midTaskTargets: AgentChatReplyTo[];
   /** Mid-task target keys already answered via `replyNow` in this turn. */
@@ -92,6 +98,7 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     silentWakePending: false,
     replyTarget: null,
     explicitReplyTo: null,
+    personWroteSinceStep: false,
     midTaskTargets: [],
     answeredMidTaskKeys: new Set(),
     personWroteInTurn: false,
@@ -392,6 +399,10 @@ export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: s
  */
 export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent, provider: AgentChatProvider): boolean {
   noteCtoRunningWork(state, event);
+  // The model reads what waited together with a tool's result.
+  if ((event.type === "tool_result" && !event.parentItemId) || (event.type === "command" && event.status !== "running")) {
+    state.personWroteSinceStep = false;
+  }
   if (event.type === "done") {
     state.reactTarget = null;
     state.reviewPending = false;
@@ -401,6 +412,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // a person writing, or a failed steer) clears the staged flag.
     state.replyTarget = null;
     state.explicitReplyTo = null;
+    state.personWroteSinceStep = false;
     state.midTaskTargets = [];
     state.answeredMidTaskKeys.clear();
     state.personWroteInTurn = false;
@@ -417,6 +429,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if (event.type === "user_message") {
     const key = userMessageReactionKey(event);
     if (ctoTurnReadsPersonMessage(event, provider)) {
+      // The turn's first message is what the model reads first.
+      state.personWroteSinceStep = state.personWroteInTurn && key !== state.reactTarget;
       state.reactTarget = key;
       state.reviewPending = false;
       state.silentWake = false;

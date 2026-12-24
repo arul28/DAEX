@@ -2114,6 +2114,8 @@ export type AgentChatEvent =
        */
       toolKind?: AcpToolKind;
       mcp?: AgentChatMcpToolSource;
+      /** The assistant message this call is part of. Only Claude says; absent means unknown. */
+      messageId?: string;
       itemId: string;
       logicalItemId?: string;
       parentItemId?: string;
