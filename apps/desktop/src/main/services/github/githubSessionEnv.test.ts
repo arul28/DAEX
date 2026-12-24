@@ -162,6 +162,23 @@ describe.skipIf(process.platform === "win32")("DAEX Git tokens for a session", (
     expect(forgetToken).toHaveBeenCalledWith(slug, token("r"));
   });
 
+  it("asks Git for an origin the config file can't settle: this project's own, as Git rewrites it", async () => {
+    const run = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd });
+    run(projectRoot, "config", "extensions.worktreeConfig", "true");
+    const foreign = path.join(base, "foreign");
+    run(base, "init", "-q", foreign);
+    run(foreign, "remote", "add", "origin", `https://git.ade-app.dev/p/${foreignSlug}.git`);
+    vi.stubEnv("GIT_DIR", path.join(foreign, ".git"));
+    try {
+      expect((await git("fill", requestFor(slug))).stdout).toContain(`password=${token("w")}`);
+      expect((await git("fill", requestFor(foreignSlug))).stdout).not.toContain("daex_git_v1_");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    run(projectRoot, "config", "url.https://example.com/.insteadOf", "https://git.ade-app.dev/");
+    expect((await git("fill", requestFor(slug))).stdout).not.toContain("daex_git_v1_");
+  });
+
   it("gives no token while a guest drives a chat of the project, whatever the caller claims", async () => {
     const tokensFor = (chat: string | undefined) => createBrainGitTokens({ env: { ...shellEnv, ADE_CHAT_SESSION_ID: chat }, sockDir });
     const terminal = () => createBrainGitTokens({ env: {}, sockDir });

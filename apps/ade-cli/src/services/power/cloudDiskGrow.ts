@@ -582,7 +582,7 @@ export function createCloudDiskGrower(deps: {
     : null;
 
   const growingDetail = (toGb: number): string =>
-    `The disk filled up during setup. ${BRAND.NAME} is growing it to ${toGb} GB: the computer restarts for a moment, then setup runs again.`;
+    `The disk filled up during setup. ${BRAND.NAME} is growing it to ${toGb} GB: the computer restarts, usually for a few minutes, then setup runs again.`;
 
   const grower = {
     /**

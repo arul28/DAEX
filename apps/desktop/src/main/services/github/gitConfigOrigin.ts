@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
 import type { GitHubRemoteStatus, GitHubRepoRef } from "../../../shared/types/git";
-import { resolveGitExecutable, runGit } from "../git/git";
+import { resolveGitExecutable, runGit, type GitRunResult } from "../git/git";
 import { GIT_ENGLISH_MESSAGES_ENV, GIT_PROJECT_ENV } from "../git/gitReadEnv";
 import { GIT_REPO_CACHE_STABLE_TTL_MS } from "../git/gitRepoCache";
 import type { Logger } from "../logging/logger";
@@ -77,6 +77,26 @@ function configKey(root: string, git: string, checkIncludes = false): string | n
   }
 }
 
+/** Git's own `remote get-url origin`: English messages, and this folder's repository only. */
+export const GIT_ORIGIN_READ_ENV = { ...GIT_PROJECT_ENV, ...GIT_ENGLISH_MESSAGES_ENV };
+
+/**
+ * Whether a failed `git remote get-url origin` is Git's own "there is no
+ * origin": no such remote, or a folder with no repository. Its message says so,
+ * never the exit code alone: a launcher in front of Git can exit 2 too. Every
+ * other failure (a timeout, a broken config, a Git that cannot start) says
+ * nothing. Read with {@link GIT_ENGLISH_MESSAGES_ENV}.
+ */
+export function gitSaysNoOrigin(
+  result: Pick<GitRunResult, "stderr" | "timedOut">,
+  projectRoot: string,
+): boolean {
+  return !result.timedOut && (
+    /no such remote/i.test(result.stderr)
+    || (/not a git repository/i.test(result.stderr) && !fs.existsSync(path.join(projectRoot, ".git")))
+  );
+}
+
 // A file can name a valid GitHub URL that Git resets or rewrites. Only Git
 // supplies the target. A chat can ask for an already verified owner without
 // waiting for Git or starting a synchronous process.
@@ -88,7 +108,7 @@ export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logg
 
   const lookup = async (): Promise<Origin> => {
     const result = await runGit(["remote", "get-url", "origin"], {
-      cwd: projectRoot, timeoutMs, maxOutputBytes: 64 * 1024, env: { ...GIT_PROJECT_ENV, ...GIT_ENGLISH_MESSAGES_ENV },
+      cwd: projectRoot, timeoutMs, maxOutputBytes: 64 * 1024, env: GIT_ORIGIN_READ_ENV,
     });
     if (result && !result.timedOut && !result.stdoutTruncated && result.exitCode === 0) {
       const url = result.stdout.trim();
@@ -100,10 +120,7 @@ export function createGithubOriginReader(projectRoot: string, logger?: Pick<Logg
       warned = false;
       return { repo, hasOrigin: Boolean(url) };
     }
-    if (result && !result.timedOut && (
-      result.exitCode === 2 || /no such remote/i.test(result.stderr)
-      || (/not a git repository/i.test(result.stderr) && !fs.existsSync(path.join(projectRoot, ".git")))
-    )) {
+    if (result && gitSaysNoOrigin(result, projectRoot)) {
       warned = false;
       return { repo: null, hasOrigin: false };
     }

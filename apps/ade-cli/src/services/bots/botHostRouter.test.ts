@@ -130,7 +130,7 @@ describe("where a scout's calls go", () => {
     const { createMachineConnectionPool } = await import("../account/machineBridge");
     const pool = createMachineConnectionPool({
       poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
-      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      initializeParams: () => ({}), appVersion: "test",
       who: "agent", requestNoun: "call", logPrefix: "test",
     });
     // Exercise the real bridge wrapper, which carries the wire refusal as cause.
@@ -343,9 +343,10 @@ describe("asks kept for a resting cloud home", () => {
   // Data-loss path: an accepted ask stays on disk until the account's queue takes it.
   it("keeps an ask through a failed retry until the queue takes it, and refuses one it can't keep", async () => {
     let queueUp = false;
+    let refusedWith: Error | null = null;
     const sent: string[] = [];
     const sendChatMessage = vi.fn(async (_machineKey: string, _sessionId: string, message: { messageId: string }) => {
-      if (!queueUp) throw new Error("queue unavailable");
+      if (!queueUp) throw refusedWith ?? new Error("queue unavailable");
       sent.push(message.messageId);
     });
     const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat" } }];
@@ -362,8 +363,14 @@ describe("asks kept for a resting cloud home", () => {
     expect(kept()).toEqual([]);
     expect(sent).toHaveLength(1);
 
-    // Nowhere to keep it (the state folder can't be made): refused, so the asker sends it again.
+    // Nothing can wake its computer (it is signed out): the asker is told why, and nothing waits unseen.
     queueUp = false;
+    refusedWith = Object.assign(new Error("Signed out."), { code: "computer_unavailable" });
+    await expect(router.port.ask(cloudAsk("r3"))).resolves.toEqual({ accepted: false, code: "home_offline", message: "Signed out." });
+    expect(kept()).toEqual([]);
+
+    // Nowhere to keep it (the state folder can't be made): refused, so the asker sends it again.
+    refusedWith = null;
     const file = path.join(stateDir, "not-a-folder");
     fs.writeFileSync(file, "");
     const blocked = setup(rows, null, { cloudApi: { sendChatMessage }, stateDir: path.join(file, "state") });

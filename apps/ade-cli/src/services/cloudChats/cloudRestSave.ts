@@ -10,8 +10,9 @@
  * 3. A Git summary per lane (`PUT /cloud/git/:m/:lane`), sent only when it
  *    changed.
  * 3b. The `@` menu per project (`PUT /cloud/mentions/:m`,
- *    `cloudMentionSnapshot.ts`): the rows the menu lists and each lane's file
- *    names, so a chat's menu reads the same while the computer sleeps. Sent
+ *    `cloudMentionSnapshot.ts`): the rows the menu lists, the models it
+ *    offers and each lane's file names, so a chat's menu reads the same while
+ *    the computer sleeps. Sent
  *    only when it changed.
  * 0. A backup of each lane's work that is not on GitHub yet
  *    (`cloudLaneBackup.ts`), then a report of every lane's state, which a
@@ -45,7 +46,8 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzipSync, gzip as gzipCallback } from "node:zlib";
 import type {
   CloudGitChangedFile,
   CloudGitSummaryInput,
@@ -70,7 +72,7 @@ import {
   routineEventFilterFromTrigger,
   type RoutineEventFilter,
 } from "../../../../desktop/src/shared/routineEventFilter";
-import { buildCloudMentionSnapshot } from "../../../../desktop/src/shared/cloudMentionSnapshot";
+import { buildCloudMentionSnapshot, savedMentionModels, type CloudMentionSnapshotModels } from "../../../../desktop/src/shared/cloudMentionSnapshot";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/files";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -86,7 +88,7 @@ import { readRuntimePrWatchSnapshots } from "../runtime/runtimeWorkSummary";
 import {
   CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED,
   CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED,
-  gunzipFromBase64,
+  gunzipFromBase64Async,
   gzipToBase64,
 } from "../../../../desktop/src/main/services/chat/crossMachineForkTransport";
 import type { AgentChatCrossMachineForkTransport, AgentChatCrossMachineHandoffCapsule } from "../../../../desktop/src/shared/types/chat";
@@ -104,6 +106,8 @@ type Logger = {
 const UPLOAD_PARALLEL = 4;
 /** File names read per lane for the `@` menu's copy; the copy keeps what fits its size. */
 const MENTION_FILES_READ = 30_000;
+/** The wait for the models of that copy: a computer whose model list nobody opened yet builds it now. */
+const MENTION_MODELS_READ_MS = 15_000;
 /** A shell's tail is read at most this large before it is cut to its last lines. */
 const SHELL_TAIL_READ_BYTES = 4 * 1024 * 1024;
 /** Chat providers whose own history travels in a capsule (CONTRACTS §8). */
@@ -195,6 +199,8 @@ type RestSaveState = {
   git: Record<string, string>;
   /** Project key → hash of the `@` menu saved (its time left out). */
   mentions?: Record<string, string>;
+  /** Project key → the last model list its agents gave. It stands in for one that is late, also after a restart. */
+  mentionModels?: Record<string, CloudMentionSnapshotModels>;
   /** Chat or CLI id → the activity mark its capsule was made at. */
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
@@ -226,21 +232,24 @@ const emptyState = (machineKey: string | null): RestSaveState => ({
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const gzip = promisify<Buffer, Buffer>(gzipCallback);
+
 /** One history file, redacted (`redactProviderHistoryFile`) and packed again with its new size. */
-function redactHistoryFile<T extends { contentBase64Gzip: string; uncompressedBytes: number }>(file: T, maxBytes: number): T {
-  const text = gunzipFromBase64(file.contentBase64Gzip, maxBytes).toString("utf8");
-  return { ...file, ...gzipToBase64(redactProviderHistoryFile(text, (value) => redactSecrets(value))) };
+async function redactHistoryFile<T extends { contentBase64Gzip: string; uncompressedBytes: number }>(file: T, maxBytes: number): Promise<T> {
+  const text = (await gunzipFromBase64Async(file.contentBase64Gzip, maxBytes)).toString("utf8");
+  return { ...file, ...await gzipToBase64(await redactProviderHistoryFile(text, (value) => redactSecrets(value))) };
 }
 
 /** A fork transport with every file redacted; null when the main file no longer fits its cap. */
-function redactForkTransport(transport: AgentChatCrossMachineForkTransport): AgentChatCrossMachineForkTransport | null {
-  const mainFile = redactHistoryFile(transport.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED);
+async function redactForkTransport(transport: AgentChatCrossMachineForkTransport): Promise<AgentChatCrossMachineForkTransport | null> {
+  const mainFile = await redactHistoryFile(transport.mainFile, CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED);
   if (mainFile.uncompressedBytes > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) return null;
-  const sideFiles = transport.sideFiles?.map((file) => redactHistoryFile(file, CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED));
-  const sideBytes = (sideFiles ?? []).reduce((total, file) => total + file.uncompressedBytes, 0);
+  const sideFiles: NonNullable<AgentChatCrossMachineForkTransport["sideFiles"]> = [];
+  for (const file of transport.sideFiles ?? []) sideFiles.push(await redactHistoryFile(file, CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED));
+  const sideBytes = sideFiles.reduce((total, file) => total + file.uncompressedBytes, 0);
   const { sideFiles: _left, ...rest } = transport;
   // Side files past their cap are left out, the same as when the source packs them (the resume works without them).
-  return { ...rest, mainFile, ...(sideFiles?.length && sideBytes <= CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED ? { sideFiles } : {}) };
+  return { ...rest, mainFile, ...(sideFiles.length && sideBytes <= CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED ? { sideFiles } : {}) };
 }
 
 /**
@@ -251,15 +260,15 @@ function redactForkTransport(transport: AgentChatCrossMachineForkTransport): Age
  * own computers is not redacted: it goes from computer to computer and the
  * account server never keeps it. Null when a redacted file no longer fits.
  */
-function redactCapsuleHistory<T extends Omit<AgentChatCrossMachineHandoffCapsule, "transcriptEnvelopes">>(capsule: T): T | null {
+async function redactCapsuleHistory<T extends Omit<AgentChatCrossMachineHandoffCapsule, "transcriptEnvelopes">>(capsule: T): Promise<T | null> {
   let next = capsule;
   if (capsule.forkTransport) {
-    const forkTransport = redactForkTransport(capsule.forkTransport);
+    const forkTransport = await redactForkTransport(capsule.forkTransport);
     if (!forkTransport) return null;
     next = { ...next, forkTransport };
   }
   if (capsule.cli?.conversation) {
-    const conversation = redactForkTransport(capsule.cli.conversation);
+    const conversation = await redactForkTransport(capsule.cli.conversation);
     if (!conversation) return null;
     next = { ...next, cli: { ...capsule.cli, conversation } };
   }
@@ -924,6 +933,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           proofs: parsed.proofs ?? {},
           proofScans: parsed.proofScans ?? {},
           mentions: parsed.mentions ?? {},
+          mentionModels: parsed.mentionModels ?? {},
         };
       }
     } catch {
@@ -1177,7 +1187,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const read = await withinMs(chat.listMentionSnapshotRows(), timeLeft());
+          const [read, modelsNow] = await Promise.all([
+            withinMs(chat.listMentionSnapshotRows(), timeLeft()),
+            withinMs(chat.listMentionSnapshotModels().then((list) => (
+              // No agent was asked for its models since the start, so agents' own are missing: a whole list saved before says more.
+              list.mayLackSome && state.mentionModels?.[key]?.truncated === false ? null : savedMentionModels(list)
+            )).catch((error: unknown) => {
+              logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
+              return null;
+            }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
+          ]);
+          if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
+          // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
+          // The last list is older than this save, so it says so too, and takes no newer list's place.
+          const kept = state.mentionModels?.[key];
+          const models = modelsNow ?? (kept ? { ...kept, truncated: true } : null);
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;
@@ -1195,7 +1219,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, models });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;
@@ -1211,6 +1235,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // 4. Capsules, at every save: a chat's history only, when it changed since its last capsule.
     const capsuleTasks: Array<() => Promise<void>> = [];
+    // One history is unpacked and redacted at a time: four large ones at once would each hold
+    // their text in memory, and give the rest of the computer a quarter of the pauses.
+    let lastRedaction: Promise<unknown> = Promise.resolve();
+    const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+      const run = lastRedaction.then(work);
+      lastRedaction = run.catch(() => undefined);
+      return run;
+    };
     for (const runtime of runtimes) {
       const chat = runtime.agentChatService;
       if (!chat) continue;
@@ -1275,7 +1307,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // The restore reads the FULL saved transcript, so the capsule leaves out its own newest-3-MiB copy.
             // It keeps where that copy ends: a restore never resumes from a capsule older than the transcript.
             const { transcriptEnvelopes, ...raw } = capsule;
-            const kept = redactCapsuleHistory(raw);
+            // Asked again when its turn comes: work, or the end of the time, stops the histories still waiting.
+            const kept = await inTurn(async () => (
+              idle() && Date.now() < deadline ? await redactCapsuleHistory(raw) : undefined
+            ));
+            if (kept === undefined) {
+              report.skipped += 1;
+              return;
+            }
             if (!kept) {
               // Grew past its cap with the redaction: the restore replays the transcript.
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, redacted: true });
@@ -1284,7 +1323,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               return;
             }
             const transcriptEnd = isChat ? capsuleTranscriptEnd(transcriptEnvelopes) : null;
-            const bytes = gzipSync(Buffer.from(JSON.stringify({ v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}) }), "utf8"));
+            const bytes = await gzip(Buffer.from(JSON.stringify({ v: 1, capsule: kept, ...(transcriptEnd ? { transcriptEnd } : {}) }), "utf8"));
             const parts = splitCapsule(bytes);
             if (!parts) {
               logger.warn("cloud.rest_capsule_over_cap", { sessionId: row.id, bytes: bytes.byteLength });
@@ -1395,9 +1434,10 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       logger,
     });
 
-    // Git first (small), then capsules (what a continue needs), then the copies and subagents. The chats'
-    // proof is optional: it gets only the time left after all of them, so a conversion never starves a save.
-    const notStarted = await runLimited([...gitTasks, ...mentionTasks, ...capsuleTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
+    // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
+    // the copies and subagents. The chats' proof is optional: it gets only the time left after all of them, so a
+    // conversion never starves a save.
+    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
       + await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.

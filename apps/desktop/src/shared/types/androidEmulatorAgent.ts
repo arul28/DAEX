@@ -565,7 +565,8 @@ export type AndroidEmulatorAgentServiceApi = {
   recordStart(args: AndroidRecordStartArgs): Promise<AndroidRecording>;
   /** Files the video in the starting chat's proof drawer unless `discard` or `proof: false`. */
   recordStop(args: AndroidRecordStopArgs): Promise<AndroidRecording>;
-  recordList(args: AndroidLaneArgs): Promise<{ laneId: string; recordings: AndroidRecording[] }>;
+  /** `activeOnly`: the running one alone, from memory. The finished ones are files on disk. */
+  recordList(args: AndroidLaneArgs & { activeOnly?: boolean }): Promise<{ laneId: string; recordings: AndroidRecording[] }>;
   recordDelete(args: AndroidRecordDeleteArgs): Promise<{ laneId: string; id: string; deleted: boolean }>;
   deviceLease(args: AndroidLeaseArgs): Promise<AndroidLeaseAnswer>;
   deviceLeaseRelease(args: AndroidLeaseReleaseArgs): Promise<{ released: boolean; reason?: string | null; device: { avdName: string | null } | null }>;

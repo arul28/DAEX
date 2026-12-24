@@ -1027,9 +1027,10 @@ export type SyncRoleSnapshot = {
   /**
    * Why a viewer is a viewer. `saved_connection`: the user connected this
    * runtime to another host on purpose, which is intended and never goes
-   * stale. `cluster_record`: the project database still names another,
-   * recently seen device as host; once that device counts as gone, this
-   * runtime takes hosting back. Absent on a host and on older runtimes.
+   * stale. `cluster_record`: the project database names another, recently seen
+   * device as host, and this computer has a saved connection to it; once that
+   * device counts as gone, this runtime takes hosting back. Absent on a host
+   * and on older runtimes.
    */
   viewerReason?: "saved_connection" | "cluster_record";
   runtimeMode?: SyncRuntimeMode;
@@ -1377,7 +1378,9 @@ export type SyncMobileProjectSummary = {
   /**
    * Canonical coordinates parsed from the project's GitHub origin. Additive
    * for wire compatibility: older hosts omit both fields, while current hosts
-   * send both strings or both nulls.
+   * send both strings, or both nulls for a project that is not on GitHub. The
+   * background service leaves both out when it could not read the origin: the
+   * phone hides its PRs tab on null only.
    */
   repoOwner?: string | null;
   repoName?: string | null;

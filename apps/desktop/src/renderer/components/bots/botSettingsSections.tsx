@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useState } from "react";
 import { ArrowsLeftRight, Bell, ChatCircleText, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { CLOUD_COMPUTER_SIGNED_OUT_LABEL } from "../../../shared/cloudMac";
 import { isSameProject } from "../../../shared/botRegistry";
 import type { AgentChatSendArgs } from "../../../shared/types";
 import type { BotSummary } from "../../../shared/types/bots";
@@ -11,8 +12,9 @@ import { confirmDialog } from "../ui/dialog/confirm";
 import type { CtoSettingsExtraSection } from "../cto/CtoSettingsPage";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "./botActions";
-import { useBotHome, useLocalDeviceId, type BotHomeView } from "./botHome";
+import { useBotHome, useBotSignedOutComputer, useLocalDeviceId, type BotHomeView } from "./botHome";
 import { useBotProjectOptions } from "./botProjectOptions";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { createBotAgentChatApi } from "./botAgentChatApi";
 import { TextingSection } from "./BotTexting";
@@ -133,6 +135,7 @@ function ComputerSection({
 }) {
   const [moving, setMoving] = useState(false);
   const tint = botLookTintVar(bot.look);
+  const signedOutId = useBotSignedOutComputer(home);
   const statusLine = home.kind === "none"
     ? "Choose a computer so it can start working."
     : home.offline
@@ -160,10 +163,10 @@ function ComputerSection({
               {home.kind === "none" ? "No computer yet" : home.label}
             </span>
             <span className="ade-bot-pill">
-              {home.offline ? "Offline" : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
+              {signedOutId ? CLOUD_COMPUTER_SIGNED_OUT_LABEL : home.offline ? "Offline" : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
             </span>
           </div>
-          <p className="mt-0.5 text-[12px] text-[var(--kit-text-2)]">{statusLine}</p>
+          {signedOutId ? null : <p className="mt-0.5 text-[12px] text-[var(--kit-text-2)]">{statusLine}</p>}
         </div>
         <button
           type="button"
@@ -179,6 +182,7 @@ function ComputerSection({
           Move…
         </button>
       </div>
+      {signedOutId ? <CloudSignedOutBanner instanceId={signedOutId} phrase={`${bot.name}'s computer`} style={{ marginTop: 10 }} /> : null}
       <p className="mt-2.5 text-[11.5px] text-[var(--kit-text-3)]">
         Moving carries the full conversation, notes, instructions and routines over automatically.
       </p>

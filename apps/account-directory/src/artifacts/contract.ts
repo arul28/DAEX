@@ -24,3 +24,13 @@ export type HostedStatus = {
 export const CREATION_GRACE_MS = 10 * 60_000;
 export const GRACE_MS = 30 * 86_400_000;
 export const GIT_ORIGIN = /^git(?:-dev)?\.ade-app\.dev\/p\/([a-z0-9]{24})$/;
+/**
+ * The first commit of a project that has none: no files, and the same bytes
+ * wherever it is made. So it is the same commit on this server and on every
+ * computer, and it never matters who makes it first.
+ */
+export const FIRST_COMMIT = {
+  oid: "ba6291a54135aac78b1db52d1df014c8bfa2a433",
+  text: "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor DAEX <noreply@ade-app.dev> 1767225600 +0000\n"
+    + "committer DAEX <noreply@ade-app.dev> 1767225600 +0000\n\nInitial commit\n",
+} as const;

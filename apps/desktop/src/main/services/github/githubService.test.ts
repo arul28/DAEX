@@ -2922,7 +2922,7 @@ describe("githubService.publishCurrentProject", () => {
     { label: "the owner is a user", users: () => Promise.resolve(jsonResponse(200, { login: "bob", type: "User" })) },
     { label: "the owner lookup fails too", users: () => Promise.reject(new TypeError("fetch failed")) },
   ])("creates nothing and asks for a retry when the login can't be read and $label", async ({ users }) => {
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     mockFetch.mockImplementation((rawUrl: string) => {
       const url = new URL(rawUrl);
       if (url.pathname === "/user") return Promise.reject(new TypeError("fetch failed"));
@@ -2963,7 +2963,7 @@ describe("githubService.publishCurrentProject", () => {
         private: true,
       }));
     });
-    runGitMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "" }); // get-url origin
+    runGitMock.mockResolvedValueOnce({ exitCode: 2, stdout: "", stderr: "error: No such remote 'origin'" }); // get-url origin
     const service = makeService({
       ghAuthTokenProvider: () => ({ token: "gho_cli_token", ghCliPath: "/opt/homebrew/bin/gh", ghAuthError: null }),
     });
@@ -3338,7 +3338,7 @@ describe("githubService.getAppInstallationStatus", () => {
       credentialStore,
       getAccountAccessToken: async () => "clerk-account-token",
       getAccountUserId: () => "user_1",
-      getAccountDirectoryBaseUrl: () => null,
+      getAccountDirectoryBaseUrl: () => "https://directory.example",
     });
     const relayBearers = () => mockFetch.mock.calls
       .filter(([input]) => String(input).endsWith("/status"))
@@ -3358,6 +3358,7 @@ describe("githubService.getAppInstallationStatus", () => {
 
   it("keeps supporting legacy project-token relay installation checks", async () => {
     process.env.ADE_GITHUB_TOKEN = "ghp_user_token";
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: true,
       state: "configured",
@@ -3368,7 +3369,8 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
+        // Only the environment names the relay.
+        if (ref === "automations.githubRelay.apiBaseUrl") return "https://project.example/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;
@@ -3398,6 +3400,7 @@ describe("githubService.getAppInstallationStatus", () => {
   });
 
   it("asks the legacy relay for a live GitHub App status refresh when forced", async () => {
+    process.env.ADE_GITHUB_RELAY_API_BASE_URL = "https://relay.example.com/";
     mockFetch.mockResolvedValueOnce(jsonResponse(200, {
       installed: false,
       state: "not_installed",
@@ -3405,7 +3408,6 @@ describe("githubService.getAppInstallationStatus", () => {
     }));
     const service = makeService({
       githubRelaySecretReader: (ref) => {
-        if (ref === "automations.githubRelay.apiBaseUrl") return "https://relay.example.com/";
         if (ref === "automations.githubRelay.accessToken") return "relay-token";
         if (ref === "automations.githubRelay.remoteProjectId") return "project-1";
         return null;

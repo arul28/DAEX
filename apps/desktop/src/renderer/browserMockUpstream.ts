@@ -4,12 +4,15 @@
  * `?mockCloud=<scenario>&mockUpstream=<state>` turns it on:
  *  - `new`: nothing started.
  *  - `working`: three tasks in progress (one needs the person), and a year of finished ones.
+ *  - `year`: that year, with one task in review and nothing that needs the person.
  *  - `few`: the first week, with one task in review and four finished ones.
  *  - `one`: a single project, nothing started (what the first people see).
  *  - `taken`: every issue has somebody, and nothing is started.
  *  - `failed`: the page's read fails.
  *  - `waiting`: GitHub has not answered for any project yet. `empty`: no project has an open issue.
  *  - `is:<state>`: one task, in that state of the page (`UpstreamTaskState`), to look at each one.
+ * `&mockGithub=none|ended|connected|unconfirmed` is a person who keeps no other GitHub login. The sign-in ends after a few seconds.
+ * `unconfirmed` is connected, and GitHub does not answer a disconnect.
  * `&mockModels=failed` makes the DAEX Cloud model list fail too.
  */
 import type {
@@ -273,7 +276,7 @@ function home(state: string): CloudUpstreamHome {
     issues: state === "empty" || state === "waiting" ? [] : issues(now)
       .filter((issue) => !only || issue.repo === only)
       .map((issue) => (state === "taken" ? { ...issue, taken: { by: "upstream" } } : issue)),
-    tasks: state === "working" ? tasks(now) : state === "few" ? tasks(now).slice(2, 7) : ONLY ? tasks(now) : [],
+    tasks: state === "working" ? tasks(now) : state === "year" ? tasks(now).slice(2) : state === "few" ? tasks(now).slice(2, 7) : ONLY ? tasks(now) : [],
     waiting: state === "waiting" ? PROJECTS.map((project) => project.repo) : [],
   };
 }
@@ -339,6 +342,30 @@ function cloudModels(): CloudModelCatalog {
   };
 }
 
+/** The person's GitHub for their pull requests: `own` unless the address says else. */
+const mockUnconfirmed = mockParam("mockGithub") === "unconfirmed";
+let github = { state: mockUnconfirmed ? "connected" : mockParam("mockGithub") ?? "own", login: mockUnconfirmed || mockParam("mockGithub") === "connected" ? "mira-t" : null, githubId: null as number | null };
+let signInEndsAt = 0;
+
+function githubCall(call: string): unknown {
+  switch (call) {
+    case "upstreamGithub":
+      return github;
+    case "upstreamGithubConnect":
+      signInEndsAt = Date.now() + 6_000;
+      return { signInId: "gu_00000000000000000000000000000000", authorizeUrl: "https://github.com/login/oauth/authorize" };
+    case "upstreamGithubSignIn":
+      if (Date.now() < signInEndsAt) return { status: "pending", denied: false };
+      github = { state: "connected", login: "mira-t", githubId: null };
+      return { status: "done", denied: false };
+    case "upstreamGithubDisconnect":
+      github = { state: "none", login: null, githubId: null };
+      return { deletedAtGitHub: !mockUnconfirmed, revokeAtGitHubUrl: "https://github.com/settings/connections/applications/mock" };
+    default:
+      return null;
+  }
+}
+
 export function applyBrowserMockUpstream(ade: any): void {
   const state = SCENARIO;
   if (!state) return;
@@ -364,6 +391,13 @@ export function applyBrowserMockUpstream(ade: any): void {
         return found
           ? { ok: true, result: found }
           : { ok: false, code: "issue_closed", status: 409, message: "That issue is closed now. Pick another one." };
+      }
+      if (call.call.startsWith("upstreamGithub")) return { ok: true, result: githubCall(call.call) };
+      // `/no-file` in the name: the project has no rules file yet.
+      if (call.call === "upstreamJoin") {
+        await new Promise((done) => setTimeout(done, 700));
+        const repo = call.repo ?? "";
+        return { ok: true, result: repo.endsWith("/no-file") ? { state: "no_rules", repo, branch: "main" } : { state: "sent", repo } };
       }
       return typeof previous === "function" ? await previous(call) : { ok: false, code: "unavailable", status: 404, message: "Not in the preview." };
     },

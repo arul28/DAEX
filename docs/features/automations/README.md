@@ -44,7 +44,7 @@ Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.t
 ### GitHub relay and App
 
 - `apps/webhook-relay/`: the hosted Cloudflare Worker. Stores GitHub App deliveries in D1 (7 days, slimmed), serves repo-scoped `/status`, `/events` (`seq:<n>` cursors, ascending pages with `hasMore`) and `/subscribe` (WebSocket wake-ups, no payload), webhook heal/delivery routes, and custom hooks. See `apps/webhook-relay/README.md`.
-- `main/services/github/githubRelayConfig.ts`: relay base URL and auth mode.
+- `main/services/github/githubRelayConfig.ts`: relay base URL (from the environment, else DAEX's own) and auth mode.
 - `main/services/github/githubAppUserAuth*.ts`: the App user token (device flow, store, lease, `getValidTokenForRelay`, refresh ledger, failure classification). Use `isGitHubOAuthError`, not `instanceof`, since two hosts load it through different paths.
 - `apps/ade-cli/src/services/credentials/credentialChangeRelayRepair.ts`: ends the relay's auth-pending cooldown when the App credential changes on disk.
 - `renderer/components/github/GitHubAppInstallPanel.tsx`: install, authorize, disconnect per repo.
@@ -95,7 +95,7 @@ share the one-minute cache for topics without subscribers.
 - **Agent turns have no default clock.** `agentTurnLimits` passes `null` unless the step sets a limit.
 - **Active hours read the zone's clock** (`trigger.activeHours.timezone`). A computer fires cron on its own clock; `trigger.timezone` is read only by DAEX Cloud.
 - **Ingress runs are claimed when they start** (`run_claim`). Pass `claimStart` through `runRule` for a new ingress path.
-- **Every rule is yours.** `.ade/ade.yaml` is not read, so a clone cannot add a rule.
+- **Every rule is yours.** No rule is read from the project folder, so a clone cannot add one.
 
 ## Runtime ownership
 
@@ -123,7 +123,7 @@ account sync runs `migrateAutomationRulesToAccount` and
 - **The lease.** A home starts triggered runs only while it synced with the account in the last 10 minutes (`AUTOMATION_HOME_LEASE_MS`); otherwise the rule shows `homeOutOfTouch` and waits. Run now still works.
 - **Changing the home** (**Runs on**, `daex automations run-on <id> [--device … --name …]`): the new home waits `AUTOMATION_HOME_HANDOVER_MS` (12 minutes) before triggered runs, so the old home has seen the change or lost its lease. Run counts move with the rule.
 - **What stays on this computer** (`localReason`): chat-scoped rules, projects with no remote, rules over the relay's 16 KB per setting, and rules saved signed out or under another account.
-- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `.ade/automation-rules.state.json` until a sync confirms them.
+- **Moving existing rules** from `local.yaml` happens only after the store has synced this run; an id clash with a different rule is filed as `<id>-<device>`. Races are tracked in `automation-rules.state.json` beside it until a sync confirms them.
 - **Stale writers.** Only `saveAutomationRule` / `deleteAutomationRule` edit or delete an account rule; a generic `projectConfigService.save` may only add one, and a tombstoned rule does not come back.
 - **Signed out**, the state file's copy keeps rules showing and running; edits wait in `local.yaml` and move on sign-in under the same account only.
 - **Newer DAEX.** A rule this build cannot read back exactly is shown paused with `needsNewerAde`, never run, and refuses edits.

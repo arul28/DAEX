@@ -239,6 +239,18 @@ describe("createCloudRestSave @ menu", () => {
     const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-mentions-lane-"));
     let title = "upload-fix";
     let complete = true;
+    const model = (id: string, isAvailable: boolean) => ({ id, displayName: id, groupKey: "antigravity", description: "text no row shows", isAvailable });
+    const modelGroups = [{
+      key: "antigravity",
+      displayName: "Antigravity",
+      providers: [{
+        key: "google",
+        displayName: "Google",
+        badgeColor: "",
+        modelCount: 2,
+        subsections: [{ key: "all", label: "All", models: [model("antigravity/gemini-4-neon", true), model("antigravity/not-signed-in", false)] }],
+      }],
+    }];
     const runtime = {
       projectId: "project-1",
       projectRoot: root,
@@ -249,7 +261,10 @@ describe("createCloudRestSave @ menu", () => {
           { id: "lane-1", laneType: "worktree", worktreePath: worktree },
         ],
       },
-      agentChatService: { listMentionSnapshotRows: async () => ({ rows: [{ kind: "lane", id: "lane-1", title }], complete }) },
+      agentChatService: {
+        listMentionSnapshotRows: async () => ({ rows: [{ kind: "lane", id: "lane-1", title }], complete }),
+        listMentionSnapshotModels: async () => ({ groups: modelGroups, mayLackSome: false }),
+      },
       fileService: {
         listQuickOpenPaths: vi.fn(async () => [
           { path: "src", score: 99, isDirectory: true },
@@ -307,6 +322,17 @@ describe("createCloudRestSave @ menu", () => {
       snapshot: expect.objectContaining({
         rows: [{ kind: "lane", id: "lane-1", title: "upload-fix" }],
         files: { "lane-1": { files: ["src/app.ts"], directories: ["src"], truncated: false } },
+        // Only what the computer can run: a device that never saw it awake offers exactly these.
+        models: {
+          groups: [expect.objectContaining({
+            key: "antigravity",
+            providers: [expect.objectContaining({
+              modelCount: 1,
+              subsections: [expect.objectContaining({ models: [{ id: "antigravity/gemini-4-neon", displayName: "antigravity/gemini-4-neon", groupKey: "antigravity", isAvailable: true }] })],
+            })],
+          })],
+          truncated: false,
+        },
       }),
     }]);
     await save();

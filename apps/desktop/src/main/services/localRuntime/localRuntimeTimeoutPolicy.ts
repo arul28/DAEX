@@ -4,6 +4,7 @@ import { LEDGER_WORKER_TIMEOUT_MS } from "../usage/usageLedgerWorkerClient";
 import { WINDOWS_DESKTOP_TYPE_MAX_TIMEOUT_MS } from "../../../shared/types/macDesktop";
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 import { FILE_DELETE_TIMEOUT_MS } from "../../../shared/removeTreeTimeouts";
+import { BATCH_SOURCE_CHECK_TIMEOUT_MS } from "../../../shared/readTimeoutPolicy";
 import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS } from "../../../shared/cloudPhone";
 import { CLOUD_SELF_APPROVED_ACTIONS } from "../../../shared/adeCloud";
 import {
@@ -419,6 +420,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // up to 30s) and then dispatches its first message.
   ["chat.startSideChat", 120_000],
   ["chat.prepareCrossMachineHandoff", 120_000],
+  // Fetches, then reads every lane of every project, before a move deletes the computer.
+  ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // A new chat and its first message in one call: the two 30s budgets of the
   // create and the send it replaces. Past it the window asks the machine
   // whether the chat has the message (it may still be running there).

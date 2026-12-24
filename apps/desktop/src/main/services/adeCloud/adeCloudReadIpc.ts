@@ -62,13 +62,7 @@ export function registerAdeCloudReadIpc(args: {
       cachedClient = null;
       return null;
     }
-    let baseUrl = "";
-    try {
-      baseUrl = getSharedAccountDirectoryBaseUrl();
-    } catch {
-      cachedClient = null;
-      return null;
-    }
+    const baseUrl = getSharedAccountDirectoryBaseUrl();
     if (!baseUrl) {
       cachedClient = null;
       return null;

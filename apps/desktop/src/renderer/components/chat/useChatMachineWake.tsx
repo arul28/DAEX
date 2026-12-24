@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CLOUD_COMPUTER_UNAVAILABLE_SENTENCE } from "../../../../../account-directory/src/cloud/contract";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, isSavedChatsMachineId, savedChatComputerGone } from "../../state/cloudSavedChats";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
@@ -12,6 +13,7 @@ import { Banner } from "../ui/notice";
 import { ipcErrorMessage } from "../../lib/format";
 import { BRAND } from "../../../shared/brand";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { CloudSignedOutBanner } from "../cloudLane/CloudSignedOutBanner";
 
 export type ChatMachineWake = {
   /** The chat's machine is an ADE Cloud computer that is asleep, stopped, or coming up. */
@@ -26,6 +28,8 @@ export type ChatMachineWake = {
   cloud?: boolean;
   /** That computer's account key, when `cloud`; null when not known. */
   cloudMachineKey?: string | null;
+  /** The chat's cloud computer lost its DAEX sign-in and is out of reach: its id, for "Sign in again". */
+  signedOutInstanceId?: string | null;
   /** The chat's machine is a DAEX Cloud Mac: it stops and starts, never sleeps or wakes. */
   mac?: boolean;
   /** A wake from here is under way: the connect, then the wait to read online. */
@@ -196,8 +200,7 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       } catch (connectFailure) {
         console.warn("[cloud] waking the chat's machine failed", connectFailure);
         // A refusal carries the server's sentence (hours, a block, too many awake).
-        const updating = box?.update?.state === "updating" || box?.status === "updating";
-        fail(cloudWakeFailureSentence(connectFailure, box?.os === "mac", updating));
+        fail(cloudWakeFailureSentence(connectFailure, box?.os === "mac", cloudComputerRestartOf(box)));
         refresh();
         return false;
       }
@@ -227,12 +230,13 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   }, [wake]);
 
   const mac = box?.os === "mac";
+  const signedOutInstanceId = offline && !gone && box?.signedOut ? box.instanceId : null;
   const cloudMachineKey = !cloud || !targetId
     ? null
     : cloudConnectionMachineKey(targetId) ?? savedChatsMachineKey(targetId) ?? machineKey;
   const value = useMemo<ChatMachineWake>(
-    () => ({ resting, gone, cloud, cloudMachineKey, mac, waking, error, wake, wakeThen }),
-    [cloud, cloudMachineKey, error, gone, mac, resting, wake, wakeThen, waking],
+    () => ({ resting, gone, cloud, cloudMachineKey, signedOutInstanceId, mac, waking, error, wake, wakeThen }),
+    [cloud, cloudMachineKey, error, gone, mac, resting, signedOutInstanceId, wake, wakeThen, waking],
   );
   return <ChatMachineWakeContext.Provider value={value}>{children}</ChatMachineWakeContext.Provider>;
 }
@@ -241,14 +245,14 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
  * "Can't wake: <the server's sentence>" for a wake that failed, else a plain
  * try-again line. Never the computer's own name.
  */
-export function cloudWakeFailureSentence(error: unknown, mac = false, updating = false): string {
+export function cloudWakeFailureSentence(error: unknown, mac = false, restart: CloudComputerRestart | null = null): string {
   const reason = ipcErrorMessage(error).trim();
   // The server's whole sentence for a computer it can't wake now: shown as it is.
   if (reason.includes(CLOUD_COMPUTER_UNAVAILABLE_SENTENCE)) return CLOUD_COMPUTER_UNAVAILABLE_SENTENCE;
   // It was started and is still coming up: not a wake that failed.
   if (reason.includes(WOKEN_MACHINE_STILL_STARTING)) return `Your ${BRAND.CLOUD_NAME} ${mac ? "Mac" : "computer"} hasn't answered yet. ${WOKEN_MACHINE_STILL_STARTING}`;
-  if (updating && (!reason || /can't reach|offline|timed out|asleep/i.test(reason))) {
-    return `Your ${BRAND.CLOUD_NAME} ${mac ? "Mac" : "computer"} is still updating. Try again in a moment.`;
+  if (restart && (!reason || /can't reach|offline|timed out|asleep/i.test(reason))) {
+    return `Your ${BRAND.CLOUD_NAME} ${mac ? "Mac" : "computer"} is still ${restart === "update" ? "updating" : "restarting"}. Try again in a few minutes.`;
   }
   if (mac) return reason ? `Can't start the Mac: ${reason}` : `${BRAND.NAME} couldn't start your ${BRAND.CLOUD_NAME} Mac. Try again.`;
   return reason ? `Can't wake: ${reason}` : `${BRAND.NAME} couldn't wake your ${BRAND.CLOUD_NAME} computer. Try again.`;
@@ -261,7 +265,8 @@ export function useChatMachineWake(): ChatMachineWake {
 
 /**
  * The opened chat's line for a failed wake of its ADE Cloud computer (with
- * Try again). Asleep and waking states live in the top-right cloud indicator
+ * Try again), or for one that lost its DAEX sign-in (with Sign in again).
+ * Asleep and waking states live in the top-right cloud indicator
  * (`CloudLaneHeaderButton`), never as blocking banners over the chat
  * transcript, so cloud chats feel active at all times unless a wake actually
  * fails.
@@ -272,7 +277,10 @@ export function ChatMachineWakeBanner({ style }: {
   headerLaneId?: string | null;
 }) {
   const machine = useChatMachineWake();
-  if (machine.gone || !machine.resting || !machine.error) return null;
+  const signedOutId = machine.signedOutInstanceId ?? null;
+  if (signedOutId) return <CloudSignedOutBanner instanceId={signedOutId} phrase="this chat's computer" style={style} />;
+  // Also for a computer that does not rest: "Connect now" on one that restarts too long fails here too.
+  if (machine.gone || !machine.error) return null;
   return (
     <Banner
       layout="inline"

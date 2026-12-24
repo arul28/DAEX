@@ -32,6 +32,7 @@ import type { TrackSwitchCheckResult, UpdateTrackSwitchResult } from "../../../s
 import type { ChatGoal } from "../../../shared/chatGoals";
 import { normalizeUpdateTrack, type UpdateTrack } from "../../../shared/updateTrack";
 import { checkTrackSwitch } from "../updates/trackSwitchGuard";
+import { effectiveAppVersion, shellAppVersion } from "../updates/effectiveAppVersion";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import type { BuiltInBrowserEventPayload } from "../../../shared/types";
 import type { ProjectTabDragService } from "../projects/projectTabDragService";
@@ -4313,7 +4314,7 @@ export function registerIpc({
       ? await localRuntimeConnectionPool.getFreshStatus()
       : null;
     return {
-      appVersion: app.getVersion(),
+      appVersion: effectiveAppVersion(app.getVersion()),
       // main.ts's applyPackagedChannelDefaults() has already normalized this
       // env var (and pointed ADE_HOME at ~/.ade-<channel>) before any window
       // exists, so reading it here is the same value the preload sees in argv.
@@ -4528,7 +4529,7 @@ export function registerIpc({
         version,
         htmlUrl: buildGithubReleaseUrl(version, releaseRepository),
         publishedAt: null,
-        updateAvailable: compareUpdateVersions(version, app.getVersion()) > 0,
+        updateAvailable: compareUpdateVersions(version, effectiveAppVersion(app.getVersion())) > 0,
       };
     }
     let token: string | null = null;
@@ -4543,7 +4544,7 @@ export function registerIpc({
     const release = await fetchAdeLatestRelease({ token });
     if (!release) return null;
     const updateAvailable =
-      app.isPackaged && compareUpdateVersions(release.version, app.getVersion()) > 0;
+      app.isPackaged && compareUpdateVersions(release.version, effectiveAppVersion(app.getVersion())) > 0;
     return {
       version: release.version,
       htmlUrl: release.htmlUrl,
@@ -5233,7 +5234,7 @@ export function registerIpc({
     // Pass the shell's version so remote runtime binary selection/verification
     // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
     // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
-    appVersion: app.getVersion(),
+    appVersion: shellAppVersion(app.getVersion()),
     authorizeLocalRuntimeRoot: (session, requestedRootPath) => {
       const binding = session?.binding;
       // A tab bound to another machine may hold no origin (restored from older
@@ -5882,7 +5883,7 @@ export function registerIpc({
   // The hard reset. The plan and the work both run in the CLI engine; this
   // process only shows the plan, hands off, and gets out of the way.
   handle(IPC.machineResetPlan, async (): Promise<MachineResetPlan> => {
-    return await planMachineResetFromDesktop(app.getVersion());
+    return await planMachineResetFromDesktop(effectiveAppVersion(app.getVersion()));
   });
 
   // One confirmation at a time: a second call while the dialog is up would
@@ -5914,7 +5915,7 @@ export function registerIpc({
       machineResetConfirmPending = false;
     }
     if (confirmed.response !== 1) return { started: false, cancelled: true };
-    const result = startMachineResetFromDesktop({ rescue, rescueDir }, app.getVersion());
+    const result = startMachineResetFromDesktop({ rescue, rescueDir }, effectiveAppVersion(app.getVersion()));
     if (!result.started) return { started: false, error: result.error };
     // Long enough for this reply to reach the window. `exit`, not `quit`: a
     // quit can be held open by "chats are still running" prompts, and the
@@ -6105,11 +6106,11 @@ export function registerIpc({
       if (result.ok) {
         const publicIssueUrl = buildPublicIssueUrl({
           reference: result.reference,
-          appVersion: app.getVersion(),
+          appVersion: effectiveAppVersion(app.getVersion()),
           channel: resolveReleaseChannel({
             env: process.env,
             packaged: reportsAsPackagedRelease(app.isPackaged),
-            version: app.getVersion(),
+            version: effectiveAppVersion(app.getVersion()),
           }),
           osFamily: osFamilyOf(process.platform),
         });
@@ -6480,7 +6481,7 @@ export function registerIpc({
       {
         projectRoot: ctx.project.rootPath,
         logger: ctx.logger,
-        clientVersion: process.env.ADE_CLI_VERSION?.trim() || app.getVersion(),
+        clientVersion: process.env.ADE_CLI_VERSION?.trim() || effectiveAppVersion(app.getVersion()),
       },
       parseMuseSettingsRunArgs(args),
     );
@@ -10262,7 +10263,8 @@ export function registerIpc({
       await ensureAgentChatContext().agentChatService.resolveCrossMachineBatchMoveApproval(arg),
   );
 
-  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void> => {
+  // A send that joined a full queue was dropped: the answer says so (`assertSendTaken`).
+  handle(IPC.agentChatSend, async (_event, arg: AgentChatSendArgs): Promise<void | AgentChatSteerResult> => {
     const ctx = ensureAgentChatContext();
     // Host-only metadata is stripped at the boundary. `scheduledWake` and
     // `usageLimitResume: "manual"` exempt a message from the auto-resume cancel
@@ -10274,7 +10276,7 @@ export function registerIpc({
     const metadata = stripHostOnlyChatMetadata(
       arg?.metadata as Record<string, unknown> | null | undefined,
     );
-    await ctx.agentChatService.sendMessage(
+    return await ctx.agentChatService.sendMessage(
       { ...arg, ...(metadata ? { metadata } : { metadata: undefined }) } as AgentChatSendArgs,
       { awaitDispatch: true },
     );
@@ -11527,7 +11529,7 @@ export function registerIpc({
     },
   );
 
-  handle(IPC.iosSimulatorGetStatus, async () => ensureIosSimulator().getStatus());
+  handle(IPC.iosSimulatorGetStatus, async (_event, arg = {}) => ensureIosSimulator().getStatus(arg ?? {}));
 
   handle(IPC.iosSimulatorListDevices, async () => ensureIosSimulator().listDevices());
 
@@ -13501,7 +13503,6 @@ export function registerIpc({
   // service in main and only ever exposes the token-free surface to the
   // renderer — getToken is deliberately never wired here.
   const accountBridge = createAccountBridge({
-    getProjectRoot: () => getCtx().project.rootPath ?? null,
     reconcileAccountOwnership: (currentOwnerUserId, reconcileOptions) => {
       const signedOut = !currentOwnerUserId && reconcileOptions?.signedOut === true;
       try {
@@ -14156,9 +14157,9 @@ export function registerIpc({
       });
     },
     // Which box actions people take from ADE. One prefixed outcome per action
-    // and a six-hour dedupe each: at most 32 accepted events a day.
+    // and a six-hour dedupe each: at most 44 accepted events a day.
     recordMachineAction: (action) => {
-      const outcome = `box_${action}`;
+      const outcome = `box_${action.replace("-", "_")}`;
       productAnalyticsService?.capture({
         event: "ade_feature_used",
         surface: "desktop",
@@ -14727,6 +14728,7 @@ export function registerIpc({
   });
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
+    await accountBridge.waitUntilSignOutCanSave();
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
@@ -16164,7 +16166,7 @@ export function registerIpc({
     const accountCtx = await resolveAccountTrackContext();
     return await checkTrackSwitch({
       target: track,
-      runningVersion: app.getVersion(),
+      runningVersion: effectiveAppVersion(app.getVersion()),
       deps: accountCtx
         ? { trafficCopBaseUrl: accountCtx.baseUrl, trafficCopAuth: accountCtx.auth }
         : undefined,
@@ -16176,7 +16178,7 @@ export function registerIpc({
     const track = requireUpdateTrack(target);
     return await switchDesktopUpdateTrack({
       target: track,
-      runningVersion: app.getVersion(),
+      runningVersion: effectiveAppVersion(app.getVersion()),
       accountContext: await resolveAccountTrackContext(),
       autoUpdateService: getCtx().autoUpdateService ?? null,
       productAnalyticsService,

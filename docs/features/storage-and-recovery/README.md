@@ -322,9 +322,10 @@ heartbeats naming the running command):
 - A stall past `ADE_LOOP_WATCHDOG_MS` (30 s) that is not a sleep writes
   `event-loop-wedge.json`, asks for a Node report and `SIGKILL`s the brain.
 - **Only the brain's own freeze is killed.** `brainLoopFreezeCause` reads page
-  faults, CPU and any open sync file call: for `memory` or `drive` it waits up to
-  5 minutes (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so
-  the outside watchdog does not kill it.
+  faults, CPU and any open sync file call: for `memory` or `drive`, and for any
+  cause in the first 90 s after a wake, it waits up to 5 minutes
+  (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so the
+  outside watchdog does not kill it. The logged cause is always the measured one.
 - On macOS a 2 s `/usr/bin/sample` names the blocking call.
 - Recovered delays log `brain.suspend_gap` (a sleep) or
   `brain.event_loop_near_miss` (with the blocked file call); a near miss starts a
@@ -353,7 +354,14 @@ network drive behaves the same.
 - `projectRootAccessMonitor.ts` lists one folder per such drive every 5 s
   asynchronously; over 3 s marks the drive's folders (and the drive, unless it
   holds home or `ADE_HOME`) as not answering (`unansweringRoots.ts`). Sync calls
-  under a marked folder then fail fast with `storage_read_failed`.
+  under a marked folder then fail fast with `storage_read_failed`. A deadline
+  that fires late (a busy brain) first gives the same listing up to three 1 s
+  windows. The mark's `cause` (`drive`, or `computer` when the computer's own
+  disk was slow too) only picks a chat card's words.
+- `whenStorageAnswers` ends when the folder leaves the list, at a limit or on an
+  abort. It returns null, at no cost, while nothing is marked.
+- What a chat does meanwhile is in
+  [chat](../chat/README.md#a-project-drive-that-does-not-answer).
 - After a wedge in such a call, the next brain marks the whole drive first.
 - Connected devices are told (`hostHealth.storageWait`; see
   [remote runtime](../remote-runtime/README.md#which-part-failed-the-connection-doctor)).
@@ -422,7 +430,7 @@ Removing it costs one counted read per resource; a damaged file is recreated.
 
 ### Lane lifecycle rules
 
-Project → Disk space → Rules (`laneCleanup` in `local.yaml`,
+Project → Disk space → Rules (`laneCleanup` in this computer's `local.yaml`,
 `resolveLaneCleanupPolicy` in `shared/laneCleanup.ts`, all in days):
 `archiveIdleAfterDays` (off by default), `freeUpSpaceAfterDays` (14) with
 `freeUpSpaceMode` (Ask me / Automatically), `deleteArchivedAfterDays` (off;

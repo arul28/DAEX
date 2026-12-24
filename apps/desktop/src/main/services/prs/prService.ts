@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { supportsPullRequests } from "../../../shared/codeHost";
 import { codedError } from "../../../shared/codedError";
-import { readGitOriginUrlWithoutGit } from "../projects/recentProjectSummary";
+import { readLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import type {
   AgentChatSessionSummary,
   BranchPullRequest,
@@ -230,7 +230,7 @@ import {
   type GitHubPrIssueReference,
 } from "../../../shared/githubMagicWords";
 import { preservePrBodyManagedBlocks } from "../../../shared/prBodyBotSections";
-import { ensureAdeDeeplinkFooter } from "../../../shared/adeDeeplinkFooter";
+import { ensureAdeDeeplinkFooter, isUpstreamPrText } from "../../../shared/adeDeeplinkFooter";
 import { createShellPrBodyRepair, type ShellPrBodyRepairArgs, type ShellPrBodyRepairResult } from "./prShellBodyRepair";
 import { ensureAdePrTranscriptGistLinks, hasAdePrTranscriptGistLinks, type AdePrTranscriptGistLink } from "../../../shared/adePrTranscriptGists";
 import { normalizeEscapedMarkdownNewlines } from "../../../shared/prMarkdownText";
@@ -2045,8 +2045,11 @@ export function createPrService({
     lane: LaneSummary,
     closePrimaryOnMerge: boolean,
   ): string => {
+    const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
+    // An Upstream pull request goes to somebody else's project: only the words that close its issue.
+    if (isUpstreamPrText(body)) return ensureGitHubPrReferences(body, githubRefs, { preserveExisting: false });
     const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge);
-    const withGitHub = applyGitHubPrLinkage(withLinear, collectGitHubPrIssueReferencesForLaneSessions(lane.id));
+    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));
   };
 
@@ -9345,11 +9348,11 @@ export function createPrService({
     if (!recorded) throw new Error(`Lane not found: ${args.laneId}`);
 
     // Deterministic refusal BEFORE pushing the branch for non-GitHub projects.
-    // Read `.git/config` directly (zero subprocess spawn) when the worktree
-    // exists on disk so local-only, DAEX-hosted, and non-GitHub remotes fail
-    // fast before `adoptWorktreeBranch` or `git push`.
+    // Local-only, DAEX-hosted and non-GitHub remotes fail fast, before
+    // `adoptWorktreeBranch` or `git push`. Git itself answers when the config
+    // file alone can't (an include, a per-worktree config, an SSH alias).
     if (recorded.worktreePath && fs.existsSync(path.join(recorded.worktreePath, ".git"))) {
-      const originUrl = readGitOriginUrlWithoutGit(recorded.worktreePath) ?? "";
+      const originUrl = await readLocalProjectOrigin(recorded.worktreePath, logger);
       if (!supportsPullRequests(originUrl)) {
         const currentBranch = branchNameFromRef(recorded.branchRef) || recorded.name;
         throw markExpected(

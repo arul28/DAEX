@@ -15,6 +15,7 @@ import type {
   AgentChatHandoffResult,
   AgentChatStartSideChatResult,
   AgentChatEndSideChatResult,
+  AgentChatEventEnvelope,
   AgentChatInterruptResult,
   AgentChatLaunchCliResult,
   AgentChatMarkCrossMachineHandoffArgs,
@@ -65,6 +66,8 @@ import { requestFileBlob } from "./infra/fileBlob";
 import { noteChatHistorySettled, noteChatHistoryStarted } from "./infra/bootPriority";
 import { chatEventDedupKey } from "./infra/chatEventDedup";
 import { chatSessionFromRemoteSummary } from "./infra/chatSessionShape";
+import { whenReconnected } from "./infra/reconnect";
+import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 
@@ -75,6 +78,9 @@ import { BRAND } from "../../../shared/brand";
 // chronologically rather than appending them after the real tail. Older
 // history remains available through getChatEventHistoryPage on scrollback.
 const WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES = 128 * 1024;
+// The snapshot of a chat whose history is read right after: that read brings
+// the rows, so this only has to cover rows written while both are answered.
+const WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES = 16 * 1024;
 const WEB_CHAT_INITIAL_HISTORY_MAX_EVENTS = 512;
 const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 128 * 1024;
 // Every older page is one round trip over the relay, and the renderer walks a
@@ -84,12 +90,17 @@ const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 128 * 1024;
 const WEB_CHAT_HISTORY_PAGE_BYTES = 512 * 1024;
 const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 
+/** An opened chat: the first row of its small snapshot, and the last row that its history read brought. */
+type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
+
 export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"agentChat"> {
   const { client, commands, events, terminalRegistry } = infra;
   const chatSubscriptions = new Map<string, () => void>();
   // Insertion-ordered Set gives O(1) dedupe + O(1) FIFO eviction at 500 keys.
   const deliveredEventSet = new Set<string>();
   let visibleSessionId: string | null = null;
+  // Follows that asked for a small first snapshot, named by their unsubscribe function.
+  const smallFollows = new WeakMap<() => void, ChatOpening>();
 
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
@@ -105,7 +116,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
 
   function ensureChatSubscription(
     sessionId: string | null | undefined,
-    options: { visible?: boolean } = {},
+    options: { visible?: boolean; historyFollows?: boolean } = {},
   ): void {
     if (!sessionId) return;
     if (options.visible) visibleSessionId = sessionId;
@@ -117,6 +128,11 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       chatSubscriptions.set(sessionId, existingUnsubscribe);
       return;
     }
+    followChat(sessionId, options.historyFollows ? { firstMaxBytes: WEB_CHAT_OPENING_SNAPSHOT_MAX_BYTES } : {});
+  }
+
+  function followChat(sessionId: string, first: { firstMaxBytes?: number; fromStart?: boolean }): void {
+    chatSubscriptions.delete(sessionId);
     while (chatSubscriptions.size >= WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT) {
       const oldest = [...chatSubscriptions.entries()].find(([candidateId]) => (
         candidateId !== visibleSessionId
@@ -127,9 +143,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       chatSubscriptions.delete(oldest[0]);
       oldest[1]();
     }
+    const opening: ChatOpening | null = first.firstMaxBytes ? { snapshotStart: null, historyEnd: null } : null;
     const unsubscribe = client.subscribeChat(
       sessionId,
-      { maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES },
+      { maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES, ...first },
       {
         // A non-resumed reconnect snapshot is the only payload carrying events
         // missed while the host was unavailable or its replay ring overflowed.
@@ -137,10 +154,57 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         // renderer's history merge preserves chronological transcript order.
         snapshot: (snapshot) => {
           snapshot.events.forEach((payload) => emitChatEvent(payload));
+          if (!opening || opening.snapshotStart != null || snapshot.resumed || !snapshot.truncated) return;
+          const firstRow = snapshot.events.find((row) => typeof row.sequence === "number");
+          opening.snapshotStart = firstRow
+            ? firstRow.sequenceStart ?? firstRow.sequence!
+            : typeof snapshot.maxSequence === "number" ? snapshot.maxSequence + 1 : null;
+          fillOpeningGap(sessionId, opening);
         },
       }
     );
     chatSubscriptions.set(sessionId, unsubscribe);
+    if (opening) smallFollows.set(unsubscribe, opening);
+  }
+
+  /**
+   * The computer answers the follow and the history read at the same time. When
+   * the read ends first and many rows come before the follow starts, the small
+   * snapshot does not reach back to the read's last row: ask for the full one.
+   */
+  function fillOpeningGap(sessionId: string, opening: ChatOpening): void {
+    const { snapshotStart, historyEnd } = opening;
+    if (snapshotStart == null || historyEnd == null || snapshotStart <= historyEnd + 1) return;
+    const follow = chatSubscriptions.get(sessionId);
+    if (follow && smallFollows.get(follow) === opening) followChat(sessionId, { fromStart: true });
+  }
+
+  /**
+   * Follow a chat, then read its history. The follow goes out first, and its
+   * snapshot is small, because the read brings the same rows. A read that
+   * brings none asks for the full snapshot, also when an earlier read opened
+   * the chat: that one can have filled only a cache.
+   */
+  async function followAndRead<T>(sessionId: string, read: () => Promise<T>, historyOf: (result: T) => unknown): Promise<T> {
+    ensureChatSubscription(sessionId, { visible: true, historyFollows: true });
+    const follow = chatSubscriptions.get(sessionId);
+    let gotHistory = false;
+    try {
+      const result = await read();
+      const history = asRecord(historyOf(result));
+      gotHistory = Array.isArray(history.events) && history.unavailable !== true;
+      const opening = follow && smallFollows.get(follow);
+      if (gotHistory && opening) {
+        const lastRow = (history.events as AgentChatEventEnvelope[]).findLast((row) => typeof row.sequence === "number");
+        opening.historyEnd = lastRow?.sequence ?? null;
+        fillOpeningGap(sessionId, opening);
+      }
+      return result;
+    } finally {
+      if (!gotHistory && follow && smallFollows.has(follow) && chatSubscriptions.get(sessionId) === follow) {
+        followChat(sessionId, { fromStart: true });
+      }
+    }
   }
 
   function ensureFromResult(result: unknown): void {
@@ -503,8 +567,9 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       const stamped = record && typeof record.clientSendId !== "string"
         ? { ...record, clientSendId: crypto.randomUUID() }
         : args;
-      await call("chat.send", stamped, undefined, false);
+      const answer = await call<unknown>("chat.send", stamped, undefined, false);
       ensureChatSubscription(stringField(asRecord(args), "sessionId"));
+      assertSendTaken(answer);
     },
     // The Work input box on the web: same contract as the desktop's runtime
     // action. The box keeps its own queue, so a busy CLI answers `deferred`
@@ -797,9 +862,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     // No promise to reject: a subscription taking a foreign pin is asking for
     // another machine's event stream, and handing back this machine's stream
     // would be a silent mis-route, so the refusal is synchronous.
-    onEvent: (listener, pin) => {
+    onEvent: (listener, pin, options) => {
       guardPin("onEvent", pin);
-      return events.on("agentChatEvent", listener as never);
+      const removeEvents = events.on("agentChatEvent", listener as never);
+      if (!options?.onResync) return removeEvents;
+      // The snapshot a reconnect brings is bounded, so it can miss part of a long gap.
+      const removeReconnect = whenReconnected(client, options.onResync);
+      return () => {
+        removeReconnect();
+        removeEvents();
+      };
     },
     slashCommands: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("slashCommands", pin);
@@ -924,9 +996,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         throw new UnsupportedRemoteCommandError("chat.openBundle");
       }
       const record = asRecord(args);
-      ensureChatSubscription(stringField(record, "sessionId"), { visible: true });
       noteChatHistoryStarted();
-      return await commands.call<AgentChatOpenBundleResult | null>(
+      return await followAndRead(stringField(record, "sessionId"), () => commands.call<AgentChatOpenBundleResult | null>(
         "chat.openBundle",
         {
           ...record,
@@ -940,7 +1011,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           ),
         },
         { fallback: null, retainLastRead: false },
-      ).finally(noteChatHistorySettled);
+      ), (bundle) => bundle?.history).finally(noteChatHistorySettled);
     },
     getEventHistory: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistory", pin);
@@ -948,11 +1019,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       // AgentChatPane requests history when a session becomes visible. Metadata
       // reads such as list/getSummary are also used for background rows, so this
       // is the adapter's authoritative selected-session signal.
-      ensureChatSubscription(stringField(record, "sessionId"), { visible: true });
       // The heavy startup reads wait for this read, and go once its answer
       // has painted (bootPriority.ts).
       noteChatHistoryStarted();
-      return await callLargeRead(
+      return await followAndRead(stringField(record, "sessionId"), () => callLargeRead(
         "chat.getChatEventHistory",
         {
           ...record,
@@ -977,7 +1047,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
           sessionFound: false,
           unavailable: true,
         }
-      ).finally(noteChatHistorySettled);
+      ), (history) => history).finally(noteChatHistorySettled);
     },
     getEventHistoryPage: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getEventHistoryPage", pin);

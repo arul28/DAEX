@@ -1664,7 +1664,7 @@ func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvel
 /// the open card already waits and the chat says Needs you, so it is not drawn.
 func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
   switch event {
-  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _, _):
     return reason == "waiting_on_input" && supportedActions.isEmpty
   case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
     return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
@@ -1710,6 +1710,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     subagentSpawnDepth: entry.subagentSpawnDepth,
     subagentResourceLinks: entry.subagentResourceLinks ?? [],
     subagentResumed: entry.subagentResumed,
+    subagentStandby: entry.subagentStandby,
+    subagentChildMachineName: entry.subagentChildMachineName,
     subagentReadOnly: entry.subagentReadOnly,
     apiErrorStatus: entry.apiErrorStatus,
     isLegacySubagentCompletedFrame: entry.isLegacySubagentCompletedFrame,
@@ -2396,9 +2398,10 @@ func workPendingQuestionOption(from value: Any?) -> WorkPendingQuestionOption? {
     value: rawValue,
     description: optionalString(object["description"]),
     recommended: workBoolValue(object["recommended"]) ?? false,
-    preview: optionalString(object["preview"]),
+    // Untrimmed: a sketch's first line keeps its indent.
+    preview: optionalString(object["preview"]) == nil ? nil : stringValue(object["preview"]),
     previewFormat: optionalString(object["previewFormat"])
-  )
+  ).readingPickMark()
 }
 
 func workStringArrayValue(_ value: Any?) -> [String]? {
@@ -2449,7 +2452,8 @@ func workPendingQuestionEntry(
     defaultAssumption: defaultAssumption,
     impact: impact,
     multiSelect: multiSelect,
-    isSecret: isSecret
+    isSecret: isSecret,
+    placeholder: optionalString(object["placeholder"])
   )
 }
 

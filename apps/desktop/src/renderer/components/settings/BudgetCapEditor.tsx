@@ -42,7 +42,7 @@ import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
  * the same from any computer, the web and the phone, and every computer
  * checks it. Spend so far is the account server's count across computers.
  * A folder with no GitHub repository, or a desktop that is signed out, keeps
- * this computer's cap in `.ade/local.yaml` through the project's copy.
+ * this computer's cap in `local.yaml` through the project's copy.
  *
  * Still a Save button: a half-typed rule saved on keystroke would block real
  * work on every computer.
@@ -580,7 +580,7 @@ function ComputerSpendCap({ reason }: { reason: ComputerCapReason }) {
   return <ProjectCopyBlock page="stats"><CopySpendCap reason={reason} /></ProjectCopyBlock>;
 }
 
-/** The copy's cap (`.ade/local.yaml`), read and written on the copy's computer. */
+/** The copy's cap (`local.yaml`), read and written on the copy's computer. */
 function CopySpendCap({ reason }: { reason: ComputerCapReason }) {
   const scope = useSettingsMachineScope();
   const projectPin = useSettingsProjectPin();

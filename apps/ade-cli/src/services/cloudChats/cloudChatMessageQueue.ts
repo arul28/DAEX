@@ -42,6 +42,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
 import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
 type Logger = {
@@ -73,7 +74,7 @@ export type CloudChatQueueDeps = {
   chatModelId?: (projectId: string, sessionId: string) => Promise<string | null>;
   /** Resolves when the chat has no running turn (an event wait, never a poll); false at the wait's limit. */
   waitForChatIdle: (projectId: string, sessionId: string) => Promise<boolean>;
-  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
+  sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
   /**
    * Applies the model and the settings picked with a message to the chat
    * (its `updateSession`) before the message goes. Chats only: a CLI ignores
@@ -99,12 +100,7 @@ export type CloudChatQueueDeps = {
    */
   acceptRemoteWake?: (payload: unknown) => Promise<ExternalWakeDeliveryResult>;
   /** Holds the computer awake for one named step, up to `ttlMs`. */
-  holdFor?: <T>(
-    reason: string,
-    ttlMs: number,
-    run: () => Promise<T>,
-    options?: { noteUse?: boolean | ((result: T) => boolean) },
-  ) => Promise<T>;
+  holdFor?: HoldCloudWork;
   sleep?: (ms: number) => Promise<void>;
   /** The clock a queued wake's give-up time is read against. */
   now?: () => number;
@@ -197,7 +193,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
   }));
   const journalFile = path.join(deps.adeHome, "cloud", "chat-messages.json");
   /** Holds the computer awake for one step; with no keep-awake, just runs it. */
-  const holdFor = deps.holdFor ?? (<T>(_reason: string, _ttlMs: number, run: () => Promise<T>) => run());
+  const holdFor: HoldCloudWork = deps.holdFor ?? ((_reason, _ttlMs, run) => run());
   let running: Promise<CloudChatQueueDrainResult> | null = null;
   let again = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -429,6 +425,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           await deps.sendChatMessage(where.projectId, sessionId, {
             text: message.text,
             clientSendId: message.clientSendId || message.messageId,
+            // When the account took it: the chat then shows when the person sent it, not when the computer woke.
+            clientSubmittedAtMs: message.createdAt,
             ...(attachments.length ? { attachments } : {}),
             ...(compactFirst !== undefined ? { compactFirst } : {}),
           });

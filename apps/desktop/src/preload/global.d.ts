@@ -1121,6 +1121,7 @@ import type {
   IosSimulatorShutdownResult,
   IosSimulatorStartStreamArgs,
   IosSimulatorStatus,
+  IosSimulatorStatusArgs,
   IosSimulatorStreamStatus,
   IosSimulatorAppLifecycleArgs,
   IosSimulatorRelaunchArgs,
@@ -3520,6 +3521,8 @@ declare global {
             forcePinned?: boolean;
             mode?: "full" | "lifecycle";
             sessionIds?: readonly string[];
+            /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+            onResync?: () => void;
           },
         ) => () => void;
         slashCommands: (
@@ -3895,6 +3898,7 @@ declare global {
       iosSimulator: {
         getStatus: (
           pin?: OpenProjectBinding | null,
+          args?: Pick<IosSimulatorStatusArgs, "known">,
         ) => Promise<IosSimulatorStatus>;
         listDevices: (
           pin?: OpenProjectBinding | null,

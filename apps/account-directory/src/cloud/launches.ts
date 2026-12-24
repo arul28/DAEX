@@ -121,6 +121,7 @@ import { markKeepLaneStatement, unmarkKeepLaneStatement } from "./lanesWithoutCo
 import type { ServerGitCheck } from "./accountVault";
 // A cycle (chatMessages imports this file); only called at request time.
 import { carryLaunchMessagesToChat } from "./chatMessages";
+import { computersSigningIn, finishComputerSignIn, readComputerSignIn } from "./computerSignIn";
 import { liveBotComputer } from "./botComputers";
 import { liveRunnerComputerForChat, runnerRowTier, runnerTierRank } from "./runnerComputers";
 import { refuseUpstreamRetry } from "./upstream";
@@ -291,6 +292,8 @@ const notFound = () => fail("not_found", NOT_FOUND, 404);
 const JOIN_REFUSED = "This computer can't join with that code.";
 /** What a launch that never signed its computer in shows once its join window closed. */
 const JOIN_NEVER_FINISHED = "The new computer couldn't sign in.";
+/** A launch whose computer is a cloud Mac. */
+const isMacLaunch = (row: Pick<LaunchRow, "request_json">): boolean => row.request_json?.includes('"os":"mac"') === true;
 /** What a Mac launch shows when DAEX failed to start on its Mac at every try (`bootFailed` in macProvider.ts). */
 const MAC_BOOT_NEVER_FINISHED = "DAEX didn't start on this Mac. Retry to start the lane on a new Mac.";
 
@@ -584,7 +587,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     ...(row.kind === "runner" ? { runner: runnerLaunchFactsOf(row) } : {}),
     computerInUse,
     keptComputerId: row.state === "cancelled" && row.error === CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT ? row.instance_id : null,
-    ...(row.kind !== "machine" && row.kind !== "bot" && row.request_json?.includes('"os":"mac"') ? { os: "mac" as const } : {}),
+    ...(row.kind !== "machine" && row.kind !== "bot" && isMacLaunch(row) ? { os: "mac" as const } : {}),
     ...(snapshot ? { snapshot } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1056,16 +1059,47 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   }
   // The Mac exists only for an account the switch reaches: anyone else hears the plain size refusal.
   if (parsed.os === "mac" && !await macReaches(env, userId)) return badRequest("That size isn't one DAEX Cloud offers.");
+  const retry = body.retry === true;
   let restarted = false;
-  if (body.retry === true) {
-    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+  if (retry) {
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now, deps.waitUntil);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;
     restarted = answer === "restarted";
   }
-  return await startServerLaunch(env, userId, parsed, deps, { restarted, request });
+  // The launch as this Retry found it, or made it above: a later Retry's restart moves its time.
+  const taken = retry ? await ownLaunch(env, userId, parsed.launchId) : null;
+  const answer = await startServerLaunch(env, userId, parsed, deps, { retry, restarted, request }).catch(async (error: unknown) => {
+    // A provider's no (too many requests, say) is thrown, with the sentence that `providerCall` shows.
+    if (taken) await endRefusedRetry(env, taken, error instanceof CloudProviderError ? error.message : undefined, deps.now);
+    throw error;
+  });
+  if (taken && !answer.ok) {
+    const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+    await endRefusedRetry(env, taken, refusal?.error?.message, deps.now);
+  }
+  return answer;
 }
+
+/**
+ * A refused Retry leaves a failed launch, with this reason and the messages
+ * that wait in it. Of two Retries at once, a computer reserved for the launch
+ * wins: then nothing changes here, and the same when a later Retry took the
+ * launch since (`updated_at`). Once the launch ended here, no computer can be
+ * reserved for it (`reserveComputer`).
+ */
+async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string | undefined, now: number): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_launches set state = 'failed', error = ?, updated_at = ?
+    where launch_id = ? and updated_at = ? and state = 'making' and instance_id is null
+      and not exists (select 1 from cloud_computers c where c.user_id = cloud_launches.user_id and c.request_id = cloud_launches.launch_id
+        and c.deleted_at is null and c.mac_delete_after_save_at is null)
+  `).bind(reason ?? "DAEX Cloud couldn't start this again.", now, taken.launch_id, taken.updated_at).run();
+}
+
+/** One launch at a time works in a project's main folder. */
+const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
 
 /** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
 function agentStartedIn(row: LaunchRow): boolean {
@@ -1125,7 +1159,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
     claimed = await claim();
   } catch (error) {
     // A send started the other launch between the read above and this claim (`cloud_launches_continue`).
-    if (row.continue_chat_id && error instanceof Error && /UNIQUE/i.test(error.message)) return continuing();
+    // Or another launch holds the project's main folder since this one failed (`cloud_launch_primary`).
+    if (error instanceof Error && /UNIQUE/i.test(error.message)) return row.continue_chat_id ? continuing() : primaryBusy();
     throw error;
   }
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
@@ -1180,10 +1215,11 @@ export async function startServerLaunch(
   parsed: ParsedLaunchRequest,
   deps: LaunchRouteDeps,
   /**
+   * `retry`: a Retry, whose refusal never deletes a launch that was there before it, nor its messages.
    * `restarted`: this start follows a Retry that deleted the launch's failed computer (`restartFailedLaunch`).
    * `request`: a person's own start (the route), whose first message is its new computer's ad-price proof.
    */
-  options: { restarted?: boolean; request?: Request } = {},
+  options: { retry?: boolean; restarted?: boolean; request?: Request } = {},
 ): Promise<Response> {
   const { now } = deps;
   const launchId = parsed.launchId;
@@ -1260,7 +1296,6 @@ export async function startServerLaunch(
 
   // The unique index protects an exact origin. A primary launch that started
   // before publication or a rename still holds this project's checkout.
-  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
   if (parsed.checkoutMode === "primary") {
     const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
     if (addresses.length > 1 && await env.DB.prepare(`
@@ -1507,7 +1542,7 @@ export async function startServerLaunch(
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
         ]);
-      } else {
+      } else if (!options.retry || !existing) {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([
           refusedStartMessagesStatement(env, launchId, "all"),
@@ -2434,9 +2469,12 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
+  // A Mac that reports is signed in, and the person's from here: its screen and apps go past its brain, so nothing
+  // could say later that nobody used it. No sweep and no Retry deletes it, and a cancel asks first (`launchComputerInUse`).
+  const macUsedAt = isMacLaunch(row) ? now : null;
   const report = env.DB.prepare(`
     update cloud_launches set
-      state = coalesce(?, state), lane_id = coalesce(?, lane_id),
+      state = coalesce(?, state), lane_id = coalesce(?, lane_id), computer_used_at = coalesce(computer_used_at, ?),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
       error = case when ? then ? else error end,
@@ -2448,7 +2486,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
   `).bind(
-    state, primaryId, stages ? JSON.stringify(stages) : null,
+    state, primaryId, macUsedAt, stages ? JSON.stringify(stages) : null,
     sessionId !== undefined ? 1 : 0, sessionId ?? null,
     error !== undefined ? 1 : 0, error ?? null,
     state,
@@ -3100,7 +3138,11 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   }
   if (rest.length) return notFound();
   const row = await ownLaunch(env, userId, launchId);
-  if (!row) return notFound();
+  if (!row) {
+    // A computer that signed in again reads its sign-in here, as a new one reads its launch.
+    const signedIn = action === undefined && request.method === "GET" ? await finishComputerSignIn(env, userId, launchId, deps.now) : null;
+    return signedIn ? json(signedIn) : notFound();
+  }
   if (action === undefined) {
     if (request.method === "GET") {
       let current = row;
@@ -3235,6 +3277,24 @@ async function signInApproved(env: CloudEnv, userCode: string | null): Promise<b
 }
 
 /**
+ * The row a join's code is kept on: a launch's, or an existing computer's
+ * that signs in again (`computerSignIn.ts`). Both tables have the same names
+ * for the join's columns (migration 0146), so one join serves both.
+ */
+type JoinHome = {
+  table: "cloud_launches" | "cloud_computer_sign_ins";
+  idColumn: "launch_id" | "sign_in_id";
+  row: Pick<LaunchRow, "user_id" | "state" | "instance_id" | "join_hash" | "join_expires_at" | "join_used_at" | "join_rejoins" | "join_user_code" | "created_at">;
+};
+
+async function readJoinHome(env: CloudEnv, id: string): Promise<JoinHome | null> {
+  const launch = await readLaunch(env, id);
+  if (launch) return { table: "cloud_launches", idColumn: "launch_id", row: launch };
+  const signIn = await readComputerSignIn(env, id);
+  return signIn && { table: "cloud_computer_sign_ins", idColumn: "sign_in_id", row: signIn };
+}
+
+/**
  * `POST /cloud/launches/:launch/join`. The code is checked before anything
  * else is read for the caller: its hash, then its time. The code is the only
  * proof; the header and the provider's metadata only name the computer, and
@@ -3247,7 +3307,9 @@ async function signInApproved(env: CloudEnv, userCode: string | null): Promise<b
  * `joining` or `needs_approval` and the sign-in it named was not approved (a
  * brain that restarted mid-sign-in, a lost answer), at most `MAX_REJOINS`
  * times: that join names a fresh device sign-in, and an approval page shown
- * for the old one is withdrawn.
+ * for the old one is withdrawn. A computer that signs in again joins here too
+ * (`JoinHome`); no launch made it, so its own live row names it and not the
+ * provider's metadata.
  */
 export async function handleLaunchJoin(request: Request, env: CloudEnv, path: string, deps: { provider: CloudProvider | null; now: number }): Promise<Response> {
   const route = launchRouteOf(path);
@@ -3257,8 +3319,9 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const nonce = typeof body.nonce === "string" && body.nonce.length >= 20 && body.nonce.length <= 200 ? body.nonce : null;
   if (!nonce) return fail("join_refused", JOIN_REFUSED, 403);
-  const row = await readLaunch(env, launchId);
-  if (!row?.join_hash || !sameDigest(await sha256Hex(nonce), row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  const home = await readJoinHome(env, launchId);
+  if (!home?.row.join_hash || !sameDigest(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  const { table, idColumn, row } = home;
   const { now } = deps;
   // The create's answer was lost and no adoption (the minute tick, or a retried start) linked the computer yet: its code is right, its window not open.
   if (row.state === "making" && !row.instance_id) return joinNotReady();
@@ -3284,7 +3347,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
     }
     const userCode = freshCode ?? row.join_user_code;
     await env.DB.prepare(`
-      update cloud_launches set state = 'needs_approval', join_user_code = ?, approval_url = ?, updated_at = ? where launch_id = ? and state in ('joining', 'needs_approval')
+      update ${table} set state = 'needs_approval', join_user_code = ?, approval_url = ?, updated_at = ? where ${idColumn} = ? and state in ('joining', 'needs_approval')
     `).bind(userCode, approvalPageOf(env, request, userCode), now, launchId).run();
     logCloud("cloud.launch_needs_approval", { launchId });
     return json({ ok: true, state: "needs_approval", joinExpiresAt });
@@ -3300,7 +3363,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   const userCode = typeof body.userCode === "string" ? normalizeUserCode(body.userCode) : null;
   if (!userCode) return badRequest("The join needs the computer's sign-in code.");
   if (!deps.provider) return fail("unavailable", "DAEX Cloud can't check this computer right now. Try again soon.", 503);
-  const isLaunchs = await instanceIsLaunchs(deps.provider, instanceId, launchId);
+  const isLaunchs = table === "cloud_launches" ? await instanceIsLaunchs(deps.provider, instanceId, launchId) : true;
   if (isLaunchs === "unreadable") return fail("unavailable", "DAEX Cloud can't check this computer right now. Try again soon.", 503);
   if (!isLaunchs) {
     reportCloudFailure("cloud.launch_join_metadata_mismatch", { launchId });
@@ -3312,13 +3375,13 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   // above wins). A rejoin counts against `MAX_REJOINS`.
   const rejoinCount = rejoin ? 1 : 0;
   const claimed = await env.DB.prepare(`
-    update cloud_launches set join_used_at = ?, join_user_code = ?, approval_url = null, join_rejoins = join_rejoins + ?,
+    update ${table} set join_used_at = ?, join_user_code = ?, approval_url = null, join_rejoins = join_rejoins + ?,
       state = case when state = 'needs_approval' then 'joining' else state end, updated_at = ?
-    where launch_id = ? and coalesce(join_used_at, 0) = ? and join_rejoins = ? and join_hash = ? and join_expires_at > ? and instance_id = ?
+    where ${idColumn} = ? and coalesce(join_used_at, 0) = ? and join_rejoins = ? and join_hash = ? and join_expires_at > ? and instance_id = ?
       and state in ('joining', 'needs_approval')
   `).bind(now, userCode, rejoinCount, now, launchId, row.join_used_at ?? 0, row.join_rejoins, row.join_hash, now, instanceId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) {
-    const latest = await readLaunch(env, launchId);
+    const latest = (await readJoinHome(env, launchId))?.row;
     return latest && latest.state !== "joining" && latest.state !== "needs_approval"
       ? fail("launch_closed", "This launch isn't running.", 409)
       : joinUsed();
@@ -3327,7 +3390,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   if (!link.ok) {
     // Back to what the claim found: an unspent code stays unspent, and a rejoin that minted nothing isn't counted.
     logCloud("cloud.launch_join_mint_failed", { launchId, error: link.error, rejoin });
-    await env.DB.prepare("update cloud_launches set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where launch_id = ? and join_used_at = ?")
+    await env.DB.prepare(`update ${table} set join_used_at = ?, join_user_code = ?, join_rejoins = join_rejoins - ? where ${idColumn} = ? and join_used_at = ?`)
       .bind(row.join_used_at, row.join_user_code, rejoinCount, launchId, now).run();
     return fail(link.error, MINT_FAILED[link.error] ?? MINT_UNAVAILABLE, link.status);
   }
@@ -3354,7 +3417,7 @@ const JUST_JOINED_MS = 5 * 60_000;
 
 /**
  * The computers the no-check-in sleep leaves awake: a launch still joining inside its window, or one that joined
- * and moved on in the last `JUST_JOINED_MS` (not failed or cancelled).
+ * and moved on in the last `JUST_JOINED_MS` (not failed or cancelled). A computer that signs in again likewise.
  */
 export async function computersJoiningLaunches(env: CloudEnv, now: number): Promise<Set<string>> {
   const rows = (await env.DB.prepare(`
@@ -3363,7 +3426,7 @@ export async function computersJoiningLaunches(env: CloudEnv, now: number): Prom
       or (join_used_at is not null and state not in ('joining', 'needs_approval', 'failed', 'cancelled') and updated_at > ?)
     )
   `).bind(now, now - JUST_JOINED_MS).all<{ instance_id: string }>()).results ?? [];
-  return new Set(rows.map((row) => row.instance_id));
+  return new Set([...rows.map((row) => row.instance_id), ...await computersSigningIn(env, now)]);
 }
 
 

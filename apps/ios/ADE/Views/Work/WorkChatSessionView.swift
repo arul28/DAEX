@@ -3208,18 +3208,10 @@ struct WorkChatSessionView: View, Equatable {
             )
           }
         } else {
-          let content = timelineRenderEntryView(
+          timelineRenderEntryView(
             for: entry,
             streamingAssistantMessageId: streamingAssistantMessageId
           )
-          if case .entry(let item) = entry.payload, case .eventCard(let card) = item.payload, card.kind == "error" {
-            content
-              .frame(maxWidth: workChatBodyWidth)
-              .overlay(ADEKitRim(shape: RoundedRectangle(cornerRadius: ADEKit.radius), tint: ADEColor.warning))
-              .frame(maxWidth: .infinity, alignment: .leading)
-          } else {
-            content
-          }
         }
       }
     case .cloudHeld(let messageId):

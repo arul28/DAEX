@@ -978,6 +978,27 @@ describe("createAgentChatService", () => {
         && event.event.message.includes("cancelled"))).toBe(false);
     });
 
+    it("starts no turn for a redirect when a Stop comes while the old turn is still ending", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service, session } = await startBusyCursorSession(events);
+      const endOldTurn = mockState.onCursorCancel;
+      let stop: Promise<unknown> | null = null;
+      // The redirect's own cancel is out, and its old turn has not ended: the person presses Stop here.
+      mockState.onCursorCancel = () => {
+        mockState.onCursorCancel = endOldTurn;
+        stop = service.interrupt({ sessionId: session.id });
+      };
+
+      await expect(service.steer({
+        sessionId: session.id,
+        text: "Actually, do the migration first.",
+        dispatchMode: "interrupt",
+      })).rejects.toThrow(/stopped before it got this message/);
+      await stop;
+
+      expect(mockState.cursorSdkSendCalls).toHaveLength(1);
+    });
+
     it("routes messageSession kind interrupt-replace on Cursor through interrupt-and-continue", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service, session } = await startBusyCursorSession(events);

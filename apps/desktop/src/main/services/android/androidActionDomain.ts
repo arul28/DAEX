@@ -287,7 +287,9 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
     });
   };
   return {
-    getStatus: (args?: unknown) => service.getStatus(optionalLaneId(args)),
+    getStatus: (args?: unknown) => (readBoolean(args, "known") === true
+      ? service.getStatus({ ...optionalLaneId(args), known: true })
+      : service.getStatus(optionalLaneId(args))),
     listDevices: (args?: unknown) => service.listDevices({
       ...optionalLaneId(args),
       // P1 look: the picker's Storage section asks for sizes.

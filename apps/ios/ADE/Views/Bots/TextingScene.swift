@@ -14,15 +14,22 @@ enum TextingColor {
 struct TextingSky: View {
   /// `TextingSkyStrip` is its lower part alone, for a low scene.
   var image = "TextingSky"
+  /// The same sky in one color: an agent's own.
+  var tint: Color?
 
   var body: some View {
-    Color(red: 0x17 / 255, green: 0x12 / 255, blue: 0x3F / 255)
+    (tint ?? Color(red: 0x17 / 255, green: 0x12 / 255, blue: 0x3F / 255))
       .overlay {
         Image(image)
           .resizable()
           .scaledToFill()
           .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .bottom)
+          .blendMode(tint == nil ? .normal : .luminosity)
       }
+      .overlay {
+        if let tint { LinearGradient(colors: [tint.opacity(0.62), tint.opacity(0.26)], startPoint: .top, endPoint: .bottom) }
+      }
+      .compositingGroup()
       .clipped()
       .allowsHitTesting(false)
       .accessibilityHidden(true)

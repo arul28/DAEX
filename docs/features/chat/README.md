@@ -50,8 +50,9 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `main/services/chat/chatScheduledWorkScheduler.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
+| `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
+| `main/services/chat/chatStorageWait.ts`, `chatTurnEndTrace.ts` | [A project drive that does not answer](#a-project-drive-that-does-not-answer): messages that wait, work owed to the drive, the card; what the transcript already says about a failed dispatch's turn. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
 | `shared/types/teamBoard.ts`, `main/services/chat/teamBoard/`, `main/services/chat/acpHost/acpDialects/antigravitySwarmBoard.ts`, `renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board (`chat.getTeamBoard`): an Antigravity `/swarm` or a Claude agent team, read-only, over the transcript and on iPhone ([Antigravity provider](antigravity-provider.md#swarm-team-board)). |
@@ -741,6 +742,23 @@ does not run to the owner or the machine brain. A refused wake (signed out,
 blocked) completes as `Not delivered: <reason>`; disk pressure and ownership
 refusals release the claim.
 
+### A project copied to another computer
+
+A copied project folder brings its timers along. A timer runs on a computer only
+when it was set or resumed there: `timersStartedHere.ts` keeps one empty note
+for each in `<DAEX home>/project-data/<key>/timers/`. Without a note, the row
+shows Paused ("Made on another computer") and waits for Resume, for the chat or
+for that row. A message from the person does not start it, and an agent's Run now
+is refused. The agent is told once, ahead of its next turn.
+
+- The wait is in memory only (`waitingIds`). The stored row does not change, so
+  the first computer goes on as before.
+- A project that this computer had before there were notes gets a note for every
+  timer at the first start. `agent_chat.timers_loaded` logs how many wait.
+- A chat that moves makes its timers again on the other side, so they run there.
+  One that waits moves as paused.
+- A timer that an older DAEX sets after the update also waits at the next start.
+
 ### Unattended cap
 
 Runs in a row with nobody answering pause a chat's schedule
@@ -838,6 +856,44 @@ Antigravity names in its turn outcome, `antigravityTurnOutcome.ts`),
 - User activity cancels only this row (sweep at both dispatch commit points),
   never a user's cron. After two arms against distinct resets: `Paused after 2
   tries`.
+
+### A project drive that does not answer
+
+The brain marks a drive that stops answering, and every sync call under it then
+fails at once (see
+[storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt)).
+
+- **A message waits** up to `HELD_SEND_LIMIT_MS` (110 s, under every client's own
+  limit) before anything of it is written. Messages of a chat keep their order,
+  a retry with the same `clientSendId` joins the first copy, and the chat reads
+  Working (`turnAcceptedAt`). A Stop, an archive or a shutdown gives the message
+  back to its client. At the limit the message stays in the chat with one failed
+  turn; Retry sends it. The limit also ends the wait behind a slow message
+  before it, and a message sent later still waits for that one.
+- **The server waits too** where it reads the drive before the chat does: for an
+  agent's message (`adeRpcServer.ts`) and for the CLI's project lookup
+  (`projects.add` with `requireRegistered`).
+- **Queued messages stay queued**, and scheduled wakes and waits go back to
+  their scheduler until the drive answers. No idle agent is stopped meanwhile.
+- **Stop works at once**, and reads nothing from the drive first. A loaded chat
+  stops its turn; a tracked CLI gets its cancel key, and its queued texts are
+  cleared before anything is typed when the drive answers. The Stop's mode also
+  decides about waiting messages: a clearing Stop gives all of them back (its
+  child chats too), a keeping Stop gives back only the first one, and only when
+  no turn runs. A Stop for a turn that is over takes none. A message sent after
+  the Stop is not touched.
+- **A turn's `done` goes to clients at once.** Its side effects (the parent's
+  report, the row's verdict, the fallback chain) and the chat's saved state are
+  owed, and run once, in order, when the drive answers. A restart before that
+  drops them, and normal recovery closes the turn.
+  A Stop that comes before the owed work runs also counts: the chat does not
+  move to a fallback model, and the parent's report stays quiet.
+- **One failed turn, one `done`.** `chatTurnEndTrace` ties an error to the turn
+  its dispatch opened, so an error thrown while a turn's end was written
+  finishes that end and never adds a second failed turn.
+- **The automatic save** says nothing to the person when the drive failed it;
+  it runs once more when the drive answers.
+- A turn that is running when the drive stops can still fail, with one card.
 
 ### Fallback chain per chat
 
@@ -1137,6 +1193,15 @@ decides for every restart kind.
   when it was not idle (`cliRestartMessage`): a continue when its turn or its
   background agents ran, a "what happened" note when it waited on the person
   or only its output looked like a turn. An idle CLI reopens silently.
+- The rows of the work a restart stopped close in the same step as the notice
+  that says so. When only an agent's process ends (idle cleanup, a crash, a
+  model switch), `createChatProcessRows` closes the rows that process had open,
+  for every provider (`chatProcessRows.ts`); a chat at rest then says what it
+  lost and tells the agent with its next turn. Nothing here closes a helper
+  chat on another machine (its own machine reports its end) or the helpers of a
+  Cursor Cloud or Devin Cloud chat (the provider says when they end). When
+  DAEX was away for that, a Cursor Cloud helper is closed as ended with its run
+  and no outcome is claimed: Cursor's record of a run names no helper.
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.
@@ -1311,7 +1376,8 @@ modes per provider are in
   same session. Pi's abort drops Pi's own staged steers, as Stop does. Droid
   also has **Send during turn**: the worker's `steer` calls droid-sdk 0.11
   `addUserMessage({ queuePlacement: "end_of_turn" })`, which Droid's daemon
-  folds into the running loop; a refusal stages the message instead. Droid's
+  folds into the running loop; a refusal stages the message instead, and so
+  does a message with files or attached chips (that call takes words only). Droid's
   `/compact` (`compact()`) and file rewind (`getRewindInfo` / `rewind`, keyed by
   the turn prompt's Droid id in `rewindPointIds`) both move the chat to the new
   session Droid returns (`adoptDroidReplacementSession`), and Stop's background
@@ -1422,7 +1488,7 @@ panes flush. A flush never overwrites a newer stored snapshot.
   import command. On Windows only Firefox and Helium import (Chrome App-Bound
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
-  `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
+  `local.yaml`); Mod+Click always external, Shift+Click always in DAEX
   (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
   sends a plain click on a pull request to the PR view and on an issue to the
   issue viewer; use it for every web link in a transcript. A terminal's links
@@ -2079,9 +2145,18 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   provider. One card draws all of it; see
   [agent-cards.md](agent-cards.md#turn-health).
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
-  2 min to first event, 5 min mid-turn (Cursor first event 90 s). Explainable
-  silences (pending approval, open tool) are watched again; anything else posts
-  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**. It
+  2 min to first event, 6 min mid-turn (Cursor first event 90 s, Antigravity
+  6 min). Agents drop a silent model stream after 5 min and retry by themselves
+  within seconds, so 6 min lets that retry answer before a card goes up.
+  Explainable silences (pending approval, open tool, a helper at work: a
+  subagent of any turn, a chat this one started, or one only Antigravity's own
+  log shows) are watched again; anything else posts
+  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**.
+  A helper that parks does not clear the card; one that ends does, and the
+  card then says that background work ended.
+  With a record of the provider's own retry (`turn_health.providerRetry`) the
+  card says so instead. After Keep waiting, the next card counts the whole
+  silence. It
   never restarts or re-sends by itself; restart is the user's, sent with the
   chat's pin. Before a Codex card, DAEX reads the turn back
   (`thread/turns/list`); an item the live stream already showed in the same

@@ -1,5 +1,5 @@
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSessionSummary } from "../../shared/types";
-import { isHiddenFromWork, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
+import { isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
@@ -18,7 +18,9 @@ import type { CrossMachineMachineLanes } from "./appStore";
  *   rename, an archive, a settle or snooze, an end, a status or activity change
  *   the brain wrote from whatever signal the CLI gave it). The named sessions
  *   are read one by one (`readSessionsById`) and patched into the slice. PTY
- *   output and resizes ride another stream and are never heard here.
+ *   output and resizes ride another stream and are never heard here. On ADE
+ *   Web the event names no session, so the machine's list is read
+ *   (`requestUnnamedChange`).
  * - **Health**: while a machine's feed is healthy, the cadence tick reads only
  *   that machine's running rows (`readRunningSessions`); the whole session page
  *   stays the safety net (`fullSessionListDue`).
@@ -49,7 +51,7 @@ type SessionFeedDeps = {
   /** The pin a union slot is read through, or null when the scope no longer reads that slot. */
   bindingForSlot: (slotId: string) => OpenProjectBinding | null;
   /** The machine's normal read (its session page, its lanes when due). */
-  readSlot: (slotId: string, generation: number) => void;
+  readSlot: (slotId: string, generation: number) => Promise<void> | void;
   coalesceMs: number;
 };
 
@@ -90,6 +92,13 @@ const SESSION_EVENT_GRACE_MS = 5_000;
 const MAX_RUNNING_SESSION_READS = 4;
 /** More sessions than this changed at once: one list read costs less than as many single reads. */
 const MAX_SESSION_READS_PER_WINDOW = 6;
+/**
+ * The shortest time between two list reads for changes that name no session. A
+ * running turn writes its session's row all the time, and each read is a whole
+ * page over the relay. Shorter than `SESSION_EVENT_GRACE_MS`, so a session the
+ * wait held back is not taken for one the feed missed.
+ */
+const UNNAMED_CHANGE_READ_GAP_MS = 4_000;
 
 /**
  * A slice's session list with the sessions read by id written into it: a
@@ -371,6 +380,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
   const slotReadIds = new Set<string>();
   const sessionChangesByMachineId = new Map<string, Map<string, TerminalSessionChangedEvent["reason"]>>();
   let eventReadTimer: ReturnType<typeof setTimeout> | null = null;
+  const unnamedChangeBySlotId = new Map<string, { readAtMs: number; timer: ReturnType<typeof setTimeout> | null }>();
 
   function syncSessionFeeds(wanted: ReadonlyMap<string, { slotId: string; binding: OpenProjectBinding }>): void {
     const subscribeChat = window.ade?.agentChat?.onEvent;
@@ -386,6 +396,8 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       // No listener, no trust: the next tick reads that machine's whole page.
       healthByMachineId.delete(feed.slotId);
       unlistedChatsByMachineId.delete(feed.slotId);
+      clearTimeout(unnamedChangeBySlotId.get(feed.slotId)?.timer ?? undefined);
+      unnamedChangeBySlotId.delete(feed.slotId);
     }
     for (const [key, { slotId, binding }] of wanted) {
       if (feeds.has(key)) continue;
@@ -400,7 +412,8 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       if (isAdeAvailable(subscribeSessions)) {
         disposers.push(subscribeSessions((event) => {
           noteFeedEvent(slotId);
-          requestSessionChange(slotId, event);
+          if (event?.sessionId === SESSIONS_INVALIDATED_SESSION_ID) requestUnnamedChange(slotId);
+          else requestSessionChange(slotId, event);
         }, binding));
         // Not trusted until a whole page has been read with it listening.
         healthByMachineId.set(slotId, { verifiedAtMs: null, connectedAt: "", missedAtMs: null, lastEventAtMs: null });
@@ -431,6 +444,30 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     }
     slotReadIds.clear();
     sessionChangesByMachineId.clear();
+    for (const { timer } of unnamedChangeBySlotId.values()) if (timer) clearTimeout(timer);
+    unnamedChangeBySlotId.clear();
+  }
+
+  /** Something changed on a machine, not said what: its list, at once and then at most every `UNNAMED_CHANGE_READ_GAP_MS`. */
+  function requestUnnamedChange(slotId: string): void {
+    const last = unnamedChangeBySlotId.get(slotId);
+    if (last?.timer) return;
+    const read = () => {
+      unnamedChangeBySlotId.set(slotId, { readAtMs: Date.now(), timer: null });
+      requestSlotRead(slotId);
+    };
+    if (!last) {
+      read();
+      return;
+    }
+    // Slow link, and the last read is still out: the wait starts again, or one list would follow the other.
+    const readOrWait = () => {
+      if (deps.callInFlight(slotId)) last.timer = setTimeout(readOrWait, UNNAMED_CHANGE_READ_GAP_MS);
+      else read();
+    };
+    const waitMs = last.readAtMs + UNNAMED_CHANGE_READ_GAP_MS - Date.now();
+    if (waitMs > 0) last.timer = setTimeout(readOrWait, waitMs);
+    else readOrWait();
   }
 
   /** Reads one machine's sessions (and its lanes, when its cadence says so) after an event there. */
@@ -490,7 +527,11 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
         requestSlotRead(machineId);
         continue;
       }
-      deps.readSlot(machineId, generation);
+      void Promise.resolve(deps.readSlot(machineId, generation)).then(() => {
+        // A refresh that started meanwhile left this machine out (its read was
+        // out) and made that read's answer void: read once more.
+        if (deps.generation() !== generation) requestSlotRead(machineId);
+      });
     }
     // Session changes held back behind a read that was out: once more after it.
     if (sessionChangesByMachineId.size > 0) scheduleEventReads();

@@ -209,7 +209,7 @@ describe("agent machine bridge", () => {
     ["a caller that sends no token forwards none", null],
   ] as const)("forwards the caller's claim to the target: %s", async (_label, wakeToken) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.received.length = 0;
 
     const answer = await bridge.call({
@@ -236,7 +236,7 @@ describe("agent machine bridge", () => {
       storageKind: "daex", repoKey: "repo:" + origin, owner: "p", name: "private-repo", displayName: "Private project",
       defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null, aliases: [], copies: [],
     };
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], accountProjects: () => [project] });
+    const bridge = createAgentMachineBridge({ appVersion: "test", accountProjects: () => [project] });
     const call = (clone: boolean) => bridge.call({
       machine: selector.startsWith("ap_") ? "By id" : "By name", scope: { kind: "project", selector }, clone, ...(clone ? { cloneDir: "/work" } : {}),
       method: "ade/actions/call", params: { name: "list_lanes" }, caller: { chatSessionId: null },
@@ -253,7 +253,7 @@ describe("agent machine bridge", () => {
 
   it("limits a remote projects clone to the canonical origin and target folder", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.received.length = 0;
     await bridge.call({
       machine: "By URL", scope: { kind: "machine" }, method: "projects.clone", caller: { chatSessionId: null },
@@ -275,7 +275,7 @@ describe("agent machine bridge", () => {
       defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null,
       aliases: ["repo:github.com/example/repo", "repo:github.com/example/renamed"], copies: [],
     };
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], accountProjects: () => [renamed] });
+    const bridge = createAgentMachineBridge({ appVersion: "test", accountProjects: () => [renamed] });
     target.received.length = 0;
     const call = bridge.call({
       machine,
@@ -306,7 +306,7 @@ describe("agent machine bridge", () => {
     ["a write is not sent twice, and says it may or may not have run", "Mac mini", "chat.sendMessage", "chat", "sendMessage", 1, /may or may not have run there/],
   ] as const)("when the connection drops mid-call, %s", async (_label, machine, dropAt, domain, action, runs, refusal) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.ran.length = 0;
     target.dropOnce = [dropAt];
     const call = bridge.call({
@@ -352,7 +352,7 @@ describe("agent machine bridge", () => {
     // Not started here (the start's own wait has its own test): the call then fails as offline.
     const wakeForUse = vi.fn(async () => false);
     const asleepForUse = vi.fn(async () => true);
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse, asleepForUse });
+    const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse });
     const call = bridge.call({
       machine: "Cloud box",
       scope: request.scope === "machine" ? { kind: "machine" } : request.scope === "personal" ? { kind: "personal" } : { kind: "repo", originUrl: "git@github.com:example/repo.git" },
@@ -392,7 +392,7 @@ describe("agent machine bridge", () => {
         return true;
       });
       const progress: Array<{ state: string; mac: boolean }> = [];
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse, asleepForUse: async () => true });
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse: async () => true });
       let outcome: { ok: true } | { ok: false; error: Error } | null = null;
       const startedAt = Date.now();
       let answeredAt = 0;
@@ -426,7 +426,7 @@ describe("agent machine bridge", () => {
 
   it("refuses a secret-bearing action before anything is sent", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.received.length = 0;
     await expect(bridge.call({
       machine: "Mac mini",
@@ -445,7 +445,7 @@ describe("agent machine bridge", () => {
   // does not retry a notice that can never be understood.
   it("sends an awaiting-user notice only to a brain that advertises it", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     const notice = {
       parentChatSessionId: "chat-a",
       wakeToken: "wake-token-1",
@@ -490,7 +490,7 @@ describe("agent machine bridge", () => {
         target.cloud.wokeAt[machineKey] = Date.now();
         return true;
       });
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse });
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
       target.received.length = 0;
       let outcome: string | null = null;
       void bridge.deliverWake(machineKey, { parentChatSessionId: "chat-a", wakeToken: "wake-token-1", wake: { childSessionId: "child-1" } })
@@ -513,7 +513,7 @@ describe("agent machine bridge", () => {
   // chat's work into a second copy.
   it("lands a chat's calls in the checkout holding its work copy, and keeps that pick", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     const callFrom = async (chatSessionId: string) => {
       target.received.length = 0;
       await bridge.call({
@@ -547,7 +547,7 @@ describe("agent machine bridge", () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     delete target.cloud.wokeAt["machine-cloud"];
     const wakeForUse = vi.fn(async () => true);
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse });
+    const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
     target.received.length = 0;
 
     expect(await bridge.deliverWake("machine-cloud", {

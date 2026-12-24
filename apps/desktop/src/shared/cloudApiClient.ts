@@ -121,11 +121,15 @@ import {
   type CloudBotLaunchRequest,
   type CloudRunnerLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
-import type { CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamStart, CloudUpstreamTask } from "../../../account-directory/src/cloud/contract";
-import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
+import type {
+  CloudUpstreamGithub, CloudUpstreamGithubDisconnected, CloudUpstreamGithubSignIn, CloudUpstreamGithubStart, CloudUpstreamGithubStarted,
+  CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamJoin, CloudUpstreamJoinAnswer, CloudUpstreamStart, CloudUpstreamTask,
+} from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
+import type { CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
@@ -523,6 +527,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** One issue with its text and comments. A refusal says why it is not offered. */
     upstreamIssue: (repo: string, number: number) =>
       request<CloudUpstreamIssueDetail>("GET", `${CLOUD_PATHS.upstreamIssue}?repo=${encodeURIComponent(repo)}&number=${number}`, { conditional: true }),
+    upstreamJoin: (join: CloudUpstreamJoin) => request<CloudUpstreamJoinAnswer>("POST", CLOUD_PATHS.upstreamProjects, { body: join }),
+    upstreamGithub: () => request<CloudUpstreamGithub>("GET", CLOUD_PATHS.upstreamGithub),
+    upstreamGithubConnect: (start: CloudUpstreamGithubStart) => request<CloudUpstreamGithubStarted>("POST", CLOUD_PATHS.upstreamGithub, { body: start }),
+    upstreamGithubSignIn: (id: string) => request<CloudUpstreamGithubSignIn>("GET", `${CLOUD_PATHS.upstreamGithubSignIn}?id=${encodeURIComponent(id)}`),
+    upstreamGithubDisconnect: () => request<CloudUpstreamGithubDisconnected>("DELETE", CLOUD_PATHS.upstreamGithub),
     upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account
@@ -653,6 +662,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Every wake is use: it bills hours, and none is allowed at 0 hours. `origin: "mcp"`: an outside agent asked (refused on the free plan). */
     wake: (instanceId: string, origin?: "mcp") =>
       request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body: origin ? { origin } : {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+    /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done` (`signInCloudComputer`). */
+    signInComputer: (instanceId: string, ask: CloudSignInAsk) =>
+      request<CloudComputerSignInAnswer>("POST", `${instancePath(instanceId)}/sign-in`, { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
     /** The server wakes a sleeping computer first. `computerIdle` is needed to grow the disk of a running one. */
     resize: (instanceId: string, args: { cpu?: number; memory?: number; disk?: number; computerIdle?: boolean; origin?: "mcp" }) =>
       request<{ status: string }>("POST", `${instancePath(instanceId)}/resize`, { body: args, timeoutMs: LIFECYCLE_TIMEOUT_MS }),

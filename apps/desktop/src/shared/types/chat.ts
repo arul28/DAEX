@@ -1966,6 +1966,12 @@ export type ContextCompactFailReason = "interrupted" | "timed_out" | "teardown" 
 /** What a `generated_media` event made. `model` is a 3D model (GLB, glTF, FBX, USDZ). */
 export type GeneratedMediaKind = "image" | "video" | "model";
 
+/**
+ * A provider's own record that it is retrying the model request: `silent` when
+ * the model stopped sending, `error` when the request failed.
+ */
+export type AgentChatProviderRetry = { attempt: number; cause: "silent" | "error" };
+
 export type AgentChatEvent =
   | {
       type: "user_message";
@@ -3065,6 +3071,8 @@ export type AgentChatEvent =
       recoveryCount: number;
       supportedActions: AgentChatTurnRecoveryAction[];
       automaticRecoveryAttempted: boolean;
+      /** Absent when nothing shows a retry. DAEX itself retries nothing. */
+      providerRetry?: AgentChatProviderRetry;
       /** Owning child chat when this health event is mirrored into a parent. */
       sourceSessionId?: string;
       /**
@@ -3766,6 +3774,8 @@ export type PendingInputQuestion = {
   isSecret?: boolean;
   defaultAssumption?: string | null;
   impact?: string | null;
+  /** An example answer the agent gave, for the empty field. */
+  placeholder?: string | null;
 };
 
 export type PendingInputRequest = {
@@ -4577,6 +4587,10 @@ export type AgentChatSubagentSnapshot = {
    * authority for `ade chat status`.
    */
   blockedReason?: string | null;
+  /** Running, but parked: it waits for a message and does nothing. */
+  standby?: boolean;
+  /** The other machine a spawned chat runs on. */
+  childMachineName?: string | null;
   turnId?: string;
   startTimestamp?: string;
   endTimestamp?: string;
@@ -6240,6 +6254,10 @@ export type AgentChatCrossMachineBatchSourceChangedResult = {
   changed: boolean;
   /** What changed, for logs. */
   reason?: string | null;
+  /** The work is not on the moved lanes: another lane, the computer's main folder or another project has work that isn't on GitHub. */
+  elsewhere?: boolean;
+  /** The answer covers everything on the computer. Older builds read the moved lanes only and do not send it, so their "not changed" allows no delete. */
+  wholeComputer?: boolean;
 };
 export type AgentChatResolveCrossMachineBatchMoveApprovalArgs = { batchId: string; approve: boolean };
 
@@ -7437,12 +7455,26 @@ export type AgentChatSteerArgs = {
   includeGuestComments?: ChatThreadCommentSelection[];
   /** See `AgentChatSendArgs.excludeThreadCommentClientIds`. */
   excludeThreadCommentClientIds?: string[];
+  /**
+   * As `AgentChatSendArgs.clientSendId`. The first row the steer writes
+   * carries it, so the client that sent it knows its own message before the
+   * call answers with the steer id. An older host ignores it.
+   */
+  clientSendId?: string;
+  /** As `AgentChatSendArgs.clientSubmittedAtMs`; the host's `agent_chat.steer_timing` line reads it. */
+  clientSubmittedAtMs?: number;
 };
 
 export type AgentChatSteerResult = {
   steerId: string;
   queued: boolean;
   reason?: "queue_full";
+  /**
+   * False: the chat keeps no row for this message (a command that ran, a
+   * repeat the agent ignored), so a client must not wait for one. Set only
+   * for a steer with a `clientSendId`; absent from an older host.
+   */
+  recorded?: boolean;
 };
 
 /** A chat setting whose change is held while background work runs. */

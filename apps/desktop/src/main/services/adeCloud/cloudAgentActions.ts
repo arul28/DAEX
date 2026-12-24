@@ -1039,6 +1039,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     machineKey: box.machineKey,
     os: box.os ?? "linux",
     state: box.state,
+    ...(box.signedOut ? { signedOut: true as const } : {}),
     type: box.type,
     size: describeCloudMachineSize(box, catalog),
     shape: box.shapeId,
@@ -1163,6 +1164,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return {
         machine: { name: box.name, instanceId: box.instanceId, machineKey: box.machineKey },
         state: box.state,
+        ...(box.signedOut ? { signedOut: true as const } : {}),
         computer: status
           ? {
               status: status.status,
@@ -1256,6 +1258,40 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // An outside agent's wake says so, and the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+    },
+
+    /**
+     * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
+     * gets a new one. DAEX restarts there, so it is refused for a computer
+     * that DAEX Cloud did not find signed out. Only the person says yes, each
+     * time: it signs a computer in to their account, and it stops the work
+     * there. A computer at rest wakes first, so the card names its price.
+     */
+    async computer_sign_in(rawArgs?: unknown) {
+      const args = record(rawArgs);
+      const { box, all } = await resolveMachine(text(args, "machine"));
+      const name = box.name ?? box.instanceId;
+      if (!box.signedOut) {
+        throw new AdeExpectedError(`${BRAND.CLOUD_NAME} didn't find "${name}" signed out, so there is nothing to sign in again. It asks a running computer about 3 minutes after that computer goes silent.`, "user");
+      }
+      const approval = readApproval(args);
+      await outsideAgentCheck(approval, all.account);
+      const awake = box.state === "running" || box.state === "starting";
+      const words = cloudUnitWords(all.account);
+      const mac = isCloudMacMachine(box) ? cloudMacOfferOf(all.account) : null;
+      const price = mac
+        ? `It uses ${cloudMacRateText(mac, words, cloudAdsViewOf(all.account))} while it runs.`
+        : box.shapeId ? describeCloudHoursUse(cloudMachineKindOf(box.type), box.shapeId, cloudCatalogOf(all.account), words) : "";
+      await approve(approval, {
+        action: "person_only",
+        title: `${awake ? "Sign in" : "Wake and sign in"} "${name}" again`,
+        body: `${BRAND.NAME} on it restarts. Files and repos stay; running chats, terminals and processes stop.${awake || !price ? "" : ` ${price}`}`,
+        confirm: "Sign it in",
+        personPlace: `Choose Sign in again on it in Settings › ${BRAND.CLOUD_NAME}.`,
+      });
+      // An outside agent's says so, and the server refuses to wake for it on the free plan.
+      const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      return await runAction(box, { instanceId: box.instanceId, action: "sign-in", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
     },
 
     async resize(rawArgs?: unknown) {

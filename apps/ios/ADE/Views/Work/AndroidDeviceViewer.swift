@@ -908,7 +908,6 @@ struct AndroidDeviceViewerPreview {
     status: AndroidDeviceStatus(
       laneId: "lane-preview",
       unavailable: nil,
-      sdkFound: true,
       device: AndroidDeviceStatusDevice(
         avdName: "Pixel_9_API_36",
         origin: "created",

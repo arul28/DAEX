@@ -759,6 +759,8 @@ struct WorkSessionDestinationView: View {
   // Read by `WorkDestinationAccountInputs.capture`.
   @ObservedObject private var pushNotificationService = PushNotificationService.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
 
   let sessionId: String
   let initialOpeningPrompt: String?
@@ -4117,6 +4119,8 @@ struct WorkSessionDestinationContent: View {
           title: "Can't start computer",
           message: message
         )
+      case .signedOut(let signingIn):
+        CloudComputerSignedOutEmptyState(signingIn: signingIn, signIn: sessionCloudWakeAction)
       case .deleted:
         ADEEmptyStateView(
           symbol: "icloud.slash",

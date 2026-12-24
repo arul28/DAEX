@@ -19,7 +19,6 @@ import {
   Folder,
   FolderOpen,
   GearSix,
-  GitFork,
   Plus,
   Plugs,
   TextT,
@@ -201,9 +200,11 @@ import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingSt
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
+import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 /** What the window shows in front: the binding, and whether Home covers it. */
 /** Main refused the open because the ADE Cloud computer is asleep (`CloudComputerAsleepError`; Electron keeps the name in the text). */
@@ -1249,6 +1250,14 @@ export function TopBar({
   }, [openRemoteProjectTabs, remoteSnapshot]);
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
+  // A tab an update still holds back (`BrainDownNotice` opens it when the
+  // service answers) stays the saved front tab: Home only shows meanwhile. A
+  // New Tab the person opened during the wait is their own choice.
+  const waitingFrontRoot = useAppStore((s) => (
+    activeTabBindingKey == null && !s.isNewTabOpen && isRuntimeUpdateInProgressError(s.projectTransitionError?.message)
+      ? s.projectTransitionError?.retryRootPath ?? null
+      : null
+  ));
   const activeTabBindingKeyRef = useRef(activeTabBindingKey);
   activeTabBindingKeyRef.current = activeTabBindingKey;
   const knownRemoteProjectTabs = useMemo<RemoteOpenProjectBinding[]>(() => {
@@ -1512,7 +1521,7 @@ export function TopBar({
     projectBusy: isProjectBusy,
     webMode,
     tabGroups,
-    activeBindingKey: activeTabBindingKey,
+    activeBindingKey: waitingFrontRoot ?? activeTabBindingKey,
     openProjectTabRoots,
     openRemoteProjectTabs,
     setOpenProjectTabRoots,
@@ -1520,7 +1529,7 @@ export function TopBar({
     setTabOrder,
     preferredBindingKeyByGroup,
     tabOrder,
-    noTabInFront: showWelcome === true || isNewTabOpen === true,
+    noTabInFront: !waitingFrontRoot && (showWelcome === true || isNewTabOpen === true),
     recordNameFor,
     ownTabKeys: ownTabKeysNow,
   });
@@ -3453,7 +3462,7 @@ export function TopBar({
                   }}
                   closeTitle={`Close ${BRAND.UPSTREAM_TAB_LABEL}`}
                 >
-                  <GitFork size={15} weight="duotone" className="shrink-0 text-accent" />
+                  <UpstreamMark size={16} />
                   <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
                 </ShellNavTab>
               ) : null}

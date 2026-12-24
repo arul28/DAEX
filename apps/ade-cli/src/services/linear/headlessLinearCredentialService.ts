@@ -254,6 +254,11 @@ export function createHeadlessLinearCredentialService(args: {
         return;
       }
       const performRefresh = async (tokenToRefresh: string): Promise<void> => {
+        // The exchange spends the stored refresh token, so it waits for a free store before and after.
+        if (!(await credentialStore.waitUntilWritable(refreshTokenKey))) {
+          args.logger?.warn("linear_sync.oauth_refresh_store_busy", {});
+          return;
+        }
         const result = await refreshLinearOAuthAccessToken({
           refreshToken: tokenToRefresh,
           clientId: client.clientId,
@@ -261,10 +266,12 @@ export function createHeadlessLinearCredentialService(args: {
         });
         if (result.ok) {
           tokenOverride = result.accessToken;
+          const nextRefreshToken = result.refreshToken ?? tokenToRefresh;
+          await credentialStore.waitUntilWritable(refreshTokenKey);
+          // First: without it the next refresh sends the spent one.
+          writeCredential(refreshTokenKey, nextRefreshToken);
           writeCredential(tokenKey, result.accessToken);
           writeCredential(authModeKey, "oauth");
-          const nextRefreshToken = result.refreshToken ?? tokenToRefresh;
-          writeCredential(refreshTokenKey, nextRefreshToken);
           writeCredential(tokenExpiresAtKey, result.expiresAt);
           // The refresh with this client went through: the grant is proven to be the client's.
           writeCredential(tokenClientIdKey, client.clientId);

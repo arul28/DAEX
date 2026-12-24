@@ -17,10 +17,15 @@ export type CodeHostGitCredential = {
   expiresAtMs: number | null;
 };
 
+/** A credential, or none and (when the host said so) why. */
+export type CodeHostCredentialAnswer =
+  | { credential: CodeHostGitCredential }
+  | { credential: null; refusal?: { code: string; message: string } };
+
 export interface CodeHostTransportDriver {
   readonly kind: "github" | "daex";
   matchesUrl(url: string): boolean;
-  getGitCredential(ref: CodeHostRef, scope: "read" | "write"): Promise<CodeHostGitCredential | null>;
+  getGitCredential(ref: CodeHostRef, scope: "read" | "write"): Promise<CodeHostCredentialAnswer>;
   invalidateCredential?(ref: CodeHostRef, scope?: "read" | "write"): void;
 }
 

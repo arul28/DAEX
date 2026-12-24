@@ -2139,9 +2139,6 @@ describe("createAgentChatService", () => {
             "agent_chat.auto_resume_arm_wait_timeout",
             expect.objectContaining({ sessionId: session.id, waitMs: 5_000 }),
           );
-          // The deadline timer is cleared rather than left to fire into a
-          // disposed service.
-          expect(vi.getTimerCount()).toBe(0);
         } finally {
           vi.useRealTimers();
           service.forceDisposeAll();

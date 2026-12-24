@@ -269,6 +269,16 @@ export const CLOUD_PATHS = {
   upstream: "/cloud/upstream",
   upstreamIssue: "/cloud/upstream/issue",
   upstreamTasks: "/cloud/upstream/tasks",
+  /** A project asks to join, from the app: as `CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH`. */
+  upstreamProjects: "/cloud/upstream/projects",
+  /**
+   * The person's GitHub for Upstream's pull requests (`upstreamGithubAccount.ts`): `GET CloudUpstreamGithub`,
+   * `POST CloudUpstreamGithubStart` for a sign-in, `DELETE` to disconnect; `GET .../sign-in?id=` says how a sign-in ended.
+   */
+  upstreamGithub: "/cloud/upstream/github",
+  upstreamGithubSignIn: "/cloud/upstream/github/sign-in",
+  /** A computer's `POST` for the token (`GithubAppTokenRequest` and `repo`), for a project it works on. Never a browser. */
+  upstreamGithubToken: "/cloud/upstream/github/token",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -559,6 +569,12 @@ export type CloudInstance = {
   updatedAt?: number | null;
   /** Why the last update failed, one plain sentence; null unless `updateState` is `failed`. */
   updateError?: string | null;
+  /**
+   * It runs, but lost its DAEX sign-in, so it can't check in and reads as
+   * offline: `POST /cloud/instances/:id/sign-in` signs it in again. Only ever
+   * `true`; absent otherwise, and from an older server.
+   */
+  signedOut?: true;
   /*
    * ADE's own use facts (`diskUsage.ts`), from the computer's own reports and
    * the meter. Servers before them leave them out.
@@ -1054,6 +1070,17 @@ export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
 export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
+
+/**
+ * `POST /cloud/instances/:id/sign-in`: one step of signing a computer in
+ * again. Ask again every few seconds until `done`: the first request wakes a
+ * resting computer, the ones after it (`{ started: true }`) never do. It gets
+ * its sign-in once, and each answer says how far it is.
+ */
+export type CloudComputerSignInAnswer =
+  | { state: "waking" | "signing_in" | "done" }
+  /** `approvalUrl`: the page where the person approves the sign-in. */
+  | { state: "needs_approval"; approvalUrl: string };
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {
@@ -2480,6 +2507,9 @@ export const isCloudRefusalCode = (code: unknown): code is CloudRefusalCode =>
  */
 export const CLOUD_COMPUTER_UNAVAILABLE_SENTENCE = "This lane's computer isn't available right now, so DAEX can't wake it or send it messages. The lane, its work and its chats are kept.";
 
+/** `computer_unavailable` too: a wake of a computer that lost its DAEX sign-in. Only "Sign in again" wakes it (`computerSignIn.ts`). */
+export const CLOUD_COMPUTER_SIGNED_OUT_REFUSAL = "This computer is signed out of DAEX, so a wake doesn't help. Choose Sign in again on it in DAEX Cloud. If you don't see that, update DAEX first.";
+
 /** `plan_past_due`: a paid plan whose last payment failed; its computers are suspended until the card works. */
 export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
 
@@ -2934,6 +2964,8 @@ export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
+/** Most lanes one backup report names; the server refuses a longer one. */
+export const CLOUD_BACKUP_MAX_REPORT_LANES = 200;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
 export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's unpushed work is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to the repository, or remove large files that git doesn't ignore. The computer is kept until then.`;
 /** Said when the account's backups are over `CLOUD_BACKUP_MAX_ACCOUNT_BYTES`. */
@@ -3254,11 +3286,16 @@ export type CloudUpstreamProject = {
   description: string | null;
 };
 
-/** Why an issue is not offered: a pull request is open for it, somebody has it, or another person works on it with Upstream. */
+/**
+ * Why an issue is not offered: a pull request is open for it, somebody has it,
+ * another person works on it with Upstream, or its project has as many people
+ * at work as its rules allow (`limit`).
+ */
 export type CloudUpstreamTaken =
   | { by: "pull"; number: number; url: string }
   | { by: "person"; login: string }
-  | { by: "upstream" };
+  | { by: "upstream" }
+  | { by: "limit" };
 
 export type CloudUpstreamIssue = {
   repo: string;
@@ -3330,6 +3367,51 @@ export type CloudUpstreamIssueDetail = {
 export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
 /** How long an issue waits for the launch that took it. */
 export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
+
+/**
+ * `GET /cloud/upstream/github`: who opens the pull request.
+ * - `own`: the account already keeps a GitHub login or token, which the computer uses.
+ * - `connected`: the person connected `login` for Upstream. `ended`: GitHub ended that, so they connect again.
+ * - `none`: nothing, so the agent could not open one. `unknown`: DAEX could not find out.
+ */
+export type CloudUpstreamGithub = { state: "own" | "connected" | "ended" | "none" | "unknown"; login: string | null; githubId: number | null };
+
+/** `POST /cloud/upstream/github`. The web's `returnTo` is the page GitHub sends the person back to, with `githubSignIn` and `status`. */
+export type CloudUpstreamGithubStart = {
+  client: "desktop" | "web";
+  returnTo?: string;
+  /** GitHub asks which of the person's accounts to use. */
+  pickAccount?: boolean;
+};
+export type CloudUpstreamGithubStarted = { signInId: string; authorizeUrl: string };
+export type CloudUpstreamGithubSignIn = { status: "pending" | "done" | "failed" | "expired"; denied: boolean };
+/** `deletedAtGitHub` false: GitHub did not confirm it, and the person can take the access back on `revokeAtGitHubUrl`. */
+export type CloudUpstreamGithubDisconnected = { deletedAtGitHub: boolean; revokeAtGitHubUrl: string };
+
+/** `GET /public/upstream`: no auth, CORS `*`. For the website. */
+export const CLOUD_PUBLIC_UPSTREAM_PATH = "/public/upstream";
+/** `POST /public/upstream/projects`: no auth, CORS `*`. A project asks to join. */
+export const CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH = "/public/upstream/projects";
+
+/** What everyone may see: the projects that joined and their open issues, with no word about who works on one. */
+export type CloudUpstreamPublic = {
+  projects: CloudUpstreamProject[];
+  /** The free ones first, newest first. */
+  tasks: Array<Pick<CloudUpstreamIssue, "repo" | "number" | "title" | "excerpt" | "url" | "labels" | "comments" | "createdAt"> & { taken: boolean }>;
+  /** GitHub did not answer for every project yet: ask again. */
+  waiting: boolean;
+};
+
+/** The body of `POST /public/upstream/projects`. */
+export type CloudUpstreamJoin = { repo: string };
+/**
+ * `sent`: the owner of DAEX looks at it. `joined`: it is in already. `no_rules`:
+ * the default branch has no `.github/upstream.yml` yet, and nothing was sent.
+ * A project that can't take work from everyone is refused (409) with the reason.
+ */
+export type CloudUpstreamJoinAnswer =
+  | { state: "sent" | "joined"; repo: string }
+  | { state: "no_rules"; repo: string; branch: string };
 
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 

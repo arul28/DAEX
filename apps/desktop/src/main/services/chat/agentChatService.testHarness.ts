@@ -371,8 +371,8 @@ vi.mock("node:child_process", () => ({
     if (command === "/usr/bin/security") {
       // The Claude keychain check. No pid, so the reaper signals no real group.
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -389,8 +389,8 @@ vi.mock("node:child_process", () => ({
     }
     if (command === "/usr/bin/osascript" && args.some((a) => a.includes("SecKeychainGetStatus"))) {
       const proc = Object.assign(new EventEmitter(), {
-        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
-        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn() }),
+        stdout: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
+        stderr: Object.assign(new EventEmitter(), { destroy: vi.fn(), resume: vi.fn() }),
         pid: undefined,
         kill: vi.fn(),
       });
@@ -941,13 +941,14 @@ vi.mock("../ai/localModelDiscovery", () => ({}));
 
 vi.mock("../git/git", () => {
   const runGit = vi.fn(async (_args: string[], _options?: unknown) => ({ stdout: "", stderr: "", exitCode: 0 }));
+  const gitStdoutOrThrow = (result: { stdout: string; stderr: string; exitCode: number }, args: string[]): string => {
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
+    return result.stdout;
+  };
   return {
     runGit,
-    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => {
-      const result = await runGit(args, options as never);
-      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `git ${args.join(" ")} failed`);
-      return result.stdout;
-    }),
+    gitStdoutOrThrow,
+    runGitOrThrow: vi.fn(async (args: string[], options: unknown) => gitStdoutOrThrow(await runGit(args, options as never), args)),
   };
 });
 
@@ -974,10 +975,14 @@ vi.mock("./permissionMapping", () => ({
   })),
 }));
 
-vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
-  parseAgentChatTranscript: vi.fn(() => []),
-}));
+vi.mock("../../../shared/chatTranscript", async (importOriginal) => {
+  const parse = vi.fn((_raw: string, _options?: unknown) => []);
+  return {
+    ...(await importOriginal<typeof import("../../../shared/chatTranscript")>()),
+    parseAgentChatTranscript: parse,
+    parseAgentChatTranscriptAsync: async (raw: string, options?: unknown) => parse(raw, options),
+  };
+});
 
 vi.mock("./cursorSdkPool", () => ({
   sanitizeCursorSdkWorkerBaseEnv: vi.fn((baseEnv: NodeJS.ProcessEnv) => {

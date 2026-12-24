@@ -347,7 +347,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud limits balanced",
     },
     health: {
-      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
+      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null, signedOut?: true (it lost its DAEX sign-in: computer_sign_in)}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
       input: "object { machine: string (name, id or machine key) }",
       example: "daex cloud health \"android vm\" --text",
     },
@@ -420,6 +420,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Wake an asleep DAEX Cloud machine (about a second; DAEX on it is online a few seconds later). The server refuses it at 0 credits. A --machine call to an asleep machine wakes it on its own.",
       input: "object { machine: string }",
       example: "daex cloud wake \"android vm\"",
+    },
+    computer_sign_in: {
+      description: "Give a DAEX Cloud machine a new DAEX sign-in when it lost its own (status shows signedOut: true). An asleep machine wakes first. DAEX on it restarts, so running work there stops. Asks the person first. Refused for a machine that is not signed out. Takes up to a few minutes.",
+      input: "object { machine: string }",
+      example: "daex cloud sign-in \"android vm\"",
     },
     resize: {
       description: "Change a DAEX Cloud machine's size (same type). It restarts: files stay, running work stops. Asks the person first.",
@@ -741,7 +746,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes action acknowledgeDependencyStatus --input-json '{\"lockfiles\":[\"Gemfile.lock\"]}'",
     },
     listTemplates: {
-      description: "List this machine's lane templates for the project. Templates live in this machine's local.yaml (in the project's data folder) and never sync; add --machine to read another machine's.",
+      description: "List the project's lane templates. They follow your account per repository; signed out, or with no Git remote, they stay on this computer.",
       input: "none",
       example: "daex lanes templates list --text",
     },
@@ -751,18 +756,18 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates show ade-lane --json",
     },
     getDefaultTemplate: {
-      description: "Read the id of the template every new lane on this machine runs, or null.",
+      description: "Read the id of the template every new lane of the project runs, or null.",
       input: "none",
       example: "daex lanes templates default --text",
     },
     setDefaultTemplate: {
-      description: "Choose the template every new lane on this machine runs. Pass null to stop running one.",
+      description: "Choose the template every new lane of the project runs. Pass null to stop running one.",
       input: "object { templateId: string | null }",
       example: "daex lanes templates default ade-lane",
     },
     saveTemplate: {
       description:
-        "Create or replace a lane template on this machine. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
+        "Create or replace a lane template of the project. Steps run in this order: envFiles, docker, dependencies (each command runs directly, "
         + "without a shell, in its cwd), mountPoints, copyPaths (from the main checkout), setupScript "
         + "(shell commands; injectPrimaryPath sets $PRIMARY_WORKTREE_PATH). setupScript.steps replaces the flat command lists: "
         + "phase \"background\" steps run after the blocking ones while a new-lane agent already works, and consecutive steps with the same group run at the same time. Each command may run 20 minutes.",
@@ -778,7 +783,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex lanes templates apply ade-lane --lane <lane> --text",
     },
     deleteTemplate: {
-      description: "Delete a lane template on this machine.",
+      description: "Delete a lane template of the project.",
       input: "object { templateId: string }",
       example: "daex lanes templates delete ade-lane",
     },
@@ -1470,7 +1475,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   },
   project_config: {
     get: {
-      description: "Read the project's DAEX configuration: shared config, local overrides, and the merged effective result.",
+      description: "Read the project's DAEX configuration: this computer's settings file (`local`; `daex settings path` prints where it is) and the merged effective result with the account's values. `shared` is always empty.",
       input: "no input",
       example: "daex actions run project_config.get --json",
     },

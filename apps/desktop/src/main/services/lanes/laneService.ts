@@ -41,6 +41,7 @@ import {
   findDeletedLaneSnapshot,
   finishLaneRestore,
   listDeletedLaneSnapshots,
+  listFreedLaneSaves,
   NESTED_REPO_WORK_NOT_KEPT,
   pruneDeletedLaneSnapshots,
   putBackFreedLaneWork,
@@ -49,10 +50,14 @@ import {
   saveDeletedLaneSnapshot,
 } from "./deletedLaneSnapshots";
 import { runGitPushOrThrow } from "../git/gitPushFailure";
+import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
+import { hasNoCommitYet } from "../git/firstCommit";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
-import { isWithinDir, normalizeBranchName, parseDiffNameOnly, resolvePathWithinRoot } from "../shared/utils";
+import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
 import { isPathInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { nonAsarFs } from "../shared/nonAsarFs";
@@ -85,7 +90,7 @@ import { forgetLaneMcpFiles } from "../mcp/laneMcpConfigFile";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { detectConflictKind } from "../git/gitConflictState";
 import { invalidateProjectPathInspectionCache } from "../projects/projectPathInspector";
-import { branchNameFromLaneRef } from "../../../shared/laneBaseResolution";
+import { branchNameFromLaneRef, localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import { readLaneCompareBase } from "./laneCompareBase";
 import { PRIMARY_LANE_COLOR, allocateLaneColor, laneColorFromId } from "../../../shared/laneColorPalette";
 import { linearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -8009,6 +8014,7 @@ export function createLaneService({
           folders,
           skipFetch: runtimeOptions.skipStartFetch === true,
           fetchedRemote: runtimeOptions.fetchedStart ?? null,
+          logger,
         });
         let resolved: Awaited<ReturnType<typeof resolveLaneStart>>;
         const fallbackNotes: string[] = [];
@@ -10470,24 +10476,31 @@ export function createLaneService({
      * measured against GitHub, not against itself. Commits whose changes are
      * already all in the remote's base branch count as saved: a branch that
      * was squash-merged and then deleted on GitHub has no tracking ref left,
-     * but nothing on it would be lost. Throws when either count can't be
-     * read, so "unreadable" is never taken for "nothing to save".
+     * but nothing on it would be lost. `setAside`: Archive & Reclaim kept
+     * uncommitted files of the lane in this repository and no push carries
+     * them. Throws when any of it can't be read, so "unreadable" is never
+     * taken for "nothing to save".
      */
-    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number }> {
+    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
-      const hasFolder = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
+      const hasFolder = Boolean(row.worktree_path) && pathEntryExists(row.worktree_path);
       if (hasFolder && !(await isExpectedGitWorktreeRoot(row.worktree_path))) {
         throw new Error(`The lane's folder is not the git worktree ${BRAND.NAME} expects.`);
       }
+      // A lean main folder hides work put there from git until this.
+      if (hasFolder) await revealLeanPrimaryWork(row.worktree_path, logger);
       const notOnRemotes = async (ref: string, cwd: string): Promise<number> => {
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-        if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
-        // A branch that no longer exists holds no commits; any other failure is unreadable.
-        if (ref.startsWith("refs/heads/")) {
-          const exists = await runGit(["show-ref", "--verify", "--quiet", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-          if (exists.exitCode === 1) return 0;
+        if (result.exitCode === 0) {
+          const count = Number.parseInt(result.stdout.trim(), 10) || 0;
+          // The first commit DAEX makes in an empty project holds no work.
+          return count === 1 && (await runGit(["rev-parse", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS })).stdout.trim() === FIRST_COMMIT.oid ? 0 : count;
         }
+        // A main folder with no commit yet: its files, if any, show as uncommitted work.
+        if (ref === "HEAD" && row.lane_type === "primary" && await hasNoCommitYet(cwd, UNSAVED_WORK_GIT_TIMEOUT_MS)) return 0;
+        // A branch that no longer exists holds no commits; any other failure is unreadable.
+        if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return 0;
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;
         throw new Error(`${BRAND.NAME} couldn't count the commits on ${ref} that GitHub doesn't have (${reason}).`);
       };
@@ -10500,33 +10513,30 @@ export function createLaneService({
         }
         return null;
       };
-      // Merging `ref` into the base changes nothing: every change on it is already on GitHub.
-      // Any failure (no base, a conflict, a git without `merge-tree --write-tree`) keeps the count.
-      const changesAlreadyInBase = async (ref: string, cwd: string): Promise<boolean> => {
-        const base = await baseOnRemote(cwd);
-        if (!base) return false;
-        const [merged, baseTree] = await Promise.all([
-          runGit(["merge-tree", "--write-tree", base, ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-          runGit(["rev-parse", `${base}^{tree}`], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-        ]);
-        if (merged.exitCode !== 0 || baseTree.exitCode !== 0) return false;
-        const tree = merged.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
-        return tree.length > 0 && tree === baseTree.stdout.trim();
-      };
       const unsavedCommits = async (ref: string, cwd: string): Promise<number> => {
         const count = await notOnRemotes(ref, cwd);
-        return count > 0 && (await changesAlreadyInBase(ref, cwd)) ? 0 : count;
+        if (count === 0) return 0;
+        const base = await baseOnRemote(cwd);
+        return base && (await changesAlreadyIn(cwd, base, ref, UNSAVED_WORK_GIT_TIMEOUT_MS)) ? 0 : count;
       };
-      const branch = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
-      const [dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+      // Files a reclaim set aside when it removed the folder: git holds them, no branch does.
+      const setAside = async (): Promise<boolean> => {
+        for (const save of await listFreedLaneSaves(projectRoot, laneId)) {
+          if (save.uncommitted || (save.baseCommit && (await unsavedCommits(save.baseCommit, projectRoot)) > 0)) return true;
+        }
+        return false;
+      };
+      const [filesSetAside, dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+        setAside(),
         hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
-        branch ? unsavedCommits(`refs/heads/${branch}`, projectRoot) : 0,
+        Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
+          .then((counts) => Math.max(0, ...counts)),
         hasFolder ? unsavedCommits("HEAD", row.worktree_path) : 0,
       ]);
       // The commit reads can take a while on a cold disk; a file changed
       // meanwhile shows in one more read of the tree after them.
       const dirty = dirtyAtStart || (hasFolder ? await readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false);
-      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits) };
+      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits), setAside: filesSetAside };
     },
 
     /**

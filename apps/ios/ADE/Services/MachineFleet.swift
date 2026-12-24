@@ -306,6 +306,8 @@ final class MachineFleet: ObservableObject {
   private weak var syncService: SyncService?
   private var connections: [String: MachineConnection] = [:]
   private var appActive = false
+  /// The app is away: live links may last a few seconds, but nothing dials.
+  var isInBackground: Bool { backgroundedAt != nil }
   private var reconcileScheduled = false
   private var publishScheduled = false
   private var needsUpdateSince: [String: Date] = [:]
@@ -354,6 +356,10 @@ final class MachineFleet: ObservableObject {
   /// Those of them whose rows no longer opened: back in front they stay so
   /// until the computer answers.
   private var blockedWhenBackgrounded: Set<String> = []
+  /// When the app left the front. Links close only after
+  /// `syncSuspendedSessionBackgroundGapSeconds`, as the focused one is replaced.
+  private var backgroundedAt: ContinuousClock.Instant?
+  private var backgroundCloseTask: Task<Void, Never>?
   private var focusedListedWhenBackgrounded = true
   private var reconnectWindowTask: Task<Void, Never>?
   private var reconnectWindowEnd: Date?
@@ -561,12 +567,34 @@ final class MachineFleet: ObservableObject {
       listedWhenBackgrounded = Set(shownMachines.map(\.machineKey))
       blockedWhenBackgrounded = Set(shownMachines.filter { !$0.rowState.countsOnline }.map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
-      for connection in connections.values { connection.stopForBackground() }
+      // A glance at another app keeps the live links; only dials stop.
+      stopConnectionsForBackground(keepLive: true)
+      backgroundedAt = ContinuousClock.now
+      backgroundCloseTask?.cancel()
+      backgroundCloseTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(syncSuspendedSessionBackgroundGapSeconds))
+        guard !Task.isCancelled, let self, !self.appActive else { return }
+        self.backgroundCloseTask = nil
+        self.stopConnectionsForBackground(keepLive: false)
+        self.publish()
+      }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
       resetCellularDialSlots()
       publish()
     } else {
+      backgroundCloseTask?.cancel()
+      backgroundCloseTask = nil
+      let gap = backgroundedAt.map { ContinuousClock.now - $0 }
+      backgroundedAt = nil
+      if let gap, gap < .seconds(syncSuspendedSessionBackgroundGapSeconds) {
+        // Probably still real: check, do not rebuild.
+        for connection in connections.values { connection.probeLink(trigger: "foreground_resume") }
+      } else {
+        // iOS suspends a socket without a close, so a link from before a long
+        // absence proves nothing.
+        stopConnectionsForBackground(keepLive: false)
+      }
       // Back in front: every machine reconnects, and the rows of one that was
       // listed when the app left stay listed while it does. One that was
       // offline before that keeps its old time, so it is not counted again.
@@ -588,6 +616,12 @@ final class MachineFleet: ObservableObject {
       // Which computers came back or moved while the app was away (debounced
       // against active in-flight loads and the last completed read timestamp).
       Task { await AccountService.shared.loadMachines(debounced: true) }
+    }
+  }
+
+  private func stopConnectionsForBackground(keepLive: Bool) {
+    for connection in connections.values where !(keepLive && connection.isLive) {
+      connection.stopForBackground()
     }
   }
 
@@ -781,7 +815,7 @@ final class MachineFleet: ObservableObject {
       guard choiceBeforeWake == keepLiveChoices else { return false }
       switch paired {
       case .started: break
-      case .failed(let message):
+      case .failed(let message), .unreachable(let message):
         syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message)
         return false
       case .skipped: return false
@@ -1104,6 +1138,9 @@ final class MachineFleet: ObservableObject {
           }
         }
         connection.start()
+      } else if !appActive, backgroundCloseTask != nil, connection.isLive, liveKeys.contains(key) {
+        // A short app switch keeps this link (`setAppActive`).
+        continue
       } else if holdsLink(connection) {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }

@@ -119,7 +119,13 @@ final class MachineConnection {
   private(set) var hostLiveUpdating: SyncHostLiveUpdating?
   /// Going-away notice announced over `host_health.goingAway` (sleep, quit,
   /// drain, or cloud rest). Replaced by every hello and `host_health` frame.
-  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway?
+  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway? {
+    didSet { syncService?.noteCloudRestAnnounced(fleetKey: machineKey, goingAway: hostLiveGoingAway) }
+  }
+
+  /// A push gave the app some seconds in the background to read a chat
+  /// (`SyncService.readPushedChat`): the one dial that is made there.
+  var readsPushedChat = false
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
@@ -529,6 +535,7 @@ final class MachineConnection {
 
   private func mayDial(_ syncService: SyncService) -> Bool {
     !syncService.fleetHelloOnHold && !syncService.fleetBlockedMachineKeys.contains(machineKey)
+      && (readsPushedChat || syncService.machineFleet?.isInBackground != true)
   }
 
   /// Apply `hello_ok`. Returns false when the host cannot serve a roster peer.

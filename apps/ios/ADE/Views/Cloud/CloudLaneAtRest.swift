@@ -223,6 +223,8 @@ struct CloudLaneAtRestScreen: View {
               } icon: {
                 ProgressView().controlSize(.small)
               }
+            } else if laneInstance?.signedOut == true {
+              Label(CloudMacWords.signInLabel, systemImage: "person.crop.circle.badge.checkmark")
             } else {
               Label(onMac ? "Start" : "Wake to run", systemImage: "power")
             }
@@ -230,7 +232,7 @@ struct CloudLaneAtRestScreen: View {
           .labelStyle(.titleAndIcon)
         }
         .disabled(waking || subject.fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) || laneInstance?.unavailable != nil || laneInstance?.macStopping == true || laneInstance?.macDriveLost == true)
-        .accessibilityLabel(onMac ? "Start the lane's Mac" : "Wake the lane's computer")
+        .accessibilityLabel(laneInstance?.signedOut == true ? "Sign in the lane's computer again" : onMac ? "Start the lane's Mac" : "Wake the lane's computer")
         .adeInspectable("CloudLane.AtRest.Wake")
       }
       // Size, free and delete are account actions: none of them wakes the
@@ -473,6 +475,10 @@ struct CloudLaneAtRestScreen: View {
     guard !waking else { return }
     waking = true
     wakeError = nil
+    if let box = laneInstance, box.signedOut, await !signInCloudComputerAgain(box, sync: syncService) {
+      waking = false
+      return
+    }
     let up = await syncService.wakeCloudComputer(fleetKey: subject.fleetKey, reason: .userButton, timeout: .seconds(150))
     waking = false
     if up {

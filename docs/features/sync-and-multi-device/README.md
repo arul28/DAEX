@@ -119,6 +119,7 @@ the change.
   (no-project) chats on both ingress paths.
 - `apps/ade-cli/src/services/account/` — account session, directory, publisher:
   `accountAuthService.ts`, `accountSessionRotationJournal.ts`,
+  `accountUnsavedSession.ts`,
   `accountAttestationVerifier.ts`, `accountMachinePublisherService.ts`,
   `accountMachineDirectoryService.ts`, `hardwareAnchor.ts`,
   `machinePairingRepair.ts`, `machinePairingAutoRecovery.ts`,
@@ -415,10 +416,10 @@ together.
 | Replicated tables in `.ade/ade.db` | cr-sqlite over WebSocket | All connected devices |
 | Source code | Git | Desktop peers |
 | Shared scaffold (`.ade/.gitignore`, templates, `.ade/workflows/linear/**`) | Git | Desktop peers |
-| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key | Every signed-in client |
+| Account settings (launch defaults, quick slots, new-lane defaults, lane templates, lane rules, CTO home, automation rules) | Account settings store via the push relay, last writer wins per key | Every signed-in client |
 | Passwords and provider API keys | Account vault via the push relay; never readable from a browser | Every computer; iPhone through its own routes |
 | Cloud lanes' chats, CLI copies, Git summaries | Account server | Every client, no computer awake |
-| `.ade/local.yaml`, `.ade/local.secret.yaml` | Never | — |
+| `local.yaml`, `local.secret.yaml` (in DAEX's home) | Never as files; most keys of `local.yaml` are account settings | — |
 | Worktrees, PTYs, caches, transcripts, artifacts, sockets, machine secrets | Never | — |
 | Analytics ids and consent | Never (paired-client consent is per socket) | — |
 | PR detail bodies (`pull_request_snapshots`) | Desktops replicate; phones fetch via `prs.refresh` | — |
@@ -530,7 +531,10 @@ listener. The phone pairs once and stays on the same port across switches.
    (`sync.host_project_missing`).
 
 The viewer draft (`sync-peer-draft.json`) records the `projectSiteId` that made
-it; other projects ignore it.
+it. Another project uses it only when its own cluster row names the same
+machine, and then dials the address in the draft. A project whose cluster row
+names a machine this computer has no saved connection to does not dial: it
+hosts itself.
 
 ### Switching on the open socket
 

@@ -681,6 +681,8 @@ func providerAssetName(_ provider: String?) -> String? {
     return "ProviderDevin"
   case "antigravity":
     return "ProviderAntigravity"
+  case "google", "gemini":
+    return "ProviderGemini"
   default:
     return nil
   }

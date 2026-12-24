@@ -28,6 +28,9 @@ enum CloudLaneState: Hashable {
   /// ADE Cloud refuses work for the account now (blocked, out of hours): the
   /// server's sentence. It stays while the account state holds.
   case refused(String)
+  /// The computer lost its DAEX sign-in, awake or not: nothing reaches it
+  /// until it signs in again. `signingIn`: that runs now, from this phone.
+  case signedOut(signingIn: Bool)
 }
 
 /// The live computer that took over a deleted computer's lane: a computer
@@ -88,6 +91,9 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
   if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.focusedMachineKey && sync.presentedLink.showsLive) {
     return .awake
   }
+  if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut, box.unavailable == nil {
+    return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
+  }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
   if sync.wakingCloudMachineKeys.contains(fleetKey) { return .waking }
   if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
@@ -105,11 +111,15 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
 }
 
 /// Wakes a cloud lane's computer through the chat's own path (and connects the
-/// chat). Any failure surfaces as the lane's wake-failed state.
+/// chat). Any failure surfaces as the lane's wake-failed state. A computer
+/// that lost its DAEX sign-in never answers a wake: it signs in again first.
 @MainActor
 func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
   sync.clearCloudWakeFailure(fleetKey: fleetKey)
   Task { @MainActor in
+    if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+      guard await signInCloudComputerAgain(box, sync: sync) else { return }
+    }
     _ = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
   }
 }
@@ -131,6 +141,8 @@ func cloudSendBlockedReason(fleetKey: String?, sync: SyncService, store: Account
       return CloudMacWords.sentence(instance.mac) ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
     }
     return nil
+  case .signedOut?:
+    return "This chat's computer is signed out of \(Brand.name). Your draft is safe."
   case .awake?, .waking?, .wakeFailed?, nil:
     return nil
   }
@@ -152,6 +164,9 @@ func cloudHeldWorkingPresentation(
       return ("Starting \(providerLabel)…", nil)
     }
     return ("Sending to the agent…", nil)
+  }
+  if case .signedOut(let signingIn)? = state {
+    return (signingIn ? "Signing in…" : "Waiting for a sign-in…", "Sent once the computer is signed in.")
   }
   if computer.macPhase == .queued {
     return ("Waiting for a free Mac…", "Starts as soon as one is free.")
@@ -237,6 +252,7 @@ struct CloudLaneStateLines: View {
   var showsRestingState = true
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   private var syncService: SyncService { syncPublishes.service }
   @State private var keeping = false
   @State private var keepError: String?
@@ -412,6 +428,8 @@ struct CloudLaneStateLinesContent: View {
           message: message,
           action: onRetryWake.map { .retryAndDismiss(retry: $0, dismiss: onDismissFailure) } ?? .dismiss(onDismissFailure)
         )
+      case .signedOut(let signingIn)?:
+        signedOutLine(signingIn: signingIn)
       case .refused(let message)?:
         CloudComputerWakeFailedBanner(
           message: message,
@@ -475,6 +493,44 @@ struct CloudLaneStateLinesContent: View {
     .accessibilityElement(children: showCheckStatus && onCheckStatus != nil ? .contain : .combine)
     .accessibilityAddTraits(.updatesFrequently)
     .adeInspectable("CloudLane.Waking")
+  }
+
+  /// The computer lost its DAEX sign-in: what that means, and "Sign in again".
+  private func signedOutLine(signingIn: Bool) -> some View {
+    HStack(alignment: .center, spacing: 10) {
+      Group {
+        if signingIn {
+          ProgressView().controlSize(.small)
+        } else {
+          Image(systemName: "exclamationmark.icloud")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(ADEColor.warning)
+            .accessibilityHidden(true)
+        }
+      }
+      .frame(width: 18)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(CloudMacWords.signedOutTitle(signingIn: signingIn))
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(CloudMacWords.signedOutDetail(signingIn: signingIn))
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if !signingIn, let onRetryWake {
+        Button(CloudMacWords.signInLabel, action: onRetryWake)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(.borderless)
+          .foregroundStyle(ADEColor.accent)
+          .frame(minHeight: 44)
+          .adeInspectable("CloudLane.SignedOut.SignIn")
+      }
+    }
+    .stateLineChrome()
+    .accessibilityElement(children: signingIn ? .combine : .contain)
+    .adeInspectable("CloudLane.SignedOut")
   }
 
   private func line(symbol: String, title: String, detail: String) -> some View {
@@ -873,6 +929,8 @@ extension WorkChatSessionView {
           title: "Can't start computer",
           message: message
         )
+      case .signedOut(let signingIn):
+        CloudComputerSignedOutEmptyState(signingIn: signingIn, signIn: onWakeCloudComputer)
       case .awake:
         ADEEmptyStateView(
           symbol: "icloud",
@@ -883,6 +941,27 @@ extension WorkChatSessionView {
             .controlSize(.regular)
             .padding(.top, 4)
         }
+      }
+    }
+  }
+}
+
+/// A chat with no saved messages here, on a computer that lost its DAEX sign-in.
+struct CloudComputerSignedOutEmptyState: View {
+  let signingIn: Bool
+  let signIn: (() -> Void)?
+
+  var body: some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.icloud",
+      title: CloudMacWords.signedOutTitle(signingIn: signingIn),
+      message: CloudMacWords.signedOutDetail(signingIn: signingIn)
+    ) {
+      if signingIn {
+        ProgressView().controlSize(.regular).padding(.top, 4)
+      } else if let signIn {
+        Button(CloudMacWords.signInLabel, action: signIn)
+          .buttonStyle(ADEKitButtonStyle())
       }
     }
   }

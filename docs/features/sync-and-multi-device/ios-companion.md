@@ -194,7 +194,8 @@ The phone sends `mobileChatSlimV1`; the host applies
   12 / 8 / 10; a Completed fold).
 - **Subagents.** An in-thread subagent (native Task) has a card, not a
   transcript. A spawned child chat is a full chat; its row opens it on its own
-  machine.
+  machine. A parked helper (`standby`, or an older `swarm_wait` line) reads
+  "standing by" and does not count as working.
 
 ### Model picker
 
@@ -282,7 +283,9 @@ comment.
   starting failure retries 2/4/8 s behind one floating pill. **Fix connection** calls
   `sync.recoverHost`.
 - **Domain failures** show one card per tab (`SyncDomainFailureNotice`) with
-  Retry. Failed turns show an instruction card, never "Error".
+  Retry. Failed turns show an instruction card, never "Error". One turn has one
+  card, also when no `done` came, and the same stop again counts up on it
+  (`workFoldRepeatedErrorCards`). "Switch model" shows only for a limit, as on the desktop.
 - `ADETailscaleOffHintCard` shows only when turning Tailscale on is the one fix
   (`syncShouldShowTailscaleOffHint`: tailnet route saved, no `utun*` tailnet
   address, no relay candidate, not connected).
@@ -364,6 +367,9 @@ chats, and provider accounts omit individual cloud computers.
   already up.
 - **Doing wakes**: a send, "Wake and open", "Wake to use it", "Wake and move".
   `beginCloudWakeIfAsleep` is the one waker (a second wake joins the first).
+  It asks the account server before any other computer.
+- **"Going away: cloud rest"** from a computer makes it read as asleep at once,
+  and the phone stops dialing it until a wake or a newer account list.
 - **Account scope.** A Hub card no reachable computer holds opens the tabs in
   account scope (`openAccountProjectScope`, id `account:<id>`); host commands
   throw "Pick a lane on a computer or on DAEX Cloud."
@@ -453,6 +459,8 @@ affected projection revision bumps.
    quiet 30–40 s retry. `SyncReconnectFlapTracker` backs off when a host keeps
    closing right after hello. A project open when the app was last left, up to
    24 h ago, opens again on launch, an account project included.
+   The PRs tab stays while a project's Git address is unknown;
+   `repoOwner: null` or another Git host hides it (`isKnownNotOnGitHub`).
 8. **Lane presence**: announce on open, release on leave, 30 s heartbeat.
 
 ### Foreground resume

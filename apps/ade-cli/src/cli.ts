@@ -599,6 +599,7 @@ import {
   resolveReachableMachineDesktopBridgeSocketPath,
   resolveReachableMachineRuntimeSocketPath,
 } from "./services/projects/machineLayout";
+import { projectSettingsFile } from "./services/projects/projectHome";
 import { markActiveHostProjectOpen } from "./services/projects/projectCatalog";
 import {
   decodeProjectIconUpload,
@@ -922,7 +923,7 @@ import {
   shouldRejectDevelopmentEnvCredential,
   syncAccountAnalyticsIdentity,
 } from "./services/account/accountAuthService";
-import { getSharedAccountAttestationConfig, getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl, setAccountConfigRootSkip } from "./services/account/sharedAccountAuthService";
+import { getSharedAccountAttestationConfig, getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "./services/account/sharedAccountAuthService";
 import {
   finishMachineWipe,
   otherDaexHomesOnThisComputer,
@@ -964,12 +965,15 @@ import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState }
 import { cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
+import type { CloudBusyReason } from "./services/power/cloudKeepAwake";
 import { cloudMoveSendRefusal, isCloudMoveRefusal, isRemoteTurnStart } from "./services/power/cloudMoveMark";
 import { REMOTE_WORK_HOLD_REASON, createCloudRemoteWorkHold } from "./services/power/cloudRemoteWorkHold";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../../account-directory/src/cloud/contract";
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
+import { assertSendTaken } from "../../desktop/src/shared/chatQueueFull";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { onUpstreamGithubConnected } from "../../desktop/src/main/services/github/githubUpstreamCredential";
 import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
@@ -2082,6 +2086,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
+    $ daex settings path                            The file with this project's settings on this computer
     $ daex settings find <words>                    Where a ${BRAND.NAME} setting or page is, as a link the chat shows as a chip
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
@@ -6090,6 +6095,8 @@ ${ASC_HELP}`,
     $ daex cloud wake <machine> --wait [--timeout 5m]
                                                     Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud sign-in <machine>                For a computer that shows "signed out": sign it in to ${BRAND.NAME}
+                                                    again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
@@ -6116,7 +6123,7 @@ ${ASC_HELP}`,
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, limits (reading
-  them), invite, sleep, wake, the reads of lanes, chats, sessions, backups,
+  them), invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
   jobs and project, and lanes keep are the account's and work from any folder;
   the rest run in this folder's project. A new lane is refused at
   once when status says no new lane can start, with the same sentence.
@@ -12157,22 +12164,16 @@ function buildDiffPlan(args: string[]): CliPlan {
  */
 async function createHostedPrProofUploader(): Promise<HostedPrProofUploader | null> {
   try {
-    const [{ resolveMachineAdeLayout }, { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl }, { getSignedInAccountAccessToken }, { DEFAULT_ADE_ACCOUNT_DIRECTORY_URL, resolveTrustedAccountDirectoryBaseUrl }] = await Promise.all([
+    const [{ resolveMachineAdeLayout }, { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl }, { getSignedInAccountAccessToken }] = await Promise.all([
       import("./services/projects/machineLayout"),
       import("./services/account/sharedAccountAuthService"),
       import("./services/account/accountAuthService"),
-      import("../../desktop/src/shared/accountDirectory"),
     ]);
     const secretsDir = resolveMachineAdeLayout().secretsDir;
     const auth = getSharedAccountAuthService({ secretsDir });
     if (!auth.getStatus().signedIn) return null;
-    const baseUrl = (() => {
-      try {
-        return getSharedAccountDirectoryBaseUrl({ secretsDir })?.trim() || null;
-      } catch {
-        return null;
-      }
-    })() ?? resolveTrustedAccountDirectoryBaseUrl(process.env.DAEX_ACCOUNT_DIRECTORY_URL ?? process.env.ADE_ACCOUNT_DIRECTORY_URL) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
+    const baseUrl = getSharedAccountDirectoryBaseUrl();
+    if (!baseUrl) return null;
     return async (filePath, contentType) => {
       const { uploadProofFileToDaexCloud } = await loadProofPublish();
       return uploadProofFileToDaexCloud(filePath, contentType, {
@@ -12214,7 +12215,7 @@ async function resolveCliProofGithubToken(owner: string | null): Promise<string 
       },
       getAccountDirectoryBaseUrl: () => {
         try {
-          return getSharedAccountDirectoryBaseUrl({ secretsDir }) || null;
+          return getSharedAccountDirectoryBaseUrl() || null;
         } catch {
           return null;
         }
@@ -14580,6 +14581,9 @@ export function formatChatLaunch(value: unknown): string {
     ["template", snapshot.templateName],
     ["stages", formatChatLaunchStages(snapshot)],
     ["now", liveDetail ? `${asString(live!.id) ?? "?"}: ${liveDetail}` : null],
+    // A step that ended with a warning, and why ("clone: … It may be missing recent changes.").
+    ["warning", (Array.isArray(snapshot.stages) ? snapshot.stages.filter(isRecord) : [])
+      .flatMap((stage) => (stage.status === "warning" && asString(stage.error) ? [`${asString(stage.id) ?? "?"}: ${asString(stage.error)}`] : [])).join(" ") || null],
     ["queued", queued > 0 ? `${queued} message${queued === 1 ? "" : "s"}` : null],
     // Someone used its computer meanwhile: `launch-cancel` keeps it, and only `--delete-computer` deletes that work too.
     ["cancel", isRecord(snapshot.cloud) && snapshot.cloud.computerInUse === true && (snapshot.phase === "running" || snapshot.phase === "failed") ? `${CLOUD_LAUNCH_IN_USE_CANCEL_NOTE.replace(/; that work is deleted too\.$/, ".")} launch-cancel keeps the computer; launch-cancel --delete-computer deletes it and that work.` : null],
@@ -24960,6 +24964,16 @@ function buildSettingsPlan(args: string[]): CliPlan {
       steps: [actionStep("result", "settings", "list", query ? { query } : {})],
     };
   }
+  if (sub === "path") {
+    const pathOf = (value: unknown): string => String((value as { paths?: { localPath?: string } } | null)?.paths?.localPath ?? "");
+    return {
+      kind: "execute",
+      label: "settings path",
+      steps: [actionStep("result", "project_config", "get")],
+      shapeResult: (values) => ({ path: pathOf(unwrapActionEnvelope(values.result)) }),
+      formatText: (value) => String((value as { path?: string }).path ?? ""),
+    };
+  }
   if (sub === "get" || sub === "set" || sub === "reset") {
     const on = readRepeatedValues(args, ["--on"]);
     const everywhere = readFlag(args, ["--everywhere"]);
@@ -26001,6 +26015,10 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
       return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
+    // A computer that lost its DAEX sign-in: a new one, asked for until it is in (a few minutes).
+    case "sign-in":
+    case "signin":
+      return cloudStep("sign-in", "computer_sign_in", { machine: target() }, "cloud-result", true);
     case "health":
     case "doctor":
       return machineHealthPlan(target(), "cloud-health");
@@ -26221,7 +26239,7 @@ function formatCloudList(value: unknown): string {
     const sleep = cloudListSleepNote(box);
     const rate = typeof box.hoursRate === "number" ? formatCloudHoursRate(box.hoursRate, words) : "—";
     const spent = cloudListSpentNote(box, words);
-    lines.push([String(box.name ?? box.instanceId), String(box.state), String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
+    lines.push([String(box.name ?? box.instanceId), String(box.state), box.signedOut === true ? "signed out" : "", String(box.size ?? ""), rate, spent, sleep, `(${String(box.instanceId)})`].filter(Boolean).join("  "));
   }
   if (account) lines.push(formatCloudAccount(account));
   return lines.join("\n");
@@ -26361,7 +26379,8 @@ ${change}`;
 
 function formatCloudResult(value: unknown): string {
   const job = unwrapActionEnvelope(value);
-  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+  // A lane's job, or a computer's sign-in (it has no stage), that waits for the person on a page.
+  if (isRecord(job) && typeof job.approvalUrl === "string" && (job.stage === undefined || job.stage === "approve_elsewhere")) {
     return `${job.message}\n${job.approvalUrl}`;
   }
   const raw = isRecord(job) && isRecord(job.result) ? job.result : job;
@@ -30247,7 +30266,7 @@ function hasProjectCredentialStoreValue(
 /**
  * Providers with a default key in this machine's API key store (the file the
  * runtime and the CLI share), by name. Keys that moved out of
- * `.ade/local.yaml` live here now, so readiness counts them too. Reads only the
+ * `local.yaml` live here now, so readiness counts them too. Reads only the
  * provider index, never a key.
  */
 function readStoredApiKeyProviders(secretsDir: string): string[] {
@@ -30571,8 +30590,7 @@ function buildReadinessSnapshot(args: {
       : [];
   const projectConfig = values.projectConfig;
   const adeDir = resolveProjectAdeDir(connection.projectRoot);
-  const sharedConfigPath = path.join(adeDir, "ade.yaml");
-  const localConfigPath = path.join(adeDir, "local.yaml");
+  const localConfigPath = projectSettingsFile(connection.projectRoot);
   const attachedSocketAvailable =
     connection.mode === "runtime-socket" ||
     connection.mode === "desktop-socket";
@@ -30637,10 +30655,8 @@ function buildReadinessSnapshot(args: {
       workspaceRoot: connection.workspaceRoot,
       adeDir,
       projectInitialized,
-      sharedConfigPath,
-      sharedConfigPresent: fs.existsSync(sharedConfigPath),
       localConfigPath,
-      localConfigPresent: fs.existsSync(localConfigPath),
+      localConfigPresent: Boolean(localConfigPath && fs.existsSync(localConfigPath)),
     },
     desktop: {
       socketPath: connection.socketPath,
@@ -35463,7 +35479,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry, setMachineProjectReader },
+    { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -35816,7 +35832,7 @@ async function runServe(
   }
   const syncEnabled = syncRequested && syncCapableHome && serviceBrainPid == null;
   // A repository's name and icon, shared by every machine of the account.
-  // With sync off they stay in each project's `.ade/project-record.json`.
+  // With sync off they stay in `project-record.json` in each project's folder in DAEX's home.
   const [{ createMachineProjectRecords }, { getMachineAccountStores }, projectRecordIcons] = await Promise.all([
     import("./services/projects/projectRecords"),
     import("./services/account/machineAccountStores"),
@@ -35905,22 +35921,26 @@ async function runServe(
   } catch (error) {
     headlessProjectLogger.warn("project_registry.sibling_list_import_failed", { error: error instanceof Error ? error.message : String(error) });
   }
+  // After the start: it reads each project's folder.
+  setTimeout(() => {
+    void openProjectHomesInBackground(projectRegistry, {
+      refused: (record) => projectOpenStrikes.blocked(record.projectId) !== null,
+      logger: headlessProjectLogger,
+    });
+  }, 20_000).unref();
   // Machine-wide readers (the usage list's chat titles) use this list, with
   // refused projects left out, never a registry of their own.
   setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
-  // A refused project's folder is not read for account settings, nor counted
-  // for this cloud computer's disk report.
+  // A refused project's folder is not counted for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
-    // Asked on every account-settings read; with no refusal the project list is not needed.
+    // With no refusal the project list is not needed.
     if (!projectOpenStrikes.anyBlocked()) return false;
     const resolved = path.resolve(rootPath);
     const record = projectRegistry.list().find((entry) => entry.rootPath === resolved);
     return Boolean(record && projectOpenStrikes.blocked(record.projectId));
   };
-  setAccountConfigRootSkip(refusedRoot, layout.secretsDir);
   const brainAccountAuthService = getSharedAccountAuthService({
     secretsDir: layout.secretsDir,
-    projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
     logger: headlessProjectLogger,
   });
   // The account signed in on this machine, for the account project link the
@@ -36071,6 +36091,8 @@ async function runServe(
         ...publicAccountProjectFields(record, brainAccountUserId),
         ...(withMainFolders([record], brainAccountUserId())[0]?.isMain ? { isMain: true } : {}),
         ...(record.holdsCto ? { holdsCto: true } : {}),
+        // Its folder was not read: null would tell the phone "not on GitHub".
+        ...(!record.gitOriginUrl && scopeRegistry.isOpenBlocked(record.projectId) ? { repoOwner: undefined, repoName: undefined } : {}),
         ...overrides,
       },
     );
@@ -36310,7 +36332,8 @@ async function runServe(
         accountAccessToken: brainAccountAccessToken,
         readGithubToken: async () => {
           const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
-          return await createHeadlessGitHubService(process.cwd(), quiet, brainGithubAccountOptions())
+          // The Upstream sign-in has its own place in the order, and it waits for this check.
+          return await createHeadlessGitHubService(process.cwd(), quiet, { ...brainGithubAccountOptions(), withoutUpstream: true })
             .getGitTransportTokenOrThrowAsync()
             .catch(() => null);
         },
@@ -36327,6 +36350,7 @@ async function runServe(
     const identityTimer = setTimeout(ensureIdentity, 20_000);
     identityTimer.unref?.();
     brainAccountAuthService.onSignedIn(ensureIdentity);
+    onUpstreamGithubConnected(cloudGitIdentity.noteUpstreamConnected);
     // Global git credential helper + stale local helper repair (covers scouts,
     // manual clones, moved computers, and pre-update clones). Never overwrites
     // a helper a person configured.
@@ -36963,7 +36987,9 @@ async function runServe(
   /**
    * A phone's command or terminal typing over the sync channel: the same rule
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
-   * typing, counted only within the keep-awake's guard.
+   * typing, counted only within the keep-awake's guard. A live screen a person
+   * drives is told to the server too, which waits for it in a launch's sign-in
+   * wait: nothing else reports it. A chat or a terminal is in the activity report.
    */
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
     if (use === "terminal_input") {
@@ -36974,10 +37000,12 @@ async function runServe(
     if (!cloudKeepAwakeModule) return;
     const dot = use.action.indexOf(".");
     if (dot <= 0) return;
-    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(use.action.slice(0, dot), use.action.slice(dot + 1), use.args);
+    const [domain, action] = [use.action.slice(0, dot), use.action.slice(dot + 1)];
+    const kind = cloudKeepAwakeModule.cloudRemoteUseKind(domain, action, use.args);
     if (kind === "work") {
       noteRemoteInteraction();
       if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+      if (cloudKeepAwakeModule.isStillWatchingCall(domain, action)) void cloudRest?.noteRemoteWork();
     } else if (kind === "typing") {
       noteRemoteInteraction();
       if (cloudKeepAwake) cloudKeepAwake.noteTyping();
@@ -36992,7 +37020,7 @@ async function runServe(
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
     ? async <T>(
-        reason: string,
+        reason: CloudBusyReason,
         ttlMs: number,
         run: () => Promise<T>,
         options?: { noteUse?: boolean | ((result: T) => boolean) },
@@ -37114,7 +37142,8 @@ async function runServe(
   const registerHeadlessMobileProject = async (
     rootPath: string,
   ): Promise<SyncMobileProjectSummary> => {
-    const record = projectRegistry.add(rootPath, {
+    const { addProjectFolder } = await import("./services/projects/renamedFolder");
+    const record = await addProjectFolder(projectRegistry, rootPath, {
       catalogVisibility: "recent",
       registrationSource: "mobile",
     });
@@ -38028,7 +38057,7 @@ async function runServe(
         readAccountToken: async () => (brainAccountAuthService.getStatus().signedIn
           ? await brainAccountAuthService.getAccessToken().catch(() => null)
           : null),
-        relayBaseUrl: () => resolveWebhookRelayBaseUrl({ getJson: () => null }),
+        relayBaseUrl: resolveWebhookRelayBaseUrl,
         fetchImpl: (input, init) => fetch(input, init),
         logger: headlessProjectLogger,
       },
@@ -38076,6 +38105,20 @@ async function runServe(
   const cloudWaits = cloudInstanceId && !embedded && isAdeCloudComputer()
     ? await import("./services/cloudChats/cloudRestSave")
     : null;
+  /** Reads (`check`) or pushes the work of every project on this computer. A project added meanwhile, or open but missing from the list, was not read: it counts as failed. */
+  const pushEveryProject = async (args: Omit<Parameters<typeof import("./services/power/cloudPushWork").pushCloudComputerWork>[0], "projects" | "logger">) => {
+    const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
+    const read = new Set(projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId));
+    const tally = await pushCloudComputerWork({
+      ...args,
+      projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
+      logger: headlessProjectLogger,
+    });
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
+    if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
+    return { ...tally, failed: tally.failed + unread };
+  };
   scopeRegistry = new ProjectScopeRegistry(projectRegistry, {
     runtimeSocketPath: socketPath,
     ...(scouts ? { scouts: scouts.link } : {}),
@@ -38113,6 +38156,18 @@ async function runServe(
     // An embedded guest can't reach other machines, so it owns no moves (and
     // its chat services never sweep any).
     ...(embedded ? {} : { crossMachineHandoffTransport: () => crossMachineHandoffTransport }),
+    ...(embedded ? {} : {
+      readComputerWork: async () => {
+        const readWork = () => pushEveryProject({ check: true });
+        if (!cloudKeepAwake) return await readWork();
+        const { readComputerWorkForDelete } = await import("./services/power/cloudPushWork");
+        return await readComputerWorkForDelete({
+          // A write from another machine counts from its first moment; its hold comes only after ten seconds.
+          readBusy: async () => ({ reasons: restartWouldCut((await cloudKeepAwake.readBusyState()).reasons) }),
+          readWork,
+        });
+      },
+    }),
     ...(embedded ? {} : { releaseRemoteWorkDevices: (event: RemoteWorkTurnRelease) => releaseRemoteWorkDevices?.(event) }),
     ...(embedded ? {} : { releaseRemoteWorkOfEndedChat: (event: RemoteWorkChatEnded) => releaseRemoteWorkOfEndedChat?.(event) }),
     syncRuntime: {
@@ -38554,7 +38609,6 @@ async function runServe(
     agentMachineBridge ??= import("./services/account/agentMachineBridge").then(
       ({ createAgentMachineBridge }) => createAgentMachineBridge({
         appVersion: VERSION,
-        projectRoots: () => projectRegistry.list().map((project) => project.rootPath),
         logger: headlessProjectLogger,
         // A checkout there under an earlier address of the repository (a rename) is its copy.
         accountProjects: () => accountProjectsOnThisComputer(brainAccountUserId()),
@@ -39247,17 +39301,18 @@ async function runServe(
   const sendCloudChatMessage = async (
     projectId: string,
     sessionId: string,
-    message: { text: string; clientSendId: string; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
+    message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
   ) => {
     const chat = (await cloudChatRuntime(projectId)).agentChatService;
     if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
-    await chat.sendMessage({
+    assertSendTaken(await chat.sendMessage({
       sessionId,
       text: message.text,
       clientSendId: message.clientSendId,
+      ...(message.clientSubmittedAtMs !== undefined ? { clientSubmittedAtMs: message.clientSubmittedAtMs } : {}),
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(message.compactFirst !== undefined ? { compactFirst: message.compactFirst } : {}),
-    });
+    }));
   };
   // A queued message waits until the chat's running turn is over (an event wait, at most 30 minutes).
   // A tracked agent CLI takes a queued message at its prompt, held for a running turn.
@@ -39563,6 +39618,7 @@ async function runServe(
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
           projectId: record.projectId,
+          rootPath: record.rootPath,
           booted: () => bootedProjectRuntime(record.projectId),
           open: async () => (await scopeRegistry.get(record.projectId)).runtime,
         })),
@@ -39906,18 +39962,15 @@ async function runServe(
       remoteProviderSignIn,
       pushCloudWork: holdCloudWork
         ? async ({ check, message }: { check: boolean; message?: string | null }) => {
-            const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
             return await holdCloudWork(
               "push_work",
               10 * 60_000,
-              () => pushCloudComputerWork({
+              () => pushEveryProject({
                 check,
                 message,
                 ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-                logger: headlessProjectLogger,
               }),
               { noteUse: !check },
             );
@@ -40843,14 +40896,6 @@ async function runServe(
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
     );
-    // Match the active sync-host/desktop project priority so a project Clerk
-    // issuer cannot send the brain to a different directory Worker.
-    const accountProjectRoots = () => {
-      const activeProjectId = scopeRegistry.getActiveSyncHostProjectId();
-      if (!activeProjectId) return [];
-      const activeProject = projectRegistry.get(activeProjectId);
-      return activeProject ? [activeProject.rootPath] : [];
-    };
     // Publishing this machine to the account directory advertises "reach me
     // here", so like the relay tunnel it belongs to whichever brain actually
     // holds the machine-wide sync host lease. A second brain publishing its own
@@ -41025,7 +41070,6 @@ async function runServe(
       accountMachinePublisher = createBrainAccountMachinePublisherService({
         secretsDir: layout.secretsDir,
         runningVersion: VERSION,
-        projectRoots: accountProjectRoots,
         isSyncEnabled: () => syncEnabled,
         logger: headlessProjectLogger,
         getSnapshot: async () => {
@@ -41079,7 +41123,6 @@ async function runServe(
             return [];
           }
         },
-        directoryBaseUrl: () => process.env.ADE_ACCOUNT_DIRECTORY_URL?.trim() || undefined,
         // Only with sync on: a brain started with --no-sync keeps the account
         // list out of it, like every other account store.
         onPublished: (event) => {
@@ -41599,7 +41642,7 @@ async function runServe(
           nextScheduledWakeAtMs: summary.nextScheduledWakeAtMs ?? null,
         };
       },
-      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
+      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
       getTrafficCopAuth: async () => {
         const tc = await resolveSharedTrafficCopContext({
           secretsDir: layout.secretsDir,
@@ -41733,9 +41776,7 @@ async function runServe(
     const readAccountOtherMachines = createAccountOtherMachinesReader({
       account: brainAccountAuthService,
       secretsDir: layout.secretsDir,
-      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-      }),
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     });
     const readFacts = () => readBrainCleanIdleExitFacts({
       supervised: () => serviceSupervised,
@@ -42159,13 +42200,14 @@ function isFailedServiceManagerResult(value: unknown): boolean {
 async function runInit(
   targetPath: string | null,
 ): Promise<{ project: unknown; registryPath: string }> {
-  const [{ resolveMachineAdeLayout }, { ProjectRegistry }] = await Promise.all([
+  const [{ resolveMachineAdeLayout }, { ProjectRegistry }, { addProjectFolder }] = await Promise.all([
     import("./services/projects/machineLayout"),
     import("./services/projects/projectRegistry"),
+    import("./services/projects/renamedFolder"),
   ]);
   const layout = resolveMachineAdeLayout();
   const registry = new ProjectRegistry(layout);
-  const project = registry.add(resolveCliPathArg(targetPath ?? process.cwd()), {
+  const project = await addProjectFolder(registry, resolveCliPathArg(targetPath ?? process.cwd()), {
     catalogVisibility: "recent",
     registrationSource: "cli-explicit",
   });
@@ -49553,12 +49595,6 @@ async function runAccountLogin(
     return result;
   };
 
-  // Register the invoking project's root so the daemon can read this project's
-  // CLERK_* secrets when it starts the login. `ade login` connects with
-  // autoRegisterProject:false, so the config root is otherwise never registered
-  // and startLogin reports "unconfigured" even when the project has the secrets.
-  const { projectRoot } = resolveRoots(options);
-
   // Track either pending flow so every non-success exit drops daemon-held
   // verifier/secret state. Cleared on success so a completed login is not cancelled.
   let pendingSessionId: string | null = null;
@@ -49604,7 +49640,19 @@ async function runAccountLogin(
       );
     }
 
-    const finishSignedIn = (authStatus: JsonObject): { output: string; exitCode: number } => {
+    const finishSignedIn = async (authStatus: JsonObject): Promise<{ output: string; exitCode: number }> => {
+      // "Signed in" is what the next command will find, not what this sign-in
+      // said about itself: an older brain can answer that without a saved session.
+      const saved = await runAccountAction("status");
+      const isAnotherAccount = asString(saved.userId) !== null
+        && asString(authStatus.userId) !== null
+        && asString(saved.userId) !== asString(authStatus.userId);
+      if (saved.signedIn !== true || isAnotherAccount) {
+        process.stderr.write(
+          `${BRAND.NAME} could not save your sign-in on this computer${isAnotherAccount ? ", so the earlier account is still signed in" : ", so you are not signed in"}. Run \`daex login\` again.\n`,
+        );
+        return { output: formatOutput(saved, options, "account-auth"), exitCode: 1 };
+      }
       const identity = asString(authStatus.email)
         ?? asString(authStatus.name)
         ?? asString(authStatus.userId)
@@ -49632,7 +49680,7 @@ async function runAccountLogin(
       const finalPoll = await runAccountAction(pollAction, { sessionId });
       const finalPollStatus = asString(finalPoll.status);
       const authStatus = isRecord(finalPoll.authStatus) ? finalPoll.authStatus : finalPoll;
-      if (finalPollStatus === "signed_in") return finishSignedIn(authStatus);
+      if (finalPollStatus === "signed_in") return await finishSignedIn(authStatus);
       process.stderr.write(`${BRAND.NAME} account sign-in timed out.\n`);
       return {
         output: formatOutput({ signedIn: false }, options, "account-auth"),
@@ -49652,7 +49700,6 @@ async function runAccountLogin(
       onStarted?: () => Promise<void>,
     ): Promise<{ output: string; exitCode: number }> => {
       const answer = await runAccountAction("startDeviceLogin", {
-        projectRoot,
         ignoreEnvCredential: plan.explicitHeadless || options.headless,
         // Nobody can click Retry here (a fresh ADE Cloud computer signs in this
         // way seconds after boot, before its network is up): the brain keeps
@@ -49678,7 +49725,7 @@ async function runAccountLogin(
         const poll = readDeviceSignInPoll(
           await runAccountAction("pollDeviceLogin", { sessionId: device.sessionId }),
         );
-        if (poll.kind === "signed_in") return finishSignedIn(poll.authStatus);
+        if (poll.kind === "signed_in") return await finishSignedIn(poll.authStatus);
         if (poll.kind === "waiting") {
           intervalSec = poll.intervalSec ?? intervalSec;
           if (Number.isFinite(deadlineMs) && Date.now() >= deadlineMs) {
@@ -49693,7 +49740,7 @@ async function runAccountLogin(
 
     if (mode === "device") return await runDeviceFlow();
 
-    const start = await runAccountAction("startLogin", { projectRoot });
+    const start = await runAccountAction("startLogin");
     const sessionId = asString(start.sessionId);
     // A sign-up on DAEX Web's sign-in page records the CLI as where it came from, and goes through daex.dev
     // first so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
@@ -49737,7 +49784,7 @@ async function runAccountLogin(
     let otherDevice: DeviceSignInStart | null = null;
     if (!deviceSignInUnavailable) {
       try {
-        otherDevice = readDeviceSignInStart(await runAccountAction("startDeviceLogin", { projectRoot }));
+        otherDevice = readDeviceSignInStart(await runAccountAction("startDeviceLogin"));
         otherDeviceSessionId = otherDevice?.sessionId ?? null;
       } catch {
         // Fixed fallback only: the browser sign-in below needs none of this.
@@ -49773,7 +49820,7 @@ async function runAccountLogin(
       sleep,
       write: (text) => process.stderr.write(text),
     });
-    if (result.winner === "browser") return finishSignedIn(result.authStatus);
+    if (result.winner === "browser") return await finishSignedIn(result.authStatus);
     if (result.winner === "device") {
       // The other device won. Close this machine's listener first, so the
       // browser tab that is still open here cannot complete a second time.
@@ -49783,7 +49830,7 @@ async function runAccountLogin(
         // The listener expires on its own.
       }
       otherDeviceSessionId = null;
-      return finishSignedIn(result.authStatus);
+      return await finishSignedIn(result.authStatus);
     }
     // The browser sign-in was still open at the deadline: one last look at it.
     if (!result.browserStatus) return timedOut("pollLogin", sessionId);

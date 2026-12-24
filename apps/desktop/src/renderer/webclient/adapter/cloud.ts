@@ -235,6 +235,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
       update: (id) => api.update(id),
+      signIn: (id, ask) => api.signInComputer(id, ask),
     }, instanceId, args);
     return result ?? { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
   } catch (error) {
@@ -504,9 +505,13 @@ export function createWebCloudNamespace(
         { fallback: null, idempotent: true, authoritative: true, retainLastRead: false },
       );
     } catch (error) {
-      // A brain too old to have the command leaves the plan and hours to the server.
-      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly(ownAccountRead);
-      throw error;
+      // The account is the server's, so a computer that can't answer never hides it: a brain too old
+      // to have the command, a computer without the project this tab last opened, a drop mid-read.
+      if (!(error instanceof UnsupportedRemoteCommandError)) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : null;
+        forwardSignalToSentry("web.cloud_list_computer_failed", { code }, "cloud_list_computer_failed", "info");
+      }
+      return await accountOnly(ownAccountRead);
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);
@@ -646,7 +651,9 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
+            ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
           });
         case "freeLane":
           return await life.freeLane({ instanceId: needInstance() });

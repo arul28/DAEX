@@ -24,18 +24,12 @@ import type { CloudChatMessageQueue, CloudChatQueueDrainResult } from "./cloudCh
 import type { CloudRestSave } from "./cloudRestSave";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { cloudFreezeHolds } from "../power/cloudDeleteFreeze";
+import type { HoldCloudWork } from "../power/cloudKeepAwake";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
   warn: (event: string, meta?: Record<string, unknown>) => void;
 };
-
-type HoldFor = <T>(
-  reason: string,
-  ttlMs: number,
-  run: () => Promise<T>,
-  options?: { noteUse?: boolean | ((result: T) => boolean) },
-) => Promise<T>;
 
 /** The server's idle cleanup runs on the computer for at most this long after its push or save. */
 const CLEANUP_WINDOW_MS = 10 * 60_000;
@@ -46,8 +40,9 @@ const USE_REPORT_WAIT_MS = 5_000;
 /** The server's drain exec gets its answer by then; the drain goes on after it. */
 const DRAIN_ANSWER_MS = 25_000;
 /**
- * The idle step's save, lane backups first. Three idle minutes plus this stay
- * under the provider's own 5-minute sleep; a save it cuts short is not current.
+ * The idle step's save, lane backups first. The pings of the idle step hold the
+ * provider's own 5-minute sleep back while it runs (`CLOUD_REST_STEPS_PING_MS`);
+ * a save that sleep cuts short is not current.
  */
 const IDLE_SAVE_BUDGET_MS = 90_000;
 /** The cleanup's save: inside the server's 4-minute exec, with room for the brain's start. */
@@ -63,7 +58,7 @@ export type CloudComputerRestDeps = {
   api: () => Promise<CloudApiClient | null>;
   logger: Logger;
   /** Holds the computer awake for one named step (`holdCloudWork`); null on a brain with no keep-awake. Read when used. */
-  holdFor: () => HoldFor | null;
+  holdFor: () => HoldCloudWork | null;
   now?: () => number;
 };
 

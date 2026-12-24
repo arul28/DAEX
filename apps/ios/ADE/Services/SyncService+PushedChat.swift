@@ -69,8 +69,10 @@ extension SyncService {
     guard let fleetKey = AccountService.shared.fleetKey(forAccountMachineKey: owner),
           let connection = machineFleet?.connection(for: fleetKey), !connection.isChatSubscribed(sessionId)
     else { return false }
+    connection.readsPushedChat = isAway
     if isAway { connection.start() }
     defer {
+      connection.readsPushedChat = false
       if isAway, UIApplication.shared.applicationState == .background { connection.stopForBackground() }
     }
     await waitForPush(upTo: .seconds(10)) { connection.isLive }

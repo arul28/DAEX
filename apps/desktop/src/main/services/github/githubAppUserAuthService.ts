@@ -85,6 +85,8 @@ export type GitHubAppUserAuthCredentialStore = {
     key: string,
     mutator: (current: string | null) => string | null | undefined,
   ): void;
+  /** Waits, without blocking the thread, until no other process has the store's lock. Never throws. */
+  waitUntilWritable?(key: string): Promise<boolean>;
   /** A stable name for the underlying storage, shared by every store over it. */
   credentialStoreIdentity?(): string;
 };
@@ -754,7 +756,7 @@ export function createGitHubAppUserAuthService(args: {
   };
 
   /**
-   * Persists a successful refresh, with ONE immediate retry.
+   * Persists a successful refresh, with ONE retry as soon as the store is free.
    *
    * By the time this runs GitHub has already spent the stored refresh token, so
    * a write that never lands leaves that spent token on disk for the next
@@ -763,10 +765,10 @@ export function createGitHubAppUserAuthService(args: {
    * in milliseconds: a peer holding the file lock, a momentary permission
    * error. One retry converts most of that window into a durable record.
    */
-  const persistRefreshSuccessDurably = (
+  const persistRefreshSuccessDurably = async (
     refreshed: GitHubAppUserTokenRecord,
     storedRefreshToken: string,
-  ): PersistedRefreshSuccess => {
+  ): Promise<PersistedRefreshSuccess> => {
     try {
       return persistRefreshSuccess(refreshed, storedRefreshToken);
     } catch (error) {
@@ -774,6 +776,7 @@ export function createGitHubAppUserAuthService(args: {
         error: error instanceof Error ? error.message : String(error),
         userLogin: refreshed.userLogin,
       });
+      await args.credentialStore?.waitUntilWritable?.(GITHUB_APP_USER_TOKEN_KEY);
       return persistRefreshSuccess(refreshed, storedRefreshToken);
     }
   };
@@ -830,7 +833,7 @@ export function createGitHubAppUserAuthService(args: {
       }
       let persisted: PersistedRefreshSuccess;
       try {
-        persisted = persistRefreshSuccessDurably(refreshed, storedRefreshToken);
+        persisted = await persistRefreshSuccessDurably(refreshed, storedRefreshToken);
       } catch (error) {
         // The POST succeeded, so the refresh token on disk is already spent and
         // this record is the only live credential there is. Falling into the
@@ -959,13 +962,13 @@ export function createGitHubAppUserAuthService(args: {
    * outcome to record, and a lease left held makes every peer wait out the full
    * minute for a refresh nobody is running.
    */
-  const recoverUnpersistedRefresh = (record: UsableRefreshRecord): UnpersistedRecovery | null => {
+  const recoverUnpersistedRefresh = async (record: UsableRefreshRecord): Promise<UnpersistedRecovery | null> => {
     const coordinator = coordinatorFor(storeIdentity);
     const pending = coordinator.unpersisted;
     if (!pending || pending.spentRefreshToken !== record.refreshToken) return null;
     let storedRefreshToken = pending.spentRefreshToken;
     try {
-      const persisted = persistRefreshSuccessDurably(pending.record, pending.spentRefreshToken);
+      const persisted = await persistRefreshSuccessDurably(pending.record, pending.spentRefreshToken);
       coordinator.unpersisted = null;
       if (!persisted.written) {
         // The store holds a different credential now — a sign-out or a finished
@@ -1004,7 +1007,7 @@ export function createGitHubAppUserAuthService(args: {
       const lease = acquireRefreshLease();
       if (lease.outcome === "fresh") return lease.record;
       if (lease.outcome === "acquired") {
-        const recovery = recoverUnpersistedRefresh(lease.record);
+        const recovery = await recoverUnpersistedRefresh(lease.record);
         if (recovery?.action === "serve") return recovery.record;
         return recovery
           ? await runRefreshPost(recovery.record, recovery.storedRefreshToken)

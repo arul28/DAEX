@@ -148,6 +148,12 @@ export type AccountAppTokenClientOptions = {
   /** `desktop` and `cli` get a browser page at the end of a sign-in. */
   clientKind: GithubAppClientKind;
   holdMarginMs?: number;
+  /**
+   * Another GitHub sign-in the account server keeps than the DAEX GitHub App's
+   * (DAEX Upstream): where to ask, what the question also says, the longest
+   * one answer is used, and when to ask again after the sign-in ended.
+   */
+  tokenRoute?: { path: string; body: Record<string, unknown>; maxHoldMs: number; retryEndedMs: number };
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   logger?: {
@@ -426,9 +432,11 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     rejectedSha: string | null,
     previous: AccountAppCacheEntry | null,
   ): Promise<AccountAppTokenResult> => {
-    const answer = await directoryRequest("POST", GITHUB_APP_PATHS.token, rejectedSha
-      ? { reason: "rejected", rejectedTokenSha256: rejectedSha }
-      : { reason: "expired" });
+    const route = options.tokenRoute;
+    const answer = await directoryRequest("POST", route?.path ?? GITHUB_APP_PATHS.token, {
+      ...route?.body,
+      ...(rejectedSha ? { reason: "rejected", rejectedTokenSha256: rejectedSha } : { reason: "expired" }),
+    });
     if ("error" in answer) {
       if (answer.error === "signed_out") {
         return { ok: false, state: "signed_out", reason: null, retryAtEpochMs: null };
@@ -449,7 +457,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
         writeEntry(userId, {
           state: "active",
           accessToken,
-          useUntilEpochMs: accountAppUseUntil(receivedAt, useForSec, holdMarginMs),
+          useUntilEpochMs: Math.min(accountAppUseUntil(receivedAt, useForSec, holdMarginMs), receivedAt + (route?.maxHoldMs ?? Infinity)),
           generation: generation ?? undefined,
           githubLogin,
           githubUserId: finiteNumber(answer.body.githubUserId),
@@ -469,7 +477,7 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
       return negative(userId, "not_connected", RETRY_NOT_CONNECTED_MS, null, null);
     }
     if (answer.status === 409 && code === "needs_reauth") {
-      return negative(userId, "needs_reauth", RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
+      return negative(userId, "needs_reauth", route?.retryEndedMs ?? RETRY_NEEDS_REAUTH_MS, errorReasonOf(answer.body), previous);
     }
     if (answer.status === 503 && code === "github_app_not_configured") {
       return negative(userId, "unsupported", RETRY_UNSUPPORTED_MS, "not_configured", previous);

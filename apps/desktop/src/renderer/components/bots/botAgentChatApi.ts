@@ -24,7 +24,8 @@ import { BOT_ASK_MAX_TEXT_CHARS, isBotQueuedSend, type BotChatPushPayload, type 
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
 import { boundChatRefusal, boundChatRefusals, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
-import { personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
+import { createEventCursor, personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
+import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
 import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, subscribeBots } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
@@ -98,9 +99,11 @@ const BOT_EVENT_ACTIVE_WINDOW_MS = 30_000;
 function createBotEventDrain(
   botId: BotId,
   streamEvents: (cursor: number) => Promise<PersonalChatStreamEventsResult>,
+  /** Some events may be missing: the panes read the history again. */
+  onMissed: () => void,
 ): { subscribe: (listener: (event: AgentChatEventEnvelope) => void) => () => void; noteActive: () => void } {
   const listeners = new Set<(event: AgentChatEventEnvelope) => void>();
-  let cursor = 0;
+  const cursor = createEventCursor();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let reading = false;
   let lastReadAt = 0;
@@ -127,10 +130,9 @@ function createBotEventDrain(
     reading = true;
     lastReadAt = Date.now();
     try {
-      const result = await streamEvents(cursor);
-      cursor = result.nextCursor ?? cursor;
-      const events = result.events ?? [];
-      if (events.length) lastActiveAt = Date.now();
+      const { events, missed } = cursor.take(await streamEvents(cursor.at()));
+      // After a restart of its home the next read brings the new count's events.
+      if (events.length || missed) lastActiveAt = Date.now();
       for (const entry of events) {
         const envelope = personalEnvelopeFromPayload((entry.payload ?? {}) as Record<string, unknown>);
         if (!envelope) continue;
@@ -138,6 +140,7 @@ function createBotEventDrain(
           try { listener(envelope); } catch { /* a listener's failure is its own */ }
         }
       }
+      if (missed) onMissed();
     } catch {
       // Transient: the next read retries while the turn is active. The pane's own recovery re-reads history.
     } finally {
@@ -211,6 +214,8 @@ function createBotChatPush(
   target: () => BotMachineTarget | null,
   drain: { subscribe: (listener: (event: AgentChatEventEnvelope) => void) => () => void },
   streamEvents: (cursor: number) => Promise<PersonalChatStreamEventsResult>,
+  /** As the drain's. */
+  onMissed: () => void,
 ): { subscribe: (listener: (event: AgentChatEventEnvelope) => void) => () => void } {
   const listeners = new Set<(event: AgentChatEventEnvelope) => void>();
   let stopPush: (() => void) | null = null;
@@ -270,6 +275,7 @@ function createBotChatPush(
         }
       } catch {
         // The gap stays unread; the pane's own history read covers it.
+        if (run === generation) onMissed();
       }
       if (run !== generation) return;
     }
@@ -595,10 +601,12 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     return await savedChats.read({ machineKey: home.machineKey, chatId: home.sessionId, ...(args.before != null ? { before: args.before } : {}) });
   };
 
+  const resyncs = new Map<(event: AgentChatEventEnvelope) => void, () => void>();
+  const onMissed = () => { for (const resync of [...resyncs.values()]) resync(); };
   const drain = createBotEventDrain(botId, (cursor) =>
-    call<PersonalChatStreamEventsResult>("streamEvents", { cursor, limit: 200 }));
+    call<PersonalChatStreamEventsResult>("streamEvents", { cursor, limit: 200 }), onMissed);
   const chatPush = createBotChatPush(botId, () => home.target, drain, (cursor) =>
-    call<PersonalChatStreamEventsResult>("streamEvents", { cursor, limit: 200 }));
+    call<PersonalChatStreamEventsResult>("streamEvents", { cursor, limit: 200 }), onMissed);
   // A project's CTO scout: one subscription to its project runtime's pushed
   // chat stream on the home, shared by every listener on the page.
   const pushListeners = new Set<(event: AgentChatEventEnvelope) => void>();
@@ -610,7 +618,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
         for (const each of [...pushListeners]) {
           try { each(envelope); } catch { /* a listener's failure is its own */ }
         }
-      }, pin);
+      }, pin, { onResync: onMissed });
     }
     return () => {
       pushListeners.delete(listener);
@@ -873,6 +881,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     }
     await home.opening?.();
     const result = await call<unknown>("send", args);
+    assertSendTaken(result);
     if (isBotQueuedSend(result)) noteBotSendQueued(botId);
     else drain.noteActive();
   };
@@ -1039,14 +1048,18 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       ? Promise.resolve({ dataUrl: "" })
       : call<{ dataUrl: string }>("getImageDataUrl", { path })),
     // A resting cloud home is never read live: its stream would wake it.
-    onEvent: (listener: (event: AgentChatEventEnvelope) => void) => {
+    onEvent: (listener: (event: AgentChatEventEnvelope) => void, _pin?: unknown, options?: { onResync?: () => void }) => {
       if (home.resting || !home.target) {
         restingListeners.add(listener);
         return () => { restingListeners.delete(listener); };
       }
       // A project's CTO scout: its project runtime on the home pushes its chat's events.
-      if (home.projectPin) return subscribePushed(home.projectPin, listener);
-      return chatPush.subscribe(listener);
+      const stop = home.projectPin ? subscribePushed(home.projectPin, listener) : chatPush.subscribe(listener);
+      if (options?.onResync) resyncs.set(listener, options.onResync);
+      return () => {
+        resyncs.delete(listener);
+        stop();
+      };
     },
   } satisfies PartialAgentChatApi;
   const bound: Pick<MachineBoundAgentChatApi, "consumeQueuedByAccount" | "holdsSend"> = {

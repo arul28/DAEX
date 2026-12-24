@@ -372,7 +372,23 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
 - **`clientSendId`:** an unconfirmed send keeps its id per chat and payload, so
   a retry never writes twice. The brain writes the id on the message
   (`user_message.clientSendId`); a pane that sees it treats the send as
-  delivered.
+  delivered. A steer's first row carries it too (`chat.steer` takes
+  `clientSendId`); its later rows name only the steer. A send through the
+  account's queue does the same: its retry goes under the same id, which the
+  account takes once, until the queue or the chat shows what became of it.
+- **A message to a busy chat** shows at Enter (`outgoingMessages.ts`), marked
+  "Sending…", where it will stay: in the conversation, or in the queue above the
+  box. It gives way to its row by send id or steer id. Several go out one after
+  another; one still waiting for its turn is saved to the chat's draft when the
+  window goes away. Stop with "clear" gives back every one the agent does not
+  have: the brain refuses one that came in before the Stop. An ordinary send
+  whose queue is full comes back too (`chatQueueFull.ts`). The same words count
+  as a repeat of an earlier send only when that one was in doubt at Enter.
+- **A row that does not come.** When a message has arrived and the chat does not
+  show it, the pane reads the chat's newest part again, up to four times
+  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last, and
+  for a message sent over a minute ago one that worked is enough. It also reads
+  once each time the live feed says it may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.
 
@@ -1033,7 +1049,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
 `shared/pendingInputAnswers.ts` (iOS mirrors):
 
 1. Selection and note both travel; typing never deselects.
-2. The Send label is the payload receipt (`Send 1`, `Send 1 + note`, …).
+2. The Send label is the payload receipt (`Send`, `Send with note`, `Send 3 picks`, …).
 3. Multi-question Send needs every answer, except a lone typed reply
    (`isLoneTypedReply`), which marks the rest
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
@@ -1056,6 +1072,39 @@ list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 (declining clears the draft); `esc` again declines. The free-text answer **is** the composer's editor (chips,
 paste and attachments work); secret answers use a masked input. Responses go
 through `ade.agentChat.respondToInput`.
+
+### What an answer shows
+
+Providers differ in what they can say about a choice, so the card reads it from
+what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
+`WorkQuestionOptions.swift`, which bundles the same `toolLogos.json`). The
+`value` sent back is never changed.
+
+- **Layout** (`answerLayout`): up to three choices with a `preview` are pictures
+  side by side, with their words under them. Past that (past two in a narrow
+  desktop card) the choices fold into a list, a line each with a **View**
+  button, and one picture shows at a time: beside the list on a wide desktop
+  card, which keeps its size as you look around, else up close. A choice with a
+  description is a tile; short words alone are reply bubbles, on one row with
+  the field.
+- **Picture** (`readOptionPicture`): HTML (named by `previewFormat`, or sniffed,
+  since Claude names none) is a still page, scaled to its place; a fenced block
+  is code in its colors; box lines and `+--` are a sketch with its columns kept;
+  the rest is Markdown (most agents send that), told from a sketch by its
+  headings, lists and tables. **View** opens it up close, where its words can be
+  read out and, on desktop, selected. A preview keeps its own keys: Enter on a
+  link there never sends, Escape only leaves it, and the numbers still pick.
+- **A page is inert:** no script, no network (a policy ahead of the agent's own
+  markup), no link to follow. Desktop: a sandboxed frame without
+  `allow-scripts`. iPhone: a web view with page scripts off that refuses every
+  navigation after its own first load.
+- **The real thing it names:** a color code becomes a swatch, a model or its
+  maker that provider's logo, a known tool its own logo. Nothing is guessed.
+- **"(Recommended)"** in a label (Claude, Codex, Antigravity) is read into
+  `recommended` and shown as "Claude's pick".
+
+An older iPhone shows an HTML `preview` as its source, behind the arrow that
+opens it.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
@@ -1135,12 +1184,12 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 
 | Runtime | Fields filled |
 |---|---|
-| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). |
-| Codex | Full (`requestUserInput`); `isBlocking: false` is non-blocking. |
+| Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
+| Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
 | Cursor | Full via `normalizeCursorControlQuestions`. |
-| OpenCode | header, multiSelect, freeform, description. |
+| OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
-| Pi | DAEX `ask_user` (question, header, choices). |
+| Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
 | Droid | header and string options only. |
 
 ## Presentation profiles

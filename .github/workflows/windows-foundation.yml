@@ -138,6 +138,7 @@ jobs:
           src/services/credentials/credentialStore.test.ts
           src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
+          src/services/projects/projectHome.test.ts
           src/services/projects/projectIconResolver.test.ts
           src/services/projects/projectRegistry.test.ts
           src/services/runtime/adeCliShim.test.ts
@@ -190,6 +191,8 @@ jobs:
           src/main/services/chat/codexApprovalContainment.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
+          src/main/services/lanes/laneEnvironmentService.test.ts
+          src/main/services/chat/scheduledWorkCheck.test.ts
           src/main/services/lanes/laneStorageLifecycle.test.ts
           src/main/services/lanes/deletedLaneSnapshots.test.ts
           src/main/services/chat/piSession.test.ts

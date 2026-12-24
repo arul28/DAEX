@@ -7,7 +7,7 @@
  * desktop alone runs it, after it checks each lane for work not on GitHub.
  */
 
-import type { CloudInstance } from "../../../account-directory/src/cloud/contract";
+import type { CloudComputerSignInAnswer, CloudInstance } from "../../../account-directory/src/cloud/contract";
 import { cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
 import { cloudResourcesOfInstance } from "./cloudMachineOfInstance";
 import { BRAND } from "./brand";
@@ -22,7 +22,47 @@ export type CloudMachineLifecycleOps = {
   resize(instanceId: string, resources: { cpu?: number; memory?: number; disk?: number }, computerIdle: boolean, origin?: "mcp"): Promise<string>;
   backup(instanceId: string): Promise<unknown>;
   update(instanceId: string): Promise<unknown>;
+  /** One step of "Sign in again" (`POST .../sign-in`). */
+  signIn(instanceId: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer>;
 };
+
+/** `started`: not the first ask, so it never wakes the computer. `origin: "mcp"` as for `wake`. */
+export type CloudSignInAsk = { started?: true; origin?: "mcp" };
+
+/** How often "Sign in again" asks how far the computer is, and when it stops asking: a slow wake with an update takes a few minutes. */
+const SIGN_IN_ASK_EVERY_MS = 4_000;
+const SIGN_IN_WAIT_MS = 8 * 60_000;
+/** Asks in a row that may get no answer before it gives up: the computer signs in without them. */
+const SIGN_IN_LOST_ASKS = 5;
+
+/** No answer (offline, a timeout) or a server fault, not a refusal: both clients' errors carry the HTTP status, 0 for none. */
+function isLostAnswer(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && (status === 0 || status >= 500);
+}
+
+/** "Sign in again", step by step: the server wakes the computer, hands it a sign-in, and says when it is in. */
+async function signInCloudComputer(ops: CloudMachineLifecycleOps, instanceId: string, origin?: "mcp"): Promise<CloudMachineActionResult> {
+  let lost = 0;
+  const endsAt = Date.now() + SIGN_IN_WAIT_MS;
+  for (let ask = 0; Date.now() < endsAt; ask += 1) {
+    if (ask > 0) await new Promise<void>((resolve) => { setTimeout(resolve, SIGN_IN_ASK_EVERY_MS); });
+    let answer: CloudComputerSignInAnswer;
+    try {
+      answer = await ops.signIn(instanceId, ask > 0 ? { started: true } : origin ? { origin } : {});
+      lost = 0;
+    } catch (error) {
+      lost += 1;
+      if (ask === 0 || lost > SIGN_IN_LOST_ASKS || !isLostAnswer(error)) throw error;
+      continue;
+    }
+    if (answer.state === "done") return { ok: true, blocker: null, message: `Signed in to ${BRAND.NAME} again.` };
+    if (answer.state === "needs_approval") {
+      return { ok: true, blocker: null, message: "Approve its sign-in on the page, and it signs in on its own.", approvalUrl: answer.approvalUrl };
+    }
+  }
+  return { ok: false, blocker: null, message: "It hasn't signed in yet. Try again in a few minutes." };
+}
 
 /**
  * A refusal from the server: its sentence, its error code, a disk refusal's
@@ -99,6 +139,8 @@ export async function runCloudMachineLifecycleAction(
     case "update":
       await ops.update(instanceId);
       return { ok: true, blocker: null, message: "Updating. It restarts and is back in a few minutes." };
+    case "sign-in":
+      return await signInCloudComputer(ops, instanceId, args.origin === "mcp" ? "mcp" : undefined);
     case "resize": {
       const origin = args.origin === "mcp" ? "mcp" : undefined;
       const shape = args.shape === undefined ? null : cloudShape(args.shape);

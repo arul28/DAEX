@@ -5,6 +5,7 @@ import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
 import { cloudLaunchOs, cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
 import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { repositoryLabel } from "../../../shared/codeHost";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { sameRepositoryNow } from "../../state/useRepositoryCopies";
 import type { OpenProjectBinding } from "../../../shared/types/core";
@@ -60,7 +61,7 @@ export function cloudLaneRestartProblem(lane: CloudLaneWithoutComputer, binding:
   if (!lane.branchRef) return `${BRAND.NAME} never learned this lane's branch. Start a new lane on ${BRAND.CLOUD_NAME} instead.`;
   if (!binding) return `Open the lane's project in ${BRAND.NAME} to start it.`;
   const here = normalizeGitRemoteIdentity(originUrl);
-  if (lane.projectOrigin && !sameRepositoryNow(here, lane.projectOrigin)) return `Open ${lane.projectOrigin} in ${BRAND.NAME} to start it there.`;
+  if (lane.projectOrigin && !sameRepositoryNow(here, lane.projectOrigin)) return `Open ${repositoryLabel(lane.projectOrigin) ?? "the lane's project"} in ${BRAND.NAME} to start it there.`;
   return null;
 }
 

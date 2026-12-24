@@ -31,8 +31,8 @@ import {
  *
  * The account settings store lives in the brain, so every read and write goes
  * through the `account_settings` bridge. When the brain has no store (a
- * `--no-sync` brain) or is not running, the rows go to the project's
- * `.ade/project-record.json` instead, as the brain does with sync off.
+ * `--no-sync` brain) or is not running, the rows go to `project-record.json`
+ * in the project's folder in DAEX's home, as the brain does with sync off.
  *
  * A choice the user makes while the store cannot take it (signed out, brain
  * down) is also kept there as pending. This machine shows the pending value,

@@ -9,7 +9,7 @@ import { GitHubIssueStateIcon } from "../lanes/githubBrand";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import { UpstreamIssue } from "./UpstreamIssue";
-import { UpstreamBack, UpstreamCard, upstreamTakenText } from "./upstreamParts";
+import { UpstreamAddLink, UpstreamBack, UpstreamCard, upstreamTakenText } from "./upstreamParts";
 import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
 import { randomUpstreamIssue, startableUpstreamIssues } from "./upstreamTaskState";
 
@@ -62,7 +62,7 @@ export function UpstreamBrowse({ home, target }: { home: CloudUpstreamHome | nul
 
   return (
     <div className="up-page" data-issue={target ? "true" : undefined}>
-      <UpstreamBack to={UPSTREAM_ROUTE} />
+      <div className="up-page-head"><UpstreamBack to={UPSTREAM_ROUTE} /><UpstreamAddLink /></div>
       <UpstreamCard className="up-browse" label="Open issues">
         <div className="up-browse-list">
           <div className="flex shrink-0 flex-col gap-2 border-b border-[color:var(--kit-rule)] p-3">

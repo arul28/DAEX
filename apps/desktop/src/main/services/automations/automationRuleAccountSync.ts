@@ -23,7 +23,7 @@ import {
 import { BRAND } from "../../../shared/brand";
 
 /**
- * How rules that follow the account meet `.ade/local.yaml`.
+ * How rules that follow the account meet `local.yaml`.
  *
  * `projectConfigService` owns the config file and validation; this module owns
  * the rules' account side: which rules are read from where, which computer
@@ -34,7 +34,7 @@ import { BRAND } from "../../../shared/brand";
  *
  * What it guarantees, and why:
  *
- * - **Nothing is lost.** A rule only leaves `.ade/local.yaml` once the account
+ * - **Nothing is lost.** A rule only leaves `local.yaml` once the account
  *   holds it. Two computers that file different rules under one id in the
  *   same moment both keep theirs: a sync shows which one the account kept,
  *   and the other is filed again under a new id.
@@ -541,7 +541,7 @@ export function createAutomationRuleAccountSync(args: {
     /**
      * Create or replace one rule. Returns false when the rule is not one for
      * the account (chat, no remote, a new rule too large or saved while
-     * signed out): the caller saves it in `.ade/local.yaml`.
+     * signed out): the caller saves it in `local.yaml`.
      */
     save(
       saved: ConfigAutomationRule,

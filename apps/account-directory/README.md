@@ -1151,9 +1151,9 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
 | `GET/PUT /cloud/git/:m/:lane` (`gitSummaries.ts`) | One sealed Git summary per lane. A PUT with an older `checkedAt` answers `kept: false`. | |
-| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, and each lane's file and folder names. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files. A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
+| `GET/PUT /cloud/mentions/:m` (`mentionSnapshots.ts`) | The `@` menu a computer saves when it rests, one per computer and project (`?project=`): its rows but machines, each lane's file and folder names, and the models it can run. Gzipped, then sealed. Only the computer whose machine key is `:m` writes (a browser `Origin` is refused), filed under its own key; `:m` matches in any case. A PUT whose `savedAt` is not newer, or a `partial: true` one (a roster the computer failed to read) where a copy exists, answers `kept: true` and changes nothing; one more than 10 minutes past the server's clock is refused (400). A computer keeps its newest 8 projects. A GET with `since` equal to the saved time answers `{ unchanged: true }`; `lane` keeps one lane's files. A deleted saved chat leaves the copies that list it (their saved time moves on 1 ms); deleted with the lane's saved chats, with a computer deleted without `keepLane`, and with the account. A blocked account still reads it. | 900 KB a copy (413 `snapshot_too_large`) |
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
-| `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
+| `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
 | `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. One fixed set of indexed reads, no provider call. | |
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
@@ -1568,6 +1568,7 @@ GitHub repository. A copy is one folder of that repository on one machine.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `GET /account/projects?since=<cursor>` | phone, web, brain | Projects that changed after `since`. No `since`, or an old one, gives the whole list with `reset: true`. |
+| `GET /account/projects/changes?since=<cursor>` | phone, web, brain | Waits for a change. It answers `{ cursor }` at once when the cursor is not `since` or a change comes, else after 45 s. |
 | `POST /account/projects` | phone, web, brain | An explicit add. It returns the existing project when the account has it, and brings back a removed one. |
 | `POST /account/projects/:id/remove` | phone, web, brain | Removes the project. The row stays as a tombstone. The machines keep their folders. |
 | `PUT /account/projects/copies` | brain only | Replaces all copies of one machine in one request. A browser Origin is refused. |
@@ -1608,6 +1609,17 @@ deletes its copies (best effort; a failure goes to Sentry as
 the field out of the heartbeat answer and goes to Sentry as
 `account_project.heartbeat_cursor_failed`. A Clerk `user.deleted` deletes
 every row of the account.
+
+The wait (`src/accountProjects/changes.ts`) must cost nothing while nothing
+changes. The Worker holds the request and the 45 s timer: Cloudflare does not
+bill a Worker for time. The account's `ProjectChanges` object holds one
+hibernating WebSocket for each wait, and Cloudflare does not bill an object
+that can hibernate. A timer, a pending promise or `socket.accept()` in that
+class makes each wait billed again. The number to look at is the object
+duration (GB-seconds) of `ade-account-directory-production`. The Worker reads
+the cursor again after its socket opens, so a change in that gap is not lost.
+There is a limit on open waits for each account (`MAX_WAITS`). Past it, and
+when the object goes away, the answer is a 503 and the app asks again later.
 
 ## GitHub App sign-in
 
@@ -1718,6 +1730,23 @@ base64) turn the routes on. Without them every bearer route answers 503
 `github_app_not_configured` and nothing else changes. The vars
 `GITHUB_WEB_BASE_URL` and `GITHUB_API_BASE_URL` let a local run point at a
 fake GitHub.
+
+### The second sign-in: DAEX Upstream
+
+[DAEX Upstream](../../docs/features/ade-cloud/upstream.md) opens pull requests
+in projects that did not install the App, so it has an OAuth app of its own
+(`UPSTREAM_GITHUB_APP`, scope `public_repo`, tables in migration 0148). It uses
+the same code: the state, the confirm page, the sealed tokens, the one writer
+for a renewal and the cron. The differences:
+
+- Vars and secret: `UPSTREAM_GITHUB_CLIENT_ID`,
+  `UPSTREAM_GITHUB_CALLBACK_ORIGIN` and the secret
+  `UPSTREAM_GITHUB_CLIENT_SECRET`. Its only callback is
+  `GET|POST /github/upstream/callback`.
+- The routes for a client are under `/cloud/upstream/github`
+  (`src/cloud/upstreamGithubAccount.ts`).
+- `POST /cloud/upstream/github/token` needs a `repo`, answers only for a
+  project the account has a task in, and refuses a request from a browser.
 
 ## Sign-up analytics
 

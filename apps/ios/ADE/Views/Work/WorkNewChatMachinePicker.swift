@@ -32,8 +32,7 @@ func workNewChatProjectCloudRefusal(syncService: SyncService) -> String? {
   }
   // A folder the account does not list: a repository can still be added to it.
   guard AccountProjectStore.shared.hasList, !syncService.isAccountProjectScope,
-        let active = syncService.activeProject,
-        (active.repoOwner ?? "").isEmpty || (active.repoName ?? "").isEmpty else { return nil }
+        syncService.activeProject?.isKnownNotOnGitHub == true else { return nil }
   return workNewChatLocalProjectCloudRefusal
 }
 
