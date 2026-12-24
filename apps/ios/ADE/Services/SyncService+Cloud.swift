@@ -55,6 +55,28 @@ func cloudInstancesAfterList(
   return kept
 }
 
+/// A computer that said itself that it goes to sleep, as the account reads it
+/// once that sleep is done (seconds later), or as it runs when the sleep was
+/// called off. A start sent before that does nothing, and the sleep then wins.
+/// Nil when the computer is gone.
+@MainActor
+func cloudInstanceAfterAnnouncedSleep(
+  _ announced: CloudServerInstance,
+  pause: () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
+  ownRead: (String) async -> CloudInstanceOwnRead
+) async -> CloudServerInstance? {
+  var box = announced
+  for _ in 0..<15 where box.isAwake || box.isStopping {
+    await pause()
+    switch await ownRead(box.id) {
+    case .found(let fresh): box = fresh
+    case .gone: return nil
+    case .unknown: continue
+    }
+  }
+  return box.isGone ? nil : box
+}
+
 struct CloudPhoneSleep: Decodable, Equatable {
   let state: String
   let afterMinutes: Int?
@@ -995,7 +1017,7 @@ extension SyncService {
   func wakeCloudMachineIfNeeded(machineKey: String?, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
     guard let machineKey = syncNonEmpty(machineKey) else { return .skipped }
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake request reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
-    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason)
+    let direct = await wakeCloudMachineThroughServer(machineKey: machineKey, name: name, reason: reason, waitsForSleep: true)
     guard case .unreachable(let message) = direct else { return direct }
     // Each way is tried in turn: a computer that could not send it (an
     // older one, one whose own server call failed) leaves it to the next.
@@ -1790,8 +1812,10 @@ extension SyncService {
 
   /// Wakes an ADE Cloud computer through the account server, with no other
   /// computer: finds it by its machine key and asks the server to start it.
-  /// `name` is the computer's name for the failure message.
-  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason) async -> CloudWakeResult {
+  /// `name` is the computer's name for the failure message. `waitsForSleep`:
+  /// a computer that just said it goes to sleep is started once it sleeps; a
+  /// caller without it asks again each round.
+  func wakeCloudMachineThroughServer(machineKey: String, name: String, reason: CloudWakeReason, waitsForSleep: Bool = false) async -> CloudWakeResult {
     cloudServerLog.notice("ADE_SYNC_TRACE cloud_wake server reason=\(reason.rawValue, privacy: .public) machine=\(machineKey.prefix(8), privacy: .public)")
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization
@@ -1809,7 +1833,13 @@ extension SyncService {
       // An account change while it read: the list is the old account's.
       guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
       cloudServerInstances = kept
-      guard let box = kept.first(where: { $0.machineKey == machineKey }) else {
+      var found = kept.first { $0.machineKey == machineKey }
+      let justSlept = waitsForSleep && previous.contains { $0.machineKey == machineKey && $0.saidItRests }
+      if justSlept, let box = found {
+        found = await cloudInstanceAfterAnnouncedSleep(box) { await Self.cloudOwnRead(client, instanceId: $0) }
+        guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
+      }
+      guard let box = found else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")
       }
       // A wake never brings back a lost DAEX sign-in: the person signs it in again.
@@ -1817,20 +1847,30 @@ extension SyncService {
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
-      do {
-        try await client.start(instanceId: box.id)
-      } catch let startFailure as CloudServerClient.Failure {
-        // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
-        let retryable: Bool
-        switch startFailure {
-        case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
-        default: retryable = false
+      let startsUntil = Date().addingTimeInterval(justSlept ? 15 : 0)
+      while true {
+        do {
+          try await client.start(instanceId: box.id)
+          break
+        } catch let startFailure as CloudServerClient.Failure {
+          // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
+          let retryable: Bool
+          switch startFailure {
+          case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
+          default: retryable = false
+          }
+          if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
+            noteCloudWakeRequested(accountMachineKey: machineKey)
+            return .started
+          }
+          // One that fell asleep a moment ago can refuse until that sleep is over
+          // (`try_again` and its like arrive as `.server`).
+          var passes = retryable
+          if case .server = startFailure { passes = true }
+          guard passes, Date() < startsUntil else { throw startFailure }
+          try? await Task.sleep(for: .seconds(1))
+          guard AccountService.shared.isPairingCommitAuthorized(owner) else { return .skipped }
         }
-        if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
-          noteCloudWakeRequested(accountMachineKey: machineKey)
-          return .started
-        }
-        throw startFailure
       }
       noteCloudWakeRequested(accountMachineKey: machineKey)
       return .started
