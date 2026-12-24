@@ -700,11 +700,14 @@ it.
   ids `opencode/ade-free/<alias>`), free because their chats show sponsored
   ads, on any plan. They come from the account (`CloudAccountState.freeModels`),
   not the machine, so every machine, DAEX Cloud and the web list them under
-  **DAEX Free Models** with the **Ad-supported** badge while `available`.
+  **DAEX Free Models** with the **Ad-supported** badge while `available`:
+  on the picker's Free page and in Search, Favorites and Recents, never on
+  the OpenCode page, which keeps OpenCode's own free models.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
-  composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
-  the chat's machine. Outside the US, Canada, the UK and Australia they are not listed.
+  composer, a parallel set, Cursor Cloud, the CTO or an Upstream chat. They
+  run in OpenCode on the chat's machine. Outside the US, Canada, the UK and
+  Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
     isn't private). The answer is per account (`PUT /cloud/free-models/consent`).

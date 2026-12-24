@@ -403,6 +403,19 @@ func workFreeModelGroups(
   return ordered.map { WorkFreeModelGroup(source: $0, label: workFreeModelSourceLabel($0), models: bySource[$0] ?? []) }
 }
 
+extension WorkModelCatalogGroup {
+  /// The group as a provider's page lists it: DAEX Free Models run in OpenCode,
+  /// but they are not OpenCode's own, so their page is Free. Nil when it has
+  /// nothing else.
+  var withoutAdeFreeModels: WorkModelCatalogGroup? {
+    let kept = providers.compactMap { provider -> WorkModelProvider? in
+      let models = provider.models.filter { !workIsAdeFreeModel($0.id) }
+      return models.isEmpty ? nil : WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
+    }
+    return kept.isEmpty ? nil : WorkModelCatalogGroup(key: key, displayName: displayName, providers: kept)
+  }
+}
+
 /// ADE Cloud's own free marking of its models, by model id.
 func workCloudFreeEntries(_ catalog: CloudModelCatalog) -> [String: WorkFreeModelEntry] {
   var entries: [String: WorkFreeModelEntry] = [:]

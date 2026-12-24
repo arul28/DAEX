@@ -666,7 +666,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       pool = opencodeMissing ? [] : expandedModels.filter(isFreeModel);
     } else {
       const family = railSelectionFamily(selection);
-      pool = expandedModels.filter((m) => pickerFamilyForModel(m) === family).filter(filterAvailable);
+      // DAEX Free Models run in OpenCode, but they are not OpenCode's own: their page is Free.
+      pool = expandedModels
+        .filter((m) => pickerFamilyForModel(m) === family && !isAdeFreeModelId(m.id))
+        .filter(filterAvailable);
     }
 
     if (searchActive) {
@@ -1523,6 +1526,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 searchActive={searchActive}
                 opencodeBinaryInstalled={opencodeBinaryInstalled}
                 opencodeBinaryKnown={opencodeBinaryKnown}
+                openCodeAssumed={openCodeAssumed}
                 refreshingProvider={activeProviderRefreshing ? activeRefreshProvider : null}
                 refreshErrorProvider={activeProviderRefreshFailed ? activeRefreshProvider : null}
                 onRetryRefresh={activeProviderFamily && onProviderRailSelect
