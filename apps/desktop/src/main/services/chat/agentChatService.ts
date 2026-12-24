@@ -4566,6 +4566,8 @@ type ClaudeRuntime = {
   /** Both armed by a Stop that keeps the queue of a turn whose message is not sent yet (`keepQueueThroughStop`). */
   preserveQueuedSteersOnInterrupt?: boolean;
   runQueueAfterStop?: boolean;
+  /** The turn that began last. After a Stop the next one can begin while the stopped one still waits for its start. */
+  latestTurn?: { returnUnsentContext: () => void };
   /**
    * Stash for Task-tool inputs captured at the assistant tool_use boundary,
    * keyed by the Task tool_use_id. Lets the `system:task_*` system-message
@@ -44097,6 +44099,19 @@ export function createAgentChatService(args: {
     /** The staged context this turn took, until Claude has the message: a failure before then restages it. */
     let undispatchedTurnContext: ConsumedTurnContextPrefix | null = null;
     let messageSent = false;
+    const thisTurn = {
+      returnUnsentContext: (): void => {
+        if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
+        undispatchedTurnContext = null;
+      },
+    };
+    // This turn carries the context that a stopped one took and never sent.
+    runtime.latestTurn?.returnUnsentContext();
+    runtime.latestTurn = thisTurn;
+    /** After each wait before the send: a turn that a Stop ended must not start, reset or reach Claude. */
+    const assertNotStopped = (): void => {
+      if (runtime.interrupted || runtime.latestTurn !== thisTurn) throw new Error("Claude turn interrupted before its message was sent.");
+    };
 
     try {
       const providerSlashCommand = args.providerSlashCommand === true;
@@ -44131,15 +44146,14 @@ export function createAgentChatService(args: {
       if (timeoutError) {
         throw timeoutError;
       }
-      if (runtime.interrupted) {
-        throw new Error("Claude turn interrupted during warmup.");
-      }
+      assertNotStopped();
       // Full access was allowed on this machine since Claude started in Accept
       // edits: start it again (same conversation) so it starts with full access.
       if (managed.claudeRootBypassDowngraded && !claudeCodeRefusesBypassHere(process.env)) {
         managed.claudeRootBypassDowngraded = false;
         if (runtime.query) {
           await resetClaudeQuerySession(managed, runtime, "session_reset", { preserveInitialInputDispatchGate: true });
+          assertNotStopped();
         }
       }
       if (chatSendTiming.isOpen(managed.session.id)) {
@@ -44151,6 +44165,7 @@ export function createAgentChatService(args: {
         chatSendTiming.noteQuery(managed.session.id, queryKind);
       }
       let sessionQuery = await ensureClaudeQuery(managed, runtime);
+      assertNotStopped();
       chatSendTiming.mark(managed.session.id, "queryReady");
 
       const turnPermissionMode = resolveClaudeTurnPermissionMode(managed);
@@ -44161,6 +44176,7 @@ export function createAgentChatService(args: {
           try {
             await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
           } catch (permErr) {
+            assertNotStopped();
             // Invalidate the resumed query and immediately start a fresh
             // one. Some Claude modes, notably bypassPermissions, must be enabled
             // when the underlying CLI session starts; resuming the old SDK id and
@@ -44178,7 +44194,9 @@ export function createAgentChatService(args: {
               clearSdkSessionId: true,
               preserveInitialInputDispatchGate: true,
             });
+            assertNotStopped();
             sessionQuery = await ensureClaudeQuery(managed, runtime);
+            assertNotStopped();
             sessionControl = getClaudeQueryControl(sessionQuery);
             if (typeof sessionControl.setPermissionMode === "function") {
               if (runtime.appliedPermissionMode !== turnPermissionMode) {
@@ -44212,11 +44230,10 @@ export function createAgentChatService(args: {
 
       const pendingPostResultSettledBeforeInput = runtime.pendingPostResultNextSettledAt != null;
       bumpClaudeIdleDeadline();
+      assertNotStopped();
       if (!runtime.inputPump) {
         throw new Error("Claude's live input stream closed before the turn could be dispatched.");
       }
-      // Read after the last wait: a turn that a Stop ended must not reach Claude.
-      if (runtime.interrupted) throw new Error("Claude turn interrupted during start.");
       pushClaudeMessage(managed, runtime, runtime.inputPump, messageToSend);
       messageSent = true;
       undispatchedTurnContext = null;
@@ -46387,8 +46404,12 @@ export function createAgentChatService(args: {
       const failedBeforeBackendDispatch = Boolean(onBackendDispatched);
       // Claude never got the message, so the replay and continuity it carried
       // wait for the next send instead of being lost with this one.
-      if (undispatchedTurnContext) restoreConsumedTurnContext(managed, undispatchedTurnContext);
-      undispatchedTurnContext = null;
+      thisTurn.returnUnsentContext();
+      // A newer turn runs: Claude, the queue and the rest of the runtime are its own.
+      if (!messageSent && runtime.latestTurn !== thisTurn) {
+        if (failedBeforeBackendDispatch) throw error;
+        return;
+      }
       // Read before this branch reaps the session below: a signal ADE sends
       // from here on is its own cleanup, not the cause of the failure.
       const adeSignalledProcess = claudeSubprocessReaper.terminatedByAdeSince(managed.session.id, turnStartedAt);
@@ -46664,7 +46685,7 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       const stoppedBeforeSend = !messageSent && runtime.interrupted && managed.runtime === runtime;
       const runsKeptQueue = takeQueueKeptByStop(runtime) && stoppedBeforeSend;
-      if (!runsKeptQueue) runtime.preserveQueuedSteersOnInterrupt = false;
+      if (!stoppedBeforeSend) runtime.preserveQueuedSteersOnInterrupt = false;
       cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
       // As the end of a turn that was sent does: the kept queue runs next, else a query that lives on is read.
       if (stoppedBeforeSend) {
@@ -91315,9 +91336,12 @@ export function createAgentChatService(args: {
       interruptResponse = await requestClaudeInterrupt();
       emitClaudeInterruptReceipt(managed, runtime, interruptResponse, mode);
     }
-    // A turn whose message is not sent yet cancels its queue when it ends. Not with the
-    // background: the reset below would close Claude while it works on the kept message.
-    if (!stopModeClearsQueue(mode) && !stopModeStopsBackground(mode) && runtime.initialInputDispatchGate) keepQueueThroughStop(runtime);
+    // A turn whose message is not sent yet cancels its queue when it ends.
+    if (!stopModeClearsQueue(mode) && runtime.initialInputDispatchGate) {
+      keepQueueThroughStop(runtime);
+      // The reset below would close Claude while it works on a kept message: the next turn runs the queue.
+      if (stopModeStopsBackground(mode)) runtime.runQueueAfterStop = false;
+    }
     // Set interrupted before touching the runtime so the streaming loop can
     // break cleanly while the underlying SDK stream is aborted below.
     runtime.interrupted = true;

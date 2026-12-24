@@ -22,10 +22,16 @@ function makeClaudeQuery(messages: Array<Record<string, unknown>>, prompt: Async
   const holdOpen = claudeSdk.holdOpen;
   const iterator = (async function* () {
     if (received) {
-      for await (const message of prompt) {
-        received.push(JSON.stringify(message));
+      const input = prompt[Symbol.asyncIterator]();
+      let next = await input.next();
+      while (!next.done) {
+        received.push(JSON.stringify(next.value));
         yield* messages;
+        await claudeSdk.gate?.open;
         yield { type: "result", subtype: "success", is_error: false, session_id: "sdk-query-lifecycle" };
+        // A stream that ends saves each turn the second it waits for more after its result.
+        if (!claudeSdk.holdOpen) return;
+        next = await input.next();
       }
       return;
     }
@@ -144,6 +150,7 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
 import { registerComposioAppsWarm } from "../composio/composioAppsCache";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
+import type { AgentChatStopMode } from "../../../shared/chatStopModes";
 import type { AgentChatEventEnvelope } from "../../../shared/types";
 
 let tempRoot: string;
@@ -490,8 +497,11 @@ describe("Claude query lifecycle", () => {
     expect(restartNotices()).toHaveLength(1);
   });
 
+  const textsIn = (received: string[]) => received.flatMap((message) =>
+    ["Start again.", "Waiting message.", "Next message."].filter((text) => message.includes(text)));
+
   /** A chat whose first Claude start, or its warm-up, waits until `answer` is called, with one message behind that turn. */
-  const startThatWaits = async (phase: "start" | "warm-up") => {
+  const startThatWaits = async (phase: "start" | "warm-up", note = "") => {
     const machineAdeHome = path.join(tempRoot, "machine");
     let answer = () => {};
     const wait = new Promise<void>((resolve) => { answer = resolve; });
@@ -513,6 +523,7 @@ describe("Claude query lifecycle", () => {
       await resetReasoningEffort(service, sessionId);
       holds = true;
     }
+    service.queueAgentNote({ sessionId, note });
     received.length = 0;
     harness.events.length = 0;
     logger.info.mockClear();
@@ -544,29 +555,53 @@ describe("Claude query lifecycle", () => {
 
   it.each([
     { phase: "start", stops: ["stop_only"], runs: ["Waiting message."], ends: ["interrupted", "completed"] },
+    { phase: "start", stops: ["stop_and_background"], runs: [], ends: ["interrupted"], later: ["Waiting message."] },
     { phase: "start", stops: ["stop_and_clear"], runs: [], ends: ["interrupted"] },
     { phase: "start", stops: ["stop_only", "stop_and_clear"], runs: [], ends: ["interrupted"] },
     { phase: "warm-up", stops: ["stop_only"], runs: ["Waiting message."], ends: ["interrupted", "completed"] },
     // The first Stop ends the warm-up, so the waiting message's turn starts at once, and the second Stop ends that one.
     { phase: "warm-up", stops: ["stop_only", "stop_and_clear"], runs: [], ends: ["interrupted", "interrupted"] },
-  ] as const)("a stopped $phase sends nothing of its turn after $stops, then runs $runs", async ({ phase, stops, runs, ends }) => {
+  ] as Array<{ phase: "start" | "warm-up"; stops: AgentChatStopMode[]; runs: string[]; ends: string[]; later?: string[] }>)("a stopped $phase sends nothing of its turn after $stops, then runs $runs", async ({ phase, stops, runs, ends, later = [] }) => {
     const { service, events, logger, sessionId, received, turn, answer } = await startThatWaits(phase);
+    claudeSdk.holdOpen = later.length > 0;
+    let finish = () => {};
+    if (runs.length) claudeSdk.gate = { reached: () => {}, open: new Promise<void>((resolve) => { finish = resolve; }) };
     for (const mode of stops) await service.interrupt({ sessionId, mode });
     answer();
     await turn;
     // The failed send must not take the state of the turn that runs next.
     if (runs.length) expect((await service.getSessionSummary(sessionId))?.status).toBe("active");
+    finish();
     const seenEnds = () => events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []));
     await vi.waitFor(() => {
       expect(seenEnds()).toEqual(ends);
-      expect(logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything());
+      // Logged at the end of the stopped start; a Stop with the background leaves no Claude to read.
+      if (!later.length) expect(logger.debug).toHaveBeenCalledWith("agent_chat.claude_idle_reader_start", expect.anything());
     });
     // A message that comes later finds nothing left of the stopped turn or of a cleared queue.
     await service.runSessionTurn({ sessionId, text: "Next message." });
+    await vi.waitFor(() => expect(seenEnds()).toEqual([...ends, "completed", ...later.map(() => "completed")]));
 
-    const texts = ["Start again.", "Waiting message.", "Next message."];
-    expect(received.flatMap((message) => texts.filter((text) => message.includes(text)))).toEqual([...runs, "Next message."]);
-    expect(seenEnds()).toEqual([...ends, "completed"]);
+    expect(textsIn(received)).toEqual([...runs, "Next message.", ...later]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+  });
+
+  it.each([
+    { mode: "stop_and_clear", then: [] },
+    { mode: "stop_only", then: ["Waiting message."] },
+  ] as const)("sends a message that comes at once after $mode during a start, not the stopped one, then $then", async ({ mode, then }) => {
+    const { service, events, sessionId, received, turn, answer } = await startThatWaits("start", "Read this first.");
+    claudeSdk.holdOpen = then.length > 0;
+    await service.interrupt({ sessionId, mode });
+    const next = service.runSessionTurn({ sessionId, text: "Next message." });
+    answer();
+    await Promise.all([turn, next]);
+    await vi.waitFor(() => expect(events.filter(({ event }) => event.type === "done")).toHaveLength(2 + then.length));
+
+    expect(textsIn(received)).toEqual(["Next message.", ...then]);
+    // The stopped turn took the note and never sent it: the next message carries it, once.
+    expect(received.map((message) => message.includes("Read this first."))).toEqual([true, ...then.map(() => false)]);
+    expect(events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []))).toEqual(["interrupted", "completed", ...then.map(() => "completed")]);
     expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
   });
 
