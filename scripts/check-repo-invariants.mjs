@@ -38,8 +38,10 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
- *  13. Every D1 migration has a four-digit number of its own.
- *  14. A top-level function whose name starts with `_` is named somewhere
+ *  13. A Worker that bundles `apps/worker-common` lists it in its
+ *      `deploy-web.yml` filter, so a change to the shared code deploys it.
+ *  14. Every D1 migration has a four-digit number of its own.
+ *  15. A top-level function whose name starts with `_` is named somewhere
  *      besides its declaration. ESLint's unused check skips `_` names, so a
  *      leftover test hook stays unseen.
  */
@@ -1335,16 +1337,13 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
 
 const SECRET_REDACTION_TOKEN_FILES = [
   "apps/desktop/src/shared/secretTokenShapes.ts",
-  "apps/account-directory/src/sentryScrub.ts",
-  "apps/push-relay/src/sentryScrub.ts",
-  "apps/tunnel-relay/src/sentryScrub.ts",
-  "apps/webhook-relay/src/sentryScrub.ts",
+  "apps/worker-common/src/sentryScrub.ts",
 ];
 
 /**
  * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
  * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
- * and in every Cloudflare Worker's Sentry scrubber.
+ * and in the Cloudflare Workers' Sentry scrubber.
  */
 export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1360,6 +1359,53 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
     }
     if (!/daex_git_v/.test(src)) {
       errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+    }
+  }
+  return errors;
+}
+
+const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
+const WORKER_COMMON_ENTRY = /^ *- "apps\/worker-common\/\*\*"\r?$/m;
+
+/** Whether a TypeScript file in `srcDirs` reaches `targetDir` through relative imports, in any number of steps. */
+function importsReach(srcDirs, targetDir) {
+  const queue = srcDirs.filter((dir) => fs.existsSync(dir)).flatMap((dir) =>
+    fs.readdirSync(dir, { recursive: true }).filter((file) => /\.tsx?$/.test(file)).map((file) => path.join(dir, file)));
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (file.startsWith(targetDir + path.sep)) return true;
+    for (const [, specifier] of fs.readFileSync(file, "utf8").matchAll(/\b(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+      const base = path.resolve(path.dirname(file), specifier);
+      const next = [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")].find((name) => /\.tsx?$/.test(name) && fs.existsSync(name));
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `deploy-web.yml` deploys a Worker only when a path in its filter changed. A
+ * Worker that bundles `apps/worker-common` without listing it there keeps
+ * running the old shared code (its Sentry scrubber, say) after a merge.
+ */
+export function checkWorkerCommonDeploys(root = DEFAULT_ROOT) {
+  const appsDir = path.join(root, "apps");
+  const shared = path.join(appsDir, "worker-common");
+  const workers = fs.readdirSync(appsDir).filter((app) =>
+    fs.existsSync(path.join(appsDir, app, "wrangler.jsonc"))
+    && importsReach(["src", "worker"].map((dir) => path.join(appsDir, app, dir)), shared));
+  const [triggers, filters = ""] = fs.readFileSync(path.join(root, DEPLOY_WEB_REL), "utf8").split(/^ +filters: \|\r?$/m);
+  const errors = [];
+  if (!WORKER_COMMON_ENTRY.test(triggers)) errors.push(`${DEPLOY_WEB_REL}: on.push.paths must list apps/worker-common/**.`);
+  for (const worker of workers) {
+    const job = worker === "web" ? "website" : worker;
+    const filter = new RegExp(`^ +${job}:\\r?\\n((?: +(?:-|#).*\\r?\\n)+)`, "m").exec(filters)?.[1] ?? "";
+    if (!WORKER_COMMON_ENTRY.test(filter)) {
+      errors.push(`${DEPLOY_WEB_REL}: ${job} bundles apps/worker-common, so its filter must list apps/worker-common/**.`);
     }
   }
   return errors;
@@ -1543,6 +1589,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
+    ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
     ...checkD1MigrationNumbers(root),
     ...checkUnderscoreFunctionsHaveCallers(root),

@@ -13,9 +13,6 @@
     "apps/account-directory/test/directory.test.ts": {
       "no-kitchen-sink-test": 1938
     },
-    "apps/account-directory/test/modelRegistryContract.test.ts": {
-      "no-splinter-test-file": 1
-    },
     "apps/account-directory/test/welcomeEmail.test.ts": {
       "no-splinter-test-file": 1
     },

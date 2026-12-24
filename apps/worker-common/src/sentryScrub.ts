@@ -1,13 +1,9 @@
 // What every ADE Worker removes from an event, a breadcrumb or a span before it
-// goes to Sentry, and how many events one isolate may send.
+// goes to Sentry, and how many events one isolate may send. The secret shapes
+// mirror `apps/desktop/src/shared/sentry/scrub.ts`.
 //
-// This file is the same in all four Workers (account-directory, push-relay,
-// tunnel-relay, webhook-relay). Worker sources stay self-contained, so it is
-// copied, not imported: change one, change all four. The secret shapes mirror
-// `apps/desktop/src/shared/sentry/scrub.ts`.
-//
-// No SDK import: the types here are structural, so each Worker's `sentry.ts`
-// passes its own SDK's event types.
+// No SDK import: the types here are structural, so `sentry.ts` passes the SDK's
+// event types.
 
 import { cloudflareTransientKindOfText } from "./cloudflareTransient";
 

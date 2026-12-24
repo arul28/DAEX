@@ -31,9 +31,10 @@ import {
   logCloudflareTransient,
   retryD1Reads,
   transientUnavailableResponse,
-} from "./cloudflareTransient";
-import { boundedText, constantTimeEqual, decodePathSegment, sha256Hex, toHex } from "./attentionShared";
-import { scrubString } from "./sentryScrub";
+} from "../../worker-common/src/cloudflareTransient";
+import { boundedText, decodePathSegment } from "./attentionShared";
+import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 import { handleDirectoryLinearLeasePublish } from "./accountVault";
 import { handleDirectoryScoutReleaseFacts } from "./accountSettings";
 import { relayAccountKeysForClerkUser } from "./attentionAuth";

@@ -47,7 +47,8 @@ import { captureGithubAppConnect, captureUpstreamTask, type GithubAppConnectEven
 import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokenResult, type GithubTokens, type GithubUser } from "./oauth";
 import { finishAccountAuthCallback, handleAccountAuthRedeem, handleAccountAuthStart } from "./accountAuthRoutes";
 import { confirmPage, connectedPage, failurePage, githubBusyRetryPage, installRequestedPage, installedPage, maskEmail, type FailureKind } from "./pages";
-import { constantTimeEqual, randomBase64Url, randomHex, seal, sha256Hex, signInAad, signInTokensAad, unseal } from "./seal";
+import { randomBase64Url, randomHex, seal, signInAad, signInTokensAad, unseal } from "./seal";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import {
   badRequest,
   buildAuthorizeUrl,

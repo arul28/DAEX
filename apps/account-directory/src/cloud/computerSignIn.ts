@@ -1,5 +1,5 @@
 import { randomBase64Url } from "../githubApp/seal";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { handCopyJoinCommand, readSignInAnswer, SIGN_IN_STATUS_COMMAND } from "./computerCommands";
 import { CLOUD_LAUNCH_JOIN_TTL_MS, type CloudComputerSignInAnswer, type CloudLaunchRecord } from "./contract";
 import { CloudProviderError, type CloudProvider } from "./provider";

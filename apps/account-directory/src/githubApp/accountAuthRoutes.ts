@@ -33,15 +33,14 @@ import {
   sanitizeSignupMeta,
 } from "./clerkAccountAuth";
 import {
-  constantTimeEqual,
   randomBase64Url,
   randomHex,
   seal,
-  sha256Hex,
   signInAad,
   signInTokensAad,
   unseal,
 } from "./seal";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import {
   badRequest,
   buildAuthorizeUrl,

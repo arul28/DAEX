@@ -1,5 +1,6 @@
 import { verifyCallerToken, type CallerTokenEnv } from "./callerToken";
-import { seal, sha256Hex, tokenKey, unseal } from "./githubApp/seal";
+import { seal, tokenKey, unseal } from "./githubApp/seal";
+import { sha256Hex } from "../../worker-common/src/crypto";
 import { logCloud, reportCloudFailure } from "./cloud/store";
 
 /**

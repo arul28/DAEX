@@ -1,7 +1,7 @@
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { authenticate } from "../callerToken";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { utcDayKey } from "../sinkUtils";

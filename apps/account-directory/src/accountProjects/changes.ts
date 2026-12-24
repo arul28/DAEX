@@ -1,6 +1,6 @@
 import type { CloudWaitUntil } from "../cloud/analytics";
 import { reportCloudFailure } from "../cloud/store";
-import { fetchDurableObject } from "../cloudflareTransient";
+import { fetchDurableObject } from "../../../worker-common/src/cloudflareTransient";
 import { readAccountProjectsCursor } from "./store";
 
 const WAIT_MS = 45_000;

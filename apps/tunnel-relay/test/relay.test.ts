@@ -14,7 +14,7 @@ import {
   verifySignedQuery,
   type TunnelRelayEnv,
 } from "../src/relay";
-import { sealGuestRelayToken } from "../src/guestToken";
+import { sealGuestRelayToken } from "../../worker-common/src/guestRelayToken";
 import { GUEST_ADMISSION_HEADER } from "../src/relayShared";
 import {
   CLOSE_BRIDGE_REJECTED,
