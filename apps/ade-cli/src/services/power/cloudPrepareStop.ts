@@ -12,7 +12,8 @@
  * not confirmed, because then the server keeps the computer. Before the
  * person's Sleep (`forSleep`) it freezes new work the same way, for a short
  * time: the server counts the lanes' backups for a move with no wake only
- * when no work could start after them (`frozen`).
+ * when no work could start after them (`frozen`). A chat that waits on an open
+ * card keeps it through that sleep: the person answers it after the wake.
  */
 
 import type { CloudBackupSaveSummary } from "../../../../account-directory/src/cloud/contract";
@@ -46,8 +47,10 @@ function prepareConfirmed(result: Pick<CloudPrepareStopResult, "stillRunning" | 
   return result.stillRunning === 0 && result.chatsNotUploaded === 0 && !result.timedOut;
 }
 
-function stillBusy(runtimes: readonly AdeRuntime[]): number {
-  return runtimes.reduce((total, runtime) => total + (runtime.agentChatService?.listBusyFacts?.().length ?? 0), 0);
+const chatFacts = (runtimes: readonly AdeRuntime[]) => runtimes.flatMap((runtime) => runtime.agentChatService?.listBusyFacts?.() ?? []);
+
+function stillBusy(runtimes: readonly AdeRuntime[], keepCards: boolean): number {
+  return chatFacts(runtimes).filter((fact) => !(keepCards && fact.waitingOnPerson)).length;
 }
 
 export async function prepareCloudComputerToStop(args: {
@@ -94,9 +97,10 @@ export async function prepareCloudComputerToStop(args: {
 
 async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): Promise<CloudPrepareStopResult> {
   const deadline = Date.now() + Math.max(1_000, args.timeoutMs);
+  const keepCards = args.forSleep === true;
   const counts: Array<{ chats: number; clis: number }> = args.keepTurns ? [] : await Promise.all(args.runtimes.map(async (runtime) => {
     // Each chat is marked before its stop, so the upload its end starts already reads Stopped.
-    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest }).catch((error: unknown) => {
+    const chats = await runtime.agentChatService?.interruptRunningTurns?.({ onStopping: noteCloudChatStoppedForRest, keepWaitingOnPerson: keepCards }).catch((error: unknown) => {
       args.logger?.warn("cloud.prepare_stop_chats_failed", { error: error instanceof Error ? error.message : String(error) });
       return 0;
     }) ?? 0;
@@ -107,11 +111,11 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
 
   // Turns take a moment to wind down and record that they were stopped.
   const waitUntil = deadline - FLUSH_RESERVE_MS;
-  while (!args.keepTurns && stillBusy(args.runtimes) > 0 && Date.now() < waitUntil) {
+  while (!args.keepTurns && stillBusy(args.runtimes, keepCards) > 0 && Date.now() < waitUntil) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   // Kept turns run on through the restart by design: they aren't left over.
-  const remaining = args.keepTurns ? 0 : stillBusy(args.runtimes);
+  const remaining = args.keepTurns ? 0 : stillBusy(args.runtimes, keepCards);
 
   const flushMs = Math.max(2_000, deadline - Date.now());
   const flush = await uploadPendingCloudChats(flushMs).catch((error: unknown) => {
@@ -141,7 +145,8 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
     chatsUploaded: flush.uploaded,
     sessionsSaved: rest.sessions,
     gitSaved: rest.git,
-    backups: rest.backups ?? null,
+    // Work behind a kept card (a dev server) can still write files after the save: the computer sleeps, but not saved.
+    backups: keepCards && chatFacts(args.runtimes).some((fact) => fact.backgroundWork) ? null : rest.backups ?? null,
     frozen: (args.forDelete === true || args.forSleep === true) && prepareConfirmed(counted),
   };
 }

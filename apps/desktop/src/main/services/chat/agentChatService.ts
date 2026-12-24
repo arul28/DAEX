@@ -97890,11 +97890,13 @@ export function createAgentChatService(args: {
    * (`ade cloud prepare-stop`). A turn stopped this way shows as interrupted,
    * the same as a Stop, and the chat copy written afterwards records it.
    * `onStopping` hears each chat before its stop, so the caller can mark it
-   * before the turn's end event comes.
+   * before the turn's end event comes. `keepWaitingOnPerson` leaves a chat that
+   * waits on an open card alone: a stop would answer the question for the person.
    */
-  const interruptRunningTurns = async (options?: { onStopping?: (sessionId: string) => void }): Promise<number> => {
+  const interruptRunningTurns = async (options?: { onStopping?: (sessionId: string) => void; keepWaitingOnPerson?: boolean }): Promise<number> => {
     const running = [...managedSessions.values()].filter((managed) =>
-      !managed.closed && !managed.deleted && (managed.session.status === "active" || hasRuntimeActiveWorkload(managed.runtime)));
+      !managed.closed && !managed.deleted && (managed.session.status === "active" || hasRuntimeActiveWorkload(managed.runtime))
+      && !(options?.keepWaitingOnPerson && busyFactOf(managed)?.waitingOnPerson));
     await Promise.allSettled(running.map(async (managed) => {
       try {
         options?.onStopping?.(managed.session.id);

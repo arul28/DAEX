@@ -2364,6 +2364,25 @@ describe("cloud prepare-stop before a delete", () => {
     expect(cloudChatStoppedForRest("chat-1")).toBe(true);
   });
 
+  it("the person's Sleep keeps a chat that waits on a question, and rests not saved while work runs behind it", async () => {
+    const asked: unknown[] = [];
+    const waiting = (backgroundWork: boolean) => ({
+      agentChatService: {
+        interruptRunningTurns: async (options?: { keepWaitingOnPerson?: boolean }) => { asked.push(options?.keepWaitingOnPerson); return 0; },
+        listBusyFacts: () => [{ sessionId: "chat-1", waitingOnPerson: true, backgroundWork, lastActivityAt: 0, automation: false }],
+      },
+      ptyService: { interruptAgentClis: () => 0 },
+    }) as never;
+    const saveForRest = async () => ({ sessions: 0, git: 0, backups: { reportId: "r1", state: "current" } as never });
+
+    const quiet = await prepareCloudComputerToStop({ runtimes: [waiting(false)], timeoutMs: 40_000, forSleep: true, saveForRest });
+    const working = await prepareCloudComputerToStop({ runtimes: [waiting(true)], timeoutMs: 40_000, forSleep: true, saveForRest });
+
+    expect(asked).toEqual([true, true]);
+    expect([quiet, working].map((result) => ({ frozen: result.frozen, stillRunning: result.stillRunning, saved: result.backups != null })))
+      .toEqual([{ frozen: true, stillRunning: 0, saved: true }, { frozen: true, stillRunning: 0, saved: false }]);
+  });
+
   it("a prepare that fails part way leaves nothing frozen", async () => {
     const broken = runtimeWith({ busy: () => { throw new Error("chat service gone"); } });
 
