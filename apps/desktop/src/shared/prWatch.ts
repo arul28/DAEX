@@ -253,12 +253,13 @@ function timeMs(iso: string | null | undefined): number {
 }
 
 /**
- * Merge newly found news into what is already held, one entry per kind. Says
- * nothing about what is still true: {@link reconcilePrWatchChanges} does.
+ * Merge newly found news into what is already held, one entry per kind (what is
+ * held can have two of a kind: an earlier version saved them so). Says nothing
+ * about what is still true: {@link reconcilePrWatchChanges} does.
  */
 function mergeHeld(held: PrWatchChange[], incoming: PrWatchChange[]): PrWatchChange[] {
-  const out = [...held];
-  for (const change of incoming) {
+  const out: PrWatchChange[] = [];
+  for (const change of [...held, ...incoming]) {
     const index = out.findIndex((entry) => entry.kind === change.kind);
     if (index < 0) {
       out.push(change);
@@ -609,7 +610,7 @@ export function evaluatePrWatch(args: {
   if (unreadable && nowMs - timeMs(unreadableSince) >= PR_WATCH_UNREADABLE_LIMIT_MS) {
     return {
       // No later pass can check the rest again, so it goes out as it was found.
-      changes: [...due, ...unverified, { kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }],
+      changes: [...mergeHeld(due, unverified), { kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }],
       incomplete: false,
       next: { ...previous, unreadableSince, held: [] },
       exhausted: false,
@@ -653,10 +654,10 @@ export function evaluatePrWatch(args: {
       held = unverified;
     } else if (noChecksDue) {
       changes = due.filter((change) => change.kind === "no_checks");
-      held = [...waitable, ...unverified];
+      held = mergeHeld(waitable, unverified);
     } else {
       changes = [];
-      held = [...due, ...unverified];
+      held = mergeHeld(due, unverified);
     }
   } else {
     // News Ship was holding (the watch switched from Ship) goes out now.

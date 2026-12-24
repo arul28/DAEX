@@ -90,6 +90,19 @@ export async function editedSinceSave(env: Pick<CloudEnv, "DB">, keys: UserKeys,
 }
 
 /**
+ * Puts what the pending edits say now into the settled column of these saved
+ * chats. One statement reads and writes, so of two devices at once the last
+ * word stands. An edit its computer has done is in the row that computer saves.
+ */
+export async function showPendingSettles(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, chatIds: string[]): Promise<void> {
+  await env.DB.prepare(`
+    update cloud_chat_copies set settled_at = nullif(e.settled_at, 0) from cloud_session_edits e
+    where cloud_chat_copies.user_id = ? and cloud_chat_copies.machine_key = ? and cloud_chat_copies.chat_id in (select value from json_each(?))
+      and e.user_id = cloud_chat_copies.user_id and e.machine_key = cloud_chat_copies.machine_key and e.session_id = cloud_chat_copies.chat_id and e.settled_at is not null
+  `).bind(userId, machineKey, JSON.stringify(chatIds)).run();
+}
+
+/**
  * A saved session got a new computer (a move of its copy): what clients did to
  * it, and to subagents deleted with it, is that computer's to do now. Left
  * under the old key it would hide the session everywhere while the new
