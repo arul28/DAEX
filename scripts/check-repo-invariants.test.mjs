@@ -361,7 +361,7 @@ describe("check-repo-invariants", () => {
     }
   });
 
-  it("flags a D1 migration number used twice, and a third file on an already shared number", () => {
+  it("flags a D1 migration without its own four-digit number, and a third file on an already shared one", () => {
     const dir = makeTempDir();
     try {
       const add = (app, file) => {
@@ -374,8 +374,10 @@ describe("check-repo-invariants", () => {
       add("account-directory", "0070_c.sql");
       add("account-directory", "0154_b.sql");
       add("push-relay", "0070_b.sql");
+      add("webhook-relay", "154_a.sql");
+      add("webhook-relay", "add_index.sql");
       const errors = checkD1MigrationNumbers(dir);
-      assert.equal(errors.length, 3);
+      assert.equal(errors.length, 5);
       assert.match(errors[1], /0154_a\.sql, 0154_b\.sql/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

@@ -28,8 +28,9 @@
  *      `UIHostingController`, `Task.sleep`, `Thread.sleep`, or `XCTSkipUnless`
  *      dormant suites.
  *
- * Every test file git knows about is checked, in any folder, so a new package
- * or script folder is covered from its first test.
+ * Every JavaScript, TypeScript and Swift test file git knows about is checked,
+ * in any folder, so a new package or script folder is covered from its first
+ * test.
  *
  * Existing counts are recorded in `scripts/test-hygiene-baseline.json` and may
  * only stay flat or decrease. Run `--update` to rewrite the baseline; it prints
@@ -117,6 +118,8 @@ function skipLiteral(source, i) {
         continue;
       }
       if (source[j] === ch) return j + 1;
+      // Quotes end with their line, so an apostrophe in JSX text hides one line at most.
+      if (source[j] === "\n" && ch !== "`") return j;
       // A template's `${…}` is code, and may hold templates of its own.
       j = ch === "`" && source[j] === "$" && source[j + 1] === "{" ? readGroup(source, j + 1).end : j + 1;
     }
@@ -259,8 +262,8 @@ function countWallClockSleeps(source) {
   return count;
 }
 
-const TEST_CALL_RE = /(?:\bt\.|(?<![\w$.]))(?:it|test)(?=\s*[.(])/y;
-const TEST_MODIFIER_RE = /\s*\.\s*(?:(?:concurrent|sequential|fails)\b|(skipIf|runIf|each|for)(?=\s*[<(]))/y;
+const TEST_CALL_RE = /(?:\bt\.|(?<![\w$.]))(?:it|test|(describe))(?=\s*[.(])/y;
+const TEST_MODIFIER_RE = /\s*\.\s*(?:(?:concurrent|sequential|fails)\b|(skipIf|runIf|each|for)(?=\s*[<(`]))/y;
 
 /** `regex` (sticky) matched at `index`, or null. */
 function matchAt(regex, source, index) {
@@ -307,7 +310,10 @@ function countTableRows(source, open) {
   return value ? readGroup(source, equals + value[0].length).items : 1;
 }
 
-/** Number of tests in `source`, one per table row, counted no further than `limit`. */
+/**
+ * Number of tests in `source`, one per table row, counted no further than
+ * `limit`. The extra rows of a `describe.each` count on top of the tests in it.
+ */
 function countTestCases(source, limit) {
   let count = 0;
   for (let i = 0; i < source.length && count < limit; ) {
@@ -326,11 +332,18 @@ function countTestCases(source, limit) {
     for (let modifier = matchAt(TEST_MODIFIER_RE, source, i); modifier; modifier = matchAt(TEST_MODIFIER_RE, source, i)) {
       i += modifier[0].length;
       if (!modifier[1]) continue;
+      if (source[i] === "`") {
+        // A tagged table: one line of headings, then one line for each row.
+        const end = skipLiteral(source, i);
+        rows = Math.max(1, source.slice(i + 1, end - 1).split("\n").filter((line) => line.trim()).length - 1);
+        i = end;
+        continue;
+      }
       i = findCallParen(source, i);
       if (modifier[1] === "each" || modifier[1] === "for") rows = countTableRows(source, i);
       i = readGroup(source, i).end;
     }
-    if (matchAt(/\s*\(/y, source, i)) count += rows;
+    if (matchAt(/\s*\(/y, source, i)) count += call[1] ? rows - 1 : rows;
   }
   return count;
 }

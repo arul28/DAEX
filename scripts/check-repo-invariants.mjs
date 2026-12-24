@@ -38,9 +38,10 @@
  *  12. The account server's address and the sign-in service come from this
  *      computer's environment, else DAEX's own, in one place
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
- *  13. Every D1 migration has a number of its own.
- *  14. A top-level function whose name starts with `_` has a caller. ESLint's
- *      unused check skips `_` names, so a leftover test hook stays unseen.
+ *  13. Every D1 migration has a four-digit number of its own.
+ *  14. A top-level function whose name starts with `_` is named somewhere
+ *      besides its declaration. ESLint's unused check skips `_` names, so a
+ *      leftover test hook stays unseen.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1449,8 +1450,10 @@ export function checkD1MigrationNumbers(root = DEFAULT_ROOT) {
     if (!fs.existsSync(dir)) continue;
     const byNumber = new Map();
     for (const file of fs.readdirSync(dir).sort()) {
-      const number = /^(\d+).*\.sql$/.exec(file)?.[1];
+      if (!file.endsWith(".sql")) continue;
+      const number = /^(\d{4})_/.exec(file)?.[1];
       if (number) byNumber.set(number, [...(byNumber.get(number) ?? []), file]);
+      else errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
     }
     for (const [number, files] of byNumber) {
       if (files.length > (SHARED_D1_MIGRATION_NUMBERS[rel]?.has(number) ? 2 : 1)) {
@@ -1473,10 +1476,10 @@ const UNCALLED_UNDERSCORE_FUNCTIONS = new Set([
   "__testClearDeviceModelCache",
 ]);
 
-/** Lines `git grep` finds in tracked and new files under `root`; none is an empty list. */
+/** Lines `git grep` finds in tracked and new files under `root`, whatever the person's git settings add to them. */
 function gitGrep(root, args) {
   try {
-    return execFileSync("git", ["grep", "--untracked", ...args], {
+    return execFileSync("git", ["grep", "--untracked", "--no-color", "--no-column", "--no-line-number", ...args], {
       cwd: root,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
@@ -1488,22 +1491,27 @@ function gitGrep(root, args) {
   }
 }
 
+/**
+ * Looks for the name as a word anywhere in the code, so a callback or a string
+ * lookup counts and honest code never fails. A comment line does not count.
+ */
 export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const declared = new Map();
   for (const line of gitGrep(root, ["-nE", "^(export )?(async )?function[*]? *_", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
     const [, file, lineNumber, name] = /^(.+?):(\d+):.*?function\*? *(_[\w$]*)/.exec(line);
-    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, `${file}:${lineNumber}`);
+    if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
   }
   if (declared.size === 0) return [];
   const mentions = new Map();
   const names = [...declared.keys()].flatMap((name) => ["-e", name]);
   const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].flatMap((ext) => [`apps/*.${ext}`, `packages/*.${ext}`, `scripts/*.${ext}`]);
-  for (const name of gitGrep(root, ["-howF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
-    mentions.set(name, (mentions.get(name) ?? 0) + 1);
+  for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
+    if (/^\s*(?:\/\/|\/?\*)/.test(line)) continue;
+    for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
   }
   return [...declared]
-    .filter(([name]) => (mentions.get(name) ?? 0) < 2)
-    .map(([name, at]) => `${at}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
+    .filter(([name, places]) => (mentions.get(name) ?? 0) <= places.length)
+    .map(([name, places]) => `${places.join(", ")}: nothing calls \`${name}\`. Delete it; a \`_\` name only hides it from lint.`);
 }
 
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {

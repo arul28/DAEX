@@ -182,6 +182,8 @@ describe("check-test-hygiene", () => {
       ["a three-row table", `it.each([\n${rows(3)}\n])("case %s", () => {});`, false],
       ["a typed table", `it.each<[number, (a: string) => void]>([\n${rows(3)}\n])("case %s", () => {});`, false],
       ["a named table", `const CASES: Array<[number, () => string]> = [\n${rows(3)}\n];\nit.each(CASES)("case %s", () => {});`, false],
+      ["a tagged table", "it.each`\n a | b\n ${1} | ${2}\n ${3} | ${4}\n ${5} | ${6}\n`('case $a', () => {});", false],
+      ["one test in a three-row suite table", `describe.each([\n${rows(3)}\n])("suite %s", () => { it("one", () => {}); });`, false],
       ["an unreadable table", `it.each(importedCases)("case %s", () => {});`, true],
       ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
       ["three modified calls", `it.concurrent("a", f); it.skipIf(win)("b", f); test("c", (t) => t.test("d", f));`, false],
