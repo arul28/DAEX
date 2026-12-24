@@ -192,6 +192,7 @@ const FIND_ACTIVE_MIN_MS = 10_000;
 const FIND_ACTIVE_WAIT_MS = 5_000;
 /** A message the computer refuses this often in a row waits for the person: they send again, or press Retry. */
 const MAX_DELIVERY_TRIES = 10;
+const MESSAGE_NOT_SENT_SENTENCE = "This message wasn't sent.";
 /** The server's messages are read this long after the launch ended. */
 const SERVER_MESSAGES_READ_MS = 10 * 60_000;
 /** The brain sends its own events; this read is for the ones a dropped connection lost. */
@@ -273,7 +274,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   const stillHere = (record: HeldLaunch): ChatLaunchQueuedMessage[] => [
     ...record.serverMessages.map((message): ChatLaunchQueuedMessage => ({
       ...toQueuedMessage({ text: message.text }, { id: message.messageId, createdAt: new Date(message.createdAt).toISOString() }),
-      ...(message.state === "failed" ? { deliveryError: message.error?.trim() || "This message wasn't sent." } : {}),
+      ...(message.state === "failed" ? { deliveryError: message.error?.trim() || MESSAGE_NOT_SENT_SENTENCE } : {}),
     })),
     ...record.waiting.map((entry) => entry.message),
   ];
@@ -384,6 +385,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     snapshot.sessionCreated = snapshot.kind !== "lane";
     snapshot.agentStarted = snapshot.kind !== "lane";
     snapshot.endedAt = nowIso();
+    // Without a hand-off no computer takes what waits here any more: the card says so.
+    if (!snapshot.cloud.handedOff) for (const { message } of record.waiting) message.deliveryError ??= MESSAGE_NOT_SENT_SENTENCE;
     publish(record);
     deps.onComputersChanged?.();
   };
@@ -564,8 +567,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         record.unfollow?.();
         record.unfollow = null;
         record.brainQueued = [];
-        // Their files are on the old one.
+        // Their files, and their failed tries, are of the old one.
         for (const entry of record.waiting) entry.staged = null;
+        tryWaitingAgain(record);
         state.handedOff = false;
         delete state.computerGone;
         state.machineKey = null;
@@ -1027,9 +1031,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       }
     }
     known.elsewhere = true;
-    if (server.state === "done") {
+    // With a message still waiting here, its computer is followed first, and gets it.
+    if (server.state === "done" && !known.waiting.length) {
       known.server = server;
-      // What still waits on the earlier computer stops, and one that another replaced gets no message any more.
+      // What still waits on the earlier computer stops, and the card no longer leads to one that another replaced.
       known.attempt = {};
       const state = known.snapshot.cloud;
       if (server.instanceId !== state.instanceId) {
