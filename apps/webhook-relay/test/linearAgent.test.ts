@@ -71,7 +71,8 @@ describe("Linear agent session routing", () => {
           issue: { id: "issue-1", identifier: "ADE-123" },
         },
       },
-      "2026-09-29T12:00:00.000Z",
+      // The route also deletes sessions older than 90 days, so a fixed date would delete this one.
+      new Date().toISOString(),
     );
 
     expect(result).toMatchObject({ routed: expectedAccountId != null, ...(expectedAccountId ? { accountId: expectedAccountId } : {}) });
