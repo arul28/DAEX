@@ -19,6 +19,8 @@ export type EditRow = {
   settled_at: number | null;
   deleted_at: number | null;
   deleted_with: string | null;
+  /** 1: a subagent that can be in another project than the chat it was deleted with (`maybeInOtherProjects`). */
+  other_project: number | null;
   taken_at: number | null;
   updated_at: number;
 };
