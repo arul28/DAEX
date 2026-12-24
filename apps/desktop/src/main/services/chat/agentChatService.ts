@@ -44183,6 +44183,7 @@ export function createAgentChatService(args: {
               type: "tool_call",
               tool: toolName,
               args: block.input ?? {},
+              ...(providerMessageId ? { messageId: providerMessageId } : {}),
               itemId,
               turnId,
             });
@@ -44332,6 +44333,7 @@ export function createAgentChatService(args: {
           type: "tool_call",
           tool: toolName,
           args: block.input ?? {},
+          ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
           itemId,
           turnId,
         });
@@ -44364,6 +44366,7 @@ export function createAgentChatService(args: {
             type: "tool_call",
             tool: meta.toolName,
             args: parsed,
+            ...(state.currentStreamMessageId ? { messageId: state.currentStreamMessageId } : {}),
             itemId: meta.itemId,
             turnId,
           });
@@ -46796,6 +46799,7 @@ export function createAgentChatService(args: {
                       type: "tool_call",
                       tool: toolName,
                       args: block.input ?? {},
+                      ...(assistantProviderMessageId ? { messageId: assistantProviderMessageId } : {}),
                       itemId,
                       turnId,
                     });
@@ -46950,6 +46954,7 @@ export function createAgentChatService(args: {
                   type: "tool_call",
                   tool: toolName,
                   args: block.input ?? {},
+                  ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                   itemId,
                   turnId,
                 });
@@ -47014,6 +47019,7 @@ export function createAgentChatService(args: {
                     type: "tool_call",
                     tool: meta.toolName,
                     args: parsed as Record<string, unknown>,
+                    ...(currentClaudeStreamMessageId ? { messageId: currentClaudeStreamMessageId } : {}),
                     itemId: meta.itemId,
                     turnId,
                   });
@@ -87489,7 +87495,8 @@ export function createAgentChatService(args: {
   /**
    * `react`: the CTO answers the person's newest message with an emoji
    * instead of words, and the turn ends with no written reply (except 👀,
-   * which the look's findings may follow). A newer
+   * which the look's findings may follow, and a message the person sent while
+   * the model was already reacting, which it still has to read). A newer
    * reaction on the same message replaces the older one (clients keep the
    * newest `user_message_reaction` per key).
    */
@@ -87531,7 +87538,11 @@ export function createAgentChatService(args: {
       emoji: args.emoji,
       ...(turn.turnId ? { turnId: turn.turnId } : {}),
     });
-    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
+    if (!ctoReactionEndsTurn(args.emoji)) return { reacted: true };
+    if (ctoTurn?.personWroteSinceStep) {
+      return { reacted: true, note: "They wrote again while you reacted, so the turn goes on. Answer what needs an answer in words. If nothing does, end with noReply." };
+    }
+    endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
     return { reacted: true };
   };
 

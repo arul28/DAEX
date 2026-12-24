@@ -28,7 +28,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
 import { isRedirectablePendingRequest, optionsForQuestion } from "../../../../desktop/src/shared/pendingInputAnswers";
 import { pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
-import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEventEnvelope, type AgentChatEventMetadata, type AgentChatFileRef, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEventEnvelope, type AgentChatEventMetadata, type AgentChatFileRef, type AgentChatTextPhase, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
 import type { BotId } from "../../../../desktop/src/shared/types/bots";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
 import { createWebhookRelayDrain } from "../../../../desktop/src/main/services/automations/webhookRelayDrain";
@@ -96,6 +96,9 @@ type Asked = {
   sending?: true;
 };
 
+type Written = { key: string; itemId: string; phase?: AgentChatTextPhase; text: string; worked: boolean; owed: boolean };
+const NOTHING_WRITTEN: Written = { key: "", itemId: "", text: "", worked: true, owed: false };
+
 type State = {
   v: 1;
   botId: BotId | null;
@@ -107,6 +110,8 @@ type State = {
   unread: string[];
   /** The running turn read a text: its last message is the answer. */
   owed: boolean;
+  /** How many more texts it read. Each can have an answer of its own before that last message. */
+  more: number;
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
   held: TextEvent[];
@@ -117,6 +122,7 @@ type State = {
 
 const STATE_FILE = "texting.json";
 const SEEN_MAX = 200;
+const STARTED_WORK_MAX = 1_000;
 /** An answer still unsent after this is old news. The server keeps a key for a day. */
 const OUTGOING_KEEP_MS = 6 * 60 * 60_000;
 const OUTGOING_RETRY_MS = 5 * 60_000;
@@ -146,7 +152,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, asked: null, held: [], outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -212,10 +218,12 @@ export function createBotTexting(deps: BotTextingDeps) {
   let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
   let outbox: Promise<unknown> = Promise.resolve();
   const tries = new Map<string, number>();
-  /** The assistant message being written now, and whether the running turn is a report coming back (a child, a scout). */
-  let message = { key: "", text: "", ended: true };
+  /** The assistant message being written now (`worked`: the scout went on to do something), and whether the running turn is a report coming back (a child, a scout). */
+  let message: Written = NOTHING_WRITTEN;
   let reaction: string | null = null;
   let turnReports = false;
+  /** Commands, edits and searches already seen to start: they report again while they run. */
+  const startedWork = new Set<string>();
   let releasing = false;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
@@ -650,7 +658,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!event.steerId && read) {
       if (snagTimer) clearTimeout(snagTimer);
       snagTimer = null;
-      message = { key: "", text: "", ended: true };
+      message = NOTHING_WRITTEN;
       reaction = null;
       turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
     }
@@ -668,6 +676,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       }
       if (!read || !state.unread.includes(textId)) return;
       state.unread = state.unread.filter((id) => id !== textId);
+      if (state.owed) state.more += 1;
       state.owed = true;
       save();
       startTyping(botId);
@@ -677,12 +686,38 @@ export function createBotTexting(deps: BotTextingDeps) {
     }
   };
 
+  const settled = (): void => {
+    state.owed = false;
+    state.more = 0;
+    save();
+  };
+
+  /**
+   * The turn goes on after a message that was a whole answer, and its last message won't repeat it: text it now.
+   * Codex says which messages are answers. Elsewhere one the scout ended with no work of its own is, as long as
+   * the turn read more texts than it has answered.
+   */
+  const answerEarly = (botId: BotId): void => {
+    const { phase, owed, worked } = message;
+    const words = message.text.trim();
+    if (!owed || !words || (phase ? phase === "commentary" : worked || !state.more)) return;
+    const key = `early:${message.key}:${message.itemId}`;
+    message = NOTHING_WRITTEN;
+    state.more = Math.max(0, state.more - 1);
+    save();
+    reply(botId, words, key);
+  };
+  const noteWork = (botId: BotId): void => {
+    if (message.phase) answerEarly(botId);
+    if (!message.worked) message = { ...message, worked: true };
+  };
+
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
     const words = message.text.trim();
     const emoji = reaction;
-    message = { key: "", text: "", ended: true };
+    message = NOTHING_WRITTEN;
     reaction = null;
     const answers = state.owed || (turnReports && byText());
     turnReports = false;
@@ -691,23 +726,20 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (event.status === "completed") {
       if (words) reply(botId, words, key);
       else if (emoji) void say(botId, emoji, key);
-      state.owed = false;
-      save();
+      settled();
       logger.info("bots.text_answered", { botId, chars: words.length });
       return;
     }
     if (event.status === "interrupted") {
       // The person pressed Stop in DAEX. (A restart ends no turn here: `owed` stays for the turn that goes on.)
-      state.owed = false;
-      save();
+      settled();
       return;
     }
     // A report's own failure isn't something the person asked about by text.
     if (!state.owed) return;
     snagTimer ??= setTimeout(() => {
       snagTimer = null;
-      state.owed = false;
-      save();
+      settled();
       void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
     }, SNAG_DELAY_MS);
     snagTimer.unref?.();
@@ -729,13 +761,36 @@ export function createBotTexting(deps: BotTextingDeps) {
           if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
           return;
         }
-        if (message.ended || (id && message.key && id !== message.key)) message = { key: id, text: "", ended: false };
-        message.text += event.text;
-        message.key ||= id;
+        // Two Codex messages in a row can share an id; their items still differ. The label of either says it is
+        // Codex: a message can start with none of its own yet.
+        const nextItem = Boolean(event.itemId && message.itemId && event.itemId !== message.itemId);
+        if (message.worked || (nextItem && (event.phase || message.phase)) || (id && message.key && id !== message.key)) {
+          answerEarly(botId);
+          message = { key: id, itemId: event.itemId ?? "", text: "", worked: false, owed: state.owed };
+        }
+        message = {
+          ...message,
+          key: message.key || id,
+          itemId: event.itemId ?? message.itemId,
+          // Codex can label a message as late as its last words.
+          phase: event.phase ?? message.phase,
+          text: `${message.text}${nextItem && message.text ? "\n\n" : ""}${event.text}`,
+        };
         return;
       }
       case "tool_call":
-        if (!event.parentItemId) message.ended = true;
+        if (event.parentItemId) return;
+        // Claude names the message a call belongs to. A later message's call: this one ended without any.
+        if (event.messageId && message.key && event.messageId !== message.key) answerEarly(botId);
+        noteWork(botId);
+        return;
+      case "command":
+      case "file_change":
+      case "web_search":
+        if (startedWork.has(event.itemId)) return;
+        if (startedWork.size >= STARTED_WORK_MAX) startedWork.clear();
+        startedWork.add(event.itemId);
+        noteWork(botId);
         return;
       case "user_message_reaction":
         reaction = event.emoji;
@@ -841,6 +896,13 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (state.botId !== here.botId) {
       state = freshState(here.botId);
       save();
+      // What the scout before it was writing is not this one's answer.
+      message = NOTHING_WRITTEN;
+      reaction = null;
+      turnReports = false;
+      startedWork.clear();
+      if (snagTimer) clearTimeout(snagTimer);
+      snagTimer = null;
     }
     void connect(key, here.botId);
   }
