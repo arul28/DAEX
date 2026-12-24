@@ -80,7 +80,7 @@ import {
   createLaneHotSparePool,
   hotSpareConfigFromProjectConfig,
 } from "../../desktop/src/main/services/lanes/hotSparePool";
-import { sweepLaneDeletingTrash } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
+import { sweepLaneTrashLeftBefore } from "../../desktop/src/main/services/lanes/laneFolderRemoval";
 import { brainStartIsInRestartLoop } from "./sentry/brainRestartLoop";
 import {
   createSessionService,
@@ -1739,18 +1739,15 @@ export async function createAdeRuntime(args: {
     // the 3 s teardown step cap), then stops it and waits for git to exit. The
     // lane works without its upstream then, as when a push fails.
     teardown.push(() => laneService.settleUpstreamPushes());
-    // A brain that stopped while it removed a deleted lane's folder left the rest of it, renamed aside: finish that.
-    // Only Windows renames a lane's folder aside outside the worktrees folder. One folder after the other, so a drive
-    // that doesn't answer holds one read, not all of them.
-    const laneTrashSweepTimer = setTimeout(() => void (async () => {
-      const elsewhere = process.platform === "win32"
-        ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
-        : [];
-      const folders = new Set([paths.worktreesDir, ...elsewhere.map((lane) => path.dirname(lane.worktree_path))].map((folder) => path.resolve(folder)));
-      for (const folder of folders) await sweepLaneDeletingTrash(folder, logger);
-    })().catch((error: unknown) => logger.warn("lane.delete.trash_sweep_failed", { error: error instanceof Error ? error.message : String(error) })), LANE_TRASH_SWEEP_DELAY_MS);
-    laneTrashSweepTimer.unref?.();
-    teardown.push(() => clearTimeout(laneTrashSweepTimer));
+    // Only Windows renames a lane's folder aside outside the worktrees folder.
+    const laneFoldersElsewhere = process.platform === "win32"
+      ? db.all<{ worktree_path: string }>("select worktree_path from lanes where project_id = ? and lane_type <> 'primary'", [projectId])
+      : [];
+    teardown.push(sweepLaneTrashLeftBefore(
+      [paths.worktreesDir, ...laneFoldersElsewhere.map((lane) => path.dirname(lane.worktree_path))],
+      LANE_TRASH_SWEEP_DELAY_MS,
+      logger,
+    ));
     await laneService.ensurePrimaryLane();
 
     // Late-bound because the publisher is constructed after the session/PTY
