@@ -213,9 +213,12 @@ export function createBotTexting(deps: BotTextingDeps) {
   let outbox: Promise<unknown> = Promise.resolve();
   const tries = new Map<string, number>();
   /** The assistant message being written now, and whether the running turn is a report coming back (a child, a scout). */
-  let message = { key: "", text: "", ended: true };
+  let message = { key: "", text: "", ended: true, owed: false };
   let reaction: string | null = null;
   let turnReports = false;
+  /** Messages that joined the running turn, and how many answers it has already texted before its last one. */
+  const joined = new Set<string>();
+  let answeredEarly = 0;
   let releasing = false;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
@@ -650,10 +653,13 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (!event.steerId && read) {
       if (snagTimer) clearTimeout(snagTimer);
       snagTimer = null;
-      message = { key: "", text: "", ended: true };
+      message = { key: "", text: "", ended: true, owed: false };
       reaction = null;
+      joined.clear();
+      answeredEarly = 0;
       turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
     }
+    if (event.steerId && read) joined.add(event.steerId);
     const textId = metadata?.phoneText?.id;
     if (textId) {
       // In the chat now: a restart before that is noted anywhere else must not send it twice.
@@ -682,7 +688,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (event.waitedOnPerson) return;
     const words = message.text.trim();
     const emoji = reaction;
-    message = { key: "", text: "", ended: true };
+    message = { key: "", text: "", ended: true, owed: false };
     reaction = null;
     const answers = state.owed || (turnReports && byText());
     turnReports = false;
@@ -729,13 +735,26 @@ export function createBotTexting(deps: BotTextingDeps) {
           if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
           return;
         }
-        if (message.ended || (id && message.key && id !== message.key)) message = { key: id, text: "", ended: false };
+        if (message.ended || (id && message.key && id !== message.key)) {
+          // Another message right after this one, with no work between, once something joined the turn: this one
+          // was the whole answer to what came before. The turn's last message won't repeat it.
+          if (message.owed && !message.ended && message.text.trim() && joined.size > answeredEarly) {
+            answeredEarly += 1;
+            reply(botId, message.text.trim(), `early:${message.key}`);
+          }
+          message = { key: id, text: "", ended: false, owed: state.owed };
+        }
         message.text += event.text;
         message.key ||= id;
         return;
       }
       case "tool_call":
         if (!event.parentItemId) message.ended = true;
+        return;
+      case "command":
+      case "file_change":
+      case "web_search":
+        message.ended = true;
         return;
       case "user_message_reaction":
         reaction = event.emoji;

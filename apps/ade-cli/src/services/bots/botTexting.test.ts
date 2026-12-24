@@ -130,6 +130,12 @@ describe("texting a scout from its home computer", () => {
     await scout.arrive({ id: "t2", text: "and tests?" });
     scout.emit({ type: "user_message", text: "another in the app" }, { ...read("t2"), steerId: "s1", deliveryState: "accepted" }, text("Working.", "m4"), { ...read("t2"), steerId: "s1", deliveryState: "inline" }, text("Tests pass.", "m5"), done("turn-3"));
     await vi.waitFor(() => expect(scout.words()).toEqual(["Two fixes shipped.", "Tests pass."]));
+
+    // Two texts in a row: the first is answered before the second is read, and both answers go out.
+    await scout.arrive({ id: "t3", text: "how many open?" });
+    await scout.arrive({ id: "t4", text: "and closed?" });
+    scout.emit(read("t3"), { ...read("t4"), steerId: "s2", deliveryState: "inline" }, text("Three open.", "m6"), text("Checking.", "m7"), { type: "command", itemId: "c2" }, text("Nine closed.", "m8"), done("turn-4"));
+    await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
   });
 
   it("still answers after a restart in the middle of the turn", async () => {
