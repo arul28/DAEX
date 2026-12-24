@@ -1401,24 +1401,28 @@ extension SyncService {
     let refused: [Refused]
   }
 
-  /// Asks every connected computer at the same time what it keeps for a cloud
-  /// scout. One that gives no answer in 3 seconds counts as keeping nothing, so
-  /// a send goes on as it always did; the dial of a link that comes back after
-  /// a return to the app is part of those 3 seconds. The phone hears nothing
-  /// when a computer keeps a message, so it has to ask.
+  /// The computers whose link is up now, so one can say what it keeps. Not one
+  /// that is only dialed again after a return to the app: it may be off, and
+  /// each send would wait for it.
+  var botsBrainsWithLink: [String] {
+    var brains = (machineFleet?.liveMachineKeys ?? []).filter {
+      machineFleet?.hasLink($0) == true && machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true
+    }
+    if let focused = focusedMachineKey, canSendLiveRequests(), supportsRemoteAction("bots.call"), !brains.contains(focused) { brains.append(focused) }
+    return brains
+  }
+
+  /// Asks them all at the same time what they keep for a cloud scout. One that
+  /// gives no answer in 3 seconds counts as keeping nothing, so a send goes on
+  /// as it always did. The phone hears nothing when a computer keeps a message,
+  /// so it has to ask.
   private func keptFirstMessages(_ bot: BotSummary) async -> [KeptFirstMessages] {
     guard botHomeView(bot).kind == .cloud else { return [] }
-    var brains = (machineFleet?.liveMachineKeys ?? []).filter { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
-    if let focused = anyLiveBotsBrain(), !brains.contains(focused) { brains.append(focused) }
     let botId = bot.id
-    let deadline = Date().addingTimeInterval(3)
-    let looks = brains.map { brainKey in
+    let looks = botsBrainsWithLink.map { brainKey in
       Task { @MainActor () -> KeptFirstMessages? in
-        try? await self.waitForResumingLink(targetProjectId: syncFleetMarkedProjectId(machineKey: brainKey, projectId: ""), actsInOpenProject: false)
-        let left = deadline.timeIntervalSinceNow
-        guard left > 0, !Task.isCancelled else { return nil }
         let payload: [String: Any] = ["botId": botId, "method": "chat.heldStart", "args": [String: Any]()]
-        let raw = try? await self.sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: UInt64(left * 1_000_000_000), disconnectOnTimeout: false)
+        let raw = try? await self.sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
         guard let answer = raw as? [String: Any] else { return nil }
         let refused = (answer["refused"] as? [[String: Any]] ?? []).compactMap { row -> KeptFirstMessages.Refused? in
           guard let id = row["id"] as? String, let text = row["text"] as? String else { return nil }
@@ -1427,11 +1431,6 @@ extension SyncService {
         return KeptFirstMessages(brainKey: brainKey, waits: !((answer["held"] as? [Any]) ?? []).isEmpty, refused: refused)
       }
     }
-    let limit = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(3))
-      looks.forEach { $0.cancel() }
-    }
-    defer { limit.cancel() }
     var kept: [KeptFirstMessages] = []
     for look in looks {
       if let answer = await look.value { kept.append(answer) }
