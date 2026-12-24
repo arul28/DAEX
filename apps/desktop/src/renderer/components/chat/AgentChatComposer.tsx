@@ -3097,7 +3097,8 @@ function AgentChatComposerImpl({
   /** Absent hides the Daybreak switch. */
   onCodexDaybreakChange?: (enabled: boolean) => void;
   onCursorCloudServiceTierChange?: (tier: CursorCloudServiceTier | null) => void;
-  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent) => void;
+  /** `fromBox`: the box rewrote its own text around a chip (a space, a token); the person typed nothing. */
+  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent, fromBox?: boolean) => void;
   /** Persisted display labels keyed by their canonical mention token. */
   mentionLabels?: Record<string, string>;
   onMentionLabelChange?: (token: string, title: string) => void;
@@ -5447,14 +5448,14 @@ function AgentChatComposerImpl({
     };
   }, [useRichComposer]);
 
-  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent) => {
+  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent, fromBox = false) => {
     lastSerializedDraftRef.current = value;
     const pending = unackedLocalDraftsRef.current;
     if (pending[pending.length - 1] !== value) {
       pending.push(value);
       if (pending.length > 32) pending.shift();
     }
-    onDraftChange(value, editIntent);
+    onDraftChange(value, editIntent, fromBox);
   }, [onDraftChange]);
 
   const syncRichDraft = useCallback(() => {
@@ -7324,7 +7325,7 @@ function AgentChatComposerImpl({
 
     const next = serializeRichEditor();
     if (next === lastSerializedDraftRef.current) return;
-    emitRichDraft(next);
+    emitRichDraft(next, undefined, true);
   }, [appControlContextItems, askQuestionActive, attachments, builtInBrowserContextItems, chipIds, createAppControlContextChipNode, createBuiltInBrowserContextChipNode, createIosContextChipNode, draft, emitRichDraft, getRichCursorTextOffset, hydrateMentionChipsInEditor, imagePreviewUrls, insertAttachmentChipAt, insertNodeAtTextOffset, iosElementContextItems, mentionLabels, openCloudChipSegment, openModelChipSegment, pendingImageAttachments, reconcileAttachmentChipsInEditor, restoreRichCaretAtTextOffset, serializeRichEditor, syncAttachmentChipNodes, tokenizeSmartLinksInEditor, useRichComposer]);
 
   // Linked hover glow, composer side: the chip(s) of the hovered tray item

@@ -699,6 +699,7 @@ import {
   remapAttachmentTokensByOrdinalMap,
   renumberAttachmentTokens,
   renumberAttachmentTokensByIds,
+  stripAttachmentTokens,
   type AttachmentOrdinalIds,
 } from "../../../shared/attachmentLabels";
 import { parsePendingAttachmentTokens, stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
@@ -4854,6 +4855,35 @@ type UnsentSendRestore = {
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
 };
 
+/** Files alone are no words: each one's chip leaves its token (`[Image #1]`) in the text. */
+function hasTypedWords(text: string): boolean {
+  return stripAttachmentTokens(text).trim().length > 0;
+}
+
+/** The same words, whatever space the box put around a chip. */
+function sameWords(a: string, b: string): boolean {
+  const plain = (text: string) => text.replace(/\s+/g, " ").trim();
+  return a === b || plain(a) === plain(b);
+}
+
+/**
+ * What follows the words of `sent` in the box: "" when it holds just them, null
+ * when they were changed. To a message without words nothing can be added: any
+ * words make it another message.
+ */
+function wordsAfter(box: string, sent: string): string | null {
+  const parts = sent.split(/\s+/).filter(Boolean);
+  if (!parts.length) return box.trim() ? null : "";
+  let at = 0;
+  for (const [index, part] of parts.entries()) {
+    const start = at + (box.slice(at).match(/^\s*/)?.[0].length ?? 0);
+    if ((index > 0 && start === at) || !box.startsWith(part, start)) return null;
+    at = start + part.length;
+  }
+  const rest = box.slice(at);
+  return !rest || /^\s/.test(rest) ? rest.trim() : null;
+}
+
 /**
  * The box's text once a message that did not go out is put back in it. Words
  * typed while the send was out stay, and the put-back follows them; neither
@@ -7573,18 +7603,15 @@ function AgentChatPaneContent({
     const putBack = unsent.putBack;
     if (!putBack || unsentReconcileSessionId !== composerSessionId) return;
     const { joined, picks } = putBack;
-    // Words the person typed since are theirs, even when they match.
-    const wordsUntouched = draftStore.get() === putBack.text && (!putBack.text || putBack.text !== lastUserDraftTextRef.current);
-    const takeOutPicks = () => {
-      setIosElementContextItems(takeBackRestoredItems(picks.ios));
-      setAppControlContextItems(takeBackRestoredItems(picks.appControl));
-      setBuiltInBrowserContextItems(takeBackRestoredItems(picks.browser));
-    };
+    const wordsNow = draftStore.get();
+    // The same words typed again are the person's, even when they match.
+    const typedAgain = wordsNow.trim().length > 0 && wordsNow === lastUserDraftTextRef.current && sameWords(wordsNow, putBack.text);
+    const added = typedAgain ? null : wordsAfter(wordsNow, putBack.text);
+    // With its words changed, it is a new message of the person's, and keeps its pictures and picks.
+    if (added === null && !putBack.withoutWords) return;
     if (joined) {
-      // It joined a newer draft: only its own part comes out, and only while
-      // the words are exactly as the put-back left them.
-      if (!wordsUntouched) return;
-      setDraft(joined.textBefore);
+      // It joined a newer draft: only its own part comes out.
+      setDraft(added ? `${joined.textBefore.trimEnd()}\n\n${added}`.trimStart() : joined.textBefore);
       // An image the person drew on since keeps its id and has a new path: it is theirs, and stays.
       const paths = new Set(attachmentsRef.current.map((attachment) => attachment.path));
       const untouched = joined.attachments.flatMap((attachment, index) => (
@@ -7596,20 +7623,20 @@ function AgentChatPaneContent({
         untouched.map((entry) => entry.attachment),
         untouched.map((entry) => entry.id),
       );
-      if (files.changed) setAttachmentsWithIds(files.attachments, files.attachmentDraftIds);
+      if (files.changed) setAttachmentsRenumbered(files.attachments);
       setContextAttachments((current) => {
         const context = subtractSentDraftItems(current, joined.contextAttachments, JSON.stringify);
         return context.changed ? context.next : current;
       });
-      takeOutPicks();
-      return;
+    } else {
+      if (added !== null) setDraft(added);
+      setAttachmentsRenumbered(takeBackRestoredItems(putBack.attachments));
+      setContextAttachments(takeBackRestoredItems(putBack.contextAttachments));
     }
-    if (wordsUntouched) setDraft("");
-    setAttachments((current) => (current === putBack.attachments ? keepEmptyArray(current) : current));
-    setContextAttachments((current) => (current === putBack.contextAttachments ? keepEmptyArray(current) : current));
-    // With its words rewritten, a pick belongs to the new message.
-    if (wordsUntouched || putBack.withoutWords) takeOutPicks();
-  }, [composerSessionId, draftStore, sendArrived, setAttachments, setAttachmentsWithIds, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
+    setIosElementContextItems(takeBackRestoredItems(picks.ios));
+    setAppControlContextItems(takeBackRestoredItems(picks.appControl));
+    setBuiltInBrowserContextItems(takeBackRestoredItems(picks.browser));
+  }, [composerSessionId, draftStore, sendArrived, setAttachmentsRenumbered, setDraft, unsentNoticeEvents, unsentReconcile, unsentReconcileSessionId]);
   // Another machine's chat: pinned there, or on the machine this project tab
   // itself is bound to.
   // The notice belongs to the chat that was open when it was raised: another
@@ -7896,7 +7923,7 @@ function AgentChatPaneContent({
     submittedDraftTextEditRef.current = value;
     setSubmittedDraftTextEdit(value);
   }, []);
-  const updateComposerDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent) => {
+  const updateComposerDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent, fromBox = false) => {
     const heldForegroundChat = (rootAppStoreApi.getState().draftLaunchJobsByScope[draftLaunchJobsScopeKey]
       ?? EMPTY_DRAFT_LAUNCH_JOBS).find((job) => (
       job.draftKind === "chat"
@@ -7924,12 +7951,13 @@ function AgentChatPaneContent({
     } else {
       updateSubmittedDraftTextEdit(null);
     }
-    lastUserDraftTextRef.current = value;
+    // Words that a put-back brought stay the send's own when only the box rewrote them.
+    if (!fromBox || draftStore.get() === lastUserDraftTextRef.current) lastUserDraftTextRef.current = value;
     setDraft(value);
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, value);
     // Typing only hides the suggestion (the composer offers it on an empty
     // draft), so backspacing to empty brings it back.
-  }, [companionStateKey, draftLaunchJobsScopeKey, selectedSessionId, updateSubmittedDraftTextEdit]);
+  }, [companionStateKey, draftLaunchJobsScopeKey, draftStore, selectedSessionId, updateSubmittedDraftTextEdit]);
 
   // Draft content other than the text; `ComposerDraftPresencePublisher` adds
   // the text and publishes presence for the sidebar's row indicator.
@@ -16745,7 +16773,8 @@ function AgentChatPaneContent({
     for (const [, send] of unconfirmedSendsFor(sessionId)) texts.delete(send.draftText ?? "");
     if (!texts.size && !delivered.some((send) => send.restore)) return;
     const composerText = draftStore.get();
-    if (texts.has(composerText)) setDraft("");
+    const typedByPerson = composerText.trim().length > 0 && composerText === lastUserDraftTextRef.current;
+    if (!typedByPerson && [...texts].some((text) => sameWords(text, composerText))) setDraft("");
     // A put-back's files and context go only while its words are unchanged,
     // and only the very ones it restored. One added or changed since stays,
     // even when it names the same file.
@@ -16753,10 +16782,13 @@ function AgentChatPaneContent({
       const restore = send.restore;
       if (!restore) continue;
       const restored = restoredComposerRef.current?.clientSendId === send.clientSendId ? restoredComposerRef.current : null;
-      const renumbered = Boolean(restored?.text) && composerText === restored?.text && texts.has(send.draftText);
-      const wordsStillTheirs = renumbered || (send.draftText ? composerText === send.draftText : composerText.trim().length === 0);
+      // What the person wrote after the words that came back here stays; the words themselves go.
+      const added = restored?.text && texts.has(send.draftText) && !(typedByPerson && sameWords(composerText, restored.text))
+        ? wordsAfter(composerText, restored.text)
+        : null;
+      const wordsStillTheirs = added !== null || (send.draftText ? sameWords(composerText, send.draftText) : composerText.trim().length === 0);
       if (!wordsStillTheirs && !restored?.withoutWords) continue;
-      if (renumbered) setDraft("");
+      if (added !== null) setDraft(added);
       if (attachmentsRef.current === restore.attachments && attachmentsRef.current.length) setAttachmentsWithIds([], []);
       if (restore.contextAttachments.length) {
         setContextAttachments((current) => (current === restore.contextAttachments ? keepEmptyArray(current) : current));
@@ -22280,7 +22312,7 @@ function AgentChatPaneContent({
     const putSendBackInComposer = (inDoubt = false): NonNullable<ChatNotice["unsent"]>["putBack"] => {
       const textBefore = draftStore.get();
       const contextBefore = latestComposerDraftSnapshotRef.current?.snapshot.contextAttachments ?? [];
-      const joins = composerReleased && (!inDoubt || !textBefore.trim().length);
+      const joins = composerReleased && (!inDoubt || !hasTypedWords(textBefore));
       const joinsDraft = joins && (textBefore.trim().length > 0 || attachmentsRef.current.length > 0 || contextBefore.length > 0);
       if (joinsDraft) {
         mergeRestoredIntoComposer({
@@ -23132,7 +23164,7 @@ function AgentChatPaneContent({
               if (includeThreadComments && threadCommentsSessionAtSend) {
                 void refreshThreadComments(threadCommentsSessionAtSend, sendPin()).catch(() => undefined);
               }
-              if (selectedSessionIdRef.current !== pending.sessionId || draftValueRef.current.trim().length) {
+              if (selectedSessionIdRef.current !== pending.sessionId || hasTypedWords(draftValueRef.current)) {
                 // Another chat is open, or a new draft took the composer: the
                 // note is a toast, so the submission itself goes back in its own
                 // chat's saved draft (files and context included) before this
