@@ -130,6 +130,7 @@ vi.mock("../../../shared/chatTranscript", async (importOriginal) => ({
   parseAgentChatTranscript: vi.fn(() => []),
 }));
 
+import { registerComposioAppsWarm } from "../composio/composioAppsCache";
 import { createAgentChatService } from "./agentChatService";
 import type { ClaudeSubprocessReaper } from "./claudeSubprocessReaper";
 import type { AgentChatEventEnvelope } from "../../../shared/types";
@@ -152,7 +153,7 @@ function createReaperSpy(): ClaudeSubprocessReaper {
   };
 }
 
-function createHarness(messages: Array<Record<string, unknown>>) {
+function createHarness(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
   claudeSdk.messages = [
     { type: "system", subtype: "init", session_id: "sdk-query-lifecycle", slash_commands: [] },
     ...messages,
@@ -221,9 +222,11 @@ function createHarness(messages: Array<Record<string, unknown>>) {
   const transcriptsDir = path.join(tempRoot, "transcripts");
   fs.mkdirSync(transcriptsDir, { recursive: true });
 
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const service = createAgentChatService({
     getAccountUsage: () => null,
     projectRoot: tempRoot,
+    machineAdeHome,
     transcriptsDir,
     laneService: laneService as any,
     sessionService: sessionService as any,
@@ -245,17 +248,17 @@ function createHarness(messages: Array<Record<string, unknown>>) {
       getMode: vi.fn(() => "subscription"),
     } as any,
     claudeSubprocessReaper: reaper,
-    logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any,
+    logger: logger as any,
     appVersion: "0.0.1-test",
     getDirtyFileTextForPath: () => undefined,
     onEvent: (event: AgentChatEventEnvelope) => events.push(event),
   });
   activeServices.push(service);
-  return { service, events, reaper };
+  return { service, events, reaper, logger };
 }
 
-async function createDrivenSession(messages: Array<Record<string, unknown>>) {
-  const harness = createHarness(messages);
+async function createDrivenSession(messages: Array<Record<string, unknown>>, machineAdeHome?: string) {
+  const harness = createHarness(messages, machineAdeHome);
   const session = await harness.service.createSession({
     laneId: "lane-1",
     provider: "claude",
@@ -473,6 +476,32 @@ describe("Claude query lifecycle", () => {
     // The deferred restart is scheduled on a zero-delay timer after `done`; let that timer run before asserting it did not fire.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(restartNotices()).toHaveLength(1);
+  });
+
+  it("starts no Claude for a chat that closed while its start waited", async () => {
+    const machineAdeHome = path.join(tempRoot, "machine");
+    let wait: Promise<void> | null = null;
+    const asked = vi.fn(() => wait);
+    registerComposioAppsWarm(machineAdeHome, asked);
+    const { service, reaper, logger, session } = await createDrivenSession([], machineAdeHome);
+    await resetReasoningEffort(service, session.id);
+    let answer = () => {};
+    wait = new Promise<void>((resolve) => { answer = resolve; });
+    asked.mockClear();
+    logger.info.mockClear();
+
+    const turn = service.runSessionTurn({ sessionId: session.id, text: "Start again." }).catch(() => undefined);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalled());
+    await service.dispose({ sessionId: session.id });
+    vi.mocked(reaper.reapForSession).mockClear();
+    answer();
+    await turn;
+    // The start reads nothing between its wait and this log line, so it is past both by now.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(logger.info).not.toHaveBeenCalledWith("agent_chat.claude_query_start", expect.anything());
+    // The chat can have a newer Claude by now: this start must not end it.
+    expect(reaper.reapForSession).not.toHaveBeenCalled();
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {

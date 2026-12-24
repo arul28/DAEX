@@ -62692,10 +62692,12 @@ export function createAgentChatService(args: {
     claudeSdkLoad.catch(() => {});
     const pump = new ClaudeInputPump();
     const assertCurrentStart = (spawnedQuery?: ClaudeQuery): void => {
-      if (runtime.queryGeneration === startGeneration) return;
+      const chatStillRunsThis = managed.runtime === runtime;
+      if (chatStillRunsThis && runtime.queryGeneration === startGeneration) return;
       try { spawnedQuery?.close(); } catch { /* ignore */ }
       pump.close();
-      claudeSubprocessReaper.reapForSession(managed.session.id, "claude_stale_start");
+      // After a teardown, the chat's processes are those of a newer runtime.
+      if (chatStillRunsThis) claudeSubprocessReaper.reapForSession(managed.session.id, "claude_stale_start");
       throw new Error("Claude query start superseded by reset/interrupt");
     };
     const claudeDownload = chatPinnedToolDownload(managed, "claude-code", "Claude Code");
