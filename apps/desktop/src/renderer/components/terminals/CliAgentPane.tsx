@@ -80,11 +80,12 @@ type CliActionsState = {
   readProof: () => void;
   cards: PendingInputRequest[];
   respondingIds: ReadonlySet<string>;
+  /** Answers whether it reached the CLI. */
   answer: (
     request: PendingInputRequest,
     decision: "accept" | "decline",
     answers?: Record<string, string | string[]>,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** A read or an action that failed, with a retry for a read. */
   problem: CliActionsProblem | null;
   clearProblem: () => void;
