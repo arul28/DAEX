@@ -2944,7 +2944,7 @@ export type CloudSaveForRestReport = {
  * the part). This is encryption at rest, not end-to-end: the server can open
  * it, so it can give it back to the account.
  *
- *   GET    /cloud/backups[?laneId=]                       { backups: CloudLaneBackup[] }
+ *   GET    /cloud/backups[?laneId=][&machineKey=][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest
  *   GET    /cloud/backups/:m/:lane                        CloudLaneBackup
  *   GET    /cloud/backups/:m/:lane/:kind/:part            the part's bytes (`bundle` only from a native caller)
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)

@@ -268,8 +268,8 @@ export async function pushCloudComputerWork(args: {
       }
       // After the pushes, so a branch one of them sent is not named. A read that fails counts as a project that couldn't be read.
       const branches = fetchFailed ? [] : await readUnownedBranches({ cwd: runtime.projectRoot, laneRefs: lanes.map((lane) => lane.branchRef) });
-      for (const { name, ahead } of branches) {
-        tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
+      for (const { name, tip, ahead } of branches) {
+        tally.lanes.push({ laneId: unownedBranchId(runtime.projectRoot, name, tip), laneName: name, branchRef: name, primary: false, dirty: false, ahead, state: "unpushed" });
       }
     } catch (error) {
       // A project that couldn't be read wasn't saved; the tally must not say it was.

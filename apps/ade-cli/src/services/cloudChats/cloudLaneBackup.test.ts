@@ -560,6 +560,40 @@ describe("lane backups", () => {
     expect(storedHeads()).toEqual([git(source, "rev-parse", "main")]);
   }, TEST_TIMEOUT_MS);
 
+  it.each([["no lane names", "main"], ["a lane names", "fix\u00a0"]])("branches with names that look alike are each stored and come back: one that %s ends in a no-break space, two are not UTF-8", async (_label, own) => {
+    const { origin, source } = seedOrigin();
+    git(source, "switch", "-q", "main");
+    const [plain, wide, acute, grave] = ["plain", "wide", "acute", "grave"].map((message) => git(source, "commit-tree", "main^{tree}", "-p", "main", "-m", message));
+    git(source, "branch", "fix", plain!);
+    git(source, "branch", "fix\u00a0", wide!);
+    // By hand: macOS and Windows have no file with such a name, and git takes it from here.
+    fs.appendFileSync(path.join(source, ".git", "packed-refs"), Buffer.from(`${acute} refs/heads/caf\xe9\n${grave} refs/heads/caf\xe8\n`, "latin1"));
+    git(source, "switch", "-q", own);
+    const server = fakeServer();
+    const round = () => runLaneBackups({
+      api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
+      lanes: async () => ({
+        complete: true,
+        lanes: [{ laneId: LANE, laneName: "own", worktreePath: source, branch: own, isProjectFolder: true, projectKey: "github.com/acme/web" }],
+        projects: [{ rootPath: source, projectKey: "github.com/acme/web", laneRefs: [own] }],
+      }),
+    });
+    const heads = () => [...server.rows.values()].map((row) => row.headSha).sort();
+
+    expect(await round()).toMatchObject({ state: "current", saved: 4 });
+    expect(heads()).toEqual([plain, wide, acute, grave].sort());
+    expect(await round()).toMatchObject({ state: "current", unchanged: 4 });
+    expect(heads()).toEqual([plain, wide, acute, grave].sort());
+
+    if (own !== "main") return;
+    const target = copyBranchClone(origin);
+    git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    const back = git(target, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n");
+    expect(back).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
+    expect(git(target, "rev-parse", "refs/heads/fix\u00a0")).toBe(wide);
+  }, TEST_TIMEOUT_MS);
+
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
     const { origin, source } = seedOrigin();
     write(source, "edit.txt", "v2 staged\n");

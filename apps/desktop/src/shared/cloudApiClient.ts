@@ -1030,13 +1030,21 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     deleteCapsule: (machineKey: string, chatId: string) =>
       orNullOn404(() => request<{ deleted: boolean }>("DELETE", cloudCapsulePath(machineKey, chatId))),
     /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
-    /** The account's lane backups (of one lane with `laneId`, made on one computer with `machineKey`), newest first; empty from an older server. */
+    /** The account's newest lane backups (of one lane with `laneId`; with `machineKey` all that one computer made or restored), newest first; empty from an older server. */
     laneBackups: async (laneId?: string | null, machineKey?: string | null): Promise<CloudLaneBackup[]> => {
       const query = new URLSearchParams();
       if (laneId) query.set("laneId", laneId);
       if (machineKey) query.set("machineKey", machineKey);
-      const suffix = query.size ? `?${query.toString()}` : "";
-      return (await orNullOn404(() => request<{ backups: CloudLaneBackup[] }>("GET", `${CLOUD_PATHS.backups}${suffix}`)))?.backups ?? [];
+      const all = new Map<string, CloudLaneBackup>();
+      // `next` gets smaller with each page, so this ends; an older server names none and gives its first 200.
+      for (let before = Infinity; ;) {
+        const suffix = query.size ? `?${query.toString()}` : "";
+        const page = await orNullOn404(() => request<{ backups: CloudLaneBackup[]; next?: number }>("GET", `${CLOUD_PATHS.backups}${suffix}`));
+        for (const backup of page?.backups ?? []) all.set(`${backup.machineKey}/${backup.laneId}`, backup);
+        if (!machineKey || !page?.next || page.next >= before) return [...all.values()];
+        before = page.next;
+        query.set("before", String(before));
+      }
     },
     laneBackup: (machineKey: string, laneId: string) =>
       orNullOn404(() => request<CloudLaneBackup>("GET", cloudBackupPath(machineKey, laneId))),

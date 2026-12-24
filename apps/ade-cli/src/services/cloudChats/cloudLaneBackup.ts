@@ -81,7 +81,7 @@ import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contra
 import { hasNoCommitYet, startBranchAtFirstCommit, writeFirstCommit } from "../../../../desktop/src/main/services/git/firstCommit";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
 import { changesAlreadyIn, hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
-import { STAGED_VERSION_ID_PREFIX, UNOWNED_BRANCH_ID_PREFIX, readUnownedBranches, stagedVersionId, unownedBranchId, type UnownedBranch } from "../../../../desktop/src/main/services/git/unownedBranches";
+import { STAGED_VERSION_ID_PREFIX, UNOWNED_BRANCH_ID_PREFIX, isUnreadableName, readUnownedBranches, stagedVersionId, unownedBranchId, type UnownedBranch } from "../../../../desktop/src/main/services/git/unownedBranches";
 import { listFreedLaneSaves } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { GIT_NO_LAZY_FETCH_ENV } from "../../../../desktop/src/main/services/git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
@@ -147,7 +147,7 @@ export type BackupLane = {
   /** The repository (`github.com/acme/web`), for the person's download. */
   projectKey: string | null;
   /** A branch no lane names, as just read: with a saved copy of the same commits, nothing more is read. */
-  unowned?: Pick<UnownedBranch, "tip" | "ahead" | "offGithub">;
+  unowned?: UnownedBranch;
   /** A lane's staged version (`readStagedVersionCommit`), saved as this commit on `branch`. No such branch is here. */
   stagedCommit?: string;
 };
@@ -174,12 +174,15 @@ export class LaneBackupRefused extends Error {
   }
 }
 
+/** Not `trim()`: a branch or a folder name can end in a no-break space. */
+const withoutLineEnd = (text: string): string => text.replace(/[\r\n]+$/, "");
+
 async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, maxOutputBytes?: number, stdin?: string): Promise<string> {
   const result = await runGit(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: { ...READ_ENV, ...(env ?? {}) }, ...(maxOutputBytes ? { maxOutputBytes } : {}), ...(stdin != null ? { stdin } : {}) });
   if (result.exitCode !== 0 || result.timedOut) throw new Error((result.stderr || result.stdout || `git ${args[0]} failed`).trim().slice(0, 300));
   // An answer that was cut off is "can't tell", never "nothing".
   if (result.stdoutTruncated) throw new Error(`git ${args[0]} listed more than ${BRAND.NAME} can read.`);
-  return result.stdout.trim();
+  return withoutLineEnd(result.stdout);
 }
 
 async function resolveCommit(cwd: string, ref: string): Promise<string | null> {
@@ -294,7 +297,7 @@ async function readFolderWork(lane: BackupLane, githubBase: GithubBase): Promise
     countNotOnGithub(cwd, tip, githubBase),
     precheckBackupUntrackedSize(cwd),
   ]);
-  const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() || null : null;
+  const branch = branchRead.exitCode === 0 ? withoutLineEnd(branchRead.stdout) || null : null;
   const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd, head: tip });
   await refuseSubmoduleWork(cwd);
   const staged = await readStagedVersionCommit({ worktreePath: cwd, head: tip });
@@ -363,6 +366,8 @@ async function readSetAsideWork(cwd: string, save: DeletedLaneSnapshot & { baseC
  */
 async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: LaneWorkRead | null; staged: string | null; leftOut: string | null }> {
   if (lane.stagedCommit && lane.branch) return { read: await readCommitWork(lane.worktreePath, lane.branch, lane.stagedCommit, base), staged: null, leftOut: null };
+  // By the commit the list of branches found: the name can be one git can't be asked for.
+  if (lane.unowned) return { read: await readCommitWork(lane.worktreePath, lane.unowned.name, lane.unowned.tip, base), staged: null, leftOut: null };
   const folder = lane.folderGone ? null : await readFolderWork(lane, base);
   const cwd = folder?.cwd ?? lane.worktreePath;
   const onOwnBranch = folder?.branch != null && localBranchNamesOfLaneRef(lane.branch).includes(folder.branch);
@@ -518,7 +523,7 @@ const FOLDER_GONE_FILES_SAVED_SENTENCE = `This lane's folder is gone, and its sa
 /** Between the two tries of a call that failed for the moment. */
 const RETRY_PAUSE_MS = 2_000;
 
-/** The server lists at most this many of a computer's backups, the newest first. */
+/** An older server lists at most this many of a computer's backups, the newest first. */
 const LISTED_BACKUPS_MAX = 200;
 
 /** A refusal that a second try would only repeat. */
@@ -638,8 +643,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas, mayGoOn: deps.mayGoOn });
         const atRisk = new Set([...found.map(({ name }) => name), ...project.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref))]);
         settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
-        branches = [...branches, ...found.map(({ name, ...unowned }): BackupLane => (
-          { laneId: unownedBranchId(project.rootPath, name), laneName: name, worktreePath: project.rootPath, folderGone: true, branch: `refs/heads/${name}`, projectKey: project.projectKey, unowned }
+        branches = [...branches, ...found.map((unowned): BackupLane => (
+          { laneId: unownedBranchId(project.rootPath, unowned.name, unowned.tip), laneName: unowned.name, worktreePath: project.rootPath, folderGone: true, branch: `refs/heads/${unowned.name}`, projectKey: project.projectKey, unowned }
         ))];
       } catch (error) {
         complete = false;
@@ -971,7 +976,7 @@ export async function restoreLaneBackupIfNeeded(args: {
   };
   const cwd = args.worktreePath;
   const branchRead = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV });
-  const branch = branchRead.exitCode === 0 ? branchRead.stdout.trim() : "";
+  const branch = branchRead.exitCode === 0 ? withoutLineEnd(branchRead.stdout) : "";
   if (!backup.branchRef || branch !== backup.branchRef) {
     logger.info("cloud.lane_restore_skipped", { laneId, why: "branch" });
     return "kept_branch_differs";
@@ -1283,8 +1288,8 @@ export async function restoreUnownedBranches(args: {
           const isPerson = !isKept(backup) && backup.laneId !== stagedVersionId(laneId);
           let branch: string | null = null;
           let isHere = isKept(backup) && await isOnLocalBranch(cwd, backup.headSha);
-          // A name DAEX gave gets a number while a branch with other commits has it. A person's own branch keeps its name or stays stored.
-          for (let count = 1; !isHere && !branch && count <= (isPerson ? 1 : 50); count += 1) {
+          // A name DAEX gave, or one it couldn't read, gets a number while a branch with other commits has it. A person's own branch keeps its name or stays stored.
+          for (let count = 1; !isHere && !branch && count <= (isPerson && !isUnreadableName(backup.branchRef) ? 1 : 50); count += 1) {
             const name = count === 1 ? backup.branchRef : `${backup.branchRef}-${count}`;
             const local = await resolveCommit(cwd, `refs/heads/${name}`);
             if (!local && await hasLocalBranch(cwd, name)) throw new Error(`${BRAND.NAME} couldn't read the branch ${name}.`);

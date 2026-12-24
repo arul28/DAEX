@@ -143,7 +143,8 @@ export function readBackupFacts(value: unknown): CloudLaneBackupFacts | null {
   const files = count(record.files, 10_000_000);
   if (!headSha || !baseSha || snapshotSha === undefined || commits == null || files == null) return null;
   return {
-    branchRef: clip(record.branchRef, 300),
+    // As it is: a name can end in a no-break space, and without it names another branch.
+    branchRef: typeof record.branchRef === "string" && record.branchRef ? record.branchRef.slice(0, 300) : null,
     laneName: clip(record.laneName, 200),
     projectKey: clip(record.projectKey, 300),
     headSha,
@@ -646,13 +647,19 @@ async function handleList(url: URL, env: CloudEnv, userId: string, now: number):
     where.push("(machine_key = ? or restored_by_machine_key = ?)");
     binds.push(machineKey, machineKey);
   }
+  const before = Number(url.searchParams.get("before"));
+  if (before > 0) {
+    where.push("saved_at <= ?");
+    binds.push(before);
+  }
   const rows = (await env.DB.prepare(`select * from cloud_lane_backups where ${where.join(" and ")} order by saved_at desc limit ?`)
     .bind(...binds, LIST_LIMIT).all<BackupRow>()).results ?? [];
   if (rows.length === 0) return json({ backups: [] });
   const keys = await userKeys(env, userId, now);
   if (!keys) return unavailable();
+  const next = rows.length === LIST_LIMIT ? rows[LIST_LIMIT - 1]!.saved_at : null;
   const backups = (await Promise.all(rows.map((row) => manifestOf(keys, row)))).filter((entry): entry is CloudLaneBackup => entry != null);
-  return json({ backups });
+  return json({ backups, ...(next ? { next } : {}) });
 }
 
 /** `/cloud/backups[/...]`. The caller passed the access gate. */

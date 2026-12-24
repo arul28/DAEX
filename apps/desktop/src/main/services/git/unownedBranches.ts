@@ -32,9 +32,11 @@ const READ_ENV: NodeJS.ProcessEnv = { GIT_TERMINAL_PROMPT: "0", ...GIT_ENGLISH_M
 const DEFAULT_BRANCH_REFS = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"];
 
 export const UNOWNED_BRANCH_ID_PREFIX = "branch:";
+/** A name that isn't UTF-8 arrives with this sign in it. Two such names can look the same, and neither can be asked for by name: only the commit says which. */
+export const isUnreadableName = (name: string | null | undefined): boolean => name?.includes("\uFFFD") === true;
 /** Names such a branch where a lane's id goes (a saved copy, the work check): the same between rounds and in both. */
-export const unownedBranchId = (projectRoot: string, name: string): string =>
-  `${UNOWNED_BRANCH_ID_PREFIX}${createHash("sha256").update(`${path.resolve(projectRoot)}\0${name}`, "utf8").digest("hex").slice(0, 32)}`;
+export const unownedBranchId = (projectRoot: string, name: string, tip = ""): string =>
+  `${UNOWNED_BRANCH_ID_PREFIX}${createHash("sha256").update(`${path.resolve(projectRoot)}\0${isUnreadableName(name) ? `${name}\0${tip}` : name}`, "utf8").digest("hex").slice(0, 32)}`;
 
 /** The same for a lane's staged version that its files no longer hold. */
 export const STAGED_VERSION_ID_PREFIX = "staged:";
@@ -88,7 +90,8 @@ export async function readUnownedBranches(args: {
   const names = new Set(heads.map(({ name }) => name));
   // A stored `origin/x` can be the local branch of that very name. The lane's own save reads the first that is there, and only that one.
   const owned = new Set(args.laneRefs.map((ref) => localBranchNamesOfLaneRef(ref).find((name) => names.has(name))));
-  const free = heads.filter(({ name }) => !owned.has(name));
+  const isOwned = (name: string): boolean => owned.has(name) && !isUnreadableName(name);
+  const free = heads.filter(({ name }) => !isOwned(name));
   if (free.length === 0) return [];
 
   const defaultBranch = DEFAULT_BRANCH_REFS.map((ref) => refs.find((entry) => entry.ref === ref)?.sha).find(Boolean) ?? null;
@@ -114,23 +117,24 @@ export async function readUnownedBranches(args: {
   };
   const left = (branches: typeof free, kept: Set<string>) =>
     branches.filter(({ sha }) => [...missingFrom([sha])].some((commit) => !kept.has(commit) && commit !== FIRST_COMMIT.oid));
-  const lanesHold = heads.filter(({ name }) => owned.has(name)).map(({ sha }) => sha);
+  const lanesHold = heads.filter(({ name }) => isOwned(name)).map(({ sha }) => sha);
   let branches = left(free, missingFrom(lanesHold));
   if (branches.length === 0) return [];
   branches = left(branches, missingFrom([...lanesHold, ...await pullRequestHeads(cwd)]));
 
   // Squash-merged: its changes are in the default branch, as far as GitHub has that one.
   const base = defaultBranch && !missing.has(defaultBranch) ? defaultBranch : null;
-  const merged = new Set<string>();
+  const merged = new Set<(typeof branches)[number]>();
   // Following renames takes seconds on an old branch that conflicts, so a merge without them rules those out first.
   const conflicts = async (sha: string) =>
     (await runGit(["-c", "merge.renames=false", "merge-tree", "--write-tree", base!, sha], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode !== 0;
   // A branch that ends where it started (a commit and its revert) would read as merged, and nothing has its commits.
   const changesFiles = async (sha: string) =>
     (await runGit(["diff", "--quiet", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", `${base!}...${sha}`], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode === 1;
-  for (const { sha, name } of base ? branches.slice(0, SQUASH_CHECKS) : []) {
+  for (const branch of base ? branches.slice(0, SQUASH_CHECKS) : []) {
+    const { sha } = branch;
     if (args.mayGoOn?.() === false) break;
-    if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(name);
+    if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(branch);
   }
-  return branches.filter(({ name }) => !merged.has(name)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit) }));
+  return branches.filter((branch) => !merged.has(branch)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit) }));
 }

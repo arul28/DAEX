@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
 import { deleteBackupsForLane, routeLaneBackups } from "../src/cloud/laneBackups";
+import { sealJson, userKeys } from "../src/cloud/seal";
 import type { CloudEnv } from "../src/cloud/store";
+import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -90,4 +92,27 @@ describe("a backup delete that an upload overtakes", () => {
     await deleteBackupsForLane(env, "user-1", "lane-1");
     expect(await lanes()).toEqual([unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
   });
+});
+
+it("a computer with more copies than one list holds reads them all, each with its branch's exact name", async () => {
+  const sealing = { ...env, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as CloudEnv;
+  const keys = (await userKeys(sealing, "user-1", NOW))!;
+  for (let index = 0; index < 201; index += 1) {
+    const laneId = `branch:${index}`;
+    const facts = await sealJson(keys, `ade.cloud.backup.facts.v1\0user-1\0key-b\0${laneId}`, { branchRef: `fix-${index}\u00a0`, headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 1 });
+    exec(
+      "insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, fingerprint, facts_sealed, saved_at, updated_at) values ('user-1', 'key-b', ?, 'upload-0', ?, ?, ?, ?)",
+      laneId, "c".repeat(64), facts, NOW + index, NOW,
+    );
+  }
+  const api = createCloudApiClient({
+    baseUrl: "https://directory.test",
+    accessToken: async () => "token",
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      return await routeLaneBackups(new Request(url), url, url.pathname, sealing, "user-1", NOW);
+    },
+  });
+  expect(new Set((await api.laneBackups(null, "key-b")).map((backup) => backup.branchRef)).size).toBe(201);
+  expect((await api.laneBackups("branch:0"))[0]!.branchRef).toBe("fix-0\u00a0");
 });
