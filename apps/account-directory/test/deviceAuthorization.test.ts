@@ -98,7 +98,7 @@ describe("device authorization bridge", () => {
     );
     expect(callback.status).toBe(200);
     const callbackBody = await callback.text();
-    expect(callbackBody).toMatch(/You(?:'|&#39;)re signed in/);
+    expect(callbackBody).toMatch(/<title>[^<]*signed in/i);
     expect(callbackBody).toContain("Go back to DAEX.");
 
     const wrongSecret = await handleRequest(
@@ -253,7 +253,7 @@ describe("device authorization bridge", () => {
         { now: () => now },
       );
       expect(receivers).toHaveLength(1);
-      expect(await callback.text()).toMatch(/You(?:'|&#39;)re signed in/);
+      expect(await callback.text()).toMatch(/<title>[^<]*signed in/i);
       expect(env.DB.deviceRows[0]?.status).toBe("approved");
     } finally {
       vi.unstubAllGlobals();
