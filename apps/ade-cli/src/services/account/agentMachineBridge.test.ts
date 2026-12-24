@@ -18,6 +18,8 @@ const target = vi.hoisted(() => ({
   dropOnce: [] as string[],
   /** A cloud computer that answers nothing while asleep; `sleepsOnSend`: it falls asleep on the next message, before it answers. */
   sleeper: { asleep: false, sleepsOnSend: false, sent: [] as unknown[] },
+  /** While set, the brains of the `Busy` computers answer nothing, as an event loop that is blocked; then they answer all. */
+  busy: null as Promise<void> | null,
   /** Every `run_ade_action` that reached a target, dropped or answered. */
   ran: [] as string[],
   /** The cloud computers' starts: when one was started (`wokeAt`), and how long it then takes to show online (null: never). */
@@ -87,6 +89,11 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
           },
           ...["Sleeper before", "Sleeper after"].map((name, index) => ({
             name, machineKey: `machine-sleeper-${index}`, deviceId: `device-sleeper-${index}`, online: true, platform: "linux", lastSeenAt: Date.now(),
+            cloud: { state: "running", stateAt: 0 },
+          })),
+          ...["Busy cloud", "Busy Mac"].map((name, index) => ({
+            name, machineKey: `machine-busy-${index}`, deviceId: `device-busy-${index}`, online: true, platform: "darwin", lastSeenAt: Date.now(),
+            ...(index === 0 ? { cloud: { state: "running", stateAt: 0 } } : {}),
           })),
           ...["By name", "By id", "By URL"].map((name, index) => ({
             name, machineKey: "copy-" + index, deviceId: "device-copy-" + index, online: true, platform: "linux", lastSeenAt: Date.now(),
@@ -130,6 +137,7 @@ vi.mock("./pairedRemoteConnector", async () => {
         const method = String(request.method ?? "");
         const params = (request.params ?? {}) as Record<string, unknown>;
         if (sleeper && target.sleeper.asleep) return await new Promise(() => {});
+        if (args.target.pairedMachine?.machineKey?.startsWith("machine-busy-")) await target.busy;
         if (method === "ade/initialize") {
           return {
             runtimeInfo: { multiProject: true },
@@ -484,6 +492,48 @@ describe("agent machine bridge", () => {
         expect(wakeForUse).toHaveBeenCalledTimes(1);
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A brain can be blocked for some seconds. The check before a send must not cost a call then: not the one it
+  // is made for on a computer that can't be started, nor another one that began on the connection meanwhile.
+  it.each([["Busy Mac", 16], ["Busy cloud", 5]] as const)("a brain that is blocked for some seconds loses no call: %s", async (machine, blockedSeconds) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { createAgentMachineBridge } = await import("./agentMachineBridge");
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse: async () => false, asleepForUse: async () => (machine === "Busy Mac" ? null : false) });
+      const outcomes: unknown[] = [];
+      const send = (text: string, wake?: boolean): void => {
+        void bridge.call({
+          machine,
+          scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "chat", action: "messageSession", args: { sessionId: "chat-b", text } } },
+          caller: { chatSessionId: "chat-a" },
+          ...(wake === undefined ? {} : { wake }),
+        }).then(() => outcomes.push(text), (error: unknown) => outcomes.push(error));
+      };
+      const pass = async (seconds: number): Promise<void> => {
+        for (let step = 0; step < seconds; step += 1) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      };
+      send("one");
+      await pass(5);
+      let unblock = (): void => {};
+      target.busy = new Promise((resolve) => { unblock = resolve; });
+      send("two");
+      await pass(1);
+      send("three", false);
+      await pass(blockedSeconds - 1);
+      unblock();
+      await pass(20);
+      expect(outcomes).toHaveLength(3);
+      expect(outcomes).toEqual(expect.arrayContaining(["one", "two", "three"]));
+    } finally {
+      target.busy = null;
       vi.useRealTimers();
     }
   });

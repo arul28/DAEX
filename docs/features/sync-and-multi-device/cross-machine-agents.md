@@ -293,7 +293,8 @@ actions and anything machine-wide. The account pairing is the trust boundary.
   15 s), then answers or fails with the last error.
 - **A cloud computer that sleeps under a call** (`throughSleep`). Its connection
   looks open for a while. So before a call that may start it goes out on a
-  connection quiet for 2 s, one ping must come back in 3 s (`answersNow`). If
+  connection quiet for 2 s, one ping must come back in 3 s (`answersNow`; 15 s
+  with other calls under way on it). If
   not, the connection is dropped, a sleeping computer is started, and the call
   goes once. A refusal with `computer_sleeping` comes before anything runs, so
   the call is tried again: for 45 s while the computer only does not answer,

@@ -570,8 +570,9 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
    * Connects to a machine, starting a sleeping cloud computer first when the
    * call `mayWake`. The account still lists a cloud computer online for a few
    * minutes after it falls asleep, and a connection from before looks open:
-   * so an open one must answer a ping before anything is sent on it
-   * (`answersNow`), and the first dial can time out. The computer is started
+   * so an open one to a cloud computer must answer a ping before anything is
+   * sent on it (`answersNow`; any other computer can't be started, so its busy
+   * brain just answers late), and the first dial can time out. The computer is started
    * then, once, and dialed again. A call that may not wake asks
    * `refuseIfAsleep` (which throws to refuse) before it fails. `asleep`: the
    * account just said it sleeps, so it is started before any dial. Null when
@@ -595,7 +596,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     if (woke) return { machine, entry: await acquireWokenMachine(machine) };
     try {
       const entry = await pool.acquire(machine);
-      if (!args.mayWake || await pool.answersNow(entry)) return { machine, entry };
+      if (!args.mayWake || !machine.cloud || await pool.answersNow(entry)) return { machine, entry };
       pool.dropConnection(entry.hostDeviceId, entry);
       options.logger?.info("agent_cross_machine.silent_before_send", { machineKey: machine.machineKey });
     } catch (error) {

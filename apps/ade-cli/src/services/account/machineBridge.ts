@@ -371,20 +371,19 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
   /**
    * Whether the machine is there right now, asked just before a send, so a
    * send never goes out on a connection that died without a close. With other
-   * calls under way on it the ping gets the full time: a miss drops them too.
+   * calls under way on it, also ones that began meanwhile, the ping gets the
+   * full time: a miss drops them too.
    */
   const answersNow = async (entry: PooledConnection): Promise<boolean> => {
     const { client } = entry;
     if (client.isClosed()) return false;
     const heardAt = client.lastInboundAt();
     if (heardAt != null && Date.now() - heardAt < SEND_CHECK_QUIET_MS) return true;
-    try {
-      await client.call("ping", {}, { timeoutMs: entry.inFlight > 0 ? RPC_LIVENESS_PROBE_TIMEOUT_MS : SEND_CHECK_PING_MS });
-      return true;
-    } catch (error) {
-      // Any reply counts, an error from an older brain included.
-      return !client.isClosed() && !isRuntimeTransportTimeoutError(error);
-    }
+    // Any reply counts, an error from an older brain included.
+    const ping = (timeoutMs: number): Promise<boolean> => client.call("ping", {}, { timeoutMs })
+      .then(() => true, (error: unknown) => !client.isClosed() && !isRuntimeTransportTimeoutError(error));
+    if (entry.inFlight === 0 && await ping(SEND_CHECK_PING_MS)) return true;
+    return entry.inFlight > 0 && await ping(RPC_LIVENESS_PROBE_TIMEOUT_MS);
   };
 
   /**
