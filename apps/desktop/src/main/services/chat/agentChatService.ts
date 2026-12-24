@@ -6043,6 +6043,26 @@ function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): b
 }
 
 /**
+ * Whether the transcript may hold a card that is still open, so a read must
+ * look for it. Wider than {@link hasOpenQuestion}: a Codex steering or async
+ * question blocks nothing and never says "Needs you", but it is on screen and
+ * can be answered.
+ */
+function mayHaveOpenCard(
+  row: { pendingInputItemId?: string | null; attentionSource?: string | null },
+  managed: ManagedChatSession | null | undefined,
+  persisted: Pick<PersistedChatState, "awaitingInput" | "asyncQuestions"> | null,
+): boolean {
+  return hasOpenQuestion(managed)
+    || hasLiveSteeringInput(managed)
+    || (managed?.asyncQuestions.size ?? 0) > 0
+    || persisted?.awaitingInput === true
+    || (persisted?.asyncQuestions?.length ?? 0) > 0
+    || Boolean(row.pendingInputItemId?.trim())
+    || row.attentionSource === "provider_structured";
+}
+
+/**
  * The listable pending requests behind {@link hasLivePendingInput}.
  *
  * Every store that one checks, in the same order, so "this session is blocked"
@@ -22847,15 +22867,8 @@ export function createAgentChatService(args: {
     }
     const mightHavePendingInput = (): boolean => {
       const managed = managedSessions.get(trimmedId);
-      const persisted = managed ? null : readPersistedStateReadOnly(trimmedId);
-      const hasAsyncQuestions = (managed?.asyncQuestions.size ?? 0) > 0
-        || (persisted?.asyncQuestions?.length ?? 0) > 0;
       return options?.includeOlderPendingInputs === true
-        || hasOpenQuestion(managed)
-        || persisted?.awaitingInput === true
-        || hasAsyncQuestions
-        || Boolean(row.pendingInputItemId?.trim())
-        || row.attentionSource === "provider_structured";
+        || mayHaveOpenCard(row, managed, managed ? null : readPersistedStateReadOnly(trimmedId));
     };
     const readPreTailUnresolvedApprovals = async (
       historySlice: typeof transcriptHistory,
@@ -93765,15 +93778,9 @@ export function createAgentChatService(args: {
     if (!row || !isChatRowToolType(row.toolType)) return { envelopes: [], complete: true };
     const managed = managedSessions.get(trimmedId);
     const persisted = managed ? null : readPersistedStateReadOnly(trimmedId);
-    const hasAsyncQuestions = (managed?.asyncQuestions.size ?? 0) > 0
-      || (persisted?.asyncQuestions?.length ?? 0) > 0;
     const isActiveScout = Boolean(managed && managed.session.identityKey === "cto" && !managed.deleted);
     const hasMirroredChild = isActiveScout && hasMirroredChildPendingInput(managed!);
-    const needsTranscriptScan = hasOpenQuestion(managed)
-      || persisted?.awaitingInput === true
-      || hasAsyncQuestions
-      || Boolean(row.pendingInputItemId?.trim())
-      || row.attentionSource === "provider_structured";
+    const needsTranscriptScan = mayHaveOpenCard(row, managed, persisted);
     if (!needsTranscriptScan && !hasMirroredChild) return { envelopes: [], complete: true };
     let result: AgentChatEventEnvelope[] = [];
     let complete = true;
