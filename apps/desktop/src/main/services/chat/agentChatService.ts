@@ -87427,7 +87427,7 @@ export function createAgentChatService(args: {
     const hasExplicitReplyTo = Boolean(args.replyTo?.trim());
     const replyTo = hasExplicitReplyTo
       ? resolveCtoReplyTarget(managed, args.replyTo)
-      : (midTaskTargets[replies.posted]
+      : (midTaskTargets.find((target) => !managed.ctoTurn?.answeredMidTaskKeys.has(target.targetKey))
         ?? midTaskTargets[midTaskTargets.length - 1]
         ?? managed.ctoTurn?.replyTarget
         ?? null);
@@ -87454,7 +87454,7 @@ export function createAgentChatService(args: {
     const open = managed.ctoTurn ? ctoUnansweredPreviews(managed.ctoTurn) : [];
     return {
       posted: true,
-      ...(open.length ? { note: `Not answered yet, so your final reply must: ${open.map((preview) => `"${preview}"`).join(", ")}.` } : {}),
+      ...(open.length ? { note: `No quick reply covers these yet: ${open.map((preview) => `"${preview}"`).join(", ")}. Answer in your final reply any you haven't.` } : {}),
     };
   };
 
