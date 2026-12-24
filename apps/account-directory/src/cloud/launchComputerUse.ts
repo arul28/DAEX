@@ -32,7 +32,8 @@ const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] 
  * chat started: the launch notes it, whatever the sign-in wait's free window
  * did. Once its agent's stage started, the launch's own chat or CLI is the
  * work the report names, so nothing is noted (and nothing deletes the
- * computer from then on). One indexed write; never fails the report.
+ * computer from then on). One that says `skipped` never ran: the launch was
+ * stopped on the computer. One indexed write; never fails the report.
  */
 export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number): Promise<void> {
   try {
@@ -41,7 +42,7 @@ export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, n
         and state in (select value from json_each(?))
         and not exists (
           select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-          where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
+          where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
         )
     `).bind(now, instanceId, JSON.stringify(USE_NOTED_STATES), LAUNCH_AGENT_STAGE).run();
   } catch (error) {

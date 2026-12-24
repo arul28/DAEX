@@ -895,7 +895,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(approval, { running: `Cancelling ${what}…`, done: `Cancelled ${what}`, failed: `Couldn't cancel ${what}` }, async (): Promise<unknown> => {
-        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse });
+        if (launch) return await api.cancelLaunch(jobId, { deleteComputer: warnedInUse, computerId: launch.instanceId });
         if (move) return await api.cancelMove(jobId);
         return await api.cancelCopy(jobId);
       });

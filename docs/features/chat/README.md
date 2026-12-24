@@ -1911,7 +1911,8 @@ the person picks one there. **Cancel** keeps the draft.
 A launch with `cloud: { sizeId }` (`shared/cloudTiers.ts`) gets one new DAEX
 Cloud computer for its one lane, made by the account server's launcher
 (`/cloud/launches`; see [DAEX Cloud](../ade-cloud/README.md)). The owner (desktop
-main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch; the
+main `cloudLaneLaunchService.ts`, or a brain for the CLI) sends the launch
+(`foundCloudLaunches.ts` shows the ones other devices sent); the
 computer joins the account, clones the repo and starts the same launch on its
 brain (same `launchId` and `laneId`).
 
