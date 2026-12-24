@@ -1,7 +1,7 @@
 import { decodeJwt } from "jose";
 import { BRAND_IMG_SRC, LEGAL_AGREEMENT_HTML, brandDocument, escapeHtml } from "./brandPage";
 import { isLoopbackHostname, trustedHttpsOrigin } from "./trustedOrigin";
-import { boundedDisplayText } from "./displayText";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { readBoundedBody, readBoundedFormData } from "./sinkUtils";
 import { constantTimeEqual } from "../../worker-common/src/crypto";
 

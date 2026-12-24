@@ -1,6 +1,6 @@
 /**
- * Client-supplied text that a page or a list shows to a person: a computer
- * name, an ADE home.
+ * Client-supplied text that a page or a list shows to a person: a computer or
+ * phone name, an ADE home.
  *
  * Control characters and format characters go. Format characters include the
  * bidi overrides and zero-width marks that can make a name read as something

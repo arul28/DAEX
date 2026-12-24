@@ -4,7 +4,7 @@ import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
-import { sha256Hex } from "../../../worker-common/src/crypto";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
@@ -341,14 +341,6 @@ export function launchRouteOf(path: string): { launchId: string; action: string 
 export function isLaunchJoinRequest(path: string, method: string): boolean {
   const route = launchRouteOf(path);
   return method === "POST" && route?.action === "join" && route.rest.length === 0;
-}
-
-/** Compares two hex digests without stopping at the first difference. */
-function sameDigest(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let index = 0; index < a.length; index += 1) diff |= a.charCodeAt(index) ^ b.charCodeAt(index);
-  return diff === 0;
 }
 
 const base64Url = (bytes: Uint8Array): string =>
@@ -3405,7 +3397,7 @@ export async function handleLaunchJoin(request: Request, env: CloudEnv, path: st
   const nonce = typeof body.nonce === "string" && body.nonce.length >= 20 && body.nonce.length <= 200 ? body.nonce : null;
   if (!nonce) return fail("join_refused", JOIN_REFUSED, 403);
   const home = await readJoinHome(env, launchId);
-  if (!home?.row.join_hash || !sameDigest(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
+  if (!home?.row.join_hash || !constantTimeEqual(await sha256Hex(nonce), home.row.join_hash)) return fail("join_refused", JOIN_REFUSED, 403);
   const { table, idColumn, row } = home;
   const { now } = deps;
   // The create's answer was lost and no adoption (the minute tick, or a retried start) linked the computer yet: its code is right, its window not open.

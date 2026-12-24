@@ -2,7 +2,6 @@ import * as Sentry from "@sentry/cloudflare";
 import { handleRequest, TunnelDurableObject as TunnelDurableObjectClass, type TunnelRelayEnv } from "./relay";
 import { reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
 import { sentryOptions } from "./sentry";
-import type { SentryEnv } from "../../worker-common/src/sentry";
 
 // wrangler.jsonc binds this export name, so the wrapped class is exported under it. The
 // class implements DurableObject rather than extending it, which the wrapper's

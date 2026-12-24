@@ -1,5 +1,5 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
 import { utcDayKey } from "../sinkUtils";
 import { sha256Hex } from "../../../worker-common/src/crypto";

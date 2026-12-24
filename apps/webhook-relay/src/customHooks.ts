@@ -28,7 +28,7 @@ import {
   text,
   type RelayEnv,
 } from "./shared";
-import { constantTimeEqual, sha256Hex } from "../../worker-common/src/crypto";
+import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 
@@ -118,7 +118,7 @@ async function hmacHex(keyHex: string, message: string): Promise<string> {
   for (let index = 0; index < key.length; index += 1) key[index] = parseInt(keyHex.slice(index * 2, index * 2 + 2), 16);
   const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const signature = await crypto.subtle.sign("HMAC", imported, new TextEncoder().encode(message));
-  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(signature);
 }
 
 /** The fetch that reaches a forward URL: its directory's service binding, or plain `fetch` for any other origin. */

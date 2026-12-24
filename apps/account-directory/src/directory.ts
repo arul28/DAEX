@@ -15,7 +15,7 @@ import {
   mintPairingGrant,
   type PairingProofBroker,
 } from "./pairingGrants";
-import { boundedDisplayText } from "./displayText";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { machineUpdateDisconnectMaskMs } from "../../desktop/src/shared/machineUpdating";
 import { readBoundedBody } from "./sinkUtils";
 import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
