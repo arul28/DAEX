@@ -36141,8 +36141,8 @@ export function createAgentChatService(args: {
     };
     if (shown) {
       emitChatEvent(managed, event);
-    } else if (status === "started" && managed.session.identityKey === "cto") {
-      // Texting must know when Claude gets to a text it left for its next turn (`botTexting.ts`). Nothing to draw or keep.
+    } else if ((status === "queued" || status === "started") && managed.session.identityKey === "cto") {
+      // Texting must know which texts wait in Claude's own queue, and when it gets to one (`botTexting.ts`). Nothing to draw or keep.
       emitLiveOnlyChatEvent(managed, event);
     }
     if (

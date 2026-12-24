@@ -153,6 +153,18 @@ describe("texting a scout from its home computer", () => {
       started("s3"), text("A background check ended.", "m12"), done("turn-7"),
     );
     await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
+
+    // The computer restarts while one still waits in Claude's queue, which ends with it: the person hears so, once.
+    await scout.arrive({ id: "t7", text: "and this week?" });
+    await scout.arrive({ id: "t8", text: "who did most?" });
+    scout.emit(read("t7"), { ...read("t8"), steerId: "s4", deliveryState: "inline" }, { ...started("s4"), status: "queued" });
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["I missed your last text. Can you send it again?"]));
+    scout.emit(text("Nine this week.", "m13"), done("turn-8"));
+    scout.restart();
+    await scout.arrive({ id: "t9", text: "who did most?" });
+    scout.emit(read("t9"), text("Moss did.", "m14"), done("turn-9"));
+    await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Nine this week.", "Moss did."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {
