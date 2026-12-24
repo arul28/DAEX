@@ -310,12 +310,21 @@ describe("a lane delete and the lane's branch name", () => {
     const { db, repo, service, lane, commit, name, recorded, branches } = await start();
     try {
       commit();
-      const naming = name();
+      // The delete starts when DAEX saves the new name: git has renamed the branch, the record still has the old one.
       const renamedRef = path.join(repo, ".git", "refs", "heads", "daex", "one-word-reply");
-      await vi.waitUntil(() => fs.existsSync(renamedRef), { timeout: 20_000, interval: 0 });
-      expect(recorded()).toBe("daex/1a2b3c4d");
-      const deleted = await service.delete({ laneId: lane.id, force: true });
-      await naming;
+      const deletes: Array<ReturnType<typeof service.delete>> = [];
+      let recordedAtStart: string | undefined;
+      const save = db.run.bind(db);
+      vi.spyOn(db, "run").mockImplementation((sql, params) => {
+        if (!deletes.length && sql === "begin" && fs.existsSync(renamedRef)) {
+          recordedAtStart = recorded();
+          deletes.push(service.delete({ laneId: lane.id, force: true }));
+        }
+        save(sql, params);
+      });
+      await name();
+      const deleted = await deletes[0]!;
+      expect(recordedAtStart).toBe("daex/1a2b3c4d");
       expect(branches()).toEqual(["main"]);
       // The commit only that branch held is in the saved copy.
       expect(deleted.savedWork).toBeTruthy();
