@@ -38,6 +38,7 @@ import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { readableLaneTemplate, UNREADABLE_MARK } from "../../../shared/readableLaneTemplate";
 import {
   codeStyle,
   compact,
@@ -46,12 +47,10 @@ import {
   hintStyle,
   commandLines,
   parseLines,
-  readableLaneTemplate,
   removeAt,
   removeBtn,
   subLabelStyle,
   textareaStyle,
-  UNREADABLE_MARK,
   updateAt,
 } from "./laneTemplateEditorParts";
 import { SetupStepsFields, setupStepFormFrom, setupStepFromForm, type SetupStepForm } from "./LaneTemplateStepsFields";

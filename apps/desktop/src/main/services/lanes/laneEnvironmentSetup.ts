@@ -4,6 +4,7 @@ import { resolveLaneOverlayContext, type LaneOverlayContextDependencies } from "
 import type { createLaneEnvironmentService } from "./laneEnvironmentService";
 import type { createLaneTemplateService } from "./laneTemplateService";
 import { isCredentialKey } from "../../../shared/credentialKeys";
+import { runnableLaneTemplate } from "../../../shared/readableLaneTemplate";
 
 /**
  * The one way a lane's environment is set up after creation: with a lane
@@ -50,9 +51,10 @@ export async function runLaneEnvironmentSetup(
   }
   const laneTemplateService = deps.laneTemplateService;
   if (!laneTemplateService) throw new Error("Lane template service not available.");
-  const template: LaneTemplate | null = laneTemplateService.getTemplate(templateId);
-  if (!template) throw new Error(`Template not found: ${templateId}`);
-  const templateEnvInit = laneTemplateService.resolveTemplateAsEnvInit(template);
+  const saved: LaneTemplate | null = laneTemplateService.getTemplate(templateId);
+  if (!saved) throw new Error(`Template not found: ${templateId}`);
+  const { template, unreadable } = runnableLaneTemplate(saved);
+  const templateEnvInit = laneTemplateService.resolveTemplateAsEnvInit(saved);
   const mergedOverrides = mergeLaneOverrides(context.overrides, {
     ...(template.envVars ? { env: setEnvVars(template.envVars) } : {}),
     ...(!context.overrides.portRange && template.portRange ? { portRange: template.portRange } : {}),
@@ -63,6 +65,7 @@ export async function runLaneEnvironmentSetup(
     ...(args.background ? { background: args.background } : {}),
     templateId: template.id,
     templateName: template.name?.trim() || template.id,
+    ...(unreadable.length ? { unreadableParts: unreadable } : {}),
   });
 }
 

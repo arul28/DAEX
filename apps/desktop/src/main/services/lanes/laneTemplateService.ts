@@ -6,6 +6,7 @@ import type {
 
 import type { Logger } from "../logging/logger";
 import { LANE_SETUP_PLATFORM_FIELDS } from "../../../shared/laneSetupPlatform";
+import { hasUnreadable, readableLaneTemplate, runnableLaneTemplate } from "../../../shared/readableLaneTemplate";
 import { restoreHiddenLaneTemplateSecrets } from "./laneTemplateSecrets";
 import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
 
@@ -40,21 +41,6 @@ function assertTemplateForm(template: LaneTemplate, before: LaneTemplate | null)
     const value = (template as Record<string, unknown>)[field];
     if (value != null && !ok(value) && !isDeepStrictEqual(value, (before as Record<string, unknown> | null)?.[field])) throw new Error(`The lane template wasn't saved: "${field}" has the wrong form. Write it like this: ${form}`);
   }
-}
-
-/** An old template can hold an install command as plain text. A lane runs it as Settings shows it: the words of one command. */
-function installSteps(saved: unknown): LaneEnvInitConfig["dependencies"] {
-  const words = (command: unknown) => (typeof command === "string" ? command.split(/\s+/).filter(Boolean) : command);
-  return saved == null ? undefined : [saved].flat().map((step) => (isObject(step) ? { ...step, command: words(step.command) } : { command: words(step) })) as LaneEnvInitConfig["dependencies"];
-}
-
-/** The same for its setup commands: a plain text is a list with one command, also inside a step. */
-function setupCommands(saved: unknown): LaneEnvInitConfig["setupScript"] {
-  if (typeof saved === "string") return { commands: [saved] };
-  if (!isObject(saved)) return saved as LaneEnvInitConfig["setupScript"];
-  const lists = Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.flatMap(({ commandsKey }) =>
-    (typeof saved[commandsKey] === "string" ? [[commandsKey, [saved[commandsKey]]]] : [])));
-  return { ...saved, ...lists, ...(Array.isArray(saved.steps) ? { steps: saved.steps.map(setupCommands) } : {}) } as LaneEnvInitConfig["setupScript"];
 }
 
 /**
@@ -92,17 +78,14 @@ export function createLaneTemplateService({
     logger.info("lane_template.default_set", { templateId });
   }
 
+  /** An old template can hold any form: a lane reads it as Settings shows it. */
   function resolveTemplateAsEnvInit(template: LaneTemplate): LaneEnvInitConfig {
-    return {
-      envFiles: template.envFiles,
-      docker: template.docker,
-      dependencies: installSteps(template.dependencies),
-      mountPoints: template.mountPoints,
-      copyPaths: template.copyPaths,
-      // Carried into env init so the configured setup script actually runs;
-      // `laneEnvironmentService` executes it as the final step.
-      setupScript: setupCommands(template.setupScript),
-    };
+    const { envFiles, docker, dependencies, mountPoints, copyPaths, setupScript } = runnableLaneTemplate(template).template;
+    const unreadable = Object.entries(readableLaneTemplate(template)).flatMap(([field, value]) => (hasUnreadable(value) ? [field] : []));
+    if (unreadable.length) logger.warn("lane_template.unreadable", { templateId: template.id, fields: unreadable });
+    // `setupScript` is carried into env init so the configured setup script
+    // actually runs; `laneEnvironmentService` executes it as the final step.
+    return { envFiles, docker, dependencies, mountPoints, copyPaths, setupScript };
   }
 
   function saveTemplate(template: LaneTemplate): void {

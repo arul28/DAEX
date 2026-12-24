@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CANT_READ } from "../../../shared/readableLaneTemplate";
 import type { LaneEnvInitEvent, LaneEnvInitProgress, LaneSummary, TestEvent } from "../../../shared/types";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
 import { createTestService } from "../tests/testService";
@@ -66,6 +67,11 @@ describePosix("laneEnvironmentService setup steps", () => {
     expect(progress.steps[0]!.commands?.map((command) => command.status)).toEqual(["completed", "completed"]);
     expect(progress.backgroundStatus).toBeUndefined();
     expect(fs.readFileSync(path.join(f.worktreePath, "b.txt"), "utf8").trim()).toBe("two");
+    // A part of an old template that can't be read is named last, after what can be read ran.
+    const old = await f.make().initLaneEnvironment(f.lane, { setupScript: { commands: ["echo > c.txt"], unixCommands: [CANT_READ] } }, {});
+    expect(statuses(old)).toEqual(["setup-script:completed", "template-unreadable:failed"]);
+    expect(old.steps[1]!.error).toContain("setupScript.unixCommands");
+    expect(fs.existsSync(path.join(f.worktreePath, "c.txt"))).toBe(true);
   });
 
   it("detaches at the blocking boundary, runs a group together, and finishes the background steps in the queue", async () => {
