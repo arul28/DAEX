@@ -178,8 +178,28 @@ failure remains inspectable in the work log.
   the person's choice. Plan cards, cancels and subagents' cards have their
   own outcomes ([agent cards](agent-cards.md)). A card nothing can act on
   gets "That request is no longer active.", recorded as `cancel`.
-- **An unanswered `approval_request` is never trimmed out of history**
-  (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
+- **An unanswered `approval_request` (or legacy `structured_question`) is never
+  trimmed out of history** (`shared/chatPendingInputRetention.ts`, applied in
+  main, renderer, cloud disk cache, and file-backed sync). When a byte-capped
+  initial tail misses an older unresolved card, the brain and sync tail readers
+  scan up to 64 MiB of pre-tail transcript bytes incrementally
+  (`scanTranscriptPendingInputEnvelopesBeforeOffset`) so Desktop, Web, and iOS
+  (`pinnedEvents`, including `chatLogV2` sequence-resumed subscribes for clients
+  advertising `chatLogV2PinnedEventsV1` when the scan is complete) receive
+  open cards on open; paging older history in an attached pane also re-derives
+  pending inputs. Old receiptless cards superseded by a later non-silent turn
+  start are swept unless the turn start stamped them in
+  `openPendingInputItemIds` (cards still live when a background idle turn or
+  scheduled wake began) or the host's `pendingInputItemId` claims them.
+- **No phantom "Needs you" when a card is gone.** Without a live runtime waiter,
+  a restart-preserved wait (`awaitingInputAtLoad` / `persisted.awaitingInput`)
+  only holds while an unresolved blocking card actually exists in the
+  transcript; once a complete, successful transcript read confirms none exists,
+  `awaitingInput` and stale `provider_structured` attention clear (a failed or
+  incomplete read never clears a saved wait). Starting a new non-silent turn
+  (other than answering a card itself) closes every superseded restart-preserved
+  card with a `pending_input_resolved` receipt so clients never resurrect it
+  mid-turn.
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
   it never sets `awaitingInput`, or the composer would lock on an ignorable
   question.

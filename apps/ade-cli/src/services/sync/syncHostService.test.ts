@@ -11521,6 +11521,77 @@ describe("chatLogV2 durable chat log", () => {
     }
   });
 
+  it("re-sends unresolved pre-cursor cards as pinnedEvents on chatLogV2 sequence resume", async () => {
+    const harness = await startLogHost({ maxSequence: 6 });
+    const preCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:01.000Z",
+      sequence: 1,
+      event: {
+        type: "approval_request",
+        itemId: "pinned-old-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Pick an option",
+      },
+    };
+    const afterCursorApproval: AgentChatEventEnvelope = {
+      sessionId: SESSION_ID,
+      timestamp: "2026-04-06T00:00:05.000Z",
+      sequence: 5,
+      event: {
+        type: "approval_request",
+        itemId: "after-cursor-card",
+        kind: "tool_call",
+        requestKind: "structured_question",
+        description: "Newer question",
+      },
+    };
+    (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+      async () => ({ envelopes: [preCursorApproval, afterCursorApproval], complete: true }),
+    );
+    fs.writeFileSync(
+      harness.durablePath,
+      [preCursorApproval, envelopeRow(2), envelopeRow(3), envelopeRow(4), afterCursorApproval, envelopeRow(6)]
+        .map((entry) => line(entry))
+        .join(""),
+    );
+    try {
+      const client = await harness.connect("phone-resume-pinned", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      client.send("chat_subscribe", "resume-pinned-1", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const ack = await waitForEnvelope(client.envelopes, "chat_subscribe", "resume-pinned-1");
+      const payload = ack.payload as {
+        resumed?: boolean;
+        resumeKind?: string;
+        pinnedEvents?: AgentChatEventEnvelope[];
+      };
+      expect(payload.resumed).toBe(true);
+      expect(payload.resumeKind).toBe("sequence");
+      expect(payload.pinnedEvents?.map((event) => event.sequence)).toEqual([1]);
+      await waitForValue(() => (harness.chatEventSequences(client.envelopes).length >= 3 ? true : null), "resumed rows");
+      expect(harness.chatEventSequences(client.envelopes)).toEqual([4, 5, 6]);
+
+      // Older iOS builds without `chatLogV2PinnedEventsV1` must not receive
+      // pre-cursor `pinnedEvents` on sequence resume (avoids ChatLogStore holes).
+      const legacyClient = await harness.connect("phone-resume-legacy", ["mobileChatSlimV1"]);
+      legacyClient.send("chat_subscribe", "resume-pinned-legacy", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const legacyAck = await waitForEnvelope(legacyClient.envelopes, "chat_subscribe", "resume-pinned-legacy");
+      expect((legacyAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
+
+      // An incomplete transcript inspection must omit `pinnedEvents` rather
+      // than sending an authoritative list that wipes already-visible pins.
+      (harness.agentChatService as Record<string, unknown>).listUnresolvedPendingInputEnvelopes = vi.fn(
+        async () => ({ envelopes: [], complete: false }),
+      );
+      const incompleteClient = await harness.connect("phone-resume-incomplete", ["mobileChatSlimV1", "chatLogV2PinnedEventsV1"]);
+      incompleteClient.send("chat_subscribe", "resume-pinned-incomplete", { sessionId: SESSION_ID, sinceSequence: 3, generation: 1, chatLogV2: true });
+      const incompleteAck = await waitForEnvelope(incompleteClient.envelopes, "chat_subscribe", "resume-pinned-incomplete");
+      expect((incompleteAck.payload as { pinnedEvents?: unknown }).pinnedEvents).toBeUndefined();
+    } finally {
+      await harness.dispose();
+    }
+  });
+
   it("answers with an authoritative gap snapshot when the generation changed", async () => {
     const snapshotEvents = [envelopeRow(10), envelopeRow(11)];
     const harness = await startLogHost({ generation: 2, maxSequence: 11, history: { events: snapshotEvents } });

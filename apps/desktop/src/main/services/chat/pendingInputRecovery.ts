@@ -2,6 +2,7 @@ import type { AgentChatEventEnvelope, PendingInputRequest } from "../../../share
 import { readPendingInputRequest } from "../../../shared/pendingInputRequest";
 import { BRAND } from "../../../shared/brand";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
+import { turnStartOpenPendingInputItemIds } from "../../../shared/chatPendingInputRetention";
 
 export type PendingInputRecord = {
   request: PendingInputRequest | null;
@@ -68,7 +69,15 @@ export function pendingInputIsLatestWork(events: readonly AgentChatEventEnvelope
     if (event.type === "approval_request") {
       const recorded = readRecord(readRecord(event.detail)?.request);
       if (event.itemId === itemId || recorded?.itemId === itemId) latest = true;
-    } else if (event.type === "user_message" || (event.type === "status" && event.turnStatus === "started")) {
+    } else if (
+      event.type === "user_message"
+      || (
+        event.type === "status"
+        && event.turnStatus === "started"
+        && event.silentTurn !== true
+        && !turnStartOpenPendingInputItemIds(event)?.has(itemId)
+      )
+    ) {
       latest = false;
     }
   }

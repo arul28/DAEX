@@ -205,4 +205,17 @@ describe("readTurnAlignedTranscriptTail", () => {
     expect(tail.tailStartOffset).toBe(Buffer.byteLength(lines[0]! + lines[1]!));
     expect(tail.truncated).toBe(true);
   });
+
+  it("pins an unresolved approval sitting further back than 2x maxBytes and drops it once resolved in the tail", async () => {
+    const unresolved = row(1, { type: "approval_request", itemId: "far-open", kind: "command", description: "Approve deploy" });
+    const laterResolved = row(2, { type: "approval_request", itemId: "far-closed", kind: "command", description: "Old check" });
+    const filler = Array.from({ length: 18 }, (_, index) => text(index + 3, 250));
+    const receipt = row(21, { type: "pending_input_resolved", itemId: "far-closed", resolution: "accepted" });
+    fs.writeFileSync(file, [unresolved, laterResolved, ...filler, receipt].join(""));
+
+    const tail = await readTurnAlignedTranscriptTail({ transcriptPath: file, sessionId: SESSION, maxBytes: 1_024 });
+    expect(tail.pinnedEvents.map((event) => event.sequence)).toEqual([1]);
+    expect(tail.events.some((event) => event.sequence === 1)).toBe(false);
+    expect(tail.truncated).toBe(true);
+  });
 });

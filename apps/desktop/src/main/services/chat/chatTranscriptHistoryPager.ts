@@ -3,6 +3,10 @@ import {
   parseAgentChatTranscript,
   parseTranscriptLineEnvelope,
 } from "../../../shared/chatTranscript";
+import {
+  pendingInputSupersededByTurnStart,
+  turnStartOpenPendingInputItemIds,
+} from "../../../shared/chatPendingInputRetention";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   readHistoryFileRange,
@@ -944,4 +948,241 @@ export async function readEnvelopesBackToSequence(args: {
     }
   }
   return { envelopes: pages.flat(), reachedSince };
+}
+
+const PENDING_INPUT_SCAN_CHUNK_BYTES = 1024 * 1024;
+const PENDING_INPUT_SCAN_MAX_LINE_BYTES = 8 * 1024 * 1024;
+const PENDING_INPUT_SCAN_DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
+const PENDING_INPUT_SCAN_NEEDLES = [
+  Buffer.from('"approval_request"'),
+  Buffer.from('"structured_question"'),
+  Buffer.from('"pending_input_resolved"'),
+  Buffer.from('"auto_approval_review"'),
+  Buffer.from('"turnStatus":"started"'),
+  Buffer.from('"turnStatus": "started"'),
+] as const;
+
+function bufferContainsPendingInputNeedle(buf: Buffer): boolean {
+  for (const needle of PENDING_INPUT_SCAN_NEEDLES) {
+    if (buf.indexOf(needle) >= 0) return true;
+  }
+  return false;
+}
+
+export type TranscriptPendingInputScanResult = {
+  envelopes: AgentChatEventEnvelope[];
+  /**
+   * True only when the scan covered `[0, beforeOffset)` completely without
+   * truncation, skipped oversized lines, or an incomplete mid-append trailing
+   * line. Callers must NEVER treat `complete: false` as proof that no open card
+   * exists.
+   */
+  complete: boolean;
+  /**
+   * True when `[0, scannedUpTo)` itself was covered completely (without
+   * truncation or skipped oversized lines). Pass this as `seed.complete` when
+   * extending the scan after a mid-line append completes.
+   */
+  scannedUpToComplete: boolean;
+  scannedUpTo: number;
+};
+
+/**
+ * Stream-scan `[start, beforeOffset)` for parent-visible pending-input cards
+ * that were neither resolved nor superseded by a later non-silent turn start
+ * before `beforeOffset`.
+ *
+ * Supports incremental extension via `seed` (`startOffset`, `envelopes`,
+ * `complete`) so growing append-only transcripts only scan newly written bytes
+ * rather than re-scanning up to 64 MiB on every tail shift. Uses raw
+ * `Buffer.indexOf` prefiltering over complete newline-terminated slices so
+ * chunks without approval/receipt/turn-start records pay zero UTF-8 decode or
+ * JSON parse cost, while never splitting a line or needle across chunk
+ * boundaries. Supports both plain `.jsonl` and compressed `.jsonl.gz` via
+ * `readHistoryFileRange`.
+ */
+export async function scanTranscriptPendingInputEnvelopesBeforeOffset(args: {
+  transcriptPath: string;
+  sessionId: string;
+  beforeOffset: number;
+  maxScanBytes?: number;
+  seed?: {
+    startOffset: number;
+    envelopes: readonly AgentChatEventEnvelope[];
+    complete: boolean;
+  };
+  signal?: AbortSignal;
+}): Promise<TranscriptPendingInputScanResult> {
+  const beforeOffset = Number.isFinite(args.beforeOffset) ? Math.floor(args.beforeOffset) : 0;
+  if (beforeOffset <= 0) return { envelopes: [], complete: true, scannedUpToComplete: true, scannedUpTo: 0 };
+  const maxScanBytes = typeof args.maxScanBytes === "number" && Number.isFinite(args.maxScanBytes)
+    ? Math.max(PENDING_INPUT_SCAN_CHUNK_BYTES, Math.floor(args.maxScanBytes))
+    : PENDING_INPUT_SCAN_DEFAULT_MAX_BYTES;
+  const logicalSize = await readHistoryFileSize(args.transcriptPath);
+  const scanEnd = Math.min(beforeOffset, logicalSize);
+  if (scanEnd <= 0) return { envelopes: [], complete: true, scannedUpToComplete: true, scannedUpTo: 0 };
+
+  const usableSeed = args.seed && args.seed.startOffset >= 0 && args.seed.startOffset <= scanEnd
+    ? args.seed
+    : null;
+  const scanStart = usableSeed
+    ? usableSeed.startOffset
+    : Math.max(0, scanEnd - maxScanBytes);
+  let complete = usableSeed ? usableSeed.complete : scanStart === 0;
+
+  const unresolved = new Map<string, AgentChatEventEnvelope>();
+  if (usableSeed) {
+    for (const envelope of usableSeed.envelopes) {
+      if (envelope.event.type === "approval_request" || envelope.event.type === "structured_question") {
+        const itemId = typeof envelope.event.itemId === "string" ? envelope.event.itemId.trim() : "";
+        if (itemId.length) unresolved.set(itemId, envelope);
+      }
+    }
+  }
+  if (scanStart >= scanEnd) {
+    return { envelopes: [...unresolved.values()], complete, scannedUpToComplete: complete, scannedUpTo: scanEnd };
+  }
+
+  let readOffset = usableSeed ? scanStart : Math.max(0, scanStart - 1);
+  let alignFirstLine = !usableSeed && readOffset > 0;
+  let lastCompleteOffset = scanStart;
+  let carry: Buffer = Buffer.alloc(0);
+  let skipOversizedLine = false;
+  let truncatedRead = false;
+
+  const processLine = (line: Buffer): void => {
+    if (line.length > PENDING_INPUT_SCAN_MAX_LINE_BYTES) {
+      complete = false;
+      return;
+    }
+    if (line.length === 0) return;
+    if (!bufferContainsPendingInputNeedle(line)) return;
+    const raw = line.toString("utf8");
+    for (const envelope of parseAgentChatTranscript(raw, {
+      sessionIdFilter: args.sessionId,
+      onMalformedLine: () => {
+        complete = false;
+      },
+    })) {
+      if (envelope.sessionId !== args.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) continue;
+      const event = envelope.event;
+      if (event.type === "approval_request" || event.type === "structured_question") {
+        const itemId = typeof event.itemId === "string" ? event.itemId.trim() : "";
+        if (itemId.length) {
+          unresolved.delete(itemId);
+          unresolved.set(itemId, envelope);
+        }
+      } else if (event.type === "pending_input_resolved") {
+        const itemId = typeof event.itemId === "string" ? event.itemId.trim() : "";
+        if (itemId.length) unresolved.delete(itemId);
+      } else if (event.type === "auto_approval_review") {
+        const itemId = typeof event.targetItemId === "string" ? event.targetItemId.trim() : "";
+        if (itemId.length) unresolved.delete(itemId);
+      } else if (event.type === "status" && event.turnStatus === "started" && event.silentTurn !== true) {
+        const openItemIds = turnStartOpenPendingInputItemIds(event);
+        for (const [itemId, card] of unresolved) {
+          if (openItemIds?.has(itemId)) continue;
+          if (pendingInputSupersededByTurnStart(card, event.turnId, openItemIds)) {
+            unresolved.delete(itemId);
+          }
+        }
+      }
+    }
+  };
+
+  while (readOffset < scanEnd) {
+    args.signal?.throwIfAborted();
+    const length = Math.min(PENDING_INPUT_SCAN_CHUNK_BYTES, scanEnd - readOffset);
+    const chunk = await readHistoryFileRange(args.transcriptPath, readOffset, length, args.signal);
+    if (chunk.length === 0) {
+      complete = false;
+      truncatedRead = true;
+      break;
+    }
+    readOffset += chunk.length;
+
+    let buffer = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+    carry = Buffer.alloc(0);
+
+    if (alignFirstLine || skipOversizedLine) {
+      const firstNewline = buffer.indexOf(0x0a);
+      if (firstNewline < 0) {
+        if (skipOversizedLine) complete = false;
+        skipOversizedLine = true;
+        alignFirstLine = false;
+        continue;
+      }
+      buffer = buffer.subarray(firstNewline + 1);
+      lastCompleteOffset = readOffset - buffer.length;
+      alignFirstLine = false;
+      skipOversizedLine = false;
+    }
+
+    const lastNewline = buffer.lastIndexOf(0x0a);
+    if (lastNewline < 0) {
+      if (buffer.length > PENDING_INPUT_SCAN_MAX_LINE_BYTES) {
+        complete = false;
+        skipOversizedLine = true;
+      } else {
+        carry = buffer;
+      }
+      continue;
+    }
+
+    const completeLines = buffer.subarray(0, lastNewline);
+    const trailing = buffer.subarray(lastNewline + 1);
+    lastCompleteOffset = readOffset - trailing.length;
+    if (trailing.length > PENDING_INPUT_SCAN_MAX_LINE_BYTES) {
+      complete = false;
+      skipOversizedLine = true;
+    } else if (trailing.length > 0) {
+      carry = trailing;
+    }
+
+    // Fast path: skip line splitting entirely when no needle appears in this slice.
+    if (!bufferContainsPendingInputNeedle(completeLines)) continue;
+
+    let lineStart = 0;
+    for (;;) {
+      const newline = completeLines.indexOf(0x0a, lineStart);
+      if (newline < 0) {
+        processLine(completeLines.subarray(lineStart));
+        break;
+      }
+      processLine(completeLines.subarray(lineStart, newline));
+      lineStart = newline + 1;
+    }
+  }
+
+  // Never advance `scannedUpTo` into an unterminated trailing line (e.g. a
+  // concurrent append read mid-line): leave `scannedUpTo` at the byte right
+  // after the last newline so the next incremental scan re-reads the line once
+  // complete. If the trailing bytes are non-whitespace and not valid JSON, mark
+  // `complete: false` while keeping `scannedUpToComplete` accurate for the
+  // prefix `[0, scannedUpTo)` so extending once the write finishes recovers
+  // `complete: true`.
+  const scannedUpToComplete = complete;
+  let scannedUpTo = scanEnd;
+  if (truncatedRead || skipOversizedLine) {
+    complete = false;
+    scannedUpTo = lastCompleteOffset;
+  } else if (carry.length > 0) {
+    const trimmedCarry = carry.toString("utf8").trim();
+    if (trimmedCarry.length > 0) {
+      let validTrailingJson = false;
+      try {
+        JSON.parse(trimmedCarry);
+        validTrailingJson = true;
+      } catch {
+        validTrailingJson = false;
+      }
+      if (validTrailingJson) {
+        processLine(carry);
+      } else {
+        complete = false;
+      }
+      scannedUpTo = lastCompleteOffset;
+    }
+  }
+  return { envelopes: [...unresolved.values()], complete, scannedUpToComplete, scannedUpTo };
 }
