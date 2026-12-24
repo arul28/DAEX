@@ -85762,6 +85762,8 @@ export function createAgentChatService(args: {
     // send as activity; this is the same entry point every internal sender
     // uses, so the clock is already right here.
     assertChatRuntimeOwnedHere(rawArgs.sessionId, "send to");
+    // Read before the first await: that start can end while this send prepares.
+    const cameDuringStart = pendingTurnStarts.has(rawArgs.sessionId);
     // Composer @-mention chips expand here, before any routing decision, so a
     // fresh turn, a steer, and every provider all receive the same pointer
     // blocks. Skipped when the caller already prepared the message (the
@@ -85807,13 +85809,23 @@ export function createAgentChatService(args: {
     // Another send's turn still starting: wait, so a routed send steers into
     // it and any other queues behind it in the provider's runner. Neither
     // opens a start of its own (Pi's start is not shared). Only routed sends
-    // (`routeActiveToSteer`) wait on `pendingTurnStarts`; a plain direct send
-    // during an active turn keeps rejecting immediately so it cannot race
-    // replay restoration.
+    // (`routeActiveToSteer`) wait on `pendingTurnStarts`. Codex has no such
+    // runner, so a plain send during a Codex start is routed too. One that
+    // awaits its dispatch is refused before it shows: its caller keeps it, and
+    // it cannot race replay restoration.
     const callerTurnStart = options?.pendingTurnStart ?? null;
     if (stopStillRuns(managed.session.id)) await waitForRunningStop(managed.session.id);
-    if (options?.routeActiveToSteer) {
-      if (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
+    const isCodex = managed.session.provider === "codex";
+    const joinsCodexStart = isCodex && !callerTurnStart && !options?.routeActiveToSteer
+      && (cameDuringStart || pendingTurnStarts.has(managed.session.id));
+    if (joinsCodexStart && (options?.awaitDispatch || options?.awaitBackendDispatch)
+      && pendingTurnStarts.has(managed.session.id) && !turnsShownBeforeRuntime.has(managed.session.id)) {
+      throw turnInFlightError("A turn is already active. Use steer or interrupt.");
+    }
+    const routeActiveToSteer = joinsCodexStart || options?.routeActiveToSteer === true;
+    if (routeActiveToSteer) {
+      // Again after each wait: another send that waited may have claimed the next start.
+      while (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
         await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token);
       }
     } else {
@@ -85844,7 +85856,7 @@ export function createAgentChatService(args: {
         emitDiskPressureSendFailure(managed, diskDecision.state, diskDecision.message, args);
         return;
       }
-      if (options?.routeActiveToSteer && canRouteActiveSendToSteer(managed)) {
+      if (routeActiveToSteer && canRouteActiveSendToSteer(managed)) {
         const blocked = launchRouteBlockReason(managed, args.metadata);
         if (blocked) {
           // A card's hidden answer gets no failed row: its card stays open instead.
@@ -85860,7 +85872,7 @@ export function createAgentChatService(args: {
         // moves) until the provider marks this turn active or exits, so a second
         // `messageSession` / routed send joins or queues behind this turn instead
         // of racing into `"Turn already active"`.
-        if (options?.routeActiveToSteer && !callerTurnStart && !ownTurnStartSlot.handle) {
+        if ((routeActiveToSteer || isCodex) && !callerTurnStart && !ownTurnStartSlot.handle) {
           ownTurnStartSlot.handle = claimPendingTurnStartHandle(managed.session.id);
         }
         const blocked = launchRouteBlockReason(managed, args.metadata);
@@ -85910,7 +85922,7 @@ export function createAgentChatService(args: {
       if (queueClearsOf(args.sessionId) !== options.queueClearsAtStart) throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
     };
     assertNotStopped();
-    if (options?.routeActiveToSteer && routableText && canRouteActiveSendToSteer(managed)) {
+    if (routeActiveToSteer && routableText && canRouteActiveSendToSteer(managed)) {
       if (isManualCompactCommand(args.text)) {
         throw turnInFlightError("A turn is already active. Use steer or interrupt.");
       }
@@ -85933,7 +85945,7 @@ export function createAgentChatService(args: {
       ownTurnStartSlot.handle?.release();
       return steerUserMessage(
         mentionsExpandedHere ? markChatMentionsExpanded(rerouted) : rerouted,
-        options.releasingHeldSteer,
+        options?.releasingHeldSteer,
       );
     }
     // A profile adopted mid-turn left a provider process built for the old

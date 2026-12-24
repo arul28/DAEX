@@ -683,6 +683,66 @@ describe("a project drive that does not answer", () => {
   );
 });
 
+describe("Codex still starts the first message", () => {
+  const JOINS = ["turn/start first", "turn/steer second"];
+  it.each([
+    { first: "desktop", later: ["desktop"], start: "goes on", asked: JOINS, ends: [] },
+    { first: "desktop", later: ["phone"], start: "goes on", asked: JOINS, ends: [] },
+    { first: "desktop", later: ["steer"], start: "goes on", asked: JOINS, ends: [] },
+    { first: "phone", later: ["desktop"], start: "goes on", asked: JOINS, ends: [] },
+    { first: "desktop", later: ["desktop"], start: "ends at that moment", asked: JOINS, ends: [] },
+    { first: "desktop", later: ["handoff"], start: "goes on", asked: ["turn/start first"], ends: [], refused: /already active/ },
+    { first: "desktop", later: ["desktop", "desktop"], start: "fails", asked: ["turn/start first", "turn/start second", "turn/steer third"], ends: ["failed"] },
+    { first: "desktop", later: ["desktop", "steer"], start: "is stopped", asked: [], ends: ["interrupted"], refused: /stopped before/ },
+  ])("from $first, and a message from $later comes: the start $start", async ({ first, later, start, asked, ends, refused }) => {
+    const events: AgentChatEventEnvelope["event"][] = [];
+    const { service } = createService({ onEvent: ({ event }: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+    const send = (from: string, text: string): Promise<unknown> => {
+      const args = { sessionId, text, sentByUser: true };
+      if (from === "steer") return service.steer(args);
+      if (from === "phone") return service.sendMessage(args, { routeActiveToSteer: true });
+      return service.sendMessage(args, from === "handoff" ? { awaitDispatch: true } : undefined);
+    };
+    let starts = 0;
+    if (start === "fails") {
+      mockState.codexResponseOverrides.set("turn/start", () => ++starts === 1
+        ? { error: { code: -32_000, message: "input rejected" } }
+        : { turn: { id: `turn-${starts}`, status: "inProgress" } });
+    }
+    const gate = holdTurnsAtSignInGate();
+    await send(first, "first");
+    if (start === "ends at that moment") {
+      mockState.delayedCodexMethods.add("turn/start");
+      gate.release();
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      mockState.flushCodexResponses();
+    }
+    const sent = Promise.allSettled(later.map((from, i) => send(from, ["second", "third"][i]!)));
+    if (start === "goes on") mockState.delayedCodexMethods.add("thread/start");
+    if (start === "is stopped") await service.interrupt({ sessionId });
+    gate.release();
+    if (start === "goes on") {
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      mockState.delayedCodexMethods.clear();
+      mockState.flushCodexResponses();
+    }
+
+    const texts = ["first", ...later.map((_, i) => ["second", "third"][i])];
+    for (const result of await sent) {
+      if (refused) expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(refused) } });
+      else expect(result.status).toBe("fulfilled");
+    }
+    await vi.waitFor(() => expect(mockState.codexRequestPayloads
+      .filter(({ method }) => method === "turn/start" || method === "turn/steer")
+      .map(({ method, params }) => `${method} ${texts.find((text) => JSON.stringify(params).includes(text!))}`)).toEqual(asked));
+    // A refused message never shows, so its sender still has it; no message shows twice or gets a card.
+    expect(events.flatMap((event) => event.type === "user_message" ? [event.text] : [])).toEqual(refused ? ["first"] : texts);
+    expect(events.flatMap((event) => event.type === "error" ? [event.message] : [])).toEqual(start === "fails" ? ["input rejected"] : []);
+    expect(events.flatMap((event) => event.type === "done" ? [event.status] : [])).toEqual(ends);
+  });
+});
+
 // Mac Studio, 2026-12-23: after a Stop in the first second, the agent still
 // answered the stopped message, or the next message got no answer.
 describe("a Stop, and the next message at once", () => {
