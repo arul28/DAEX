@@ -12,6 +12,9 @@ struct DesktopInputProbe {
 
   @MainActor
   static func run(roundTripMS: Int, window: Int, ordered: Bool) async throws {
+    // Physical shares have twelve slots and can send the next hover once
+    // the absolute click is on the wire. Other clicks are reply barriers.
+    let physicalClick = ordered && window == 12
     let queue = LiveInputQueue<Input>(maxPipelinedInFlight: window)
     let clock = ContinuousClock()
     let start = clock.now
@@ -26,7 +29,7 @@ struct DesktopInputProbe {
     func submit(_ index: Int, hover: Bool = true) {
       queue.enqueue(
         Input(index: index, hover: hover),
-        replacesPrevious: hover, pipelineable: hover,
+        replacesPrevious: hover, pipelineable: hover || physicalClick,
         followsPipelined: ordered && !hover,
         discardsTrailingPipelined: ordered && !hover,
         merge: { previous, next in previous.hover && next.hover ? next : nil },
@@ -40,7 +43,8 @@ struct DesktopInputProbe {
               precondition(active == 0 && last == 179, "Click overtook the last move")
             }
           } else if event.index > 180 {
-            precondition(clickCompleted, "Move overtook the click")
+            precondition(last == 180, "Move overtook the click")
+            if !physicalClick { precondition(clickCompleted, "Move crossed a reply barrier") }
           } else {
             moves.append(clock.now)
           }
@@ -82,10 +86,10 @@ struct DesktopInputProbe {
 
   static func main() async throws {
     for latency in [5, 40, 80, 112, 150] {
-      for window in [1, 6] {
-        try await run(roundTripMS: latency, window: window, ordered: false)
-        if window > 1 { try await run(roundTripMS: latency, window: window, ordered: true) }
-      }
+      try await run(roundTripMS: latency, window: 1, ordered: false)
+      try await run(roundTripMS: latency, window: 6, ordered: false)
+      try await run(roundTripMS: latency, window: 6, ordered: true)
+      try await run(roundTripMS: latency, window: 12, ordered: true)
     }
   }
 }

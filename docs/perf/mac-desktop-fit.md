@@ -81,16 +81,18 @@ can lag behind it. Previously each pointer position waited for the previous
 host reply. With an 80 ms round trip the phone could submit roughly twelve
 positions a second, even with a steady 60 Hz gesture.
 
-The iOS desktop sender now allows six outstanding hover moves. Each move
-carries an absolute point. Only the most recent unsent point in a run of
-moves matters. A click, held press, drag, key or scroll waits for earlier
-moves and blocks subsequent moves until its reply. Other queue users keep
-serial delivery.
+The iOS desktop sender allows twelve outstanding moves for a shared
+physical screen and six for a lane desktop. Each move carries an absolute
+point. Only the most recent unsent hover in a run of moves matters. When a
+physical host supports ordered input, an absolute click can replace a
+pending hover and the next move can follow it on the wire. A button release
+still waits for a reply before the next gesture. A host without ordered
+input processes clicks after the earlier moves have completed.
 
 The [input probe](../../scripts/desktop-input-probe.swift) drives the actual
 queue at 60 Hz for three seconds per run. It simulates reply latency and
-checks that a click stays between the final hover and the next gesture.
-On December 18 the measured submission rates were as follows.
+checks that the next gesture never overtakes a click. The December 18
+measurements compare the original serial and six-slot senders.
 
 | Simulated round trip | Serial moves/s | Six outstanding moves/s | Median gap with six slots |
 | --- | ---: | ---: | ---: |
@@ -98,6 +100,13 @@ On December 18 the measured submission rates were as follows.
 | 40 ms | 23.7 | 60.0 | 16.7 ms |
 | 80 ms | 12.3 | 60.0 | 16.7 ms |
 | 150 ms | 7.0 | 39.0 | 23.7 ms |
+
+On December 24, with a simulated 150 ms round trip and ordered clicks,
+six slots submitted 38.3 moves per second and twelve submitted 59.7.
+The twelve-slot run sent 179 of 180 moves. The click carried the last
+position, replacing the final unsent hover. At 80 ms, both ordered runs
+submitted 59.7 moves per second. The next gesture followed the click in
+every run.
 
 Run from the repository root with a writable build directory.
 
