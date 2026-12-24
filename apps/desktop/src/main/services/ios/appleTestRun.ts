@@ -777,10 +777,20 @@ export async function runXcodebuildTests(input: {
   const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
     let timedOut = false;
     const log = fs.createWriteStream(logPath);
+    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const readOn = (): void => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
-    log.on("error", () => undefined);
-    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    log.on("error", readOn).on("drain", readOn);
+    // A slow disk holds xcodebuild up instead of filling the brain's memory.
+    const keep = (chunk: Buffer): void => {
+      if (log.write(chunk) || log.destroyed) return;
+      child.stdout?.pause();
+      child.stderr?.pause();
+    };
     // xcodebuild leads its own group. The whole group, also when xcodebuild itself has already exited.
     const signalRun = (signal: NodeJS.Signals): void => {
       try {
@@ -800,8 +810,8 @@ export async function runXcodebuildTests(input: {
         const watch = watchCommandEnd(child, {
           quietMs: LEFT_OUTPUT_QUIET_MS,
           maxMs: LEFT_OUTPUT_MAX_MS,
-          onStdout: (chunk) => void log.write(chunk),
-          onStderr: (chunk) => void log.write(chunk),
+          onStdout: keep,
+          onStderr: keep,
           onError: (error) => {
             stopTimers();
             reject(error);

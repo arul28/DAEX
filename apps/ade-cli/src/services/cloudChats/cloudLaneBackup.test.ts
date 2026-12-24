@@ -609,6 +609,12 @@ describe("lane backups", () => {
     const back = git(target, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n");
     expect(back).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
     expect(git(target, "rev-parse", "refs/heads/fix\u00a0")).toBe(wide);
+
+    // That computer goes too, before it saved the branches itself: the next one still gets them.
+    const next = copyBranchClone(origin, "next");
+    git(next, "remote", "set-url", "origin", "https://github.com/acme/web.git");
+    await restoreUnownedBranches({ api: server.api, instanceId: "box3", machineKey: "key-newer", laneId: LANE, formerMachineKey: "key-new", projectRoot: next, logger });
+    expect(git(next, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n")).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
@@ -700,6 +706,16 @@ describe("lane backups", () => {
     expect(await round()).toMatchObject({ state: "failed", clean: 1, failed: 1 });
     expect(server.reports.at(-1)!.lanes).toContainEqual(expect.objectContaining({ laneName: "large", state: "failed", reason: expect.stringContaining("LFS") }));
     expect(stored()).toEqual(["old"]);
+
+    // A branch that can't be saved has the content of the next undone edit, under another name: the only copy stays.
+    write(source, "edit.txt", "a good idea\n");
+    await round();
+    git(source, "read-tree", "large");
+    git(source, "update-index", "--add", "--cacheinfo", `100644,${git(source, "hash-object", "-w", "edit.txt")},idea.txt`);
+    git(source, "update-ref", "refs/heads/large", git(source, "commit-tree", git(source, "write-tree"), "-p", "large", "-m", "idea"));
+    git(source, "reset", "-q", "--hard");
+    expect(await round()).toMatchObject({ state: "failed", clean: 1, failed: 1 });
+    expect(stored()).toEqual(["old", "pricing"]);
   }, TEST_TIMEOUT_MS);
 
   it("a staged version beside a merge conflict is saved, comes back beside a branch that has its name, and only with its own lane", async () => {

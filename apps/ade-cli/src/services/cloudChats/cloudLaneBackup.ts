@@ -324,12 +324,12 @@ async function readBranchWork(cwd: string, laneRef: string, base: GithubBase): P
   return tip ? await readCommitWork(cwd, branch, tip, base) : null;
 }
 
-/** The files `to` has with another content than `from`, or that `from` lacks. */
-async function filesChanged(cwd: string, from: string, to: string): Promise<Array<{ file: string; blob: string }>> {
+/** The contents of the files `to` has otherwise than `from`, or that `from` lacks. */
+async function contentsChanged(cwd: string, from: string, to: string): Promise<Set<string>> {
   const fields = (await git(cwd, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--diff-filter=d", "-z", from, to], GIT_NO_LAZY_FETCH_ENV, 64 * 1024 * 1024)).split("\0");
-  const files: Array<{ file: string; blob: string }> = [];
-  for (let index = 0; index + 1 < fields.length; index += 2) files.push({ blob: fields[index]!.split(" ")[3]!, file: fields[index + 1]! });
-  return files;
+  const blobs = new Set<string>();
+  for (let index = 0; index + 1 < fields.length; index += 2) blobs.add(fields[index]!.split(" ")[3]!);
+  return blobs;
 }
 
 /** The commits up to `tip`, with no files on them. */
@@ -700,9 +700,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       if (risky.length === 0) continue;
       const base = await baseOf(cwd);
       if (!base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
-      const list = async (args: string[], shas: readonly string[], without: readonly string[], paths?: readonly string[]): Promise<string[]> => (shas.length === 0 ? [] : (await git(
-        cwd, ["--literal-pathspecs", "rev-list", ...args, "--stdin"], GIT_NO_LAZY_FETCH_ENV, 64 * 1024 * 1024,
-        `${[...shas, ...without.map((sha) => `^${sha}`), ...(paths ? ["--", ...paths] : [])].join("\n")}\n`,
+      const list = async (args: string[], shas: readonly string[], without: readonly string[]): Promise<string[]> => (shas.length === 0 ? [] : (await git(
+        cwd, ["rev-list", ...args, "--stdin"], GIT_NO_LAZY_FETCH_ENV, 64 * 1024 * 1024,
+        `${[...shas, ...without.map((sha) => `^${sha}`)].join("\n")}\n`,
       )).split("\n").filter(Boolean));
       // A copy that starts at a commit GitHub dropped can't be used by another computer, so it counts for nothing.
       const dropped = new Set(await list([], others.map((copy) => copy.baseSha).filter((sha) => here.has(sha)), base.shas));
@@ -724,11 +724,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         const commits = new Set((await list([], [copy.headSha], elsewhere)).filter((sha) => sha !== FIRST_COMMIT.oid));
         const byCommit = commits.size ? await branchWith(async (shas) => (await list([], shas, elsewhere)).some((sha) => commits.has(sha))) : null;
         const end = copy.snapshotSha && here.has(copy.snapshotSha) ? copy.snapshotSha : copy.headSha;
-        const files = copy.baseSha === EMPTY_TREE_SHA || here.has(copy.baseSha) ? await filesChanged(cwd, copy.baseSha, end) : [];
-        const contents = new Set(files.map(({ blob }) => blob));
-        // Asked by path: git then lists only these files. A very long list is slower than none, and a name with a line break can't be in one.
-        const paths = files.length <= 1_000 && !files.some(({ file }) => file.includes("\n")) ? files.map(({ file }) => file) : undefined;
-        const byContent = files.length ? await branchWith(async (shas) => (await list(["--objects"], shas, elsewhere, paths)).some((line) => contents.has(line.split(" ", 1)[0]!))) : null;
+        const contents = copy.baseSha === EMPTY_TREE_SHA || here.has(copy.baseSha) ? await contentsChanged(cwd, copy.baseSha, end) : new Set<string>();
+        // Not asked by path: the branch can have the content under another name.
+        const byContent = contents.size ? await branchWith(async (shas) => (await list(["--objects"], shas, elsewhere)).some((line) => contents.has(line.split(" ", 1)[0]!))) : null;
         const branch = byContent ?? byCommit;
         if (branch) only.push({ folder, tip: byContent ? end : copy.headSha, branch });
       }
@@ -1287,7 +1285,8 @@ export async function restoreUnownedBranches(args: {
       // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
       // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
       const isKept = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(KEPT_COMMITS_ID_PREFIX);
-      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey
+      // Its own, and those of an older computer that it brought back and never saved again itself.
+      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => (entry.machineKey === oldKey || entry.restoredByMachineKey === oldKey)
         && (entry.laneId === stagedVersionId(laneId) || (entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && projectKeys.has(entry.projectKey))))
         // Kept commits last: the branch that has them may be back by then.
         .sort((a, b) => Number(isKept(a)) - Number(isKept(b)));
@@ -1310,8 +1309,8 @@ export async function restoreUnownedBranches(args: {
             continue;
           }
           if (branch) await makeBranchFromBackup({ api, cwd, backup, branch });
-          if (args.instanceId) await api.markLaneBackupRestored(oldKey, backup.laneId, args.instanceId, backup.fingerprint);
-          else await api.forgetLaneBackup(oldKey, backup.laneId);
+          if (args.instanceId) await api.markLaneBackupRestored(backup.machineKey, backup.laneId, args.instanceId, backup.fingerprint);
+          else await api.forgetLaneBackup(backup.machineKey, backup.laneId);
           logger.info("cloud.branch_restored", { laneId: backup.laneId, commits: backup.commits });
         } catch (error) {
           logger.warn("cloud.branch_restore_failed", { laneId: backup.laneId, error: errorText(error).slice(0, 200) });
