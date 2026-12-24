@@ -293,7 +293,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const { snapshot } = record;
     if (held.get(snapshot.launchId) !== record) return;
     snapshot.sequence += 1;
-    snapshot.updatedAt = nowIso();
+    // One this app only found ended when the server says so, not when this app first saw it.
+    snapshot.updatedAt = (!record.launch && snapshot.endedAt) || nowIso();
     snapshot.queuedMessages = [...record.brainQueued, ...stillHere(record)];
     emit({ type: "launch-updated", launch: served(record) }, record);
     const finished = isChatLaunchTerminal(snapshot.phase) && !snapshot.queuedMessages.length && snapshot.cloud.computerLeft !== true;
@@ -1035,6 +1036,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     if (!snapshot) return;
     const record = hold(snapshot, { launch: null, sources: null, pin: null });
     take(record, server);
+    if (record.snapshot.endedAt) record.snapshot.endedAt = new Date(server.updatedAt).toISOString();
     // These rows ended before this tab looked, so it has no times for them.
     for (const stage of record.snapshot.stages) if (isFinishedStage(stage) || stage.status === "failed") stage.startedAt = stage.endedAt = null;
     publish(record);
