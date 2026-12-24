@@ -160,7 +160,7 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
         sys.stdout.buffer.write(raw + b"\0")
 ' \
     | COPYFILE_DISABLE=1 tar --no-recursion --null -T - -cf - \
-    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
+    | ssh -S "$CTL" root@colab 'd=$(mktemp -d /content/work.XXXXXX); if tar -C "$d" -xf -; then rm -rf /content/work && mv "$d" /content/work; else rm -rf "$d"; exit 1; fi'
 )
 
 # 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits;
@@ -170,7 +170,7 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
   git archive --format=tar HEAD -- . \
       ':(glob,exclude)**/.env*' ':(glob,exclude)**/*.key' ':(glob,exclude)**/*.pem' \
       ':(glob,exclude)**/.ade' ':(glob,exclude)**/.ade/**' \
-    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
+    | ssh -S "$CTL" root@colab 'd=$(mktemp -d /content/work.XXXXXX); if tar -C "$d" -xf -; then rm -rf /content/work && mv "$d" /content/work; else rm -rf "$d"; exit 1; fi'
 )
 
 # 3. Non-git directory upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
@@ -180,7 +180,7 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
   COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
     --exclude='.env*' --exclude='*.key' --exclude='*.pem' \
     -C ./my-dir -cf - . \
-    | ssh -S "$CTL" root@colab 'rm -rf /content/work && mkdir -p /content/work && tar -C /content/work -xf -'
+    | ssh -S "$CTL" root@colab 'd=$(mktemp -d /content/work.XXXXXX); if tar -C "$d" -xf -; then rm -rf /content/work && mv "$d" /content/work; else rm -rf "$d"; exit 1; fi'
 )
 
 # 4. Pull artifacts back (always create the local directory first so extraction never fails):
