@@ -3981,8 +3981,9 @@ export async function createAdeRuntime(args: {
             }
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
             if (edit.snoozedUntil) {
-              // A snooze that ended while the computer slept has nothing left to do.
               if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
+              // It ended while the computer slept, and so does the longer snooze it took the place of.
+              else sessionService.wakeSession(sessionId, "timer");
             } else if (edit.snoozedUntil === null) {
               sessionService.wakeSession(sessionId, "manual");
             }
