@@ -827,6 +827,8 @@ armed for restart.
   `claudeMessageOwner` keeps both out of the next turn, and it holds text with
   no name until Claude says whose it is. A new message waits for a Stop that
   still runs (`waitForRunningStop`, 10 s at most).
+  A Stop while a cloud computer still fetches the provider's sign-in ends the
+  message for every agent (`endSendStoppedAtSignIn`).
 - Every unattended turn starts with a `Woke on schedule` divider.
 
 ### Auto-resume after a usage limit

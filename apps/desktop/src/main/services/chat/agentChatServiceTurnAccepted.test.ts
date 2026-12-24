@@ -685,7 +685,7 @@ describe("a project drive that does not answer", () => {
 // Mac Studio, 2026-12-23: after a Stop in the first second, the agent still
 // answered the stopped message, or the next message got no answer.
 describe("a Stop, and the next message at once", () => {
-  const stopChat = async (agent: { provider: "claude" | "codex"; model: string; modelId?: string }) => {
+  const stopChat = async (agent: { provider: "claude" | "codex" | "opencode"; model: string; modelId?: string }) => {
     const events: AgentChatEventEnvelope[] = [];
     const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
     const { id: sessionId } = await service.createSession({ laneId: "lane-1", ...agent });
@@ -725,6 +725,22 @@ describe("a Stop, and the next message at once", () => {
     expect(requests("thread/start")).toHaveLength(1);
     expect(ends()).toEqual(["interrupted"]);
     expect(written("error")).toEqual([]);
+  });
+
+  it.each([
+    { provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" },
+    { provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5" },
+  ] as const)("$provider, stopped while a cloud computer fetches its sign-in: only the next message runs", async (agent) => {
+    const { service, sessionId, written, ends } = await stopChat(agent);
+    const gate = holdTurnsAtSignInGate();
+    await service.sendMessage({ sessionId, text: "first" });
+    await service.interrupt({ sessionId });
+    gate.release();
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted"]));
+    await service.sendMessage({ sessionId, text: "second" });
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(written("user_message").map((event) => event.text)).toEqual(["first", "second"]);
+    expect(written("status").filter((event) => event.turnStatus === "started")).toHaveLength(1);
   });
 
   it.each(["comes late", "never comes", "comes without a name"])("Claude: the next answer is whole when the stopped message's result %s", async (result) => {

@@ -76733,8 +76733,15 @@ export function createAgentChatService(args: {
   };
 
   const emitDispatchedSendFailure = (prepared: PreparedSendMessage, error: unknown): void => {
-    // The provider path already emitted this turn's error/failed/done set, or a Stop ended the turn it showed.
-    if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error) || turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped) return;
+    // The provider path already emitted this turn's error/failed/done set.
+    if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
+    // A Stop ended the turn it showed. A Codex process that never answered still goes.
+    if (turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped) {
+      if (prepared.managed.runtime?.kind === "codex" && isCodexAppServerUnresponsiveError(error)) {
+        teardownRuntime(prepared.managed, "handle_close", { codexAppServerUnresponsive: true });
+      }
+      return;
+    }
     try {
       emitManagedSendFailure(prepared.managed, error, prepared.turnId);
     } catch (reportError) {
@@ -84262,6 +84269,46 @@ export function createAgentChatService(args: {
     ));
   };
 
+  /**
+   * A Stop while the message waited for its sign-in: no process runs yet that
+   * could stop. The message shows, its turn ends, and the agent never gets it.
+   */
+  const endSendStoppedAtSignIn = (prepared: PreparedSendMessage): void => {
+    const { managed } = prepared;
+    const turnId = prepared.turnId ?? randomUUID();
+    // The Stop left its mark for the start that does not come: the next one is not stopped.
+    for (const marks of [cursorRuntimeSetupInterruptRequested, droidRuntimeSetupInterruptRequested, piRuntimeSetupInterruptRequested]) marks.delete(managed);
+    if (prepared.optimisticCursorTurnStart || prepared.optimisticDroidTurnStart) {
+      setSessionIdle(managed);
+      prepared.onDispatched?.();
+    } else {
+      emitPreparedUserMessage(managed, {
+        text: prepared.submittedText,
+        displayText: prepared.visibleText,
+        attachments: prepared.attachments,
+        contextAttachments: prepared.contextAttachments,
+        metadata: prepared.metadata,
+        turnId,
+        ...(prepared.steerId ? { steerId: prepared.steerId } : {}),
+        laneDirectiveKey: prepared.laneDirectiveKey,
+        onDispatched: prepared.onDispatched,
+      });
+    }
+    emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
+    emitChatEvent(managed, {
+      type: "done",
+      turnId,
+      status: "interrupted",
+      model: managed.session.model,
+      ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+    });
+    persistChatState(managed);
+    if (!prepared.onBackendDispatched) return;
+    const error = new AdeExpectedError("Stopped before the turn started. Send again to continue.", "user");
+    markCursorTurnReported(error);
+    throw error;
+  };
+
   const executePreparedSendMessageInner = async (prepared: PreparedSendMessage): Promise<void> => {
     const {
       sessionId,
@@ -84301,7 +84348,11 @@ export function createAgentChatService(args: {
         if (loginLines) emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message, ...(providerLogin ? { providerLogin } : {}) });
       },
     });
+    const stopsBefore = managed.requestedStops;
     const loginOutcome = loginGate ? await loginGate : null;
+    if (loginGate && managed.requestedStops !== stopsBefore && (loginLines || optimisticCursorTurnStart || optimisticDroidTurnStart)) {
+      return endSendStoppedAtSignIn(prepared);
+    }
     if (loginGate && !prepared.optimisticCodexTurnStart && !prepared.optimisticCursorTurnStart && !prepared.optimisticDroidTurnStart) {
       assertChildNoteReady(managed, metadata);
     }
