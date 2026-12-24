@@ -13411,9 +13411,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           },
         ],
         getLinearConnectionStatus: browserMockFlag("mockLinearOff")
-            ? { ...MOCK_LINEAR_CONNECTION, tokenStored: false, connected: false }
-            // `?mockLinearMember`: signed in as a workspace member, not an admin.
-            : { ...MOCK_LINEAR_CONNECTION, viewerIsAdmin: !browserMockFlag("mockLinearMember") },
+          ? { ...MOCK_LINEAR_CONNECTION, tokenStored: false, connected: false }
+          // `?mockLinearMember`: signed in as a workspace member, not an admin.
+          : { ...MOCK_LINEAR_CONNECTION, viewerIsAdmin: !browserMockFlag("mockLinearMember") },
         setLinearToken: {
           ...MOCK_LINEAR_CONNECTION,
           authMode: "manual",
