@@ -1509,6 +1509,7 @@ export class DesktopPairedMachineStore {
     const answered = kinds.filter((kind) => !isNetwork(kind));
     const allAnswered = (kind: RemoteRuntimeConnectionAttemptFailure) => answered.length > 0 && answered.every((each) => each === kind);
     if (allAnswered("protocol")) throw markExpected(failure, "environment");
+    if (allAnswered("clock_skew")) throw markExpected(failure, "user");
     if (allAnswered("authentication") && failures.every((attempt) =>
       isNetwork(classifyAccountMachineAdoptionFailure(attempt)) || accountMachineTargetIsSignedOut(attempt))) {
       throw markExpected(failure, "user");

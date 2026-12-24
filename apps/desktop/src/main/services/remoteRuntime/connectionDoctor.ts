@@ -274,6 +274,7 @@ const FAILURE_LABEL_ORDER: readonly RemoteRuntimeDoctorFailure[] = [
   "pairing",
   "authentication",
   "identity",
+  "clock_skew",
   "capability",
   "protocol",
   "host_offline",
@@ -323,6 +324,12 @@ export function diagnoseDoctorChecks(
         tone: "warning",
         title: `A different computer answered at ${machine}'s saved address.`,
         fix: "Test again. If it keeps happening, pair the machine again.",
+      };
+    case "clock_skew":
+      return {
+        tone: "warning",
+        title: `This computer and ${machine} disagree on the time.`,
+        fix: "Check the date and time on both computers, then try again.",
       };
     case "capability":
     case "protocol":

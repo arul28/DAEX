@@ -1710,8 +1710,9 @@ class PhysicalCapture {
         defaultKbps = computePhysicalDefaultBitrateKbps(encW, encH, encoderFps);
         opened = encoder->open(encW, encH, encoderFps, defaultKbps, &openErr);
       }
-      if (opened && initialBitrate > 0) {
-        encoder->setBitrateKbps(initialBitrate);
+      const bool capped = opened && initialBitrate > 0 && encoder->setBitrateKbps(initialBitrate);
+      if (opened && initialBitrate > 0 && !capped) {
+        std::fprintf(stderr, "physical.video initial bitrate cap refused\n");
       }
 
       {
@@ -1724,7 +1725,7 @@ class PhysicalCapture {
       }
 
       if (opened) {
-        captureLoop(encoder, encoderFps, monitor, rect, encW, encH, encoderFps, initialBitrate, initialRateVersion, canEmit,
+        captureLoop(encoder, encoderFps, monitor, rect, encW, encH, encoderFps, capped ? initialBitrate : 0, initialRateVersion, canEmit,
                     onLocked, onError);
         if (encoder) encoder->close();
       }
@@ -1856,20 +1857,25 @@ class PhysicalCapture {
           if (nextFps != encoderFps) {
             auto nextEncoder = std::make_unique<H264Encoder>();
             const int nextDefaultKbps = computePhysicalDefaultBitrateKbps(encW, encH, nextFps);
-            if (nextEncoder->open(encW, encH, nextFps, nextDefaultKbps, nullptr)) {
-              if (nextBitrate > 0) nextEncoder->setBitrateKbps(nextBitrate);
+            // Keep the old encoder unless the new one accepts both constraints.
+            if (nextEncoder->open(encW, encH, nextFps, nextDefaultKbps, nullptr) &&
+                (nextBitrate == 0 || nextEncoder->setBitrateKbps(nextBitrate))) {
               encoder = std::move(nextEncoder);
               encoderFps = nextFps;
               currentBitrate = nextBitrate;
               sentCodec.clear();
               wantKeyframe_ = true;
-            } else if (nextBitrate != currentBitrate) {
-              currentBitrate = nextBitrate;
-              encoder->setBitrateKbps(currentBitrate);
+            } else {
+              std::fprintf(stderr, "physical.video encoder rate change refused\n");
             }
-          } else if (nextBitrate != currentBitrate) {
-            currentBitrate = nextBitrate;
-            encoder->setBitrateKbps(currentBitrate);
+          }
+          if (nextBitrate != currentBitrate) {
+            if (encoder->setBitrateKbps(nextBitrate)) {
+              currentBitrate = nextBitrate;
+            } else {
+              // The next request for the same cap must still try to apply it.
+              std::fprintf(stderr, "physical.video bitrate cap refused\n");
+            }
           }
           // Keep the old encoder on renegotiation failure. Never pace a
           // 30 Hz fallback at the failed 60 Hz request.

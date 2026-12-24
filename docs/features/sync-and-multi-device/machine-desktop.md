@@ -53,6 +53,10 @@ WindowServer removes the temporary display if the helper exits. If fitting
 is unavailable, DAEX shares the original screen and shows a notice. View-only
 shares, individual windows and secondary monitors keep their original size.
 
+To share a different Mac display or a single app window, use **Choose a
+screen or window** in Machines. If only other displays are available, the
+button says **Choose another screen**.
+
 On Windows the phone defaults to **Share Screen**. **Choose another screen**
 appears only when multiple monitors are connected. The phone shows the selected
 monitor at its existing resolution and keeps that layout when you take
@@ -81,7 +85,10 @@ Mac’s account viewer remains a fallback when lane streaming is unavailable.
 When the computer owner allows system audio, sound starts with the first
 picture on a supported Mac or Windows display. Older grants and grants made
 through the CLI stay silent. To enable sound, open **Screen Sharing…** on
-the computer, select **Include system audio** and choose the access level. **Mute audio** stops it for this viewer, including on reconnect.
+the computer, select **Include system audio** and choose the access level.
+Reopen the viewer to refresh its audio controls after changing this setting.
+Turning sound off on the computer stops it immediately.
+**Mute audio** stops it for this viewer, including on reconnect.
 Choose **Play audio** to turn it back on. The computer shows when system audio
 is shared. Capture stops when the last listener mutes or disconnects. DAEX
 leaves the microphone off. Single-app windows, private desktops and older hosts

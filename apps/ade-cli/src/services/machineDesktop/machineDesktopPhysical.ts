@@ -865,7 +865,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       session.lease = null;
       session.localCursor = null;
       refreshCursor(session);
-      await queued(session, () => send(session, "physical.lease.clear"));
+      // The helper accepts a release during resize. Do not hold pressed
+      // buttons or let an in-flight fit outlive its controller.
+      await send(session, "physical.lease.clear");
       return leaseState(session);
     },
 
