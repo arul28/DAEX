@@ -265,6 +265,7 @@ import {
   SCHEDULED_WORK_CHECK_MAX_CHARS,
   scheduledWorkCheckWakeText,
 } from "./scheduledWorkCheck";
+import { createTimersStartedHere, timersMadeElsewhereNote } from "./timersStartedHere";
 import {
   createCtoThreadSettle,
   type CtoPendingSettledAction,
@@ -14916,6 +14917,11 @@ function doneFinishedWork(event: { status: string; waitedOnPerson?: true }): boo
 export function createAgentChatService(args: {
   projectRoot: string;
   /**
+   * The project's folder in DAEX's own home: which timers run on this computer
+   * is there. Null for chats of no project, whose database is in that home too.
+   */
+  projectHomeDir?: string | null;
+  /**
    * Machine ADE home where this machine's chat launch defaults live. Absent
    * (tests, embedders) keeps them in memory only, never in someone's real home.
    */
@@ -23817,6 +23823,11 @@ export function createAgentChatService(args: {
     maxComposedChars?: number,
   ): ConsumedTurnContextPrefix | null => {
     if (skip) return null;
+    const waitingTimers = scheduledWorkScheduler?.takeUntoldWaiting(managed.session.id)
+      .filter((schedule) => !isUpdateResumeScheduledWork(schedule)).length ?? 0;
+    if (waitingTimers > 0) {
+      managed.pendingRestartNote = mergePendingRestartNote(managed.pendingRestartNote, timersMadeElsewhereNote(waitingTimers));
+    }
     // A resumed kept thread is confirmed before its missed turns are relied on;
     // a thread the provider did not really reopen gets the whole chat here.
     confirmParkedThreadResume(managed);
@@ -36810,7 +36821,7 @@ export function createAgentChatService(args: {
           recurring,
           ...(providerSessionId ? { providerSessionId } : {}),
           providerScheduleId: id,
-        }));
+        }), { fromSnapshot: true });
       }
     }
     if (hasSessionCrons && scheduledWorkScheduler) {
@@ -36824,6 +36835,8 @@ export function createAgentChatService(args: {
           && schedule.durable === true
           && schedule.status !== "done"
           && schedule.status !== "cancelled"
+          // It waits for Resume here, so Claude on this computer does not have it.
+          && !schedule.madeElsewhere
           && providerSessionId != null
           && schedule.providerSessionId === providerSessionId
           && !providerCronIds.has(schedule.providerScheduleId ?? schedule.id)
@@ -70321,7 +70334,7 @@ export function createAgentChatService(args: {
           ...(item.kind === "cron" && item.cron ? { cron: item.cron } : {}),
           ...(item.kind !== "cron" && item.fireAt != null ? { runAt: new Date(item.fireAt).toISOString() } : {}),
           ...(item.expiresAt != null ? { expiresAt: new Date(item.expiresAt).toISOString() } : {}),
-          ...(item.pausedFlag ? { paused: true } : {}),
+          ...(item.pausedFlag || item.madeElsewhere ? { paused: true } : {}),
         };
       });
       if (carried.length) scheduledWork = carried;
@@ -92105,7 +92118,7 @@ export function createAgentChatService(args: {
       const next = scheduledWorkScheduler?.nextWakeAt(row.id, scheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
       nextWakeAt = next == null ? null : new Date(next).toISOString();
       scheduledWorkPaused =
-        scheduledWorkScheduler?.isSessionPaused(row.id) === true
+        scheduledWorkNeedsResume(row.id)
         || scheduledWorkPaused;
       scheduledWork = sessionSchedules
         .filter((schedule) => schedule.status !== "done" && schedule.status !== "cancelled")
@@ -94062,6 +94075,11 @@ export function createAgentChatService(args: {
     return true;
   };
 
+  /** The chat shows Paused with Resume: someone paused its timers, or some were made on another computer. */
+  const scheduledWorkNeedsResume = (sessionId: string): boolean =>
+    scheduledWorkScheduler?.isSessionPaused(sessionId) === true
+    || scheduledWorkScheduler?.waitingForResume(sessionId).some((schedule) => !isUpdateResumeScheduledWork(schedule)) === true;
+
   const toScheduledWorkItem = (schedule: ChatScheduledWorkRecord): AgentChatScheduledWorkItem => ({
     id: schedule.id,
     sessionId: schedule.sessionId,
@@ -94078,7 +94096,7 @@ export function createAgentChatService(args: {
     createdAt: new Date(schedule.createdAt).toISOString(),
     durable: schedule.durable === true,
     cancellable: true,
-    paused: schedule.pausedFlag === true,
+    paused: schedule.pausedFlag === true || schedule.madeElsewhere === true,
     ...(schedule.lateFlag ? { late: true } : {}),
     ...(schedule.outcomeSummary ? { outcomeSummary: schedule.outcomeSummary } : {}),
     ...(schedule.source ? { source: schedule.source } : {}),
@@ -94968,7 +94986,7 @@ export function createAgentChatService(args: {
     return {
       sessionId: normalizedSessionId,
       paused:
-        scheduledWorkScheduler?.isSessionPaused(normalizedSessionId) === true
+        scheduledWorkNeedsResume(normalizedSessionId)
         || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true,
       nextWakeAt: nextWakeAt == null ? null : new Date(nextWakeAt).toISOString(),
       items: (scheduledWorkScheduler?.list(normalizedSessionId) ?? [])
@@ -95233,7 +95251,7 @@ export function createAgentChatService(args: {
     if (paused) autoResume.noteSessionPaused(normalizedSessionId);
     await scheduledWorkScheduler.setSessionPaused(normalizedSessionId, paused);
     const nextWakeAt = scheduledWorkScheduler.nextWakeAt(normalizedSessionId, undefined, isUpdateResumeScheduledWork);
-    const effectivelyPaused = scheduledWorkScheduler.isSessionPaused(normalizedSessionId)
+    const effectivelyPaused = scheduledWorkNeedsResume(normalizedSessionId)
       || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true;
     return {
       sessionId: normalizedSessionId,
@@ -97707,7 +97725,7 @@ export function createAgentChatService(args: {
     paused,
   }: AgentChatSetScheduledWorkItemPausedArgs): Promise<AgentChatSetScheduledWorkItemPausedResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
-    const updated = await scheduledWorkScheduler!.setSchedulePaused(existing.id, paused === true) ?? existing;
+    const updated = await scheduledWorkScheduler!.setSchedulePaused(existing.id, paused === true, { resumeHere: true }) ?? existing;
     return { schedule: toScheduledWorkItem(updated) };
   };
 
@@ -108684,6 +108702,7 @@ export function createAgentChatService(args: {
       db?.setJson(scheduledWorkStateKey, state);
       fallbackScheduledWorkState = state;
     },
+    startedHere: args.projectHomeDir ? createTimersStartedHere(args.projectHomeDir, logger) : undefined,
     isGlobalPaused: () =>
       projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true,
     sessionState: (sessionId) => {
@@ -109037,7 +109056,11 @@ ${schedule.prompt}`
         ?? (status === "fired" && (row.status === "running" || row.status === "detached" || row.status === "completed")
           ? ensureManagedSession(schedule.sessionId)
           : null);
-      if (!managed) return;
+      if (!managed) {
+        // A chat that is not loaded gets no transcript row, but its list of timers changed.
+        emitTransientChatEnvelope(schedule.sessionId, { type: "session_meta_updated" });
+        return;
+      }
 
       const eventStatus: ScheduledWorkEvent["status"] = status === "done" ? "completed" : status;
       let origin: ScheduledWorkEvent["origin"];

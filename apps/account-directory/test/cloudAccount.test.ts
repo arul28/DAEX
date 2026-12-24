@@ -9585,8 +9585,8 @@ describe("ADE Cloud server moves", () => {
   const TARGET = "madenew12345";
   const ROOT = "/home/node/widgets";
   const SETTING = MACHINE_LAUNCH_MIN_VERSION_SETTING;
-  /** What the computers' shells print for the move's commands: `save` and `copy` are exit codes, empty while each runs. */
-  let shell: { save: string; copy: string; serve: string; receive: string };
+  /** What the computers' shells print for the move's commands: `save` and `copy` are exit codes, empty while each runs. The first read of the projects fails: that is not "no projects". */
+  let shell: { save: string; copy: string; serve: string; receive: string; listFails: number };
   let ran: Array<{ id: string; command: string }>;
 
   beforeEach(() => {
@@ -9597,7 +9597,7 @@ describe("ADE Cloud server moves", () => {
     seedComputer(harness, { name: "Widgets", machine_key: "mk_source", lane_id: "lane-1", lane_name: "Fix login" });
     provide(harness, INSTANCE, "running", { ade_machine_key: "mk_source", ade_lane_id: "lane-1", ade_lane_name: "Fix login", ade_former_machine_keys: "mk_older" });
     harness.insert("machines", { user_id: OWNER, machine_key: "mk_source", name: "Widgets", created_at: NOW });
-    shell = { save: "0", copy: "", serve: "started", receive: "started" };
+    shell = { save: "0", copy: "", serve: "started", receive: "started", listFails: 1 };
     ran = [];
     harness.net.hooks.exec = (id, command) => {
       ran.push({ id, command });
@@ -9607,7 +9607,7 @@ describe("ADE Cloud server moves", () => {
       if (command.includes("not_started")) return { exit_code: 0, stdout: shell.copy };
       if (command.includes('touch "$ADE_HOME/brain.paused"')) return { exit_code: 0, stdout: shell.serve };
       if (command.includes("/tmp/ade-move.started")) return { exit_code: 0, stdout: shell.receive };
-      if (command.includes("ade projects list")) return { exit_code: 0, stdout: JSON.stringify({ projects: [{ rootPath: ROOT }, { rootPath: "/tmp/elsewhere" }] }) };
+      if (command.includes("ade projects list")) return shell.listFails ? { exit_code: shell.listFails--, stdout: "" } : { exit_code: 0, stdout: JSON.stringify({ projects: [{ rootPath: ROOT }, { rootPath: "/tmp/elsewhere" }] }) };
       if (command.includes("tail -n 3 /tmp/ade-move.log")) return { exit_code: 0, stdout: "curl: (22) The requested URL returned error: 502" };
       return null;
     };

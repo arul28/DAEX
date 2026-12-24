@@ -12,9 +12,6 @@ export type AdePathEntryDefinition = {
 export type AdeLayoutPaths = {
   projectRoot: string;
   adeDir: string;
-  sharedConfigPath: string;
-  localConfigPath: string;
-  secretConfigPath: string;
   ctoDir: string;
   agentsDir: string;
   templatesDir: string;
@@ -60,8 +57,7 @@ export const ADE_LAYOUT_DEFINITIONS: AdePathEntryDefinition[] = [
   { relativePath: "context", kind: "ignored", pathType: "directory" },
   { relativePath: "history", kind: "ignored", pathType: "directory" },
   { relativePath: "reflections", kind: "ignored", pathType: "directory" },
-  { relativePath: "local.yaml", kind: "ignored", pathType: "file" },
-  { relativePath: "local.secret.yaml", kind: "ignored", pathType: "file" },
+  { relativePath: "project-keys", kind: "ignored", pathType: "directory", notes: ["Names this project's folder in DAEX's home, where its settings live."] },
   { relativePath: "ade.db", kind: "ignored", pathType: "file" },
   { relativePath: "ade.sock", kind: "ignored", pathType: "file" },
   { relativePath: "artifacts", kind: "ignored", pathType: "directory" },
@@ -89,9 +85,6 @@ export function resolveAdeLayout(projectRoot: string): AdeLayoutPaths {
   const result: AdeLayoutPaths = {
     projectRoot,
     adeDir,
-    sharedConfigPath: path.join(adeDir, "ade.yaml"),
-    localConfigPath: path.join(adeDir, "local.yaml"),
-    secretConfigPath: path.join(adeDir, "local.secret.yaml"),
     ctoDir: path.join(adeDir, "cto"),
     agentsDir: path.join(adeDir, "agents"),
     templatesDir: path.join(adeDir, "templates"),

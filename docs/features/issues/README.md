@@ -158,7 +158,7 @@ through the account vault (scope `repo:<host>/<owner>/<repo>`, kind
 `integration`, key `jira`), DAEX Cloud included; a project with no remote keeps
 it on that computer. The token is never logged or returned. The site must be
 `https://` (plain `http://` only for loopback). The project binding is
-`issueTrackers.jira.projectKeys` in `.ade/local.yaml`. `window.ade.jira` is
+`issueTrackers.jira.projectKeys` in `local.yaml`. `window.ade.jira` is
 runtime-only; connecting and disconnecting are CTO-only.
 
 The viewer edits title and Markdown description, transitions status through

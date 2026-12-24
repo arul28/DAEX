@@ -50,7 +50,7 @@ files are listed in the provider docs; renderer chat files in
 | `shared/chatSessionRuntimeProjection.ts`, `shared/titleDelimiters.ts` | The Work-row fields a chat's live state decides; the one cleanup for every chat and CLI title. |
 | `main/services/chat/agentCliWakes.ts`, `agentCliTyping.ts`, `main/services/pty/cliStatusInspector.ts` | Wakes and typed text for tracked agent CLIs; idle-terminal check. |
 | `main/services/chat/spawnMissionOwnership.ts`, `parentWakeBatcher.ts`, `childReportText.ts`, `childAncestry.ts`, `spawnFailureDiagnostics.ts`, `shared/sessionSpawnNesting.ts`, `renderer/components/chat/SpawnWakeDivider.tsx` | Spawns: who a child works for, parent wakes, child reports, failed-turn quota/auth diagnostics, grouped wake dividers, orphaned children, Work filing. |
-| `main/services/chat/chatScheduledWorkScheduler.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
+| `main/services/chat/chatScheduledWorkScheduler.ts`, `timersStartedHere.ts`, `claudeCliScheduledWork.ts`, `shared/chatScheduledWork.ts` | Durable scheduled work for chats and tracked Claude CLIs. |
 | `main/services/chat/chatAutoResumeCoordinator.ts`, `shared/chatAutoResume.ts` | Auto-resume after a usage limit. |
 | `main/services/chat/chatFallbackChainEngine.ts`, `shared/chatFallbackChain.ts`, `renderer/components/chat/fallbackChain/` | [Fallback chain per chat](#fallback-chain-per-chat): moves, returns, get/set; the chain's rules; the editor and the composer mark. |
 | `main/services/chat/chatWaitRegistry.ts`, `chatWebhookRegistry.ts` | Event-driven waits; chat webhooks. |
@@ -740,6 +740,23 @@ only the winner delivers, the others adopt its outcome. A brain yields chats it
 does not run to the owner or the machine brain. A refused wake (signed out,
 blocked) completes as `Not delivered: <reason>`; disk pressure and ownership
 refusals release the claim.
+
+### A project copied to another computer
+
+A copied project folder brings its timers along. A timer runs on a computer only
+when it was set or resumed there: `timersStartedHere.ts` keeps one empty note
+for each in `<DAEX home>/project-data/<key>/timers/`. Without a note, the row
+shows Paused ("Made on another computer") and waits for Resume, for the chat or
+for that row. A message from the person does not start it, and an agent's Run now
+is refused. The agent is told once, ahead of its next turn.
+
+- The wait is in memory only (`waitingIds`). The stored row does not change, so
+  the first computer goes on as before.
+- A project that this computer had before there were notes gets a note for every
+  timer at the first start. `agent_chat.timers_loaded` logs how many wait.
+- A chat that moves makes its timers again on the other side, so they run there.
+  One that waits moves as paused.
+- A timer that an older DAEX sets after the update also waits at the next start.
 
 ### Unattended cap
 
@@ -1432,7 +1449,7 @@ panes flush. A flush never overwrites a newer stored snapshot.
   import command. On Windows only Firefox and Helium import (Chrome App-Bound
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
-  `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
+  `local.yaml`); Mod+Click always external, Shift+Click always in DAEX
   (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
   sends a plain click on a pull request to the PR view and on an issue to the
   issue viewer; use it for every web link in a transcript. A terminal's links

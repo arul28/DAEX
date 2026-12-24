@@ -85,7 +85,7 @@ describe("projectConfigService - providers permissions", () => {
 
     const service = createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger: makeLogger(),
@@ -127,7 +127,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
   function makeService(root: string, adeDir: string, logger = quietLogger()) {
     return createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger,
@@ -230,7 +230,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     expect((line?.[1] as { skippedCount: number }).skippedCount).toBeGreaterThanOrEqual(5);
   });
 
-  it("deletes an ade.yaml the repository does not track after carrying it over", () => {
+  it("deletes the committed ade.yaml after carrying it over", () => {
     const { root, adeDir } = makeProjectFixture("config-carryover-delete-");
     writeLegacySharedConfig(adeDir);
 
@@ -329,7 +329,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 describe("projectConfigService - spend cap", () => {
   it("keeps this computer's spend cap in local.yaml through a save and a fresh read", () => {
     const { root, adeDir } = makeProjectFixture("ade-project-config-spend-cap-");
-    const open = () => createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const open = () => createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const service = open();
     const snapshot = service.get();
     const usage = {
@@ -356,7 +356,7 @@ describe("projectConfigService - reads", () => {
       automations: [],
       ai: { chat: { sendOnEnter: false }, compaction: { codex: { atTokens: 300_000 } } },
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
 
     service.updateAiConfig({ compaction: { claude: { atTokens: 400_000 } } } as any);
 
@@ -372,7 +372,7 @@ describe("projectConfigService - reads", () => {
     const { root, adeDir } = makeProjectFixture("config-save-base-hash-");
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ui: { linearBatchLaunchDefaultPrompt: "first" } }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const stale = service.get();
 
     // An editor or an agent rewrites the file after Settings read it.
@@ -449,7 +449,7 @@ describe("projectConfigService - settings that follow the account", () => {
     const { root, adeDir } = makeProjectFixture(`ade-account-settings-${name}-`);
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ...(typeof local === "function" ? local(root) : local) }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: name, db: makeDb(), logger });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: name, db: makeDb(), logger });
     const origin: { url: string | null } = { url: ORIGIN };
     const device: { id: string | null } = { id: name };
     const account: { id: string | null; store: ReturnType<typeof makeAccountStore> } = { id: "user_1", store };
@@ -539,11 +539,16 @@ describe("projectConfigService - settings that follow the account", () => {
     expect(b.service.get().accountNotices).toEqual([expect.objectContaining({ key: "prs.pollIntervalSeconds" })]);
     store.refuse = false;
 
+    // Changed once more while signed out: the notice holds that value.
+    b.account.id = null;
+    b.edit((local) => { local.github.prPollingIntervalSeconds = 75; });
+    b.account.id = "user_1";
+    b.service.moveSettingsToAccount();
     const answered = b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
     expect(answered.accountNotices ?? []).toEqual([]);
-    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(75);
     // The other computer reads the applied value from the account.
-    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(90);
+    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(75);
 
     // Signed in as another account, the values the file got from the first
     // account are not this computer's own: nothing is copied to the new one.
@@ -555,6 +560,45 @@ describe("projectConfigService - settings that follow the account", () => {
     b.account.store = other;
     b.service.moveSettingsToAccount();
     expect([...other.rows.entries()]).toEqual([[`${SCOPE}|prs.pollIntervalSeconds`, 45]]);
+  });
+
+  it("lane rules reach every computer in their order, and a rule taken off one is off all", () => {
+    const store = makeAccountStore();
+    const rule = (id: string) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides: { env: { MODE: id } } });
+    const a = makeComputer("rules-a", store, { laneOverlayPolicies: [rule("b"), rule("a")] });
+    const b = makeComputer("rules-b", store, {});
+    const ids = (computer: typeof a) => computer.service.get().effective.laneOverlayPolicies.map((policy) => policy.id);
+    a.service.moveSettingsToAccount();
+    b.service.moveSettingsToAccount();
+    expect(ids(b)).toEqual(["b", "a"]);
+    b.edit((local) => { local.laneOverlayPolicies = []; });
+    a.service.moveSettingsToAccount();
+    expect(ids(a)).toEqual([]);
+  });
+
+  it("an edit of a lane rule is kept when it names a suite or a folder that only one computer has, and never replaces the rules of another", () => {
+    const store = makeAccountStore();
+    const rule = (id: string, overrides: Record<string, unknown> = {}) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides });
+    // The suite holds a key, so it stays on its own computer.
+    const a = makeComputer("needs-a", store, {
+      laneOverlayPolicies: [rule("a")],
+      testSuites: [{ id: "unit", name: "Unit", command: ["npm", "test"], cwd: ".", env: { API_TOKEN: "not-a-real-token" } }],
+    });
+    const b = makeComputer("needs-b", store, {});
+    const rules = (computer: typeof a) => computer.service.getEffective().laneOverlayPolicies;
+    a.service.moveSettingsToAccount();
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides = { testSuiteIds: ["unit"] }; });
+    expect(rules(a)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+    b.service.moveSettingsToAccount();
+    expect(rules(b)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+
+    fs.mkdirSync(path.join(a.root, "only-here"));
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides.cwd = "only-here"; });
+    expect(rules(b)[0]!.overrides.cwd).toBe("only-here");
+    const c = makeComputer("needs-c", store, { laneOverlayPolicies: [rule("c")] });
+    expect(c.service.moveSettingsToAccount().conflicts).toEqual(["lanes.overlayPolicies"]);
+    expect(rules(c).map((policy) => policy.id)).toEqual(["a"]);
+    expect(rules(a).map((policy) => policy.id)).toEqual(["a"]);
   });
 
   it("never loses this computer's values: before the first move, to a stale mirror, or its own writable folders", () => {
@@ -681,6 +725,9 @@ describe("projectConfigService - settings that follow the account", () => {
       local: { ...stale.local, browser: { linkOpenMode: "external" } },
       baseLocalHash: stale.trust.localHash,
     })).toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
+    // Nor one from the empty config that DAEX Web shows when it could not read this one.
+    expect(() => b.service.save({ shared: stale.shared, local: { version: 1 }, baseLocalHash: "" }))
+      .toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
     expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(120);
 
     // Read again and re-applied, the save keeps the other computer's value.
@@ -856,7 +903,7 @@ describe("projectConfigService - structured setup steps", () => {
         { id: "flat", name: "Flat", setupScript: { unixCommands: ["npm ci"], linuxCommands: [] } },
       ],
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
 
     const read = () => service.get().effective.laneTemplates ?? [];
     const expected = [

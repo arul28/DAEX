@@ -26754,6 +26754,7 @@ function AgentChatPaneContent({
             scheduledWorkPaused: result.paused,
             nextWakeAt: result.nextWakeAt,
           });
+          scheduleSessionsRefresh(); // The rows of a chat that is not loaded send no event of their own.
         }).catch((pauseError) => {
           setError(plainErrorText(pauseError, `${BRAND.NAME} couldn't pause the scheduled work.`));
         });

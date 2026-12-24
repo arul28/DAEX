@@ -9,7 +9,8 @@ import { nonAsarFs } from "../../../../../desktop/src/main/services/shared/nonAs
 import { openFreshKvDb } from "../../../../../desktop/src/test/freshKvDb";
 import { loadNodeSqlite } from "../../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { ProjectRegistry } from "../projectRegistry";
-import { followRenamedProject, repairRenamedProject } from "../renamedFolder";
+import { findProjectHome } from "../projectHome";
+import { addProjectFolder, followRenamedProject, repairRenamedProject } from "../renamedFolder";
 import { carryCodexTrust } from "./moveAgentHistory";
 import { rewritePathsInDatabase } from "./moveDatabase";
 import { relativeToRoot } from "./moveGitLinks";
@@ -233,6 +234,20 @@ describe("a project folder renamed by hand", () => {
     await repairRenamedProject({ db: { all: (sql, params) => db.all(sql, params), run: (sql, params) => db.runChanged(sql, params) }, projectRoot: second });
     db.close();
     expect(fs.readFileSync(codexConfig, "utf8")).not.toContain(second);
+  });
+
+  it("keeps the settings of a project that was renamed before the update and is added by its new name", async () => {
+    const [before, after] = [path.join(tmp, "Proj"), path.join(tmp, "Renamed")];
+    await makeProject(before);
+    // As an older DAEX left it: in the list, with its settings still in the project folder.
+    for (const name of fs.readdirSync(path.join(tmp, "ade-home", "project-data"))) {
+      if (!name.endsWith(".json")) fs.rmSync(path.join(tmp, "ade-home", "project-data", name), { recursive: true });
+    }
+    fs.renameSync(before, after);
+    await addProjectFolder(new ProjectRegistry(), after, { catalogVisibility: "recent", registrationSource: "cli-explicit" });
+    expect(new ProjectRegistry().list().map((record) => record.rootPath)).toEqual([after]);
+    // No empty one: the first open brings them over.
+    expect(findProjectHome(after)).toBeNull();
   });
 
   it("is not a rename while the old folder is still there", async () => {

@@ -134,6 +134,7 @@ function createDeps(overrides: Record<string, any> = {}) {
   return {
     projectRoot,
     adeDir,
+    settingsDir: adeDir,
     paths: {
       adeDir,
       logsDir: path.join(adeDir, "logs"),
