@@ -23,10 +23,7 @@
  *      row of an `it.each` table counts as one test.
  *   8. `no-kitchen-sink-test`: tests must not exceed 1,500 lines, and a suite
  *      that already does must not grow by a single line. The recorded number is
- *      the file's exact line count. A branch answers only for its own growth:
- *      when main already holds more lines than the baseline, main's count is
- *      the limit, so two merged branches that grew one suite do not fail the
- *      next one.
+ *      the file's exact line count.
  *   9. `no-ios-ui-or-sleep-test`: Swift tests must not add
  *      `UIHostingController`, `Task.sleep`, `Thread.sleep`, or `XCTSkipUnless`
  *      dormant suites.
@@ -38,7 +35,9 @@
  *
  * Existing counts are recorded in `scripts/test-hygiene-baseline.json` and may
  * only stay flat or decrease. Run `--update` to rewrite the baseline; it prints
- * every count it raised.
+ * every count it raised. A branch answers only for its own growth: when main
+ * already has a higher count than the baseline, main's count is the limit, so two
+ * merged branches that grew one file do not fail the next one.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -53,7 +52,6 @@ const TS_TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const COMPONENT_TEST_FILE_RE = /\.(?:test|spec)\.[jt]sx$/;
 // Every Swift file in a test target: `apps/ios/ADETests/…`, `native/*/Tests/…`.
 const SWIFT_TEST_FILE_RE = /(?:^|\/)\w*Tests\/.*\.swift$/;
-const KITCHEN_SINK_RULE = "no-kitchen-sink-test";
 const KITCHEN_SINK_LINE_LIMIT = 1500;
 const SPLINTER_TEST_LIMIT = 2;
 
@@ -74,8 +72,9 @@ const WALL_CLOCK_SLEEP_AT_RE =
 
 // A wait that also names `reject`. One that only rejects is a time limit, not a sleep.
 const TWO_PARAMETER_SLEEP_AT_RE =
-  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*\(\s*(\w+)\s*,[^)\n]*\)\s*=>\s*\{?\s*(?:return\s+)?(?:(?:globalThis|window)\.)?setTimeout\s*\(\s*\1\b/;
-const SLEEP_IMPORT_RE = /\bimport\s*\{[^}]*\bsetTimeout\b(?:\s+as\s+(\w+))?[^}]*\}\s*from\s*["'](?:node:)?timers\/promises["']/;
+  /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*\(\s*(\w+)\s*,[^)\n]*\)\s*=>\s*\{?\s*(?:return\s+)?(?:(?:globalThis|window)\.)?setTimeout\s*\(\s*(?:\(\)\s*=>\s*\{?\s*)?\1\b/;
+const SLEEP_IMPORT_RE =
+  /^[ \t]*import\s*(?:(?:\*\s*as\s+)?(\w+)|\{[^}]*\bsetTimeout\b(?:\s+as\s+(\w+))?[^}]*\})\s*from\s*["'](?:node:)?timers\/promises["']/m;
 
 const BEFORE_HOOK_BRACE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
 const AFTER_HOOK_BRACE_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
@@ -191,7 +190,8 @@ function countWallClockSleeps(source) {
   let count = 0;
 
   const sleepImport = SLEEP_IMPORT_RE.exec(source);
-  const sleepCallRe = sleepImport && new RegExp(`(?<![\\w$.])${sleepImport[1] ?? "setTimeout"}\\s*\\(`, "y");
+  const sleepName = sleepImport?.[1] ? `${sleepImport[1]}\\.setTimeout` : (sleepImport?.[2] ?? "setTimeout");
+  const sleepCallRe = sleepImport && new RegExp(`(?<![\\w$.])${sleepName}\\s*\\(`, "y");
 
   const isInHook = (kind) => blockStack.some((b) => b.kind === kind);
 
@@ -290,24 +290,30 @@ function matchAt(regex, source, index) {
 function findOutsideGroups(source, i, stops) {
   while (i < source.length) {
     const afterLiteral = skipLiteral(source, i);
-    if (afterLiteral !== i) i = afterLiteral;
-    else if (source.startsWith("=>", i)) i += 2;
+    if (source.startsWith("=>", i)) i += 2;
     else if (stops.includes(source[i])) break;
+    else if (afterLiteral !== i) i = afterLiteral;
     else if ("([{".includes(source[i])) i = readGroup(source, i).end;
     else i += 1;
   }
   return i;
 }
 
-/** The "(" of a call whose name ends at `i`, past any `<type arguments>`. */
-function findCallParen(source, i) {
+/** The "(" or "`" of a call whose name ends at `i`, past any `<type arguments>`. */
+function findCallOpen(source, i) {
   let angles = 0;
-  let at = findOutsideGroups(source, i, "<(");
+  let at = findOutsideGroups(source, i, "<(`");
   while (source[at] === "<" || (angles > 0 && source[at] === ">")) {
     angles += source[at] === "<" ? 1 : -1;
-    at = findOutsideGroups(source, at + 1, angles > 0 ? "<>" : "<(");
+    at = findOutsideGroups(source, at + 1, angles > 0 ? "<>" : "<(`");
   }
   return at;
+}
+
+/** Items of the array literal at `open`; Infinity when a method makes another array of it. */
+function countArrayItems(source, open) {
+  const { end, items } = readGroup(source, open);
+  return matchAt(/\s*\./y, source, end) ? Infinity : items;
 }
 
 /**
@@ -316,13 +322,13 @@ function findCallParen(source, i) {
  */
 function countTableRows(source, open) {
   const literal = matchAt(/\((?:\s|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)*(?=\[)/y, source, open);
-  if (literal) return readGroup(source, open + literal[0].length).items;
+  if (literal) return countArrayItems(source, open + literal[0].length);
   const name = matchAt(/\(\s*([A-Za-z_$][\w$]*)\s*\)/y, source, open)?.[1];
   const declared = name && new RegExp(`\\bconst\\s+${name.replaceAll("$", "\\$")}(?![\\w$])`).exec(source);
   if (!declared) return Infinity;
   const equals = findOutsideGroups(source, declared.index + declared[0].length, "=;");
   const value = matchAt(/=\s*(?=\[)/y, source, equals);
-  return value ? readGroup(source, equals + value[0].length).items : Infinity;
+  return value ? countArrayItems(source, equals + value[0].length) : Infinity;
 }
 
 /**
@@ -347,6 +353,7 @@ function countTestCases(source, limit) {
     for (let modifier = matchAt(TEST_MODIFIER_RE, source, i); modifier; modifier = matchAt(TEST_MODIFIER_RE, source, i)) {
       i += modifier[0].length;
       if (!modifier[1]) continue;
+      i = findCallOpen(source, i);
       if (source[i] === "`") {
         // A tagged table: one line of headings, then one line for each row.
         const end = skipLiteral(source, i);
@@ -354,7 +361,6 @@ function countTestCases(source, limit) {
         i = end;
         continue;
       }
-      i = findCallParen(source, i);
       if (modifier[1] === "each" || modifier[1] === "for") rows = countTableRows(source, i);
       i = readGroup(source, i).end;
     }
@@ -383,7 +389,7 @@ export function analyzeSwiftTestSource(source) {
   }
   const lines = countLines(source);
   if (lines > KITCHEN_SINK_LINE_LIMIT) {
-    counts[KITCHEN_SINK_RULE] = lines;
+    counts["no-kitchen-sink-test"] = lines;
   }
   const testCases = source.match(SWIFT_TEST_CASE_RE)?.length ?? 0;
   if (testCases > 0 && testCases <= SPLINTER_TEST_LIMIT) {
@@ -428,7 +434,7 @@ export function analyzeTestSource(source, filePath = "") {
 
   const lines = countLines(source);
   if (lines > KITCHEN_SINK_LINE_LIMIT) {
-    counts[KITCHEN_SINK_RULE] = lines;
+    counts["no-kitchen-sink-test"] = lines;
   }
 
   if (filePath) {
@@ -470,24 +476,23 @@ export function scanTestHygiene(root = DEFAULT_ROOT) {
   return counts;
 }
 
-/** Line count of `file` at the commit this branch left main; 0 when git cannot say. */
-function readLinesOnMain(root) {
+/** Rule counts of a file at the commit this branch left main; none when git cannot say. */
+function readCountsOnMain(root) {
   let base;
   return (file) => {
     base ??= resolveBaseRef(root) ?? "";
-    if (!base) return 0;
+    if (!base) return {};
     try {
-      return countLines(
-        execFileSync("git", ["show", `${base}:${file}`], {
-          cwd: root,
-          encoding: "utf8",
-          maxBuffer: 64 * 1024 * 1024,
-          stdio: ["ignore", "pipe", "ignore"],
-          windowsHide: true,
-        }),
-      );
+      const source = execFileSync("git", ["show", `${base}:${file}`], {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      return analyzeTestSource(source, file);
     } catch {
-      return 0;
+      return {};
     }
   };
 }
@@ -495,15 +500,15 @@ function readLinesOnMain(root) {
 /**
  * `grown` lists every file/rule above its baseline, including files the baseline
  * never saw; `dropped` is how many recorded file/rule counts are now lower.
- * `linesOnMain(file)` raises the limit of a suite that main already grew.
+ * `countsOnMain(file)` raises the limit of a file that main already grew.
  */
-export function compareHygieneCounts(baseline, current, linesOnMain = () => 0) {
+export function compareHygieneCounts(baseline, current, countsOnMain = () => ({})) {
   const grown = [];
   let dropped = 0;
   for (const [file, rules] of Object.entries(current)) {
     for (const [rule, after] of Object.entries(rules)) {
       let before = baseline[file]?.[rule] ?? 0;
-      if (after > before && rule === KITCHEN_SINK_RULE) before = Math.max(before, linesOnMain(file));
+      if (after > before) before = Math.max(before, countsOnMain(file)[rule] ?? 0);
       if (after > before) grown.push({ file, rule, before, after });
     }
   }
@@ -522,7 +527,7 @@ if (isDirectRun) {
   const update = process.argv.includes("--update");
   const current = scanTestHygiene(DEFAULT_ROOT);
   const baseline = JSON.parse(fs.readFileSync(DEFAULT_BASELINE, "utf8")).files ?? {};
-  const { grown, dropped } = compareHygieneCounts(baseline, current, update ? undefined : readLinesOnMain(DEFAULT_ROOT));
+  const { grown, dropped } = compareHygieneCounts(baseline, current, update ? undefined : readCountsOnMain(DEFAULT_ROOT));
   if (update) {
     fs.writeFileSync(DEFAULT_BASELINE, `${JSON.stringify({ version: 1, files: current }, null, 2)}\n`, "utf8");
     console.log(

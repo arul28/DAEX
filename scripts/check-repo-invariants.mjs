@@ -40,7 +40,7 @@
  *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  *  13. A Worker that bundles `apps/worker-common` lists it in its
  *      `deploy-web.yml` filter, so a change to the shared code deploys it.
- *  14. Every D1 migration has a four-digit number of its own.
+ *  14. A new D1 migration has a four-digit number that no other one has.
  *  15. A top-level function whose name starts with `_` is named somewhere
  *      besides its declaration. ESLint's unused check skips `_` names, so a
  *      leftover test hook stays unseen.
@@ -1478,33 +1478,38 @@ export function checkSettingsMap(root = DEFAULT_ROOT) {
   return errors;
 }
 
-/** Numbers two applied migrations already share. Never add to this list: a rename would run one again. */
-const SHARED_D1_MIGRATION_NUMBERS = {
-  "apps/account-directory/migrations": new Set(["0070", "0071", "0072", "0074", "0090", "0094", "0108", "0116", "0151"]),
-};
+/** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
+function listMigrationsOnMain(root, baseRef) {
+  const mergeBase = resolveBaseRef(root, baseRef);
+  if (!mergeBase) return null;
+  const files = execFileSync("git", ["ls-tree", "-rz", "--name-only", mergeBase, "--", "apps"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  }).split("\0");
+  return new Set(files.filter((file) => /^apps\/[^/]+\/migrations\/[^/]+\.sql$/.test(file)));
+}
 
 /**
  * Wrangler applies D1 migrations in file name order. Two branches that both take
- * the next number then run in an order neither was tested in.
+ * the next number then run in an order neither was tested in. A migration on
+ * main may be applied already, and a rename would run it again, so only a new
+ * file is ever wrong.
  */
-export function checkD1MigrationNumbers(root = DEFAULT_ROOT) {
+export function checkD1MigrationNumbers(root, onMain) {
   const errors = [];
   const appsDir = path.join(root, "apps");
-  for (const app of fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
+  for (const app of onMain && fs.existsSync(appsDir) ? fs.readdirSync(appsDir).sort() : []) {
     const rel = `apps/${app}/migrations`;
     const dir = path.join(root, rel);
     if (!fs.existsSync(dir)) continue;
-    const byNumber = new Map();
-    for (const file of fs.readdirSync(dir).sort()) {
-      if (!file.endsWith(".sql")) continue;
-      const number = /^(\d{4})_/.exec(file)?.[1];
-      if (number) byNumber.set(number, [...(byNumber.get(number) ?? []), file]);
-      else errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
-    }
-    for (const [number, files] of byNumber) {
-      if (files.length > (SHARED_D1_MIGRATION_NUMBERS[rel]?.has(number) ? 2 : 1)) {
-        errors.push(`${rel}: ${files.join(", ")} share the number ${number}. Give the new migration the next free number.`);
-      }
+    const files = fs.readdirSync(dir).filter((file) => file.endsWith(".sql")).sort();
+    for (const file of files.filter((name) => !onMain.has(`${rel}/${name}`))) {
+      const number = /^\d{4}_/.exec(file)?.[0];
+      const twin = number && files.find((other) => other !== file && other.startsWith(number));
+      if (!number) errors.push(`${rel}/${file}: start the name with a four-digit number and "_", like 0154_add_table.sql.`);
+      else if (twin) errors.push(`${rel}/${file}: ${twin} has the same number. Give the new migration the next free one.`);
     }
   }
   return errors;
@@ -1544,7 +1549,7 @@ function gitGrep(root, args) {
  */
 export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const declared = new Map();
-  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?(\\(.*\\).*=>|function))", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
+  for (const line of gitGrep(root, ["-nE", "^(export )?((async )?function[*]? *_|const _[A-Za-z0-9_$]* = (async )?[(][^()]*[)](: [^=]*)? => [{]$)", "--", "apps/*/src/*.ts", "apps/*/src/*.tsx", "packages/*/src/*.ts", "packages/*/src/*.tsx"])) {
     const [, file, lineNumber, name] = /^(.+?):(\d+):.*?(?:function\*?|const) *(_[\w$]*)/.exec(line);
     if (!UNCALLED_UNDERSCORE_FUNCTIONS.has(name)) declared.set(name, [...(declared.get(name) ?? []), `${file}:${lineNumber}`]);
   }
@@ -1553,7 +1558,7 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   const names = [...declared.keys()].flatMap((name) => ["-e", name]);
   const code = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "html"].map((ext) => `*.${ext}`);
   for (const line of gitGrep(root, ["-hwF", ...names, "--", ...code, ":(exclude)apps/web/public"])) {
-    if (/^\s*(?:\/\/|\/?\*|import\s)/.test(line)) continue;
+    if (/^\s*(?:\/\/|\/?\*|import\s[^;]*;?\s*$)/.test(line)) continue;
     for (const name of line.match(/[\w$]+/g)) mentions.set(name, (mentions.get(name) ?? 0) + 1);
   }
   return [...declared]
@@ -1591,7 +1596,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDaexSecretTokenRedaction(root),
     ...checkWorkerCommonDeploys(root),
     ...checkSettingsMap(root),
-    ...checkD1MigrationNumbers(root),
+    ...checkD1MigrationNumbers(root, listMigrationsOnMain(root, options.baseRef ?? null)),
     ...checkUnderscoreFunctionsHaveCallers(root),
   ];
 }

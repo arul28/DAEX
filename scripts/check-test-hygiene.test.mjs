@@ -148,7 +148,7 @@ describe("check-test-hygiene", () => {
           await new Promise(function (resolve) {
             globalThis.setTimeout(resolve, 50);
           });
-          await new Promise((resolve, reject) => setTimeout(resolve, 50));
+          await new Promise((resolve, reject) => setTimeout(() => resolve(), 50));
           await Promise.race([work, new Promise((_, reject) => setTimeout(() => reject(new Error("late")), 50))]);
           expect(1).toBe(1);
         });
@@ -187,8 +187,8 @@ describe("check-test-hygiene", () => {
 
     // Two merged branches each grew this suite by one line and recorded 1601.
     const suite = (lines) => ({ "big.test.ts": { "no-kitchen-sink-test": lines } });
-    assert.deepEqual(compareHygieneCounts(suite(1601), suite(1602), () => 1602).grown, []);
-    assert.equal(compareHygieneCounts(suite(1601), suite(1603), () => 1602).grown[0].before, 1602);
+    assert.deepEqual(compareHygieneCounts(suite(1601), suite(1602), () => suite(1602)["big.test.ts"]).grown, []);
+    assert.equal(compareHygieneCounts(suite(1601), suite(1603), () => suite(1602)["big.test.ts"]).grown[0].before, 1602);
   });
 
   it("counts each table row as a test, and only real test calls", () => {
@@ -202,6 +202,8 @@ describe("check-test-hygiene", () => {
       ["a tagged table", "it.each`\n a | b\n ${1} | ${2}\n ${3} | ${4}\n ${5} | ${6}\n`('case $a', () => {});", false],
       ["one test in a three-row suite table", `describe.each([\n${rows(3)}\n])("suite %s", () => { it("one", () => {}); });`, false],
       ["a table after a comment", `it.each(// both\n[\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a typed tagged table", "it.each<{ a: number }> `\n a\n ${1}\n ${2}\n ${3}\n`('case $a', () => {});", false],
+      ["a table made by a method", `const CASES = [1, 2].flatMap((n) => [n, -n]);\nit.each(CASES)("case %s", () => {});`, false],
       ["a table that spreads another", `it.each([...importedCases])("case %s", () => {});`, false],
       ["a table built elsewhere", `it.each(importedCases)("case %s", () => {});`, false],
       ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
