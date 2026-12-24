@@ -3398,8 +3398,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell start --lane <lane> -- npm test    Start a tracked shell session
     $ daex shell start -- npm test                  Without --lane: your own lane, else the project's main checkout
     $ daex shell start --lane <lane> -c "npm test"  Start with a command string
-                                                    Use it for a PowerShell cmdlet or shell syntax too: after
-                                                    -- every word is a plain argument.
+                                                    Shell syntax ($name, |, >) needs this: after --, every
+                                                    word is a plain argument.
     $ daex shell start --lane <lane> --script-file <path>  Run the script in a file, as -c would
     $ cat build.ps1 | daex shell start --lane <lane> --stdin  Run a piped script
                                                     On Windows use these for a command with double quotes or

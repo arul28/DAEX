@@ -158,6 +158,12 @@ function needsPowerShellCallOperator(command: string): boolean {
 }
 
 /**
+ * `-Force`, `--save-dev`: a program gets it the same with or without quotes,
+ * but a cmdlet reads a quoted `"-Force"` as a value and never sets the switch.
+ */
+const POWERSHELL_PARAMETER_NAME = /^--?[A-Za-z][A-Za-z0-9-]*$/u;
+
+/**
  * Where Windows PowerShell 5.1 cannot carry an argument, the line hands it the
  * whole native command line, already CRT-quoted, through an environment
  * variable after the stop-parsing token: 5.1 passes `--%` text through
@@ -179,7 +185,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => POWERSHELL_PARAMETER_NAME.test(arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**
@@ -197,6 +203,16 @@ function commandArrayToCmdLine(command: readonly string[]): string {
     // Unquoted, `a&b` runs `b`: cmd's operators are literal only inside quotes.
     return quoteWindowsArg(flat, /[&|<>^()]/u.test(flat));
   }).join(" ");
+}
+
+/**
+ * A line typed at Git Bash is an interactive one, where `!` recalls history
+ * inside double quotes, and after a `\'` inside `$'…'`.
+ */
+function quoteGitBashArg(arg: string): string {
+  const quoted = quoteShellArg(arg, { platform: "linux" });
+  if (!arg.includes("!")) return quoted;
+  return quoted.startsWith("$'") ? quoted.replace(/!/gu, "\\x21") : `'${arg.replace(/'/gu, "'\\''")}'`;
 }
 
 /**
@@ -218,12 +234,7 @@ export function commandArrayToWindowsShellLine(
 ): string {
   if (!command.length) return "";
   if (target.kind === "cmd") return commandArrayToCmdLine(command);
-  if (target.kind === "git-bash") {
-    // A typed line expands `!` inside double quotes (history); single quotes keep it.
-    return command.map((arg) => arg.includes("!") && !/[\n\r\t\v\f]/u.test(arg)
-      ? `'${arg.replace(/'/gu, "'\\''")}'`
-      : quoteShellArg(arg, { platform: "linux" })).join(" ");
-  }
+  if (target.kind === "git-bash") return command.map(quoteGitBashArg).join(" ");
   return commandArrayToPowerShellLine(command, target.shellPath);
 }
 

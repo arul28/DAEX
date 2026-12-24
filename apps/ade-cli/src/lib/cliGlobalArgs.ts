@@ -28,7 +28,7 @@ export function isCliGlobalValueFlag(token: string | null | undefined): token is
  * is a real path off Windows, so only Windows reads it as a pipe.
  */
 export function restoreNamedPipePath(value: string, platform: NodeJS.Platform = process.platform): string {
-  const lost = /^\\([.?])(?:[\\/]pipe[\\/]|pipe)([^\\/].*)$/i.exec(value)
+  const lost = /^\\([.?])(?:[\\/]pipe[\\/]|pipe[\\/]?)([^\\/].*)$/i.exec(value)
     ?? (platform === "win32" ? /^\/([.?])\/pipe\/([^\\/].*)$/i.exec(value) : null);
   return lost ? `\\\\${lost[1]}\\pipe\\${lost[2]}` : value;
 }

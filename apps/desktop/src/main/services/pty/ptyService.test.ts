@@ -10907,7 +10907,12 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
       const echoed = run(["ADE_RUN_PROBE=it's $HOME", process.execPath, "-e", echo, ...words], shell);
       expect(echoed.status, `${shell ?? "powershell"}: ${echoed.stderr}`).toBe(0);
       expect(JSON.parse(echoed.stdout), shell ?? "powershell").toEqual(["it's $HOME", ...words]);
+      // Apart: PowerShell 5.1 passes the words above by another route.
+      expect(JSON.parse(run([process.execPath, "-e", echo, "x", "-Force", "--save-dev"], shell).stdout), shell ?? "powershell")
+        .toEqual([null, "x", "-Force", "--save-dev"]);
       expect(run([process.execPath, "-e", "process.exit(3)"], shell).status, shell ?? "powershell").toBe(3);
     }
+    // A cmdlet reads a quoted parameter name as a value.
+    if (process.platform === "win32") expect(run(["Write-Output", "-InputObject", "a b"], null).stdout.trim()).toBe("a b");
   });
 });

@@ -2520,7 +2520,7 @@ describe("ADE CLI", () => {
   it("restores a Windows named pipe whose backslashes Git Bash removed", () => {
     const pipe = "\\\\.\\pipe\\ade-123";
     // As typed, then as Git Bash hands on the double-quoted, unquoted and mixed forms.
-    for (const typed of [pipe, "\\.\\pipe\\ade-123", "\\.pipeade-123", "\\./pipe/ade-123"]) {
+    for (const typed of [pipe, "\\.\\pipe\\ade-123", "\\.pipeade-123", "\\./pipe/ade-123", "\\.pipe/ade-123"]) {
       expect(parseCliArgs(["--socket", typed, "status"])).toMatchObject({ options: { socketPath: pipe }, command: ["status"] });
       expect(parseCliArgs([`--socket=${typed}`, "status"]).options.socketPath).toBe(pipe);
     }
@@ -2552,7 +2552,9 @@ describe("ADE CLI", () => {
         action: "create",
         args: expect.objectContaining({
           laneId: "lane-1",
-          startupCommand: "cat 'file with spaces.txt' 'literal&name'",
+          startupCommand: process.platform === "win32"
+            ? 'cat "file with spaces.txt" "literal&name"'
+            : "cat 'file with spaces.txt' 'literal&name'",
           toolType: "shell",
           cols: 120,
           rows: 36,
