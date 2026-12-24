@@ -1231,9 +1231,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     };
     const beat = (): void => {
       look();
-      // Nor under a freeze: the person's own Sleep can come while these steps run.
-      if (!url || disposed || now() < pingsHeldUntil || cloudFreezeRefusal(now()) || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
+      // Nor under a freeze: the person's own Sleep can come while these steps run, or while this ping waits for the last one.
+      const held = (): boolean => disposed || now() < pingsHeldUntil || cloudFreezeRefusal(now()) !== null;
+      if (!url || held() || now() - lastWorkPingAt >= CLOUD_REST_STEPS_PING_MS) return;
       pinging = pinging.then(async () => {
+        if (held()) return;
         lastPingOk = await ping(url);
         lastPingAt = now();
       });

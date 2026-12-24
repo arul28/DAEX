@@ -165,6 +165,8 @@ export function createCloudComputerRest(deps: CloudComputerRestDeps): CloudCompu
     const wait = signInWaits;
     for (const delayMs of [0, ...SIGN_IN_USE_RETRIES_MS]) {
       if (delayMs) await new Promise<void>((resolve) => { setTimeout(resolve, delayMs).unref?.(); });
+      // The server can't tell which wait a report is for: a late one would end a newer wait's free time.
+      if (signInWaiting && wait !== signInWaits) return;
       if (await sendUse()) return;
     }
     if (wait === signInWaits) signInUseReported = false;

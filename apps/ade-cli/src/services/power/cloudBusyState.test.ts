@@ -361,6 +361,16 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
     use.onRemoteFileWrite();
     await settled();
     expect(recordComputerUse).toHaveBeenCalledTimes(2);
+
+    // A report that failed is not sent again into a newer wait, which nobody used yet.
+    rest.noteSignInWait(true);
+    recordComputerUse.mockRejectedValueOnce(new Error("offline"));
+    use.onRemoteFileWrite();
+    await settled();
+    rest.noteSignInWait(false);
+    rest.noteSignInWait(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recordComputerUse).toHaveBeenCalledTimes(3);
   } finally {
     vi.useRealTimers();
   }
@@ -368,5 +378,5 @@ it("a file saved from the phone or the web ends the free sign-in wait, once, and
   rest.noteSignInWait(false);
   use.onRemoteFileWrite();
   await settled();
-  expect(recordComputerUse).toHaveBeenCalledTimes(2);
+  expect(recordComputerUse).toHaveBeenCalledTimes(3);
 });

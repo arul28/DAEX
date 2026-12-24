@@ -48088,10 +48088,13 @@ export function createAgentChatService(args: {
           closeHttpMcpServers(managed);
         },
         onOpenFailed: (error) => {
-          // The teardown closed this start's servers; a newer start may own the ones open now.
-          if (error instanceof McpLaunchCancelledError) return;
+          // The teardown closed this start's servers, and the chat's next start may own the ones
+          // open now. A chat that is gone has no next start: nothing may stay open or wait.
+          const cancelled = error instanceof McpLaunchCancelledError;
+          if (cancelled && managedSessions.get(managed.session.id) === managed) return;
           closeHttpMcpServers(managed);
           settleParkedAcpPermissions(managed, null);
+          if (cancelled) return;
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
           if (error instanceof AcpModeUnsupportedError) return;
           const message = error instanceof Error ? error.message : String(error);

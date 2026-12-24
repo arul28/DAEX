@@ -607,6 +607,38 @@ describe("projectConfigService - settings that follow the account", () => {
     }
   });
 
+  it("a clear whose save stopped before the file lost the value deletes nothing in the account", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, {});
+    b.service.moveSettingsToAccount();
+    const localPath = path.join(b.adeDir, "local.yaml");
+    const before = fs.readFileSync(localPath, "utf8");
+    b.account.id = null;
+    b.edit((local) => { delete local.github.prPollingIntervalSeconds; });
+    const cleared = () => (JSON.parse(fs.readFileSync(path.join(b.adeDir, "account-settings-move.state.json"), "utf8")) as { cleared: unknown[] }).cleared;
+    expect(cleared()).toHaveLength(1);
+    fs.writeFileSync(localPath, before, "utf8");
+
+    b.account.id = "user_1";
+    b.service.moveSettingsToAccount();
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(30);
+    expect(b.service.get().effective.github?.prPollingIntervalSeconds).toBe(30);
+    expect(cleared()).toEqual([]);
+
+    // Cleared for real, and the delete can't be stored: neither the wait nor another save brings it back.
+    b.account.id = null;
+    b.edit((local) => { delete local.github.prPollingIntervalSeconds; });
+    b.account.id = "user_1";
+    store.refuse = (key) => key === "prs.pollIntervalSeconds";
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().effective.github?.prPollingIntervalSeconds).toBeUndefined();
+    b.edit((local) => { local.issueTrackers = { jira: { projectKeys: ["WEB"] } }; });
+    store.refuse = false;
+    b.service.moveSettingsToAccount();
+    expect(store.rows.has(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(false);
+  });
+
   it("a different value stays on this computer until its notice is on disk, and the notice survives an account switch", () => {
     const store = makeAccountStore();
     makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 } }).service.moveSettingsToAccount();

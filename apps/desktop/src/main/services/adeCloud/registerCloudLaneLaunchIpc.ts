@@ -222,7 +222,7 @@ export function registerCloudLaneLaunchIpc(args: {
         : {};
       const origin = await readOrigin(request);
       // A launch this app holds already is answered with what it is.
-      if (copying && !origin.url && origin.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
+      if (copying && origin.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
       const originUrl = origin.url;
       return {
         owned: true,

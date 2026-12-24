@@ -182,6 +182,23 @@ describe("account settings store", () => {
       expect(desk.templates()).toEqual(laptop.templates());
     });
 
+    it("sends nothing more once another account signed in during the upload", async () => {
+      const desk = computer("desk");
+      desk.save(template("a"));
+      await desk.sync();
+      let puts = 0;
+      const laptop = computer("laptop", accountRelay(() => {
+        puts += 1;
+        accountUserId = "user_bob";
+      }));
+      laptop.save(template("laptop"));
+      // The relay answers that the desk's list is newer: joined, it would be sent again.
+      await laptop.sync();
+      expect(puts).toBe(1);
+      expect(onAccount()).toEqual([template("a")]);
+      expect(laptop.templates()).toBeUndefined();
+    });
+
     it("a joined list is not replaced by the list from before when DAEX stops ahead of the answer", async () => {
       const desk = computer("desk");
       desk.save(template("a"));

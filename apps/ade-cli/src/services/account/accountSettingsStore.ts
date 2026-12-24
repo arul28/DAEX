@@ -223,7 +223,7 @@ export function createAccountSettingsStore(args: {
    * holds the list this machine started from; when another machine changed it,
    * the two lists are joined and sent again.
    */
-  const putLaneTemplates = async (entry: PendingWrite, joined: () => void): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
+  const putLaneTemplates = async (entry: PendingWrite, joined: () => void, abandoned: () => boolean): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
     const owner = cache.readCache().accountUserId;
     let { value, changedAt, times = {} } = entry;
     let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
@@ -255,6 +255,7 @@ export function createAccountSettingsStore(args: {
       last = on;
     };
     for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
+      if (abandoned()) return null;
       // The project keeps what doesn't fit on this computer (`projectNewLaneSettings.ts`) and saves the rest again.
       if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
       // DAEX can stop before the answer: what is sent is on disk first.
@@ -321,7 +322,7 @@ export function createAccountSettingsStore(args: {
     remoteKey: (row) => cacheKey(row.scope, row.key),
     decodeRow: decodeCachedSetting,
     decodePending: decodePendingWrite,
-    async upload(pending) {
+    async upload(pending, abandoned) {
       const relay = args.relay!;
       const completedSeqs: number[] = [];
       const writes = pending.filter((entry) => {
@@ -342,7 +343,7 @@ export function createAccountSettingsStore(args: {
         deletes: pending.filter((entry) => entry.deleted),
         maxBatch: MAX_SETTINGS_PER_PUT,
         completedSeqs,
-        put: (batch) => batch[0]!.key === LANE_TEMPLATES_KEY ? putLaneTemplates(batch[0]!, () => { rowsChanged = true; }) : relay.putAccountSettings(
+        put: (batch) => batch[0]!.key === LANE_TEMPLATES_KEY ? putLaneTemplates(batch[0]!, () => { rowsChanged = true; }, abandoned) : relay.putAccountSettings(
           batch.map((entry) => ({
             scope: entry.scope,
             key: entry.key,
@@ -356,8 +357,11 @@ export function createAccountSettingsStore(args: {
           writtenAt: entry.queuedAt ?? entry.changedAt,
           deviceId: args.getDeviceId?.() ?? null,
         }),
+        abandoned,
       });
-      return result && { ...result, rowsChanged };
+      // A joined list is shown at once, also when the account couldn't be asked again for it.
+      if (!result) return rowsChanged ? { updatedAt: null, completedSeqs: [], rowsChanged } : null;
+      return { ...result, rowsChanged };
     },
     async pull(cursor) {
       const page = await args.relay!.getAccountSettings({ since: cursor });

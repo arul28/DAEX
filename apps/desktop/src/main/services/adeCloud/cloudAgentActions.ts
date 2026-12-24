@@ -1404,8 +1404,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // `cloud.status` and the composer show.
       if (!saved && !startArgs.originUrl) {
         const read = await deps.inspectProjectOrigin?.();
+        if (read?.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
         if (read?.url) startArgs.originUrl = read.url;
-        else if (read?.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");

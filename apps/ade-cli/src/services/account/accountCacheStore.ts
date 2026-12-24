@@ -315,7 +315,7 @@ export type AccountCacheStoreConfig<
    * replays them with a fresh Worker timestamp and last-writer-wins over a
    * newer remote edit.
    */
-  upload(pending: TPending[]): Promise<AccountCacheUploadResult<TRemote> | null>;
+  upload(pending: TPending[], abandoned: () => boolean): Promise<AccountCacheUploadResult<TRemote> | null>;
   pull(cursor: string | null): Promise<
     { rows: TRemote[]; cursor: string | null; truncated: boolean } | null
   >;
@@ -928,7 +928,7 @@ export function createAccountCacheStore<
     if (due.length) {
       let result: AccountCacheUploadResult<TRemote> | null = null;
       try {
-        result = await config.upload(due);
+        result = await config.upload(due, abandoned);
         // `null` means there was no token to ask with. The queue stays.
         if (result === null) return "unavailable";
       } catch (error) {

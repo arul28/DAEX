@@ -555,21 +555,30 @@ export function createProjectConfigAccountLayer(args: {
   };
 
   /**
-   * Deletes in the account what was cleared here while signed out, but only the very value that was
-   * cleared: another one is a change this computer never showed. No times, since two computers'
-   * clocks can differ. A refused delete is tried again.
+   * A setting cleared here while signed out that the account still has: it counts as gone. The note
+   * alone proves nothing (the save may have stopped before the file lost the value), so the file
+   * (`here`) must be without it, or hold what another account gave it since. And the account must
+   * hold the very value that was cleared: another one is a change this computer never showed. No
+   * times, since two computers' clocks can differ.
    */
+  const clearWaits = (target: Target, saved: LayerState, key: MovedKey, here: unknown): boolean => {
+    const entry = saved.cleared.find((candidate) => candidate.row === key.row);
+    if (!entry) return false;
+    const cleared = key.coerce(entry.value);
+    const local = key.coerce(here);
+    if (!isCleared(key, here) && (isDeepStrictEqual(local, cleared) || !stillMirrored(saved, key, local))) return false;
+    const row = key.home ? rowInEffect(target, saved, key, undefined) : rowAnswer(target, key.row);
+    return row !== null && row.scope !== null && row.value !== undefined
+      && isDeepStrictEqual(key.coerce(row.value), cleared);
+  };
+
+  /** Deletes in the account what `clearWaits`. A refused delete is tried again; every other note is settled. */
   const deleteCleared = (target: Target, saved: LayerState, file: ProjectConfigFile): void => {
     if (saved.cleared.length === 0) return;
     const keys = [...homedKeys, ...(target.hasRepo ? keysFor(target, [file]) : [])];
     saved.cleared = saved.cleared.filter((entry) => {
       const key = keys.find((candidate) => candidate.row === entry.row);
-      const here = key?.coerce(key.read(file));
-      // Set again in the file since: that value decides.
-      if (!key || (here !== undefined && !stillMirrored(saved, key, here))) return false;
-      const row = key.home ? rowInEffect(target, saved, key, undefined) : { ...rowAnswer(target, key.row), key: key.row };
-      if (!row || row.scope === null || row.value === undefined) return false;
-      if (!isDeepStrictEqual(key.coerce(row.value), key.coerce(entry.value))) return false;
+      if (!key || !clearWaits(target, saved, key, key.read(file))) return false;
       const home = key.home ? homeRow(key) : null;
       const remove = (scope: string, at: string) => attempt(() => target.backend.remove(scope, at));
       return !(key.home ? home !== null && writeHomed(target, key, home, undefined, undefined, remove) : removeRow(target, key.row));
@@ -615,9 +624,10 @@ export function createProjectConfigAccountLayer(args: {
       for (const key of homedKeys) {
         const here = key.read(local);
         if (here !== undefined && key.hold(here)) continue;
-        const row = rowInEffect(target, saved, key, here);
+        const waits = clearWaits(target, saved, key, here);
+        const row = waits ? null : rowInEffect(target, saved, key, here);
         if (row) next = key.write(next, asFileValue(row.value));
-        else if (homedGone(target, saved, key, here)) next = key.write(next, undefined);
+        else if (waits || homedGone(target, saved, key, here)) next = key.write(next, undefined);
         if (row && key.staysHere?.(here) && !stillMirrored(saved, key, key.coerce(here))) {
           // The account says the same now, so this copy follows it from here on.
           markMirrored(saved, key, row.value);
@@ -630,9 +640,10 @@ export function createProjectConfigAccountLayer(args: {
         const here = key.read(local);
         // A value that may not leave this computer is the one in use here.
         if (here !== undefined && key.hold(here)) continue;
-        const value = accountValue(target, key);
+        const waits = clearWaits(target, saved, key, here);
+        const value = waits ? undefined : accountValue(target, key);
         if (value !== undefined) next = key.write(next, key.combine(value, here));
-        else if (deletedHere(target, mirrored, key, value)) next = key.write(next, key.localOnly(here));
+        else if (waits || deletedHere(target, mirrored, key, value)) next = key.write(next, key.localOnly(here));
       }
       return next;
     },
@@ -680,6 +691,8 @@ export function createProjectConfigAccountLayer(args: {
         const row = rowInEffect(target, saved, key, here);
         const shown = row ? row.value : key.toRow(homedGone(target, saved, key, here) ? undefined : here);
         const wanted = key.toRow(raw);
+        // Not cleared by this save: the next move deletes it.
+        if (wanted === undefined && clearWaits(target, saved, key, here)) continue;
         const spread = key.home === "account" && wanted !== undefined && row?.scope !== ACCOUNT_SCOPE_ALL
           && isDeepStrictEqual(options.chosen, key.path);
         if (isDeepStrictEqual(wanted, shown) && !spread) {
@@ -730,7 +743,7 @@ export function createProjectConfigAccountLayer(args: {
           }
           continue;
         }
-        if (current !== undefined) {
+        if (current !== undefined && !(isCleared(key, raw) && clearWaits(target, saved, key, key.read(file)))) {
           if (waitsForNotice(saved, key, key.read(file), current)) {
             toFile = key.write(toFile, key.combine(before, raw));
             continue;
@@ -882,8 +895,9 @@ export function createProjectConfigAccountLayer(args: {
       for (const key of homedKeys) {
         const here = key.read(file);
         if (here !== undefined && key.hold(here)) continue;
-        const row = rowInEffect(target, saved, key, here);
-        if (!row && !homedGone(target, saved, key, here)) continue;
+        const waits = clearWaits(target, saved, key, here);
+        const row = waits ? null : rowInEffect(target, saved, key, here);
+        if (!row && !waits && !homedGone(target, saved, key, here)) continue;
         const value = row ? asFileValue(row.value) : undefined;
         keepInNotice(saved, key, here, row);
         if (!row) unmarkMirrored(saved, key);
@@ -895,10 +909,11 @@ export function createProjectConfigAccountLayer(args: {
       for (const key of target.hasRepo ? keysFor(target, [file]) : []) {
         const here = key.read(file);
         if (here !== undefined && key.hold(here)) continue;
-        const value = accountValue(target, key);
+        const waits = clearWaits(target, saved, key, here);
+        const value = waits ? undefined : accountValue(target, key);
         if (value === undefined) {
           const kept = key.localOnly(here);
-          if (deletedHere(target, saved.mirrored, key, value) && here !== undefined && !isDeepStrictEqual(kept, here)) {
+          if ((waits || deletedHere(target, saved.mirrored, key, value)) && here !== undefined && !isDeepStrictEqual(kept, here)) {
             // This computer's own parts (its writable folders) stay.
             next = key.write(next, kept);
             changed = true;
