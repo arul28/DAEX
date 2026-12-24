@@ -64,6 +64,7 @@ import { deleteAppleSimulator } from "./simulatorPower";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * One simulator per lane, many per machine.
@@ -1065,7 +1066,6 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
 
   const reconcile = async (): Promise<AppleDeviceCleanupResult> => {
     const result: AppleDeviceCleanupResult = { deleted: [], poweredOff: [], forgottenRows: [], released: [], errors: [] };
-    const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
     const root = dataRoot();
     const projectRoot = deps.projectRoot?.trim() || null;
     // Fast short-circuit before spawning `xcrun simctl list devices --json`:
@@ -1084,7 +1084,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
     } catch (error) {
       // Nothing is deleted on a device set ADE could not read: an empty answer
       // would otherwise read as "every row's simulator is gone".
-      result.errors.push({ udid: null, message: `Could not read the simulator list: ${errorText(error)}` });
+      result.errors.push({ udid: null, message: `Could not read the simulator list: ${errorMessage(error)}` });
       return result;
     }
 
@@ -1096,7 +1096,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
           forget(row.laneId);
           result.forgottenRows.push({ laneId: row.laneId, udid: row.udid });
         } catch (error) {
-          result.errors.push({ udid: row.udid, message: errorText(error) });
+          result.errors.push({ udid: row.udid, message: errorMessage(error) });
         }
         continue;
       }
@@ -1125,7 +1125,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
             }
           }
         } catch (error) {
-          result.errors.push({ udid: row.udid, message: errorText(error) });
+          result.errors.push({ udid: row.udid, message: errorMessage(error) });
         }
         continue;
       }
@@ -1160,7 +1160,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         result.released.push({ laneId: extra.laneId, udid: extra.udid });
         result.deleted.push({ udid: extra.udid, name: extra.name, reason: "lane ended" });
       } catch (error) {
-        result.errors.push({ udid: extra.udid, message: errorText(error) });
+        result.errors.push({ udid: extra.udid, message: errorMessage(error) });
       }
     }
 
@@ -1211,7 +1211,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
           });
           deps.logger.info("apple.lane_extra_device_readopted", { laneId: marker.laneId, udid });
         } catch (error) {
-          result.errors.push({ udid, message: errorText(error) });
+          result.errors.push({ udid, message: errorMessage(error) });
         }
         continue;
       }
@@ -1229,7 +1229,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
           });
           deps.logger.info("apple.lane_device_readopted", { laneId: marker.laneId, udid });
         } catch (error) {
-          result.errors.push({ udid, message: errorText(error) });
+          result.errors.push({ udid, message: errorMessage(error) });
         }
         continue;
       }
@@ -1245,7 +1245,7 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
         else if (foreign === "free") reason = "its project no longer uses it";
         result.deleted.push({ udid, name: listed.name, reason });
       } catch (error) {
-        result.errors.push({ udid, message: errorText(error) });
+        result.errors.push({ udid, message: errorMessage(error) });
       }
     }
     if (result.deleted.length || result.forgottenRows.length || result.released.length || result.errors.length) {

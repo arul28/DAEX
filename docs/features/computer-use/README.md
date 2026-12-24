@@ -131,7 +131,7 @@ and stores a validated risk score per step.
   domain, is kept on the summary and names that computer in the row ("Took a
   screenshot on launch ad filming mac") instead of "the lane screen".
 - `computerUseActionOutput.ts`, `computerUseActionPresentation.ts`,
-  `readRecord.ts`: output parsing, words and run layout.
+  `guards.ts`: output parsing, words and run layout.
 - `apps/desktop/src/renderer/components/chat/chatComputerUseRows.ts`,
   `ChatComputerUseActions.tsx`, `ChatViewedImages.tsx`: the rows.
 - `apps/desktop/src/main/services/apps/appIcons.ts`: app icons for rows

@@ -46,6 +46,7 @@ import {
 } from "./cloudPendingCreates";
 import { CLOUD_JOIN_APPROVAL_WAIT_MS, cloudJoinApprovalWaitText } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -335,7 +336,6 @@ export async function createCloudMachine(
   if (!(await client.hasTemplate())) throw new Error(CLOUD_CANT_MAKE_COMPUTER_MESSAGE);
   checkCancelled();
   const logger = deps.logger ?? {};
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   // No sign-in value goes in the new machine's env: the Worker and the host
   // would see it in plain text. The machine's brain signs in to the account
@@ -352,7 +352,7 @@ export async function createCloudMachine(
   try {
     deps.pendingCreates?.begin(requestId, Date.now());
   } catch (error) {
-    logger.warn?.("cloud.machine_create_not_recorded", { error: errorText(error) });
+    logger.warn?.("cloud.machine_create_not_recorded", { error: errorMessage(error) });
     throw new Error(`${BRAND.NAME} couldn't save a note of the machine it's about to make, so it didn't make one. Check that ${BRAND.NAME} can write to its folder, then try again.`);
   }
   progress("creating", `Making ${name} on ${BRAND.CLOUD_NAME}…`);
@@ -380,7 +380,7 @@ export async function createCloudMachine(
           ?? { requestId, startedAt: Date.now(), instanceIds: [] },
         { store: deps.pendingCreates, logger, sleep },
       ).catch((reconcileError: unknown) => {
-        logger.warn?.("cloud.machine_create_reconcile_failed", { requestId, error: errorText(reconcileError) });
+        logger.warn?.("cloud.machine_create_reconcile_failed", { requestId, error: errorMessage(reconcileError) });
         return null;
       })
       : Promise.resolve(null);
@@ -409,7 +409,7 @@ export async function createCloudMachine(
           }
           logger.info?.("cloud.cancelled_create_followed", { requestId, resolved: followed?.resolved ?? false });
         })().catch((followError: unknown) => {
-          logger.warn?.("cloud.cancelled_create_follow_failed", { requestId, error: errorText(followError) });
+          logger.warn?.("cloud.cancelled_create_follow_failed", { requestId, error: errorMessage(followError) });
         });
       }
       throw new CloudCreateCancelled(cleanup?.resolved
@@ -417,7 +417,7 @@ export async function createCloudMachine(
         : `${BRAND.NAME} stopped making the machine. If ${BRAND.CLOUD_NAME} still makes it, ${BRAND.NAME} deletes it as soon as it appears.`);
     }
     if (cleanup && cleanup.unresolved.length) {
-      throw new Error(`${errorText(error).replace(/\.$/, "")}. ${BRAND.CLOUD_NAME} may have made the computer anyway and ${BRAND.NAME} couldn't delete it yet; it tries again when ${BRAND.NAME} next starts.`);
+      throw new Error(`${errorMessage(error).replace(/\.$/, "")}. ${BRAND.CLOUD_NAME} may have made the computer anyway and ${BRAND.NAME} couldn't delete it yet; it tries again when ${BRAND.NAME} next starts.`);
     }
     throw error;
   }
@@ -460,7 +460,6 @@ export async function approveCloudMachineSignIn(
   const { userCode, name, instanceId, directory, signal, readSignedIn, progress } = args;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const logger = deps.logger ?? {};
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
   const checkCancelled = () => {
     if (signal?.aborted) throw new CloudCreateCancelled();
   };
@@ -485,7 +484,7 @@ export async function approveCloudMachineSignIn(
     const headless = deps.approveHeadless;
     const selfApproved = Boolean(headless && args.requestId && deps.selfApproval)
       && await deps.selfApproval!({ instanceId, requestId: args.requestId! }).catch((error: unknown) => {
-        logger.warn?.("cloud.self_approval_check_failed", { instanceId, requestId: args.requestId, error: errorText(error) });
+        logger.warn?.("cloud.self_approval_check_failed", { instanceId, requestId: args.requestId, error: errorMessage(error) });
         return false;
       });
     if (!headless || !selfApproved) return await handOff(userCode);
@@ -498,7 +497,7 @@ export async function approveCloudMachineSignIn(
       return;
     } catch (error) {
       checkCancelled();
-      logger.warn?.("cloud.self_approval_failed", { instanceId, requestId: args.requestId, error: errorText(error) });
+      logger.warn?.("cloud.self_approval_failed", { instanceId, requestId: args.requestId, error: errorMessage(error) });
       // The approval may have landed (a page can end on an unclear title)
       // with the box still collecting its session; a fresh code now would
       // kill that sign-in, so it gets the same grace a signed-in page gets.
@@ -521,7 +520,7 @@ export async function approveCloudMachineSignIn(
       await sleep(POLL_MS);
     }
     const fresh = await args.restartSignIn?.().catch((restartError: unknown) => {
-      logger.warn?.("cloud.sign_in_restart_failed", { instanceId, error: errorText(restartError) });
+      logger.warn?.("cloud.sign_in_restart_failed", { instanceId, error: errorMessage(restartError) });
       return null;
     });
     if (!fresh) throw cause;
@@ -607,7 +606,6 @@ export async function waitForCloudAccountRow(
   const { client, instanceId, name, requestId, signal } = args;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const logger = deps.logger ?? {};
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
   const joinDeadline = Date.now() + JOIN_TIMEOUT_MS;
   let machineKey: string | null = null;
   let joined = false;
@@ -628,7 +626,7 @@ export async function waitForCloudAccountRow(
     }
     if (!machineKey) {
       const read = await client.exec(instanceId, MACHINE_KEY_COMMAND).catch((error: unknown) => {
-        warnOnce("cloud.machine_key_read_failed", { instanceId, error: errorText(error) });
+        warnOnce("cloud.machine_key_read_failed", { instanceId, error: errorMessage(error) });
         return null;
       });
       machineKey = read?.stdout.trim() || null;
@@ -638,7 +636,7 @@ export async function waitForCloudAccountRow(
     }
     if (machineKey) {
       const listed = await deps.listAccountMachines().catch((error: unknown) => {
-        warnOnce("cloud.account_machines_read_failed", { instanceId, error: errorText(error) });
+        warnOnce("cloud.account_machines_read_failed", { instanceId, error: errorMessage(error) });
         return null;
       });
       const row = listed?.machines.find((machine) => machine.machineKey === machineKey) ?? null;
@@ -647,7 +645,7 @@ export async function waitForCloudAccountRow(
           await deps.renameMachine(machineKey, name);
           renamed = true;
         } catch (error) {
-          logger.warn?.("cloud.machine_rename_failed", { instanceId, error: errorText(error) });
+          logger.warn?.("cloud.machine_rename_failed", { instanceId, error: errorMessage(error) });
         }
       }
       if (row && accountMachineConnectionState(row) === "available") joined = true;
@@ -688,7 +686,6 @@ export async function bringCloudBoxIntoAde(
   const { client, instance, name, requestId, signal, progress, directory } = args;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const logger = deps.logger ?? {};
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
   const checkCancelled = () => {
     if (signal?.aborted) throw new CloudCreateCancelled();
   };
@@ -740,8 +737,8 @@ export async function bringCloudBoxIntoAde(
     // Signed in: a real machine, kept from here on.
     deps.pendingCreates?.finish(requestId);
   } catch (error) {
-    logger.warn?.("cloud.machine_setup_failed", { instanceId: instance.id, error: errorText(error) });
-    const reasonFor = () => (signal?.aborted ? new CloudCreateCancelled().message : errorText(error));
+    logger.warn?.("cloud.machine_setup_failed", { instanceId: instance.id, error: errorMessage(error) });
+    const reasonFor = () => (signal?.aborted ? new CloudCreateCancelled().message : errorMessage(error));
     if (args.keep) throw new Error(`${reasonFor()} ${BRAND.NAME} kept "${name}". If it's signed out, use "Sign in again" on its row under Your computers.`);
     // A cancel or failure after approval may come after the box signed in: then
     // it is a real machine on the account, not waste, and is kept. Asked

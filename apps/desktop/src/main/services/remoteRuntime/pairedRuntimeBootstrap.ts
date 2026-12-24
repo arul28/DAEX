@@ -54,6 +54,7 @@ import {
   type AccountRelayProof,
 } from "./pairedRuntimeErrors";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type PairedRuntimeBootstrapResult = {
   client: RuntimeRpcClient;
@@ -375,10 +376,6 @@ async function raceNextPairedTransport(args: {
 
     launchNext();
   });
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function pairedArch(

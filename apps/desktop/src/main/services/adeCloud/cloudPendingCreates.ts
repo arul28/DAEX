@@ -17,6 +17,7 @@
 import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type CloudPendingCreate = {
   requestId: string;
@@ -46,10 +47,6 @@ const PENDING_CREATES_KEY = "cloud.pendingCreates.v2";
 const CLOUD_PENDING_CREATE_TTL_MS = 24 * 60 * 60_000;
 const DELETE_CONFIRM_ATTEMPTS = 15;
 const DELETE_CONFIRM_POLL_MS = 2_000;
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function parseRecords(raw: string | null | undefined): CloudPendingCreate[] {
   if (!raw) return [];
@@ -82,7 +79,7 @@ export function createCloudPendingCreateStore(
     try {
       records = parseRecords(machineStore().getSync(PENDING_CREATES_KEY));
     } catch (error) {
-      logger.warn?.("cloud.pending_creates_read_failed", { error: errorText(error) });
+      logger.warn?.("cloud.pending_creates_read_failed", { error: errorMessage(error) });
       if (strict) throw error;
     }
     return records;
@@ -94,7 +91,7 @@ export function createCloudPendingCreateStore(
     } catch (error) {
       // The create still cleans up after itself in this session; only a quit
       // in the middle of it would go unrecovered.
-      logger.warn?.("cloud.pending_creates_write_failed", { error: errorText(error), count: records.length });
+      logger.warn?.("cloud.pending_creates_write_failed", { error: errorMessage(error), count: records.length });
       if (strict) throw error;
     }
   };
@@ -135,7 +132,7 @@ export async function lookUpCloudInstance(client: Pick<CloudProvider, "getInstan
     return await client.getInstance(instanceId);
   } catch (error) {
     if (isNotFound(error)) return null;
-    logger.warn?.("cloud.instance_lookup_failed", { instanceId, error: errorText(error) });
+    logger.warn?.("cloud.instance_lookup_failed", { instanceId, error: errorMessage(error) });
     return undefined;
   }
 }
@@ -154,7 +151,7 @@ export async function deleteCloudInstanceConfirmed(
   } catch (error) {
     // A repeat delete answers 404; the read below says whether it is gone.
     if (!isNotFound(error)) {
-      deps.logger.warn?.("cloud.instance_delete_failed", { instanceId, error: errorText(error) });
+      deps.logger.warn?.("cloud.instance_delete_failed", { instanceId, error: errorMessage(error) });
       deps.onRefused?.(error);
       return false;
     }
@@ -186,7 +183,7 @@ export async function readCloudBoxSignedIn(
       onlyIfRunning: true,
     });
   } catch (error) {
-    logger.warn?.("cloud.half_made_box_auth_read_failed", { instanceId, error: errorText(error) });
+    logger.warn?.("cloud.half_made_box_auth_read_failed", { instanceId, error: errorMessage(error) });
     return "unknown";
   }
   // The box answered but has no ADE to ask (127, command not found): it never signed in.
@@ -232,7 +229,7 @@ export async function reconcileCloudPendingCreate(
     listed = await client.listInstances();
   } catch (error) {
     // Can't tell whether a box exists: keep the record and ask again later.
-    deps.logger.warn?.("cloud.pending_create_list_failed", { requestId: record.requestId, error: errorText(error) });
+    deps.logger.warn?.("cloud.pending_create_list_failed", { requestId: record.requestId, error: errorMessage(error) });
     return result;
   }
   const candidates = new Map<string, CloudInstance | null | undefined>();

@@ -14,6 +14,7 @@ import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import type { AccountSettingsResult } from "../../../shared/types/accountSettings";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * A project's display name, as this computer's windows read and set it.
@@ -79,8 +80,6 @@ export function createDesktopProjectNames(args: {
   localNames: LocalNames;
   logger: { warn(event: string, data?: Record<string, unknown>): void };
 }) {
-  const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
   /** What the account says about the name; throws when a row it needs couldn't be read, so the window keeps what it shows. */
   const sharedName = async (keys: RepositoryKeys): Promise<ProjectRecordNameDecision> => {
     // Every proved address at once: usually one or two.
@@ -113,7 +112,7 @@ export function createDesktopProjectNames(args: {
       try {
         return await write(scope);
       } catch (error) {
-        return { ok: false as const, unavailable: true as const, message: errorText(error) };
+        return { ok: false as const, unavailable: true as const, message: errorMessage(error) };
       }
     }));
     const failed = results.find((result) => !result.ok);
@@ -145,7 +144,7 @@ export function createDesktopProjectNames(args: {
           else if (decision.state === "none") clearedScopes.push(scope);
         } catch (error) {
           unreadScopes.push(scope);
-          args.logger.warn("project.display_name_read_failed", { error: errorText(error) });
+          args.logger.warn("project.display_name_read_failed", { error: errorMessage(error) });
         }
       }));
       const roots = [...new Set(request.roots)];
@@ -157,7 +156,7 @@ export function createDesktopProjectNames(args: {
             if (name && name !== path.basename(root)) byRoot[root] = name;
           }
         } catch (error) {
-          args.logger.warn("project.display_name_local_read_failed", { error: errorText(error) });
+          args.logger.warn("project.display_name_local_read_failed", { error: errorMessage(error) });
         }
       }
       return {

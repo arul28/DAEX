@@ -152,7 +152,7 @@ import {
 import { actionWakesCloudComputer, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { isCloudMacId } from "../adeCloud/cloudComputerRules";
-import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE } from "../../../shared/runtimeErrors";
+import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE, errorMessage } from "../../../shared/runtimeErrors";
 import { findMachineProject } from "../../../shared/projectIdentity";
 import { isMachineScopeOlderBrainError, MACHINE_SCOPE_PROJECT_ID, machineScopeDomainAnswered, machineScopeUpdateMessage } from "../../../shared/machineScope";
 import { BOTS_SCOPE_PROJECT_ID } from "../../../shared/botScreen";
@@ -387,10 +387,6 @@ function rttByRoute(summary: Pick<LinkSummaryPeriod, "rttMs" | "rttRoutes">): Re
     p50Ms: percentileMs(samples, 50),
     p95Ms: percentileMs(samples, 95),
   }]));
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function capLastError(message: string): string {

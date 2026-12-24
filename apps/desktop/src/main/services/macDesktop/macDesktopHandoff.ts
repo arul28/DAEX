@@ -7,6 +7,8 @@ import {
   MAC_DESKTOP_WINDOW_NOT_FOUND_CODE,
   type MacDesktopHandedOffWindow,
 } from "../../../shared/types/macDesktop";
+import { errorMessage } from "../../../shared/runtimeErrors";
+import { readRecord } from "../../../shared/guards";
 
 /** Where an exiting helper writes the apps it handed off, under the project's data folder (`resolveProjectAdeDir`). */
 export const MAC_DESKTOP_HANDOFF_FILE = path.join("cache", "mac-desktop-handoff.json");
@@ -48,17 +50,11 @@ export type MacDesktopHandoffDeps = {
   adopt: (app: HandedOffApp) => Promise<boolean>;
 };
 
-const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const errorCode = (error: unknown): string | null => {
   if (!error || typeof error !== "object") return null;
   const code = (error as { code?: unknown }).code;
   return typeof code === "string" ? code : null;
 };
-
-const asRecord = (value: unknown): Record<string, unknown> | null =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 
 const asNullableString = (value: unknown): string | null => typeof value === "string" ? value : null;
 
@@ -91,14 +87,14 @@ export function createMacDesktopHandoff(deps: MacDesktopHandoffDeps) {
 
   const parseHandoff = (raw: string, file: string): HandoffFile | null => {
     try {
-      const parsed = asRecord(JSON.parse(raw));
+      const parsed = readRecord(JSON.parse(raw));
       if (!parsed || !Array.isArray(parsed.apps) || !Array.isArray(parsed.lanes)) {
         deps.logger.warn("mac_desktop.handoff_invalid", { file, reason: "missing apps or lanes" });
         return null;
       }
       const apps: HandedOffApp[] = [];
       for (const entry of parsed.apps) {
-        const app = asRecord(entry);
+        const app = readRecord(entry);
         const laneId = asNullableString(app?.laneId)?.trim();
         const pid = app?.pid;
         const handedOffAt = app?.handedOffAt;
@@ -111,7 +107,7 @@ export function createMacDesktopHandoff(deps: MacDesktopHandoffDeps) {
           continue;
         }
         const windows = (Array.isArray(app?.windows) ? app.windows : []).flatMap((entry): MacDesktopHandedOffWindow[] => {
-          const window = asRecord(entry);
+          const window = readRecord(entry);
           if (typeof window?.id !== "number" || !Number.isFinite(window.id)) {
             deps.logger.info("mac_desktop.handoff_entry_skipped", { laneId, pid, reason: "invalid window id" });
             return [];
@@ -140,7 +136,7 @@ export function createMacDesktopHandoff(deps: MacDesktopHandoffDeps) {
       }
       const lanes = new Map<string, { width: number; height: number }>();
       for (const entry of parsed.lanes) {
-        const lane = asRecord(entry);
+        const lane = readRecord(entry);
         const laneId = asNullableString(lane?.laneId)?.trim();
         if (laneId
           && typeof lane?.width === "number" && Number.isFinite(lane.width) && lane.width > 0

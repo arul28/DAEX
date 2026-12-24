@@ -9,6 +9,7 @@ import type {
   AutomationWebhookTriggerConfig,
 } from "./types/config";
 import { BRAND } from "./brand";
+import { isRecord } from "./guards";
 
 export const WEBHOOK_HOOK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{7,63}$/;
 export const WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;
@@ -188,10 +189,6 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
 
 export function webhookPresetDef(value: AutomationWebhookPreset | null | undefined): WebhookPresetDef {
   return WEBHOOK_PRESETS.find((preset) => preset.value === value) ?? WEBHOOK_PRESETS[WEBHOOK_PRESETS.length - 1]!;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 function trimmed(value: unknown): string {

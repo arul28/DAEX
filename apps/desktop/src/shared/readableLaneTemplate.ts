@@ -1,5 +1,6 @@
 import { LANE_SETUP_PLATFORM_FIELDS } from "./laneSetupPlatform";
 import type { LaneTemplate } from "./types";
+import { isRecord } from "./guards";
 
 /** An invisible mark behind the words, so no text a person wrote counts as unreadable. */
 export const UNREADABLE_MARK = "\u2060";
@@ -8,10 +9,9 @@ export const CANT_READ = `can't be read${UNREADABLE_MARK}`;
 export const hasUnreadable = (value: unknown): boolean => (JSON.stringify(value) ?? "").includes(JSON.stringify(CANT_READ));
 
 type Loose = Record<string, unknown>;
-const isObject = (value: unknown): value is Loose => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Whether a step (already read) has commands for some system. Steps replace the flat commands only when one of them does. */
-export const hasSetupCommands = (step: unknown): boolean => isObject(step) && LANE_SETUP_PLATFORM_FIELDS.some(({ commandsKey }) => {
+export const hasSetupCommands = (step: unknown): boolean => isRecord(step) && LANE_SETUP_PLATFORM_FIELDS.some(({ commandsKey }) => {
   const lines = step[commandsKey];
   return Array.isArray(lines) && (!lines.length || lines.some((line) => typeof line === "string" && line !== CANT_READ && Boolean(line.trim())));
 });
@@ -28,12 +28,12 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
   const optional = <T,>(value: unknown, read: (value: unknown) => T): T | undefined => (value == null ? undefined : read(value));
   // Set to nothing (`""`, `0`) is not set: made into a path, it would copy the whole project.
   const entries = <T,>(value: unknown, entry: (value: unknown) => T): T[] | undefined => (value ? list(value, entry) : undefined);
-  const path = (value: unknown) => (isObject(value)
+  const path = (value: unknown) => (isRecord(value)
     ? { ...value, source: value.source == null && !forRun ? "" : textOnly(value.source), dest: optional(value.dest, text) }
     : { source: forRun && typeof value === "string" && !value.trim() ? CANT_READ : textOnly(value), dest: undefined });
   const install = (value: unknown) => {
-    const command = isObject(value) ? value.command : typeof value === "string" || Array.isArray(value) ? value : [CANT_READ];
-    return { ...(isObject(value) ? { cwd: optional(value.cwd, text) } : {}), command: typeof command === "string" ? command.split(/\s+/).filter(Boolean) : list(command, text) };
+    const command = isRecord(value) ? value.command : typeof value === "string" || Array.isArray(value) ? value : [CANT_READ];
+    return { ...(isRecord(value) ? { cwd: optional(value.cwd, text) } : {}), command: typeof command === "string" ? command.split(/\s+/).filter(Boolean) : list(command, text) };
   };
   const commands = (value: Loose): Loose => ({
     ...value,
@@ -50,12 +50,12 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
     const lines = list(value ?? CANT_READ, textOnly).filter((line) => !forRun || line !== CANT_READ);
     return lines.length ? { commands: lines } : {};
   };
-  const step = (value: unknown) => (isObject(value) ? {
+  const step = (value: unknown) => (isRecord(value) ? {
     ...(forRun ? { ...commands(value), id: optional(value.id, text) } : stepCommands(value)),
     label: optional(value.label, text),
     group: optional(value.group, text),
   } : bare(value));
-  const script = (value: unknown) => (isObject(value) ? {
+  const script = (value: unknown) => (isRecord(value) ? {
     ...commands(value),
     ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map(({ scriptKey }) => [scriptKey, optional(value[scriptKey], textOnly)])),
     steps: value.steps ? list(value.steps, step) : undefined,
@@ -69,10 +69,10 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
     envFiles: entries(saved.envFiles, path),
     mountPoints: entries(saved.mountPoints, path),
     dependencies: entries(saved.dependencies, install),
-    docker: optional(docker, (value) => (isObject(value)
+    docker: optional(docker, (value) => (isRecord(value)
       ? { ...value, ...(value.composePath == null ? {} : { composePath: textOnly(value.composePath) }), services: optional(value.services, (services) => list(services, text)) }
       : { composePath: textOnly(value) })),
-    envVars: optional(envVars, (value) => (isObject(value)
+    envVars: optional(envVars, (value) => (isRecord(value)
       ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, text(entry)]))
       : { [CANT_READ]: "" })),
     setupScript: optional(saved.setupScript, script),
@@ -93,16 +93,16 @@ export function runnableLaneTemplate(saved: LaneTemplate): { template: LaneTempl
     return kept;
   };
   // Steps that aren't a list, and hold nothing to run, always broke a lane's setup.
-  const savedSteps = isObject(saved.setupScript) ? saved.setupScript.steps : undefined;
+  const savedSteps = isRecord(saved.setupScript) ? saved.setupScript.steps : undefined;
   if (savedSteps && !Array.isArray(savedSteps) && !shown.setupScript?.steps?.some(hasSetupCommands)) unreadable.push("setupScript.steps");
   const template = {
     ...shown,
     envFiles: keep("envFiles", shown.envFiles),
-    docker: isObject(saved.docker) ? keep("docker", [shown.docker])?.[0] : undefined,
+    docker: isRecord(saved.docker) ? keep("docker", [shown.docker])?.[0] : undefined,
     dependencies: keep("dependencies", shown.dependencies, ({ command }) => Boolean(command[0]?.trim())),
     mountPoints: keep("mountPoints", shown.mountPoints),
     copyPaths: keep("copyPaths", shown.copyPaths),
-    envVars: isObject(saved.envVars) ? Object.fromEntries(keep("envVars", Object.entries(shown.envVars ?? {})) ?? []) : undefined,
+    envVars: isRecord(saved.envVars) ? Object.fromEntries(keep("envVars", Object.entries(shown.envVars ?? {})) ?? []) : undefined,
   };
   return { template, unreadable };
 }
