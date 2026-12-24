@@ -1655,7 +1655,10 @@ final class BotsStore: ObservableObject {
   }
 
   private var currentHeldOwner: String? {
-    heldMessageOwnerOverride ?? AccountService.shared.identity?.userId
+    #if DEBUG
+    if fixtureMode { return "fixture" }
+    #endif
+    return heldMessageOwnerOverride ?? AccountService.shared.identity?.userId
   }
 
   /// Every list leaves out the scouts' own chats (`knownIdentitySessionIds`).

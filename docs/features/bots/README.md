@@ -163,8 +163,11 @@ the wait line under the chat ("Starting a new computer…", then "Computer is
 awake · connecting…", then "Starting Claude…"; `useBotCloudLaunch.ts`,
 `chat/cto/scoutStart.ts`), the queued bubble with **Cancel** under it, and, when
 the start failed, the failed-turn line with **Retry** and **Details**. The
-composer stays open for follow-up messages. A page opened again finds the start
-by `GET /cloud/launches?active=1&botId=`. The scout's header has the same cloud
+composer stays open for follow-up messages. Only the person's own Cancel, Put
+back or Dismiss takes a waiting message back; one whose start failed goes again
+in its place with the next start, and on the iPhone, words that never went move
+to the chat's composer when it opens. A page opened again finds the start by
+`GET /cloud/launches?active=1&botId=`. The scout's header has the same cloud
 pill and card as a cloud lane's chat (`ScoutCloudHeaderButton`). When its
 computer was deleted, a send answers `409 bot_computer_gone`: the home loses that
 computer, a new one starts and the message goes once. A new computer makes a new

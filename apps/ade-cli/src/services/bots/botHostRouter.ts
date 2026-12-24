@@ -1942,7 +1942,10 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
             { routeActiveToSteer: true, awaitDispatch: false } as never,
           );
           return true;
-        }).catch(() => false);
+        }).catch((error: unknown) => {
+          logger.warn("bots.person_start_local_send_failed", { botId: entry.ask.botId, error: errorText(error) });
+          return false;
+        });
         return sent ? "taken" : "kept";
       }
       if (resolution.kind === "cloud") {

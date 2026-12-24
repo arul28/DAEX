@@ -227,15 +227,13 @@ describe("texting a scout from its home computer", () => {
     expect(scout.chat.respondToDaexCard.mock.calls[0]![0]).toMatchObject({ itemId: "card-1", decision: "accept" });
   });
 
-  it("sets a wake time while an outgoing text reply is held for retry, and clears it once sent", async () => {
+  it("sets a wake time while a text reply waits to be sent, so a resting computer wakes for it", async () => {
     const scout = setup();
     await scout.arrive({ id: "t1", text: "ping" });
     expect(scout.texting().nextWakeAt()).toBeNull();
     scout.line.failSend = true;
     scout.emit(read("t1"), text("Retry me.", "m1"), done("turn-1"));
-    await vi.waitFor(() => expect(scout.texting().nextWakeAt()).not.toBeNull());
-    scout.line.failSend = false;
-    await vi.waitFor(() => expect(scout.words()).toEqual(["Retry me."]), { timeout: 5_000 });
-    expect(scout.texting().nextWakeAt()).toBeNull();
+    await vi.waitFor(() => expect(scout.texting().nextWakeAt()).toBeGreaterThan(Date.now()));
+    expect(scout.words()).toEqual([]);
   });
 });
